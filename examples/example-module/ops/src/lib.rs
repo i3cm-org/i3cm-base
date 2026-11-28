@@ -54,6 +54,8 @@ impl Guest for Example {
                 let id = note(conn, &format!("tick {}", args["scheduled"].as_str().unwrap_or("")))?;
                 Ok(json!({ "id": id }).to_string())
             }
+            // generators of this module, passed through: {"action": "create" | "update" | "remove" | "list", ...}
+            "gen" => conn.generator(&params),
             "crash" => {
                 note(conn, "written before the crash")?;
                 panic!("deliberate crash");

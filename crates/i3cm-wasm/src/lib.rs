@@ -267,6 +267,16 @@ impl Runtime {
     pub async fn execute(&self, ctx: &mut Ctx, order: &Order) -> IResult<OrderResult> {
         execute_with(&self.inner, &self.store, ctx, order).await
     }
+
+    /// A generic order with hooks inside an already open session (generators: the claim of the
+    /// run is part of it).
+    pub(crate) async fn execute_in(&self, session: Session, ctx: &mut Ctx, order: &Order) -> IResult<OrderResult> {
+        if order.ops.is_empty() {
+            session.abort().await;
+            return Err(BaseError::invalid("order.empty", "order without operations"));
+        }
+        execute_session(&self.inner, &self.store, session, ctx, order).await
+    }
 }
 
 fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
@@ -285,8 +295,13 @@ async fn execute_with(inner: &Arc<Inner>, store: &Store, ctx: &mut Ctx, order: &
     if order.ops.is_empty() {
         return Err(BaseError::invalid("order.empty", "order without operations"));
     }
-    let rooms_before = ctx.rooms.clone();
     let session = store.begin(ctx, &Audit::default()).await?;
+    execute_session(inner, store, session, ctx, order).await
+}
+
+/// A generic order with hooks inside an already open session.
+async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &mut Ctx, order: &Order) -> IResult<OrderResult> {
+    let rooms_before = ctx.rooms.clone();
     let shared = shared_with(inner, store, session);
     let res = async {
         for (i, op) in order.ops.iter().enumerate() {
@@ -859,6 +874,21 @@ impl HostConnection for HostState {
             sess.note_staged(id);
         }
         Ok(res.map_err(err))
+    }
+
+    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.conn(&s)?;
+        let req: Value = match serde_json::from_str(&request) {
+            Ok(v) => v,
+            Err(_) => return Ok(Err(err(BaseError::invalid("generator.bad_request", "the request is a JSON object")))),
+        };
+        let reads = req.get("action").and_then(Value::as_str) == Some("list");
+        if !c.writable && !reads {
+            return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
+        }
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.module_generator(sess.client(), &c.ctx, &c.module, &req).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {

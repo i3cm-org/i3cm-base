@@ -88,6 +88,13 @@ CREATE TABLE IF NOT EXISTS module_active (tenant_id uuid NOT NULL, name text NOT
 CREATE TABLE IF NOT EXISTS module_carrier (tenant_id uuid NOT NULL, module text NOT NULL, name text NOT NULL, account uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 CREATE TABLE IF NOT EXISTS schedule_run (tenant_id uuid NOT NULL, module text NOT NULL, op text NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, PRIMARY KEY (tenant_id, module, op, due));
 CREATE INDEX IF NOT EXISTS schedule_run_open ON schedule_run (due) WHERE done_at IS NULL;
+CREATE TABLE IF NOT EXISTS generator (tenant_id uuid NOT NULL, id uuid NOT NULL, origin text NOT NULL, module text, name text, identity uuid NOT NULL, owner uuid, rrule text NOT NULL, target jsonb NOT NULL, rules jsonb NOT NULL DEFAULT '{}', state text NOT NULL DEFAULT 'active', failures int NOT NULL DEFAULT 0, runs bigint NOT NULL DEFAULT 0, since timestamptz NOT NULL DEFAULT now(), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, id));
+CREATE UNIQUE INDEX IF NOT EXISTS generator_module_name ON generator (tenant_id, module, name) WHERE origin = 'module';
+CREATE INDEX IF NOT EXISTS generator_owner ON generator (tenant_id, owner) WHERE origin = 'user';
+CREATE TABLE IF NOT EXISTS generator_template (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, id uuid NOT NULL, ord int NOT NULL, data jsonb NOT NULL, PRIMARY KEY (tenant_id, generator_id, id));
+CREATE TABLE IF NOT EXISTS generator_run (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, error jsonb, created jsonb, PRIMARY KEY (tenant_id, generator_id, due));
+CREATE INDEX IF NOT EXISTS generator_run_open ON generator_run (due) WHERE done_at IS NULL;
+CREATE TABLE IF NOT EXISTS generator_notice (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, error jsonb NOT NULL, count int NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, generator_id));
 CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 "#;
 

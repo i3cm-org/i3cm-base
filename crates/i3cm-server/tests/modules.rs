@@ -165,7 +165,7 @@ fn activation_makes_the_module_visible_per_tenant() {
         assert_eq!(ex["active"], false);
         let (code, a) = e.post("/v1/modules/example/activate", json!({})).await;
         assert_eq!(code, 200, "{a}");
-        assert_eq!(a["carriers"], json!(["example:system"]));
+        assert_eq!(a["carriers"], json!(["example:system", "example:routine"]));
         assert_eq!(a["profiles"], json!(["example:writer", "example:roomReader"]));
         // the writer profile reaches the root room: shown red
         assert_eq!(a["rights"][0]["color"], "red");
@@ -354,10 +354,10 @@ fn the_scheduler_runs_a_due_operation_exactly_once_with_two_containers() {
             tokio::time::sleep(std::time::Duration::from_secs(61 - secs)).await;
         }
         let (a, b) = tokio::join!(e.rt.tick("one"), rt2.tick("two"));
-        let ran = a.unwrap() + b.unwrap();
+        let _ = (a.unwrap(), b.unwrap());
         let ticks = e.notes().await.into_iter().filter(|n| n.starts_with("tick")).count();
-        // other tenants of the test database may also have the module active; this tenant ran once
-        assert!(ran >= 1);
+        // every pass serves all tenants of the database (another test's pass may have run this
+        // tenant's occurrence): what counts is that it ran exactly once
         assert_eq!(ticks, 1);
         let again = e.rt.tick("one").await.unwrap() + rt2.tick("two").await.unwrap();
         let _ = again;
@@ -1032,7 +1032,10 @@ fn filter_events_reach_subscribers_who_may_read() {
         let t0 = std::time::Instant::now();
         let (code, v) = e.get(&ev(i64::MAX - 1, 1)).await;
         assert_eq!(code, 200, "{v}");
-        assert!(t0.elapsed() < std::time::Duration::from_secs(4));
+        // it waits for the asked second and returns long before the longest wait the server
+        // allows (60 s); a loaded test machine may add seconds, so the upper bound is generous
+        let took = t0.elapsed();
+        assert!(took >= std::time::Duration::from_millis(900) && took < std::time::Duration::from_secs(30), "{took:?}");
         let (code, v) = e.get(&ev(head, 61)).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("events.wait_too_long")), "{v}");
         let (code, v) = e.get("/v1/filters/open/events").await;
@@ -1388,4 +1391,249 @@ fn gc_blobs_waits_for_content_writers_and_keeps_young_blobs() {
 
 fn rand_u128() -> u128 {
     uuid::Uuid::new_v4().as_u128()
+}
+
+/// A person with the given profiles and a token (tests of generators).
+async fn person(e: &Env, login: &str, profiles: &[&str]) -> (String, String) {
+    let (code, v) = e.post("/v1/orders", json!({"ops": [
+        {"op": "create", "ref": "p", "types": {"base:Person": {"lastName": login}, "base:PersonAccount": {"login": login}}}
+    ]})).await;
+    assert_eq!(code, 200, "{v}");
+    let id = v["created"]["p"].as_str().unwrap().to_string();
+    for p in profiles {
+        let (code, v) = e.post("/v1/assignments", json!({"profile": p, "carrier": id})).await;
+        assert_eq!(code, 200, "{v}");
+    }
+    let (code, t) = e.post("/v1/tokens", json!({"account": id, "label": "test", "ttl": 1})).await;
+    assert_eq!(code, 200, "{t}");
+    (id, t["token"].as_str().unwrap().to_string())
+}
+
+async fn call(e: &Env, method: reqwest::Method, token: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    let mut r = e.http.request(method, format!("{}{path}", e.base)).bearer_auth(token);
+    if let Some(b) = body {
+        r = r.json(&b);
+    }
+    let r = r.send().await.unwrap();
+    let code = r.status().as_u16();
+    (code, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn gen_count(e: &Env, sql: &str, id: &str) -> i64 {
+    let c = e.store.client().await.unwrap();
+    c.query_one(sql, &[&e.tenant, &uuid::Uuid::parse_str(id).unwrap()]).await.unwrap().get(0)
+}
+
+/// Notes other than the module's ticks (every scheduler pass serves all tenants) and the log
+/// notes of its content and text hooks.
+fn own(v: Vec<String>) -> Vec<String> {
+    v.into_iter().filter(|n| !n.starts_with("tick") && !n.starts_with("content ") && !n.starts_with("summary ")).collect()
+}
+
+#[test]
+fn a_user_generator_clones_its_templates_and_only_its_user_changes_it() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let room = rooms["example"].as_str().unwrap().to_string();
+        let (bob, bt) = person(&e, &format!("bob-{}", uuid::Uuid::new_v4()), &["example:writer"]).await;
+        let bob_assign = {
+            let (_, a) = e.get(&format!("/v1/assignments?carrier={bob}")).await;
+            a[0]["id"].as_str().unwrap().to_string()
+        };
+
+        // own routines: more often than hourly is refused, a carrier is not his to use
+        let (code, v) = call(&e, Method::POST, &bt, "/v1/generators", Some(json!({"rrule": "FREQ=MINUTELY;INTERVAL=30", "target": {"clone": true, "room": room}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("generator.too_frequent")), "{v}");
+        let (code, v) = call(&e, Method::POST, &bt, "/v1/generators", Some(json!({"rrule": "FREQ=HOURLY", "carrier": "example:routine", "target": {"clone": true}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("generator.identity")), "{v}");
+        let (code, v) = call(&e, Method::POST, &bt, "/v1/generators", Some(json!({"origin": "tenant", "carrier": "example:routine", "rrule": "FREQ=HOURLY", "target": {"op": "example:tick"}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+
+        let (code, g) = call(&e, Method::POST, &bt, "/v1/generators", Some(json!({
+            "name": "closing", "rrule": "FREQ=HOURLY", "target": {"clone": true, "room": room},
+            "rules": {"title": "Closing {month} #{run}", "example:Note.due": "P3D"}
+        }))).await;
+        assert_eq!(code, 200, "{g}");
+        assert_eq!((g["origin"].as_str(), g["identity"].as_str(), g["state"].as_str()), (Some("user"), Some(bob.as_str()), Some("active")), "{g}");
+        let gid = g["id"].as_str().unwrap().to_string();
+        // a template: required title left empty, content from a readable object (same blob)
+        let (code, d) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "d", "room": room, "types": {"example:Doc": {"name": "form"}}},
+            {"op": "content", "id": "d", "mediaType": "text/plain", "base64": "aGVsbG8="}
+        ]})).await;
+        assert_eq!(code, 200, "{d}");
+        let doc = d["created"]["d"].as_str().unwrap().to_string();
+        let (code, t) = call(&e, Method::POST, &bt, &format!("/v1/generators/{gid}/templates"), Some(json!({"types": {"example:Note": {"status": "open"}}}))).await;
+        assert_eq!(code, 200, "{t}");
+        let (code, t2) = call(&e, Method::POST, &bt, &format!("/v1/generators/{gid}/templates"), Some(json!({"types": {"example:Doc": {"name": "form {date}"}}, "content": {"from": doc}, "texts": {"example:summary": "copy"}}))).await;
+        assert_eq!(code, 200, "{t2}");
+        assert!(t2["template"]["content"]["sha256"].is_string(), "{t2}");
+        // templates are no business data: nowhere but at the generator
+        let ns = own(e.notes().await);
+        assert!(ns.is_empty(), "{ns:?}");
+        let (_, objs) = e.get(&format!("/v1/rooms/{room}/objects")).await;
+        assert_eq!(objs.as_array().unwrap().len(), 1, "only the doc, no template: {objs}");
+        let (code, v) = e.get(&format!("/v1/objects/{}", t["id"].as_str().unwrap())).await;
+        assert_eq!(code, 404, "{v}");
+
+        // the tenant administrator neither sees nor changes bob's routine
+        let (code, v) = e.get(&format!("/v1/generators/{gid}")).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("generator.not_found")), "{v}");
+        let r = e.http.patch(format!("{}/v1/generators/{gid}", e.base)).bearer_auth(&e.token).json(&json!({"rrule": "FREQ=DAILY"})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404);
+        let (_, all) = e.get("/v1/generators").await;
+        assert!(!all.as_array().unwrap().iter().any(|x| x["id"] == g["id"]), "{all}");
+
+        // a run: the next hour has come (since moved back), the templates are cloned with rules
+        {
+            let c = e.store.client().await.unwrap();
+            c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&gid).unwrap()]).await.unwrap();
+        }
+        e.rt.tick("one").await.unwrap();
+        let notes = own(e.notes().await);
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        assert_eq!(notes, vec![format!("Closing {month} #1")], "{notes:?}");
+        let (_, list) = e.get("/v1/types/example:Note/objects?limit=500").await;
+        let nid = list.as_array().unwrap().iter().find(|o| o["displayName"].as_str().is_some_and(|d| d.starts_with("Closing"))).unwrap()["id"].as_str().unwrap().to_string();
+        let (_, n) = e.get(&format!("/v1/objects/{nid}")).await;
+        let part = n["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Note").unwrap().clone();
+        assert_eq!(part["attributes"]["status"], "open", "{n}");
+        let due = chrono::DateTime::parse_from_rfc3339(part["attributes"]["due"].as_str().unwrap()).unwrap();
+        let days = (due.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_hours();
+        assert!((47..=72).contains(&days), "due is the run's date plus three days: {due}");
+        let (_, docs) = e.get("/v1/types/example:Doc/objects?limit=5").await;
+        let clone = docs.as_array().unwrap().iter().find(|d| d["id"].as_str() != Some(doc.as_str())).unwrap()["id"].as_str().unwrap().to_string();
+        let r = e.http.get(format!("{}/v1/objects/{clone}/content", e.base)).bearer_auth(&e.token).send().await.unwrap();
+        assert_eq!(r.text().await.unwrap(), "hello");
+        let r = e.http.get(format!("{}/v1/objects/{clone}/texts/example:summary", e.base)).bearer_auth(&e.token).send().await.unwrap();
+        assert_eq!(r.text().await.unwrap(), "copy");
+        // the same occurrence does not run twice
+        e.rt.tick("one").await.unwrap();
+        assert_eq!(own(e.notes().await).len(), 1);
+
+        // three failures in a row: rest, and one notice for bob, updated not repeated
+        let r = e.http.delete(format!("{}/v1/assignments/{bob_assign}", e.base)).bearer_auth(&e.token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        {
+            let c = e.store.client().await.unwrap();
+            for h in [10, 9, 8, 7] {
+                c.execute("INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - make_interval(hours => $3)) ON CONFLICT DO NOTHING", &[&e.tenant, &uuid::Uuid::parse_str(&gid).unwrap(), &h]).await.unwrap();
+            }
+        }
+        e.rt.tick("one").await.unwrap();
+        let (code, g2) = call(&e, Method::GET, &bt, &format!("/v1/generators/{gid}"), None).await;
+        assert_eq!(code, 200, "{g2}");
+        assert_eq!((g2["state"].as_str(), g2["failures"].as_i64()), (Some("resting"), Some(3)), "{g2}");
+        assert_eq!(g2["notice"]["count"], 3, "{g2}");
+        let (_, notices) = call(&e, Method::GET, &bt, "/v1/generators/notices", None).await;
+        assert_eq!(notices.as_array().unwrap().len(), 1, "{notices}");
+        let (_, admin_notices) = e.get("/v1/generators/notices").await;
+        assert!(admin_notices.as_array().unwrap().is_empty(), "a user generator's notice goes to its user only: {admin_notices}");
+        // the admin cannot resume it; bob can (rule, target and identity unchanged)
+        let (code, _) = e.post(&format!("/v1/generators/{gid}/resume"), json!({})).await;
+        assert_eq!(code, 404);
+        let (code, g3) = call(&e, Method::POST, &bt, &format!("/v1/generators/{gid}/resume"), Some(json!({}))).await;
+        assert_eq!(code, 200, "{g3}");
+        assert_eq!((g3["state"].as_str(), g3["rrule"].as_str(), g3["notice"].is_null()), (Some("active"), Some("FREQ=HOURLY"), true), "{g3}");
+
+        // a deactivated account: its routines rest without a notice
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": bob, "types": {"base:Account": {"deactivated": true}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        {
+            let c = e.store.client().await.unwrap();
+            c.execute("INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - interval '1 minute') ON CONFLICT DO NOTHING", &[&e.tenant, &uuid::Uuid::parse_str(&gid).unwrap()]).await.unwrap();
+        }
+        e.rt.tick("one").await.unwrap();
+        assert_eq!(gen_count(&e, "SELECT count(*) FROM generator WHERE tenant_id=$1 AND id=$2 AND state='resting'", &gid).await, 1);
+        assert_eq!(gen_count(&e, "SELECT count(*) FROM generator_notice WHERE tenant_id=$1 AND generator_id=$2", &gid).await, 0);
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": bob, "types": {"base:Account": {"deactivated": false}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+
+        // deleting the generator deletes its templates
+        let (code, v) = call(&e, Method::DELETE, &bt, &format!("/v1/generators/{gid}"), None).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(gen_count(&e, "SELECT count(*) FROM generator_template WHERE tenant_id=$1 AND generator_id=$2", &gid).await, 0);
+
+        // at most 20 own routines
+        for i in 0..20 {
+            let (code, v) = call(&e, Method::POST, &bt, "/v1/generators", Some(json!({"rrule": "FREQ=DAILY", "target": {"op": "example:tick"}, "name": format!("r{i}")}))).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        let (code, v) = call(&e, Method::POST, &bt, "/v1/generators", Some(json!({"rrule": "FREQ=DAILY", "target": {"op": "example:tick"}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("generator.too_many")), "{v}");
+    });
+}
+
+#[test]
+fn module_and_tenant_generators_follow_their_origin() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (admin_id, _) = {
+            let (_, me) = e.get("/v1/me").await;
+            (me["id"].as_str().or(me["account"].as_str()).unwrap().to_string(), ())
+        };
+        // the module's schedules are module generators under its carrier
+        e.rt.tick("one").await.unwrap();
+        let (_, all) = e.get("/v1/generators").await;
+        let sched = all.as_array().unwrap().iter().find(|g| g["name"] == "schedule:tick").cloned().expect("schedule as module generator");
+        assert_eq!((sched["origin"].as_str(), sched["mayChange"].as_bool()), (Some("module"), Some(false)), "{sched}");
+
+        // module code creates a generator for the user it runs for
+        let (code, v) = e.op("gen", json!({"action": "create", "name": "series", "rrule": "FREQ=WEEKLY;BYDAY=MO,TH;BYHOUR=8", "target": {"op": "example:tick"}})).await;
+        assert_eq!(code, 200, "{v}");
+        let mid = v["id"].as_str().unwrap().to_string();
+        let (code, g) = e.get(&format!("/v1/generators/{mid}")).await;
+        assert_eq!(code, 200, "{g}");
+        assert_eq!((g["origin"].as_str(), g["identity"].as_str()), (Some("module"), Some(admin_id.as_str())), "{g}");
+        // module code may only schedule its own operations
+        let (code, v) = e.op("gen", json!({"action": "create", "rrule": "FREQ=DAILY", "target": {"op": "tasks:escalate"}})).await;
+        assert_ne!(code, 200, "{v}");
+        // only the module changes it; the tenant administrator may resume it
+        let r = e.http.patch(format!("{}/v1/generators/{mid}", e.base)).bearer_auth(&e.token).json(&json!({"rrule": "FREQ=DAILY"})).send().await.unwrap();
+        let (code, v): (u16, Value) = (r.status().as_u16(), r.json().await.unwrap());
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("generator.origin")), "{v}");
+        let (code, v) = call(&e, Method::DELETE, &e.token, &format!("/v1/generators/{mid}"), None).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("generator.origin")), "{v}");
+        let (code, v) = e.op("gen", json!({"action": "update", "id": mid, "state": "resting"})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, g) = e.post(&format!("/v1/generators/{mid}/resume"), json!({})).await;
+        assert_eq!((code, g["state"].as_str()), (200, Some("active")), "{g}");
+        let (code, v) = e.op("gen", json!({"action": "list"})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.as_array().unwrap().iter().any(|x| x["id"] == json!(mid)), "{v}");
+        let (code, v) = e.op("gen", json!({"action": "remove", "id": mid})).await;
+        assert_eq!(code, 200, "{v}");
+
+        // tenant generators: only under a carrier the module offers for them
+        let (code, v) = e.post("/v1/generators", json!({"origin": "tenant", "carrier": "example:system", "rrule": "FREQ=HOURLY", "target": {"op": "example:tick"}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("generator.identity")), "{v}");
+        let (code, tg) = e.post("/v1/generators", json!({"origin": "tenant", "carrier": "example:routine", "rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "routine"}}})).await;
+        assert_eq!(code, 200, "{tg}");
+        let routine = e.store.account_by_login(e.tenant, "example:routine").await.unwrap();
+        assert_eq!(tg["identity"].as_str(), Some(routine.to_string().as_str()), "{tg}");
+        let tid = tg["id"].as_str().unwrap().to_string();
+        {
+            let c = e.store.client().await.unwrap();
+            c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&tid).unwrap()]).await.unwrap();
+        }
+        e.rt.tick("one").await.unwrap();
+        assert_eq!(e.notes().await.into_iter().filter(|n| n == "routine").count(), 1, "the tenant generator ran once, as its carrier");
+        let c = e.store.client().await.unwrap();
+        let author: Option<String> = c.query_one("SELECT \"author\" FROM t_example_note WHERE tenant_id=$1 AND \"title\"='routine' AND valid_to IS NULL", &[&e.tenant]).await.unwrap().get(0);
+        assert_eq!(author, Some(routine.to_string()));
+        let (code, _) = e.post(&format!("/v1/generators/{tid}/resume"), json!({})).await;
+        assert_eq!(code, 200);
+
+        // drones own no generators
+        let (code, d) = e.post("/v1/drones", json!({"name": "gen-drone", "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let dt = d["token"]["token"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::POST, &dt, "/v1/generators", Some(json!({"rrule": "FREQ=DAILY", "target": {"op": "example:tick"}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("generator.drone")), "{v}");
+    });
 }

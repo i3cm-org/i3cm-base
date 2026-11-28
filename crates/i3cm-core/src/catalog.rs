@@ -101,6 +101,9 @@ pub struct CarrierDef {
     pub name: String,
     #[serde(default)]
     pub profiles: Vec<String>,
+    /// Tenant administrators may let tenant generators run as this carrier.
+    #[serde(default, rename = "forTenantGenerators", skip_serializing_if = "std::ops::Not::not")]
+    pub for_tenant_generators: bool,
 }
 
 /// A business aspect: traversal and display rules (views).

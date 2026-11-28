@@ -205,6 +205,12 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text).delete(delete_text))
         .route("/v1/locks", post(take_lock))
         .route("/v1/drones", post(create_drone).get(drones))
+        .route("/v1/generators", post(create_generator).get(generators))
+        .route("/v1/generators/notices", get(generator_notices))
+        .route("/v1/generators/{id}", get(generator).patch(update_generator).delete(delete_generator))
+        .route("/v1/generators/{id}/resume", post(resume_generator))
+        .route("/v1/generators/{id}/templates", post(add_template))
+        .route("/v1/generators/{id}/templates/{tid}", axum::routing::put(put_template).delete(delete_template))
         .route("/v1/filters/{name}/events", get(filter_events))
         .route("/v1/locks/{id}", delete(release_lock))
         .route("/v1/locks/{id}/refresh", post(refresh_lock))
@@ -577,6 +583,58 @@ async fn create_drone(State(s): State<Store>, h: HeaderMap, Json(b): Json<DroneB
 async fn drones(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(Value::Array(s.drones(&r.ctx).await?)))
+}
+
+async fn create_generator(State(s): State<Store>, h: HeaderMap, Json(b): Json<i3cm_store::generators::NewGenerator>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.create_generator(&r.ctx, &b).await?))
+}
+
+async fn generators(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(Value::Array(s.generators(&r.ctx).await?)))
+}
+
+async fn generator_notices(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(Value::Array(s.generator_notices(&r.ctx).await?)))
+}
+
+async fn generator(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.generator(&r.ctx, id).await?))
+}
+
+async fn update_generator(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<i3cm_store::generators::GeneratorPatch>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.update_generator(&r.ctx, id, &b).await?))
+}
+
+async fn delete_generator(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.delete_generator(&r.ctx, id).await?;
+    Ok(Json(json!({"deleted": id})))
+}
+
+async fn resume_generator(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.resume_generator(&r.ctx, id).await?))
+}
+
+async fn add_template(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<Value>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.add_template(&r.ctx, id, &b).await?))
+}
+
+async fn put_template(State(s): State<Store>, h: HeaderMap, Path((id, tid)): Path<(Uuid, Uuid)>, Json(b): Json<Value>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.put_template(&r.ctx, id, tid, &b).await?))
+}
+
+async fn delete_template(State(s): State<Store>, h: HeaderMap, Path((id, tid)): Path<(Uuid, Uuid)>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.delete_template(&r.ctx, id, tid).await?;
+    Ok(Json(json!({"deleted": tid})))
 }
 
 #[derive(Deserialize, Default)]

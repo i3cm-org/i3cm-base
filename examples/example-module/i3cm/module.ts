@@ -6,8 +6,12 @@ export const profiles: ProfileDef[] = [
   { name: "writer", rights: [ { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc"], room: "root" } ] },
   { name: "roomReader", rights: [ { sign: "+", art: ["read"], types: ["example:Note"], room: "example" } ] },
 ];
-/** The module's own identity: an agent account created on activation. */
-export const carriers: CarrierDef[] = [ { name: "system", profiles: ["writer"] } ];
+/** The module's own identity (`system`) and a carrier tenant administrators may let tenant
+ * generators run as (`routine`); both are agent accounts created on activation. */
+export const carriers: CarrierDef[] = [
+  { name: "system", profiles: ["writer"] },
+  { name: "routine", profiles: ["writer"], forTenantGenerators: true },
+];
 export const operations: OperationDef[] = [
   { name: "greet" },
   { name: "addNote" },
@@ -28,6 +32,7 @@ export const operations: OperationDef[] = [
   { name: "files" },
   { name: "tooBig" },
   { name: "putFail" },
+  { name: "gen" },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {

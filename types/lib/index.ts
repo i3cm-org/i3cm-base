@@ -90,8 +90,8 @@ export type HookDef =
   | { filter: string; on: "enter" | "leave"; phase?: "after"; op: string };
 /** A scheduled run of operation `op` per tenant, RRULE (RFC 5545), in the module's own identity. */
 export interface ScheduleDef { op: string; rrule: string }
-/** A rights carrier owned by the module (an agent account created on activation). */
-export interface CarrierDef { name: string; profiles: string[] }
+/** A rights carrier owned by the module (an agent account created on activation); `forTenantGenerators` lets tenant administrators run tenant generators as it. */
+export interface CarrierDef { name: string; profiles: string[]; forTenantGenerators?: boolean }
 /** A named filter on objects of `type` (and its subtypes), referenced as `@name` (own module) or
  *  `@ns:name` in `when` and `where`. */
 export interface FilterDef { type: string; where: string }

@@ -9,6 +9,7 @@ pub mod admin;
 pub mod aspect;
 pub mod files;
 pub mod fs;
+pub mod generators;
 pub mod leases;
 pub mod context;
 pub mod drones;

@@ -326,7 +326,7 @@ export function buildCatalog(typesDir, opts = {}) {
     mod.profiles = mod.profiles.map((r) => ({ ...r, name: `${mod.name}:${r.name}`, includes: r.includes ?? [], guardian: !!r.guardian }));
     mod.aspects = mod.aspects.map((a) => ({ ...a, name: `${mod.name}:${a.name}` }));
     const q = (n) => (n.includes(":") ? n : `${mod.name}:${n}`);
-    mod.carriers = mod.carriers.map((c) => ({ name: q(c.name), profiles: (c.profiles ?? []).map(q) }));
+    mod.carriers = mod.carriers.map((c) => ({ name: q(c.name), profiles: (c.profiles ?? []).map(q), ...(c.forTenantGenerators === true ? { forTenantGenerators: true } : {}) }));
     // named filters: `{ name: { type, where } }` (or a list with `name`), qualified with the module
     const flist = Array.isArray(mod.filters) ? mod.filters : Object.entries(mod.filters ?? {}).map(([name, f]) => ({ name, ...f }));
     mod.filters = flist.map((f) => ({ name: q(f.name), type: f.type, where: f.where }));

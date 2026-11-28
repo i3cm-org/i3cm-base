@@ -1,11 +1,11 @@
-package i3cm:module@0.6.2;
+package i3cm:module@0.6.3;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
 ///
 /// 0.6.1 (kernel 0.8) is a compatible extension of 0.6.0: `get` also reports reference ends,
 /// `query` takes a filter expression with paging, `ends` is new. 0.6.2 (kernel 0.9) adds
-/// `rooms`, `content`, `text`, `upload` and `put-upload`. Components built against 0.6.0 or 0.6.1
-/// keep running unchanged.
+/// `rooms`, `content`, `text`, `upload` and `put-upload`; 0.6.3 adds `generator`. Components built
+/// against earlier 0.6 versions keep running unchanged.
 ///
 /// Errors are JSON objects `{"error_id", "description", "params", "hint"?}`; `hint`, when
 /// present, names the next step.
@@ -50,6 +50,14 @@ interface host {
     /// handle; assign it in the same order with a `content` operation (`"upload": handle`).
     /// Such uploads do not count against the open uploads of the account.
     put-upload: func(data: list<u8>) -> result<string, string>;
+    /// The generators of this module (time orders), in the open order. Request JSON:
+    /// - `{"action": "create", "rrule": "FREQ=WEEKLY;BYDAY=MO", "target": {"op": "ns:op", "params": {}}, "name"?: "..."}`:
+    ///   runs an operation of this module after the rule, as this handle's identity (a carrier of
+    ///   the module, or the user the code runs for); answers `{"id"}`;
+    /// - `{"action": "update", "id", "rrule"?, "target"?, "state"?: "active" | "resting"}`;
+    /// - `{"action": "remove", "id"}`; `{"action": "list"}` (JSON array).
+    /// Only this module changes its generators; tenant administrators may resume resting ones.
+    generator: func(request: string) -> result<string, string>;
   }
 }
 

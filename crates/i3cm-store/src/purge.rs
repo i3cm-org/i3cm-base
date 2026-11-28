@@ -161,6 +161,12 @@ impl Store {
         for r in tx.query("SELECT DISTINCT sha256 FROM content", &[]).await.map_err(db)? {
             keep.insert(r.get(0));
         }
+        // templates of generators keep the content they clone
+        for r in tx.query("SELECT DISTINCT data->'content'->>'sha256' FROM generator_template WHERE data ? 'content'", &[]).await.map_err(db)? {
+            if let Some(h) = r.get::<_, Option<String>>(0) {
+                keep.insert(h);
+            }
+        }
         for r in tx.query("SELECT DISTINCT sha256 FROM upload WHERE sha256 IS NOT NULL AND state IN ('complete','completing','consumed')", &[]).await.map_err(db)? {
             keep.insert(r.get(0));
         }

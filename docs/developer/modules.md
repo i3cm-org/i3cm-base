@@ -135,9 +135,9 @@ rooms (`"room": "example"`). Errors of kernel functions come back as the JSON er
 HTTP status (`lock.held` stays 409, `rights.denied` 404). A handle of a carrier writes with the locks
 and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.6.2`, a compatible extension of `0.6.0` and `0.6.1`: components
-built against those keep running; use `0.6.2` for `rooms`, `content`, `text`, `upload` and
-`put-upload`.
+The WIT package is `i3cm:module@0.6.3`, a compatible extension of the earlier 0.6 versions:
+components built against those keep running; use `0.6.2` or later for `rooms`, `content`, `text`,
+`upload` and `put-upload`, `0.6.3` for `generator`.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
 schedule) with its code in Rust (`wit-bindgen`).
 
@@ -190,8 +190,15 @@ export const filters: Record<string, FilterDef> = {
   reaches over a path does not count, so a bound filter may not use `%me`, `now()`, `today()` or
   paths over references (`filter.not_bindable` when the catalog is loaded; time-driven work belongs
   to a schedule). What filter hooks write is tested again, up to depth 16 (`module.depth`).
-* Schedules run per tenant in the identity of the module's first carrier, exactly once per
-  period even with several main containers (`FREQ=MINUTELY|HOURLY|DAILY|WEEKLY;INTERVAL=n`).
+* Schedules are module generators: they run per tenant in the identity of the module's first
+  carrier, exactly once per occurrence even with several main containers (rules as for
+  [generators](api.md#generators); module generators may run more often than hourly).
+* `generator` on a connection manages the module's own generators in the open order:
+  `{"action": "create", "rrule": "...", "target": {"op": "ns:op", "params": {}}, "name": "..."}`
+  (an operation of this module, running as the handle's identity: the user the code runs for, or a
+  carrier after `impersonate`), `update` (`id`, `rrule`, `target`, `state`), `remove`, `list`. Use it
+  for series a user started: each run has that user's rights at the time. A module offers a carrier
+  for tenant generators with `forTenantGenerators: true`.
 
 Build and run:
 

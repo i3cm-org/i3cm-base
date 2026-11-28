@@ -49,6 +49,13 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | unused token | lapses after 90 days | | `auth.unused_token` |
 | source check of a development tenant (`MAX_MODULES`, `MAX_FILES`, `MAX_BYTES`) | 16 modules, 400 files, 4 MiB | | `check.too_large` |
 | operator secret | at least 32 characters | | the server does not start |
+| interval of tenant and user generators (`MIN_INTERVAL_SECS`) | at most one run per hour; module generators exempt | load of the instance | `generator.too_frequent` |
+| generators per user (`MAX_PER_USER`) | 20 | | `generator.too_many` |
+| tenant and user generators per tenant (`DEFAULT_TENANT_LIMIT`, operator: `I3CM_GENERATORS_PER_TENANT`) | 500; module generators not counted | | `generator.tenant_limit` |
+| templates per generator (`MAX_TEMPLATES`) | 20 | | `generator.too_many_templates` |
+| runs kept per generator (`RUN_LOG`) | 100 | | — |
+| failures in a row before a generator rests (`FAILURES_TO_REST`) | 3 | a broken routine must not fail forever | — (state `resting`, a notice) |
+| run of a generator | like an order of module code: 10 s, depth 16 | | `module.timeout`, `module.depth` |
 
 ## Orders
 
@@ -176,6 +183,51 @@ with an administrator profile; it has no password and no interactive login. `GET
 the drone accounts with `lastContact` (last use of a token), `openLocks`, `deactivated` and the
 last `errors` (`at`, `errorId`, `description`) of requests that failed. Deactivating a drone
 (`base:Account.deactivated = true`) or deleting it releases its locks at once.
+
+### Generators
+
+A generator runs, after a recurrence rule, an operation of a module or the cloning of its
+templates, in the identity it was made for, with that identity's rights at the time of each run.
+
+* **Origin decides who changes it**, not rights: `user` (an own routine) only its user, `tenant`
+  only tenant administrators (accounts that may grant rights at the root room), `module` only its
+  module from module code (`generator` on a connection, see [modules](modules.md)). Tenant
+  administrators may also resume a resting module generator. Others do not see a generator
+  (`generator.not_found`); who sees it but may not change it gets `generator.origin`.
+* `POST /v1/generators {"rrule": "FREQ=WEEKLY;BYDAY=MO,TH;BYHOUR=7", "target": {"op": "ns:op",
+  "params": {}}, "name": "..."}` creates a user generator running as the caller. Tenant
+  administrators create tenant generators with `"origin": "tenant", "carrier": "ns:name"`: they run
+  as a carrier a module offers for it (`forTenantGenerators: true` in `module.ts`); a user cannot
+  let a generator run as a carrier (`generator.identity`), a drone account owns no generators
+  (`generator.drone`).
+* Rules (UTC): `FREQ=MINUTELY|HOURLY|DAILY|WEEKLY|MONTHLY` with `INTERVAL`, `BYDAY` (daily,
+  weekly), `BYMONTHDAY` (monthly), `BYHOUR`, `BYMINUTE`; intervals count from 1970-01-01, weeks from
+  Monday. Other parts are refused (`generator.bad_rrule`). A new or resumed generator first runs at
+  the next occurrence; missed occurrences are not made up, each occurrence runs exactly once even
+  with several main containers.
+* **Templates** (`"target": {"clone": true, "room": "<room id>"}`): `POST
+  /v1/generators/{id}/templates {"types": {"ns:Type": {attributes}}, "texts": {"ns:text": "..."},
+  "content": {"from": "<object id>"}, "links": [{"reference": "ns:Type.end", "to": "<id>"}]}`, `PUT`
+  and `DELETE /v1/generators/{id}/templates/{tid}`. A template belongs to its generator only: it is
+  no object and appears in no aspect, list, search, `grep`, FUSE view or export; required attributes
+  may be empty until a run. A run creates one object per template in the room, with the texts, the
+  same content (no copy of the file) and the links to objects outside the templates; hooks run as
+  for any order. `rules` at the generator set attributes per run: `{"due": "P3D"}` (an ISO
+  duration added to the run's date, for dates and date-times) or `{"title": "Closing {month}"}`
+  (`{date}`, `{month}`, `{year}`, `{run}`); a key `ns:Type.attr` limits a rule to one type.
+* `GET /v1/generators` lists what the caller may change or resume, `GET /v1/generators/{id}` adds
+  the templates, the last runs (`due`, `result`, `error`, `created`) and the open notice; `PATCH`
+  changes `name`, `rrule`, `target`, `rules` (never origin or identity); `DELETE` removes the
+  generator with its templates and log.
+* **Errors**: a failed run is logged; the generator keeps one notice (`GET
+  /v1/generators/notices`: own user generators, and for tenant administrators the tenant and module
+  generators), updated by later failures; after three failures in a row it rests until `POST
+  /v1/generators/{id}/resume` (rule, target and identity unchanged). A generator whose account is
+  deactivated or deleted rests at its next run: user generators without a notice, the others with
+  one for the tenant administrators.
+* The `schedules` of a module are module generators (name `schedule:<op>`, running as the module's
+  first carrier); they follow the module's catalog on every scheduler pass (new ones created,
+  removed ones deleted, changed rules taken over, a resting state kept).
 
 ## Uploads
 
