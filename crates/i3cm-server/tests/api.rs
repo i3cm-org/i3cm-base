@@ -1564,13 +1564,36 @@ async fn overlapping_orders_keep_versions_consistent() {
         s.finish(&store, &mut ctx_b, true).await.unwrap();
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), b).await.expect("B does not wait for an open order that has not touched the object").unwrap();
-    // ... then A writes the same object: it must repeat, not close B's newer version
+    // ... then A writes the same object: having written nothing yet, it takes a newer number and
+    // goes on; its value is the current one
     let mut ctx_a = ctx.clone();
-    let err = a.apply(&env.store, &mut ctx_a, &upd("from-a")).await.unwrap_err();
-    assert_eq!(err.error_id, "order.retry");
-    a.abort().await;
+    a.apply(&env.store, &mut ctx_a, &upd("from-a")).await.unwrap();
+    a.finish(&env.store, &mut ctx_a, true).await.unwrap();
     let cur = env.admin.get_object(id, None).await.unwrap();
-    assert_eq!(cur.attr("lastName"), Some(&json!("from-b")));
+    assert_eq!(cur.attr("lastName"), Some(&json!("from-a")));
+    // an order that already wrote something cannot change its number: it must repeat
+    // (a business object: writes to accounts also take the last-admin guard)
+    let mut o = Order::new();
+    o.create("x", None, json!({"t:LeaveRequest": {"days": 1, "status": "submitted"}}));
+    let other = env.admin.order(&o).await.unwrap().created["x"];
+    let upd_o: i3cm_store::Op = serde_json::from_value(json!({"op": "update", "id": other.to_string(), "types": {"t:LeaveRequest": {"status": "o"}}})).unwrap();
+    let mut a2 = env.store.begin(&ctx, &audit).await.unwrap();
+    let mut ctx_a2 = ctx.clone();
+    a2.apply(&env.store, &mut ctx_a2, &upd_o).await.unwrap();
+    let (store, ctx_b, upd_b) = (env.store.clone(), ctx.clone(), upd("from-b2"));
+    tokio::spawn(async move {
+        let mut ctx_b = ctx_b;
+        let mut s = store.begin(&ctx_b, &i3cm_store::session::Audit::default()).await.unwrap();
+        s.apply(&store, &mut ctx_b, &upd_b).await.unwrap();
+        s.finish(&store, &mut ctx_b, true).await.unwrap();
+    })
+    .await
+    .unwrap();
+    let err = a2.apply(&env.store, &mut ctx_a2, &upd("late")).await.unwrap_err();
+    assert_eq!(err.error_id, "order.retry");
+    a2.abort().await;
+    let cur = env.admin.get_object(id, None).await.unwrap();
+    assert_eq!(cur.attr("lastName"), Some(&json!("from-b2")));
     let c = env.store.client().await.unwrap();
     for t in ["t_base_person", "object_state", "object_type"] {
         let broken: i64 = c

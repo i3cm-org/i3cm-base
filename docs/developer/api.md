@@ -51,8 +51,9 @@ and rolls back. Object ids are UUIDs or the `ref` of an object created earlier i
 Each operation locks the existing objects it changes (both ends of a reference, the parts of a
 whole) before it checks anything about them, and holds them until the order ends. Orders on other
 objects never wait; an order on the same objects waits up to `LOCK_WAIT_SECS`. Reads never wait.
-If a later order changed an object first, the earlier one is refused with `order.retry` and
-nothing is written; the server repeats such an order once by itself, clients may repeat it with the
+If a later order committed an object first, an order that has written nothing yet takes a newer
+number and goes on; one that already wrote something is refused with `order.retry` and nothing is
+written; the server repeats such an order once by itself, clients may repeat it with the
 same `Idempotency-Key`. Versions therefore form a clean chain per object, and each committed
 writing transaction gets the next number of its tenant's sequence, taken right before the commit
 (gap-free, in commit order; read-only orders, refused orders and dry runs take none). Keep orders

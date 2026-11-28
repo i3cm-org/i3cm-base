@@ -170,6 +170,8 @@ impl Session {
             locked: st.locked,
         };
         let res = ex.apply(op).await;
+        // the order may have taken a newer number before its first write
+        self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
         self.state = State { local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked };
         res.map(|_| created)

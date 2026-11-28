@@ -304,6 +304,16 @@ impl Exec<'_> {
             let missing = want.iter().find(|i| !found.contains(i)).copied().unwrap_or_default();
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", missing.to_string()));
         }
+        // a later order committed one of the objects while this one waited: if this order has not
+        // written anything yet, it simply takes a newer number and goes on
+        let newest = rows.iter().map(|r| r.get::<_, i64>(1)).max().unwrap_or(0);
+        if newest > self.txn && self.locked.is_empty() && self.touched.is_empty() && self.new_objects.is_empty() && self.links.is_empty() {
+            let old = self.txn;
+            let new: i64 = self.tx.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+            self.tx.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            self.tx.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            self.txn = new;
+        }
         for r in &rows {
             let (id, version): (Uuid, i64) = (r.get(0), r.get(1));
             if version > self.txn {
