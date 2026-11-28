@@ -207,7 +207,8 @@ and queries. It translates into SQL; what does not translate is refused when the
   `due + 7 days < now()`, one quantity on a date, a date-time, `now()` or `today()`), `=`, `!=`, `<`,
   `<=`, `>`, `>=`; `x in ('a', 'b')` (one term); both sides must be of the same kind (numbers with
   numbers, dates and date-times with each other) and literals must be valid values of the attribute,
-  otherwise the filter is refused (`path.bad_filter`);
+  otherwise the filter is refused (`path.bad_filter`); a date compared with a point in time counts
+  as midnight UTC, a date-time literal needs RFC 3339 (`2026-11-28T10:00:00+01:00`);
 * `exists()`, `empty()` on attributes and reference ends; `and`, `or`, `not()` (also `not(x)`); the
   logic is two-valued: a comparison with an absent value is false, so its `not()` is true;
 * paths over reference ends with at most 3 steps, to `%me` (`applicant.team.leader = %me`) or to an

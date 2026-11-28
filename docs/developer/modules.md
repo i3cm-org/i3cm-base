@@ -163,11 +163,14 @@ export const filters: Record<string, FilterDef> = {
 * Hooks on a type react to `create`, `update`, `delete`, `content` (new content of an object) and
   `text` (a new text, only `textType` if given), on objects of the type and its subtypes, in phase
   `before` or `after` (default). Content and text hooks run on every way of writing: orders,
-  `PUT …/content`, `PUT …/texts/…`, files written through views and the tools.
+  `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
+  be a text an object of the type can carry (`text.wrong_type`). Hooks of a module not active in a
+  tenant do not run there.
 * Filter hooks (`filter`, `on: "enter" | "leave"`) run after the operations of an order, for every
   object written in it that entered or left the named filter: the state when the order first
   touched the object against its state at the end (created into the filter is `enter`, deleted out
-  of it `leave`, out and back within one order nothing). Parameters `{"phase", "on", "filter",
+  of it `leave`, also for parts deleted with their whole; out and back within one order nothing).
+  A filter of another module must be one of a module in `requires` (`filter.not_required`). Parameters `{"phase", "on", "filter",
   "type", "id"}`. Only the written objects are tested: a change of another object that a filter
   reaches over a path does not count, so a bound filter may not use `%me`, `now()`, `today()` or
   paths over references (`filter.not_bindable` when the catalog is loaded; time-driven work belongs

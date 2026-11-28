@@ -264,6 +264,27 @@ test("warns when a profile may write what its own condition depends on (self ser
   // an administering profile with a reason is silent
   const quiet = checkSelfService(buildCatalog(tmpTypes({ "modules/m/module.ts": profiles(`selfService: "leads hand over teams",`), "modules/m/t.ts": types })));
   assert.ok(!quiet.some((i) => i.params.profile === "m:lead"), JSON.stringify(quiet));
+  // a reason of blanks is no reason
+  const blank = checkSelfService(buildCatalog(tmpTypes({ "modules/m/module.ts": profiles(`selfService: "  ",`), "modules/m/t.ts": types })));
+  assert.ok(blank.some((i) => i.params.profile === "m:lead"), JSON.stringify(blank));
+});
+
+test("self service: rights of included profiles, named filters with hyphens, no write through a subtype", () => {
+  const types = `import { ns } from "../../lib";\n@ns("m") export class Doc { owner?: string; }\n@ns("m") export class Memo extends Doc { note?: string; }\n`;
+  const mod = `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];
+export const filters = { "my-docs": { type: "m:Doc", where: "owner = 'x'" } };
+export const profiles = [
+    { name: "reader", rights: [ { sign: "+", art: ["read"], types: ["m:Doc"], room: "root", when: "@my-docs" } ] },
+    { name: "editor", rights: [ { sign: "+", art: ["write"], types: ["m:Doc"], room: "root" } ] },
+    { name: "lead", includes: ["m:reader", "m:editor"], rights: [] },
+    { name: "memo", rights: [ { sign: "+", art: ["write"], types: ["m:Memo"], room: "root" } ] },
+  ];\n`;
+  const w = checkSelfService(buildCatalog(tmpTypes({ "modules/m/module.ts": mod, "modules/m/t.ts": types })));
+  // the filter is expanded despite the hyphen; lead gets write and the condition by inclusion
+  assert.ok(w.some((i) => i.severity === "warning" && i.params.profile === "m:lead" && i.params.name === "owner"), JSON.stringify(w));
+  assert.ok(w.some((i) => i.severity === "info" && i.params.profile === "m:editor"), JSON.stringify(w));
+  // write on the subtype does not write the supertype's attribute
+  assert.ok(!w.some((i) => i.params.profile === "m:memo"), JSON.stringify(w));
 });
 
 test("hooks on filters, contents and texts are accepted, malformed hooks refused", () => {

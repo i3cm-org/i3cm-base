@@ -667,7 +667,7 @@ impl Exec<'_> {
                 let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
                 let a = self.resolve(from)?;
                 let b = self.resolve(to)?;
-                let (_, pa) = self.live(a).await?;
+                let (room_a, pa) = self.live(a).await?;
                 let (room_b, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb = types_of(self.tx, tenant, b, None).await?;
@@ -681,10 +681,16 @@ impl Exec<'_> {
                 // parts live in the room of their whole: linking a part moves it (with its own
                 // parts), which needs the same rights as moving it; checked before anything is
                 // written, so a refused link leaves nothing behind even if module code goes on
-                let (room_a, _) = self.live(a).await?;
                 let relocate = def.part_of && room_a != room_b;
                 if relocate {
                     self.check_relocate(a, &pa, &pb).await?;
+                }
+                if def.name == "base:Room.parent" {
+                    let mut tree = self.ctx.rooms.clone();
+                    tree.parent.insert(a, Some(b));
+                    if tree.path(a).map(|p| p.len() > 255).unwrap_or(true) {
+                        return Err(BaseError::invalid("room.cycle", "rooms must form a tree"));
+                    }
                 }
                 let rid = Uuid::new_v4();
                 self.tx
@@ -696,9 +702,6 @@ impl Exec<'_> {
                     .map_err(db)?;
                 if def.name == "base:Room.parent" {
                     self.ctx.rooms.parent.insert(a, Some(b));
-                    if self.ctx.rooms.path(a).map(|p| p.len() > 255).unwrap_or(true) {
-                        return Err(BaseError::invalid("room.cycle", "rooms must form a tree"));
-                    }
                 }
                 if relocate {
                     self.relocate(a, room_b).await?;

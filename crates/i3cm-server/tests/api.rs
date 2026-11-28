@@ -74,6 +74,7 @@ fn test_model() -> Model {
     let mut receipt: serde_json::Value = serde_json::to_value(ty("t:Receipt", json!([at("amount", "int")]), &[]) as i3cm_core::catalog::TypeDef).unwrap();
     receipt["extends"] = json!("t:Scan");
     c.types.push(serde_json::from_value(receipt).unwrap());
+    c.types.push(ty("t:Stamp", json!([at("ink", "string")]), &["t:Scan"]));
     let rf = |name: &str, h: &str, he: &str, t: &str, te: &str| {
         serde_json::from_value(json!({"name": name, "holder": {"type": h, "end": he, "min": 0, "max": 1}, "target": {"type": t, "end": te, "min": 0, "max": null},
             "partOf": false, "ordered": false, "rightsRelevant": true})).unwrap()
@@ -83,6 +84,8 @@ fn test_model() -> Model {
     c.references.push(rf("t:LeaveRequest.applicant", "t:LeaveRequest", "applicant", "base:Person", "leaveRequests"));
     // not used by any rights path: an ordinary reference
     c.references.push(rf("t:Team.mascot", "t:Team", "mascot", "base:Person", "mascotOf"));
+    // a reference to any object, with a back end usable in `%me` terms
+    c.references.push(rf("t:Watch.on", "base:Person", "watches", "*", "watchers"));
     c.modules.push(
         serde_json::from_value(json!({
             "name": "t", "requires": ["base"], "rooms": ["tsub"], "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\n"},
@@ -118,6 +121,7 @@ fn test_model() -> Model {
                 {"name": "t:special-mover", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["t:SpecialLeave"], "room": "root"}]},
                 {"name": "t:read-special", "rights": [{"sign": "+", "art": ["read"], "types": ["t:SpecialLeave"], "room": "root"}]},
                 {"name": "t:read-receipt", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Receipt"], "room": "root"}]},
+                {"name": "t:read-stamp", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Stamp", "t:Scan"], "room": "root"}]},
                 {"name": "t:attach-sub", "rights": [{"sign": "+", "art": ["create", "write", "read"], "types": ["sample:MailAttachment"], "room": "tsub"},
                     {"sign": "+", "art": ["read", "write"], "types": ["sample:MailAttachment"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
@@ -1988,6 +1992,26 @@ async fn query_content_guard_part_link_before_write_and_time_literals() {
     assert_eq!(q(ctx.clone(), "_content.exists()").await, 0);
     assert_eq!(q(ctx.clone(), "_content.size > 0").await, 0);
     assert_eq!(q(ctx.clone(), "amount = 3").await, 1, "the readable part still filters");
+    // content carried by a required host: readable there, so it counts
+    let mut o = Order::new();
+    o.create("s", None, json!({"t:Scan": {"label": "s"}, "t:Stamp": {"ink": "red"}}));
+    o.content("s", b"%PDF-2", "application/pdf", Some("s.pdf"));
+    env.admin.order(&o).await.unwrap();
+    let (st, _) = env.person("stamp-reader", &[]).await;
+    env.admin.assign("t:read-stamp", st).await.unwrap();
+    let sctx = env.store.ctx(env.init.tenant, st).await.unwrap();
+    assert_eq!(env.store.query_in(&c, &sctx, "t:Stamp", "_content.exists()", None, 50, "en").await.unwrap().0.len(), 1, "content of the required host");
+    // a `%me` term over a reference to any object: guarded by the entry type itself
+    assert_eq!(q(ctx.clone(), "watchers = %me").await, 0);
+    assert_eq!(q(admin_ctx.clone(), "watchers = %me").await, 0, "a right on any type guards nothing more");
+    // PUT content refused for want of write: no bytes stored
+    let (_, cu) = env.person("no-writer", &[]).await;
+    let bytes = b"never stored 0.9.0-c".to_vec();
+    assert!(cu.put_content(r.created["r"], bytes.clone(), "text/plain", None).await.is_err());
+    let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    assert!(!env.store.files().unwrap().blob_path(&sha).exists(), "refused content leaves no blob");
+    let n: i64 = c.query_one("SELECT count(*) FROM blob WHERE sha256=$1", &[&sha]).await.unwrap().get(0);
+    assert_eq!(n, 0);
     // a part link refused for want of move rights leaves no row behind, even if the order goes on
     let sub = env.rooms["tsub"];
     let mut o = Order::new();

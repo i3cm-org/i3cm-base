@@ -755,11 +755,24 @@ impl Store {
         Ok((t, ctx.rooms.path(room)?, 0))
     }
 
+    /// The object exists and the caller may write its type part picked by `pick`; else the
+    /// answer a caller without rights gets.
+    async fn may_write_part<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pick: impl Fn(&str) -> bool) -> Result<()> {
+        let (t, path, _) = self.type_with(c, ctx, id, pick).await?;
+        if !self.may_obj(c, ctx, Art::Write, &t, &path, id).await? {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("type", t));
+        }
+        Ok(())
+    }
+
     /// Store binary content (new version).
     pub async fn put_content(&self, ctx: &Ctx, id: Uuid, data: &[u8], media_type: &str, filename: Option<&str>) -> Result<i64> {
-        // an order like any other write: rights checked there, hooks of module code run
+        // an order like any other write: rights checked there, hooks of module code run; the
+        // rights are checked once before, so neither bytes are stored nor hooks asked for a
+        // caller who may not write
         let sha = {
             let c = self.client().await?;
+            self.may_write_part(&**c, ctx, id, |t| self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false)).await?;
             self.store_bytes(&**c, data).await?
         };
         let op = Op::SetContent { id: id.to_string(), sha256: sha, media_type: media_type.to_string(), size: data.len() as i64, filename: filename.map(Into::into) };
@@ -795,7 +808,12 @@ impl Store {
     }
 
     pub async fn put_text(&self, ctx: &Ctx, id: Uuid, text_type: &str, content: &str) -> Result<i64> {
-        self.model.text_type(text_type).ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type))?;
+        let def = self.model.text_type(text_type).ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type))?;
+        let owner = def.owner.clone();
+        {
+            let c = self.client().await?;
+            self.may_write_part(&**c, ctx, id, |t| t == owner).await?;
+        }
         let op = Op::SetText { id: id.to_string(), text_type: text_type.to_string(), content: content.to_string() };
         let mut c = ctx.clone();
         Ok(self.execute(&mut c, &Order { dry_run: false, ops: vec![op] }).await?.txn)

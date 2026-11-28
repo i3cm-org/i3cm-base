@@ -15,7 +15,7 @@ use i3cm_store::order::{Op, Order, OrderResult};
 use i3cm_store::session::{Audit, Session};
 use i3cm_store::Store;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -66,7 +66,7 @@ struct Shared {
     rooms: std::sync::Mutex<Option<i3cm_store::context::RoomTree>>,
     /// Bound filters an object written in this order belonged to when the order first touched
     /// it (empty for objects created in it), later the state last reported to filter hooks.
-    trans: std::sync::Mutex<HashMap<Uuid, BTreeSet<usize>>>,
+    trans: std::sync::Mutex<BTreeMap<Uuid, BTreeSet<usize>>>,
 }
 
 impl Shared {
@@ -250,7 +250,7 @@ fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
         session: Mutex::new(Some(session)),
         deadline_tick: now + ORDER_TIMEOUT.as_millis() as u64 / TICK_MS,
         rooms: std::sync::Mutex::new(None),
-        trans: std::sync::Mutex::new(HashMap::new()),
+        trans: std::sync::Mutex::new(BTreeMap::new()),
     })
 }
 
@@ -310,18 +310,17 @@ type HookEvent = (&'static str, Vec<String>, Option<Uuid>, Option<String>);
 
 /// Which (event, types) an operation touches, for hooks.
 async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookEvent>> {
-    let id_types = |id: &str| -> IResult<Uuid> { Uuid::parse_str(id).map_err(|_| BaseError::invalid("order.unknown_ref", "neither a UUID nor a local reference").with("id", id)) };
     let types_of = |uid: Uuid| async move {
         let g = shared.session.lock().await;
         let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
         shared.store.types_in(s.client(), ctx.tenant, uid).await
     };
-    // contents and texts of objects created earlier in the order count as well
+    // objects created earlier in the order count as well
     let resolve = |id: String| async move { shared.session.lock().await.as_ref().and_then(|s| s.resolve_id(&id)) };
     Ok(match op {
         Op::Create { types, .. } => Some(("create", types.keys().cloned().collect(), None, None)),
         Op::Update { id, .. } | Op::Delete { id } => {
-            let Ok(uid) = id_types(id) else { return Ok(None) };
+            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
             Some((if matches!(op, Op::Delete { .. }) { "delete" } else { "update" }, types_of(uid).await?, Some(uid), None))
         }
         Op::Content { id, .. } | Op::SetContent { id, .. } => {
@@ -336,9 +335,10 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
     })
 }
 
-fn hooks_for<'a>(model: &'a Model, on: &str, phase: &str, types: &[String], text_type: Option<&str>) -> Vec<(&'a str, &'a HookDef)> {
+fn hooks_for<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, phase: &str, types: &[String], text_type: Option<&str>) -> Vec<(&'a str, &'a HookDef)> {
     let mut out = vec![];
-    for m in &model.catalog.modules {
+    // modules not active in the tenant run no hooks there
+    for m in model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)) {
         for h in &m.hooks {
             if h.filter.is_some() || h.on != on || h.phase != phase {
                 continue;
@@ -372,12 +372,20 @@ fn target_of(op: &Op) -> Option<&str> {
     }
 }
 
+/// A bound filter counts in a tenant if its module is active there and so is a module hooked on it.
+fn bound_active(b: &Bound, inactive: &BTreeSet<String>) -> bool {
+    !inactive.contains(Model::module_of(&b.name)) && !inactive.contains(Model::module_of(&b.type_name)) && b.hooks.iter().any(|(m, _)| !inactive.contains(m))
+}
+
 /// The bound filters object `id` belongs to now, as the open transaction sees it.
 async fn membership(rt: &Inner, shared: &Shared, ctx: &Ctx, id: Uuid) -> IResult<BTreeSet<usize>> {
     let g = shared.session.lock().await;
     let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
     let mut out = BTreeSet::new();
     for (i, b) in rt.bound.iter().enumerate() {
+        if !bound_active(b, &ctx.inactive) {
+            continue;
+        }
         if shared.store.object_matches(s.client(), ctx, &b.type_name, &b.filter, id).await? {
             out.insert(i);
         }
@@ -393,11 +401,23 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
     }
     let Some(id) = target_of(op) else { return Ok(()) };
     let Some(uid) = shared.session.lock().await.as_ref().and_then(|s| s.resolve_id(id)) else { return Ok(()) };
-    if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&uid) {
+    if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&uid) && !matches!(op, Op::Delete { .. }) {
         return Ok(());
     }
-    let m = membership(rt, shared, ctx, uid).await?;
-    shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(uid).or_insert(m);
+    let mut ids = vec![uid];
+    if matches!(op, Op::Delete { .. }) {
+        // deleting a whole deletes its parts: they may leave filters as well
+        let g = shared.session.lock().await;
+        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        ids.extend(shared.store.parts_deep(s.client(), ctx.tenant, uid).await?);
+    }
+    for id in ids {
+        if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id) {
+            continue;
+        }
+        let m = membership(rt, shared, ctx, id).await?;
+        shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_insert(m);
+    }
     Ok(())
 }
 
@@ -416,17 +436,33 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
             if now == before {
                 continue;
             }
-            shared.trans.lock().unwrap_or_else(|e| e.into_inner()).insert(id, now.clone());
-            for (on, set) in [("enter", now.difference(&before).copied().collect::<Vec<_>>()), ("leave", before.difference(&now).copied().collect::<Vec<_>>())] {
-                for i in set {
-                    let b = &rt.bound[i];
-                    let run: Vec<&(String, HookDef)> = b.hooks.iter().filter(|(m, h)| h.on == on && !ctx.inactive.contains(m)).collect();
-                    for (module, h) in run {
-                        fired = true;
-                        let params = json!({ "phase": "after", "on": on, "filter": b.name, "type": b.type_name, "id": id });
-                        hook_frame(rt, shared, ctx, module, &h.op, round, true, params).await?;
-                        shared.rooms_in(ctx);
+            let steps: Vec<(&str, usize)> = now.difference(&before).map(|i| ("enter", *i)).chain(before.difference(&now).map(|i| ("leave", *i))).collect();
+            let mut ran = false;
+            for (on, i) in steps {
+                // a hook run for this object may have changed it: report only what still holds
+                if ran {
+                    let cur = membership(rt, shared, ctx, id).await?;
+                    if cur.contains(&i) != (on == "enter") {
+                        continue;
                     }
+                }
+                {
+                    let mut t = shared.trans.lock().unwrap_or_else(|e| e.into_inner());
+                    let e = t.entry(id).or_default();
+                    if on == "enter" {
+                        e.insert(i);
+                    } else {
+                        e.remove(&i);
+                    }
+                }
+                let b = &rt.bound[i];
+                let run: Vec<&(String, HookDef)> = b.hooks.iter().filter(|(m, h)| h.on == on && !ctx.inactive.contains(m)).collect();
+                for (module, h) in run {
+                    fired = true;
+                    ran = true;
+                    let params = json!({ "phase": "after", "on": on, "filter": b.name, "type": b.type_name, "id": id });
+                    hook_frame(rt, shared, ctx, module, &h.op, round, true, params).await?;
+                    shared.rooms_in(ctx);
                 }
             }
         }
@@ -445,7 +481,7 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     let ev = hook_event(shared, ctx, op).await?;
     let op_json = serde_json::to_value(op).unwrap_or(Value::Null);
     if let Some((on, types, id, tt)) = &ev {
-        for (module, h) in hooks_for(&rt.model, on, "before", types, tt.as_deref()) {
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
             let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "op": op_json });
             hook_frame(rt, shared, ctx, module, &h.op, depth, false, params).await?;
         }
@@ -464,7 +500,7 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     }
     if let Some((on, types, id, tt)) = &ev {
         let id = id.or(created);
-        for (module, h) in hooks_for(&rt.model, on, "after", types, tt.as_deref()) {
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "after", types, tt.as_deref()) {
             let params = json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "textType": tt, "op": op_json });
             hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
             shared.rooms_in(ctx);

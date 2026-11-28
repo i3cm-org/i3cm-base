@@ -412,8 +412,18 @@ export function checkSelfService(catalog) {
     ends.set(`${r.holder.type}#${r.holder.end}`, { owner: r.holder.type, next: r.target.type });
     if (r.target.end) ends.set(`${r.target.type}#${r.target.end}`, { owner: r.target.type, next: r.holder.type });
   }
+  // t, its supertypes and the hosts it requires where carrying them is guaranteed
+  const pathTypes = (t) => {
+    const out = ancestors(t);
+    for (let i = 0; i < out.length; i++) {
+      const d = types.get(out[i]);
+      if (d && (d.requires.mode === "all" || d.requires.types.length === 1))
+        for (const h of d.requires.types) for (const a of ancestors(h)) if (!out.includes(a)) out.push(a);
+    }
+    return out;
+  };
   const lookup = (t, n) => {
-    for (const a of ancestors(t)) {
+    for (const a of pathTypes(t)) {
       const def = types.get(a);
       if (def.attributes.some((x) => x.name === n)) return { owner: a, next: null };
       const e = ends.get(`${a}#${n}`);
@@ -426,12 +436,13 @@ export function checkSelfService(catalog) {
   const deps = (mod, t, src, depth = 0) => {
     const out = [];
     const text = src.replace(/'(?:[^'\\]|\\.)*'/g, "''");
-    for (const m of text.matchAll(/@([\w]+(?::[\w]+)?)/g)) {
+    for (const m of text.matchAll(/@([A-Za-z_][\w-]*(?::[A-Za-z_][\w-]*)?)/g)) {
       const name = m[1].includes(":") ? m[1] : `${mod.name}:${m[1]}`;
-      const f = catalog.modules.flatMap((x) => x.filters ?? []).find((x) => x.name === name);
-      if (f && depth < 3) out.push(...deps(mod, f.type, f.where, depth + 1));
+      const fm = catalog.modules.find((x) => (x.filters ?? []).some((f) => f.name === name));
+      const f = fm?.filters.find((x) => x.name === name);
+      if (f && depth < 3) out.push(...deps(fm, f.type, f.where, depth + 1));
     }
-    for (const m of text.replace(/@[\w:]+/g, "").matchAll(/(?<![%\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)/g)) {
+    for (const m of text.replace(/@[\w:-]+/g, "").matchAll(/(?<![%\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)/g)) {
       let cur = t;
       for (const seg of m[1].split(".")) {
         if (words.has(seg) || seg.startsWith("_")) break;
@@ -444,8 +455,17 @@ export function checkSelfService(catalog) {
     }
     return out;
   };
-  const writes = (profile, owner) => profile.rights.some((r) => r.sign === "+" && r.art.includes("write")
-    && r.types.some((x) => x === "*" || x === owner || ancestors(x).includes(owner)));
+  // a profile with the profiles it includes, transitively
+  const profiles = new Map(catalog.modules.flatMap((m) => m.profiles).map((p) => [p.name, p]));
+  const closure = (p) => {
+    const out = [p];
+    for (let i = 0; i < out.length; i++)
+      for (const n of out[i].includes ?? []) { const q = profiles.get(n); if (q && !out.includes(q)) out.push(q); }
+    return out;
+  };
+  // write on a type writes its own part; a right on a subtype does not write the supertype part
+  const writes = (profile, owner) => closure(profile).some((p) => p.rights.some((r) => r.sign === "+" && r.art.includes("write")
+    && r.types.some((x) => x === "*" || x === owner)));
   for (const mod of catalog.modules) {
     for (const holder of mod.profiles) {
       for (const right of holder.rights) {
@@ -454,8 +474,9 @@ export function checkSelfService(catalog) {
           if (t === "*") continue;
           for (const [owner, name] of deps(mod, t, right.when)) {
             for (const writer of mod.profiles) {
-              if (writer.selfService || !writes(writer, owner)) continue;
-              const same = writer.name === holder.name;
+              if (writer.selfService?.trim() || !writes(writer, owner)) continue;
+              // the same profile, or one that includes the profile holding the condition
+              const same = closure(writer).includes(holder);
               issues.push({ severity: same ? "warning" : "info", source: "typecat", error_id: "rights.self_service",
                 description: same
                   ? `profile ${writer.name} may write ${owner}.${name}, which its own condition depends on: holders can admit themselves`

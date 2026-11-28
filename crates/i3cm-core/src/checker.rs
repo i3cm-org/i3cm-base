@@ -234,6 +234,13 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 .named_filter(n, module)
                 .ok_or_else(|| err("filter.unknown", "unknown named filter").with("module", module).with("filter", name.clone()))?;
             let ns = def.name.split(':').next().unwrap_or(module);
+            let required = m.catalog.modules.iter().find(|x| x.name == module).map(|x| x.requires.iter().any(|r| r == ns)).unwrap_or(false);
+            if ns != module && !required {
+                return Err(err("filter.not_required", "a hook binds a filter of a module its module does not require")
+                    .hint("add the module to `requires` of the module")
+                    .with("module", module)
+                    .with("filter", def.name.clone()));
+            }
             let f = crate::paths::filter_in(m, &def.type_name, &def.filter, crate::paths::Origin::Catalog, ns, &BTreeSet::new())?;
             if let Some(why) = f.not_bindable() {
                 return Err(err("filter.not_bindable", "a filter of a hook may not use %me, now(), today() or paths over references")
@@ -249,8 +256,15 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
             }
             match (&h.text_type, h.on.as_str()) {
                 (Some(tt), "text") => {
-                    if m.text_type(tt).is_none() {
+                    let Some(def) = m.text_type(tt) else {
                         return Err(err("text.unknown_type", "a hook names an unknown text type").with("module", module).with("textType", tt.clone()));
+                    };
+                    // the text must be one an object of the hook's type can carry
+                    let t = h.type_name.as_str();
+                    let o = def.owner.as_str();
+                    let fits = m.is_a(t, o) || m.is_a(o, t) || m.path_types(t).iter().any(|d| d.name == o) || m.attachable_types(t).iter().any(|d| d.name == o);
+                    if !fits {
+                        return Err(err("text.wrong_type", "a hook names a text type its type cannot carry").with("module", module).with("type", t).with("textType", tt.clone()));
                     }
                 }
                 (Some(_), _) => return Err(bad("textType belongs to hooks on text")),

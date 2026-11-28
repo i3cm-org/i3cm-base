@@ -104,8 +104,12 @@ struct Env {
 
 impl Env {
     async fn new() -> Env {
-        let (model, dir) = example();
-        let store = Store::connect(&db_url(), i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap();
+        Env::with_catalog(&example().0, &db_url()).await
+    }
+
+    async fn with_catalog(model: &Path, url: &str) -> Env {
+        let (_, dir) = example();
+        let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap();
         let rt = i3cm_server::runtime(&store, dir).unwrap();
         let init = store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt.clone()), "127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -832,6 +836,14 @@ fn filter_hooks_fire_on_enter_and_leave_and_content_hooks_on_every_write_path() 
         assert_eq!(code, 200, "{v}");
         let notes = e.notes().await;
         assert_eq!((count(&notes, "enter", &born), count(&notes, "leave", &born)), (1, 0), "{notes:?}");
+        // created inside the filter and deleted in the same order: neither enter nor leave
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "brief", "status": "done"}}},
+            {"op": "delete", "id": "n"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let brief = v["created"]["n"].as_str().unwrap().to_string();
+        let notes = e.notes().await;
+        assert_eq!((count(&notes, "enter", &brief), count(&notes, "leave", &brief)), (0, 0), "{notes:?}");
         // deleting an object inside the filter: leave
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": born}]})).await;
         assert_eq!(code, 200, "{v}");
@@ -864,9 +876,51 @@ fn filter_hooks_fire_on_enter_and_leave_and_content_hooks_on_every_write_path() 
     });
 }
 
+/// Hooks of a module not active in the tenant do not run there; parts deleted with their whole
+/// leave the filters they were in.
+#[test]
+fn hooks_of_inactive_modules_stay_silent_and_parts_deleted_with_their_whole_leave() {
+    rt().block_on(async {
+        let (model, _) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        for r in cat["references"].as_array_mut().unwrap() {
+            if r["name"] == "example:Note.parent" {
+                r["partOf"] = json!(true);
+            }
+        }
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "base:Person", "on": "create", "phase": "after", "op": "onEnter"}));
+        let p = model.with_file_name("catalog-inactive-parts.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        let e = Env::with_catalog(&p, &db_named("inactive_parts")).await;
+        let person = json!({"ops": [{"op": "create", "ref": "p", "types": {"base:Person": {"firstName": "A", "lastName": "B"}}}]});
+        // not active: the hook on a shared type does not run (it would fail writing its note)
+        let (code, v) = e.post("/v1/orders", person.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", person).await;
+        assert_eq!(code, 200, "{v}");
+        let pid = v["created"]["p"].as_str().unwrap().to_string();
+        let notes = e.notes().await;
+        assert!(notes.contains(&format!("enter {pid}")), "active: the hook runs {notes:?}");
+        // a part inside the filter, deleted with its whole: leave
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "w", "types": {"example:Note": {"title": "whole", "status": "open"}}},
+            {"op": "create", "ref": "c", "types": {"example:Note": {"title": "part", "status": "done"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "w"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (w, c) = (v["created"]["w"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        assert!(e.notes().await.contains(&format!("enter {c}")));
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": w}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&format!("leave {c}")), "the part left with its whole: {notes:?}");
+    });
+}
+
 #[test]
 fn hooks_refuse_filters_with_me_time_or_paths_at_load() {
-    for (tag, wher) in [("now", "due < now()"), ("path", "parent.status = 'done'")] {
+    for (tag, wher) in [("now", "due < now()"), ("path", "parent.status = 'done'"), ("me", "parent = %me")] {
         let p = example_catalog_variant(&format!("unbindable-{tag}"), |ex| {
             ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": wher }]);
         });
@@ -878,4 +932,24 @@ fn hooks_refuse_filters_with_me_time_or_paths_at_load() {
         ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": "status = 'done'" }, { "name": "example:late", "type": "example:Note", "where": "due < now()" }]);
     });
     assert!(i3cm_server::load_catalog(&p).is_ok());
+    // a hook on a text its type cannot carry, a filter of a module not required
+    let p = example_catalog_variant("hook-wrong-text", |ex| {
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "text", "phase": "after", "textType": "example:summary", "op": "onSummary"}));
+    });
+    let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("text.wrong_type"), "{e}");
+    let (model, _) = example();
+    let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+    for m in cat["modules"].as_array_mut().unwrap() {
+        if m["name"] == "fibu" {
+            m["filters"] = json!([{ "name": "fibu:named", "type": "base:Person", "where": "lastName = 'x'" }]);
+        }
+        if m["name"] == "example" {
+            m["hooks"].as_array_mut().unwrap().push(json!({"filter": "@fibu:named", "on": "enter", "phase": "after", "op": "onEnter"}));
+        }
+    }
+    let p = model.with_file_name("catalog-hook-foreign-filter.json");
+    std::fs::write(&p, cat.to_string()).unwrap();
+    let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("filter.not_required"), "{e}");
 }

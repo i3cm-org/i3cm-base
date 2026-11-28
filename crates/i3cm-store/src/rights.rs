@@ -170,6 +170,29 @@ impl Store {
 }
 
 impl Store {
+    /// The live parts of `whole`, transitively (what deleting it deletes as well).
+    pub async fn parts_deep<C: GenericClient>(&self, c: &C, tenant: Uuid, whole: Uuid) -> Result<Vec<Uuid>> {
+        let mut out: Vec<Uuid> = vec![];
+        let mut todo = vec![whole];
+        while let Some(w) = todo.pop() {
+            for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
+                let sql = format!(
+                    "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL",
+                    ref_table(r)
+                );
+                for row in c.query(&sql, &[&tenant, &w]).await.map_err(db)? {
+                    let p: Uuid = row.get(0);
+                    if p != whole && !out.contains(&p) && out.len() < 10_000 {
+                        out.push(p);
+                        todo.push(p);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Does object `id` match filter `f` on entry type `t`, in the state the transaction of `c`
     /// sees (false when the object lacks the type or is deleted)? For bindable filters (hooks,
     /// events): no caller, time or paths involved.
@@ -335,25 +358,30 @@ impl Store {
         Ok(c)
     }
 
-    /// Condition that the caller may read the type part carrying the content of the entry object,
-    /// for free queries when that part is not the entry type itself (else none).
+    /// Condition that the caller may read a type part that can carry the content of the entry
+    /// object (supertypes, required hosts, attachable types of active modules), for free queries
+    /// when the entry type itself carries none (else none).
     fn content_guard(&self, q: &mut FilterSql, params: &mut Vec<Param>) -> Result<Option<String>> {
         if !q.guard {
             return Ok(None);
         }
-        let has = |d: &i3cm_core::catalog::TypeDef| d.content.is_some();
-        let owner = self
-            .model
-            .ancestors(q.t)
-            .into_iter()
-            .find(|d| has(d))
-            .or_else(|| self.model.attachable_types(q.t).into_iter().find(|d| has(d)))
-            .map(|d| d.name.clone());
-        match owner {
-            Some(o) if o == q.t => Ok(None),
-            Some(o) => Ok(Some(self.readable_part(q, &o, params)?)),
-            None => Ok(Some("false".into())),
+        let mut owners: Vec<String> = vec![];
+        for d in self.model.path_types(q.t).into_iter().chain(self.model.attachable_types(q.t)) {
+            if d.content.is_some() && !q.ctx.inactive.contains(i3cm_core::Model::module_of(&d.name)) && !owners.contains(&d.name) {
+                owners.push(d.name.clone());
+            }
         }
+        if owners.iter().any(|o| o == q.t) {
+            return Ok(None);
+        }
+        if owners.is_empty() {
+            return Ok(Some("false".into()));
+        }
+        let mut parts = vec![];
+        for o in owners {
+            parts.push(self.readable_part(q, &o, params)?);
+        }
+        Ok(Some(format!("({})", parts.join(" OR "))))
     }
 
     /// An attribute of the entry object (own, inherited, host or attached), guarded if asked.
@@ -379,7 +407,7 @@ impl Store {
                     (true, Some(s0)) => {
                         let owner = self.model.ref_def(&s0.reference).map(|d| if s0.from_holder { d.holder.type_name.clone() } else { d.target.type_name.clone() });
                         match owner {
-                            Some(o) if o != q.t => format!("{} AND ", self.readable_part(q, &o, params)?),
+                            Some(o) if o != q.t && o != i3cm_core::catalog::ANY => format!("{} AND ", self.readable_part(q, &o, params)?),
                             _ => String::new(),
                         }
                     }
