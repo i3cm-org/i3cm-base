@@ -780,9 +780,14 @@ impl Store {
             self.stage_bytes(&**c, data).await?
         };
         let (sha, staged) = sha;
-        let op = Op::SetContent { id: id.to_string(), sha256: sha, media_type: media_type.to_string(), size: data.len() as i64, filename: filename.map(Into::into), staged };
+        let op = Op::SetContent { id: id.to_string(), sha256: sha, media_type: media_type.to_string(), size: data.len() as i64, filename: filename.map(Into::into), staged: staged.clone() };
         let mut c = ctx.clone();
-        Ok(self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await?.txn)
+        let res = self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await;
+        if res.is_err()
+            && let (Some(st), Some(fs)) = (staged, self.files_opt()) {
+                fs.remove_staging(&st);
+            }
+        Ok(res?.txn)
     }
 
     /// Content of an object with where its bytes are (file store or database), for streaming.

@@ -157,9 +157,12 @@ fn denied(art: Art, t: &str) -> BaseError {
 impl Store {
     /// Execute an order in one transaction; with a module runtime loaded, its hooks run as well.
     pub async fn execute(&self, ctx: &mut Ctx, order: &Order) -> Result<OrderResult> {
-        ctx.order.locks = order.locks.clone();
-        ctx.order.release = order.release;
-        ctx.order.expect = order.expect.iter().filter_map(|(k, v)| Uuid::parse_str(k).ok().map(|u| (u, *v))).collect();
+        // what the order brings; a caller (single-object request) may have set it in the context
+        if !order.locks.is_empty() {
+            ctx.order.locks = order.locks.clone();
+            ctx.order.release = order.release;
+        }
+        ctx.order.expect.extend(order.expect.iter().filter_map(|(k, v)| Uuid::parse_str(k).ok().map(|u| (u, *v))));
         match self.order_runner() {
             Some(r) => r.run(self, ctx, order).await,
             None => self.execute_plain(ctx, order).await,
@@ -175,6 +178,7 @@ impl Store {
         let mut sess = self.begin(ctx, &crate::session::Audit::default()).await?;
         for (i, op) in order.ops.iter().enumerate() {
             if let Err(e) = sess.apply(self, ctx, op).await {
+                sess.discard_staged(self);
                 sess.abort().await;
                 ctx.rooms = rooms_before;
                 return Err(e.with("op_index", i));
@@ -295,6 +299,11 @@ impl Exec<'_> {
             .query("SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &want])
             .await
             .map_err(db)?;
+        if rows.len() < want.len() {
+            let found: BTreeSet<Uuid> = rows.iter().map(|r| r.get(0)).collect();
+            let missing = want.iter().find(|i| !found.contains(i)).copied().unwrap_or_default();
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", missing.to_string()));
+        }
         for r in &rows {
             let (id, version): (Uuid, i64) = (r.get(0), r.get(1));
             if version > self.txn {

@@ -63,7 +63,9 @@ short: an operation holds what it locked until its order ends.
 Every object carries its version: `_version` in `GET /v1/objects/{id}` (also the `ETag` header)
 and in the front matter of its index. A writer that read an object can make the write depend on
 that version: `"expectVersions": {"<id>": <version>}` in an order, or `If-Match: "<version>"` on the
-single-object shortcuts (`PATCH`, `DELETE`, types, `move`). If the object changed meanwhile, the
+single-object shortcuts (`PATCH`, `DELETE`, types, `move`, `PUT …/content`, `PUT`/`DELETE …/texts/…`;
+`*` asks for nothing, anything else that is not one version is refused with
+`precondition.bad_if_match`). If the object changed meanwhile, the
 whole order is refused with 409 `version.changed` (`params.id`, `expected`, `current`): read it
 again and decide. Without an expected version the last writer wins. The version after a write is
 the order's `txn`.
@@ -82,7 +84,7 @@ while any is held). A lock takes all objects or none and covers their parts; wit
 up to `limit` objects of a named filter that the caller may lock and nobody else holds. Locking
 needs write on the object, or create or write on a type that can be attached to it. The answer
 names the lock (`lock`), the objects and when it expires. Orders present the locks they hold with
-`"locks": ["lk_…"]` (module operations: header `I3cm-Lock: lk_…`); `"release": true` (header
+`"locks": ["lk_…"]` (module operations and single-object requests: header `I3cm-Lock: lk_…`); `"release": true` (header
 `I3cm-Lock-Release: true`) releases them when the order commits. Every writer that does not
 present the lock, its holder included, is refused with 409 `lock.held` (`params.holder`,
 `expires`). `POST /v1/locks/{id}/refresh {"ttl": …}` extends a lock, `DELETE /v1/locks/{id}`

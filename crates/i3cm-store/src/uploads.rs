@@ -68,6 +68,11 @@ impl Store {
         Ok(self)
     }
 
+    /// The file store, if the server has one.
+    pub fn files_opt(&self) -> Option<&FileStore> {
+        self.files.as_deref()
+    }
+
     pub fn files(&self) -> Result<&FileStore> {
         self.files.as_deref().ok_or_else(|| {
             BaseError::new(ErrorKind::Internal, "upload.no_store", "this server runs without a data directory; operator: set I3CM_DATA_DIR")

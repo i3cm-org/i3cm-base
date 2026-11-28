@@ -249,9 +249,26 @@ async fn catalog(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     Ok(Json(serde_json::to_value(&s.model.catalog).unwrap_or_default()))
 }
 
-/// The version a client expects (`If-Match: "<version>"`).
-fn if_match(h: &HeaderMap) -> Option<i64> {
-    h.get(header::IF_MATCH)?.to_str().ok()?.trim().trim_start_matches("W/").trim_matches('"').parse().ok()
+/// The version a client expects (`If-Match: "<version>"`); `*` asks for nothing beyond existence.
+/// Anything else (several tags, not a version) is refused instead of being ignored.
+fn if_match(h: &HeaderMap) -> Result<Option<i64>, BaseError> {
+    let Some(v) = h.get(header::IF_MATCH) else { return Ok(None) };
+    let bad = || BaseError::invalid("precondition.bad_if_match", "If-Match names one version as given in ETag").hint("send If-Match: \"<_version>\"");
+    let v = v.to_str().map_err(|_| bad())?.trim();
+    if v == "*" {
+        return Ok(None);
+    }
+    v.trim_start_matches("W/").trim_matches('"').parse().map(Some).map_err(|_| bad())
+}
+
+/// The context of a direct write to one object: presented locks and the expected version.
+fn write_ctx(h: &HeaderMap, ctx: &Ctx, id: Uuid) -> Result<Ctx, BaseError> {
+    let mut c = ctx.clone();
+    presented_locks(h, &mut c);
+    if let Some(v) = if_match(h)? {
+        c.order.expect.insert(id, v);
+    }
+    Ok(c)
 }
 
 /// Locks presented with a request (`I3cm-Lock: <id>[, <id>…]`, `I3cm-Lock-Release: true`).
@@ -285,7 +302,7 @@ async fn exec_retry(s: &Store, rt: Option<&i3cm_wasm::Runtime>, ctx: &Ctx, order
 async fn run(s: &Store, h: &HeaderMap, mut order: Order) -> R<Json<Value>> {
     let r = auth(s, h).await?;
     // a single-object shortcut: `If-Match` names the version the client read
-    if let (Some(v), Some(id)) = (if_match(h), order.ops.first().and_then(|op| match op {
+    if let (Some(v), Some(id)) = (if_match(h)?, order.ops.first().and_then(|op| match op {
         Op::Update { id, .. } | Op::Delete { id } | Op::Attach { id, .. } | Op::Detach { id, .. } | Op::Move { id, .. } => Some(id.clone()),
         _ => None,
     })) {
@@ -454,7 +471,7 @@ async fn put_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>,
     let r = auth(&s, &h).await?;
     let media = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
     let filename = h.get("x-filename").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-    let txn = s.put_content(&r.ctx, id, &body, &media, filename.as_deref()).await?;
+    let txn = s.put_content(&write_ctx(&h, &r.ctx, id)?, id, &body, &media, filename.as_deref()).await?;
     let warning = json!({"warning": "content.inline_deprecated", "description": "writing content directly is deprecated; upload the file with POST /v1/uploads and assign it with an order (`content` with `upload`)"});
     let mut resp = Json(json!({"txn": txn, "warnings": [warning]})).into_response();
     resp.headers_mut().insert("deprecation", axum::http::HeaderValue::from_static("true"));
@@ -469,13 +486,13 @@ async fn get_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uu
 
 async fn put_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>, body: String) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let txn = s.put_text(&r.ctx, id, &tt, &body).await?;
+    let txn = s.put_text(&write_ctx(&h, &r.ctx, id)?, id, &tt, &body).await?;
     Ok(Json(json!({"txn": txn})))
 }
 
 async fn delete_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let txn = s.delete_text(&r.ctx, id, &tt).await?;
+    let txn = s.delete_text(&write_ctx(&h, &r.ctx, id)?, id, &tt).await?;
     Ok(Json(json!({"txn": txn})))
 }
 

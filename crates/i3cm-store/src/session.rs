@@ -251,6 +251,7 @@ impl Session {
                 let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings };
                 if let Err(e) = self.before_commit(&client, ctx, wrote, &result).await {
                     let _ = client.batch_execute("ROLLBACK").await;
+                    discard(store, &promote);
                     return Err(e);
                 }
                 client.batch_execute("COMMIT").await.map_err(db)?;
@@ -259,10 +260,12 @@ impl Session {
             }
             Ok(()) => {
                 client.batch_execute("ROLLBACK").await.map_err(db)?;
+                discard(store, &promote);
                 Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings })
             }
             Err(e) => {
                 let _ = client.batch_execute("ROLLBACK").await;
+                discard(store, &promote);
                 Err(e)
             }
         }
@@ -289,6 +292,15 @@ impl Session {
         Ok(())
     }
 
+    /// Remove bytes this order staged for content (not uploads, which stay assignable).
+    pub fn discard_staged(&self, store: &Store) {
+        if let Some(fs) = store.files_opt() {
+            for (id, _) in self.state.promote.iter().filter(|(id, _)| id.starts_with("inline-")) {
+                fs.remove_staging(id);
+            }
+        }
+    }
+
     pub async fn abort(mut self) {
         if let Some(c) = self.client.take() {
             let _ = c.batch_execute("ROLLBACK").await;
@@ -302,6 +314,15 @@ impl Drop for Session {
             // never hand a connection with an open transaction back to the pool: detach it from
             // the pool and close it, the server rolls the transaction back
             drop(deadpool_postgres::Object::take(c));
+        }
+    }
+}
+
+/// Remove staged bytes of content an order wrote as base64 or directly, after it rolled back.
+fn discard(store: &Store, promote: &[(String, String)]) {
+    if let Some(fs) = store.files_opt() {
+        for (id, _) in promote.iter().filter(|(id, _)| id.starts_with("inline-")) {
+            fs.remove_staging(id);
         }
     }
 }

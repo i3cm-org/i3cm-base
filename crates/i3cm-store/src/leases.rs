@@ -199,6 +199,10 @@ impl Store {
         }
         all.sort();
         all.dedup();
+        // the objects' rows, as orders take them: an order that holds one finishes first, and an
+        // order that comes later sees this lock
+        tx.batch_execute(&format!("SET LOCAL lock_timeout = '{}s'", crate::session::LOCK_WAIT_SECS)).await.map_err(db)?;
+        tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&ctx.tenant, &all]).await.map_err(db)?;
         if let Some(r) = self.held_by_other(tx, ctx, &all, &mode).await? {
             let (oid, holder, until, m): (Uuid, Uuid, String, String) = (r.get(1), r.get(2), r.get(3), r.get(4));
             return Err(BaseError::conflict("lock.held", "the object is locked by someone else")
