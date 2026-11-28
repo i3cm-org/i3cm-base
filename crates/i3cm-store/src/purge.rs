@@ -10,8 +10,13 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use uuid::Uuid;
 
-/// Blob files younger than this are kept by `gc_blobs`: an order may be about to commit them.
+/// Blobs younger than this are kept by `gc_blobs`: an order may be about to commit them. Storing
+/// bytes that already exist refreshes the age.
 pub const GC_MIN_AGE_SECS: u64 = 3600;
+
+/// Advisory lock between `gc_blobs` (exclusive) and transactions that write content rows
+/// (shared, held to their commit): the collector sees every committed reference.
+pub const GC_LOCK: i64 = 0x6933_636d_6763_0001;
 
 /// Tables of the current schema that carry all of the given columns.
 async fn tables_with<C: tokio_postgres::GenericClient>(c: &C, cols: &[&str]) -> Result<Vec<String>> {
@@ -79,16 +84,21 @@ impl Store {
 
     /// Remove an object with all its versions, its parts (transitively, also former ones), its
     /// references, content and texts for good. The log records who, when and which ids, no
-    /// content.
-    pub async fn purge_object(&self, tenant_name: &str, id: Uuid, who: &str) -> Result<Value> {
+    /// content. Only in a development tenant, or with `confirm` equal to the tenant's name.
+    pub async fn purge_object(&self, tenant_name: &str, id: Uuid, confirm: Option<&str>, who: &str) -> Result<Value> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        let tenant: Uuid = tx
-            .query_opt("SELECT id FROM tenant WHERE name=$1", &[&tenant_name])
+        let row = tx
+            .query_opt("SELECT id, development FROM tenant WHERE name=$1", &[&tenant_name])
             .await
             .map_err(db)?
-            .ok_or_else(|| BaseError::not_found("tenant.unknown", "no such tenant").with("tenant", tenant_name))?
-            .get(0);
+            .ok_or_else(|| BaseError::not_found("tenant.unknown", "no such tenant").with("tenant", tenant_name))?;
+        let (tenant, development): (Uuid, bool) = (row.get(0), row.get(1));
+        if !development && confirm != Some(tenant_name) {
+            return Err(BaseError::invalid("purge.not_confirmed", "objects are purged without confirmation only in development tenants")
+                .with("tenant", tenant_name)
+                .hint("repeat with --confirm <tenant name> (operator surface: \"confirm\")"));
+        }
         let exists = tx.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &id]).await.map_err(db)?.is_some();
         if !exists {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
@@ -141,18 +151,25 @@ impl Store {
     }
 
     /// Remove blobs (file store and database) that no content version and no unassigned upload
-    /// refers to; files younger than `min_age_secs` stay.
+    /// refers to; blobs younger than `min_age_secs` stay. Runs under the exclusive [`GC_LOCK`], so
+    /// no content row can be committed between finding the references and deleting.
     pub async fn gc_blobs(&self, min_age_secs: u64) -> Result<Value> {
-        let c = self.client().await?;
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&GC_LOCK]).await.map_err(db)?;
         let mut keep: HashSet<String> = HashSet::new();
-        for r in c.query("SELECT DISTINCT sha256 FROM content", &[]).await.map_err(db)? {
+        for r in tx.query("SELECT DISTINCT sha256 FROM content", &[]).await.map_err(db)? {
             keep.insert(r.get(0));
         }
-        for r in c.query("SELECT DISTINCT sha256 FROM upload WHERE sha256 IS NOT NULL AND state IN ('complete','completing','consumed')", &[]).await.map_err(db)? {
+        for r in tx.query("SELECT DISTINCT sha256 FROM upload WHERE sha256 IS NOT NULL AND state IN ('complete','completing','consumed')", &[]).await.map_err(db)? {
             keep.insert(r.get(0));
         }
         let keep_list: Vec<String> = keep.iter().cloned().collect();
-        let db_removed = c.execute("DELETE FROM blob WHERE NOT (sha256 = ANY($1))", &[&keep_list]).await.map_err(db)?;
+        let age = min_age_secs as f64;
+        let db_removed = tx
+            .execute("DELETE FROM blob WHERE NOT (sha256 = ANY($1)) AND stored_at < now() - make_interval(secs => $2)", &[&keep_list, &age])
+            .await
+            .map_err(db)?;
         let mut files_removed = 0u64;
         let mut bytes = 0u64;
         if let Some(fs) = self.files_opt() {
@@ -181,6 +198,7 @@ impl Store {
                 }
             }
         }
+        tx.commit().await.map_err(db)?;
         Ok(json!({"databaseBlobs": db_removed, "files": files_removed, "bytes": bytes}))
     }
 }

@@ -654,11 +654,8 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
             return None;
         }
         loop {
-            if let Some(e) = st.queue.pop_front() {
-                let ev = Event::default().id(e.seq.to_string()).event(e.kind.clone()).data(json!({"id": e.id, "filter": e.filter}).to_string());
-                return Some((Ok::<_, std::convert::Infallible>(ev), st));
-            }
-            // the caller's token, account and rights as they are now, not as at the start
+            // the caller's token, account and rights as they are now, not as at the start; checked
+            // before queued events go out, and the queue (read with the old rights) is read again
             if st.checked.elapsed() >= EVENT_RECHECK {
                 st.checked = std::time::Instant::now();
                 let fresh = match auth(&st.s, &st.h).await {
@@ -666,12 +663,24 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
                     Err(e) => Err(e),
                 };
                 match fresh {
-                    Ok(c) => st.ctx = c,
+                    Ok(c) => {
+                        st.ctx = c;
+                        if let Some(first) = st.queue.front() {
+                            st.cursor = first.seq - 1;
+                            st.queue.clear();
+                            st.more = true;
+                        }
+                    }
                     Err(e) => {
                         st.done = true;
+                        st.queue.clear();
                         return Some((Ok(Event::default().event("error").data(serde_json::to_string(&e.0).unwrap_or_default())), st));
                     }
                 }
+            }
+            if let Some(e) = st.queue.pop_front() {
+                let ev = Event::default().id(e.seq.to_string()).event(e.kind.clone()).data(json!({"id": e.id, "filter": e.filter}).to_string());
+                return Some((Ok::<_, std::convert::Infallible>(ev), st));
             }
             if !st.more {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;

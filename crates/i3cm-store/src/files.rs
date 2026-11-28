@@ -85,10 +85,19 @@ impl FileStore {
         std::fs::rename(tmp, &dst).map_err(|e| io("store blob", e))
     }
 
+    /// Refresh the age of an existing blob, so `gc_blobs` keeps it while an order is about to
+    /// refer to it.
+    pub fn touch(&self, sha: &str) {
+        if let Ok(f) = std::fs::File::options().write(true).open(self.blob_path(sha)) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+
     /// Store bytes; returns their SHA-256.
     pub async fn put_bytes(&self, data: &[u8]) -> Result<String> {
         let sha = hex::encode(Sha256::digest(data));
         if self.has(&sha) {
+            self.touch(&sha);
             return Ok(sha);
         }
         let tmp = self.tmp();
@@ -106,6 +115,7 @@ impl FileStore {
     pub async fn stage_bytes(&self, data: &[u8]) -> Result<(Option<String>, String)> {
         let sha = hex::encode(Sha256::digest(data));
         if self.has(&sha) {
+            self.touch(&sha);
             return Ok((None, sha));
         }
         let id = format!("inline-{}", uuid::Uuid::new_v4());
@@ -246,6 +256,7 @@ impl FileStore {
         let src = self.staging(upload).join("data");
         let dst = self.blob_path(sha);
         if dst.is_file() {
+            self.touch(sha);
             return Ok(());
         }
         std::fs::create_dir_all(dst.parent().expect("blob dir")).map_err(|e| io("create blob dir", e))?;

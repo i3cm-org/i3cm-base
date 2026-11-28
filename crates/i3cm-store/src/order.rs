@@ -633,6 +633,8 @@ impl Exec<'_> {
     async fn insert_content(&mut self, id: Uuid, sha256: &String, media_type: &String, size: i64, filename: &Option<String>) -> Result<()> {
         let tenant = self.ctx.tenant;
         let media_type = &normalize_media_type(media_type);
+        // the blob collector waits for this transaction (and this one for a running collection)
+        self.tx.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
         self.tx.execute("UPDATE content SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id, &self.txn]).await.map_err(db)?;
         self.tx
             .execute(

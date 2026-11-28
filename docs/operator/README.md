@@ -69,10 +69,12 @@ These commands bypass versioning; they record who removed what and when in `purg
   answers and events, then the blobs nothing refers to any more. Only development tenants go
   without `--confirm <name>`.
 * `i3cm-server purge-object <tenant> <id>` removes one object with all versions, its parts (also
-  former ones), references, content and texts. With the operator surface:
-  `POST /v1/operator/purge/object {"tenant", "id"}`.
+  former ones), references, content and texts. Outside development tenants only with
+  `--confirm <tenant name>`. With the operator surface:
+  `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`.
 * `i3cm-server gc-blobs` (or `POST /v1/operator/gc-blobs`) removes blobs no content version and no
-  upload refers to; files younger than one hour stay.
+  upload refers to; blobs younger than one hour stay (storing bytes that exist refreshes the
+  age). It runs exclusively against content writes, which wait for it.
 
 After an upgrade, compare `GET /v1/version` with the version and revision you meant to deploy; the start
 log ends with a line `ready` that names address, version and revision.

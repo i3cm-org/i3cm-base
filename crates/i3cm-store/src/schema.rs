@@ -51,6 +51,7 @@ CREATE INDEX IF NOT EXISTS object_state_room_id ON object_state (tenant_id, room
 CREATE TABLE IF NOT EXISTS object_type (tenant_id uuid NOT NULL, object_id uuid NOT NULL, type_name text NOT NULL, implied boolean NOT NULL, deleted_at timestamptz, valid_from bigint NOT NULL, valid_to bigint, PRIMARY KEY (tenant_id, object_id, type_name, valid_from));
 CREATE INDEX IF NOT EXISTS object_type_cur ON object_type (tenant_id, object_id) WHERE valid_to IS NULL;
 CREATE TABLE IF NOT EXISTS blob (sha256 text PRIMARY KEY, data bytea NOT NULL);
+ALTER TABLE blob ADD COLUMN IF NOT EXISTS stored_at timestamptz NOT NULL DEFAULT now();
 CREATE TABLE IF NOT EXISTS upload (id text PRIMARY KEY, tenant_id uuid NOT NULL, account uuid NOT NULL, state text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, sha256 text, size bigint, expect_sha256 text, consumed_txn bigint, updated_at timestamptz NOT NULL DEFAULT now());
 ALTER TABLE upload ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 ALTER TABLE upload ADD COLUMN IF NOT EXISTS media_type text;

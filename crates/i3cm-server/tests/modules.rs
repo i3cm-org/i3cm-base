@@ -1332,7 +1332,10 @@ fn purge_removes_objects_and_tenants_for_good() {
             c.query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0)
         };
         let uid = uuid::Uuid::parse_str(&id).unwrap();
-        let r = e.store.purge_object(&tname, uid, "test").await.unwrap();
+        // outside a development tenant only with confirmation
+        let err = e.store.purge_object(&tname, uid, None, "test").await.unwrap_err();
+        assert_eq!(err.error_id, "purge.not_confirmed");
+        let r = e.store.purge_object(&tname, uid, Some(&tname), "test").await.unwrap();
         assert!(r["purged"]["ids"].as_array().unwrap().iter().any(|x| x.as_str() == Some(id.as_str())), "{r}");
         let c = e.store.client().await.unwrap();
         let left: i64 = c.query_one("SELECT count(*) FROM t_example_note WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &uid]).await.unwrap().get(0);
@@ -1351,4 +1354,38 @@ fn purge_removes_objects_and_tenants_for_good() {
         let n: i64 = c.query_one("SELECT count(*) FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
         assert_eq!(n, 0);
     });
+}
+
+#[test]
+fn gc_blobs_waits_for_content_writers_and_keeps_young_blobs() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        // an unreferenced database blob: young stays, old goes
+        let c = e.store.client().await.unwrap();
+        let young = format!("{:064x}", rand_u128());
+        let old = format!("{:064x}", rand_u128());
+        c.execute("INSERT INTO blob (sha256, data) VALUES ($1,'\\x00'::bytea)", &[&young]).await.unwrap();
+        c.execute("INSERT INTO blob (sha256, data, stored_at) VALUES ($1,'\\x00'::bytea, now() - interval '2 hours')", &[&old]).await.unwrap();
+        // a transaction that writes content holds the shared lock until it commits
+        let mut w = e.store.client().await.unwrap();
+        let wtx = w.transaction().await.unwrap();
+        wtx.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&i3cm_store::purge::GC_LOCK]).await.unwrap();
+        let store = e.store.clone();
+        let gc = tokio::spawn(async move { store.gc_blobs(i3cm_store::purge::GC_MIN_AGE_SECS).await });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!gc.is_finished(), "the collector waits for the content writer");
+        wtx.commit().await.unwrap();
+        gc.await.unwrap().unwrap();
+        let n = |sha: String| {
+            let c = &c;
+            async move { c.query_one("SELECT count(*) FROM blob WHERE sha256=$1", &[&sha]).await.unwrap().get::<_, i64>(0) }
+        };
+        assert_eq!(n(young.clone()).await, 1, "young blob kept");
+        assert_eq!(n(old.clone()).await, 0, "old unreferenced blob removed");
+        c.execute("DELETE FROM blob WHERE sha256=$1", &[&young]).await.unwrap();
+    });
+}
+
+fn rand_u128() -> u128 {
+    uuid::Uuid::new_v4().as_u128()
 }

@@ -122,7 +122,7 @@ impl Store {
             Some(f) => f.put_bytes(data).await,
             None => {
                 let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data));
-                c.execute("INSERT INTO blob (sha256, data) VALUES ($1,$2) ON CONFLICT DO NOTHING", &[&sha, &data]).await.map_err(db)?;
+                c.execute("INSERT INTO blob (sha256, data) VALUES ($1,$2) ON CONFLICT (sha256) DO UPDATE SET stored_at = now()", &[&sha, &data]).await.map_err(db)?;
                 Ok(sha)
             }
         }

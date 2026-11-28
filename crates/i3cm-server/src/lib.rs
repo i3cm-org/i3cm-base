@@ -235,7 +235,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                 let (Some(t), Some(id)) = (b["tenant"].as_str(), b["id"].as_str().and_then(|x| uuid::Uuid::parse_str(x).ok())) else {
                     return fail(i3cm_core::BaseError::invalid("operator.bad_request", "tenant and id (UUID) required"));
                 };
-                match st.store.purge_object(t, id, "operator").await {
+                match st.store.purge_object(t, id, b["confirm"].as_str(), "operator").await {
                     Ok(v) => (StatusCode::OK, Json(v)),
                     Err(e) => fail(e),
                 }

@@ -59,7 +59,12 @@ enum Cmd {
         confirm: Option<String>,
     },
     /// Remove one object with its history and parts for good (recorded without content)
-    PurgeObject { tenant: String, id: uuid::Uuid },
+    PurgeObject {
+        tenant: String,
+        id: uuid::Uuid,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Remove blobs no content and no upload refers to (files older than one hour)
     GcBlobs,
     /// Catalog: check a catalog.json with the server's checker, without a database
@@ -228,13 +233,13 @@ async fn main() -> Result<()> {
             let r = store.purge_tenant(&name, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::PurgeObject { tenant, id } => {
+        Cmd::PurgeObject { tenant, id, confirm } => {
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
             let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
-            let r = store.purge_object(&tenant, id, &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let r = store.purge_object(&tenant, id, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::GcBlobs => {
