@@ -60,6 +60,11 @@ where
             }
             (Idem::Key(k), Err(e)) => {
                 let _ = s.idem_abort(&ctx, &k).await;
+                s.note_drone_error(&ctx, &e.0).await;
+                Err(e)
+            }
+            (_, Err(e)) => {
+                s.note_drone_error(&ctx, &e.0).await;
                 Err(e)
             }
             (_, res) => res,

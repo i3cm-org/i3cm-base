@@ -44,6 +44,8 @@ pub struct Subject {
     /// Rights per carrier, profiles already expanded with their includes.
     pub rights: HashMap<Uuid, Vec<EffRight>>,
     pub guardian: bool,
+    /// A drone account: never holds the right to grant rights.
+    pub drone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -31,6 +31,8 @@ struct State {
     promote: Vec<(String, String)>,
     /// Existing objects this order has locked (row lock until commit).
     locked: BTreeSet<Uuid>,
+    /// Written outside the operations (module activation): number the transaction anyway.
+    marked: bool,
 }
 
 pub struct Session {
@@ -127,6 +129,11 @@ impl Session {
 
     /// Hold the tenant's row for the rest of the transaction (module sync, tenant setup: writers of
     /// tenant-wide state that is not versioned per object).
+    /// The order wrote rows outside its operations: it gets a sequence number at commit.
+    pub(crate) fn mark_wrote(&mut self) {
+        self.state.marked = true;
+    }
+
     pub async fn serialize_tenant(&self, tenant: Uuid) -> Result<()> {
         self.client()
             .execute("INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1, 0) ON CONFLICT (tenant_id) DO UPDATE SET seq = tenant_clock.seq", &[&tenant])
@@ -173,8 +180,18 @@ impl Session {
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked };
-        res.map(|_| created)
+        self.state = State { marked: self.state.marked, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked };
+        res?;
+        // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
+        let freed = match op {
+            Op::Update { id, types } if types.values().any(|m| m.get("deactivated") == Some(&serde_json::Value::Bool(true))) => Uuid::parse_str(id).ok(),
+            Op::Delete { id } => Uuid::parse_str(id).ok(),
+            _ => None,
+        };
+        if let Some(a) = freed {
+            store.release_locks_of(self.client(), ctx.tenant, a).await?;
+        }
+        Ok(created)
     }
 
     /// One line of the audit trail of this order (module code: who did what at which depth).
@@ -224,7 +241,7 @@ impl Session {
         };
         let warnings = st.warnings;
         let promote = st.promote;
-        let wrote = !st.touched.is_empty() || !st.links.is_empty() || !st.new_objects.is_empty();
+        let wrote = st.marked || !st.touched.is_empty() || !st.links.is_empty() || !st.new_objects.is_empty();
         let (res, created, links) = {
             let mut ex = Exec {
                 store,
@@ -256,8 +273,16 @@ impl Session {
                     discard(store, &promote);
                     return Err(e);
                 }
-                client.batch_execute("COMMIT").await.map_err(db)?;
-                store.promote_uploads(&promote);
+                // inline content has no upload row to fall back on: its blob exists before the
+                // rows that name it become visible (an orphan blob if COMMIT fails, harmless)
+                let (inline, uploads): (Vec<_>, Vec<_>) = promote.into_iter().partition(|(id, _)| id.starts_with("inline-"));
+                store.promote_uploads(&inline);
+                if let Err(e) = client.batch_execute("COMMIT").await {
+                    discard(store, &inline);
+                    return Err(db(e));
+                }
+                store.promote_uploads(&uploads);
+                discard(store, &inline);
                 Ok(result)
             }
             Ok(()) => {

@@ -1,10 +1,14 @@
-package i3cm:module@0.6.1;
+package i3cm:module@0.6.2;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
 ///
 /// 0.6.1 (kernel 0.8) is a compatible extension of 0.6.0: `get` also reports reference ends,
-/// `query` takes a filter expression with paging, `ends` is new. Components built against 0.6.0
+/// `query` takes a filter expression with paging, `ends` is new. 0.6.2 (kernel 0.9) adds
+/// `rooms`, `content`, `text`, `upload` and `put-upload`. Components built against 0.6.0 or 0.6.1
 /// keep running unchanged.
+///
+/// Errors are JSON objects `{"error_id", "description", "params", "hint"?}`; `hint`, when
+/// present, names the next step.
 interface host {
   resource connection {
     /// The account (identity) this handle acts as.
@@ -32,6 +36,20 @@ interface host {
     call: func(op: string, params: string) -> result<string, string>;
     /// A new handle acting as a carrier of this module; only for operations marked for it.
     impersonate: func(carrier: string) -> result<connection, string>;
+    /// The rooms of this module as JSON `{name: id}`. In `order`, `room` of `create` and `move`
+    /// may also be the name of a room of this module.
+    rooms: func() -> result<string, string>;
+    /// The content of an object (only if the identity may read it), at most 16 MiB; larger
+    /// content gives `module.content_too_large`.
+    content: func(id: string) -> result<list<u8>, string>;
+    /// A text of an object (only if the identity may read it), at most 16 MiB.
+    text: func(id: string, text-type: string) -> result<string, string>;
+    /// The bytes of a completed upload of the identity by its handle, at most 16 MiB.
+    upload: func(handle: string) -> result<list<u8>, string>;
+    /// Store bytes (at most 16 MiB) as a completed upload of the identity and return its
+    /// handle; assign it in the same order with a `content` operation (`"upload": handle`).
+    /// Such uploads do not count against the open uploads of the account.
+    put-upload: func(data: list<u8>) -> result<string, string>;
   }
 }
 

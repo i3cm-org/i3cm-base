@@ -25,10 +25,14 @@ export const operations: OperationDef[] = [
   { name: "onLeave" },
   { name: "onContent" },
   { name: "onSummary" },
+  { name: "files" },
+  { name: "tooBig" },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {
   done: { type: "example:Note", where: "status = 'done'" },
+  /** No hook binds it: subscribers get its events (`GET /v1/filters/example:open/events`). */
+  open: { type: "example:Note", where: "status = 'open'" },
 };
 export const hooks: HookDef[] = [
   { type: "example:Note", on: "create", phase: "before", op: "checkNote" },

@@ -39,6 +39,11 @@ export class AgentAccount extends Account {
   purpose?: string;
 }
 
+/** Account of a drone: a worker outside the kernel that finds its work through named filters.
+ * Created by a tenant administrator with tailored profiles; never holds the right to grant. */
+@ns("base")
+export class DroneAccount extends AgentAccount {}
+
 /** Membership of a carrier in a group (technical, distinct from business memberships). */
 @ns("base")
 export class GroupMembership {

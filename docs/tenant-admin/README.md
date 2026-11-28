@@ -82,3 +82,12 @@ used to issue it.
 
 The agent stores it with `i3cm-init --server … --tenant … < token.txt` and finds everything else in the
 server's self-description (`GET /guide/agents`).
+
+## Drone accounts
+
+Programs that work for the tenant on their own (text recognition, conversion, import) get a drone
+account: `POST /v1/drones {"name": "ocr-1", "profiles": ["dms:worker"]}` creates it with its
+profiles and answers a token once. A drone never grants rights or issues tokens, whatever its
+profiles say. `GET /v1/drones` is the control panel: last contact, open locks and the last errors of
+each drone. To stop a drone, deactivate its account; its locks are released at once and its tokens
+stop working.

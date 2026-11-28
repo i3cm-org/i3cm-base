@@ -45,6 +45,8 @@ pub const ORDER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DEPTH: u32 = 16;
 /// Targets per reference end reported by `get`; more are read with `ends`.
 const REFS_PER_END: i64 = 100;
+/// Uploads module code may create with `put-upload` in one order.
+pub const MAX_ORDER_PUT_UPLOADS: u32 = 200;
 
 /// A `connection` handle: identity (its context), the frame it belongs to, read or write.
 #[derive(Clone)]
@@ -67,6 +69,8 @@ struct Shared {
     /// Bound filters an object written in this order belonged to when the order first touched
     /// it (empty for objects created in it), later the state last reported to filter hooks.
     trans: std::sync::Mutex<BTreeMap<Uuid, BTreeSet<usize>>>,
+    /// Uploads module code created in this order with `put-upload`.
+    puts: std::sync::atomic::AtomicU32,
 }
 
 impl Shared {
@@ -110,6 +114,8 @@ struct Bound {
     type_name: String,
     filter: i3cm_core::paths::Filter,
     hooks: Vec<(String, HookDef)>,
+    /// Transitions are recorded as events for subscribers (every bindable named filter).
+    events: bool,
 }
 
 /// The named filters of all filter hooks of the catalog, parsed once.
@@ -126,7 +132,21 @@ fn bound_filters(model: &Model) -> IResult<Vec<Bound>> {
             }
             let ns = def.name.split(':').next().unwrap_or(&m.name);
             let filter = i3cm_core::paths::filter_in(model, &def.type_name, &def.filter, i3cm_core::paths::Origin::Catalog, ns, &BTreeSet::new())?;
-            out.push(Bound { name: def.name.clone(), type_name: def.type_name.clone(), filter, hooks: vec![(m.name.clone(), h.clone())] });
+            out.push(Bound { name: def.name.clone(), type_name: def.type_name.clone(), filter, hooks: vec![(m.name.clone(), h.clone())], events: true });
+        }
+    }
+    // every other bindable named filter carries events for subscribers (drones)
+    for m in &model.catalog.modules {
+        for def in &m.filters {
+            if out.iter().any(|b| b.name == def.name) {
+                continue;
+            }
+            let ns = def.name.split(':').next().unwrap_or(&m.name);
+            let Ok(filter) = i3cm_core::paths::filter_in(model, &def.type_name, &def.filter, i3cm_core::paths::Origin::Catalog, ns, &BTreeSet::new()) else { continue };
+            if filter.not_bindable().is_some() {
+                continue;
+            }
+            out.push(Bound { name: def.name.clone(), type_name: def.type_name.clone(), filter, hooks: vec![], events: true });
         }
     }
     Ok(out)
@@ -223,10 +243,12 @@ impl Runtime {
                 Ok(serde_json::from_str(&out).unwrap_or(Value::String(out)))
             }
             Ok(Err(e)) => {
+                session.discard_staged(&self.store);
                 session.abort().await;
                 Err(module_error(&e).with("module", module).with("op", op))
             }
             Err(trap) => {
+                session.discard_staged(&self.store);
                 session.abort().await;
                 let timeout = is_timeout(&trap);
                 Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "module code failed, order aborted")
@@ -251,6 +273,7 @@ fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
         deadline_tick: now + ORDER_TIMEOUT.as_millis() as u64 / TICK_MS,
         rooms: std::sync::Mutex::new(None),
         trans: std::sync::Mutex::new(BTreeMap::new()),
+        puts: std::sync::atomic::AtomicU32::new(0),
     })
 }
 
@@ -272,6 +295,7 @@ async fn execute_with(inner: &Arc<Inner>, store: &Store, ctx: &mut Ctx, order: &
     let out = match res {
         Ok(()) => session.finish(store, ctx, !order.dry_run).await,
         Err(e) => {
+            session.discard_staged(store);
             session.abort().await;
             Err(e)
         }
@@ -296,7 +320,15 @@ impl i3cm_store::OrderRunner for HookRunner {
 /// An error string returned by module code: a JSON error object or plain text.
 fn module_error(e: &str) -> BaseError {
     match serde_json::from_str::<BaseError>(e) {
-        Ok(b) => b,
+        Ok(mut b) => {
+            // kernel errors passed through module code keep their kind (status)
+            b.kind = match b.error_id.as_str() {
+                "lock.held" | "lock.expired" | "lock.too_many" | "version.changed" | "order.retry" | "tenant.busy" | "upload.consumed" | "upload.too_many_open" | "upload.staging_full" => i3cm_core::ErrorKind::Conflict,
+                "rights.denied" | "object.not_found" | "upload.not_found" | "content.none" | "text.none" => i3cm_core::ErrorKind::NotFound,
+                _ => b.kind,
+            };
+            b
+        }
         Err(_) => BaseError::invalid("module.error", "module code rejected the order").with("detail", e.to_string()),
     }
 }
@@ -374,7 +406,7 @@ fn target_of(op: &Op) -> Option<&str> {
 
 /// A bound filter counts in a tenant if its module is active there and so is a module hooked on it.
 fn bound_active(b: &Bound, inactive: &BTreeSet<String>) -> bool {
-    !inactive.contains(Model::module_of(&b.name)) && !inactive.contains(Model::module_of(&b.type_name)) && b.hooks.iter().any(|(m, _)| !inactive.contains(m))
+    !inactive.contains(Model::module_of(&b.name)) && !inactive.contains(Model::module_of(&b.type_name)) && (b.events || b.hooks.iter().any(|(m, _)| !inactive.contains(m)))
 }
 
 /// The bound filters object `id` belongs to now, as the open transaction sees it.
@@ -456,6 +488,12 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                     }
                 }
                 let b = &rt.bound[i];
+                if b.events {
+                    let g = shared.session.lock().await;
+                    if let Some(sess) = g.as_ref() {
+                        shared.store.record_filter_event(sess.client(), ctx.tenant, &b.name, id, on, &b.type_name).await?;
+                    }
+                }
                 let run: Vec<&(String, HookDef)> = b.hooks.iter().filter(|(m, h)| h.on == on && !ctx.inactive.contains(m)).collect();
                 for (module, h) in run {
                     fired = true;
@@ -654,6 +692,27 @@ impl HostConnection for HostState {
         let mut created = Map::new();
         // rooms created or moved anywhere in this order (other calls, hooks, other handles)
         self.order.rooms_in(&mut ctx);
+        // `room` may name a room of this module (A-12)
+        let named = ops.iter().any(|o| matches!(o, Op::Create { room: Some(r), .. } | Op::Move { room: r, .. } if Uuid::parse_str(r).is_err()));
+        let ops: Vec<Op> = if named {
+            let rooms = {
+                let g = self.order.session.lock().await;
+                let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+                match self.order.store.module_rooms_on(sess.client(), ctx.tenant, &module).await {
+                    Ok(r) => r,
+                    Err(e) => return Ok(Err(err(e))),
+                }
+            };
+            ops.into_iter()
+                .map(|o| match o {
+                    Op::Create { local, room: Some(r), types } if rooms.contains_key(&r) => Op::Create { local, room: Some(rooms[&r].to_string()), types },
+                    Op::Move { id, room } if rooms.contains_key(&room) => Op::Move { id, room: rooms[&room].to_string() },
+                    o => o,
+                })
+                .collect()
+        } else {
+            ops
+        };
         for (i, op) in ops.iter().enumerate() {
             match apply_with_hooks(&self.rt, &self.order, &mut ctx, op, depth).await {
                 Ok(Some(id)) => {
@@ -724,15 +783,67 @@ impl HostConnection for HostState {
                 Err(e) => Err(e),
             },
         };
-        let ctx = match looked_up {
+        let mut ctx = match looked_up {
             Ok(c) => c,
             Err(e) => return Ok(Err(err(e))),
         };
+        // the carrier writes in the caller's order: with the locks the caller presented
+        ctx.order.locks = from.order.locks.clone();
+        ctx.order.holder = Some(from.order.holder.unwrap_or(from.me()));
+        ctx.order.expect = from.order.expect.clone();
         if let Some(sess) = g.as_mut() {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }
         drop(g);
         Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable })?))
+    }
+
+    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.conn(&s)?;
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(match self.order.store.module_rooms_on(sess.client(), c.ctx.tenant, &c.module).await {
+            Ok(r) => Ok(json!(r).to_string()),
+            Err(e) => Err(err(e)),
+        })
+    }
+
+    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+        let ctx = self.conn(&s)?.ctx;
+        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.content_on(sess.client(), &ctx, uid).await.map(|(b, _, _)| b).map_err(err))
+    }
+
+    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let ctx = self.conn(&s)?.ctx;
+        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.text_on(sess.client(), &ctx, uid, &text_type).await.map(|(t, _)| t).map_err(err))
+    }
+
+    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+        let ctx = self.conn(&s)?.ctx;
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.upload_bytes_on(sess.client(), &ctx, &handle).await.map_err(err))
+    }
+
+    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.conn(&s)?;
+        if !c.writable {
+            return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
+        }
+        if self.order.puts.fetch_add(1, Ordering::SeqCst) >= MAX_ORDER_PUT_UPLOADS {
+            return Ok(Err(err(BaseError::invalid("module.too_many_uploads", "too many uploads from module code in one order")
+                .with("limit", MAX_ORDER_PUT_UPLOADS.to_string())
+                .hint("split the work into several orders or let a drone upload the files"))));
+        }
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.put_upload_on(sess.client(), &c.ctx, &data).await.map_err(err))
     }
 
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {

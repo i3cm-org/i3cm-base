@@ -323,6 +323,10 @@ impl Exec<'_> {
             }
             if let Some(&expected) = self.ctx.order.expect.get(&id)
                 && expected != version {
+                    // only a caller who may read the object learns about its version
+                    if !self.store.readable_on(self.tx, self.ctx, id).await? {
+                        return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+                    }
                     return Err(BaseError::conflict("version.changed", "the object was changed since it was read")
                         .with("id", id.to_string())
                         .with("expected", expected.to_string())
@@ -334,13 +338,17 @@ impl Exec<'_> {
             .tx
             .query_opt(
                 "SELECT id, object_id, holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), mode FROM lease \
-                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND NOT (id = ANY($3)) LIMIT 1",
-                &[&tenant, &want, &self.ctx.order.locks],
+                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND NOT (id = ANY($3) AND holder = $4 AND mode = 'write') LIMIT 1",
+                &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me())],
             )
             .await
             .map_err(db)?
         {
             let (oid, holder, until, mode): (Uuid, Uuid, String, String) = (r.get(1), r.get(2), r.get(3), r.get(4));
+            // only a caller who may read the object learns who holds it
+            if !self.store.readable_on(self.tx, self.ctx, oid).await? {
+                return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+            }
             return Err(BaseError::conflict("lock.held", "the object is locked by someone else")
                 .with("id", oid.to_string())
                 .with("holder", holder.to_string())
@@ -351,6 +359,26 @@ impl Exec<'_> {
         self.tx.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &want, &self.txn]).await.map_err(db)?;
         self.locked.extend(want);
         Ok(())
+    }
+
+    /// Lock objects with their parts (and, if asked, everything their references end at), until
+    /// nothing new turns up: an order that committed while this one waited may have added parts.
+    async fn lock_parts(&mut self, ids: &[Uuid], neighbours: bool) -> Result<()> {
+        loop {
+            let mut all = vec![];
+            for id in ids {
+                all.extend(self.with_parts(*id).await?);
+            }
+            if neighbours {
+                for x in all.clone() {
+                    all.extend(self.neighbours(x).await?);
+                }
+            }
+            if all.iter().all(|i| self.locked.contains(i) || self.new_objects.contains(i)) {
+                return Ok(());
+            }
+            self.lock(&all).await?;
+        }
     }
 
     /// An object and its parts, transitively.
@@ -753,11 +781,7 @@ impl Exec<'_> {
             Op::Delete { id } => {
                 let id = self.resolve(id)?;
                 // the object, its parts and everything a reference of them ends at
-                let mut all = self.with_parts(id).await?;
-                for x in all.clone() {
-                    all.extend(self.neighbours(x).await?);
-                }
-                self.lock(&all).await?;
+                self.lock_parts(&[id], true).await?;
                 let (_, path) = self.live(id).await?;
                 // delete on all types, or on each type the object carries (explicit ones; implied
                 // types go with them)
@@ -783,8 +807,7 @@ impl Exec<'_> {
             Op::Move { id, room } => {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
-                let all = self.with_parts(id).await?;
-                self.lock(&all).await?;
+                self.lock_parts(&[id], false).await?;
                 let (_, from) = self.live(id).await?;
                 let to = self.ctx.rooms.path(target)?;
                 self.check_relocate(id, &from, &to).await?;
@@ -795,9 +818,12 @@ impl Exec<'_> {
                 let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
                 let a = self.resolve(from)?;
                 let b = self.resolve(to)?;
-                let mut ends = vec![b];
-                if def.part_of { ends.extend(self.with_parts(a).await?) } else { ends.push(a) }
-                self.lock(&ends).await?;
+                if def.part_of {
+                    self.lock(&[b]).await?;
+                    self.lock_parts(&[a], false).await?;
+                } else {
+                    self.lock(&[a, b]).await?;
+                }
                 let (room_a, pa) = self.live(a).await?;
                 let (room_b, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;

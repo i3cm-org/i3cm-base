@@ -64,6 +64,8 @@ pub struct OrderCtx {
     pub expect: std::collections::BTreeMap<Uuid, i64>,
     /// Idempotency key: the answer is recorded in the same transaction as the order.
     pub idem: Option<String>,
+    /// Who presented the locks (a carrier's handle writes with the locks of the order's caller).
+    pub holder: Option<Uuid>,
 }
 
 impl Ctx {
@@ -160,6 +162,17 @@ impl Store {
             }
         }
 
+        // a drone acts with the abilities of its profiles, never with the right to grant rights
+        if self.is_drone(c, tenant, account).await? {
+            subject.drone = true;
+            // a guardian profile would allow everything, granting included
+            subject.guardian = false;
+            for rs in subject.rights.values_mut() {
+                for r in rs.iter_mut() {
+                    r.arts.retain(|a| *a != Art::Grant);
+                }
+            }
+        }
         let rooms = self.load_rooms(c, tenant).await?;
         let inactive = self.inactive_modules(c, tenant).await?;
         let development: bool = c.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);

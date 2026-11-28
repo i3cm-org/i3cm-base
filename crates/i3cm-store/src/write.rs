@@ -68,6 +68,21 @@ impl Store {
     /// Write files of views as one order.
     pub async fn write_files(&self, ctx: &mut Ctx, items: &[WriteItem], lang: &str) -> Result<OrderResult> {
         let mut ops = vec![];
+        let res = self.write_files_into(ctx, items, lang, &mut ops).await;
+        if res.is_err()
+            && let Some(fs) = self.files_opt()
+        {
+            // bytes staged for an order that never ran (or failed) go at once
+            for op in &ops {
+                if let Op::SetContent { staged: Some(id), .. } = op {
+                    fs.remove_staging(id);
+                }
+            }
+        }
+        res
+    }
+
+    async fn write_files_into(&self, ctx: &mut Ctx, items: &[WriteItem], lang: &str, ops: &mut Vec<Op>) -> Result<OrderResult> {
         for (i, w) in items.iter().enumerate() {
             if w.drop {
                 ops.extend(self.drop_ops(ctx, w, i).await?);
@@ -102,7 +117,7 @@ impl Store {
         if ops.is_empty() {
             return Err(BaseError::invalid("write.unchanged", "nothing to write"));
         }
-        self.execute(ctx, &Order { dry_run: false, ops, ..Default::default() }).await
+        self.execute(ctx, &Order { dry_run: false, ops: ops.clone(), ..Default::default() }).await
     }
 
     async fn put_blob(&self, data: &[u8]) -> Result<(String, Option<String>)> {

@@ -31,6 +31,13 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
 | objects per lock request (`MAX_LOCK_OBJECTS`) | 100 (parts not counted) | | `lock.objects` |
 | locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 | protects from forgotten locks | `lock.too_many` |
+| event streams per tenant, Server-Sent Events and waiting long polls (`MAX_EVENT_STREAMS`) | 50 | connections of the server | 409 `events.too_many` |
+| wait of a long poll for events (`MAX_EVENT_WAIT`) | 60 s | proxies cut idle connections | `events.wait_too_long` |
+| events kept (`EVENT_RETENTION`) | 24 hours | a subscriber that was away longer reads the filter again | `events.gone` |
+| events per answer (`EVENT_BATCH`) | 500 | | — (`next` continues) |
+| content module code reads or hands over (`content`, `text`, `upload`, `put-upload`) (`MAX_MODULE_CONTENT`) | 16 MiB | memory of an order in module code; larger files go through uploads of a client | `module.content_too_large` |
+| uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (not counted against `MAX_OPEN_UPLOADS`) | | `module.too_many_uploads` |
+| errors kept per drone account (`DRONE_ERRORS_KEPT`) | the last 20, at most 7 days | control panel | — |
 | wait for a database connection (`POOL_WAIT_SECS`) | 30 s | a request fails instead of waiting forever | 500 `pool` error |
 | chain of hooks and calls | depth 16 | stops loops between hooks | `module.depth` |
 | path in a filter or rights condition (`MAX_RIGHTS_STEPS`) | 3 steps | cost in SQL | `path.too_long` (catalog) |
@@ -82,13 +89,17 @@ the order's `txn`.
 
 `mode` is `write` (exclusive, default) or `read` (several readers may hold one; nobody else writes
 while any is held). A lock takes all objects or none and covers their parts; with `filter` it takes
-up to `limit` objects of a named filter that the caller may lock and nobody else holds. Locking
-needs write on the object, or create or write on a type that can be attached to it. The answer
+up to `limit` objects of a named filter that the caller may lock and nobody else holds; the
+filter and the right are checked again once the objects are held, so an object another order
+changed meanwhile is left out. Locking needs write on the object, or read on it and create on a
+type that can be attached to it and is not attached yet. The answer
 names the lock (`lock`), the objects and when it expires. Orders present the locks they hold with
 `"locks": ["lk_…"]` (module operations and single-object requests: header `I3cm-Lock: lk_…`); `"release": true` (header
 `I3cm-Lock-Release: true`) releases them when the order commits. Every writer that does not
 present the lock, its holder included, is refused with 409 `lock.held` (`params.holder`,
-`expires`). `POST /v1/locks/{id}/refresh {"ttl": …}` extends a lock, `DELETE /v1/locks/{id}`
+`expires`). A presented lock counts only for its holder and only as a write lock: someone else's
+lock id, or an own read lock, does not open an object. A caller who may not read an object gets
+404 `rights.denied` instead of `lock.held` or `version.changed`. `POST /v1/locks/{id}/refresh {"ttl": …}` extends a lock, `DELETE /v1/locks/{id}`
 releases it; whoever may grant rights in the rooms of the objects can break someone else's lock
 with `DELETE /v1/locks/{id}?break=true` (recorded). There are no transactions across orders: what
 belongs together goes into one order.
@@ -121,6 +132,37 @@ Response: `{"txn": 123, "dry_run": false, "created": {"e": "<id>", ...}, "links"
 (`warnings` only when there are any).
 Integrity violations (preconditions, cardinalities, references needing a detached type) come
 back as `integrity.violated` with a list of violations.
+
+### Events of a named filter
+
+`GET /v1/filters/{ns:name}/events` reports objects that entered or left a named filter (the same
+detection as filter hooks of modules: only filters without `%me`, time or reference paths). Each
+event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`; a subscriber gets only events of
+objects it may read (a leave of a deleted object: if it could read objects of the type in that
+room). Two ways to receive them:
+
+* Long poll: `?after=<seq>&wait=<s>` answers `{"events": [...], "next": <seq>}` as soon as there is
+  something, at the latest after `wait` seconds (at most 60). Without `after` the answer starts at
+  the current end (`events` empty, `next` to continue from).
+* Server-Sent Events: `Accept: text/event-stream`, resumed with `Last-Event-ID` or `?after=`; each
+  event has `id: <seq>` and `event: enter|leave`; a comment line every 15 s keeps the connection.
+
+The cursor also moves past events the subscriber may not see. Events are kept 24 hours; an older
+cursor gets `events.gone`: read the filter again (`GET /v1/types/{t}/objects?where=@ns:name`)
+and continue from `next` of a fresh call. Events are written only for orders that run with the
+module runtime (the normal server).
+
+### Drone accounts
+
+A drone is a program that works for a tenant without a person: it waits for events, locks
+objects, reads their content and writes results. `POST /v1/drones {"name": "ocr-1", "profiles":
+["dms:worker"], "ttl": 90}` (needs the right to grant rights at the root room) creates the account
+`drone:<name>` (type `base:DroneAccount`) with the given profiles and answers its id and a token
+(`token.token`, shown once). A drone account never grants rights or issues tokens for others, even
+with an administrator profile; it has no password and no interactive login. `GET /v1/drones` lists
+the drone accounts with `lastContact` (last use of a token), `openLocks`, `deactivated` and the
+last `errors` (`at`, `error_id`, `description`) of requests that failed. Deactivating a drone
+(`base:Account.deactivated = true`) or deleting it releases its locks at once.
 
 ## Uploads
 

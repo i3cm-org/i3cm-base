@@ -73,7 +73,7 @@ impl Store {
         }
         let mut ctx = Ctx {
             tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), guardian: true },
+            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), guardian: true, drone: false },
             rooms: RoomTree { root, parent: [(root, None)].into() },
             inactive: Default::default(),
             development,
@@ -367,6 +367,8 @@ impl Store {
         gctx.inactive.remove(name);
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.into()), function: Some("activate".into()), tool: None }).await?;
         // checked again with the write turn held: a concurrent activation may have won
+        // (an own lock, not the tenant clock: orders take the clock last)
+        sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-activate:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
         let already = sess.client().query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.is_some();
         if already {
             sess.abort().await;
@@ -441,6 +443,7 @@ impl Store {
                         &format!(
                             "WITH hit AS (SELECT DISTINCT ot.object_id FROM object_type ot WHERE ot.tenant_id=$1 AND ot.valid_to IS NULL AND ot.deleted_at IS NULL AND ot.type_name = ANY($2) \
                              AND NOT EXISTS (SELECT 1 FROM object_type x WHERE x.tenant_id=$1 AND x.object_id=ot.object_id AND x.type_name=$3 AND x.valid_to IS NULL AND x.deleted_at IS NULL)), \
+                             bump AS (UPDATE object o SET last_txn=$4 FROM hit WHERE o.tenant_id=$1 AND o.id=hit.object_id), \
                              ins AS (INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) SELECT $1, object_id, $3, true, $4 FROM hit RETURNING object_id) \
                              INSERT INTO {tb} (tenant_id, object_id, valid_from) SELECT $1, object_id, $4 FROM ins"
                         ),
@@ -450,6 +453,7 @@ impl Store {
                     .map_err(db)?;
                 imprinted += n as i64;
             }
+            sess.mark_wrote();
             sess.client().execute("INSERT INTO module_active (tenant_id, name, txn) VALUES ($1,$2,$3)", &[&tenant, &name, &sess.txn]).await.map_err(db)?;
             Ok::<_, BaseError>((m.rooms.clone(), m.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), carriers, rights, imprinted))
         }
@@ -523,7 +527,7 @@ impl Store {
             let name = m.name.clone();
             let mut gctx = Ctx {
                 tenant,
-                subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), guardian: true },
+                subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), guardian: true, drone: false },
                 rooms: rooms.clone(),
                 inactive: inactive.clone(),
                 development,

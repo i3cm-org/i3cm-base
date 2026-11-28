@@ -1,0 +1,417 @@
+//! Drone accounts, events on named filters, and what module code reads and writes beyond
+//! orders (content, texts and uploads by handle, the rooms of its module).
+
+use crate::context::{db, Ctx};
+use crate::read::{state_of, types_of};
+use crate::schema::type_table;
+use crate::{Auth, Store};
+use i3cm_core::catalog::{Art, ANY};
+use i3cm_core::{BaseError, Result};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use tokio_postgres::GenericClient;
+use uuid::Uuid;
+
+/// Bytes module code may read or hand over in one call (`content`, `text`, `upload`,
+/// `put_upload`).
+pub const MAX_MODULE_CONTENT: usize = 16 * 1024 * 1024;
+/// Open event streams and long polls per tenant.
+pub const MAX_EVENT_STREAMS: usize = 50;
+/// Longest wait of a long poll, in seconds.
+pub const MAX_EVENT_WAIT: u64 = 60;
+/// How long events are kept for resuming with `Last-Event-ID`, in seconds.
+pub const EVENT_RETENTION: i64 = 24 * 3600;
+/// Events returned per request.
+pub const EVENT_BATCH: i64 = 500;
+/// Errors kept per drone account for the control panel.
+pub const DRONE_ERRORS_KEPT: i64 = 20;
+
+/// One event of a named filter as a subscriber sees it.
+#[derive(Debug, Clone, Serialize)]
+pub struct FilterEvent {
+    pub seq: i64,
+    pub filter: String,
+    pub id: Uuid,
+    pub kind: String,
+}
+
+/// A slot of an open event stream or long poll; frees itself when dropped.
+pub struct StreamSlot {
+    store: Store,
+    tenant: Uuid,
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut m = self.store.streams.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.tenant) {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
+fn denied() -> BaseError {
+    BaseError::not_found("rights.denied", "not allowed or not found")
+}
+
+fn too_large(what: &str, size: usize) -> BaseError {
+    BaseError::invalid("module.content_too_large", "more bytes than module code may handle in one call")
+        .with("what", what)
+        .with("size", size.to_string())
+        .with("limit", MAX_MODULE_CONTENT.to_string())
+        .hint("hand larger files to a drone that uploads them in parts and passes handles")
+}
+
+impl Store {
+    fn may_grant_root(ctx: &Ctx) -> bool {
+        ctx.subject.may(Art::Grant, ANY, &[ctx.rooms.root])
+    }
+
+    /// Whether the caller may read object `id` now (any of its active types).
+    pub async fn readable_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
+        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        for t in self.model.table_types(&types.keys().cloned().collect()) {
+            if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
+                continue;
+            }
+            if self.may_obj(c, ctx, Art::Read, &t, &path, id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // ---------------------------------------------------------------- module code (A-12, A-13)
+
+    /// The rooms of a module as `{name: id}` (the names its catalog declares).
+    pub async fn module_rooms_on<C: GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<BTreeMap<String, Uuid>> {
+        let names: Vec<String> = self.model.catalog.modules.iter().find(|m| m.name == module).map(|m| m.rooms.clone()).unwrap_or_default();
+        let mut out = BTreeMap::new();
+        for r in c.query("SELECT name, room_id FROM module_room WHERE tenant_id=$1 AND name = ANY($2)", &[&tenant, &names]).await.map_err(db)? {
+            out.insert(r.get(0), r.get(1));
+        }
+        Ok(out)
+    }
+
+    /// Content of an object for module code, inside the open order.
+    pub async fn content_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<(Vec<u8>, String, Option<String>)> {
+        let (room, deleted) = state_of(c, ctx.tenant, id, None).await?.ok_or_else(denied)?;
+        if deleted.is_some() {
+            return Err(denied());
+        }
+        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        let mut ok = false;
+        for t in self.model.table_types(&types.keys().cloned().collect()) {
+            if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) || !self.model.type_def(&t).map(|d| d.content.is_some()).unwrap_or(false) {
+                continue;
+            }
+            if self.may_obj(c, ctx, Art::Read, &t, &path, id).await? {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return Err(denied());
+        }
+        let r = c
+            .query_opt("SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
+            .await
+            .map_err(db)?
+            .ok_or_else(|| BaseError::not_found("content.none", "the object has no content"))?;
+        let (sha, size): (String, i64) = (r.get(0), r.get(3));
+        if size as usize > MAX_MODULE_CONTENT {
+            return Err(too_large("content", size as usize));
+        }
+        let data = match self.body_of(c, &sha, size as u64).await? {
+            crate::uploads::ContentBody::Bytes(b) => b,
+            crate::uploads::ContentBody::File { path, .. } => tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}")))?,
+        };
+        Ok((data, r.get(1), r.get(2)))
+    }
+
+    /// A text of an object for module code, inside the open order.
+    pub async fn text_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, text_type: &str) -> Result<(String, String)> {
+        let def = self.model.text_type(text_type).ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type))?.clone();
+        let (room, deleted) = state_of(c, ctx.tenant, id, None).await?.ok_or_else(denied)?;
+        if deleted.is_some() || ctx.inactive.contains(i3cm_core::Model::module_of(&def.owner)) {
+            return Err(denied());
+        }
+        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        let tables = self.model.table_types(&types.keys().cloned().collect());
+        if !tables.iter().any(|t| *t == def.owner) || !self.may_obj(c, ctx, Art::Read, &def.owner, &path, id).await? {
+            return Err(denied());
+        }
+        let r = c
+            .query_opt("SELECT content, media_type FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_to IS NULL", &[&ctx.tenant, &id, &text_type])
+            .await
+            .map_err(db)?
+            .ok_or_else(|| BaseError::not_found("text.none", "the object has no such text"))?;
+        let content: String = r.get(0);
+        if content.len() > MAX_MODULE_CONTENT {
+            return Err(too_large("text", content.len()));
+        }
+        Ok((content, r.get(1)))
+    }
+
+    /// The bytes of a completed upload of the calling account, for module code.
+    pub async fn upload_bytes_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, handle: &str) -> Result<Vec<u8>> {
+        let fs = self.files()?;
+        let r = c
+            .query_opt("SELECT state, size, expires_at <= now() FROM upload WHERE id=$1 AND tenant_id=$2 AND account=$3", &[&handle, &ctx.tenant, &ctx.me()])
+            .await
+            .map_err(db)?
+            .ok_or_else(|| BaseError::not_found("upload.not_found", "no such upload of this account"))?;
+        let (state, size, expired): (String, Option<i64>, bool) = (r.get(0), r.get(1), r.get(2));
+        if state != "complete" || expired {
+            return Err(BaseError::invalid("upload.not_complete", "the upload is not complete or has expired").with("state", state));
+        }
+        let size = size.unwrap_or(0) as usize;
+        if size > MAX_MODULE_CONTENT {
+            return Err(too_large("upload", size));
+        }
+        let p = fs.root().join("staging").join(handle).join("data");
+        tokio::fs::read(&p).await.map_err(|e| BaseError::internal(format!("file store: read upload: {e}")))
+    }
+
+    /// Bytes from module code as a completed upload of the calling account, inside the open
+    /// order: a handle that the same order can assign with `content`. Not counted against the
+    /// open uploads of the account; a rolled back order leaves only a staging copy that the
+    /// sweep removes.
+    pub async fn put_upload_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, data: &[u8]) -> Result<String> {
+        if data.len() > MAX_MODULE_CONTENT {
+            return Err(too_large("put_upload", data.len()));
+        }
+        let fs = self.files()?;
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data));
+        let tmp = fs.root().join("tmp").join(Uuid::new_v4().simple().to_string());
+        if let Some(d) = tmp.parent() {
+            tokio::fs::create_dir_all(d).await.map_err(|e| BaseError::internal(format!("file store: {e}")))?;
+        }
+        tokio::fs::write(&tmp, data).await.map_err(|e| BaseError::internal(format!("file store: write: {e}")))?;
+        let id = format!("upl_{}", Uuid::new_v4().simple());
+        if let Err(e) = fs.keep_data(&id, &tmp) {
+            fs.drop_tmp(&tmp);
+            return Err(e);
+        }
+        c.execute(
+            "INSERT INTO upload (id, tenant_id, account, state, expires_at, sha256, size) VALUES ($1,$2,$3,'complete', now() + make_interval(secs => $4), $5, $6)",
+            &[&id, &ctx.tenant, &ctx.me(), &(fs.ttl as f64), &sha, &(data.len() as i64)],
+        )
+        .await
+        .map_err(db)?;
+        Ok(id)
+    }
+
+    // ---------------------------------------------------------------- events on named filters
+
+    /// A named filter that may carry events (and hooks): qualified name, entry type.
+    pub fn event_filter(&self, name: &str) -> Result<(String, String)> {
+        let n = name.strip_prefix('@').unwrap_or(name);
+        if !n.contains(':') {
+            return Err(BaseError::invalid("filter.unknown", "name the filter with its module: ns:name").with("filter", name).hint("use the qualified name, for example dms:needsMd"));
+        }
+        let def = self.model.named_filter(n, "").ok_or_else(|| BaseError::not_found("filter.unknown", "no such named filter").with("filter", n))?;
+        let ns = def.name.split(':').next().unwrap_or_default();
+        let f = i3cm_core::paths::filter_in(&self.model, &def.type_name, &def.filter, i3cm_core::paths::Origin::Catalog, ns, &Default::default())?;
+        if let Some(why) = f.not_bindable() {
+            return Err(BaseError::invalid("filter.not_bindable", "events need a filter without %me, now(), today() or paths over references").with("filter", n).with("reason", why));
+        }
+        Ok((def.name.clone(), def.type_name.clone()))
+    }
+
+    /// Record an event inside the order's transaction (gone with it if the order rolls back).
+    pub async fn record_filter_event<C: GenericClient>(&self, c: &C, tenant: Uuid, filter: &str, id: Uuid, kind: &str, type_name: &str) -> Result<()> {
+        let room: Option<Uuid> = state_of(c, tenant, id, None).await?.map(|(r, _)| r);
+        c.execute(
+            "INSERT INTO filter_event (tenant_id, filter, object_id, kind, type_name, room_id) VALUES ($1,$2,$3,$4,$5,$6)",
+            &[&tenant, &filter, &id, &kind, &type_name, &room],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    /// Reserve a stream slot of the tenant (SSE or long poll).
+    pub fn stream_slot(&self, tenant: Uuid) -> Result<StreamSlot> {
+        let mut m = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(tenant).or_default();
+        if *n >= MAX_EVENT_STREAMS {
+            return Err(BaseError::conflict("events.too_many", "too many open event streams in this tenant")
+                .with("limit", MAX_EVENT_STREAMS.to_string())
+                .hint("close idle streams or poll less often"));
+        }
+        *n += 1;
+        Ok(StreamSlot { store: self.clone(), tenant })
+    }
+
+    /// Events of a filter after `after` that the caller may see, and the last sequence number
+    /// looked at (so a cursor moves on past suppressed events). An enter is shown when the caller
+    /// may read the object now; a leave when it may read it now or, for an object deleted
+    /// since, holds an unconditional read right on its type in its last room.
+    pub async fn filter_events(&self, ctx: &Ctx, filter: &str, after: i64) -> Result<(Vec<FilterEvent>, i64)> {
+        let c = self.client().await?;
+        if after > 0 {
+            let upto: Option<i64> = c.query_opt("SELECT upto FROM filter_event_pruned WHERE tenant_id=$1", &[&ctx.tenant]).await.map_err(db)?.map(|r| r.get(0));
+            if upto.is_some_and(|u| after < u) {
+                return Err(BaseError::invalid("events.gone", "events after this id are no longer kept")
+                    .with("retention", format!("{EVENT_RETENTION} s"))
+                    .hint("read the filter's current objects with a query and continue from the newest event"));
+            }
+        }
+        let rows = c
+            .query(
+                "SELECT seq, object_id, kind, type_name, room_id FROM filter_event WHERE tenant_id=$1 AND filter=$2 AND seq > $3 ORDER BY seq LIMIT $4",
+                &[&ctx.tenant, &filter, &after, &EVENT_BATCH],
+            )
+            .await
+            .map_err(db)?;
+        let mut out = vec![];
+        let mut last = after;
+        for r in rows {
+            let (seq, id, kind, t, room): (i64, Uuid, String, String, Option<Uuid>) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
+            last = seq;
+            let mut show = self.readable_on(&**c, ctx, id).await?;
+            if !show && kind == "leave" && state_of(&**c, ctx.tenant, id, None).await?.is_none_or(|(_, d)| d.is_some()) {
+                let path = room.map(|r| ctx.rooms.path(r).unwrap_or_else(|_| vec![r])).unwrap_or_else(|| vec![ctx.rooms.root]);
+                show = !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && ctx.subject.may(Art::Read, &t, &path);
+            }
+            if show {
+                out.push(FilterEvent { seq, filter: filter.to_string(), id, kind });
+            }
+        }
+        Ok((out, last))
+    }
+
+    /// The newest event id of a filter (where a fresh subscriber starts).
+    pub async fn filter_event_head(&self, ctx: &Ctx, filter: &str) -> Result<i64> {
+        let c = self.client().await?;
+        Ok(c.query_one("SELECT coalesce(max(seq), 0) FROM filter_event WHERE tenant_id=$1 AND filter=$2", &[&ctx.tenant, &filter]).await.map_err(db)?.get(0))
+    }
+
+    /// Drop events older than the retention time and remember up to where per tenant.
+    pub async fn prune_events(&self) -> Result<()> {
+        let c = self.client().await?;
+        c.execute(
+            "INSERT INTO filter_event_pruned (tenant_id, upto) \
+             SELECT tenant_id, max(seq) + 1 FROM filter_event WHERE at < now() - make_interval(secs => $1) GROUP BY tenant_id \
+             ON CONFLICT (tenant_id) DO UPDATE SET upto = greatest(filter_event_pruned.upto, excluded.upto)",
+            &[&(EVENT_RETENTION as f64)],
+        )
+        .await
+        .map_err(db)?;
+        c.execute("DELETE FROM filter_event WHERE at < now() - make_interval(secs => $1)", &[&(EVENT_RETENTION as f64)]).await.map_err(db)?;
+        c.execute("DELETE FROM drone_error WHERE at < now() - interval '7 days'", &[]).await.map_err(db)?;
+        // expired locks: no longer in force anywhere, only kept until here
+        c.execute("DELETE FROM lease WHERE expires_at <= now() - interval '1 hour'", &[]).await.map_err(db)?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- drone accounts
+
+    /// Create a drone account: an agent account with the given profiles and a token (returned
+    /// once). Needs the right to grant rights.
+    pub async fn create_drone(&self, ctx: &Ctx, auth: &Auth, name: &str, profiles: &[String], ttl_days: Option<i64>) -> Result<Value> {
+        if !Self::may_grant_root(ctx) {
+            return Err(denied().with("art", "grant"));
+        }
+        let name = name.trim();
+        if name.is_empty() || name.len() > 100 {
+            return Err(BaseError::invalid("drone.bad_name", "a drone needs a name of 1 to 100 characters"));
+        }
+        {
+            let c = self.client().await?;
+            for p in profiles {
+                if c.query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&ctx.tenant, &p]).await.map_err(db)?.is_none() {
+                    return Err(BaseError::not_found("profile.unknown", "no such profile").with("profile", p.clone()).hint("list profiles with GET /v1/profiles"));
+                }
+            }
+        }
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("login".into(), json!(format!("drone:{name}")));
+        attrs.insert("purpose".into(), json!("drone"));
+        let op = crate::order::Op::Create { local: Some("d".into()), room: None, types: [("base:DroneAccount".to_string(), attrs)].into() };
+        let mut c2 = ctx.clone();
+        let res = self.execute(&mut c2, &crate::order::Order { dry_run: false, ops: vec![op], ..Default::default() }).await?;
+        let id = *res.created.get("d").ok_or_else(|| BaseError::internal("drone account not created"))?;
+        for p in profiles {
+            self.assign(ctx, p, id).await?;
+        }
+        let issued = self.create_token_with(ctx, auth, Some(id), Some("drone"), ttl_days).await?;
+        Ok(json!({"id": id, "name": name, "profiles": profiles, "token": serde_json::to_value(issued).unwrap_or_default()}))
+    }
+
+    /// The drone accounts of the tenant with last contact, open locks and recent errors.
+    pub async fn drones(&self, ctx: &Ctx) -> Result<Vec<Value>> {
+        if !Self::may_grant_root(ctx) {
+            return Err(denied().with("art", "grant"));
+        }
+        let acc = type_table(self.model.require_type("base:Account")?);
+        let drone = type_table(self.model.require_type("base:DroneAccount")?);
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                &format!(
+                    "SELECT a.object_id, a.\"login\", coalesce(a.\"deactivated\", false), \
+                     (SELECT max(last_used) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id), \
+                     (SELECT count(*) FROM lease l WHERE l.tenant_id=a.tenant_id AND l.holder=a.object_id AND l.expires_at > now()) \
+                     FROM {acc} a JOIN {drone} d ON d.tenant_id=a.tenant_id AND d.object_id=a.object_id AND d.valid_to IS NULL AND d.deleted_at IS NULL \
+                     WHERE a.tenant_id=$1 AND a.valid_to IS NULL AND a.deleted_at IS NULL ORDER BY a.\"login\""
+                ),
+                &[&ctx.tenant],
+            )
+            .await
+            .map_err(db)?;
+        let mut out = vec![];
+        for r in rows {
+            let id: Uuid = r.get(0);
+            let errors: Vec<Value> = c
+                .query("SELECT at, error_id, description FROM drone_error WHERE tenant_id=$1 AND account=$2 ORDER BY at DESC LIMIT $3", &[&ctx.tenant, &id, &DRONE_ERRORS_KEPT])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|e| json!({"at": e.get::<_, chrono::DateTime<chrono::Utc>>(0), "errorId": e.get::<_, String>(1), "description": e.get::<_, String>(2)}))
+                .collect();
+            let login: String = r.get(1);
+            out.push(json!({
+                "id": id,
+                "name": login.strip_prefix("drone:").unwrap_or(&login),
+                "deactivated": r.get::<_, bool>(2),
+                "lastContact": r.get::<_, Option<chrono::DateTime<chrono::Utc>>>(3),
+                "openLocks": r.get::<_, i64>(4),
+                "errors": errors,
+            }));
+        }
+        Ok(out)
+    }
+
+    /// Note a failed request of a drone account for the control panel (outside the failed
+    /// order's transaction).
+    pub async fn note_drone_error(&self, ctx: &Ctx, e: &BaseError) {
+        if !ctx.subject.drone {
+            return;
+        }
+        if let Ok(c) = self.client().await {
+            let _ = c
+                .execute("INSERT INTO drone_error (tenant_id, account, error_id, description) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &ctx.me(), &e.error_id, &e.description])
+                .await;
+        }
+    }
+
+    /// Whether an account is a drone account.
+    pub(crate) async fn is_drone<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<bool> {
+        let Some(d) = self.model.type_def("base:DroneAccount") else { return Ok(false) };
+        let t = type_table(d);
+        Ok(c.query_opt(&format!("SELECT 1 FROM {t} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL"), &[&tenant, &account]).await.map_err(db)?.is_some())
+    }
+
+    /// Free the locks of an account (deactivated drone).
+    pub(crate) async fn release_locks_of<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<()> {
+        c.execute("DELETE FROM lease WHERE tenant_id=$1 AND holder=$2", &[&tenant, &account]).await.map_err(db)?;
+        Ok(())
+    }
+}

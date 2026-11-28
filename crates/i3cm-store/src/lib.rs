@@ -11,6 +11,7 @@ pub mod files;
 pub mod fs;
 pub mod leases;
 pub mod context;
+pub mod drones;
 pub mod order;
 pub mod read;
 pub mod rights;
@@ -56,6 +57,8 @@ pub struct Store {
     /// One write turn per tenant inside this process: a writing transaction waits here before it
     /// takes a database connection, so writers of one tenant queue without holding connections.
     turns: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Open event streams and long polls per tenant in this process.
+    pub(crate) streams: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, usize>>>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -87,7 +90,7 @@ impl Store {
         cfg.pool = Some(pc);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
-        let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default() };
+        let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default(), streams: Default::default() };
         store.trigram = store.migrate().await?;
         Ok(store)
     }

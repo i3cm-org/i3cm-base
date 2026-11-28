@@ -323,6 +323,13 @@ impl Store {
     /// Returns the objects and the id to continue after, if there may be more.
     #[allow(clippy::too_many_arguments)]
     pub async fn query_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, expr: &str, after: Option<Uuid>, limit: i64, lang: &str) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
+        self.query_origin(c, ctx, t, expr, i3cm_core::paths::Origin::Query, after, limit, lang).await
+    }
+
+    /// As `query_in`, for an expression from the signed catalog (a named filter of a lock):
+    /// reference paths inside it are allowed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn query_origin(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, expr: &str, origin: i3cm_core::paths::Origin, after: Option<Uuid>, limit: i64, lang: &str) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
         let def = self.model.require_type(t)?;
         let limit = limit.clamp(1, 500);
         let access = self.access(ctx, Art::Read, t)?;
@@ -332,7 +339,7 @@ impl Store {
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
         let mut conds = String::new();
         if !expr.trim().is_empty() {
-            let f = i3cm_core::paths::filter_in(&self.model, t, expr, i3cm_core::paths::Origin::Query, i3cm_core::Model::module_of(t), &ctx.inactive)?;
+            let f = i3cm_core::paths::filter_in(&self.model, t, expr, origin, i3cm_core::Model::module_of(t), &ctx.inactive)?;
             conds.push_str(&format!(" AND {}", self.query_filter_sql(&f, t, ctx, &mut params)?));
         }
         if let Some(a) = after {
@@ -866,18 +873,20 @@ impl Store {
         let _turn = self.write_turn(ctx.tenant).await;
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        let (txn, seq) = crate::session::clock(&*tx, ctx.tenant).await?;
         let exists = tx.query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&ctx.tenant, &profile]).await.map_err(db)?.is_some();
         if !exists {
             return Err(BaseError::invalid("profile.unknown", "unknown profile").with("profile", profile));
         }
+        // locks in the order orders take them: the object, the administrators, the clock
+        tx.query("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &carrier]).await.map_err(db)?;
         let set = types_of(&*tx, ctx.tenant, carrier, None).await?;
         if !self.model.set_is_a(set.keys(), "base:Carrier") {
             return Err(BaseError::invalid("assignment.not_a_carrier", "profiles can only be assigned to groups and accounts"));
         }
         // a profile with `-` or `block` rights can take the right to grant away as well
-        tx.execute("INSERT INTO txn (tenant_id, id, account, seq) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &txn, &ctx.me(), &seq]).await.map_err(db)?;
         crate::admin::lock_admins(&*tx, ctx.tenant).await?;
+        let (txn, seq) = crate::session::clock(&*tx, ctx.tenant).await?;
+        tx.execute("INSERT INTO txn (tenant_id, id, account, seq) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &txn, &ctx.me(), &seq]).await.map_err(db)?;
         let had = self.has_admin(&*tx, ctx.tenant).await?;
         let id = Uuid::new_v4();
         tx.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1,$2,$3,$4,$5)", &[&ctx.tenant, &id, &profile, &carrier, &txn])
@@ -916,9 +925,9 @@ impl Store {
         let _turn = self.write_turn(ctx.tenant).await;
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
+        crate::admin::lock_admins(&*tx, ctx.tenant).await?;
         let (txn, seq) = crate::session::clock(&*tx, ctx.tenant).await?;
         tx.execute("INSERT INTO txn (tenant_id, id, account, seq) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &txn, &ctx.me(), &seq]).await.map_err(db)?;
-        crate::admin::lock_admins(&*tx, ctx.tenant).await?;
         let had = self.has_admin(&*tx, ctx.tenant).await?;
         let n = tx
             .execute("UPDATE assignment SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id, &txn])

@@ -109,7 +109,8 @@ impl Env {
 
     async fn with_catalog(model: &Path, url: &str) -> Env {
         let (_, dir) = example();
-        let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap();
+        let data = std::env::temp_dir().join(format!("i3cm-mod-data-{}", uuid::Uuid::new_v4()));
+        let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
         let rt = i3cm_server::runtime(&store, dir).unwrap();
         let init = store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt.clone()), "127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -952,4 +953,147 @@ fn hooks_refuse_filters_with_me_time_or_paths_at_load() {
     std::fs::write(&p, cat.to_string()).unwrap();
     let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("filter.not_required"), "{e}");
+}
+
+
+/// Module code reads content, texts and uploads by handle, hands bytes over as a new upload that
+/// the same order assigns, and names a room of its module by name; more than 16 MiB is refused.
+#[test]
+fn module_code_reads_and_writes_bytes_and_names_its_rooms() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "src"}}},
+            {"op": "content", "id": "d", "mediaType": "text/plain", "filename": "a.txt", "base64": "YWJj"},
+            {"op": "text", "id": "d", "textType": "example:summary", "content": "short"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let doc = v["created"]["d"].as_str().unwrap().to_string();
+        let (code, v) = e.op("files", json!({"doc": doc})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((v["size"].as_u64(), v["back"].as_u64(), v["summary"].as_str()), (Some(3), Some(8), Some("short")), "{v}");
+        let example_room = v["rooms"]["example"].as_str().unwrap().to_string();
+        let copy = v["copy"].as_str().unwrap().to_string();
+        let r = e.http.get(format!("{}/v1/objects/{copy}/content", e.base)).bearer_auth(&e.token).send().await.unwrap();
+        assert_eq!(r.text().await.unwrap(), "copy:abc");
+        let (_, obj) = e.get(&format!("/v1/objects/{copy}")).await;
+        assert_eq!(obj["room"].as_str(), Some(example_room.as_str()), "created in the room named by the module: {obj}");
+        let (code, v) = e.op("tooBig", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.content_too_large")), "{v}");
+    });
+}
+
+/// Events of a named filter: a long poll gets enter and leave, a subscriber that may not read the
+/// object gets nothing, the wait is bounded, unqualified names and too long waits are refused, and
+/// a Server-Sent Events stream delivers within a second.
+#[test]
+fn filter_events_reach_subscribers_who_may_read() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let ev = |after: i64, wait: u64| format!("/v1/filters/example:open/events?after={after}&wait={wait}");
+        let (code, v) = e.get("/v1/filters/example:open/events").await;
+        assert_eq!(code, 200, "{v}");
+        let head = v["next"].as_i64().unwrap();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "x", "status": "open"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.get(&ev(head, 5)).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((v["events"][0]["id"].as_str(), v["events"][0]["kind"].as_str()), (Some(id.as_str()), Some("enter")), "{v}");
+        let after_enter = v["next"].as_i64().unwrap();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"status": "done"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, v) = e.get(&ev(after_enter, 5)).await;
+        assert_eq!(v["events"][0]["kind"].as_str(), Some("leave"), "{v}");
+        // a subscriber without read right sees nothing, but its cursor moves on
+        let (pid, ptoken) = {
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "p", "types": {"base:Person": {"firstName": "N", "lastName": "R"}, "base:PersonAccount": {"login": "noread"}}}]})).await;
+            assert_eq!(code, 200, "{v}");
+            let pid = v["created"]["p"].as_str().unwrap().to_string();
+            let (code, t) = e.post("/v1/tokens", json!({"account": pid})).await;
+            assert_eq!(code, 200, "{t}");
+            (pid, t["token"].as_str().unwrap().to_string())
+        };
+        let _ = pid;
+        let r = e.http.get(format!("{}{}", e.base, ev(head, 0))).bearer_auth(&ptoken).send().await.unwrap();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["events"].as_array().map(|a| a.len()), Some(0), "{v}");
+        assert!(v["next"].as_i64().unwrap() > head, "{v}");
+        // the wait is bounded
+        let t0 = std::time::Instant::now();
+        let (code, v) = e.get(&ev(i64::MAX - 1, 1)).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(4));
+        let (code, v) = e.get(&ev(head, 61)).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("events.wait_too_long")), "{v}");
+        let (code, v) = e.get("/v1/filters/open/events").await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("filter.unknown")), "{v}");
+        // Server-Sent Events, resumed from an id
+        let resp = e.http.get(format!("{}/v1/filters/example:open/events", e.base)).bearer_auth(&e.token).header("Accept", "text/event-stream").header("Last-Event-ID", head.to_string()).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut stream = resp.bytes_stream();
+        let mut seen = String::new();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use futures_util::StreamExt;
+            while let Some(chunk) = stream.next().await {
+                seen.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                if seen.contains("event: enter") && seen.contains(&id) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(got.ok(), Some(true), "{seen}");
+    });
+}
+
+/// Drone accounts: created by an administrator with profiles and a token; they cannot grant; the
+/// control panel shows contact, locks and errors; deactivating one frees its locks.
+#[test]
+fn drone_accounts_hold_locks_but_never_grant() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "w", "status": "open"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, d) = e.post("/v1/drones", json!({"name": "ocr-1", "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let (did, dtoken) = (d["id"].as_str().unwrap().to_string(), d["token"]["token"].as_str().unwrap().to_string());
+        let dpost = |path: &str, body: Value| e.http.post(format!("{}{path}", e.base)).bearer_auth(&dtoken).json(&body).send();
+        let r = dpost("/v1/locks", json!({"filter": "@example:open", "limit": 5, "ttl": 60})).await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let lock: Value = r.json().await.unwrap();
+        assert_eq!(lock["objects"].as_array().map(|a| a.len()), Some(1), "{lock}");
+        // never the right to grant, whatever the profile says
+        let r = dpost("/v1/assignments", json!({"profile": "example:writer", "carrier": did})).await.unwrap();
+        assert_eq!(r.status().as_u16(), 404);
+        // also not with the administrator profile (a guardian otherwise): no grant, no assignment
+        let (code, d2) = e.post("/v1/drones", json!({"name": "boss", "profiles": ["base:admin"]})).await;
+        assert_eq!(code, 200, "{d2}");
+        let boss = d2["token"]["token"].as_str().unwrap().to_string();
+        let r = e.http.post(format!("{}/v1/assignments", e.base)).bearer_auth(&boss).json(&json!({"profile": "example:writer", "carrier": did})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "a drone with the admin profile cannot grant");
+        let r = e.http.post(format!("{}/v1/tokens", e.base)).bearer_auth(&boss).json(&json!({"account": did})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "nor issue tokens for others");
+        let r = dpost("/v1/locks", json!({"objects": [uuid::Uuid::new_v4()]})).await.unwrap();
+        assert!(r.status().is_client_error(), "a failed request of a drone is noted");
+        let (code, list) = e.get("/v1/drones").await;
+        assert_eq!(code, 200, "{list}");
+        let me = list.as_array().unwrap().iter().find(|x| x["id"] == did.as_str()).unwrap().clone();
+        assert_eq!((me["name"].as_str(), me["openLocks"].as_i64()), (Some("ocr-1"), Some(1)), "{me}");
+        assert!(me["lastContact"].is_string(), "{me}");
+        assert!(!me["errors"].as_array().unwrap().is_empty(), "{me}");
+        let r = e.http.get(format!("{}/v1/drones", e.base)).bearer_auth(&dtoken).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "a drone does not see the control panel");
+        // deactivating the drone frees its locks; its token stops working
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": did, "types": {"base:Account": {"deactivated": true}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, list) = e.get("/v1/drones").await;
+        let me = list.as_array().unwrap().iter().find(|x| x["id"] == did.as_str()).unwrap().clone();
+        assert_eq!((me["openLocks"].as_i64(), me["deactivated"].as_bool()), (Some(0), Some(true)), "{me}");
+        let r = dpost("/v1/locks", json!({"filter": "@example:open"})).await.unwrap();
+        assert_eq!(r.status().as_u16(), 401);
+    });
 }

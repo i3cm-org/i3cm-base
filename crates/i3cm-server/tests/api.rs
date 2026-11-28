@@ -2240,6 +2240,47 @@ async fn locks_hold_objects() {
     assert_eq!(n, 1);
 }
 
+/// A presented lock counts only if the caller holds it as a write lock; a caller who may not read
+/// an object learns nothing about its locks or versions; locking needs the object readable.
+#[tokio::test]
+async fn presented_locks_belong_to_their_holder() {
+    let env = env().await;
+    let (x, _) = env.person("lena", &[]).await;
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let req = |v: Value| -> i3cm_store::leases::LockRequest { serde_json::from_value(v).unwrap() };
+    let upd = |locks: Vec<String>, expect: Option<i64>| -> i3cm_store::Order {
+        let mut o = json!({"ops": [{"op": "update", "id": x.to_string(), "types": {"base:Person": {"lastName": "l"}}}], "locks": locks});
+        if let Some(v) = expect { o["expectVersions"] = json!({x.to_string(): v}); }
+        serde_json::from_value(o).unwrap()
+    };
+    // a reader with write on persons, and a nobody
+    let (w, _) = env.person("wanda", &[]).await;
+    for p in ["base:person-clerk", "base:reader"] {
+        env.store.assign(&ctx, p, w).await.unwrap();
+    }
+    let wctx = env.store.ctx(env.init.tenant, w).await.unwrap();
+    let (n, _) = env.person("nobody", &[]).await;
+    let nctx = env.store.ctx(env.init.tenant, n).await.unwrap();
+    let g = env.store.lock_objects(&ctx, &req(json!({"objects": [x], "ttl": 60}))).await.unwrap();
+    // someone else's lock id does not open the object
+    let mut c = wctx.clone();
+    assert_eq!(env.store.execute(&mut c, &upd(vec![g.lock.clone()], None)).await.unwrap_err().error_id, "lock.held");
+    // a caller without read learns neither lock nor version
+    let mut c = nctx.clone();
+    assert_eq!(env.store.execute(&mut c, &upd(vec![], None)).await.unwrap_err().error_id, "rights.denied");
+    let mut c = nctx.clone();
+    assert_eq!(env.store.execute(&mut c, &upd(vec![], Some(1))).await.unwrap_err().error_id, "rights.denied");
+    assert_eq!(env.store.lock_objects(&nctx, &req(json!({"objects": [x]}))).await.unwrap_err().error_id, "rights.denied");
+    env.store.release_lock(&ctx, &g.lock, false).await.unwrap();
+    // an own read lock does not allow writing
+    let r = env.store.lock_objects(&ctx, &req(json!({"objects": [x], "mode": "read"}))).await.unwrap();
+    let mut c = ctx.clone();
+    assert_eq!(env.store.execute(&mut c, &upd(vec![r.lock.clone()], None)).await.unwrap_err().error_id, "lock.held");
+    env.store.release_lock(&ctx, &r.lock, false).await.unwrap();
+    let mut c = ctx.clone();
+    env.store.execute(&mut c, &upd(vec![], None)).await.unwrap();
+}
+
 /// `content: null` ends a text: no current text afterwards, the history keeps it; content given as
 /// base64 by an order that fails leaves no blob behind.
 #[tokio::test]

@@ -79,17 +79,36 @@ impl Store {
                 return Ok(true);
             }
         }
+        // attaching an annotation needs the object readable, and the right to create it
+        if !self.readable_on(c, ctx, id).await? {
+            return Ok(false);
+        }
         for t in types.keys() {
             for a in self.model.attachable_types(t) {
-                if ctx.inactive.contains(i3cm_core::Model::module_of(&a.name)) {
+                if ctx.inactive.contains(i3cm_core::Model::module_of(&a.name)) || types.contains_key(&a.name) {
                     continue;
                 }
-                if ctx.subject.may(Art::Create, &a.name, &path) || ctx.subject.may(Art::Write, &a.name, &path) {
+                if ctx.subject.may(Art::Create, &a.name, &path) {
                     return Ok(true);
                 }
             }
         }
         Ok(false)
+    }
+
+    /// Does the object still match the named filter (a catalog expression, paths allowed)?
+    async fn matches_named(&self, c: &tokio_postgres::Client, ctx: &Ctx, f: &str, id: Uuid) -> Result<bool> {
+        let name = f.trim_start_matches('@');
+        let Some(def) = self.model.named_filter(name, "") else { return Ok(false) };
+        let filter = i3cm_core::paths::filter_in(&self.model, &def.type_name, &format!("@{}", def.name), i3cm_core::paths::Origin::Catalog, i3cm_core::Model::module_of(&def.type_name), &ctx.inactive)?;
+        let mut params: Vec<crate::sql::Param> = vec![Box::new(ctx.tenant), Box::new(id)];
+        let cond = self.query_filter_sql(&filter, &def.type_name, ctx, &mut params)?;
+        let tb = crate::schema::type_table(self.model.require_type(&def.type_name)?);
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+             WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {cond})"
+        );
+        Ok(c.query_one(&sql, &crate::sql::refs(&params)).await.map_err(db)?.get(0))
     }
 
     /// An object and its parts, transitively.
@@ -142,8 +161,7 @@ impl Store {
         }
         let ttl = ttl_of(req.ttl)?;
         // one lock decision per tenant at a time (short)
-        tx.execute("SELECT pg_advisory_xact_lock(hashtext('lease:' || $1::text))", &[&ctx.tenant.to_string()]).await.map_err(db)?;
-        tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND expires_at <= now()", &[&ctx.tenant]).await.map_err(db)?;
+        tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('lease:' || $1::text, 0))", &[&ctx.tenant.to_string()]).await.map_err(db)?;
         let chosen: Vec<Uuid> = match &req.filter {
             Some(f) => {
                 if !req.objects.is_empty() {
@@ -160,7 +178,7 @@ impl Store {
                 let mut out = vec![];
                 let mut after = None;
                 'pages: loop {
-                    let (page, next) = self.query_in(tx, ctx, &def.type_name, &format!("@{}", def.name), after, 100, "en").await?;
+                    let (page, next) = self.query_origin(tx, ctx, &def.type_name, &format!("@{}", def.name), i3cm_core::paths::Origin::Catalog, after, 100, "en").await?;
                     for v in page {
                         let parts = self.lock_closure(tx, ctx.tenant, v.id).await?;
                         if self.held_by_other(tx, ctx, &parts, &mode).await?.is_some() || !self.may_lock(tx, ctx, v.id).await? {
@@ -203,6 +221,38 @@ impl Store {
         // order that comes later sees this lock
         tx.batch_execute(&format!("SET LOCAL lock_timeout = '{}s'", crate::session::LOCK_WAIT_SECS)).await.map_err(db)?;
         tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&ctx.tenant, &all]).await.map_err(db)?;
+        // with the rows held, decide again: an order that finished meanwhile may have deleted,
+        // moved or changed an object, or attached new parts
+        let mut chosen = chosen;
+        let mut kept = vec![];
+        for id in &chosen {
+            let still = self.may_lock(tx, ctx, *id).await?
+                && match &req.filter {
+                    Some(f) => self.matches_named(tx, ctx, f, *id).await?,
+                    None => true,
+                };
+            if still {
+                kept.push(*id);
+            } else if req.filter.is_none() {
+                return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("id", id.to_string()));
+            }
+        }
+        chosen = kept;
+        let mut all: Vec<Uuid> = vec![];
+        loop {
+            let mut now = vec![];
+            for id in &chosen {
+                now.extend(self.lock_closure(tx, ctx.tenant, *id).await?);
+            }
+            now.sort();
+            now.dedup();
+            let new: Vec<Uuid> = now.iter().copied().filter(|i| !all.contains(i)).collect();
+            if new.is_empty() {
+                break;
+            }
+            tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&ctx.tenant, &new]).await.map_err(db)?;
+            all = now;
+        }
         if let Some(r) = self.held_by_other(tx, ctx, &all, &mode).await? {
             let (oid, holder, until, m): (Uuid, Uuid, String, String) = (r.get(1), r.get(2), r.get(3), r.get(4));
             return Err(BaseError::conflict("lock.held", "the object is locked by someone else")

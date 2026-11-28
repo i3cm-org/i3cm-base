@@ -498,6 +498,7 @@ impl Store {
             }
             fs.clean_tmp();
         }
+        self.prune_events().await?;
         Ok(expired.len() as u64)
     }
 

@@ -204,6 +204,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/uploads/{id}/complete", post(files::complete))
         .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text).delete(delete_text))
         .route("/v1/locks", post(take_lock))
+        .route("/v1/drones", post(create_drone).get(drones))
+        .route("/v1/filters/{name}/events", get(filter_events))
         .route("/v1/locks/{id}", delete(release_lock))
         .route("/v1/locks/{id}/refresh", post(refresh_lock))
         .route("/v1/references", post(link))
@@ -510,7 +512,99 @@ struct BreakQ {
 
 async fn take_lock(State(s): State<Store>, h: HeaderMap, Json(b): Json<i3cm_store::leases::LockRequest>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(serde_json::to_value(s.lock_objects(&r.ctx, &b).await?).unwrap_or_default()))
+    match s.lock_objects(&r.ctx, &b).await {
+        Ok(g) => Ok(Json(serde_json::to_value(g).unwrap_or_default())),
+        Err(e) => {
+            s.note_drone_error(&r.ctx, &e).await;
+            Err(e.into())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DroneBody {
+    name: String,
+    #[serde(default)]
+    profiles: Vec<String>,
+    #[serde(default)]
+    ttl: Option<i64>,
+}
+
+async fn create_drone(State(s): State<Store>, h: HeaderMap, Json(b): Json<DroneBody>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.create_drone(&r.ctx, &r.auth, &b.name, &b.profiles, b.ttl).await?))
+}
+
+async fn drones(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(Value::Array(s.drones(&r.ctx).await?)))
+}
+
+#[derive(Deserialize, Default)]
+struct EventsQ {
+    after: Option<i64>,
+    wait: Option<u64>,
+}
+
+/// Events of a named filter: Server-Sent Events (`Accept: text/event-stream`, resumable with
+/// `Last-Event-ID`) or a long poll (`?after=&wait=`) answering `{events, next}`.
+async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<String>, Query(q): Query<EventsQ>) -> R<Response> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    let r = auth(&s, &h).await?;
+    let (filter, _) = s.event_filter(&name)?;
+    let wait = q.wait.unwrap_or(0);
+    if wait > i3cm_store::drones::MAX_EVENT_WAIT {
+        return Err(BaseError::invalid("events.wait_too_long", "the wait of a long poll is too long")
+            .with("limit", format!("{} s", i3cm_store::drones::MAX_EVENT_WAIT))
+            .hint("poll again after the answer")
+            .into());
+    }
+    let last_id = h.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<i64>().ok());
+    let start = match last_id.or(q.after) {
+        Some(a) => a,
+        None => s.filter_event_head(&r.ctx, &filter).await?,
+    };
+    let slot = s.stream_slot(r.ctx.tenant)?;
+    let sse = h.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("text/event-stream"));
+    if !sse {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+        let mut cursor = start;
+        loop {
+            let (events, last) = s.filter_events(&r.ctx, &filter, cursor).await?;
+            cursor = last;
+            if !events.is_empty() || std::time::Instant::now() >= deadline {
+                drop(slot);
+                return Ok(Json(json!({"events": events, "next": cursor})).into_response());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+    // check resumability before the stream starts
+    s.filter_events(&r.ctx, &filter, start).await?;
+    let ctx = r.ctx.clone();
+    let stream = futures_util::stream::unfold((s, ctx, filter, start, slot, std::collections::VecDeque::<i3cm_store::drones::FilterEvent>::new()), |(s, ctx, filter, mut cursor, slot, mut queue)| async move {
+        loop {
+            if let Some(e) = queue.pop_front() {
+                let ev = Event::default().id(e.seq.to_string()).event(e.kind.clone()).data(json!({"id": e.id, "filter": e.filter}).to_string());
+                return Some((Ok::<_, std::convert::Infallible>(ev), (s, ctx, filter, cursor, slot, queue)));
+            }
+            match s.filter_events(&ctx, &filter, cursor).await {
+                Ok((events, last)) => {
+                    cursor = last;
+                    queue.extend(events);
+                    if queue.is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                }
+                Err(e) => {
+                    let ev = Event::default().event("error").data(serde_json::to_string(&e).unwrap_or_default());
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    return Some((Ok(ev), (s, ctx, filter, cursor, slot, queue)));
+                }
+            }
+        }
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))).into_response())
 }
 
 async fn refresh_lock(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, body: Option<Json<RefreshBody>>) -> R<Json<Value>> {

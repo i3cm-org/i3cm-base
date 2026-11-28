@@ -120,6 +120,25 @@ impl Guest for Example {
                 conn.order(&ops.to_string())?;
                 Ok("{}".into())
             }
+            // reading and writing bytes from module code: content, text, upload by handle, a new
+            // upload assigned in the same order, a room named by its module name
+            "files" => {
+                let doc = args["doc"].as_str().unwrap_or_default();
+                let rooms: Value = serde_json::from_str(&conn.rooms()?).map_err(|e| e.to_string())?;
+                let bytes = conn.content(doc)?;
+                let summary = conn.text(doc, "example:summary").unwrap_or_default();
+                let mut copy = b"copy:".to_vec();
+                copy.extend_from_slice(&bytes);
+                let handle = conn.put_upload(&copy)?;
+                let back = conn.upload(&handle)?;
+                let ops = json!([
+                    { "op": "create", "ref": "c", "room": "example", "types": { "example:Doc": { "name": "copy" } } },
+                    { "op": "content", "id": "c", "mediaType": "text/plain", "filename": "copy.txt", "upload": handle }
+                ]);
+                let created: Value = serde_json::from_str(&conn.order(&ops.to_string())?).map_err(|e| e.to_string())?;
+                Ok(json!({ "rooms": rooms, "size": bytes.len(), "summary": summary, "back": back.len(), "copy": created["c"] }).to_string())
+            }
+            "tooBig" => conn.put_upload(&vec![0u8; 16 * 1024 * 1024 + 1]),
             "spin" => {
                 #[allow(clippy::empty_loop)]
                 loop {}

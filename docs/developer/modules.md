@@ -7,8 +7,10 @@ type compiler `typecat` reads it next to the kernel's own types and produces one
 
 For module code: an order of module code (operation, hook, schedule) has 10 s (`ORDER_TIMEOUT`,
 `module.timeout`), chains of hooks and calls end at depth 16 (`module.depth`), rights paths have at
-most 3 steps (`MAX_RIGHTS_STEPS`). Contents written by module code as base64 are not limited yet; this
-transition ends when module code takes upload handles. All limits of the API with value, reason and
+most 3 steps (`MAX_RIGHTS_STEPS`). Content module code reads or hands over (`content`, `text`,
+`upload`, `put-upload`) is at most 16 MiB (`MAX_MODULE_CONTENT`, `module.content_too_large`), at
+most 200 new uploads per order (`MAX_ORDER_PUT_UPLOADS`). Contents written as base64 are not
+limited yet; use `put-upload`. All limits of the API with value, reason and
 error: [api.md](api.md#limits).
 
 ## Layout
@@ -108,7 +110,8 @@ that re-exports them, e.g. `import { Document } from "@i3cm/dms"`.
 Operations and hooks are a WebAssembly component (`wasm32-wasip2`) built from the module's `ops/`
 directory against the kernel's WIT world `i3cm:module` (`wit/module.wit`): the module exports
 `run(conn, op, params) -> result<string, string>`; the kernel hands it a `connection` with `me`,
-`get`, `query`, `ends`, `order`, `call` and `impersonate`. One order is one database transaction;
+`get`, `query`, `ends`, `order`, `call`, `impersonate`, `rooms`, `content`, `text`, `upload` and
+`put-upload`. One order is one database transaction;
 writes go in immediately, any error or trap aborts the whole order; every order has a deadline of
 10 s. Everything a handle reads or writes is checked against the rights of its identity.
 
@@ -120,9 +123,21 @@ writes go in immediately, any error or trap aborts the whole order; every order 
 | `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id}` |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
 | `impersonate(carrier)` | a handle acting as a carrier of this module, for operations marked for it |
+| `rooms()` | the rooms of this module in the tenant as `{name: id}` |
+| `content(id)` | the bytes of an object's content (read right needed) |
+| `text(id, text-type)` | a text of an object |
+| `upload(handle)` | the bytes of a completed upload of the caller (`upl_…`), e.g. one a client handed to an operation |
+| `put-upload(data)` | stores bytes as a completed upload of the handle's identity and returns its handle; an `order` assigns it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "upload": "<handle>"}`; not on a read-only handle |
 
-The WIT package is `i3cm:module@0.6.1`, a compatible extension of `0.6.0`: components built against
-`0.6.0` keep running; use `0.6.1` for `ends`.
+In `order`, the `room` of `create` and `move` may also be the name of one of the module's own
+rooms (`"room": "example"`). Errors of kernel functions come back as the JSON error object
+`{"error_id", "description", "params", "hint"}`; returned unchanged by an operation, they keep their
+HTTP status (`lock.held` stays 409, `rights.denied` 404). A handle of a carrier writes with the locks
+and expected versions of the order that called it.
+
+The WIT package is `i3cm:module@0.6.2`, a compatible extension of `0.6.0` and `0.6.1`: components
+built against those keep running; use `0.6.2` for `rooms`, `content`, `text`, `upload` and
+`put-upload`.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
 schedule) with its code in Rust (`wit-bindgen`).
 
