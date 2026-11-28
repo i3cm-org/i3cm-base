@@ -286,7 +286,7 @@ pub const INIT_TOKEN_TTL_DAYS: i64 = 1;
 /// Longest lifetime of a token.
 pub const TOKEN_TTL_MAX_DAYS: i64 = 365;
 
-fn check_ttl(ttl_days: Option<i64>) -> Result<i64> {
+pub(crate) fn check_ttl(ttl_days: Option<i64>) -> Result<i64> {
     let days = ttl_days.unwrap_or(TOKEN_TTL_DAYS);
     if !(1..=TOKEN_TTL_MAX_DAYS).contains(&days) {
         return Err(BaseError::invalid("token.bad_ttl", "ttl must be between 1 and 365 days").with("ttl", days));
@@ -437,18 +437,34 @@ impl Store {
                     return Err(BaseError::invalid("module.catch_up_value", "an imprinted type with required attributes needs catch-up values").with("type", t.name.clone()));
                 }
                 let tb = type_table(t);
+                let hosts: Vec<String> = t.imprints_on.iter().flat_map(|x| self.model.subtypes_closure(x)).collect();
+                // live objects only, locked in id order like every order locks; one that a later
+                // order changed meanwhile makes the activation repeat with a newer number
+                let rows = sess
+                    .client()
+                    .query(
+                        "SELECT o.id, coalesce(o.last_txn, o.created_txn) FROM object o WHERE o.tenant_id=$1 AND o.id IN ( \
+                           SELECT DISTINCT ot.object_id FROM object_type ot \
+                           JOIN object_state st ON st.tenant_id=ot.tenant_id AND st.object_id=ot.object_id AND st.valid_to IS NULL AND st.deleted_at IS NULL \
+                           WHERE ot.tenant_id=$1 AND ot.valid_to IS NULL AND ot.deleted_at IS NULL AND ot.type_name = ANY($2) \
+                           AND NOT EXISTS (SELECT 1 FROM object_type x WHERE x.tenant_id=$1 AND x.object_id=ot.object_id AND x.type_name=$3 AND x.valid_to IS NULL AND x.deleted_at IS NULL)) \
+                         ORDER BY o.id FOR UPDATE",
+                        &[&tenant, &hosts, &t.name],
+                    )
+                    .await
+                    .map_err(db)?;
+                if let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > sess.txn) {
+                    return Err(BaseError::conflict("order.retry", "a later order changed an object first").with("id", r.get::<_, Uuid>(0).to_string()).hint("activate the module again"));
+                }
+                let hit: Vec<Uuid> = rows.iter().map(|r| r.get(0)).collect();
+                sess.client().execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &hit, &sess.txn]).await.map_err(db)?;
+                sess.client()
+                    .execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) SELECT $1, x, $3, true, $4 FROM unnest($2::uuid[]) x", &[&tenant, &hit, &t.name, &sess.txn])
+                    .await
+                    .map_err(db)?;
                 let n = sess
                     .client()
-                    .execute(
-                        &format!(
-                            "WITH hit AS (SELECT DISTINCT ot.object_id FROM object_type ot WHERE ot.tenant_id=$1 AND ot.valid_to IS NULL AND ot.deleted_at IS NULL AND ot.type_name = ANY($2) \
-                             AND NOT EXISTS (SELECT 1 FROM object_type x WHERE x.tenant_id=$1 AND x.object_id=ot.object_id AND x.type_name=$3 AND x.valid_to IS NULL AND x.deleted_at IS NULL)), \
-                             bump AS (UPDATE object o SET last_txn=$4 FROM hit WHERE o.tenant_id=$1 AND o.id=hit.object_id), \
-                             ins AS (INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) SELECT $1, object_id, $3, true, $4 FROM hit RETURNING object_id) \
-                             INSERT INTO {tb} (tenant_id, object_id, valid_from) SELECT $1, object_id, $4 FROM ins"
-                        ),
-                        &[&tenant, &t.imprints_on.iter().flat_map(|x| self.model.subtypes_closure(x)).collect::<Vec<String>>(), &t.name, &sess.txn],
-                    )
+                    .execute(&format!("INSERT INTO {tb} (tenant_id, object_id, valid_from) SELECT $1, x, $3 FROM unnest($2::uuid[]) x"), &[&tenant, &hit, &sess.txn])
                     .await
                     .map_err(db)?;
                 imprinted += n as i64;
@@ -680,6 +696,7 @@ impl Store {
             match res {
                 Ok(changes) if changes.is_empty() => sess.abort().await,
                 Ok(changes) => {
+                    sess.mark_wrote();
                     sess.finish(self, &mut gctx, true).await?;
                     out.changes.extend(changes);
                 }

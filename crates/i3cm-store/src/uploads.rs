@@ -9,6 +9,43 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use tokio_postgres::GenericClient;
 
+/// An upload taken by an order: its file and what it was opened with.
+pub struct Consumed {
+    pub sha256: String,
+    pub size: i64,
+    pub media_type: Option<String>,
+    pub filename: Option<String>,
+}
+
+/// What a client may say about a file when it opens an upload.
+#[derive(Debug, Clone, Default)]
+pub struct UploadMeta {
+    pub sha256: Option<String>,
+    pub media_type: Option<String>,
+    pub filename: Option<String>,
+}
+
+impl UploadMeta {
+    fn check(&self) -> Result<()> {
+        if let Some(s) = &self.sha256
+            && !valid_sha(s)
+        {
+            return Err(BaseError::invalid("upload.bad_checksum", "sha256 must be 64 lowercase hex digits"));
+        }
+        if let Some(m) = &self.media_type
+            && (m.is_empty() || m.len() > 255 || !m.contains('/') || m.chars().any(|c| c.is_control() || c.is_whitespace()))
+        {
+            return Err(BaseError::invalid("upload.bad_media_type", "mediaType must look like type/subtype").with("mediaType", m.clone()));
+        }
+        if let Some(f) = &self.filename
+            && (f.is_empty() || f.len() > 255 || f.chars().any(|c| c.is_control() || c == '/' || c == '\\'))
+        {
+            return Err(BaseError::invalid("upload.bad_filename", "filename must be 1 to 255 characters without path separators"));
+        }
+        Ok(())
+    }
+}
+
 /// Highest part number of an upload.
 pub const MAX_UPLOAD_PARTS: i32 = 100_000;
 
@@ -152,7 +189,7 @@ impl Store {
     }
 
     /// Bytes this account holds in the staging area plus `more` must stay within the limit.
-    async fn check_staged<C: GenericClient>(&self, c: &C, ctx: &Ctx, more: u64) -> Result<()> {
+    pub(crate) async fn check_staged<C: GenericClient>(&self, c: &C, ctx: &Ctx, more: u64) -> Result<()> {
         let held: i64 = c
             .query_one(
                 "SELECT (coalesce((SELECT sum(p.size) FROM upload_part p JOIN upload u ON u.id=p.upload_id WHERE u.tenant_id=$1 AND u.account=$2 AND u.state='open' AND u.expires_at > now()), 0) \
@@ -181,13 +218,12 @@ impl Store {
         format!("upl_{}", uuid::Uuid::new_v4().simple())
     }
 
-    /// Open an upload; `sha256` (optional) is checked when it is completed.
-    pub async fn open_upload(&self, ctx: &Ctx, sha256: Option<&str>) -> Result<Value> {
+    /// Open an upload; `sha256` (optional) is checked when it is completed, media type and
+    /// filename are taken by a `content` operation that names none.
+    pub async fn open_upload(&self, ctx: &Ctx, meta: &UploadMeta) -> Result<Value> {
         let fs = self.files()?;
-        if let Some(s) = sha256
-            && !valid_sha(s) {
-                return Err(BaseError::invalid("upload.bad_checksum", "sha256 must be 64 lowercase hex digits"));
-            }
+        meta.check()?;
+        let sha256 = meta.sha256.as_deref();
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         Self::lock_account(&*tx, ctx).await?;
@@ -195,8 +231,8 @@ impl Store {
         let id = Self::new_upload_id();
         let row = tx
             .query_one(
-                "INSERT INTO upload (id, tenant_id, account, state, expires_at, expect_sha256) VALUES ($1,$2,$3,'open', now() + make_interval(secs => $4), $5) RETURNING expires_at",
-                &[&id, &ctx.tenant, &ctx.me(), &(fs.ttl as f64), &sha256],
+                "INSERT INTO upload (id, tenant_id, account, state, expires_at, expect_sha256, media_type, filename) VALUES ($1,$2,$3,'open', now() + make_interval(secs => $4), $5, $6, $7) RETURNING expires_at",
+                &[&id, &ctx.tenant, &ctx.me(), &(fs.ttl as f64), &sha256, &meta.media_type, &meta.filename],
             )
             .await
             .map_err(db)?;
@@ -364,8 +400,13 @@ impl Store {
 
     /// Upload a small file in one request: write it (`FileStore::write_single`), then register
     /// it here as a completed upload.
-    pub async fn single_upload(&self, ctx: &Ctx, tmp: &std::path::Path, sha: &str, size: u64, expect: Option<&str>) -> Result<Value> {
+    pub async fn single_upload(&self, ctx: &Ctx, tmp: &std::path::Path, sha: &str, size: u64, meta: &UploadMeta) -> Result<Value> {
         let fs = self.files()?;
+        let expect = meta.sha256.as_deref();
+        if let Err(e) = (UploadMeta { sha256: None, ..meta.clone() }).check() {
+            fs.drop_tmp(tmp);
+            return Err(e);
+        }
         if let Some(s) = expect
             && !valid_sha(s) {
                 fs.drop_tmp(tmp);
@@ -385,8 +426,8 @@ impl Store {
             let id = Self::new_upload_id();
             let row = tx
                 .query_one(
-                    "INSERT INTO upload (id, tenant_id, account, state, expires_at, sha256, size) VALUES ($1,$2,$3,'complete', now() + make_interval(secs => $4), $5, $6) RETURNING expires_at",
-                    &[&id, &ctx.tenant, &ctx.me(), &(fs.ttl as f64), &sha, &(size as i64)],
+                    "INSERT INTO upload (id, tenant_id, account, state, expires_at, sha256, size, media_type, filename) VALUES ($1,$2,$3,'complete', now() + make_interval(secs => $4), $5, $6, $7, $8) RETURNING expires_at",
+                    &[&id, &ctx.tenant, &ctx.me(), &(fs.ttl as f64), &sha, &(size as i64), &meta.media_type, &meta.filename],
                 )
                 .await
                 .map_err(db)?;
@@ -432,11 +473,11 @@ impl Store {
 
     /// Assign a completed upload inside an order (transaction `c`, number `txn`): returns its
     /// hash and size and marks it consumed.
-    pub(crate) async fn consume_upload<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: &str, txn: i64) -> Result<(String, i64)> {
+    pub(crate) async fn consume_upload<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: &str, txn: i64) -> Result<Consumed> {
         let fs = self.files()?;
         let r = c
             .query_opt(
-                "UPDATE upload SET state='consumed', consumed_txn=$4, updated_at=now() WHERE id=$1 AND tenant_id=$2 AND account=$3 AND state='complete' AND expires_at > now() RETURNING sha256, size",
+                "UPDATE upload SET state='consumed', consumed_txn=$4, updated_at=now() WHERE id=$1 AND tenant_id=$2 AND account=$3 AND state='complete' AND expires_at > now() RETURNING sha256, size, media_type, filename",
                 &[&id, &ctx.tenant, &ctx.me(), &txn],
             )
             .await
@@ -449,7 +490,7 @@ impl Store {
         if !fs.has(&sha) && !fs.has_staged(id) {
             return Err(BaseError::internal(format!("upload {id}: its file is missing in the staging area")));
         }
-        Ok((sha, size))
+        Ok(Consumed { sha256: sha, size, media_type: r.get(2), filename: r.get(3) })
     }
 
     /// After an order committed: link the files of its assigned uploads into the file store.

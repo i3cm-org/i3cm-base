@@ -15,6 +15,7 @@ pub mod drones;
 pub mod order;
 pub mod read;
 pub mod rights;
+pub mod purge;
 pub mod schema;
 pub mod session;
 pub mod sql;

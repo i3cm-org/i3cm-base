@@ -74,8 +74,13 @@ that version: `"expectVersions": {"<id>": <version>}` in an order, or `If-Match:
 single-object shortcuts (`PATCH`, `DELETE`, types, `move`, `PUT …/content`, `PUT`/`DELETE …/texts/…`;
 `*` asks for nothing, anything else that is not one version is refused with
 `precondition.bad_if_match`). If the object changed meanwhile, the
-whole order is refused with 409 `version.changed` (`params.id`, `expected`, `current`): read it
-again and decide. Without an expected version the last writer wins. The version after a write is
+whole order is refused with 409 `version.changed` (`params.id`, `expected`, `current`, and
+`params.objects`: per changed object `{id, expected, current, object}` with the current state as
+`GET /v1/objects/{id}` shows it): decide on that state and repeat with its version. Ids in
+`expectVersions` that are not object ids are refused (`order.bad_expect`). The index file of an
+object in an aspect carries `_version` in its front matter; writing the index back with it
+writes only if nobody changed the object since. `GET /v1/objects/{id}?at=<version>` answers with
+the version of the state shown at that point. Without an expected version the last writer wins. The version after a write is
 the order's `txn`.
 
 ### Locks
@@ -94,8 +99,12 @@ filter and the right are checked again once the objects are held, so an object a
 changed meanwhile is left out. Locking needs write on the object, or read on it and create on a
 type that can be attached to it and is not attached yet. The answer
 names the lock (`lock`), the objects and when it expires. Orders present the locks they hold with
-`"locks": ["lk_…"]` (module operations and single-object requests: header `I3cm-Lock: lk_…`); `"release": true` (header
-`I3cm-Lock-Release: true`) releases them when the order commits. Every writer that does not
+`"locks": ["lk_…"]` (or the header `I3cm-Lock: lk_…`, on every writing request including files of
+aspects); `"release": true` (header `I3cm-Lock-Release: true`) releases, when the order commits,
+the objects of those locks that the order wrote; the other objects stay locked.
+`POST /v1/locks/{id}/release {"ids": [...]}` releases single objects of a lock
+(`lock.not_in_lock` for one it does not hold; the answer names `remaining`). Writes that meet an
+order holding the same object are repeated once by the server. Every writer that does not
 present the lock, its holder included, is refused with 409 `lock.held` (`params.holder`,
 `expires`). A presented lock counts only for its holder and only as a write lock: someone else's
 lock id, or an own read lock, does not open an object. A caller who may not read an object gets
@@ -137,7 +146,9 @@ back as `integrity.violated` with a list of violations.
 
 `GET /v1/filters/{ns:name}/events` reports objects that entered or left a named filter (the same
 detection as filter hooks of modules: only filters without `%me`, time or reference paths). Each
-event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`; a subscriber gets only events of
+event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers count per tenant and
+follow the order in which orders committed. A filter whose type the caller cannot read anywhere, or
+whose module is not active, is `404 filter.unknown`; a subscriber gets only events of
 objects it may read (a leave of a deleted object: if it could read objects of the type in that
 room). Two ways to receive them:
 
@@ -147,8 +158,10 @@ room). Two ways to receive them:
 * Server-Sent Events: `Accept: text/event-stream`, resumed with `Last-Event-ID` or `?after=`; each
   event has `id: <seq>` and `event: enter|leave`; a comment line every 15 s keeps the connection.
 
-The cursor also moves past events the subscriber may not see. Events are kept 24 hours; an older
-cursor gets `events.gone`: read the filter again (`GET /v1/types/{t}/objects?where=@ns:name`)
+The cursor also moves past events the subscriber may not see. An open stream checks token, account
+and rights again every 30 s; when they no longer hold, or on any error, it sends one `event: error`
+and ends (reconnect with `Last-Event-ID`). Events are kept 24 hours; a cursor behind events that
+were dropped (also `after=0`) gets `events.gone`: read the filter again (`GET /v1/types/{t}/objects?where=@ns:name`)
 and continue from `next` of a fresh call. Events are written only for orders that run with the
 module runtime (the normal server).
 
@@ -161,7 +174,7 @@ objects, reads their content and writes results. `POST /v1/drones {"name": "ocr-
 (`token.token`, shown once). A drone account never grants rights or issues tokens for others, even
 with an administrator profile; it has no password and no interactive login. `GET /v1/drones` lists
 the drone accounts with `lastContact` (last use of a token), `openLocks`, `deactivated` and the
-last `errors` (`at`, `error_id`, `description`) of requests that failed. Deactivating a drone
+last `errors` (`at`, `errorId`, `description`) of requests that failed. Deactivating a drone
 (`base:Account.deactivated = true`) or deleting it releases its locks at once.
 
 ## Uploads
@@ -172,13 +185,16 @@ operation. If the order fails, nothing came into being and the handle can be use
 
 ```sh
 # small files: one request
-curl -X POST -H "Authorization: Bearer $TOKEN" --data-binary @r-1.pdf "$SERVER/v1/uploads?single=1"
+curl -X POST -H "Authorization: Bearer $TOKEN" --data-binary @r-1.pdf "$SERVER/v1/uploads?single=1&mediaType=application/pdf&filename=r-1.pdf"
 # large files: open, send parts (any order, a repeat of the same part changes nothing), complete
-curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"sha256": "<optional>"}' $SERVER/v1/uploads
+curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"sha256": "<optional>", "mediaType": "application/pdf", "filename": "r-1.pdf"}' $SERVER/v1/uploads
 curl -X PUT  -H "Authorization: Bearer $TOKEN" --data-binary @part1 $SERVER/v1/uploads/upl_…/parts/1
 curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"parts": 2}' $SERVER/v1/uploads/upl_…/complete
 ```
 
+* `mediaType`, `filename` and `sha256` are optional when opening (body, or query with `?single=1`).
+  A `content` operation that names no `mediaType` or `filename` takes them from the upload
+  (`content.media_type_missing` if neither has one). A wrong `sha256` is `upload.checksum_mismatch`.
 * Completing assembles the parts (the upload shows `completing` meanwhile); a second `complete`
   while it runs is `upload.completing`, after it the same answer again.
 * Parts are numbered from 1 without gaps and may have any size up to the part limit (there is no
@@ -200,7 +216,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"parts": 2}' $SERVER/v1/uplo
 `POST /v1/uploads/{id}/complete` take a header `Idempotency-Key` (1 to 255 visible characters, e.g. a
 UUID). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
-writes nothing. The same key with another endpoint or body is `409 idempotency.conflict`; a repeat
+writes nothing. For orders and module operations the answer is stored in the same transaction as
+the data, so a repeat after a crash or a lost connection finds it. The same key with another endpoint or body is `409 idempotency.conflict`; a repeat
 while the first request still runs is `409 idempotency.in_progress`. Only successful answers are
 stored: after an error (4xx or 5xx) the key is free again. The client library and the tools send a
 fresh key with every order.
@@ -224,7 +241,7 @@ fresh key with every order.
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by name and `root` |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree |
-| `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists) |
+| `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), not combinable with `attr`/`desc`/`offset` (`list.where_combined`) |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
 | `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles |
 | `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>"}` |

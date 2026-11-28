@@ -239,8 +239,12 @@ impl Runtime {
         match res {
             Ok(Ok(out)) => {
                 let mut c = ctx.clone();
+                let v: Value = serde_json::from_str(&out).unwrap_or(Value::String(out));
+                // the answer is recorded with the data: a repeat after a crash finds it
+                let mut session = session;
+                session.set_answer(v.clone());
                 session.finish(&self.store, &mut c, true).await?;
-                Ok(serde_json::from_str(&out).unwrap_or(Value::String(out)))
+                Ok(v)
             }
             Ok(Err(e)) => {
                 session.discard_staged(&self.store);
@@ -323,8 +327,13 @@ fn module_error(e: &str) -> BaseError {
         Ok(mut b) => {
             // kernel errors passed through module code keep their kind (status)
             b.kind = match b.error_id.as_str() {
-                "lock.held" | "lock.expired" | "lock.too_many" | "version.changed" | "order.retry" | "tenant.busy" | "upload.consumed" | "upload.too_many_open" | "upload.staging_full" => i3cm_core::ErrorKind::Conflict,
-                "rights.denied" | "object.not_found" | "upload.not_found" | "content.none" | "text.none" => i3cm_core::ErrorKind::NotFound,
+                "lock.held" | "lock.expired" | "lock.too_many" | "version.changed" | "order.retry" | "tenant.busy" | "upload.consumed" | "upload.too_many_open" | "upload.staging_full"
+                | "value.not_unique" | "integrity.not_unique" | "type.already_attached" | "tenant.last_admin" | "events.too_many" | "idempotency.conflict" | "idempotency.in_progress" => {
+                    i3cm_core::ErrorKind::Conflict
+                }
+                "rights.denied" | "object.not_found" | "upload.not_found" | "content.none" | "text.none" | "reference.not_found" | "module.inactive" | "module.unknown_operation"
+                | "module.unknown_carrier" | "lock.unknown" | "filter.unknown" | "tenant.unknown" => i3cm_core::ErrorKind::NotFound,
+                "auth.account_inactive" => i3cm_core::ErrorKind::Unauthenticated,
                 _ => b.kind,
             };
             b
@@ -489,9 +498,10 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                 }
                 let b = &rt.bound[i];
                 if b.events {
-                    let g = shared.session.lock().await;
-                    if let Some(sess) = g.as_ref() {
-                        shared.store.record_filter_event(sess.client(), ctx.tenant, &b.name, id, on, &b.type_name).await?;
+                    let mut g = shared.session.lock().await;
+                    if let Some(sess) = g.as_mut() {
+                        let e = shared.store.pending_filter_event(sess.client(), ctx.tenant, &b.name, id, on, &b.type_name).await?;
+                        sess.push_event(e);
                     }
                 }
                 let run: Vec<&(String, HookDef)> = b.hooks.iter().filter(|(m, h)| h.on == on && !ctx.inactive.contains(m)).collect();
@@ -692,7 +702,7 @@ impl HostConnection for HostState {
         let mut created = Map::new();
         // rooms created or moved anywhere in this order (other calls, hooks, other handles)
         self.order.rooms_in(&mut ctx);
-        // `room` may name a room of this module (A-12)
+        // `room` may name a room of this module
         let named = ops.iter().any(|o| matches!(o, Op::Create { room: Some(r), .. } | Op::Move { room: r, .. } if Uuid::parse_str(r).is_err()));
         let ops: Vec<Op> = if named {
             let rooms = {
@@ -813,7 +823,7 @@ impl HostConnection for HostState {
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.content_on(sess.client(), &ctx, uid).await.map(|(b, _, _)| b).map_err(err))
+        Ok(self.order.store.content_on(sess.client(), &ctx, uid, sess.pending_content()).await.map(|(b, _, _)| b).map_err(err))
     }
 
     async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {

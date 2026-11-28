@@ -37,6 +37,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/locks", "Lock objects for a while (write or read), or objects a named filter finds"),
     ("delete", "/v1/locks/{id}", "Release a lock (or break someone else's with `?break=true`)"),
     ("post", "/v1/locks/{id}/refresh", "Extend a lock"),
+    ("post", "/v1/locks/{id}/release", "Release some objects of a lock (`{\"ids\": [...]}`); the others stay locked"),
     ("post", "/v1/drones", "Create a drone account with profiles and a token (administrators)"),
     ("get", "/v1/drones", "Drone accounts with last contact, open locks and recent errors (administrators)"),
     ("get", "/v1/filters/{name}/events", "Enter and leave events of a named filter (long poll, or Server-Sent Events)"),

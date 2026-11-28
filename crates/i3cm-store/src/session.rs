@@ -35,7 +35,27 @@ struct State {
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.
     staged: Vec<String>,
+    /// Accounts deactivated or deleted in this order: their locks end when it commits.
+    freed: BTreeSet<Uuid>,
+    /// Filter events of this order, numbered and written right after the commit number.
+    events: Vec<PendingEvent>,
+    /// The answer recorded for the idempotency key when it is not the order result (module
+    /// operations answer with what their code returns).
+    answer: Option<serde_json::Value>,
 }
+
+/// A filter event recorded while an order runs (written in `before_commit`).
+#[derive(Debug, Clone)]
+pub struct PendingEvent {
+    pub filter: String,
+    pub object: Uuid,
+    pub kind: String,
+    pub type_name: String,
+    pub room: Option<Uuid>,
+}
+
+/// Room for the events of one order within a tenant's commit number.
+pub const EVENTS_PER_ORDER: i64 = 1_000_000;
 
 pub struct Session {
     client: Option<deadpool_postgres::Object>,
@@ -154,7 +174,8 @@ impl Session {
     /// by a `create` (its local name or id).
     pub async fn apply(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Option<Uuid>> {
         if self.state.admin_before.is_none() && self.may_remove_admin(store, ctx, op).await? {
-            crate::admin::lock_admins(self.client(), ctx.tenant).await?;
+            // read without the administrators' lock: `finish` takes it after all object locks
+            // (lock order: objects, administrators, leases, clock) and checks again
             let had = store.has_admin(self.client(), ctx.tenant).await?;
             self.state.admin_before = Some(had);
         }
@@ -162,6 +183,7 @@ impl Session {
         let st = std::mem::take(&mut self.state);
         let client = self.client.as_ref().expect("session is open");
         let admin_before = st.admin_before;
+        let (marked, staged, freed_before, events, answer) = (st.marked, st.staged, st.freed, st.events, st.answer);
         let mut ex = Exec {
             store,
             tx: client,
@@ -182,7 +204,7 @@ impl Session {
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked: self.state.marked, staged: std::mem::take(&mut self.state.staged), local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -190,8 +212,9 @@ impl Session {
             Op::Delete { id } => Uuid::parse_str(id).ok(),
             _ => None,
         };
+        // released in `before_commit`, after all object locks of the order
         if let Some(a) = freed {
-            store.release_locks_of(self.client(), ctx.tenant, a).await?;
+            self.state.freed.insert(a);
         }
         Ok(created)
     }
@@ -234,7 +257,12 @@ impl Session {
         // the last administrator first: its message says more than an integrity violation that
         // removing them may also cause
         let admin = match st.admin_before {
-            Some(true) => match store.has_admin(&**client, ctx.tenant).await {
+            Some(true) => match async {
+                crate::admin::lock_admins(&**client, ctx.tenant).await?;
+                store.has_admin(&**client, ctx.tenant).await
+            }
+            .await
+            {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(crate::admin::last_admin_error()),
                 Err(e) => Err(e),
@@ -244,6 +272,9 @@ impl Session {
         let warnings = st.warnings;
         let promote = st.promote;
         let staged = st.staged;
+        let freed = st.freed;
+        let events = st.events;
+        let answer = st.answer;
         let drop_staged = |store: &Store| {
             if let Some(fs) = store.files_opt() {
                 for id in &staged {
@@ -252,7 +283,7 @@ impl Session {
             }
         };
         let wrote = st.marked || !st.touched.is_empty() || !st.links.is_empty() || !st.new_objects.is_empty();
-        let (res, created, links) = {
+        let (res, created, links, written) = {
             let mut ex = Exec {
                 store,
                 tx: &client,
@@ -273,12 +304,13 @@ impl Session {
                 Ok(()) => ex.check_end_state().await,
                 Err(e) => Err(e),
             };
-            (res, ex.local.clone().into_iter().collect(), ex.links.clone())
+            let written: BTreeSet<Uuid> = ex.touched.iter().chain(ex.new_objects.iter()).copied().collect();
+            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), written)
         };
         match res {
             Ok(()) if commit => {
                 let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings };
-                if let Err(e) = self.before_commit(&client, ctx, wrote, &result).await {
+                if let Err(e) = self.before_commit(&client, ctx, wrote, &result, &freed, &events, answer.as_ref(), &written).await {
                     let _ = client.batch_execute("ROLLBACK").await;
                     discard(store, &promote);
                     drop_staged(store);
@@ -314,12 +346,32 @@ impl Session {
 
     /// Last statements of a committing order: release the presented locks if asked, record the
     /// idempotent answer, then number the transaction in its tenant (writing orders only).
-    async fn before_commit(&self, c: &tokio_postgres::Client, ctx: &Ctx, wrote: bool, result: &OrderResult) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    async fn before_commit(
+        &self,
+        c: &tokio_postgres::Client,
+        ctx: &Ctx,
+        wrote: bool,
+        result: &OrderResult,
+        freed: &BTreeSet<Uuid>,
+        events: &[PendingEvent],
+        answer: Option<&serde_json::Value>,
+        written: &BTreeSet<Uuid>,
+    ) -> Result<()> {
         if ctx.order.release && !ctx.order.locks.is_empty() {
-            c.execute("DELETE FROM lease WHERE tenant_id=$1 AND holder=$2 AND id = ANY($3)", &[&ctx.tenant, &ctx.me(), &ctx.order.locks]).await.map_err(db)?;
+            // only the objects this order wrote leave a lock that covers more
+            c.execute(
+                "DELETE FROM lease WHERE tenant_id=$1 AND holder=$2 AND id = ANY($3) AND object_id = ANY($4)",
+                &[&ctx.tenant, &ctx.order.holder.unwrap_or(ctx.me()), &ctx.order.locks, &written.iter().copied().collect::<Vec<_>>()],
+            )
+            .await
+            .map_err(db)?;
+        }
+        for a in freed {
+            c.execute("DELETE FROM lease WHERE tenant_id=$1 AND holder=$2", &[&ctx.tenant, a]).await.map_err(db)?;
         }
         if let Some(key) = &ctx.order.idem {
-            let v = serde_json::to_value(result).unwrap_or_default();
+            let v = answer.cloned().unwrap_or_else(|| serde_json::to_value(result).unwrap_or_default());
             c.execute(
                 "UPDATE idempotency SET state='done', status=200, response=$4 WHERE tenant_id=$1 AND account=$2 AND key=$3",
                 &[&ctx.tenant, &ctx.me(), key, &v],
@@ -327,10 +379,37 @@ impl Session {
             .await
             .map_err(db)?;
         }
-        if wrote {
-            commit_seq(c, ctx.tenant, self.txn).await?;
+        if wrote || !events.is_empty() {
+            let seq = commit_seq(c, ctx.tenant, self.txn).await?;
+            // under the tenant's clock row: event numbers follow commit order within the tenant
+            if events.len() as i64 >= EVENTS_PER_ORDER {
+                return Err(i3cm_core::BaseError::invalid("order.too_many_events", "the order causes too many filter events").with("limit", EVENTS_PER_ORDER.to_string()).hint("split the order"));
+            }
+            for (i, e) in events.iter().enumerate() {
+                c.execute(
+                    "INSERT INTO filter_event (tenant_id, filter, seq, object_id, kind, type_name, room_id) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[&ctx.tenant, &e.filter, &(seq * EVENTS_PER_ORDER + i as i64), &e.object, &e.kind, &e.type_name, &e.room],
+                )
+                .await
+                .map_err(db)?;
+            }
         }
         Ok(())
+    }
+
+    /// Content this order wrote that is still in staging: `(staging id, sha256)`.
+    pub fn pending_content(&self) -> &[(String, String)] {
+        &self.state.promote
+    }
+
+    /// The answer to record for the order's idempotency key (module operations).
+    pub fn set_answer(&mut self, v: serde_json::Value) {
+        self.state.answer = Some(v);
+    }
+
+    /// Queue a filter event of this order.
+    pub fn push_event(&mut self, e: PendingEvent) {
+        self.state.events.push(e);
     }
 
     /// Remove bytes this order staged for content (not uploads, which stay assignable).

@@ -74,8 +74,9 @@ pub enum Op {
     /// completed upload (`upload`), or as base64 (transition, small contents only).
     Content {
         id: String,
-        #[serde(rename = "mediaType")]
-        media_type: String,
+        /// Taken from the upload when not given (an upload opened with `mediaType`).
+        #[serde(rename = "mediaType", default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
         #[serde(default)]
         filename: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +113,8 @@ pub struct OrderResult {
 }
 
 pub(crate) const GROUP_MEMBERSHIP: &str = "base:GroupMembership";
+/// The type that marks a drone account.
+pub(crate) const DRONE_ACCOUNT: &str = "base:DroneAccount";
 
 /// The media type as stored and filtered on: lower case, without parameters (`text/plain;
 /// charset=utf-8` is `text/plain`), so filters on `_content.mediaType` match whatever form a
@@ -162,7 +165,10 @@ impl Store {
             ctx.order.locks = order.locks.clone();
             ctx.order.release = order.release;
         }
-        ctx.order.expect.extend(order.expect.iter().filter_map(|(k, v)| Uuid::parse_str(k).ok().map(|u| (u, *v))));
+        for (k, v) in &order.expect {
+            let id = Uuid::parse_str(k).map_err(|_| BaseError::invalid("order.bad_expect", "expectVersions names objects by their id").with("id", k.clone()))?;
+            ctx.order.expect.insert(id, *v);
+        }
         match self.order_runner() {
             Some(r) => r.run(self, ctx, order).await,
             None => self.execute_plain(ctx, order).await,
@@ -314,6 +320,7 @@ impl Exec<'_> {
             self.tx.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
             self.txn = new;
         }
+        let mut changed = vec![];
         for r in &rows {
             let (id, version): (Uuid, i64) = (r.get(0), r.get(1));
             if version > self.txn {
@@ -322,17 +329,28 @@ impl Exec<'_> {
                     .hint("repeat the order (with the same Idempotency-Key)"));
             }
             if let Some(&expected) = self.ctx.order.expect.get(&id)
-                && expected != version {
-                    // only a caller who may read the object learns about its version
-                    if !self.store.readable_on(self.tx, self.ctx, id).await? {
-                        return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
-                    }
-                    return Err(BaseError::conflict("version.changed", "the object was changed since it was read")
-                        .with("id", id.to_string())
-                        .with("expected", expected.to_string())
-                        .with("current", version.to_string())
-                        .hint("read the object again and decide on its current version"));
+                && expected != version
+            {
+                changed.push((id, expected, version));
+            }
+        }
+        if let Some(&(id, expected, version)) = changed.first() {
+            // only a caller who may read the objects learns about their versions; who may, gets
+            // the current state of each to decide on
+            let mut objects = vec![];
+            for (oid, exp, cur) in &changed {
+                if !self.store.readable_on(self.tx, self.ctx, *oid).await? {
+                    return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
                 }
+                let view = self.store.view(self.tx, self.ctx, *oid, None, "en").await?;
+                objects.push(serde_json::json!({"id": oid, "expected": exp, "current": cur, "object": view}));
+            }
+            return Err(BaseError::conflict("version.changed", "the object was changed since it was read")
+                .with("id", id.to_string())
+                .with("expected", expected.to_string())
+                .with("current", version.to_string())
+                .with("objects", Value::Array(objects))
+                .hint("decide on the current state in `objects` and repeat with its version"));
         }
         if let Some(r) = self
             .tx
@@ -349,7 +367,8 @@ impl Exec<'_> {
             if !self.store.readable_on(self.tx, self.ctx, oid).await? {
                 return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
             }
-            return Err(BaseError::conflict("lock.held", "the object is locked by someone else")
+            let mine = holder == self.ctx.order.holder.unwrap_or(self.ctx.me());
+            return Err(BaseError::conflict("lock.held", if mine { "the object is locked by another lock of yours or a read lock" } else { "the object is locked by someone else" })
                 .with("id", oid.to_string())
                 .with("holder", holder.to_string())
                 .with("expires", until)
@@ -764,6 +783,11 @@ impl Exec<'_> {
                     return Err(BaseError::invalid("type.last", "the last type cannot be detached; delete the object instead"));
                 }
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+                // a drone account stays one: it is deactivated or deleted, never turned into an
+                // account that may grant rights
+                if cur.contains_key(DRONE_ACCOUNT) && !closure.contains(DRONE_ACCOUNT) {
+                    return Err(BaseError::invalid("account.drone_fixed", "a drone account cannot stop being one").with("type", type_name.clone()).hint("deactivate or delete the drone account instead"));
+                }
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
                 for t in cur.keys().filter(|t| !closure.contains(*t)) {
@@ -819,7 +843,10 @@ impl Exec<'_> {
                 let a = self.resolve(from)?;
                 let b = self.resolve(to)?;
                 if def.part_of {
-                    self.lock(&[b]).await?;
+                    // one sorted batch first (no b-before-a), then parts that turned up meanwhile
+                    let mut first = self.with_parts(a).await?;
+                    first.push(b);
+                    self.lock(&first).await?;
                     self.lock_parts(&[a], false).await?;
                 } else {
                     self.lock(&[a, b]).await?;
@@ -871,8 +898,14 @@ impl Exec<'_> {
                 (Some(u), None) => {
                     // rights first: an upload is used only by an order that may write the object
                     let target = self.content_target(id).await?;
-                    let (sha, size) = self.store.consume_upload(self.tx, self.ctx, u, self.txn).await?;
-                    self.insert_content(target, &sha, media_type, size, filename).await?;
+                    let up = self.store.consume_upload(self.tx, self.ctx, u, self.txn).await?;
+                    let (sha, size) = (up.sha256, up.size);
+                    // what the order says wins; otherwise what the upload was opened with
+                    let mt = media_type.clone().or(up.media_type).ok_or_else(|| {
+                        BaseError::invalid("content.media_type_missing", "the content needs a media type").hint("give `mediaType` in the order or when opening the upload")
+                    })?;
+                    let filename = filename.clone().or(up.filename);
+                    self.insert_content(target, &sha, &mt, size, &filename).await?;
                     // the file becomes a blob only when the order commits
                     self.promote.push((u.clone(), sha));
                 }
@@ -888,10 +921,11 @@ impl Exec<'_> {
                                 .with("limit", limit.to_string()));
                         }
                     // rights first; the bytes wait in the staging area until the order commits
+                    let mt = media_type.clone().ok_or_else(|| BaseError::invalid("content.media_type_missing", "the content needs a media type").hint("give `mediaType`"))?;
                     let target = self.content_target(id).await?;
                     let (sha, staged) = self.store.stage_bytes(self.tx, &data).await?;
                     let size = data.len() as i64;
-                    self.insert_content(target, &sha, media_type, size, filename).await?;
+                    self.insert_content(target, &sha, &mt, size, filename).await?;
                     if let Some(st) = staged {
                         self.promote.push((st, sha));
                     }

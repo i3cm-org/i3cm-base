@@ -27,6 +27,15 @@ pub const EVENT_BATCH: i64 = 500;
 /// Errors kept per drone account for the control panel.
 pub const DRONE_ERRORS_KEPT: i64 = 20;
 
+/// One page of events: what the caller may see, the cursor past everything looked at, and
+/// whether more rows were waiting.
+#[derive(Debug, Clone, Default)]
+pub struct EventPage {
+    pub events: Vec<FilterEvent>,
+    pub next: i64,
+    pub more: bool,
+}
+
 /// One event of a named filter as a subscriber sees it.
 #[derive(Debug, Clone, Serialize)]
 pub struct FilterEvent {
@@ -71,7 +80,8 @@ impl Store {
     /// Whether the caller may read object `id` now (any of its active types).
     pub async fn readable_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
-        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        // a room unknown to the caller's context (created or moved since): never read through it
+        let Ok(path) = ctx.rooms.path(room) else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         for t in self.model.table_types(&types.keys().cloned().collect()) {
             if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
@@ -84,7 +94,7 @@ impl Store {
         Ok(false)
     }
 
-    // ---------------------------------------------------------------- module code (A-12, A-13)
+    // ---------------------------------------------------------------- module code
 
     /// The rooms of a module as `{name: id}` (the names its catalog declares).
     pub async fn module_rooms_on<C: GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<BTreeMap<String, Uuid>> {
@@ -97,12 +107,14 @@ impl Store {
     }
 
     /// Content of an object for module code, inside the open order.
-    pub async fn content_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<(Vec<u8>, String, Option<String>)> {
+    /// `pending` names content this order staged but has not moved into the store yet
+    /// (`(staging id, sha256)`).
+    pub async fn content_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pending: &[(String, String)]) -> Result<(Vec<u8>, String, Option<String>)> {
         let (room, deleted) = state_of(c, ctx.tenant, id, None).await?.ok_or_else(denied)?;
         if deleted.is_some() {
             return Err(denied());
         }
-        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        let path = ctx.rooms.path(room).map_err(|_| denied())?;
         let types = types_of(c, ctx.tenant, id, None).await?;
         let mut ok = false;
         for t in self.model.table_types(&types.keys().cloned().collect()) {
@@ -125,6 +137,14 @@ impl Store {
         let (sha, size): (String, i64) = (r.get(0), r.get(3));
         if size as usize > MAX_MODULE_CONTENT {
             return Err(too_large("content", size as usize));
+        }
+        // written earlier in this order: still in staging until the commit
+        if let (Some(fs), Some((sid, _))) = (self.files_opt(), pending.iter().find(|(_, h)| *h == sha)) {
+            let p = fs.root().join("staging").join(sid).join("data");
+            if p.is_file() {
+                let data = tokio::fs::read(&p).await.map_err(|e| BaseError::internal(format!("file store: read: {e}")))?;
+                return Ok((data, r.get(1), r.get(2)));
+            }
         }
         let data = match self.body_of(c, &sha, size as u64).await? {
             crate::uploads::ContentBody::Bytes(b) => b,
@@ -187,6 +207,8 @@ impl Store {
             return Err(too_large("put_upload", data.len()));
         }
         let fs = self.files()?;
+        // counted like uploads of clients: completed, unassigned bytes of the account
+        self.check_staged(c, ctx, data.len() as u64).await?;
         let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data));
         let tmp = fs.root().join("tmp").join(Uuid::new_v4().simple().to_string());
         if let Some(d) = tmp.parent() {
@@ -198,12 +220,16 @@ impl Store {
             fs.drop_tmp(&tmp);
             return Err(e);
         }
-        c.execute(
-            "INSERT INTO upload (id, tenant_id, account, state, expires_at, sha256, size) VALUES ($1,$2,$3,'complete', now() + make_interval(secs => $4), $5, $6)",
-            &[&id, &ctx.tenant, &ctx.me(), &(fs.ttl as f64), &sha, &(data.len() as i64)],
-        )
-        .await
-        .map_err(db)?;
+        if let Err(e) = c
+            .execute(
+                "INSERT INTO upload (id, tenant_id, account, state, expires_at, sha256, size) VALUES ($1,$2,$3,'complete', now() + make_interval(secs => $4), $5, $6)",
+                &[&id, &ctx.tenant, &ctx.me(), &(fs.ttl as f64), &sha, &(data.len() as i64)],
+            )
+            .await
+        {
+            fs.remove_staging(&id);
+            return Err(db(e));
+        }
         Ok(id)
     }
 
@@ -224,16 +250,25 @@ impl Store {
         Ok((def.name.clone(), def.type_name.clone()))
     }
 
-    /// Record an event inside the order's transaction (gone with it if the order rolls back).
-    pub async fn record_filter_event<C: GenericClient>(&self, c: &C, tenant: Uuid, filter: &str, id: Uuid, kind: &str, type_name: &str) -> Result<()> {
+    /// An event of the running order, written with its commit number (gone if it rolls back).
+    pub async fn pending_filter_event<C: GenericClient>(&self, c: &C, tenant: Uuid, filter: &str, id: Uuid, kind: &str, type_name: &str) -> Result<crate::session::PendingEvent> {
         let room: Option<Uuid> = state_of(c, tenant, id, None).await?.map(|(r, _)| r);
-        c.execute(
-            "INSERT INTO filter_event (tenant_id, filter, object_id, kind, type_name, room_id) VALUES ($1,$2,$3,$4,$5,$6)",
-            &[&tenant, &filter, &id, &kind, &type_name, &room],
-        )
-        .await
-        .map_err(db)?;
-        Ok(())
+        Ok(crate::session::PendingEvent { filter: filter.to_string(), object: id, kind: kind.to_string(), type_name: type_name.to_string(), room })
+    }
+
+    /// A named filter whose events the caller may follow: its module is active in the tenant and
+    /// the caller may read its entry type somewhere (otherwise it is unknown to them).
+    pub fn event_filter_for(&self, ctx: &Ctx, name: &str) -> Result<(String, String)> {
+        let (n, t) = self.event_filter(name)?;
+        let unknown = || BaseError::not_found("filter.unknown", "no such named filter").with("filter", n.clone());
+        if ctx.inactive.contains(i3cm_core::Model::module_of(&n)) || ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
+            return Err(unknown());
+        }
+        let a = self.access(ctx, Art::Read, &t)?;
+        if a.rooms.is_empty() && a.paths.is_empty() {
+            return Err(unknown());
+        }
+        Ok((n, t))
     }
 
     /// Reserve a stream slot of the tenant (SSE or long poll).
@@ -253,15 +288,18 @@ impl Store {
     /// looked at (so a cursor moves on past suppressed events). An enter is shown when the caller
     /// may read the object now; a leave when it may read it now or, for an object deleted
     /// since, holds an unconditional read right on its type in its last room.
-    pub async fn filter_events(&self, ctx: &Ctx, filter: &str, after: i64) -> Result<(Vec<FilterEvent>, i64)> {
+    pub async fn filter_events(&self, ctx: &Ctx, filter: &str, after: i64) -> Result<EventPage> {
         let c = self.client().await?;
-        if after > 0 {
-            let upto: Option<i64> = c.query_opt("SELECT upto FROM filter_event_pruned WHERE tenant_id=$1", &[&ctx.tenant]).await.map_err(db)?.map(|r| r.get(0));
-            if upto.is_some_and(|u| after < u) {
-                return Err(BaseError::invalid("events.gone", "events after this id are no longer kept")
-                    .with("retention", format!("{EVENT_RETENTION} s"))
-                    .hint("read the filter's current objects with a query and continue from the newest event"));
-            }
+        // also for `after = 0`: a subscriber who started on an empty filter missed what was pruned
+        let upto: Option<i64> = c
+            .query_opt("SELECT upto FROM filter_event_gone WHERE tenant_id=$1 AND filter=$2", &[&ctx.tenant, &filter])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0));
+        if upto.is_some_and(|u| after < u) {
+            return Err(BaseError::invalid("events.gone", "events after this id are no longer kept")
+                .with("retention", format!("{EVENT_RETENTION} s"))
+                .hint("read the filter's current objects with a query and continue from the newest event"));
         }
         let rows = c
             .query(
@@ -270,6 +308,7 @@ impl Store {
             )
             .await
             .map_err(db)?;
+        let more = rows.len() as i64 == EVENT_BATCH;
         let mut out = vec![];
         let mut last = after;
         for r in rows {
@@ -277,34 +316,46 @@ impl Store {
             last = seq;
             let mut show = self.readable_on(&**c, ctx, id).await?;
             if !show && kind == "leave" && state_of(&**c, ctx.tenant, id, None).await?.is_none_or(|(_, d)| d.is_some()) {
-                let path = room.map(|r| ctx.rooms.path(r).unwrap_or_else(|_| vec![r])).unwrap_or_else(|| vec![ctx.rooms.root]);
-                show = !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && ctx.subject.may(Art::Read, &t, &path);
+                // the last room must still be known with its parents (their `block` rights count)
+                let path = match room {
+                    Some(r) => ctx.rooms.path(r).ok(),
+                    None => Some(vec![ctx.rooms.root]),
+                };
+                show = path.is_some_and(|p| !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && ctx.subject.may(Art::Read, &t, &p));
             }
             if show {
                 out.push(FilterEvent { seq, filter: filter.to_string(), id, kind });
             }
         }
-        Ok((out, last))
+        Ok(EventPage { events: out, next: last, more })
     }
 
     /// The newest event id of a filter (where a fresh subscriber starts).
     pub async fn filter_event_head(&self, ctx: &Ctx, filter: &str) -> Result<i64> {
         let c = self.client().await?;
-        Ok(c.query_one("SELECT coalesce(max(seq), 0) FROM filter_event WHERE tenant_id=$1 AND filter=$2", &[&ctx.tenant, &filter]).await.map_err(db)?.get(0))
+        Ok(c
+            .query_one(
+                "SELECT greatest((SELECT coalesce(max(seq), 0) FROM filter_event WHERE tenant_id=$1 AND filter=$2), \
+                                 (SELECT coalesce(max(upto), 0) FROM filter_event_gone WHERE tenant_id=$1 AND filter=$2))",
+                &[&ctx.tenant, &filter],
+            )
+            .await
+            .map_err(db)?
+            .get(0))
     }
 
     /// Drop events older than the retention time and remember up to where per tenant.
     pub async fn prune_events(&self) -> Result<()> {
         let c = self.client().await?;
+        // one statement: what is deleted is exactly what is remembered as gone, per filter
         c.execute(
-            "INSERT INTO filter_event_pruned (tenant_id, upto) \
-             SELECT tenant_id, max(seq) + 1 FROM filter_event WHERE at < now() - make_interval(secs => $1) GROUP BY tenant_id \
-             ON CONFLICT (tenant_id) DO UPDATE SET upto = greatest(filter_event_pruned.upto, excluded.upto)",
+            "WITH del AS (DELETE FROM filter_event WHERE at < now() - make_interval(secs => $1) RETURNING tenant_id, filter, seq) \
+             INSERT INTO filter_event_gone (tenant_id, filter, upto) SELECT tenant_id, filter, max(seq) FROM del GROUP BY tenant_id, filter \
+             ON CONFLICT (tenant_id, filter) DO UPDATE SET upto = greatest(filter_event_gone.upto, excluded.upto)",
             &[&(EVENT_RETENTION as f64)],
         )
         .await
         .map_err(db)?;
-        c.execute("DELETE FROM filter_event WHERE at < now() - make_interval(secs => $1)", &[&(EVENT_RETENTION as f64)]).await.map_err(db)?;
         c.execute("DELETE FROM drone_error WHERE at < now() - interval '7 days'", &[]).await.map_err(db)?;
         // expired locks: no longer in force anywhere, only kept until here
         c.execute("DELETE FROM lease WHERE expires_at <= now() - interval '1 hour'", &[]).await.map_err(db)?;
@@ -323,6 +374,8 @@ impl Store {
         if name.is_empty() || name.len() > 100 {
             return Err(BaseError::invalid("drone.bad_name", "a drone needs a name of 1 to 100 characters"));
         }
+        // checked before anything is written
+        crate::tenant::check_ttl(ttl_days)?;
         {
             let c = self.client().await?;
             for p in profiles {
@@ -338,10 +391,22 @@ impl Store {
         let mut c2 = ctx.clone();
         let res = self.execute(&mut c2, &crate::order::Order { dry_run: false, ops: vec![op], ..Default::default() }).await?;
         let id = *res.created.get("d").ok_or_else(|| BaseError::internal("drone account not created"))?;
-        for p in profiles {
-            self.assign(ctx, p, id).await?;
+        let rest = async {
+            for p in profiles {
+                self.assign(ctx, p, id).await?;
+            }
+            self.create_token_with(ctx, auth, Some(id), Some("drone"), ttl_days).await
         }
-        let issued = self.create_token_with(ctx, auth, Some(id), Some("drone"), ttl_days).await?;
+        .await;
+        let issued = match rest {
+            Ok(i) => i,
+            Err(e) => {
+                // no half-made drone: the account goes again (its assignments end with it)
+                let mut c3 = ctx.clone();
+                let _ = self.execute(&mut c3, &crate::order::Order { ops: vec![crate::order::Op::Delete { id: id.to_string() }], ..Default::default() }).await;
+                return Err(e);
+            }
+        };
         Ok(json!({"id": id, "name": name, "profiles": profiles, "token": serde_json::to_value(issued).unwrap_or_default()}))
     }
 
@@ -407,11 +472,5 @@ impl Store {
         let Some(d) = self.model.type_def("base:DroneAccount") else { return Ok(false) };
         let t = type_table(d);
         Ok(c.query_opt(&format!("SELECT 1 FROM {t} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL"), &[&tenant, &account]).await.map_err(db)?.is_some())
-    }
-
-    /// Free the locks of an account (deactivated drone).
-    pub(crate) async fn release_locks_of<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<()> {
-        c.execute("DELETE FROM lease WHERE tenant_id=$1 AND holder=$2", &[&tenant, &account]).await.map_err(db)?;
-        Ok(())
     }
 }

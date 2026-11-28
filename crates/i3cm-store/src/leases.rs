@@ -238,21 +238,37 @@ impl Store {
             }
         }
         chosen = kept;
-        let mut all: Vec<Uuid> = vec![];
+        // rows held already stay held: only parts that turned up meanwhile are locked in addition
+        let mut locked: std::collections::BTreeSet<Uuid> = all.iter().copied().collect();
+        let mut closures: Vec<(Uuid, Vec<Uuid>)>;
         loop {
-            let mut now = vec![];
+            closures = vec![];
             for id in &chosen {
-                now.extend(self.lock_closure(tx, ctx.tenant, *id).await?);
+                closures.push((*id, self.lock_closure(tx, ctx.tenant, *id).await?));
             }
-            now.sort();
-            now.dedup();
-            let new: Vec<Uuid> = now.iter().copied().filter(|i| !all.contains(i)).collect();
+            let mut new: Vec<Uuid> = closures.iter().flat_map(|(_, c)| c.iter().copied()).filter(|i| !locked.contains(i)).collect();
+            new.sort();
+            new.dedup();
             if new.is_empty() {
                 break;
             }
             tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&ctx.tenant, &new]).await.map_err(db)?;
-            all = now;
+            locked.extend(new);
         }
+        // a filter lock leaves out candidates someone else holds (also through a part)
+        if req.filter.is_some() {
+            let mut keep = vec![];
+            for (id, cl) in closures {
+                if self.held_by_other(tx, ctx, &cl, &mode).await?.is_none() {
+                    keep.push((id, cl));
+                }
+            }
+            chosen = keep.iter().map(|(id, _)| *id).collect();
+            closures = keep;
+        }
+        let mut all: Vec<Uuid> = closures.into_iter().flat_map(|(_, c)| c).collect();
+        all.sort();
+        all.dedup();
         if let Some(r) = self.held_by_other(tx, ctx, &all, &mode).await? {
             let (oid, holder, until, m): (Uuid, Uuid, String, String) = (r.get(1), r.get(2), r.get(3), r.get(4));
             return Err(BaseError::conflict("lock.held", "the object is locked by someone else")
@@ -307,10 +323,16 @@ impl Store {
     /// Release a lock the caller holds, or break someone else's (`force`): that needs the right to
     /// grant rights in the room of every locked object, and is recorded.
     pub async fn release_lock(&self, ctx: &Ctx, lock: &str, force: bool) -> Result<()> {
+        self.release_objects(ctx, lock, force, None).await.map(|_| ())
+    }
+
+    /// Release some objects of a lock the caller holds (all with `ids = None`); the others stay
+    /// locked. Returns the number of objects still locked.
+    pub async fn release_objects(&self, ctx: &Ctx, lock: &str, force: bool, ids: Option<&[Uuid]>) -> Result<i64> {
         let c = self.client().await?;
         let tx: &tokio_postgres::Client = &c;
         tx.batch_execute("BEGIN").await.map_err(db)?;
-        let res = self.release_in(tx, ctx, lock, force).await;
+        let res = self.release_in(tx, ctx, lock, force, ids).await;
         match &res {
             Ok(_) => tx.batch_execute("COMMIT").await.map_err(db)?,
             Err(_) => {
@@ -320,8 +342,13 @@ impl Store {
         res
     }
 
-    async fn release_in(&self, tx: &tokio_postgres::Client, ctx: &Ctx, lock: &str, force: bool) -> Result<()> {
-        let rows = tx.query("SELECT object_id, holder FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lock]).await.map_err(db)?;
+    async fn release_in(&self, tx: &tokio_postgres::Client, ctx: &Ctx, lock: &str, force: bool, ids: Option<&[Uuid]>) -> Result<i64> {
+        // the lease rows stay locked until the end: a parallel refresh or order waits; an expired
+        // lock is no longer in force and counts as unknown
+        let rows = tx
+            .query("SELECT object_id, holder FROM lease WHERE tenant_id=$1 AND id=$2 AND expires_at > now() ORDER BY object_id FOR UPDATE", &[&ctx.tenant, &lock])
+            .await
+            .map_err(db)?;
         let Some(first) = rows.first() else {
             return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)"));
         };
@@ -333,14 +360,26 @@ impl Store {
             for r in &rows {
                 let oid: Uuid = r.get(0);
                 let room = state_of(tx, ctx.tenant, oid, None).await?.map(|s| s.0).unwrap_or(ctx.rooms.root);
-                let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+                let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![ctx.rooms.root]);
                 if !ctx.subject.may(Art::Grant, ANY, &path) {
                     return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
                 }
             }
             tx.execute("INSERT INTO lease_break (tenant_id, lease, broken_by, holder) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &lock, &ctx.me(), &holder]).await.map_err(db)?;
         }
-        tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lock]).await.map_err(db)?;
-        Ok(())
+        match ids {
+            None => {
+                tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lock]).await.map_err(db)?;
+                Ok(0)
+            }
+            Some(ids) => {
+                let held: std::collections::BTreeSet<Uuid> = rows.iter().map(|r| r.get(0)).collect();
+                if let Some(x) = ids.iter().find(|i| !held.contains(i)) {
+                    return Err(BaseError::invalid("lock.not_in_lock", "the object is not part of this lock").with("id", x.to_string()).with("lock", lock));
+                }
+                tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id = ANY($3)", &[&ctx.tenant, &lock, &ids]).await.map_err(db)?;
+                Ok(held.len() as i64 - ids.iter().collect::<std::collections::BTreeSet<_>>().len() as i64)
+            }
+        }
     }
 }

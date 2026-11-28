@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use i3cm_core::BaseError;
 use i3cm_store::files::Chunks;
-use i3cm_store::uploads::{ContentBody, ContentInfo, IdemStart};
+use i3cm_store::uploads::{ContentBody, ContentInfo, IdemStart, UploadMeta};
 use i3cm_store::{Ctx, Store};
 use serde::Deserialize;
 use serde_json::Value;
@@ -101,12 +101,20 @@ pub(crate) struct OpenQ {
     single: Option<String>,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default, rename = "mediaType")]
+    media_type: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 pub(crate) struct OpenBody {
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default, rename = "mediaType")]
+    media_type: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
     /// Number of parts (complete): missing parts are named even at the end.
     #[serde(default)]
     parts: Option<i32>,
@@ -119,7 +127,7 @@ pub(crate) async fn open_upload(State(s): State<Store>, h: HeaderMap, Query(q): 
     if q.single.as_deref().is_some_and(|v| v != "0" && v != "false") {
         let fs = s.files()?;
         let (tmp, sha, size) = fs.write_single(chunks(body)).await?;
-        let fp = format!("{sha}\n{}", q.sha256.as_deref().unwrap_or(""));
+        let fp = format!("{sha}\n{}\n{}\n{}", q.sha256.as_deref().unwrap_or(""), q.media_type.as_deref().unwrap_or(""), q.filename.as_deref().unwrap_or(""));
         let idem = match idem_start(&s, &r.ctx, &h, "upload:single", fp.as_bytes()).await {
             Ok(i) => i,
             Err(e) => {
@@ -131,7 +139,8 @@ pub(crate) async fn open_upload(State(s): State<Store>, h: HeaderMap, Query(q): 
             fs.drop_tmp(&tmp);
             return Ok(resp);
         }
-        let res = s.single_upload(&r.ctx, &tmp, &sha, size, q.sha256.as_deref()).await.map_err(ApiError::from);
+        let meta = UploadMeta { sha256: q.sha256.clone(), media_type: q.media_type.clone(), filename: q.filename.clone() };
+        let res = s.single_upload(&r.ctx, &tmp, &sha, size, &meta).await.map_err(ApiError::from);
         return idem_end(&s, &r.ctx, idem, res).await;
     }
     let bytes = axum::body::to_bytes(body, 64 << 10).await.map_err(|_| BaseError::invalid("upload.bad_request", "the body of an open request is a small JSON object; use ?single=1 to send a file"))?;
@@ -141,12 +150,12 @@ pub(crate) async fn open_upload(State(s): State<Store>, h: HeaderMap, Query(q): 
         serde_json::from_slice(&bytes).map_err(|e| BaseError::invalid("upload.bad_request", "the body must be JSON like {\"sha256\": \"…\"}").with("detail", e.to_string()))?
     };
     // the query is part of the request: a checksum given there counts like one in the body
-    let fp = [bytes.as_ref(), b"\n", q.sha256.as_deref().unwrap_or("").as_bytes()].concat();
+    let fp = [bytes.as_ref(), b"\n", q.sha256.as_deref().unwrap_or("").as_bytes(), b"\n", q.media_type.as_deref().unwrap_or("").as_bytes(), b"\n", q.filename.as_deref().unwrap_or("").as_bytes()].concat();
     let idem = idem_start(&s, &r.ctx, &h, "upload:open", &fp).await?;
-    let sha = b.sha256.or(q.sha256);
+    let meta = UploadMeta { sha256: b.sha256.or(q.sha256), media_type: b.media_type.or(q.media_type), filename: b.filename.or(q.filename) };
     let res = match &idem {
         Idem::Replay(_) => Ok(Value::Null),
-        _ => s.open_upload(&r.ctx, sha.as_deref()).await.map_err(ApiError::from),
+        _ => s.open_upload(&r.ctx, &meta).await.map_err(ApiError::from),
     };
     idem_end(&s, &r.ctx, idem, res).await
 }

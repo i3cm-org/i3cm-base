@@ -195,13 +195,74 @@ pub fn operator_router(op: Operator) -> axum::Router {
         .with_state(op)
 }
 
+/// `POST /v1/operator/purge/object` (`{"tenant", "id"}`): remove an object with its history and
+/// parts for good; recorded without content. `POST /v1/operator/gc-blobs`: remove unreferenced
+/// blobs.
+pub fn purge_router(token: String, store: Store) -> axum::Router {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::Json;
+    use serde_json::{json, Value};
+    #[derive(Clone)]
+    struct St {
+        token: String,
+        store: Store,
+    }
+    fn ok(st: &St, h: &HeaderMap) -> bool {
+        h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| {
+            t.len() == st.token.len() && t.bytes().zip(st.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+        })
+    }
+    fn fail(e: i3cm_core::BaseError) -> (StatusCode, Json<Value>) {
+        let code = match e.kind {
+            i3cm_core::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            i3cm_core::ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        (code, Json(serde_json::to_value(&e).unwrap_or_default()))
+    }
+    fn denied() -> (StatusCode, Json<Value>) {
+        (StatusCode::UNAUTHORIZED, Json(json!({"error_id": "operator.denied", "description": "operator secret required", "params": {}})))
+    }
+    axum::Router::new()
+        .route(
+            "/v1/operator/purge/object",
+            post(|State(st): State<St>, h: HeaderMap, Json(b): Json<Value>| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                let (Some(t), Some(id)) = (b["tenant"].as_str(), b["id"].as_str().and_then(|x| uuid::Uuid::parse_str(x).ok())) else {
+                    return fail(i3cm_core::BaseError::invalid("operator.bad_request", "tenant and id (UUID) required"));
+                };
+                match st.store.purge_object(t, id, "operator").await {
+                    Ok(v) => (StatusCode::OK, Json(v)),
+                    Err(e) => fail(e),
+                }
+            }),
+        )
+        .route(
+            "/v1/operator/gc-blobs",
+            post(|State(st): State<St>, h: HeaderMap| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                match st.store.gc_blobs(i3cm_store::purge::GC_MIN_AGE_SECS).await {
+                    Ok(v) => (StatusCode::OK, Json(v)),
+                    Err(e) => fail(e),
+                }
+            }),
+        )
+        .with_state(St { token, store })
+}
+
 /// Serve the API with optional module code and optional operator surface.
 pub async fn serve_full(store: Store, rt: Option<i3cm_wasm::Runtime>, op: Option<Operator>, addr: SocketAddr) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
-    let mut app = i3cm_api::router_with(store, rt);
+    let mut app = i3cm_api::router_with(store.clone(), rt);
     if let Some(op) = op {
-        app = app.merge(operator_router(op));
+        app = app.merge(purge_router(op.token.clone(), store)).merge(operator_router(op));
     }
     let task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {

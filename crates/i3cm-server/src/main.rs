@@ -51,6 +51,17 @@ enum Cmd {
     },
     /// Move content still held in the database to the data directory (once, after upgrading)
     MigrateBlobs,
+    /// Remove a tenant with all data, history, uploads and its unreferenced blobs for good; a
+    /// tenant that is not a development tenant needs --confirm <name>
+    PurgeTenant {
+        name: String,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Remove one object with its history and parts for good (recorded without content)
+    PurgeObject { tenant: String, id: uuid::Uuid },
+    /// Remove blobs no content and no upload refers to (files older than one hour)
+    GcBlobs,
     /// Catalog: check a catalog.json with the server's checker, without a database
     Catalog {
         #[command(subcommand)]
@@ -207,6 +218,30 @@ async fn main() -> Result<()> {
             let (addr, task) = serve_full(store, rt, op, listen).await?;
             tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), revision = i3cm_api::REVISION, operator, "ready");
             task.await?;
+        }
+        Cmd::PurgeTenant { name, confirm } => {
+            let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
+            if let Some(d) = &cli.data_dir {
+                store = with_data(store, d)?;
+            }
+            let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
+            let r = store.purge_tenant(&name, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::PurgeObject { tenant, id } => {
+            let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
+            if let Some(d) = &cli.data_dir {
+                store = with_data(store, d)?;
+            }
+            let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
+            let r = store.purge_object(&tenant, id, &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::GcBlobs => {
+            let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
+            let store = with_data(connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?, &d)?;
+            let r = store.gc_blobs(i3cm_store::purge::GC_MIN_AGE_SECS).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::MigrateBlobs => {
             let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;

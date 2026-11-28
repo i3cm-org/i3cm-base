@@ -89,7 +89,14 @@ impl Store {
                 continue;
             }
             match &w.name {
-                None => ops.extend(self.index_ops(ctx, w, lang).await?),
+                None => {
+                    let (o, expect) = self.index_ops(ctx, w, lang).await?;
+                    // `_version` in the front matter: the version the writer read
+                    if let Some((id, v)) = expect {
+                        ctx.order.expect.insert(id, v);
+                    }
+                    ops.extend(o)
+                }
                 Some(name) => match match self.file_write_item(ctx, &w.aspect, &w.node, name).await? {
                     Some(it) => it,
                     // files of module aspects are written to their first source only
@@ -127,7 +134,7 @@ impl Store {
 
     /// Attribute changes from the front matter of an object index. References in the body
     /// are not writable yet: a changed body is rejected.
-    async fn index_ops(&self, ctx: &Ctx, w: &WriteItem, lang: &str) -> Result<Vec<Op>> {
+    async fn index_ops(&self, ctx: &Ctx, w: &WriteItem, lang: &str) -> Result<(Vec<Op>, Option<(Uuid, i64)>)> {
         let Some(id) = w.node.strip_prefix("o:").and_then(|s| Uuid::parse_str(s).ok()) else {
             return Err(BaseError::invalid("aspect.not_writable", "only indexes of objects are writable"));
         };
@@ -143,6 +150,10 @@ impl Store {
                 return Err(BaseError::invalid("index.reserved_field", "reserved fields are not writable").with("field", k));
             }
         }
+        let expect = match new_fm.get("_version") {
+            None => None,
+            Some(v) => Some((id, v.as_i64().ok_or_else(|| BaseError::invalid("index.reserved_field", "`_version` is the version that was read, a number").with("field", "_version"))?)),
+        };
         let c = self.client().await?;
         let set = types_of(&**c, ctx.tenant, id, None).await?;
         drop(c);
@@ -160,7 +171,7 @@ impl Store {
                 .ok_or_else(|| BaseError::invalid("attribute.unknown", "no type part of the object defines this attribute").with("attribute", k.clone()))?;
             by_type.entry(owner.clone()).or_default().insert(k.clone(), b.cloned().unwrap_or(Value::Null));
         }
-        Ok(if by_type.is_empty() { vec![] } else { vec![Op::Update { id: id.to_string(), types: by_type }] })
+        Ok((if by_type.is_empty() { vec![] } else { vec![Op::Update { id: id.to_string(), types: by_type }] }, expect))
     }
 
     /// A file copied into a folder with `dropType`: a new object with the bytes as content,

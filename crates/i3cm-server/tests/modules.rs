@@ -1023,10 +1023,11 @@ fn filter_events_reach_subscribers_who_may_read() {
             (pid, t["token"].as_str().unwrap().to_string())
         };
         let _ = pid;
+        // a subscriber who may not read the filter's type does not learn of the filter at all
         let r = e.http.get(format!("{}{}", e.base, ev(head, 0))).bearer_auth(&ptoken).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404);
         let v: Value = r.json().await.unwrap();
-        assert_eq!(v["events"].as_array().map(|a| a.len()), Some(0), "{v}");
-        assert!(v["next"].as_i64().unwrap() > head, "{v}");
+        assert_eq!(v["error_id"].as_str(), Some("filter.unknown"), "{v}");
         // the wait is bounded
         let t0 = std::time::Instant::now();
         let (code, v) = e.get(&ev(i64::MAX - 1, 1)).await;
@@ -1102,5 +1103,252 @@ fn drone_accounts_hold_locks_but_never_grant() {
         assert_eq!((me["openLocks"].as_i64(), me["deactivated"].as_bool()), (Some(0), Some(true)), "{me}");
         let r = dpost("/v1/locks", json!({"filter": "@example:open"})).await.unwrap();
         assert_eq!(r.status().as_u16(), 401);
+    });
+}
+
+
+/// Kernel 0.9.e: securing the import chain.
+#[test]
+fn module_operation_answer_is_recorded_with_its_data() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let call = || {
+            e.http
+                .post(format!("{}/v1/modules/example/ops/addNote", e.base))
+                .bearer_auth(&e.token)
+                .header("Idempotency-Key", "render-1")
+                .json(&json!({"title": "once"}))
+                .send()
+        };
+        let r = call().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let first: Value = r.json().await.unwrap();
+        // the receipt was written in the operation's transaction, with the module's answer
+        let c = e.store.client().await.unwrap();
+        let row = c.query_one("SELECT state, response FROM idempotency WHERE tenant_id=$1 AND key='render-1'", &[&e.tenant]).await.unwrap();
+        assert_eq!(row.get::<_, String>(0), "done");
+        assert_eq!(row.get::<_, Value>(1), first);
+        // a repeat long after (a crashed server, a drone that comes back) writes nothing again
+        c.execute("UPDATE idempotency SET created_at = now() - interval '20 minutes' WHERE tenant_id=$1 AND key='render-1'", &[&e.tenant]).await.unwrap();
+        let r = call().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let again: Value = r.json().await.unwrap();
+        assert_eq!(again, first);
+        assert_eq!(e.notes().await.iter().filter(|n| *n == "once").count(), 1);
+    });
+}
+
+#[test]
+fn uploads_carry_media_type_name_and_checksum() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let bytes = b"%PDF-1.4 tiny".to_vec();
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        let wrong = "0".repeat(64);
+        // a wrong checksum is refused
+        let r = e.http.post(format!("{}/v1/uploads?single=1&sha256={wrong}", e.base)).bearer_auth(&e.token).body(bytes.clone()).send().await.unwrap();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error_id"].as_str(), Some("upload.checksum_mismatch"), "{v}");
+        // media type and name given with the upload are taken by `content` that names none
+        let r = e
+            .http
+            .post(format!("{}/v1/uploads?single=1&sha256={sha}&mediaType=application/pdf&filename=scan.pdf", e.base))
+            .bearer_auth(&e.token)
+            .body(bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let up: Value = r.json().await.unwrap();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Doc": {"name": "scan"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["created"]["s"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "content", "id": id, "upload": up["id"]}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{id}")).await;
+        assert_eq!(o["content"]["mediaType"].as_str(), Some("application/pdf"), "{o}");
+        assert_eq!(o["content"]["filename"].as_str(), Some("scan.pdf"), "{o}");
+        // multi-part: an open upload with a checksum refuses other bytes at completion
+        let (code, open) = e.post("/v1/uploads", json!({"sha256": wrong, "mediaType": "text/plain"})).await;
+        assert_eq!(code, 200, "{open}");
+        let uid = open["id"].as_str().unwrap();
+        let r = e.http.put(format!("{}/v1/uploads/{uid}/parts/1", e.base)).bearer_auth(&e.token).body(bytes.clone()).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let (_, v) = e.post(&format!("/v1/uploads/{uid}/complete"), json!({})).await;
+        assert_eq!(v["error_id"].as_str(), Some("upload.checksum_mismatch"), "{v}");
+        let (code, v) = e.post("/v1/uploads", json!({"mediaType": "no-slash"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("upload.bad_media_type")), "{v}");
+    });
+}
+
+#[test]
+fn locks_release_in_parts_and_conflicts_show_the_current_state() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let mut ids = vec![];
+        for t in ["a", "b", "c"] {
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": t, "status": "open"}}}]})).await;
+            assert_eq!(code, 200, "{v}");
+            ids.push(v["created"]["n"].as_str().unwrap().to_string());
+        }
+        let (code, lock) = e.post("/v1/locks", json!({"objects": ids, "ttl": 60})).await;
+        assert_eq!(code, 200, "{lock}");
+        let lid = lock["lock"].as_str().unwrap().to_string();
+        let (code, v) = e.post(&format!("/v1/locks/{lid}/release"), json!({"ids": [ids[0]]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["remaining"].as_i64(), Some(2), "{v}");
+        let c = e.store.client().await.unwrap();
+        let left: i64 = c.query_one("SELECT count(*) FROM lease WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &lid]).await.unwrap().get(0);
+        assert_eq!(left, 2);
+        // releasing with an order frees only what the order wrote
+        let r = e
+            .http
+            .post(format!("{}/v1/orders", e.base))
+            .bearer_auth(&e.token)
+            .header("I3cm-Lock", &lid)
+            .header("I3cm-Lock-Release", "true")
+            .json(&json!({"ops": [{"op": "update", "id": ids[1], "types": {"example:Note": {"title": "b2"}}}]}))
+            .send()
+            .await
+            .unwrap();
+        let st = r.status().as_u16();
+        let body: Value = r.json().await.unwrap_or(Value::Null);
+        assert_eq!(st, 200, "{body}");
+        let left: Vec<uuid::Uuid> = c.query("SELECT object_id FROM lease WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &lid]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        assert_eq!(left, vec![uuid::Uuid::parse_str(&ids[2]).unwrap()]);
+        let (code, v) = e.post(&format!("/v1/locks/{lid}/release"), json!({"ids": [ids[0]]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("lock.not_in_lock")), "{v}");
+        // version.changed carries the current state of the objects
+        let (_, o) = e.get(&format!("/v1/objects/{}", ids[0])).await;
+        let ver = o["_version"].as_i64().unwrap();
+        let (code, _) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": ids[0], "types": {"example:Note": {"title": "a2"}}}]})).await;
+        assert_eq!(code, 200);
+        let (code, v) = e.post("/v1/orders", json!({"expectVersions": {ids[0].clone(): ver}, "ops": [{"op": "update", "id": ids[0], "types": {"example:Note": {"title": "a3"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+        assert_eq!(v["params"]["objects"][0]["object"]["id"].as_str(), Some(ids[0].as_str()), "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"expectVersions": {"not-an-id": 1}, "ops": [{"op": "update", "id": ids[0], "types": {"example:Note": {"title": "a4"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("order.bad_expect")), "{v}");
+    });
+}
+
+#[test]
+fn a_drone_account_cannot_stop_being_one() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, d) = e.post("/v1/drones", json!({"name": "boss", "profiles": ["base:admin"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let (did, dtoken) = (d["id"].as_str().unwrap().to_string(), d["token"]["token"].as_str().unwrap().to_string());
+        let r = e
+            .http
+            .post(format!("{}/v1/orders", e.base))
+            .bearer_auth(&dtoken)
+            .json(&json!({"ops": [{"op": "attach", "id": did, "type": "base:AgentAccount", "values": {}}, {"op": "detach", "id": did, "type": "base:DroneAccount"}]}))
+            .send()
+            .await
+            .unwrap();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error_id"].as_str(), Some("account.drone_fixed"), "{v}");
+        // still a drone: it cannot grant
+        let r = e.http.post(format!("{}/v1/assignments", e.base)).bearer_auth(&dtoken).json(&json!({"profile": "base:admin", "carrier": did})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404);
+        // a bad lifetime leaves no half-made drone behind
+        let (code, _) = e.post("/v1/drones", json!({"name": "half", "profiles": [], "ttl": 0})).await;
+        assert_eq!(code, 400);
+        let c = e.store.client().await.unwrap();
+        let n: i64 = c.query_one("SELECT count(*) FROM t_base_account WHERE tenant_id=$1 AND login='drone:half'", &[&e.tenant]).await.map(|r| r.get(0)).unwrap_or(0);
+        assert_eq!(n, 0);
+    });
+}
+
+#[test]
+fn pruned_events_are_reported_gone_per_filter() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, v) = e.get("/v1/filters/example:open/events").await;
+        let head = v["next"].as_i64().unwrap();
+        for t in ["p1", "p2"] {
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": t, "status": "open"}}}]})).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={head}")).await;
+        let seqs: Vec<i64> = v["events"].as_array().unwrap().iter().map(|x| x["seq"].as_i64().unwrap()).collect();
+        assert_eq!(seqs.len(), 2, "{v}");
+        assert!(seqs[0] < seqs[1]);
+        let newest = v["next"].as_i64().unwrap();
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE filter_event SET at = now() - interval '2 days' WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
+        e.store.prune_events().await.unwrap();
+        // a subscriber who saw everything goes on; one behind (also from 0) is told
+        let (code, v) = e.get(&format!("/v1/filters/example:open/events?after={newest}")).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get(&format!("/v1/filters/example:open/events?after={head}")).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("events.gone")), "{v}");
+        let (code, v) = e.get("/v1/filters/example:open/events?after=0").await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("events.gone")), "{v}");
+        // a fresh subscriber starts behind what was pruned
+        let (_, v) = e.get("/v1/filters/example:open/events").await;
+        assert!(v["next"].as_i64().unwrap() >= newest, "{v}");
+    });
+}
+
+#[test]
+fn type_listing_honours_where() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        for (t, st) in [("w-open", "open"), ("w-done", "done")] {
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": t, "status": st}}}]})).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        let names = |v: &Value| v.as_array().unwrap().iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=status%20%3D%20%27done%27").await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(names(&v), vec!["w-done".to_string()], "{v}");
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=%40example%3Aopen").await;
+        assert_eq!(code, 200, "{v}");
+        assert!(names(&v).contains(&"w-open".to_string()) && !names(&v).contains(&"w-done".to_string()), "{v}");
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=status%20%3D%20%27done%27&attr=title").await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("list.where_combined")), "{v}");
+    });
+}
+
+#[test]
+fn purge_removes_objects_and_tenants_for_good() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "secret", "status": "open"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, _) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "secret2"}}}]})).await;
+        assert_eq!(code, 200);
+        let tname: String = {
+            let c = e.store.client().await.unwrap();
+            c.query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0)
+        };
+        let uid = uuid::Uuid::parse_str(&id).unwrap();
+        let r = e.store.purge_object(&tname, uid, "test").await.unwrap();
+        assert!(r["purged"]["ids"].as_array().unwrap().iter().any(|x| x.as_str() == Some(id.as_str())), "{r}");
+        let c = e.store.client().await.unwrap();
+        let left: i64 = c.query_one("SELECT count(*) FROM t_example_note WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &uid]).await.unwrap().get(0);
+        assert_eq!(left, 0, "history gone too");
+        let log: Value = c.query_one("SELECT summary FROM purge_log WHERE tenant_id=$1 AND kind='object'", &[&e.tenant]).await.unwrap().get(0);
+        assert!(!log.to_string().contains("secret"), "the log holds no content: {log}");
+        // a tenant that is not a development tenant needs confirmation
+        let err = e.store.purge_tenant(&tname, None, "test").await.unwrap_err();
+        assert_eq!(err.error_id, "purge.not_confirmed");
+        let r = e.store.purge_tenant(&tname, Some(&tname), "test").await.unwrap();
+        assert!(r["purged"]["rows"].as_object().is_some(), "{r}");
+        for t in ["object", "txn", "object_state", "idempotency", "upload", "t_example_note"] {
+            let n: i64 = c.query_one(&format!("SELECT count(*) FROM {t} WHERE tenant_id=$1"), &[&e.tenant]).await.unwrap().get(0);
+            assert_eq!(n, 0, "{t}");
+        }
+        let n: i64 = c.query_one("SELECT count(*) FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        assert_eq!(n, 0);
     });
 }

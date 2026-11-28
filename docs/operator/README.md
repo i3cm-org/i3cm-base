@@ -61,6 +61,19 @@ safe to repeat and to run while the server serves). Run it only when every conta
 database runs this version or later: an older container reads contents only from the database. Several
 containers of one instance share one data volume.
 
+## Removing data for good
+
+These commands bypass versioning; they record who removed what and when in `purge_log`, never content.
+
+* `i3cm-server purge-tenant <name>` removes a tenant with all data, history, uploads, idempotent
+  answers and events, then the blobs nothing refers to any more. Only development tenants go
+  without `--confirm <name>`.
+* `i3cm-server purge-object <tenant> <id>` removes one object with all versions, its parts (also
+  former ones), references, content and texts. With the operator surface:
+  `POST /v1/operator/purge/object {"tenant", "id"}`.
+* `i3cm-server gc-blobs` (or `POST /v1/operator/gc-blobs`) removes blobs no content version and no
+  upload refers to; files younger than one hour stay.
+
 After an upgrade, compare `GET /v1/version` with the version and revision you meant to deploy; the start
 log ends with a line `ready` that names address, version and revision.
 

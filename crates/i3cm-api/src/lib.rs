@@ -208,6 +208,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/filters/{name}/events", get(filter_events))
         .route("/v1/locks/{id}", delete(release_lock))
         .route("/v1/locks/{id}/refresh", post(refresh_lock))
+        .route("/v1/locks/{id}/release", post(release_part))
         .route("/v1/references", post(link))
         .route("/v1/references/{reference}/{id}", delete(unlink))
         .route("/v1/me", get(me))
@@ -281,6 +282,23 @@ fn presented_locks(h: &HeaderMap, ctx: &mut Ctx) {
     ctx.order.release = h.get("i3cm-lock-release").and_then(|v| v.to_str().ok()).map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false);
 }
 
+/// Run a direct write, repeating it once after `order.retry` (nothing was written); errors of a
+/// drone account are noted for its control panel.
+async fn retried<T, F, Fut>(s: &Store, ctx: &Ctx, f: F) -> Result<T, BaseError>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, BaseError>>,
+{
+    let res = match f().await {
+        Err(e) if e.error_id == "order.retry" => f().await,
+        other => other,
+    };
+    if let Err(e) = &res {
+        s.note_drone_error(ctx, e).await;
+    }
+    res
+}
+
 /// Repeat an order once when another order changed the same objects first (`order.retry`):
 /// nothing was written, the repeat sees the newer state.
 async fn exec_retry(s: &Store, rt: Option<&i3cm_wasm::Runtime>, ctx: &Ctx, order: &Order) -> Result<i3cm_store::order::OrderResult, BaseError> {
@@ -289,7 +307,11 @@ async fn exec_retry(s: &Store, rt: Option<&i3cm_wasm::Runtime>, ctx: &Ctx, order
         let mut c = ctx.clone();
         c.order.locks = order.locks.clone();
         c.order.release = order.release;
-        c.order.expect = order.expect.iter().filter_map(|(k, v)| Uuid::parse_str(k).ok().map(|u| (u, *v))).collect();
+        c.order.expect.clear();
+        for (k, v) in &order.expect {
+            let id = Uuid::parse_str(k).map_err(|_| BaseError::invalid("order.bad_expect", "expectVersions names objects by their id").with("id", k.clone()))?;
+            c.order.expect.insert(id, *v);
+        }
         let res = match rt {
             Some(rt) => rt.execute(&mut c, order).await,
             None => s.execute(&mut c, order).await,
@@ -316,12 +338,22 @@ async fn run(s: &Store, h: &HeaderMap, mut order: Order) -> R<Json<Value>> {
         order.locks = c.order.locks;
         order.release = c.order.release;
     }
-    let res = exec_retry(s, None, &r.ctx, &order).await?;
-    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+    let res = exec_retry(s, None, &r.ctx, &order).await;
+    if let Err(e) = &res {
+        s.note_drone_error(&r.ctx, e).await;
+    }
+    Ok(Json(serde_json::to_value(res?).unwrap_or_default()))
 }
 
-async fn mod_order(State(m): State<Mods>, h: HeaderMap, Json(o): Json<Order>) -> R<Response> {
+async fn mod_order(State(m): State<Mods>, h: HeaderMap, Json(mut o): Json<Order>) -> R<Response> {
     let r = auth(&m.store, &h).await?;
+    // locks presented as headers count like locks in the body
+    if o.locks.is_empty() {
+        let mut c = r.ctx.clone();
+        presented_locks(&h, &mut c);
+        o.locks = c.order.locks;
+        o.release = c.order.release;
+    }
     let idem = files::idem_start(&m.store, &r.ctx, &h, "orders", &serde_json::to_vec(&o).unwrap_or_default()).await?;
     let (store, rt, mut ctx) = (m.store.clone(), m.rt.clone(), r.ctx.clone());
     // the answer is recorded in the order's own transaction
@@ -400,6 +432,10 @@ async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(
     let idem = files::idem_start(&m.store, &r.ctx, &h, &format!("op:{name}/{op}"), &serde_json::to_vec(&params).unwrap_or_default()).await?;
     let (rt, mut ctx) = (rt.clone(), r.ctx.clone());
     presented_locks(&h, &mut ctx);
+    // the answer is recorded in the operation's own transaction
+    if let files::Idem::Key(k) = &idem {
+        ctx.order.idem = Some(k.clone());
+    }
     files::idem_run(m.store.clone(), r.ctx, idem, async move {
         match rt.run_op(&ctx, &name, &op, &params, Some("api")).await {
             Err(e) if e.error_id == "order.retry" => rt.run_op(&ctx, &name, &op, &params, Some("api")).await,
@@ -473,7 +509,8 @@ async fn put_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>,
     let r = auth(&s, &h).await?;
     let media = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
     let filename = h.get("x-filename").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-    let txn = s.put_content(&write_ctx(&h, &r.ctx, id)?, id, &body, &media, filename.as_deref()).await?;
+    let c = write_ctx(&h, &r.ctx, id)?;
+    let txn = retried(&s, &c, || s.put_content(&c, id, &body, &media, filename.as_deref())).await?;
     let warning = json!({"warning": "content.inline_deprecated", "description": "writing content directly is deprecated; upload the file with POST /v1/uploads and assign it with an order (`content` with `upload`)"});
     let mut resp = Json(json!({"txn": txn, "warnings": [warning]})).into_response();
     resp.headers_mut().insert("deprecation", axum::http::HeaderValue::from_static("true"));
@@ -488,13 +525,15 @@ async fn get_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uu
 
 async fn put_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>, body: String) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let txn = s.put_text(&write_ctx(&h, &r.ctx, id)?, id, &tt, &body).await?;
+    let c = write_ctx(&h, &r.ctx, id)?;
+    let txn = retried(&s, &c, || s.put_text(&c, id, &tt, &body)).await?;
     Ok(Json(json!({"txn": txn})))
 }
 
 async fn delete_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let txn = s.delete_text(&write_ctx(&h, &r.ctx, id)?, id, &tt).await?;
+    let c = write_ctx(&h, &r.ctx, id)?;
+    let txn = retried(&s, &c, || s.delete_text(&c, id, &tt)).await?;
     Ok(Json(json!({"txn": txn})))
 }
 
@@ -551,7 +590,7 @@ struct EventsQ {
 async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<String>, Query(q): Query<EventsQ>) -> R<Response> {
     use axum::response::sse::{Event, KeepAlive, Sse};
     let r = auth(&s, &h).await?;
-    let (filter, _) = s.event_filter(&name)?;
+    let (filter, _) = s.event_filter_for(&r.ctx, &name)?;
     let wait = q.wait.unwrap_or(0);
     if wait > i3cm_store::drones::MAX_EVENT_WAIT {
         return Err(BaseError::invalid("events.wait_too_long", "the wait of a long poll is too long")
@@ -566,40 +605,88 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
     };
     let slot = s.stream_slot(r.ctx.tenant)?;
     let sse = h.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("text/event-stream"));
+    let pause = std::time::Duration::from_millis(500);
     if !sse {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
         let mut cursor = start;
         loop {
-            let (events, last) = s.filter_events(&r.ctx, &filter, cursor).await?;
-            cursor = last;
-            if !events.is_empty() || std::time::Instant::now() >= deadline {
+            let page = match s.filter_events(&r.ctx, &filter, cursor).await {
+                Ok(p) => p,
+                Err(e) => {
+                    s.note_drone_error(&r.ctx, &e).await;
+                    return Err(e.into());
+                }
+            };
+            cursor = page.next;
+            if !page.events.is_empty() || std::time::Instant::now() >= deadline {
                 drop(slot);
-                return Ok(Json(json!({"events": events, "next": cursor})).into_response());
+                return Ok(Json(json!({"events": page.events, "next": cursor})).into_response());
             }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if !page.more {
+                tokio::time::sleep(pause).await;
+            }
         }
     }
-    // check resumability before the stream starts
-    s.filter_events(&r.ctx, &filter, start).await?;
-    let ctx = r.ctx.clone();
-    let stream = futures_util::stream::unfold((s, ctx, filter, start, slot, std::collections::VecDeque::<i3cm_store::drones::FilterEvent>::new()), |(s, ctx, filter, mut cursor, slot, mut queue)| async move {
+    // resumable? the first page is the start of the stream
+    let first = match s.filter_events(&r.ctx, &filter, start).await {
+        Ok(p) => p,
+        Err(e) => {
+            s.note_drone_error(&r.ctx, &e).await;
+            return Err(e.into());
+        }
+    };
+    struct St {
+        s: Store,
+        h: HeaderMap,
+        ctx: i3cm_store::Ctx,
+        filter: String,
+        cursor: i64,
+        more: bool,
+        queue: std::collections::VecDeque<i3cm_store::drones::FilterEvent>,
+        checked: std::time::Instant,
+        done: bool,
+        _slot: i3cm_store::drones::StreamSlot,
+    }
+    let st = St { s, h, ctx: r.ctx.clone(), filter, cursor: first.next, more: first.more, queue: first.events.into(), checked: std::time::Instant::now(), done: false, _slot: slot };
+    let stream = futures_util::stream::unfold(st, |mut st| async move {
+        if st.done {
+            // the slot is released with the state
+            return None;
+        }
         loop {
-            if let Some(e) = queue.pop_front() {
+            if let Some(e) = st.queue.pop_front() {
                 let ev = Event::default().id(e.seq.to_string()).event(e.kind.clone()).data(json!({"id": e.id, "filter": e.filter}).to_string());
-                return Some((Ok::<_, std::convert::Infallible>(ev), (s, ctx, filter, cursor, slot, queue)));
+                return Some((Ok::<_, std::convert::Infallible>(ev), st));
             }
-            match s.filter_events(&ctx, &filter, cursor).await {
-                Ok((events, last)) => {
-                    cursor = last;
-                    queue.extend(events);
-                    if queue.is_empty() {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // the caller's token, account and rights as they are now, not as at the start
+            if st.checked.elapsed() >= EVENT_RECHECK {
+                st.checked = std::time::Instant::now();
+                let fresh = match auth(&st.s, &st.h).await {
+                    Ok(r) => st.s.event_filter_for(&r.ctx, &st.filter).map(|_| r.ctx).map_err(ApiError::from),
+                    Err(e) => Err(e),
+                };
+                match fresh {
+                    Ok(c) => st.ctx = c,
+                    Err(e) => {
+                        st.done = true;
+                        return Some((Ok(Event::default().event("error").data(serde_json::to_string(&e.0).unwrap_or_default())), st));
                     }
                 }
+            }
+            if !st.more {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            match st.s.filter_events(&st.ctx, &st.filter, st.cursor).await {
+                Ok(p) => {
+                    st.cursor = p.next;
+                    st.more = p.more;
+                    st.queue.extend(p.events);
+                }
                 Err(e) => {
-                    let ev = Event::default().event("error").data(serde_json::to_string(&e).unwrap_or_default());
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    return Some((Ok(ev), (s, ctx, filter, cursor, slot, queue)));
+                    // events.gone and every other error end the stream; the client reconnects
+                    st.s.note_drone_error(&st.ctx, &e).await;
+                    st.done = true;
+                    return Some((Ok(Event::default().event("error").data(serde_json::to_string(&e).unwrap_or_default())), st));
                 }
             }
         }
@@ -607,10 +694,25 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))).into_response())
 }
 
+/// How often an open event stream checks the caller's token, account and rights again.
+const EVENT_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn refresh_lock(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, body: Option<Json<RefreshBody>>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     let ttl = body.map(|b| b.0.ttl).unwrap_or_default();
     Ok(Json(json!({"lock": id, "expires": s.refresh_lock(&r.ctx, &id, ttl).await?})))
+}
+
+#[derive(Deserialize)]
+struct ReleaseBody {
+    ids: Vec<Uuid>,
+}
+
+/// Release some objects of a lock; the others stay locked.
+async fn release_part(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<ReleaseBody>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let left = s.release_objects(&r.ctx, &id, false, Some(&b.ids)).await?;
+    Ok(Json(json!({"lock": id, "released": b.ids, "remaining": left})))
 }
 
 async fn release_lock(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<BreakQ>) -> R<Json<Value>> {
@@ -847,9 +949,22 @@ async fn aspect_entry(State(s): State<Store>, h: HeaderMap, Path(a): Path<String
 }
 
 async fn write_one(s: &Store, h: &HeaderMap, item: i3cm_store::write::WriteItem) -> R<Json<Value>> {
-    let mut r = auth(s, h).await?;
+    let r = auth(s, h).await?;
     let lang = r.lang.clone();
-    let res = s.write_files(&mut r.ctx, &[item], &lang).await?;
+    // like a direct write: presented locks, `If-Match` on the object behind the node, one repeat
+    let mut base = r.ctx.clone();
+    presented_locks(h, &mut base);
+    if let (Some(v), Some(id)) = (if_match(h)?, item.node.strip_prefix("o:").and_then(|x| Uuid::parse_str(x).ok())) {
+        base.order.expect.insert(id, v);
+    }
+    let items = [item];
+    let res = retried(s, &base, || {
+        let mut c = base.clone();
+        let items = &items;
+        let lang = &lang;
+        async move { s.write_files(&mut c, items, lang).await }
+    })
+    .await?;
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 

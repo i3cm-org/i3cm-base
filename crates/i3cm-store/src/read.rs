@@ -106,6 +106,9 @@ pub struct ListQuery {
     pub offset: Option<i64>,
     /// Keyset paging: continue after this object (the last one of the previous page).
     pub after: Option<Uuid>,
+    /// A filter in the filter language (`active = true`, `@ns:name`); ordered by id then.
+    #[serde(rename = "where")]
+    pub where_: Option<String>,
 }
 
 impl Store {
@@ -172,7 +175,7 @@ impl Store {
         }))
     }
 
-    async fn view<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, at: Option<i64>, lang: &str) -> Result<ObjectView> {
+    pub(crate) async fn view<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, at: Option<i64>, lang: &str) -> Result<ObjectView> {
         let nf = || BaseError::not_found("object.not_found", "object not found").with("id", id.to_string());
         let (room, deleted) = state_of(c, ctx.tenant, id, at).await?.ok_or_else(nf)?;
         if deleted.is_some() && at.is_none() {
@@ -246,7 +249,32 @@ impl Store {
                 }
             }
         }
-        Ok(ObjectView { id, room, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version: obj.get(2) })
+        let version: i64 = match at {
+            None => obj.get(2),
+            // the newest change at or before `at`: what an `If-Match` on this state names
+            Some(v) => {
+                let mut unions = vec![
+                    "SELECT created_txn AS t FROM object WHERE tenant_id=$1 AND id=$2".to_string(),
+                    "SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id=$2".to_string(),
+                    "SELECT valid_from FROM object_type WHERE tenant_id=$1 AND object_id=$2".to_string(),
+                    "SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2".to_string(),
+                    "SELECT valid_to FROM content WHERE tenant_id=$1 AND object_id=$2".to_string(),
+                    "SELECT valid_from FROM text_part WHERE tenant_id=$1 AND object_id=$2".to_string(),
+                    "SELECT valid_to FROM text_part WHERE tenant_id=$1 AND object_id=$2".to_string(),
+                ];
+                for t in &tables {
+                    unions.push(format!("SELECT valid_from FROM {} WHERE tenant_id=$1 AND object_id=$2", type_table(self.model.require_type(t)?)));
+                }
+                for r in &self.model.catalog.references {
+                    unions.push(format!("SELECT valid_from FROM {} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2)", ref_table(r)));
+                    unions.push(format!("SELECT valid_to FROM {} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2)", ref_table(r)));
+                }
+                let sql = format!("SELECT max(t) FROM ({}) u(t) WHERE t <= $3", unions.join(" UNION ALL "));
+                let m: Option<i64> = c.query_one(&sql, &[&ctx.tenant, &id, &v]).await.map_err(db)?.get(0);
+                m.unwrap_or_else(|| obj.get(2))
+            }
+        };
+        Ok(ObjectView { id, room, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version })
     }
 
     /// The type that names an object: an attached (not implied) type that is not a facet of
@@ -530,6 +558,29 @@ impl Store {
     /// Objects of a type (with subtypes' objects included through the shared table), filtered by
     /// one attribute of the type itself, ordered by that attribute.
     pub async fn list(&self, ctx: &Ctx, t: &str, q: &ListQuery, lang: &str) -> Result<Vec<Summary>> {
+        if let Some(w) = q.where_.as_deref().filter(|w| !w.trim().is_empty()) {
+            if q.attr.is_some() || q.eq.is_some() || q.from.is_some() || q.to.is_some() || q.desc || q.offset.is_some() {
+                return Err(BaseError::invalid("list.where_combined", "`where` is ordered by id and pages with `after`")
+                    .hint("put the conditions on attributes into `where` and page with `after` and `limit`"));
+            }
+            self.model.require_type(t)?;
+            let c = self.client().await?;
+            // a named filter alone is checked as in the catalog (it may follow references)
+            let w = w.trim();
+            let origin = if w.len() > 1 && w.starts_with('@') && w[1..].chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '.' | '-')) { i3cm_core::paths::Origin::Catalog } else { i3cm_core::paths::Origin::Query };
+            let (views, _) = self.query_origin(&c, ctx, t, w, origin, q.after, q.limit.unwrap_or(100), lang).await?;
+            return Ok(views
+                .into_iter()
+                .filter(|v| !v.deleted)
+                .map(|v| Summary {
+                    id: v.id,
+                    display_name: self.main_type(&v.types).map(|x| x.display_name.clone()).unwrap_or_default(),
+                    types: v.types.iter().map(|x| x.type_name.clone()).collect(),
+                    link: None,
+                    value: None,
+                })
+                .collect());
+        }
         let def = self.model.require_type(t)?;
         let access = self.access(ctx, Art::Read, t)?;
         if access.is_empty() {
