@@ -27,6 +27,7 @@ export const operations: OperationDef[] = [
   { name: "onSummary" },
   { name: "files" },
   { name: "tooBig" },
+  { name: "putFail" },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {

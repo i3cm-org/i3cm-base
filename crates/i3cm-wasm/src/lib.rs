@@ -841,9 +841,14 @@ impl HostConnection for HostState {
                 .with("limit", MAX_ORDER_PUT_UPLOADS.to_string())
                 .hint("split the work into several orders or let a drone upload the files"))));
         }
-        let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.put_upload_on(sess.client(), &c.ctx, &data).await.map_err(err))
+        let mut g = self.order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Ok(Err("order lost its session".into())) };
+        let res = self.order.store.put_upload_on(sess.client(), &c.ctx, &data).await;
+        if let Ok(id) = &res {
+            // its file goes again if the order does not commit
+            sess.note_staged(id);
+        }
+        Ok(res.map_err(err))
     }
 
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {

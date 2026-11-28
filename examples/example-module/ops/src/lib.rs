@@ -139,6 +139,11 @@ impl Guest for Example {
                 Ok(json!({ "rooms": rooms, "size": bytes.len(), "summary": summary, "back": back.len(), "copy": created["c"] }).to_string())
             }
             "tooBig" => conn.put_upload(&vec![0u8; 16 * 1024 * 1024 + 1]),
+            // an upload handed over, then the order fails: nothing of it remains
+            "putFail" => {
+                let handle = conn.put_upload(b"gone")?;
+                Err(format!("failed after {handle}"))
+            }
             "spin" => {
                 #[allow(clippy::empty_loop)]
                 loop {}

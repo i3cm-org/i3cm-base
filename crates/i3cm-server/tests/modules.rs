@@ -100,6 +100,7 @@ struct Env {
     rt: i3cm_wasm::Runtime,
     tenant: uuid::Uuid,
     http: reqwest::Client,
+    data: std::path::PathBuf,
 }
 
 impl Env {
@@ -114,7 +115,7 @@ impl Env {
         let rt = i3cm_server::runtime(&store, dir).unwrap();
         let init = store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt.clone()), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        Env { base: format!("http://{addr}"), token: init.token, store, rt, tenant: init.tenant, http: reqwest::Client::new() }
+        Env { base: format!("http://{addr}"), token: init.token, store, rt, tenant: init.tenant, http: reqwest::Client::new(), data }
     }
 
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
@@ -980,6 +981,12 @@ fn module_code_reads_and_writes_bytes_and_names_its_rooms() {
         assert_eq!(obj["room"].as_str(), Some(example_room.as_str()), "created in the room named by the module: {obj}");
         let (code, v) = e.op("tooBig", json!({})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.content_too_large")), "{v}");
+        // an upload of an order that fails leaves no file behind
+        let staging = |data: &std::path::Path| std::fs::read_dir(data.join("staging")).map(|d| d.count()).unwrap_or(0);
+        let before = staging(&e.data);
+        let (code, _) = e.op("putFail", json!({})).await;
+        assert_eq!(code, 400);
+        assert_eq!(staging(&e.data), before, "staged file of a failed order removed");
     });
 }
 

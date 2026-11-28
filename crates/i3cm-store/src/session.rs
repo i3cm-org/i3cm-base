@@ -33,6 +33,8 @@ struct State {
     locked: BTreeSet<Uuid>,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
+    /// Uploads module code created in this order: their files go if it does not commit.
+    staged: Vec<String>,
 }
 
 pub struct Session {
@@ -180,7 +182,7 @@ impl Session {
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked: self.state.marked, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked };
+        self.state = State { marked: self.state.marked, staged: std::mem::take(&mut self.state.staged), local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -241,6 +243,14 @@ impl Session {
         };
         let warnings = st.warnings;
         let promote = st.promote;
+        let staged = st.staged;
+        let drop_staged = |store: &Store| {
+            if let Some(fs) = store.files_opt() {
+                for id in &staged {
+                    fs.remove_staging(id);
+                }
+            }
+        };
         let wrote = st.marked || !st.touched.is_empty() || !st.links.is_empty() || !st.new_objects.is_empty();
         let (res, created, links) = {
             let mut ex = Exec {
@@ -271,6 +281,7 @@ impl Session {
                 if let Err(e) = self.before_commit(&client, ctx, wrote, &result).await {
                     let _ = client.batch_execute("ROLLBACK").await;
                     discard(store, &promote);
+                    drop_staged(store);
                     return Err(e);
                 }
                 // inline content has no upload row to fall back on: its blob exists before the
@@ -279,6 +290,7 @@ impl Session {
                 store.promote_uploads(&inline);
                 if let Err(e) = client.batch_execute("COMMIT").await {
                     discard(store, &inline);
+                    drop_staged(store);
                     return Err(db(e));
                 }
                 store.promote_uploads(&uploads);
@@ -288,11 +300,13 @@ impl Session {
             Ok(()) => {
                 client.batch_execute("ROLLBACK").await.map_err(db)?;
                 discard(store, &promote);
+                drop_staged(store);
                 Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings })
             }
             Err(e) => {
                 let _ = client.batch_execute("ROLLBACK").await;
                 discard(store, &promote);
+                drop_staged(store);
                 Err(e)
             }
         }
@@ -320,8 +334,16 @@ impl Session {
     }
 
     /// Remove bytes this order staged for content (not uploads, which stay assignable).
+    /// Note an upload created inside this order (module code): removed again on rollback.
+    pub fn note_staged(&mut self, id: &str) {
+        self.state.staged.push(id.to_string());
+    }
+
     pub fn discard_staged(&self, store: &Store) {
         if let Some(fs) = store.files_opt() {
+            for id in &self.state.staged {
+                fs.remove_staging(id);
+            }
             for (id, _) in self.state.promote.iter().filter(|(id, _)| id.starts_with("inline-")) {
                 fs.remove_staging(id);
             }
