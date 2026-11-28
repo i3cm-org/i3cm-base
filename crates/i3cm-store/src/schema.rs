@@ -30,6 +30,10 @@ DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_
 CREATE UNIQUE INDEX IF NOT EXISTS txn_seq_per_tenant ON txn (tenant_id, seq) WHERE seq IS NOT NULL;
 CREATE TABLE IF NOT EXISTS tenant_clock (tenant_id uuid PRIMARY KEY, seq bigint NOT NULL);
 CREATE TABLE IF NOT EXISTS object (tenant_id uuid NOT NULL, id uuid NOT NULL, created_by uuid, created_at timestamptz NOT NULL DEFAULT now(), created_txn bigint NOT NULL, PRIMARY KEY (tenant_id, id));
+ALTER TABLE object ADD COLUMN IF NOT EXISTS last_txn bigint;
+CREATE TABLE IF NOT EXISTS lease (tenant_id uuid NOT NULL, id text NOT NULL, object_id uuid NOT NULL, mode text NOT NULL, holder uuid NOT NULL, expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, id, object_id));
+CREATE INDEX IF NOT EXISTS lease_object ON lease (tenant_id, object_id);
+CREATE TABLE IF NOT EXISTS lease_break (tenant_id uuid NOT NULL, lease text NOT NULL, broken_by uuid NOT NULL, holder uuid NOT NULL, at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS object_state (tenant_id uuid NOT NULL, object_id uuid NOT NULL, room_id uuid NOT NULL, deleted_at timestamptz, valid_from bigint NOT NULL, valid_to bigint, PRIMARY KEY (tenant_id, object_id, valid_from));
 CREATE UNIQUE INDEX IF NOT EXISTS object_state_cur ON object_state (tenant_id, object_id) WHERE valid_to IS NULL;
 CREATE INDEX IF NOT EXISTS object_state_room ON object_state (tenant_id, room_id) WHERE valid_to IS NULL AND deleted_at IS NULL;

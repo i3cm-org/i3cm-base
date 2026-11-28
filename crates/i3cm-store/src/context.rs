@@ -47,6 +47,23 @@ pub struct Ctx {
     pub inactive: std::collections::BTreeSet<String>,
     /// Development tenant (studio): set at creation, allowed by the operator.
     pub development: bool,
+    /// What the current order brings beyond its operations: locks it holds, expected versions,
+    /// its idempotency key.
+    pub order: OrderCtx,
+}
+
+/// Per-order settings carried in the context (empty outside an order).
+#[derive(Debug, Clone, Default)]
+pub struct OrderCtx {
+    /// Ids of locks the caller holds and presents with this order.
+    pub locks: Vec<String>,
+    /// Release the presented locks when the order commits.
+    pub release: bool,
+    /// Expected version per object: the order is refused with `version.changed` if an object
+    /// it writes has another version.
+    pub expect: std::collections::BTreeMap<Uuid, i64>,
+    /// Idempotency key: the answer is recorded in the same transaction as the order.
+    pub idem: Option<String>,
 }
 
 impl Ctx {
@@ -57,6 +74,11 @@ impl Ctx {
 
 pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
     if let Some(dbe) = e.as_db_error() {
+        // another writer holds an object this order needs (lock timeout) or both wait for each
+        // other (deadlock): nothing was written, the order can simply be repeated
+        if dbe.code().code() == "40P01" || dbe.code().code() == "55P03" {
+            return BaseError::conflict("order.retry", "another order is changing the same objects").hint("repeat the order (with the same Idempotency-Key)");
+        }
         if dbe.code().code() == "23505" {
             return BaseError::conflict("value.not_unique", "value must be unique").with("constraint", dbe.constraint().unwrap_or("").to_string());
         }
@@ -141,7 +163,7 @@ impl Store {
         let rooms = self.load_rooms(c, tenant).await?;
         let inactive = self.inactive_modules(c, tenant).await?;
         let development: bool = c.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
-        Ok(Ctx { tenant, subject, rooms, inactive, development })
+        Ok(Ctx { tenant, subject, rooms, inactive, development, order: Default::default() })
     }
 
     /// Modules of the catalog that are neither default nor activated in the tenant.

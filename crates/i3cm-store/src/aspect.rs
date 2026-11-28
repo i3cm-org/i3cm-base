@@ -1128,6 +1128,7 @@ impl Store {
         s.push_str(&format!("_id: {}\n", j(&Value::String(id.to_string()))));
         s.push_str(&format!("_type: {}\n", j(&Value::Array(v.types.iter().map(|t| Value::String(t.type_name.clone())).collect()))));
         s.push_str(&format!("_room: {}\n", j(&Value::String(v.room.to_string()))));
+        s.push_str(&format!("_version: {}\n", v.version));
         for (k, x) in StoreNav::attrs(&v) {
             if !x.is_null() {
                 s.push_str(&format!("{k}: {}\n", j(&x)));

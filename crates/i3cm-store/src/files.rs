@@ -100,6 +100,23 @@ impl FileStore {
         Ok(sha)
     }
 
+    /// Put bytes into the staging area under a new id (linked into the blobs by `promote` when
+    /// the order using them commits; never-used ids are swept like unassigned uploads). Returns
+    /// no id when the blob already exists.
+    pub async fn stage_bytes(&self, data: &[u8]) -> Result<(Option<String>, String)> {
+        let sha = hex::encode(Sha256::digest(data));
+        if self.has(&sha) {
+            return Ok((None, sha));
+        }
+        let id = format!("inline-{}", uuid::Uuid::new_v4());
+        let dir = self.staging(&id);
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| io("create staging", e))?;
+        let mut f = tokio::fs::File::create(dir.join("data")).await.map_err(|e| io("create", e))?;
+        f.write_all(data).await.map_err(|e| io("write", e))?;
+        f.sync_all().await.map_err(|e| io("sync", e))?;
+        Ok((Some(id), sha))
+    }
+
     /// Write a stream to a temporary file, at most `limit` bytes; returns path, SHA-256 and size.
     async fn write_stream(&self, mut body: Chunks<'_>, limit: u64, too_large: &str) -> Result<(PathBuf, String, u64)> {
         use futures_util::StreamExt;

@@ -86,6 +86,19 @@ impl Store {
         }
     }
 
+    /// Bytes for content written by an order: with a file store they wait in the staging area
+    /// (returned id, linked in when the order commits, swept if it does not), without one they go
+    /// into the database inside the order's transaction.
+    pub(crate) async fn stage_bytes<C: GenericClient>(&self, c: &C, data: &[u8]) -> Result<(String, Option<String>)> {
+        match &self.files {
+            Some(f) => {
+                let (id, sha) = f.stage_bytes(data).await?;
+                Ok((sha, id))
+            }
+            None => Ok((self.store_bytes(c, data).await?, None)),
+        }
+    }
+
     /// The bytes of a stored content hash: file store first, then the database.
     pub(crate) async fn body_of<C: GenericClient>(&self, c: &C, sha: &str, size: u64) -> Result<ContentBody> {
         if let Some(f) = &self.files {

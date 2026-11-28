@@ -202,7 +202,10 @@ fn base_router(store: Store) -> Router {
         .route("/v1/uploads/{id}", get(files::upload_info))
         .route("/v1/uploads/{id}/parts/{n}", axum::routing::put(files::put_part))
         .route("/v1/uploads/{id}/complete", post(files::complete))
-        .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text))
+        .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text).delete(delete_text))
+        .route("/v1/locks", post(take_lock))
+        .route("/v1/locks/{id}", delete(release_lock))
+        .route("/v1/locks/{id}/refresh", post(refresh_lock))
         .route("/v1/references", post(link))
         .route("/v1/references/{reference}/{id}", delete(unlink))
         .route("/v1/me", get(me))
@@ -246,9 +249,55 @@ async fn catalog(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     Ok(Json(serde_json::to_value(&s.model.catalog).unwrap_or_default()))
 }
 
-async fn run(s: &Store, h: &HeaderMap, order: Order) -> R<Json<Value>> {
-    let mut r = auth(s, h).await?;
-    let res = s.execute(&mut r.ctx, &order).await?;
+/// The version a client expects (`If-Match: "<version>"`).
+fn if_match(h: &HeaderMap) -> Option<i64> {
+    h.get(header::IF_MATCH)?.to_str().ok()?.trim().trim_start_matches("W/").trim_matches('"').parse().ok()
+}
+
+/// Locks presented with a request (`I3cm-Lock: <id>[, <id>…]`, `I3cm-Lock-Release: true`).
+fn presented_locks(h: &HeaderMap, ctx: &mut Ctx) {
+    if let Some(v) = h.get("i3cm-lock").and_then(|v| v.to_str().ok()) {
+        ctx.order.locks = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+    }
+    ctx.order.release = h.get("i3cm-lock-release").and_then(|v| v.to_str().ok()).map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false);
+}
+
+/// Repeat an order once when another order changed the same objects first (`order.retry`):
+/// nothing was written, the repeat sees the newer state.
+async fn exec_retry(s: &Store, rt: Option<&i3cm_wasm::Runtime>, ctx: &Ctx, order: &Order) -> Result<i3cm_store::order::OrderResult, BaseError> {
+    let mut tries = 0;
+    loop {
+        let mut c = ctx.clone();
+        c.order.locks = order.locks.clone();
+        c.order.release = order.release;
+        c.order.expect = order.expect.iter().filter_map(|(k, v)| Uuid::parse_str(k).ok().map(|u| (u, *v))).collect();
+        let res = match rt {
+            Some(rt) => rt.execute(&mut c, order).await,
+            None => s.execute(&mut c, order).await,
+        };
+        match res {
+            Err(e) if e.error_id == "order.retry" && tries == 0 => tries += 1,
+            other => return other,
+        }
+    }
+}
+
+async fn run(s: &Store, h: &HeaderMap, mut order: Order) -> R<Json<Value>> {
+    let r = auth(s, h).await?;
+    // a single-object shortcut: `If-Match` names the version the client read
+    if let (Some(v), Some(id)) = (if_match(h), order.ops.first().and_then(|op| match op {
+        Op::Update { id, .. } | Op::Delete { id } | Op::Attach { id, .. } | Op::Detach { id, .. } | Op::Move { id, .. } => Some(id.clone()),
+        _ => None,
+    })) {
+        order.expect.insert(id, v);
+    }
+    if order.locks.is_empty() {
+        let mut c = r.ctx.clone();
+        presented_locks(h, &mut c);
+        order.locks = c.order.locks;
+        order.release = c.order.release;
+    }
+    let res = exec_retry(s, None, &r.ctx, &order).await?;
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
@@ -256,13 +305,12 @@ async fn mod_order(State(m): State<Mods>, h: HeaderMap, Json(o): Json<Order>) ->
     let r = auth(&m.store, &h).await?;
     let idem = files::idem_start(&m.store, &r.ctx, &h, "orders", &serde_json::to_vec(&o).unwrap_or_default()).await?;
     let (store, rt, mut ctx) = (m.store.clone(), m.rt.clone(), r.ctx.clone());
+    // the answer is recorded in the order's own transaction
+    if let files::Idem::Key(k) = &idem {
+        ctx.order.idem = Some(k.clone());
+    }
     files::idem_run(m.store.clone(), r.ctx, idem, async move {
-        match &rt {
-            Some(rt) => rt.execute(&mut ctx, &o).await,
-            None => store.execute(&mut ctx, &o).await,
-        }
-        .map(|res| serde_json::to_value(res).unwrap_or_default())
-        .map_err(ApiError::from)
+        exec_retry(&store, rt.as_ref(), &ctx, &o).await.map(|res| serde_json::to_value(res).unwrap_or_default()).map_err(ApiError::from)
     })
     .await
 }
@@ -331,46 +379,56 @@ async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(
     }
     let params = body.map(|Json(v)| v).unwrap_or(Value::Null);
     let idem = files::idem_start(&m.store, &r.ctx, &h, &format!("op:{name}/{op}"), &serde_json::to_vec(&params).unwrap_or_default()).await?;
-    let (rt, ctx) = (rt.clone(), r.ctx.clone());
-    files::idem_run(m.store.clone(), r.ctx, idem, async move { rt.run_op(&ctx, &name, &op, &params, Some("api")).await.map_err(ApiError::from) }).await
+    let (rt, mut ctx) = (rt.clone(), r.ctx.clone());
+    presented_locks(&h, &mut ctx);
+    files::idem_run(m.store.clone(), r.ctx, idem, async move {
+        match rt.run_op(&ctx, &name, &op, &params, Some("api")).await {
+            Err(e) if e.error_id == "order.retry" => rt.run_op(&ctx, &name, &op, &params, Some("api")).await,
+            other => other,
+        }
+        .map_err(ApiError::from)
+    })
+    .await
 }
 
 async fn create(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Json(b): Json<CreateBody>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Create { local: Some("new".into()), room: b.room, types: b.types }] }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Create { local: Some("new".into()), room: b.room, types: b.types }], ..Default::default() }).await
 }
 
-async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>) -> R<Json<Value>> {
+async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    Ok(Json(serde_json::to_value(s.get_object(&r.ctx, id, at.at, &r.lang).await?).unwrap_or_default()))
+    let v = s.get_object(&r.ctx, id, at.at, &r.lang).await?;
+    let etag = format!("\"{}\"", v.version);
+    Ok(([(header::ETAG, etag)], Json(serde_json::to_value(v).unwrap_or_default())).into_response())
 }
 
 async fn update(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<UpdateBody>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Update { id: id.to_string(), types: b.types }] }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Update { id: id.to_string(), types: b.types }], ..Default::default() }).await
 }
 
 async fn remove(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Delete { id: id.to_string() }] }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Delete { id: id.to_string() }], ..Default::default() }).await
 }
 
 async fn attach(State(s): State<Store>, h: HeaderMap, Path((id, t)): Path<(Uuid, String)>, Query(d): Query<DryRun>, body: Option<Json<Map<String, Value>>>) -> R<Json<Value>> {
     let values = body.map(|b| b.0).unwrap_or_default();
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Attach { id: id.to_string(), type_name: t, values }] }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Attach { id: id.to_string(), type_name: t, values }], ..Default::default() }).await
 }
 
 async fn detach(State(s): State<Store>, h: HeaderMap, Path((id, t)): Path<(Uuid, String)>, Query(d): Query<DryRun>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Detach { id: id.to_string(), type_name: t }] }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Detach { id: id.to_string(), type_name: t }], ..Default::default() }).await
 }
 
 async fn move_object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<MoveBody>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Move { id: id.to_string(), room: b.room }] }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Move { id: id.to_string(), room: b.room }], ..Default::default() }).await
 }
 
 async fn link(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Json(b): Json<LinkBody>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Link { reference: b.reference, from: b.from, to: b.to, rank: b.rank }] }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Link { reference: b.reference, from: b.from, to: b.to, rank: b.rank }], ..Default::default() }).await
 }
 
 async fn unlink(State(s): State<Store>, h: HeaderMap, Path((reference, id)): Path<(String, Uuid)>, Query(d): Query<DryRun>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Unlink { reference, id }] }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Unlink { reference, id }], ..Default::default() }).await
 }
 
 async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
@@ -413,6 +471,41 @@ async fn put_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uu
     let r = auth(&s, &h).await?;
     let txn = s.put_text(&r.ctx, id, &tt, &body).await?;
     Ok(Json(json!({"txn": txn})))
+}
+
+async fn delete_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let txn = s.delete_text(&r.ctx, id, &tt).await?;
+    Ok(Json(json!({"txn": txn})))
+}
+
+#[derive(Deserialize, Default)]
+struct RefreshBody {
+    #[serde(default)]
+    ttl: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct BreakQ {
+    #[serde(default, rename = "break")]
+    brk: bool,
+}
+
+async fn take_lock(State(s): State<Store>, h: HeaderMap, Json(b): Json<i3cm_store::leases::LockRequest>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(serde_json::to_value(s.lock_objects(&r.ctx, &b).await?).unwrap_or_default()))
+}
+
+async fn refresh_lock(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, body: Option<Json<RefreshBody>>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let ttl = body.map(|b| b.0.ttl).unwrap_or_default();
+    Ok(Json(json!({"lock": id, "expires": s.refresh_lock(&r.ctx, &id, ttl).await?})))
+}
+
+async fn release_lock(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<BreakQ>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.release_lock(&r.ctx, &id, q.brk).await?;
+    Ok(Json(json!({"lock": id, "released": true})))
 }
 
 async fn me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {

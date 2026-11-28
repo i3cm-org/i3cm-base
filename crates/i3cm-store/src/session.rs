@@ -29,6 +29,8 @@ struct State {
     admin_before: Option<bool>,
     warnings: Vec<serde_json::Value>,
     promote: Vec<(String, String)>,
+    /// Existing objects this order has locked (row lock until commit).
+    locked: BTreeSet<Uuid>,
 }
 
 pub struct Session {
@@ -38,8 +40,26 @@ pub struct Session {
     seq: i32,
     /// Largest base64 content in this order (orders of clients; `None` for module code).
     inline_limit: Option<usize>,
-    /// The tenant's write turn in this process, released when the session ends.
-    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Seconds an order waits for an object (or the tenant row) another order holds before it gives up
+/// with `order.retry`.
+pub const LOCK_WAIT_SECS: u64 = 5;
+
+/// Number the committed writing transaction in its tenant: the last statement before COMMIT. The
+/// tenant row stays locked only until the commit that follows at once, so `seq` follows commit
+/// order without gaps (a failed commit undoes the step).
+pub(crate) async fn commit_seq<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, txn: i64) -> Result<i64> {
+    let seq: i64 = c
+        .query_one(
+            "INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1, 1) ON CONFLICT (tenant_id) DO UPDATE SET seq = tenant_clock.seq + 1 RETURNING seq",
+            &[&tenant],
+        )
+        .await
+        .map_err(db)?
+        .get(0);
+    c.execute("UPDATE txn SET seq=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &txn, &seq]).await.map_err(db)?;
+    Ok(seq)
 }
 
 /// Start the writing part of a transaction in a tenant: wait until no other writing transaction of
@@ -78,19 +98,20 @@ pub(crate) async fn clock<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid)
 }
 
 impl Store {
-    /// Open an order: BEGIN, wait for the tenant's write turn, allocate the transaction number,
-    /// record who acts.
+    /// Open an order: BEGIN, allocate the transaction number, record who acts. Nothing is locked
+    /// yet: each operation locks the existing objects it changes (in id order, before its checks),
+    /// and the tenant's commit number is taken right before COMMIT.
     pub async fn begin(&self, ctx: &Ctx, audit: &Audit) -> Result<Session> {
-        let turn = self.write_turn(ctx.tenant).await;
         let client = self.client().await?;
         client.batch_execute("BEGIN").await.map_err(db)?;
+        client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
-        let mut s = Session { client: Some(client), txn: 0, state: State::default(), seq: 0, inline_limit, _turn: turn };
+        let mut s = Session { client: Some(client), txn: 0, state: State::default(), seq: 0, inline_limit };
         let c = s.client();
-        let (txn, seq) = clock(c, ctx.tenant).await?;
+        let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
         c.execute(
-            "INSERT INTO txn (tenant_id, id, account, module, function, tool, seq) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            &[&ctx.tenant, &txn, &ctx.me(), &audit.module, &audit.function, &audit.tool, &seq],
+            "INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1, $2, $3, $4, $5, $6)",
+            &[&ctx.tenant, &txn, &ctx.me(), &audit.module, &audit.function, &audit.tool],
         )
         .await
         .map_err(db)?;
@@ -102,6 +123,16 @@ impl Store {
 impl Session {
     pub fn client(&self) -> &tokio_postgres::Client {
         self.client.as_ref().expect("session is open")
+    }
+
+    /// Hold the tenant's row for the rest of the transaction (module sync, tenant setup: writers of
+    /// tenant-wide state that is not versioned per object).
+    pub async fn serialize_tenant(&self, tenant: Uuid) -> Result<()> {
+        self.client()
+            .execute("INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1, 0) ON CONFLICT (tenant_id) DO UPDATE SET seq = tenant_clock.seq", &[&tenant])
+            .await
+            .map_err(db)?;
+        Ok(())
     }
 
     /// The object an id of an operation names: a UUID or the local name of an object created
@@ -136,10 +167,11 @@ impl Session {
             inline_limit: self.inline_limit,
             warnings: st.warnings,
             promote: st.promote,
+            locked: st.locked,
         };
         let res = ex.apply(op).await;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote };
+        self.state = State { local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked };
         res.map(|_| created)
     }
 
@@ -190,6 +222,7 @@ impl Session {
         };
         let warnings = st.warnings;
         let promote = st.promote;
+        let wrote = !st.touched.is_empty() || !st.links.is_empty() || !st.new_objects.is_empty();
         let (res, created, links) = {
             let mut ex = Exec {
                 store,
@@ -205,6 +238,7 @@ impl Session {
                 inline_limit: self.inline_limit,
                 warnings: vec![],
                 promote: vec![],
+                locked: st.locked,
             };
             let res = match admin {
                 Ok(()) => ex.check_end_state().await,
@@ -214,9 +248,14 @@ impl Session {
         };
         match res {
             Ok(()) if commit => {
+                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings };
+                if let Err(e) = self.before_commit(&client, ctx, wrote, &result).await {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    return Err(e);
+                }
                 client.batch_execute("COMMIT").await.map_err(db)?;
                 store.promote_uploads(&promote);
-                Ok(OrderResult { txn: self.txn, dry_run: false, created, links, warnings })
+                Ok(result)
             }
             Ok(()) => {
                 client.batch_execute("ROLLBACK").await.map_err(db)?;
@@ -227,6 +266,27 @@ impl Session {
                 Err(e)
             }
         }
+    }
+
+    /// Last statements of a committing order: release the presented locks if asked, record the
+    /// idempotent answer, then number the transaction in its tenant (writing orders only).
+    async fn before_commit(&self, c: &tokio_postgres::Client, ctx: &Ctx, wrote: bool, result: &OrderResult) -> Result<()> {
+        if ctx.order.release && !ctx.order.locks.is_empty() {
+            c.execute("DELETE FROM lease WHERE tenant_id=$1 AND holder=$2 AND id = ANY($3)", &[&ctx.tenant, &ctx.me(), &ctx.order.locks]).await.map_err(db)?;
+        }
+        if let Some(key) = &ctx.order.idem {
+            let v = serde_json::to_value(result).unwrap_or_default();
+            c.execute(
+                "UPDATE idempotency SET state='done', status=200, response=$4 WHERE tenant_id=$1 AND account=$2 AND key=$3",
+                &[&ctx.tenant, &ctx.me(), key, &v],
+            )
+            .await
+            .map_err(db)?;
+        }
+        if wrote {
+            commit_seq(c, ctx.tenant, self.txn).await?;
+        }
+        Ok(())
     }
 
     pub async fn abort(mut self) {

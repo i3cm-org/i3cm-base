@@ -482,7 +482,7 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     let op_json = serde_json::to_value(op).unwrap_or(Value::Null);
     if let Some((on, types, id, tt)) = &ev {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
-            let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "op": op_json });
+            let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
             hook_frame(rt, shared, ctx, module, &h.op, depth, false, params).await?;
         }
     }
@@ -501,7 +501,7 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     if let Some((on, types, id, tt)) = &ev {
         let id = id.or(created);
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "after", types, tt.as_deref()) {
-            let params = json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "textType": tt, "op": op_json });
+            let params = json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
             hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
             shared.rooms_in(ctx);
         }

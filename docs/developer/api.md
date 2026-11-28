@@ -26,7 +26,11 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | content as base64 in an order of a client (`MAX_INLINE_CONTENT`) | 1 MiB (transition; module code is not limited yet) | files go through uploads | `content.inline_too_large` |
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
-| wait for the write turn of a tenant held in another server process (`WRITE_WAIT_SECS`) | 20 s | writing orders of a tenant run one after the other | 409 `tenant.busy` (retry) |
+| wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server) |
+| wait for tenant-wide setup (module sync, tenant creation, profile assignment) held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
+| lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
+| objects per lock request (`MAX_LOCK_OBJECTS`) | 100 (parts not counted) | | `lock.objects` |
+| locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 | protects from forgotten locks | `lock.too_many` |
 | wait for a database connection (`POOL_WAIT_SECS`) | 30 s | a request fails instead of waiting forever | 500 `pool` error |
 | chain of hooks and calls | depth 16 | stops loops between hooks | `module.depth` |
 | path in a filter or rights condition (`MAX_RIGHTS_STEPS`) | 3 steps | cost in SQL | `path.too_long` (catalog) |
@@ -44,11 +48,47 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 `POST /v1/orders` executes operations in one transaction; `"dry_run": true` checks everything
 and rolls back. Object ids are UUIDs or the `ref` of an object created earlier in the order.
 
-Writing transactions of one tenant run one after the other: an order waits until the previous
-writing order of its tenant has committed or rolled back (reads never wait). Versions therefore
-form a clean chain in commit order, and each committed writing transaction gets the next number of
-its tenant's sequence (gap-free; refused orders and dry runs take none). Keep orders short, in
-particular module operations, since they hold the tenant's write turn until they end.
+Each operation locks the existing objects it changes (both ends of a reference, the parts of a
+whole) before it checks anything about them, and holds them until the order ends. Orders on other
+objects never wait; an order on the same objects waits up to `LOCK_WAIT_SECS`. Reads never wait.
+If a later order changed an object first, the earlier one is refused with `order.retry` and
+nothing is written; the server repeats such an order once by itself, clients may repeat it with the
+same `Idempotency-Key`. Versions therefore form a clean chain per object, and each committed
+writing transaction gets the next number of its tenant's sequence, taken right before the commit
+(gap-free, in commit order; read-only orders, refused orders and dry runs take none). Keep orders
+short: an operation holds what it locked until its order ends.
+
+### Versions and conflicts
+
+Every object carries its version: `_version` in `GET /v1/objects/{id}` (also the `ETag` header)
+and in the front matter of its index. A writer that read an object can make the write depend on
+that version: `"expectVersions": {"<id>": <version>}` in an order, or `If-Match: "<version>"` on the
+single-object shortcuts (`PATCH`, `DELETE`, types, `move`). If the object changed meanwhile, the
+whole order is refused with 409 `version.changed` (`params.id`, `expected`, `current`): read it
+again and decide. Without an expected version the last writer wins. The version after a write is
+the order's `txn`.
+
+### Locks
+
+`POST /v1/locks` holds objects for a while so that nobody else writes them:
+
+```json
+{"objects": ["<id>", "<id>"], "mode": "write", "ttl": 600}
+{"filter": "@dms:needsMd", "limit": 5, "mode": "write"}
+```
+
+`mode` is `write` (exclusive, default) or `read` (several readers may hold one; nobody else writes
+while any is held). A lock takes all objects or none and covers their parts; with `filter` it takes
+up to `limit` objects of a named filter that the caller may lock and nobody else holds. Locking
+needs write on the object, or create or write on a type that can be attached to it. The answer
+names the lock (`lock`), the objects and when it expires. Orders present the locks they hold with
+`"locks": ["lk_…"]` (module operations: header `I3cm-Lock: lk_…`); `"release": true` (header
+`I3cm-Lock-Release: true`) releases them when the order commits. Every writer that does not
+present the lock, its holder included, is refused with 409 `lock.held` (`params.holder`,
+`expires`). `POST /v1/locks/{id}/refresh {"ttl": …}` extends a lock, `DELETE /v1/locks/{id}`
+releases it; whoever may grant rights in the rooms of the objects can break someone else's lock
+with `DELETE /v1/locks/{id}?break=true` (recorded). There are no transactions across orders: what
+belongs together goes into one order.
 
 ```json
 {"ops": [
@@ -67,7 +107,10 @@ particular module operations, since they hold the tenant's write turn until they
 ```
 
 `content` and `text` write the content and a text of an object in the same order as the structure,
-so that both are stored or neither. Hooks of modules do not run for them. The content comes from a
+so that both are stored or neither; content and text hooks of modules run for them. A `text`
+operation with `"content": null` ends the text (no current version afterwards, the history keeps
+it), as does `DELETE /v1/objects/{id}/texts/{textType}`; text hooks then see `"deleted": true`.
+The content comes from a
 completed upload (`upload`, see [Uploads](#uploads)); `base64` instead of `upload` is still accepted
 for small contents (see [Limits](#limits)) and answered with the warning `content.inline_deprecated`.
 
@@ -130,7 +173,7 @@ fresh key with every order.
 | `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256 |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use uploads |
 | `POST /v1/uploads`, `PUT /v1/uploads/{id}/parts/{n}`, `POST /v1/uploads/{id}/complete`, `GET /v1/uploads/{id}` | uploads (see [Uploads](#uploads)) |
-| `PUT`/`GET /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` |
+| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text) |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development}` |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |

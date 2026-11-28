@@ -1,0 +1,292 @@
+//! Locks with an expiry (leases): someone holds one or more objects for a while, so that nobody
+//! else writes them meanwhile. A write lock is exclusive; read locks can be shared, and while any
+//! is held nobody else writes the object. Orders present the locks they hold (`locks`); every
+//! other writer is refused with `lock.held`. A lock covers the parts of its objects and expires by
+//! itself; whoever may grant rights in the room can break it (recorded).
+
+use crate::context::{db, Ctx};
+use crate::read::{state_of, types_of};
+use crate::schema::ref_table;
+use crate::Store;
+use i3cm_core::catalog::{Art, ANY};
+use i3cm_core::{BaseError, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+/// Shortest, default and longest time a lock lasts before it expires (seconds).
+pub const LOCK_TTL_MIN: u64 = 10;
+pub const LOCK_TTL_DEFAULT: u64 = 600;
+pub const LOCK_TTL_MAX: u64 = 3600;
+/// Objects one request may lock (parts not counted) and locked objects one account may hold.
+pub const MAX_LOCK_OBJECTS: usize = 100;
+pub const MAX_LOCKS_PER_ACCOUNT: i64 = 1000;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LockRequest {
+    /// Objects to lock (all or none), or …
+    #[serde(default)]
+    pub objects: Vec<Uuid>,
+    /// … a named filter (`ns:name`, with or without `@`): up to `limit` matching objects the
+    /// caller may lock and nobody else holds.
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// `write` (default) or `read`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Seconds until the lock expires.
+    #[serde(default)]
+    pub ttl: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LockGrant {
+    /// Present it with orders (`locks`, header `I3cm-Lock`) and to refresh or release it.
+    pub lock: String,
+    pub mode: String,
+    /// The objects asked for (parts are locked as well).
+    pub objects: Vec<Uuid>,
+    pub expires: String,
+}
+
+fn ttl_of(ttl: Option<u64>) -> Result<u64> {
+    let t = ttl.unwrap_or(LOCK_TTL_DEFAULT);
+    if !(LOCK_TTL_MIN..=LOCK_TTL_MAX).contains(&t) {
+        return Err(BaseError::invalid("lock.bad_ttl", "the lock time is out of range")
+            .with("min", LOCK_TTL_MIN.to_string())
+            .with("max", LOCK_TTL_MAX.to_string()));
+    }
+    Ok(t)
+}
+
+const UTC: &str = "to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')";
+
+impl Store {
+    /// May the caller lock this object: write on one of its types, or create or write on a type
+    /// that requires one of its types (an annotation such as a processing note may be attached).
+    async fn may_lock<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
+        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        let tables = self.model.table_types(&types.keys().cloned().collect());
+        for t in &tables {
+            if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+                continue;
+            }
+            if self.may_obj(c, ctx, Art::Write, t, &path, id).await? {
+                return Ok(true);
+            }
+        }
+        for t in types.keys() {
+            for a in self.model.attachable_types(t) {
+                if ctx.inactive.contains(i3cm_core::Model::module_of(&a.name)) {
+                    continue;
+                }
+                if ctx.subject.may(Art::Create, &a.name, &path) || ctx.subject.may(Art::Write, &a.name, &path) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// An object and its parts, transitively.
+    async fn lock_closure<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Vec<Uuid>> {
+        let mut out = vec![];
+        let mut todo = vec![id];
+        let mut seen = BTreeSet::new();
+        while let Some(x) = todo.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            out.push(x);
+            for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
+                let sql = format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", ref_table(r));
+                for row in c.query(&sql, &[&tenant, &x]).await.map_err(db)? {
+                    todo.push(row.get(0));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether one of `ids` is locked by a lock that conflicts with `mode`; returns the first.
+    async fn held_by_other<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, ids: &[Uuid], mode: &str) -> Result<Option<tokio_postgres::Row>> {
+        let sql = format!(
+            "SELECT id, object_id, holder, {UTC}, mode FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND ($3 = 'write' OR mode = 'write') LIMIT 1"
+        );
+        c.query_opt(&sql, &[&ctx.tenant, &ids, &mode]).await.map_err(db)
+    }
+
+    /// Take a lock on objects (all or none) or on objects a named filter finds.
+    pub async fn lock_objects(&self, ctx: &Ctx, req: &LockRequest) -> Result<LockGrant> {
+        let c = self.client().await?;
+        let tx: &tokio_postgres::Client = &c;
+        tx.batch_execute("BEGIN").await.map_err(db)?;
+        let res = self.lock_in(tx, ctx, req).await;
+        match &res {
+            Ok(_) => tx.batch_execute("COMMIT").await.map_err(db)?,
+            Err(_) => {
+                let _ = tx.batch_execute("ROLLBACK").await;
+            }
+        }
+        res
+    }
+
+    async fn lock_in(&self, tx: &tokio_postgres::Client, ctx: &Ctx, req: &LockRequest) -> Result<LockGrant> {
+        let mode = req.mode.clone().unwrap_or_else(|| "write".into());
+        if mode != "write" && mode != "read" {
+            return Err(BaseError::invalid("lock.bad_mode", "a lock is `write` or `read`"));
+        }
+        let ttl = ttl_of(req.ttl)?;
+        // one lock decision per tenant at a time (short)
+        tx.execute("SELECT pg_advisory_xact_lock(hashtext('lease:' || $1::text))", &[&ctx.tenant.to_string()]).await.map_err(db)?;
+        tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND expires_at <= now()", &[&ctx.tenant]).await.map_err(db)?;
+        let chosen: Vec<Uuid> = match &req.filter {
+            Some(f) => {
+                if !req.objects.is_empty() {
+                    return Err(BaseError::invalid("lock.source", "give either `objects` or `filter`"));
+                }
+                let name = f.trim_start_matches('@');
+                let def = self
+                    .model
+                    .named_filter(name, "")
+                    .filter(|d| !ctx.inactive.contains(i3cm_core::Model::module_of(&d.name)))
+                    .ok_or_else(|| BaseError::invalid("filter.unknown", "no such named filter").with("filter", f.clone()).hint("name the filter with its module, e.g. `@dms:needsMd`"))?
+                    .clone();
+                let limit = req.limit.unwrap_or(1).clamp(1, MAX_LOCK_OBJECTS);
+                let mut out = vec![];
+                let mut after = None;
+                'pages: loop {
+                    let (page, next) = self.query_in(tx, ctx, &def.type_name, &format!("@{}", def.name), after, 100, "en").await?;
+                    for v in page {
+                        let parts = self.lock_closure(tx, ctx.tenant, v.id).await?;
+                        if self.held_by_other(tx, ctx, &parts, &mode).await?.is_some() || !self.may_lock(tx, ctx, v.id).await? {
+                            continue;
+                        }
+                        out.push(v.id);
+                        if out.len() >= limit {
+                            break 'pages;
+                        }
+                    }
+                    match next {
+                        Some(n) => after = Some(n),
+                        None => break,
+                    }
+                }
+                out
+            }
+            None => {
+                if req.objects.is_empty() || req.objects.len() > MAX_LOCK_OBJECTS {
+                    return Err(BaseError::invalid("lock.objects", "lock 1 to 100 objects").with("max", MAX_LOCK_OBJECTS.to_string()));
+                }
+                for id in &req.objects {
+                    if !self.may_lock(tx, ctx, *id).await? {
+                        return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("id", id.to_string()));
+                    }
+                }
+                let mut set: Vec<Uuid> = req.objects.clone();
+                set.sort();
+                set.dedup();
+                set
+            }
+        };
+        let mut all = vec![];
+        for id in &chosen {
+            all.extend(self.lock_closure(tx, ctx.tenant, *id).await?);
+        }
+        all.sort();
+        all.dedup();
+        if let Some(r) = self.held_by_other(tx, ctx, &all, &mode).await? {
+            let (oid, holder, until, m): (Uuid, Uuid, String, String) = (r.get(1), r.get(2), r.get(3), r.get(4));
+            return Err(BaseError::conflict("lock.held", "the object is locked by someone else")
+                .with("id", oid.to_string())
+                .with("holder", holder.to_string())
+                .with("expires", until)
+                .with("mode", m)
+                .hint("wait until the lock expires"));
+        }
+        let held: i64 = tx
+            .query_one("SELECT count(*) FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now()", &[&ctx.tenant, &ctx.me()])
+            .await
+            .map_err(db)?
+            .get(0);
+        if held + all.len() as i64 > MAX_LOCKS_PER_ACCOUNT {
+            return Err(BaseError::conflict("lock.too_many", "this account holds too many locked objects").with("max", MAX_LOCKS_PER_ACCOUNT.to_string()).hint("release locks you no longer need"));
+        }
+        let id = format!("lk_{}", Uuid::new_v4().simple());
+        for o in &all {
+            tx.execute(
+                "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at) VALUES ($1,$2,$3,$4,$5, now() + make_interval(secs => $6))",
+                &[&ctx.tenant, &id, o, &mode, &ctx.me(), &(ttl as f64)],
+            )
+            .await
+            .map_err(db)?;
+        }
+        let expires: String = if all.is_empty() {
+            String::new()
+        } else {
+            tx.query_one(&format!("SELECT {UTC} FROM lease WHERE tenant_id=$1 AND id=$2 LIMIT 1"), &[&ctx.tenant, &id]).await.map_err(db)?.get(0)
+        };
+        Ok(LockGrant { lock: if chosen.is_empty() { String::new() } else { id }, mode, objects: chosen, expires })
+    }
+
+    /// Extend a lock the caller holds.
+    pub async fn refresh_lock(&self, ctx: &Ctx, lock: &str, ttl: Option<u64>) -> Result<String> {
+        let ttl = ttl_of(ttl)?;
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "UPDATE lease SET expires_at = now() + make_interval(secs => $4) WHERE tenant_id=$1 AND id=$2 AND holder=$3 AND expires_at > now()",
+                &[&ctx.tenant, &lock, &ctx.me(), &(ttl as f64)],
+            )
+            .await
+            .map_err(db)?;
+        if n == 0 {
+            return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)").hint("take a new lock"));
+        }
+        Ok(c.query_one(&format!("SELECT {UTC} FROM lease WHERE tenant_id=$1 AND id=$2 LIMIT 1"), &[&ctx.tenant, &lock]).await.map_err(db)?.get(0))
+    }
+
+    /// Release a lock the caller holds, or break someone else's (`force`): that needs the right to
+    /// grant rights in the room of every locked object, and is recorded.
+    pub async fn release_lock(&self, ctx: &Ctx, lock: &str, force: bool) -> Result<()> {
+        let c = self.client().await?;
+        let tx: &tokio_postgres::Client = &c;
+        tx.batch_execute("BEGIN").await.map_err(db)?;
+        let res = self.release_in(tx, ctx, lock, force).await;
+        match &res {
+            Ok(_) => tx.batch_execute("COMMIT").await.map_err(db)?,
+            Err(_) => {
+                let _ = tx.batch_execute("ROLLBACK").await;
+            }
+        }
+        res
+    }
+
+    async fn release_in(&self, tx: &tokio_postgres::Client, ctx: &Ctx, lock: &str, force: bool) -> Result<()> {
+        let rows = tx.query("SELECT object_id, holder FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lock]).await.map_err(db)?;
+        let Some(first) = rows.first() else {
+            return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)"));
+        };
+        let holder: Uuid = first.get(1);
+        if holder != ctx.me() {
+            if !force {
+                return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)").hint("only its holder releases a lock; others may break it with `?break=true`"));
+            }
+            for r in &rows {
+                let oid: Uuid = r.get(0);
+                let room = state_of(tx, ctx.tenant, oid, None).await?.map(|s| s.0).unwrap_or(ctx.rooms.root);
+                let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+                if !ctx.subject.may(Art::Grant, ANY, &path) {
+                    return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
+                }
+            }
+            tx.execute("INSERT INTO lease_break (tenant_id, lease, broken_by, holder) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &lock, &ctx.me(), &holder]).await.map_err(db)?;
+        }
+        tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lock]).await.map_err(db)?;
+        Ok(())
+    }
+}

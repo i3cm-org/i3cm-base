@@ -77,6 +77,7 @@ impl Store {
             rooms: RoomTree { root, parent: [(root, None)].into() },
             inactive: Default::default(),
             development,
+            order: Default::default(),
         };
         let mut ops = vec![];
         for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
@@ -95,7 +96,7 @@ impl Store {
         ops.push(Op::Create { local: Some("m".into()), room: None, types: [("base:GroupMembership".into(), Map::new())].into() });
         ops.push(Op::Link { reference: "base:GroupMembership.group".into(), from: "m".into(), to: "admins".into(), rank: None });
         ops.push(Op::Link { reference: "base:GroupMembership.member".into(), from: "m".into(), to: "admin".into(), rank: None });
-        let res = self.execute(&mut ctx, &Order { dry_run: false, ops }).await?;
+        let res = self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
         let created: BTreeMap<String, Uuid> = res.created;
 
         let turn = self.write_turn(tenant).await;
@@ -526,9 +527,12 @@ impl Store {
                 rooms: rooms.clone(),
                 inactive: inactive.clone(),
                 development,
+                order: Default::default(),
             };
             let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
-            // what exists, read with the write turn held
+            // module rooms, profiles and carriers are tenant-wide state: one sync at a time
+            sess.serialize_tenant(tenant).await?;
+            // what exists, read with the tenant held
             let (have_rooms, have_profiles, have_carriers) = {
                 let c = sess.client();
                 let have_rooms: HashMap<String, Uuid> =

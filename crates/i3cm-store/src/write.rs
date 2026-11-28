@@ -88,8 +88,8 @@ impl Store {
                             Err(e) if e.error_id == "content.none" => (media_type_of(name).to_string(), Some(name.clone())),
                             Err(e) => return Err(e),
                         };
-                        let sha = self.put_blob(&w.data).await?;
-                        ops.push(Op::SetContent { id: id.to_string(), sha256: sha, media_type: media, size: w.data.len() as i64, filename });
+                        let (sha, staged) = self.put_blob(&w.data).await?;
+                        ops.push(Op::SetContent { id: id.to_string(), sha256: sha, media_type: media, size: w.data.len() as i64, filename, staged });
                     }
                     Item::Text(id, tt) => {
                         let content = String::from_utf8(w.data.clone()).map_err(|_| BaseError::invalid("text.not_utf8", "texts are UTF-8").with("name", name.clone()))?;
@@ -102,12 +102,12 @@ impl Store {
         if ops.is_empty() {
             return Err(BaseError::invalid("write.unchanged", "nothing to write"));
         }
-        self.execute(ctx, &Order { dry_run: false, ops }).await
+        self.execute(ctx, &Order { dry_run: false, ops, ..Default::default() }).await
     }
 
-    async fn put_blob(&self, data: &[u8]) -> Result<String> {
+    async fn put_blob(&self, data: &[u8]) -> Result<(String, Option<String>)> {
         let c = self.client().await?;
-        self.store_bytes(&**c, data).await
+        self.stage_bytes(&**c, data).await
     }
 
     /// Attribute changes from the front matter of an object index. References in the body
@@ -172,7 +172,7 @@ impl Store {
         let dt = sn.drop_type.clone().ok_or_else(|| BaseError::invalid("aspect.not_droppable", "this folder does not take new files").with("folder", label.clone()))?;
         let step = i3cm_core::paths::step(&self.model, &node_type, &sn.path)?;
         let local = format!("drop{i}");
-        let sha = self.put_blob(&w.data).await?;
+        let (sha, staged) = self.put_blob(&w.data).await?;
         // required name-like text attributes of the new object take the file name (agent
         // decision); other required attributes make the drop fail with the usual error
         let mut values = Map::new();
@@ -188,7 +188,7 @@ impl Store {
         let (from, to) = if step.from_holder { (parent.to_string(), local.clone()) } else { (local.clone(), parent.to_string()) };
         Ok(vec![
             Op::Create { local: Some(local.clone()), room: room.map(|r| r.to_string()), types },
-            Op::SetContent { id: local, sha256: sha, media_type: media_type_of(&name).into(), size: w.data.len() as i64, filename: Some(name) },
+            Op::SetContent { id: local, sha256: sha, media_type: media_type_of(&name).into(), size: w.data.len() as i64, filename: Some(name), staged },
             Op::Link { reference: step.reference, from, to, rank: None },
         ])
     }

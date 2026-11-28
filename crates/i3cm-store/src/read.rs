@@ -76,6 +76,10 @@ pub struct ObjectView {
     pub parts: Vec<Part>,
     pub content: Option<Value>,
     pub texts: Vec<String>,
+    /// Version of the object (number of the last order that changed it): pass it back as
+    /// `expectVersions` or `If-Match` to write only if nobody changed the object since.
+    #[serde(rename = "_version")]
+    pub version: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,7 +215,7 @@ impl Store {
             let (n, d) = self.i18n.names(lang, t, &merged);
             types.push(Shown { type_name: t.clone(), implied: *implied, display_name: n, display_description: d });
         }
-        let obj = c.query_one("SELECT created_by, created_at FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
+        let obj = c.query_one("SELECT created_by, created_at, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
         let content_type = tables.iter().find(|t| self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false) && readable.contains_key(*t));
         let content = if content_type.is_some() {
             let sql = format!(
@@ -242,7 +246,7 @@ impl Store {
                 }
             }
         }
-        Ok(ObjectView { id, room, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts })
+        Ok(ObjectView { id, room, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version: obj.get(2) })
     }
 
     /// The type that names an object: an attached (not implied) type that is not a facet of
@@ -773,11 +777,12 @@ impl Store {
         let sha = {
             let c = self.client().await?;
             self.may_write_part(&**c, ctx, id, |t| self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false)).await?;
-            self.store_bytes(&**c, data).await?
+            self.stage_bytes(&**c, data).await?
         };
-        let op = Op::SetContent { id: id.to_string(), sha256: sha, media_type: media_type.to_string(), size: data.len() as i64, filename: filename.map(Into::into) };
+        let (sha, staged) = sha;
+        let op = Op::SetContent { id: id.to_string(), sha256: sha, media_type: media_type.to_string(), size: data.len() as i64, filename: filename.map(Into::into), staged };
         let mut c = ctx.clone();
-        Ok(self.execute(&mut c, &Order { dry_run: false, ops: vec![op] }).await?.txn)
+        Ok(self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await?.txn)
     }
 
     /// Content of an object with where its bytes are (file store or database), for streaming.
@@ -816,7 +821,21 @@ impl Store {
         }
         let op = Op::SetText { id: id.to_string(), text_type: text_type.to_string(), content: content.to_string() };
         let mut c = ctx.clone();
-        Ok(self.execute(&mut c, &Order { dry_run: false, ops: vec![op] }).await?.txn)
+        Ok(self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await?.txn)
+    }
+
+    /// End a text of an object (no current version afterwards; history kept); the same right
+    /// as writing it.
+    pub async fn delete_text(&self, ctx: &Ctx, id: Uuid, text_type: &str) -> Result<i64> {
+        let def = self.model.text_type(text_type).ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type))?;
+        let owner = def.owner.clone();
+        {
+            let c = self.client().await?;
+            self.may_write_part(&**c, ctx, id, |t| t == owner).await?;
+        }
+        let op = Op::Text { id: id.to_string(), text_type: text_type.to_string(), content: None };
+        let mut c = ctx.clone();
+        Ok(self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await?.txn)
     }
 
     pub async fn get_text(&self, ctx: &Ctx, id: Uuid, text_type: &str) -> Result<(String, String)> {

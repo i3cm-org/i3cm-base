@@ -1543,7 +1543,7 @@ async fn upload_assignment_needs_rights_and_a_commit() {
 
 /// Versions stay consistent when orders overlap: an order that began earlier but writes later must
 /// not close a version that a later order already committed (no row with `valid_to < valid_from`,
-/// exactly one open row per part).
+/// exactly one open row per part); it is told to repeat instead (`order.retry`).
 #[tokio::test]
 async fn overlapping_orders_keep_versions_consistent() {
     let env = env().await;
@@ -1553,10 +1553,9 @@ async fn overlapping_orders_keep_versions_consistent() {
     let upd = |name: &str| -> i3cm_store::Op {
         serde_json::from_value(json!({"op": "update", "id": id.to_string(), "types": {"base:Person": {"lastName": name}}})).unwrap()
     };
-    let attach: i3cm_store::Op = serde_json::from_value(json!({"op": "detach", "id": id.to_string(), "type": "base:PersonAccount"})).unwrap();
     // A begins first (smaller transaction number) ...
     let mut a = env.store.begin(&ctx, &audit).await.unwrap();
-    // ... B begins later, writes and commits while A is still open
+    // ... B begins later, writes and commits while A is still open; it does not wait for A
     let (store, ctx_b, upd_b) = (env.store.clone(), ctx.clone(), upd("from-b"));
     let b = tokio::spawn(async move {
         let mut ctx_b = ctx_b;
@@ -1564,15 +1563,12 @@ async fn overlapping_orders_keep_versions_consistent() {
         s.apply(&store, &mut ctx_b, &upd_b).await.unwrap();
         s.finish(&store, &mut ctx_b, true).await.unwrap();
     });
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    // ... then A writes the same object and commits
+    tokio::time::timeout(std::time::Duration::from_secs(5), b).await.expect("B does not wait for an open order that has not touched the object").unwrap();
+    // ... then A writes the same object: it must repeat, not close B's newer version
     let mut ctx_a = ctx.clone();
-    a.apply(&env.store, &mut ctx_a, &upd("from-a")).await.unwrap();
-    a.apply(&env.store, &mut ctx_a, &attach).await.unwrap();
-    assert!(!b.is_finished(), "B waits for A's write turn");
-    a.finish(&env.store, &mut ctx_a, true).await.unwrap();
-    b.await.unwrap();
-    // B wrote after A: its value is the current one
+    let err = a.apply(&env.store, &mut ctx_a, &upd("from-a")).await.unwrap_err();
+    assert_eq!(err.error_id, "order.retry");
+    a.abort().await;
     let cur = env.admin.get_object(id, None).await.unwrap();
     assert_eq!(cur.attr("lastName"), Some(&json!("from-b")));
     let c = env.store.client().await.unwrap();
@@ -2036,4 +2032,216 @@ async fn query_content_guard_part_link_before_write_and_time_literals() {
     assert_eq!(env.store.query_in(&c, &admin_ctx, "sample:Mail", "receivedAt + 1 days > '2026-11-29T12:00:00+02:00'", None, 50, "en").await.unwrap().0.len(), 0);
     let bad = env.store.query_in(&c, &admin_ctx, "sample:Mail", "receivedAt + 1 days > 'tomorrow'", None, 50, "en").await.unwrap_err();
     assert_eq!(bad.error_id, "path.bad_filter", "{bad:?}");
+}
+
+
+/// Writers of different objects of one tenant do not wait for each other; writers of the same
+/// object queue behind the open order that holds it.
+#[tokio::test]
+async fn object_locks_let_other_objects_go() {
+    let env = env().await;
+    // plain business objects (writes to accounts and groups also take the last-admin guard)
+    let mut o = Order::new();
+    o.create("x", None, json!({"t:LeaveRequest": {"days": 1, "status": "submitted"}}));
+    o.create("y", None, json!({"t:LeaveRequest": {"days": 2, "status": "submitted"}}));
+    let r = env.admin.order(&o).await.unwrap();
+    let (x, y) = (r.created["x"], r.created["y"]);
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let upd = |id: Uuid, name: &str| -> i3cm_store::Order {
+        serde_json::from_value(json!({"ops": [{"op": "update", "id": id.to_string(), "types": {"t:LeaveRequest": {"status": name}}}]})).unwrap()
+    };
+    let mut held = env.store.begin(&ctx, &i3cm_store::session::Audit::default()).await.unwrap();
+    let mut hctx = ctx.clone();
+    held.apply(&env.store, &mut hctx, &upd(x, "held").ops[0]).await.unwrap();
+    // another object: done at once
+    let mut c2 = ctx.clone();
+    let other = tokio::time::timeout(std::time::Duration::from_secs(3), env.store.execute(&mut c2, &upd(y, "free"))).await;
+    assert!(matches!(other, Ok(Ok(_))), "an order on another object does not wait");
+    // the same object: waits until the holder commits
+    let (store, c3, o3) = (env.store.clone(), ctx.clone(), upd(x, "after"));
+    let same = tokio::spawn(async move {
+        let mut c3 = c3;
+        store.execute(&mut c3, &o3).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!same.is_finished(), "an order on the same object waits");
+    held.finish(&env.store, &mut hctx, true).await.unwrap();
+    same.await.unwrap().unwrap();
+    assert_eq!(env.admin.get_object(x, None).await.unwrap().attr("status"), Some(&json!("after")));
+}
+
+/// Many writers on few objects at random: no deadlock is left hanging, every order ends (a
+/// repeated one at the latest on its repeat), versions form chains, and the tenant's commit
+/// numbers have no gaps.
+#[tokio::test]
+async fn random_concurrent_writes_stay_consistent() {
+    let env = env().await;
+    let mut ids = vec![];
+    for i in 0..4 {
+        ids.push(env.person(&format!("r{i}"), &[]).await.0);
+    }
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let mut tasks = vec![];
+    for t in 0..12u64 {
+        let (store, ctx, ids) = (env.store.clone(), ctx.clone(), ids.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut seed = t * 7919 + 13;
+            let mut next = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as usize
+            };
+            for round in 0..5 {
+                // two objects in random order, so that orders cross each other
+                let (a, b) = (ids[next() % ids.len()], ids[next() % ids.len()]);
+                let o: i3cm_store::Order = serde_json::from_value(json!({"ops": [
+                    {"op": "update", "id": a.to_string(), "types": {"base:Person": {"firstName": format!("t{t}r{round}")}}},
+                    {"op": "update", "id": b.to_string(), "types": {"base:Person": {"firstName": format!("t{t}r{round}b")}}}
+                ]}))
+                .unwrap();
+                let mut done = false;
+                for _ in 0..20 {
+                    let mut c = ctx.clone();
+                    match tokio::time::timeout(std::time::Duration::from_secs(20), store.execute(&mut c, &o)).await.expect("no hanging order") {
+                        Ok(_) => {
+                            done = true;
+                            break;
+                        }
+                        Err(e) if e.error_id == "order.retry" => continue,
+                        Err(e) => panic!("unexpected error {e:?}"),
+                    }
+                }
+                assert!(done, "order finished after repeats");
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let c = env.store.client().await.unwrap();
+    for id in &ids {
+        let broken: i64 = c.query_one("SELECT count(*) FROM t_base_person WHERE object_id=$1 AND valid_to IS NOT NULL AND valid_to < valid_from", &[id]).await.unwrap().get(0);
+        assert_eq!(broken, 0);
+        let rows = c.query("SELECT valid_from, valid_to FROM t_base_person WHERE object_id=$1 ORDER BY valid_from", &[id]).await.unwrap();
+        for w in rows.windows(2) {
+            assert_eq!(w[0].get::<_, Option<i64>>(1), Some(w[1].get::<_, i64>(0)), "versions form a chain");
+        }
+    }
+    let rows = c.query("SELECT seq FROM txn WHERE tenant_id=$1 AND seq IS NOT NULL ORDER BY seq", &[&env.init.tenant]).await.unwrap();
+    for (i, r) in rows.iter().enumerate() {
+        assert_eq!(r.get::<_, i64>(0), i as i64 + 1, "gap-free sequence");
+    }
+}
+
+/// Optimistic writes: an object carries its version; an order that expects an older version is
+/// refused with `version.changed`, one that expects the current version goes through.
+#[tokio::test]
+async fn expected_versions_refuse_stale_writes() {
+    let env = env().await;
+    let (id, _) = env.person("vera", &[]).await;
+    let v1 = env.store.get_object(&env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap(), id, None, "en").await.unwrap().version;
+    let mut o = Order::new();
+    o.update(id, json!({"base:Person": {"lastName": "v2"}}));
+    env.admin.order(&o).await.unwrap();
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let stale: i3cm_store::Order = serde_json::from_value(json!({"ops": [{"op": "update", "id": id.to_string(), "types": {"base:Person": {"lastName": "late"}}}], "expectVersions": {id.to_string(): v1}})).unwrap();
+    let mut c = ctx.clone();
+    assert_eq!(env.store.execute(&mut c, &stale).await.unwrap_err().error_id, "version.changed");
+    let v2 = env.store.get_object(&ctx, id, None, "en").await.unwrap().version;
+    assert!(v2 > v1);
+    let fresh: i3cm_store::Order = serde_json::from_value(json!({"ops": [{"op": "update", "id": id.to_string(), "types": {"base:Person": {"lastName": "ok"}}}], "expectVersions": {id.to_string(): v2}})).unwrap();
+    let mut c = ctx.clone();
+    env.store.execute(&mut c, &fresh).await.unwrap();
+}
+
+/// Locks: a write lock refuses every order that does not present it, also its holder's; presenting
+/// it writes; read locks share; a lock over a named filter takes objects nobody else holds; an
+/// expired lock no longer counts; breaking someone else's lock needs `grant`.
+#[tokio::test]
+async fn locks_hold_objects() {
+    let env = env().await;
+    let (x, _) = env.person("lotte", &[]).await;
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let req = |v: Value| -> i3cm_store::leases::LockRequest { serde_json::from_value(v).unwrap() };
+    let g = env.store.lock_objects(&ctx, &req(json!({"objects": [x], "ttl": 60}))).await.unwrap();
+    assert!(g.lock.starts_with("lk_"));
+    let upd = |locks: Vec<String>, release: bool| -> i3cm_store::Order {
+        serde_json::from_value(json!({"ops": [{"op": "update", "id": x.to_string(), "types": {"base:Person": {"lastName": "l"}}}], "locks": locks, "release": release})).unwrap()
+    };
+    let mut c = ctx.clone();
+    assert_eq!(env.store.execute(&mut c, &upd(vec![], false)).await.unwrap_err().error_id, "lock.held");
+    // a second write lock or a read lock on the same object is refused
+    assert_eq!(env.store.lock_objects(&ctx, &req(json!({"objects": [x], "mode": "read"}))).await.unwrap_err().error_id, "lock.held");
+    let mut c = ctx.clone();
+    env.store.execute(&mut c, &upd(vec![g.lock.clone()], true)).await.unwrap();
+    // released with the commit
+    let mut c = ctx.clone();
+    env.store.execute(&mut c, &upd(vec![], false)).await.unwrap();
+    // read locks share, and block writers who do not present one
+    let r1 = env.store.lock_objects(&ctx, &req(json!({"objects": [x], "mode": "read"}))).await.unwrap();
+    let r2 = env.store.lock_objects(&ctx, &req(json!({"objects": [x], "mode": "read"}))).await.unwrap();
+    let mut c = ctx.clone();
+    assert_eq!(env.store.execute(&mut c, &upd(vec![], false)).await.unwrap_err().error_id, "lock.held");
+    env.store.release_lock(&ctx, &r1.lock, false).await.unwrap();
+    env.store.release_lock(&ctx, &r2.lock, false).await.unwrap();
+    // refresh and expiry
+    let g2 = env.store.lock_objects(&ctx, &req(json!({"objects": [x]}))).await.unwrap();
+    env.store.refresh_lock(&ctx, &g2.lock, Some(120)).await.unwrap();
+    assert_eq!(env.store.refresh_lock(&ctx, &g2.lock, Some(5)).await.unwrap_err().error_id, "lock.bad_ttl");
+    let c0 = env.store.client().await.unwrap();
+    c0.execute("UPDATE lease SET expires_at = now() - interval '1 second' WHERE id=$1", &[&g2.lock]).await.unwrap();
+    let mut c = ctx.clone();
+    env.store.execute(&mut c, &upd(vec![], false)).await.unwrap();
+    // a named filter: only matching objects, each at most once
+    let mut o = Order::new();
+    o.create("a", None, json!({"t:LeaveRequest": {"days": 8, "status": "submitted"}}));
+    o.create("b", None, json!({"t:LeaveRequest": {"days": 9, "status": "submitted"}}));
+    o.create("s", None, json!({"t:LeaveRequest": {"days": 2, "status": "submitted"}}));
+    let r = env.admin.order(&o).await.unwrap();
+    let f1 = env.store.lock_objects(&ctx, &req(json!({"filter": "@t:big", "limit": 1}))).await.unwrap();
+    let f2 = env.store.lock_objects(&ctx, &req(json!({"filter": "@t:big", "limit": 5}))).await.unwrap();
+    assert_eq!(f1.objects.len(), 1);
+    assert!(!f2.objects.contains(&f1.objects[0]), "a locked object is not handed out again");
+    assert!(!f1.objects.contains(&r.created["s"]) && !f2.objects.contains(&r.created["s"]));
+    // breaking someone else's lock: a person without grant may not
+    let (p, pc) = env.person("pia", &[]).await;
+    let _ = (p, pc);
+    let pctx = env.store.ctx(env.init.tenant, p).await.unwrap();
+    assert!(env.store.release_lock(&pctx, &f1.lock, true).await.is_err());
+    env.store.release_lock(&ctx, &f2.lock, false).await.unwrap();
+    let pg = env.store.lock_objects(&ctx, &req(json!({"objects": [x]}))).await.unwrap();
+    // the admin breaks a lock held under another name: recorded
+    c0.execute("UPDATE lease SET holder=$2 WHERE id=$1", &[&pg.lock, &p]).await.unwrap();
+    env.store.release_lock(&ctx, &pg.lock, true).await.unwrap();
+    let n: i64 = c0.query_one("SELECT count(*) FROM lease_break WHERE lease=$1", &[&pg.lock]).await.unwrap().get(0);
+    assert_eq!(n, 1);
+}
+
+/// `content: null` ends a text: no current text afterwards, the history keeps it; content given as
+/// base64 by an order that fails leaves no blob behind.
+#[tokio::test]
+async fn texts_end_and_failed_content_leaves_no_blob() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("m", None, json!({"sample:Mail": {"receivedAt": "2026-11-24T08:15:00+01:00", "sender": "a@example.org", "subject": "x"}}));
+    let m = env.admin.order(&o).await.unwrap().created["m"];
+    env.admin.put_text(m, "sample:mail.md", "Hallo").await.unwrap();
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    env.store.delete_text(&ctx, m, "sample:mail.md").await.unwrap();
+    assert!(env.admin.get_text(m, "sample:mail.md").await.is_err());
+    assert_eq!(env.store.delete_text(&ctx, m, "sample:mail.md").await.unwrap_err().error_id, "text.none");
+    let c = env.store.client().await.unwrap();
+    let kept: i64 = c.query_one("SELECT count(*) FROM text_part WHERE object_id=$1", &[&m]).await.unwrap().get(0);
+    assert_eq!(kept, 1, "history kept");
+    // base64 content in an order that then fails: the bytes never become a blob
+    use base64::Engine as _;
+    let data = format!("orphan-{}", Uuid::new_v4());
+    let sha = sha_hex(data.as_bytes());
+    let bad: i3cm_store::Order = serde_json::from_value(json!({"ops": [
+        {"op": "content", "id": m.to_string(), "mediaType": "message/rfc822", "base64": base64::engine::general_purpose::STANDARD.encode(&data)},
+        {"op": "update", "id": m.to_string(), "types": {"sample:Mail": {"noSuchAttribute": 1}}}
+    ]}))
+    .unwrap();
+    let mut c2 = ctx.clone();
+    assert!(env.store.execute(&mut c2, &bad).await.is_err());
+    assert!(!env.store.files().unwrap().has(&sha), "no blob from a failed order");
 }

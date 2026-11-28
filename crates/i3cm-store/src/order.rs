@@ -17,11 +17,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Order {
     #[serde(default)]
     pub dry_run: bool,
     pub ops: Vec<Op>,
+    /// Locks the caller holds and presents (`POST /v1/locks`); objects locked by others refuse
+    /// the order with `lock.held`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
+    /// Release the presented locks when the order commits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub release: bool,
+    /// Expected version per object id (from `_version` or the `ETag` of a read): an object
+    /// written by the order with another version refuses it with `version.changed`.
+    #[serde(default, rename = "expectVersions", skip_serializing_if = "BTreeMap::is_empty")]
+    pub expect: BTreeMap<String, i64>,
 }
 
 /// Object ids in operations are UUIDs or the local name (`ref`) of an object created earlier
@@ -77,11 +88,13 @@ pub enum Op {
         id: String,
         #[serde(rename = "textType")]
         text_type: String,
-        content: String,
+        /// The new text; `null` ends the text (no current version afterwards, history kept).
+        content: Option<String>,
     },
-    /// Internal (writing files through views, `sed -i`): new content version from a stored blob.
+    /// Internal (writing files through views, `sed -i`): new content version from a stored blob
+    /// (`staged`: bytes waiting in the file store's staging area, linked in on commit).
     #[serde(skip_deserializing)]
-    SetContent { id: String, sha256: String, media_type: String, size: i64, filename: Option<String> },
+    SetContent { id: String, sha256: String, media_type: String, size: i64, filename: Option<String>, staged: Option<String> },
     /// Internal: new version of a text.
     #[serde(skip_deserializing)]
     SetText { id: String, text_type: String, content: String },
@@ -130,6 +143,8 @@ pub(crate) struct Exec<'a> {
     pub(crate) warnings: Vec<Value>,
     /// Uploads assigned in this order: (upload, sha256), linked into the file store on commit.
     pub(crate) promote: Vec<(String, String)>,
+    /// Existing objects locked by this order (row lock on `object` until commit).
+    pub(crate) locked: BTreeSet<Uuid>,
 }
 
 /// One end of a reference in a rights check: object, its room path, its types.
@@ -142,6 +157,9 @@ fn denied(art: Art, t: &str) -> BaseError {
 impl Store {
     /// Execute an order in one transaction; with a module runtime loaded, its hooks run as well.
     pub async fn execute(&self, ctx: &mut Ctx, order: &Order) -> Result<OrderResult> {
+        ctx.order.locks = order.locks.clone();
+        ctx.order.release = order.release;
+        ctx.order.expect = order.expect.iter().filter_map(|(k, v)| Uuid::parse_str(k).ok().map(|u| (u, *v))).collect();
         match self.order_runner() {
             Some(r) => r.run(self, ctx, order).await,
             None => self.execute_plain(ctx, order).await,
@@ -256,6 +274,78 @@ impl Exec<'_> {
             todo.extend(self.parts_of(x).await?);
         }
         Ok(())
+    }
+
+    /// Lock existing objects this operation changes, in id order, before anything about them is
+    /// checked: the row lock on `object` holds until commit, so writers of other objects never
+    /// wait. A newer order that already changed an object (its version is above this order's
+    /// number) makes this one repeat (`order.retry`), so a version is never closed by an older
+    /// order. Objects under a lock of someone else refuse the order (`lock.held`), and an
+    /// expected version that differs refuses it with `version.changed`.
+    pub(crate) async fn lock(&mut self, ids: &[Uuid]) -> Result<()> {
+        let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
+        want.sort();
+        want.dedup();
+        if want.is_empty() {
+            return Ok(());
+        }
+        let tenant = self.tenant();
+        let rows = self
+            .tx
+            .query("SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &want])
+            .await
+            .map_err(db)?;
+        for r in &rows {
+            let (id, version): (Uuid, i64) = (r.get(0), r.get(1));
+            if version > self.txn {
+                return Err(BaseError::conflict("order.retry", "a later order changed this object first")
+                    .with("id", id.to_string())
+                    .hint("repeat the order (with the same Idempotency-Key)"));
+            }
+            if let Some(&expected) = self.ctx.order.expect.get(&id)
+                && expected != version {
+                    return Err(BaseError::conflict("version.changed", "the object was changed since it was read")
+                        .with("id", id.to_string())
+                        .with("expected", expected.to_string())
+                        .with("current", version.to_string())
+                        .hint("read the object again and decide on its current version"));
+                }
+        }
+        if let Some(r) = self
+            .tx
+            .query_opt(
+                "SELECT id, object_id, holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), mode FROM lease \
+                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND NOT (id = ANY($3)) LIMIT 1",
+                &[&tenant, &want, &self.ctx.order.locks],
+            )
+            .await
+            .map_err(db)?
+        {
+            let (oid, holder, until, mode): (Uuid, Uuid, String, String) = (r.get(1), r.get(2), r.get(3), r.get(4));
+            return Err(BaseError::conflict("lock.held", "the object is locked by someone else")
+                .with("id", oid.to_string())
+                .with("holder", holder.to_string())
+                .with("expires", until)
+                .with("mode", mode)
+                .hint("wait until the lock expires, or present the lock with the order"));
+        }
+        self.tx.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &want, &self.txn]).await.map_err(db)?;
+        self.locked.extend(want);
+        Ok(())
+    }
+
+    /// An object and its parts, transitively.
+    async fn with_parts(&self, id: Uuid) -> Result<Vec<Uuid>> {
+        let mut out = vec![];
+        let mut todo = vec![id];
+        let mut seen = BTreeSet::new();
+        while let Some(x) = todo.pop() {
+            if seen.insert(x) {
+                out.push(x);
+                todo.extend(self.parts_of(x).await?);
+            }
+        }
+        Ok(out)
     }
 
     async fn check_on(&self, art: Art, t: &str, path: &[Uuid], id: Uuid) -> Result<()> {
@@ -456,6 +546,7 @@ impl Exec<'_> {
     async fn content_target(&mut self, id: &str) -> Result<Uuid> {
         let tenant = self.ctx.tenant;
         let id = self.resolve(id)?;
+        self.lock(&[id]).await?;
         let (_, path) = self.live(id).await?;
         let set = types_of(self.tx, tenant, id, None).await?;
         let tables = self.m.table_types(&set.keys().cloned().collect());
@@ -544,6 +635,7 @@ impl Exec<'_> {
             }
             Op::Update { id, types } => {
                 let id = self.resolve(id)?;
+                self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
                 let set = types_of(self.tx, tenant, id, None).await?;
                 let tables = self.m.table_types(&set.keys().cloned().collect());
@@ -559,6 +651,7 @@ impl Exec<'_> {
             Op::Attach { id, type_name, values } => {
                 self.active(type_name)?;
                 let id = self.resolve(id)?;
+                self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
                 let def = self.m.require_type(type_name)?;
                 if def.is_abstract {
@@ -610,6 +703,7 @@ impl Exec<'_> {
             }
             Op::Detach { id, type_name } => {
                 let id = self.resolve(id)?;
+                self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
                 let cur = types_of(self.tx, tenant, id, None).await?;
                 match cur.get(type_name) {
@@ -639,6 +733,12 @@ impl Exec<'_> {
             }
             Op::Delete { id } => {
                 let id = self.resolve(id)?;
+                // the object, its parts and everything a reference of them ends at
+                let mut all = self.with_parts(id).await?;
+                for x in all.clone() {
+                    all.extend(self.neighbours(x).await?);
+                }
+                self.lock(&all).await?;
                 let (_, path) = self.live(id).await?;
                 self.check(Art::Delete, ANY, &path)?;
                 // parts ("part of") go with their whole: the right to delete the whole suffices;
@@ -657,6 +757,8 @@ impl Exec<'_> {
             Op::Move { id, room } => {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
+                let all = self.with_parts(id).await?;
+                self.lock(&all).await?;
                 let (_, from) = self.live(id).await?;
                 let to = self.ctx.rooms.path(target)?;
                 self.check_relocate(id, &from, &to).await?;
@@ -667,6 +769,9 @@ impl Exec<'_> {
                 let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
                 let a = self.resolve(from)?;
                 let b = self.resolve(to)?;
+                let mut ends = vec![b];
+                if def.part_of { ends.extend(self.with_parts(a).await?) } else { ends.push(a) }
+                self.lock(&ends).await?;
                 let (room_a, pa) = self.live(a).await?;
                 let (room_b, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
@@ -730,18 +835,32 @@ impl Exec<'_> {
                                 .hint("upload the file with POST /v1/uploads and pass its handle as `upload`")
                                 .with("limit", limit.to_string()));
                         }
-                    let sha = self.store.store_bytes(self.tx, &data).await?;
+                    // rights first; the bytes wait in the staging area until the order commits
+                    let target = self.content_target(id).await?;
+                    let (sha, staged) = self.store.stage_bytes(self.tx, &data).await?;
                     let size = data.len() as i64;
-                    self.set_content(id, &sha, media_type, size, filename).await?;
+                    self.insert_content(target, &sha, media_type, size, filename).await?;
+                    if let Some(st) = staged {
+                        self.promote.push((st, sha));
+                    }
                     self.warnings.push(json!({"warning": "content.inline_deprecated", "description": "content as base64 is deprecated; upload the file with POST /v1/uploads and pass its handle as `upload`"}));
                 }
                 _ => return Err(BaseError::invalid("content.source", "give exactly one of `upload` or `base64`").hint("pass a handle from POST /v1/uploads as `upload`")),
             },
-            Op::SetContent { id, sha256, media_type, size, filename } => {
+            Op::SetContent { id, sha256, media_type, size, filename, staged } => {
                 self.set_content(id, sha256, media_type, *size, filename).await?;
+                if let Some(st) = staged {
+                    self.promote.push((st.clone(), sha256.clone()));
+                }
             }
-            Op::Text { id, text_type, content } | Op::SetText { id, text_type, content } => {
+            Op::Text { .. } | Op::SetText { .. } => {
+                let (id, text_type, content): (&String, &String, Option<&String>) = match op {
+                    Op::Text { id, text_type, content } => (id, text_type, content.as_ref()),
+                    Op::SetText { id, text_type, content } => (id, text_type, Some(content)),
+                    _ => unreachable!(),
+                };
                 let id = self.resolve(id)?;
+                self.lock(&[id]).await?;
                 let def = self.m.text_type(text_type).ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type.clone()))?.clone();
                 let (_, path) = self.live(id).await?;
                 let set = types_of(self.tx, tenant, id, None).await?;
@@ -751,10 +870,18 @@ impl Exec<'_> {
                 if !self.new_objects.contains(&id) {
                     self.check_on(Art::Write, &def.owner, &path, id).await?;
                 }
-                self.tx
+                let ended = self.tx
                     .execute("UPDATE text_part SET valid_to=$4 WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_to IS NULL", &[&tenant, &id, text_type, &self.txn])
                     .await
                     .map_err(db)?;
+                let Some(content) = content else {
+                    // `content: null` ends the text; ending a text that is not there is an error
+                    if ended == 0 {
+                        return Err(BaseError::not_found("text.none", "the object has no such text").with("textType", text_type.clone()));
+                    }
+                    self.touched.insert(id);
+                    return Ok(());
+                };
                 self.tx
                     .execute(
                         "INSERT INTO text_part (tenant_id, object_id, text_type, content, media_type, valid_from) VALUES ($1,$2,$3,$4,$5,$6)",
@@ -774,6 +901,11 @@ impl Exec<'_> {
                     .map_err(db)?
                     .ok_or_else(|| BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()))?;
                 let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
+                self.lock(&[a, b]).await?;
+                // the reference may have ended while this order waited for its ends
+                if self.tx.query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id]).await.map_err(db)?.is_none() {
+                    return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
+                }
                 let (_, pa) = self.live(a).await?;
                 let (_, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
