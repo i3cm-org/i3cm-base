@@ -42,7 +42,7 @@ lists, with their document attributes, texts and content), but not what only mai
 recipients, headers); that needs a right on mails. Moving an object needs `remove` and `place` on
 each of its types (or on `*`), and so does linking a part to a whole in another room, since the part
 moves with it (a part created in the same order needs `create` or `place` where the whole is).
-Deleting an object needs `delete` on `*`.
+Deleting an object needs `delete` on `*` or on each type the object carries (implied types go with the types that imply them).
 
 Writing data never grants rights: setting a reference a path runs over (making someone a team
 leader, assigning a task) needs only write on one object and read on the other, like any reference.

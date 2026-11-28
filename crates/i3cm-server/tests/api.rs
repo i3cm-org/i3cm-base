@@ -116,6 +116,7 @@ fn test_model() -> Model {
                 {"name": "t:big-lead", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["t:LeaveRequest"], "room": "root", "when": "@big and applicant.team.leader = %me"}]},
                 {"name": "t:perf-lead", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root", "when": "(days > 5 or not(status = 'done')) and applicant.team.leader = %me"}]},
                 {"name": "t:read-leave", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root"}]},
+                {"name": "t:delete-leave", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:LeaveRequest"], "room": "root"}]},
                 {"name": "t:team-mover", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["t:Team"], "room": "root"}]},
                 {"name": "t:leave-mover", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["t:LeaveRequest"], "room": "root"}]},
                 {"name": "t:special-mover", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["t:SpecialLeave"], "room": "root"}]},
@@ -2267,4 +2268,21 @@ async fn texts_end_and_failed_content_leaves_no_blob() {
     let mut c2 = ctx.clone();
     assert!(env.store.execute(&mut c2, &bad).await.is_err());
     assert!(!env.store.files().unwrap().has(&sha), "no blob from a failed order");
+}
+
+#[tokio::test]
+async fn delete_with_rights_on_each_type() {
+    let env = env().await;
+    // delete on t:LeaveRequest only (not on all types) suffices for an object of that type alone
+    let (acc, cl) = env.person("dora", &[]).await;
+    let mut o = Order::new();
+    o.create("x", None, json!({"t:LeaveRequest": {"days": 1, "status": "submitted"}}));
+    let x = env.admin.order(&o).await.unwrap().created["x"];
+    let mut del = Order::new();
+    del.delete(x);
+    assert!(cl.order(&del).await.is_err());
+    env.admin.assign("t:read-leave", acc).await.unwrap();
+    assert!(cl.order(&del).await.is_err());
+    env.admin.assign("t:delete-leave", acc).await.unwrap();
+    cl.order(&del).await.unwrap();
 }

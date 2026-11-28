@@ -759,7 +759,14 @@ impl Exec<'_> {
                 }
                 self.lock(&all).await?;
                 let (_, path) = self.live(id).await?;
-                self.check(Art::Delete, ANY, &path)?;
+                // delete on all types, or on each type the object carries (explicit ones; implied
+                // types go with them)
+                if self.check(Art::Delete, ANY, &path).is_err() {
+                    let types = types_of(self.tx, tenant, id, None).await?;
+                    for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
+                        self.check_on(Art::Delete, t, &path, id).await?;
+                    }
+                }
                 // parts ("part of") go with their whole: the right to delete the whole suffices;
                 // every reference of a deleted object ends, at both ends (references have no direction)
                 let mut todo = vec![id];
