@@ -220,6 +220,25 @@ impl Rule {
         }
     }
 
+    /// The first occurrence after `t`: the latest occurrence before the smallest horizon that
+    /// has one after `t`, stepped back to the first one after `t`.
+    pub fn next_after(&self, t: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        for h in [60, 3600, 86400, 8 * 86400, 32 * 86400, 400 * 86400, 800 * 86400] {
+            let Some(mut o) = self.last_at_or_before(t + Duration::seconds(h)) else { continue };
+            if o <= t {
+                continue;
+            }
+            while let Some(p) = self.last_at_or_before(o - Duration::seconds(1)) {
+                if p <= t {
+                    break;
+                }
+                o = p;
+            }
+            return Some(o);
+        }
+        None
+    }
+
     /// Shortest gap between consecutive occurrences (sampled over the recent past).
     pub fn min_gap_secs(&self, now: DateTime<Utc>) -> i64 {
         let mut gap = i64::MAX;
@@ -569,20 +588,7 @@ impl Store {
     }
 
     fn gen_view(g: &Generator, ctx: &Ctx) -> Value {
-        let next = Rule::parse(&g.rrule).ok().and_then(|r| {
-            // the next occurrence: the latest at or before a point far enough ahead, stepped back
-            let mut t = Utc::now() + Duration::days(800);
-            let mut best = None;
-            for _ in 0..2000 {
-                let o = r.last_at_or_before(t)?;
-                if o <= Utc::now() {
-                    break;
-                }
-                best = Some(o);
-                t = o - Duration::seconds(1);
-            }
-            best
-        });
+        let next = Rule::parse(&g.rrule).ok().and_then(|r| r.next_after(Utc::now()));
         json!({
             "id": g.id, "origin": g.origin.as_str(), "module": g.module, "name": g.name,
             "identity": g.identity, "owner": g.owner, "rrule": g.rrule, "target": g.target, "rules": g.rules,
@@ -1155,6 +1161,15 @@ mod tests {
         let a = r.last_at_or_before(at("2026-11-28T10:00:00Z")).unwrap();
         let b = r.last_at_or_before(a - Duration::seconds(1)).unwrap();
         assert_eq!((a - b).num_days(), 2);
+    }
+
+    #[test]
+    fn the_next_occurrence() {
+        let now = at("2026-11-28T10:17:30Z");
+        assert_eq!(Rule::parse("FREQ=MINUTELY").unwrap().next_after(now), Some(at("2026-11-28T10:18:00Z")));
+        assert_eq!(Rule::parse("FREQ=HOURLY").unwrap().next_after(now), Some(at("2026-11-28T11:00:00Z")));
+        assert_eq!(Rule::parse("FREQ=WEEKLY;BYDAY=MO,TH;BYHOUR=8").unwrap().next_after(now), Some(at("2026-11-30T08:00:00Z")));
+        assert_eq!(Rule::parse("FREQ=MONTHLY;BYMONTHDAY=1").unwrap().next_after(now), Some(at("2026-12-01T00:00:00Z")));
     }
 
     #[test]
