@@ -86,12 +86,10 @@ impl Runtime {
             None => (g.module.clone(), Some("clone".to_string())),
         };
         let audit = Audit { module, function, tool: Some("generator".into()) };
-        // templates are read before the order takes its tenant's write turn
-        let clone_ops = if op.is_none() { Some(store.clone_ops(g, due).await?) } else { None };
         let session = store.begin(&ctx, &audit).await?;
-        match store.claim_generator_run(session.client(), g, due, worker).await {
-            Ok(true) => {}
-            Ok(false) => {
+        let run = match store.claim_generator_run(session.client(), g, due, worker).await {
+            Ok(Some(n)) => n,
+            Ok(None) => {
                 session.abort().await;
                 return Ok(None);
             }
@@ -99,7 +97,18 @@ impl Runtime {
                 session.abort().await;
                 return Err(e);
             }
-        }
+        };
+        // the templates as they are when the occurrence is claimed, in the same order
+        let clone_ops = match op {
+            Some(_) => None,
+            None => match store.clone_ops(session.client(), g, due, run).await {
+                Ok(o) => Some(o),
+                Err(e) => {
+                    session.abort().await;
+                    return Err(e);
+                }
+            },
+        };
         match (op, clone_ops) {
             (Some(op), _) => {
                 let (m, f) = op.split_once(':').unwrap_or((op.as_str(), ""));

@@ -453,6 +453,16 @@ fn check_target(store: &Store, ctx: &Ctx, target: &Value) -> Result<Value> {
     Err(BaseError::invalid("generator.bad_target", "the target names an operation or cloning").hint("{\"op\": \"ns:op\", \"params\": {}} or {\"clone\": true, \"room\": \"<room id>\"}"))
 }
 
+/// A tenant generator runs as a carrier of one module: it may only run operations of that module.
+fn same_module(target: &Value, module: &str) -> Result<()> {
+    match target.get("op").and_then(Value::as_str).and_then(|op| op.split_once(':')) {
+        Some((m, _)) if m != module => Err(BaseError::invalid("generator.bad_target", "a tenant generator runs operations of the module whose carrier it uses")
+            .with("op", target["op"].clone())
+            .with("module", module)),
+        _ => Ok(()),
+    }
+}
+
 fn check_rrule(rrule: &str, origin: Origin) -> Result<()> {
     let r = Rule::parse(rrule)?;
     if origin != Origin::Module {
@@ -512,6 +522,7 @@ impl Store {
         check_rrule(&b.rrule, origin)?;
         check_rules(&b.rules)?;
         let target = check_target(self, ctx, &b.target)?;
+        let mut gen_module: Option<String> = None;
         let (identity, owner) = match origin {
             Origin::User => {
                 if b.carrier.is_some() {
@@ -530,7 +541,10 @@ impl Store {
                 let Some((module, carrier)) = found.filter(|(m, c)| c.for_tenant_generators && !ctx.inactive.contains(m.as_str())) else {
                     return Err(BaseError::invalid("generator.identity", "this carrier is not offered for tenant generators").with("carrier", name).hint("a module offers a carrier with forTenantGenerators: true"));
                 };
-                (self.module_carrier(ctx.tenant, &module, &carrier.name).await?, None)
+                same_module(&target, &module)?;
+                let account = self.module_carrier(ctx.tenant, &module, &carrier.name).await?;
+                gen_module = Some(module);
+                (account, None)
             }
         };
         let c = self.client().await?;
@@ -546,8 +560,8 @@ impl Store {
         }
         let id = Uuid::new_v4();
         c.execute(
-            "INSERT INTO generator (tenant_id, id, origin, module, name, identity, owner, rrule, target, rules, state, failures, since) VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,'active',0,now())",
-            &[&ctx.tenant, &id, &origin.as_str(), &b.name, &identity, &owner, &b.rrule, &target, &Value::Object(b.rules.clone())],
+            "INSERT INTO generator (tenant_id, id, origin, module, name, identity, owner, rrule, target, rules, state, failures, since) VALUES ($1,$2,$3,$10,$4,$5,$6,$7,$8,$9,'active',0,now())",
+            &[&ctx.tenant, &id, &origin.as_str(), &b.name, &identity, &owner, &b.rrule, &target, &Value::Object(b.rules.clone()), &gen_module],
         )
         .await
         .map_err(db)?;
@@ -628,7 +642,13 @@ impl Store {
             check_rules(r)?;
         }
         let target = match &p.target {
-            Some(t) => Some(check_target(self, ctx, t)?),
+            Some(t) => {
+                let t = check_target(self, ctx, t)?;
+                if let (Origin::Tenant, Some(m)) = (g.origin, &g.module) {
+                    same_module(&t, m)?;
+                }
+                Some(t)
+            }
             None => None,
         };
         let c = self.client().await?;
@@ -811,6 +831,9 @@ impl Store {
                 let rules = req.get("rules").and_then(Value::as_object).cloned().unwrap_or_default();
                 check_rules(&rules)?;
                 let name = req.get("name").and_then(Value::as_str).map(str::to_string);
+                if name.as_deref().is_some_and(|n| n.starts_with("schedule:")) {
+                    return Err(BaseError::invalid("generator.bad_request", "names starting with schedule: belong to the module's schedules"));
+                }
                 let id = Uuid::new_v4();
                 let taken = match &name {
                     Some(n) => c.query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3", &[&ctx.tenant, &module, n]).await.map_err(db)?.is_some(),
@@ -967,19 +990,19 @@ impl Store {
 
     /// Claim an open run inside the order that will execute it (skipped if another container
     /// holds it); true if claimed.
-    pub async fn claim_generator_run<C: GenericClient>(&self, c: &C, g: &Generator, due: DateTime<Utc>, worker: &str) -> Result<bool> {
+    pub async fn claim_generator_run<C: GenericClient>(&self, c: &C, g: &Generator, due: DateTime<Utc>, worker: &str) -> Result<Option<i64>> {
         let row = c
             .query_opt("SELECT 1 FROM generator_run r WHERE r.tenant_id=$1 AND r.generator_id=$2 AND r.due=$3 AND r.done_at IS NULL \
                  AND EXISTS (SELECT 1 FROM generator g WHERE g.tenant_id=$1 AND g.id=$2 AND g.state='active') FOR UPDATE OF r SKIP LOCKED", &[&g.tenant, &g.id, &due])
             .await
             .map_err(db)?;
         if row.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         c.execute("UPDATE generator_run SET done_at=now(), worker=$4, result='ok' WHERE tenant_id=$1 AND generator_id=$2 AND due=$3", &[&g.tenant, &g.id, &due, &worker]).await.map_err(db)?;
-        c.execute("UPDATE generator SET failures=0, runs=runs+1 WHERE tenant_id=$1 AND id=$2", &[&g.tenant, &g.id]).await.map_err(db)?;
+        let run: i64 = c.query_one("UPDATE generator SET failures=0, runs=runs+1 WHERE tenant_id=$1 AND id=$2 RETURNING runs", &[&g.tenant, &g.id]).await.map_err(db)?.get(0);
         c.execute("DELETE FROM generator_notice WHERE tenant_id=$1 AND generator_id=$2", &[&g.tenant, &g.id]).await.map_err(db)?;
-        Ok(true)
+        Ok(Some(run))
     }
 
     /// Note what a successful run created (after its commit) and trim the log.
@@ -996,12 +1019,18 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let err = json!({"error_id": e.error_id, "description": e.description, "params": e.params});
-        tx.execute(
-            "UPDATE generator_run SET done_at=now(), worker=$4, result=$5, error=$6 WHERE tenant_id=$1 AND generator_id=$2 AND due=$3 AND done_at IS NULL",
-            &[&g.tenant, &g.id, &due, &worker, &e.error_id, &err],
-        )
-        .await
-        .map_err(db)?;
+        // only an occurrence still open counts: a repeat of this note, or a run another
+        // container completed meanwhile, changes nothing
+        let open = tx
+            .execute(
+                "UPDATE generator_run SET done_at=now(), worker=$4, result=$5, error=$6 WHERE tenant_id=$1 AND generator_id=$2 AND due=$3 AND done_at IS NULL",
+                &[&g.tenant, &g.id, &due, &worker, &e.error_id, &err],
+            )
+            .await
+            .map_err(db)?;
+        if open == 0 {
+            return Ok(());
+        }
         let failures: i32 = tx.query_one("UPDATE generator SET failures=failures+1 WHERE tenant_id=$1 AND id=$2 RETURNING failures", &[&g.tenant, &g.id]).await.map_err(db)?.get(0);
         if rest_now || failures >= FAILURES_TO_REST {
             tx.execute("UPDATE generator SET state='resting', updated_at=now() WHERE tenant_id=$1 AND id=$2", &[&g.tenant, &g.id]).await.map_err(db)?;
@@ -1016,13 +1045,13 @@ impl Store {
             .map_err(db)?;
         }
         tx.commit().await.map_err(db)?;
-        trim_log(&**c, g).await
+        let _ = trim_log(&**c, g).await;
+        Ok(())
     }
 
-    /// The operations that clone the templates of a generator for one run.
-    pub async fn clone_ops(&self, g: &Generator, due: DateTime<Utc>) -> Result<Vec<Op>> {
-        let c = self.client().await?;
-        let run: i64 = c.query_one("SELECT runs FROM generator WHERE tenant_id=$1 AND id=$2", &[&g.tenant, &g.id]).await.map_err(db)?.get::<_, i64>(0) + 1;
+    /// The operations that clone the templates of a generator for run number `run`, read in
+    /// the run's own order (after its claim: the templates as they are at that moment).
+    pub async fn clone_ops<C: GenericClient>(&self, c: &C, g: &Generator, due: DateTime<Utc>, run: i64) -> Result<Vec<Op>> {
         let rows = c.query("SELECT data FROM generator_template WHERE tenant_id=$1 AND generator_id=$2 ORDER BY ord, id", &[&g.tenant, &g.id]).await.map_err(db)?;
         if rows.is_empty() {
             return Err(BaseError::invalid("generator.no_templates", "this generator clones but has no templates").hint("add one with POST /v1/generators/{id}/templates"));
@@ -1137,6 +1166,13 @@ mod tests {
         assert_eq!(Rule::parse("FREQ=DAILY;COUNT=3").unwrap_err().error_id, "generator.bad_rrule");
         assert_eq!(check_rrule("FREQ=MINUTELY;INTERVAL=30", Origin::User).unwrap_err().error_id, "generator.too_frequent");
         assert!(check_rrule("FREQ=MINUTELY", Origin::Module).is_ok());
+    }
+
+    #[test]
+    fn a_tenant_generator_stays_in_its_carriers_module() {
+        assert!(same_module(&json!({"op": "example:tick"}), "example").is_ok());
+        assert_eq!(same_module(&json!({"op": "fibu:post"}), "example").unwrap_err().error_id, "generator.bad_target");
+        assert!(same_module(&json!({"clone": true}), "example").is_ok());
     }
 
     #[test]
