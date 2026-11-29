@@ -106,10 +106,11 @@ export class BaseVersionHistory extends HTMLElement {
   }
 
   async more() {
-    const seq = this.#seq, id = this.#id;
+    const id = this.#id;
     this.#shown += this.pageSize;
     await this.#loadNames(this.#versions.slice(0, this.#shown));
-    if (seq !== this.#seq || id !== this.#id) return;
+    // only another object makes the answer void (an open or compare meanwhile does not)
+    if (id !== this.#id || !this.#versions) return;
     this.render();
   }
 
