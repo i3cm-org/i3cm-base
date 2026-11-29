@@ -542,7 +542,8 @@ async function select(aspect, entry, parentName) {
     const key = `${aspect}|${entry.node ?? entry.id ?? entry.name ?? ""}|${i}|${b.getAttribute("op")}|${b.getAttribute("params") ?? ""}`;
     if (pending?.key === key) { b.result = pending.answer; requestAnimationFrame(() => b.out?.focusResult()); }
     b.addEventListener("started", () => { lastAction = null; });
-    b.addEventListener("done", (ev) => { lastAction = { key, answer: ev.detail }; if (current?.entry === entry && !formOpen()) select(aspect, entry, parentName); });
+    // kept only for the reload that follows; with a form open there is none, the answer stays where it is
+    b.addEventListener("done", (ev) => { if (current?.entry === entry && !formOpen()) { lastAction = { key, answer: ev.detail }; select(aspect, entry, parentName); } });
   });
   tabs([
     ...(isObject ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),
