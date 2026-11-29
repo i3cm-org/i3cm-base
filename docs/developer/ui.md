@@ -299,8 +299,79 @@ Known limits:
 `op` is `module/op`; `params` is JSON where `{id}` (the node's object) and `{<key>}` (an attribute of
 the aspect node) are filled in; a string that is exactly one placeholder keeps the value's type.
 The button calls `POST /v1/modules/{module}/ops/{op}`; the server checks the operation as any
-order, an error is shown next to the button, and after success the node is loaded again (events
-`done` and `failed`). `confirm` (optional) asks first, `appearance` sets the button style.
+order. An error is shown next to the button with its hint. After success the answer of the
+operation is shown under the button and the node is loaded again; the answer is shown once more
+under the same button (events `started`, `done` and `failed`). `confirm` (optional) asks first,
+`appearance` sets the button style.
+
+### Answer of an operation
+
+An operation answers any JSON, and the server passes it through unchanged. The fields below are a
+convention of the browser UI: the frame gives them a meaning, other clients may ignore them.
+
+```json
+{
+  "messageKey": "report.created",
+  "messageArgs": { "count": 12 },
+  "files": [
+    { "object": "3f2b8c1e-6a4d-4e0b-9c57-1d2a7b8e9f10", "name": "report.pdf" },
+    { "object": "3f2b8c1e-6a4d-4e0b-9c57-1d2a7b8e9f10", "text": "dms:mdplain" },
+    { "name": "summary.csv", "mediaType": "text/csv", "base64": "YSxiCjEsMgo=" }
+  ],
+  "open": "3f2b8c1e-6a4d-4e0b-9c57-1d2a7b8e9f10",
+  "rows": 12
+}
+```
+
+* `message` (string): text for the person, shown as it is.
+* `messageKey` (string) with `messageArgs` (object, optional): a key of the module's texts, shown
+  as `t(key, args)` in the person's language; it wins over `message`. `messageArgs` is only read
+  together with `messageKey`.
+* `files` (array): one download button per entry. An entry is one of:
+  * `{ "object": "<id>", "name"? }`: the content of an object, fetched with
+    `GET /v1/objects/{id}/content`. The file name is `name`, else the one `Content-Disposition`
+    names, else (the content has no stored file name) `download`.
+  * `{ "object": "<id>", "text": "<ns:type>", "name"? }`: a text of an object, fetched with
+    `GET /v1/objects/{id}/texts/{textType}`. This download names no file, so the name is
+    `name`, else the part of the text type after the colon with an extension: `.md` for `md`
+    and `mdplain`, `.html` for `html`, else `.txt` (`dms:mdplain` gives `mdplain.md`).
+  * `{ "name", "mediaType"?, "base64" }`: small bytes in the answer itself, at most 1 MiB;
+    `mediaType` defaults to `application/octet-stream`. A larger entry is not offered but shown
+    as too large; put such bytes into an object and name that.
+* `open` (string): an object id. An "Open" button goes to that object in the `_id` view through
+  the address (`#a=_id&n=o:<id>`), so Back returns to the node. The visible label is just
+  "Open"; its accessible name and tooltip carry the object id.
+* Every other field is shown as JSON under "Details". An answer that is not a JSON object (an
+  array, a string, a number) is shown there as a whole, and an answer that is not JSON as text.
+
+Rules of reading:
+
+* Ids (`object`, `open`) must be UUIDs and text types must have the form `ns:name`. An entry of
+  `files` that is not understood and an `open` that is no UUID are not offered; they stay
+  visible under "Details".
+* File names, from the answer or from `Content-Disposition` (also `filename*`), are cleaned:
+  the reserved characters `\ / : * ? " < > |` become `_`, control characters, leading dots and
+  trailing dots and spaces are removed, and the name is cut to 200 characters.
+* An answer without any of these fields (also an empty answer) shows "Done.".
+* Downloads go through the frame's `api`, so they carry the token and stay on the same origin.
+  The button shows "…" while its download runs; an error, also when the browser cannot offer
+  the file for saving, is shown in the answer with its hint.
+* The answer is announced to screen readers: its live region stays in place when a new answer
+  is shown.
+* The frame keeps the answer for one reload: when it has loaded the node again, it shows the
+  answer under the button that ran the operation (found by its position in the template, `op`
+  and `params`) and moves the focus to it. The answer is forgotten when another node is shown
+  or the operation runs again; going back to the node does not show it.
+
+The answer is shown by `<base-action-result>` (`ui/components/action-result.js`), which
+`<base-action>` creates under its button. Properties: `api`, `t` (texts of the frame), `mt` (texts
+of the module, for `messageKey`; without `mt`, `message` is shown even when `messageKey` is set),
+`save` (`(blob, name) => boolean`, offers a file for saving; `false` when the browser cannot)
+and `result` (the answer; set it last). Method: `focusResult()`
+moves the focus to the answer. Events: `open` (detail: the object id) and `downloaded` (detail:
+the file name). The reading itself is in `ui/lib/action-result.js` (`readResult`, `fileOf`,
+`fileName`, `sanitizeName`, `bytesOf`) and does not fetch; its tests are in
+`ui/test/action-result.test.mjs`.
 
 ## Tool pages
 
