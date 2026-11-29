@@ -125,9 +125,11 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
 
 ### Module console
 
-`<base-module-console>` (`ui/components/module-console.js`) lists the modules of the tenant,
-activates them and installs further ones from the registry. The frame opens it with the
-**Modules** button in the header (`#modules`), instead of tree and detail pane.
+`<base-module-console>` (`ui/components/module-console.js`) lists the modules of the tenant and
+activates them. The frame opens it with the **Modules** button in the header (`#modules`),
+instead of tree and detail pane. Installing further modules from the registry is not in the
+frame: the console links to the operator page (below), where the same component runs with
+`mode="operator"`.
 
 * **Who sees the button:** tenant administrators. The frame uses the same probe as for the Drones
   button: it is shown when `GET /v1/workers` answers with a 2xx status; any error hides it. This
@@ -142,52 +144,81 @@ activates them and installs further ones from the registry. The frame opens it w
   module) or on types of other modules or `*`, **green** otherwise; minus and block rights are
   always green. A red right names its reason as text. Development-only modules are named in the
   preview; the server refuses them outside a development tenant (`module.development_only`).
-* **Accepting red rights:** if the preview has red rights, a checkbox must be ticked before
+* **Red beyond the rights:** the preview also marks as red what reaches beyond the module without
+  being a right in the server's answer: a profile with `guardian: true` (may do everything), an
+  included profile of another module, and a profile of another module given to one of the
+  module's carriers. The answer of the activation does not list these, so they are not compared
+  with it.
+* **Accepting red rights:** if the preview has red entries, a checkbox must be ticked before
   "Activate" sends anything.
 * **Required modules:** inactive modules the chosen one requires are activated first, in
   dependency order, each with its own preview; the chosen module comes last. A required module
-  that is not installed, or a cycle, blocks the activation. The chain stops at the first refusal;
-  what was activated before it stays active.
+  that is not installed, a cycle (named with its members only) or a module the catalog does not
+  describe blocks the activation. The chain stops at the first refusal; what was activated before
+  it stays active. A step the server answers with `module.active` counts as done ("was active
+  already") and the chain goes on.
 * **Preview and answer:** the preview is computed in the browser from `GET /v1/catalog`. The
   answer of `POST /v1/modules/{name}/activate` is authoritative: the console shows the transaction,
   rooms, carriers, the number of objects that received imprinted types and the rights the server
   granted, and compares these rights with the preview. Differences are shown (a right only on the
-  server, only in the preview, or with another colour). New views appear after reloading the page.
-* **Installing:** a second panel talks to the operator surface (`GET /v1/operator/registry`,
-  `POST /v1/operator/modules/install`, see api.md). It asks for the operator secret, keeps it only
-  in the component's memory (not in `sessionStorage`, gone with the page or with "Forget the
-  secret") and sends it as `Authorization: Bearer …` without cookies and without the tenant token.
-  A 401 there forgets the secret, so the form asks again; it does not sign the user out.
-  Installing works only if the operator enabled the operator surface and a registry
-  (`I3CM_OPERATOR_TOKEN`, a modules directory, `I3CM_REGISTRY`; see
+  server, only in the preview, or with another colour). An ok answer that cannot be read counts as
+  done as well, and the console says so; there is then nothing to compare. After an activation
+  the focus moves to the result. New views appear after reloading the page.
+
+Properties: `api` (the frame's authenticated fetch; not used in operator mode), `operatorApi`
+(only in operator mode, set by the operator page) and `t` (texts; the English text is the key).
+Events, both bubbling: `activated` (detail: an array with one server answer per activated module,
+each with the `differences` to the preview; after a partial chain it holds the modules that
+succeeded; for a step that was active already or whose answer could not be read the entry is a
+stub with `already` or `unreadable` set, no rights and empty `differences`) and `installed`
+(detail: the server's answer). The German texts of the console are in `ui/lib/texts-de.js`
+(`CONSOLE_DE`), shared by the frame and the operator page.
+
+**Operator page.** The operator page (`ui/operator.html`, `ui/operator.js`) is a page of its
+own for installing modules. It has no tenant sign-in and loads no module templates and no module
+code, so code of modules never shares a page with the operator secret. That matters because the
+secret is valid for the whole instance and also opens the other operator endpoints.
+
+* **What it shows:** `<base-module-console mode="operator">`, which renders only the registry
+  part and talks to the operator surface (`GET /v1/operator/registry`,
+  `POST /v1/operator/modules/install`).
+* **`operatorApi`:** `(path, init) => Response`, set by `operator.js`: a fetch to
+  `config.apiBase` plus the path with `credentials: "omit"`, no tenant token and only
+  `Accept-Language` plus the caller's headers. The page runs under the same content security
+  policy as the frame (`connect-src 'self'`), so this is always the page's own origin.
+* **The secret:** kept only in the component's memory (not in `sessionStorage`, gone with the
+  page or with "Forget the secret") and sent as `Authorization: Bearer …`. A 401 forgets it, so
+  the form asks again. The field is an `<input type="password">` with
+  `autocomplete="new-password"`; a password manager may still offer to save the secret, and the
+  page cannot prevent that.
+* **Prerequisites:** installing works only if the operator enabled the operator surface and a
+  registry (`I3CM_OPERATOR_TOKEN`, a modules directory, `I3CM_REGISTRY`; see
   [api.md](api.md#operator-surface) and the
   [operator configuration](../operator/configuration.md)); otherwise the server's error is shown
-  (for example `operator.no_registry`). The registry is
-  shown per module with its required modules and whether a module of that name is installed; a
-  version can be chosen per entry (the newest by default). A confirmation is asked before
-  installing, and warnings of the install answer are shown. An installation takes effect after
-  the next start of the server: until then the entry shows "after the next start", and the module
-  is then activated per tenant.
-
-Properties set by the frame: `api` (the frame's authenticated fetch), `operatorApi`
-(`(path, init) => Response`: a fetch to the configured API base, `config.apiBase` plus the path,
-which need not be the page's origin, with `credentials: "omit"`, no tenant token and only
-`Accept-Language` plus the caller's headers) and `t` (the frame's texts; the English text is the
-key). Events, both bubbling: `activated` (detail: the server's answers, one per activated module,
-each with the `differences` to the preview; it fires after a partial chain too, and the detail
-then lists only the modules that succeeded) and `installed` (detail: the server's answer).
+  (for example `operator.no_registry`).
+* **Registry table:** per module its required modules, the signing key (`key` of the registry
+  entry, shortened) or "trusted keys of the instance" when the entry names none, and a version to
+  choose (the newest by default). The "Installed" column shows "—", because no tenant is signed
+  in and the page cannot ask `GET /v1/modules`; after an installation it shows "after the next
+  start". The button then always reads "Install".
+* **Installing:** a confirmation is asked first, and warnings of the install answer are shown. An
+  installation takes effect after the next start of the server; the module is then activated per
+  tenant.
 
 The logic without DOM is in `ui/lib/modules.js`: `rightsPreview(catalog, name)` (rights with
-colour and reasons), `activationPlan(catalog, name)` (rooms, profiles, carriers, imprinting
-types), `activationOrder(modules, name)` (`{order, missing, cycle}`),
-`compareRights(preview, answered)`, `registryView(registry, installed)` and
-`compareVersions(a, b)` (numeric per part; a release sorts above its prerelease).
-`ui/test/modules.test.mjs` tests these and the component itself with `fakeApi`.
+colour and reasons, the entries beyond the rights marked `extra`), `activationPlan(catalog, name)`
+(rooms, profiles, carriers, imprinting types), `activationOrder(modules, name)`
+(`{order, missing, cycle}`), `compareRights(preview, answered)` (ignores `extra` entries),
+`registryView(registry, installed)` and `compareVersions(a, b)` (SemVer: a release sorts above
+its prerelease, build metadata does not count). `ui/test/modules.test.mjs` tests these and the
+component itself with `fakeApi`; `ui/test/operator-page.test.mjs` checks that `operator.html` has
+no inline script and that `operator.js` imports no module code.
 
 Known limits: the server has no dry run of an activation, so the preview is the client's reading
 of the catalog and not a promise; what counts is the answer of the activation, which is why the
-two are compared. `GET /v1/modules` does not report installed versions, so the registry table
-says only installed yes or no, not which version, and cannot tell whether an update is available.
+two are compared. `GET /v1/modules` does not report installed versions, and the operator page has
+no tenant to ask at all, so the registry table cannot say which version is installed or whether
+an update is available.
 
 ## Actions
 
