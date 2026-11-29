@@ -35,3 +35,12 @@ export class I3cmElement extends HTMLElement {
 export function parseFtl(text: string): Record<string, string>;
 export function translator(i18n?: Record<string, string>, lang?: string): (key: string, args?: Record<string, unknown>) => string;
 export function wire(root: ParentNode, props: Record<string, unknown>): number;
+
+/** An action on a file of an object, offered by module code next to the file in the frame. */
+export interface FileAction {
+  label: string;
+  applies(file: { id: string; name: string; api: Api }): boolean | Promise<boolean>;
+  run(ctx: { id: string; name: string; api: Api; show: (element: Node) => void }): void | Promise<void>;
+}
+export const fileActions: FileAction[];
+export function registerFileAction(action: FileAction): void;

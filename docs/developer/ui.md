@@ -54,7 +54,10 @@ A module may bring its own web components and further code for the browser:
   has an entry. If that fails, a visible message names the module above the tree (no silent fallback);
   the rest of the UI keeps working.
 * **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
-  `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl` and `wire`;
+  `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire` and
+  `registerFileAction({ label, applies, run })`: a button next to the files of an object where
+  `applies({ id, name, api })` is (or resolves to) true; `run({ id, name, api, show })` may put an
+  element into the file's preview area with `show` (the module `office` opens files this way);
   TypeScript declarations: `tools/typecat/ui-types/i3cm-ui.d.ts`. The frame's components
   (`<base-action>`, `<base-grid-view>`, Fluent) are used by their tags.
 * **Checks** (`typecat check`, the studio, `POST /v1/catalog/check`; `pack` refuses): `ui.compile_error`

@@ -11,7 +11,7 @@ import "./components/diagram.js";
 import "./components/issue-list.js";
 import "./components/source-workbench.js";
 import { splitOp, fillParams } from "./lib/actions.js";
-import { el, ApiError, wire, translator, apiPath, inviteFromHash } from "./lib/i3cm-ui.js";
+import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -452,8 +452,9 @@ async function select(aspect, entry, parentName) {
     ...(detail.tabs || []).map((t) => [t.label, async () => tabView(aspect, entry.node, t)]),
     ["Contents", async () => contentsView(aspect, entry)],
     ["Index", async () => indexView(aspect, entry, await nodeIndex(aspect, entry.node, entry.name))],
-    ...(isObject ? [["Files", async () => filesView(aspect, entry.node, detail.files || [])]] : []),
+    ...(isObject ? [["Files", async () => filesView(aspect, entry.node, detail.files || [], detail.node?.id ?? entry.id)]] : []),
   ]);
+  if (isObject) showLocks(detail.node?.id ?? entry.id, entry);
 }
 
 /** Children of a node as a list; opening an item shows it here. */
@@ -523,12 +524,40 @@ async function follow(aspect, entry, target) {
   select(aspect, node, name);
 }
 
-function filesView(aspect, node, files) {
+function filesView(aspect, node, files, id) {
   if (!files.length) return el("p", { class: "empty" }, "This node has no files.");
   const out = el("div", { class: "preview" });
   return el("div", {}, el("ul", { class: "files" }, files.map((f) => el("li", {},
     el("a", { class: "link", onclick: async () => out.replaceChildren(await preview(aspect, node, f)) }, f),
-    el("fluent-button", { size: "small", onclick: () => download(aspect, node, f) }, "Download")))), out);
+    el("fluent-button", { size: "small", onclick: () => download(aspect, node, f) }, "Download"),
+    moduleFileActions(id, f, out)))), out);
+}
+
+/** Buttons of the file actions module code registered (registerFileAction) for this file. */
+function moduleFileActions(id, name, out) {
+  const box = el("span", { class: "file-actions" });
+  if (!id) return box;
+  // applies may answer later (it may ask the API); buttons appear when it says yes
+  for (const a of fileActions) {
+    Promise.resolve().then(() => a.applies({ id, name, api })).then((yes) => {
+      if (!yes) return;
+      box.append(el("fluent-button", { size: "small", onclick: async () => {
+        try { await a.run({ id, name, api, show: (e) => out.replaceChildren(e) }); }
+        catch (e) { out.replaceChildren(errorView(e)); }
+      } }, a.label));
+    }).catch(() => {});
+  }
+  return box;
+}
+
+/** Who locks the object and how: `content` means an online office edits the file (attributes stay writable). */
+async function showLocks(id, entry) {
+  if (!id) return;
+  let locks = [];
+  try { locks = (await (await api(`/v1/objects/${encodeURIComponent(id)}/locks`)).json()).locks ?? []; } catch { return; }
+  if (current?.entry !== entry || !locks.length) return;
+  const text = locks.map((l) => `${l.scope === "content" ? "being edited in an online office (content locked, attributes writable)" : `locked (${l.mode})`}${l.mine ? " by you" : ""} until ${new Date(l.expires).toLocaleString()}`).join("; ");
+  $("#meta").append(el("div", { class: "lock-info", "data-scope": locks.map((l) => l.scope).join(" ") }, text));
 }
 
 async function preview(aspect, node, name) {

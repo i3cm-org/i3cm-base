@@ -1,0 +1,11 @@
+# Offer: an online office run elsewhere (its discovery URL in I3CM_OFFICE_URL). Written by
+# `i3cm-server offers external <url>`; start with
+#   docker compose -f compose.ui.yaml -f offers/office/external.yaml --env-file offers/office.env up -d
+services:
+  server:
+    environment:
+      I3CM_PUBLIC_URL: ${I3CM_PUBLIC_URL:?set I3CM_PUBLIC_URL}
+      I3CM_WOPI_DISCOVERY: ${I3CM_OFFICE_URL:?set I3CM_OFFICE_URL}/hosting/discovery
+  web:
+    environment:
+      I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}

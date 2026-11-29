@@ -65,6 +65,17 @@ pub struct HeldLock {
     pub expires: String,
 }
 
+/// A lock on one object, as `GET /v1/objects/{id}/locks` shows it to readers of the object:
+/// no lock id (that is the holder's secret), the holder only as an account id.
+#[derive(Debug, Clone, Serialize)]
+pub struct ObjectLock {
+    pub mode: String,
+    pub scope: String,
+    pub holder: Uuid,
+    pub mine: bool,
+    pub expires: String,
+}
+
 fn ttl_of(ttl: Option<u64>) -> Result<u64> {
     let t = ttl.unwrap_or(LOCK_TTL_DEFAULT);
     if !(LOCK_TTL_MIN..=LOCK_TTL_MAX).contains(&t) {
@@ -126,7 +137,7 @@ impl Store {
     }
 
     /// An object and its parts, transitively.
-    async fn lock_closure<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Vec<Uuid>> {
+    pub(crate) async fn lock_closure<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Vec<Uuid>> {
         let mut out = vec![];
         let mut todo = vec![id];
         let mut seen = BTreeSet::new();
@@ -328,6 +339,23 @@ impl Store {
             .await
             .map_err(db)?;
         Ok(rows.iter().map(|r| HeldLock { lock: r.get(0), mode: r.get(1), scope: r.get(4), objects: r.get(2), expires: r.get(3) }).collect())
+    }
+
+    /// The running locks on an object (right to read it), for a reader to see that and how it
+    /// is locked (`scope`: `content` = an online office edits the file).
+    pub async fn object_locks(&self, ctx: &Ctx, id: Uuid) -> Result<Vec<ObjectLock>> {
+        let c = self.client().await?;
+        if !self.readable_on(&**c, ctx, id).await? {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+        }
+        let rows = c
+            .query(
+                &format!("SELECT mode, scope, holder, {UTC} FROM lease WHERE tenant_id=$1 AND object_id=$2 AND expires_at > now() ORDER BY expires_at, id"),
+                &[&ctx.tenant, &id],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows.iter().map(|r| ObjectLock { mode: r.get(0), scope: r.get(1), holder: r.get(2), mine: r.get::<_, Uuid>(2) == ctx.me(), expires: r.get(3) }).collect())
     }
 
     /// Set a lock the caller holds to expire `ttl` seconds from now (shorter or longer than

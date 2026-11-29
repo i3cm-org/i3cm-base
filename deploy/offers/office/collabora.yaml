@@ -1,0 +1,38 @@
+# Offer: Collabora Online (CODE, the official image unchanged) as the online office.
+# Written by `i3cm-server offers enable collabora`; start with
+#   docker compose -f compose.ui.yaml -f offers/office/collabora.yaml --env-file offers/office.env up -d
+# The office has its own network and no published port: the browser reaches it through the web
+# proxy (I3CM_OFFICE_PORT), the office calls the WOPI host at the public base URL.
+services:
+  office:
+    image: collabora/code:${I3CM_OFFICE_TAG:-latest}
+    environment:
+      # only this WOPI host may open files (no "first host wins")
+      aliasgroup1: ${I3CM_PUBLIC_URL:?set I3CM_PUBLIC_URL}
+      # host[:port] of the office as the browser sees it (from I3CM_OFFICE_URL)
+      server_name: ${I3CM_OFFICE_HOST:?set I3CM_OFFICE_HOST}
+      DONT_GEN_SSL_CERT: "1"
+      extra_params: >-
+        --o:ssl.enable=false --o:ssl.termination=${I3CM_OFFICE_TLS:-false}
+        --o:net.content_security_policy=frame-ancestors\ ${I3CM_PUBLIC_URL}
+        --o:admin_console.enable=false
+    cap_add: [MKNOD]
+    networks: [office]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: ${I3CM_OFFICE_MEMORY:-2g}
+  server:
+    environment:
+      I3CM_PUBLIC_URL: ${I3CM_PUBLIC_URL}
+      I3CM_WOPI_DISCOVERY: ${I3CM_OFFICE_URL:?set I3CM_OFFICE_URL}/hosting/discovery
+  web:
+    environment:
+      I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}
+    ports: ["${I3CM_OFFICE_PORT:-9980}:9980"]
+    volumes:
+      - ./offers/office/collabora.nginx.conf:/etc/nginx/conf.d/office.conf:ro
+    networks: [default, office]
+networks:
+  office: {}

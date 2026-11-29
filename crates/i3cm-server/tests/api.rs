@@ -75,6 +75,7 @@ fn test_model() -> Model {
     receipt["extends"] = json!("t:Scan");
     c.types.push(serde_json::from_value(receipt).unwrap());
     c.types.push(ty("t:Stamp", json!([at("ink", "string")]), &["t:Scan"]));
+    c.types.push(ty("t:Page", json!([at("n", "int")]), &[]));
     let rf = |name: &str, h: &str, he: &str, t: &str, te: &str| {
         serde_json::from_value(json!({"name": name, "holder": {"type": h, "end": he, "min": 0, "max": 1}, "target": {"type": t, "end": te, "min": 0, "max": null},
             "partOf": false, "ordered": false, "rightsRelevant": true})).unwrap()
@@ -84,6 +85,12 @@ fn test_model() -> Model {
     c.references.push(rf("t:LeaveRequest.applicant", "t:LeaveRequest", "applicant", "base:Person", "leaveRequests"));
     // not used by any rights path: an ordinary reference
     c.references.push(rf("t:Team.mascot", "t:Team", "mascot", "base:Person", "mascotOf"));
+    // pages are parts of a scan (deleted and moved with it)
+    c.references.push(serde_json::from_value(json!({"name": "t:Page.scan", "holder": {"type": "t:Page", "end": "scan", "min": 0, "max": 1}, "target": {"type": "t:Scan", "end": "pages", "min": 0, "max": null},
+        "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
+    // a scan filed into a team (part of it: linking moves the scan into the team's room)
+    c.references.push(serde_json::from_value(json!({"name": "t:Scan.team", "holder": {"type": "t:Scan", "end": "filedIn", "min": 0, "max": 1}, "target": {"type": "t:Team", "end": "scans", "min": 0, "max": null},
+        "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
     // a reference to any object, with a back end usable in `%me` terms
     c.references.push(rf("t:Watch.on", "base:Person", "watches", "*", "watchers"));
     c.modules.push(
@@ -2866,6 +2873,7 @@ fn wopi_on(base: &str) -> Office {
         mode: i3cm_api::wopi::ProofMode::Enforce,
         current: Some(proof_key(&cur)),
         old: Some(proof_key(&old)),
+        actions: vec![i3cm_api::wopi::Action { ext: "docx".into(), name: "edit".into(), urlsrc: "https://office.test/browser/x/cool.html?<ui=UI_LLCC&>".into() }],
     });
     Office { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_string(), key: cur }
 }
@@ -3156,6 +3164,7 @@ async fn wopi_proof_keys() {
         mode: i3cm_api::wopi::ProofMode::Log,
         current: Some(proof_key(&cur)),
         old: Some(proof_key(&old)),
+        actions: vec![i3cm_api::wopi::Action { ext: "docx".into(), name: "edit".into(), urlsrc: "https://office.test/browser/x/cool.html?<ui=UI_LLCC&>".into() }],
     });
     let bad = office.sign_with(&old, &t, "https://elsewhere", now);
     let r = get(Some((bad, now))).await.status().as_u16();
@@ -3163,5 +3172,75 @@ async fn wopi_proof_keys() {
     assert_eq!(r, 500, "log mode outside development tenants enforces");
     // without the public URL `enforce` does not start
     assert!(i3cm_api::wopi::check_mode(i3cm_api::wopi::ProofMode::Enforce, None).is_err());
+}
+
+/// Review of the WOPI layer: the office's lock covers the parts of the file, a part cannot be
+/// moved in by linking, the buffer stays while the lock runs and follows a relock, odd proof
+/// timestamps do not crash the server, the session names the office page, the account's name
+/// reaches the office.
+#[tokio::test]
+async fn wopi_lock_covers_parts_and_guards_the_buffer() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let mut o = Order::new();
+    o.create("p", None, json!({"t:Page": {"n": 1}}));
+    o.link("t:Page.scan", "p", doc);
+    o.create("r", None, json!({"base:Room": {"name": "elsewhere"}}));
+    let made = env.admin.order(&o).await.unwrap().created;
+    let (page, room) = (made["p"], made["r"]);
+    let mut o = Order::new();
+    o.create("s", Some(room), json!({"t:Scan": {"label": "elsewhere"}}));
+    o.content("s", b"w1", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Some("w.docx"));
+    o.create("team", None, json!({"t:Team": {"name": "filing"}}));
+    let made = env.admin.order(&o).await.unwrap().created;
+    let (away, team) = (made["s"], made["team"]);
+    let ta = token(&env.admin, away, "edit").await;
+    assert_eq!(office.post(away, &ta, "LOCK", "LA", &[]).await.status().as_u16(), 200);
+    let t = token(&env.admin, doc, "edit").await;
+    assert_eq!(office.post(doc, &t, "LOCK", "L", &[]).await.status().as_u16(), 200);
+    // a part of the locked file cannot be deleted on its own
+    let mut o = Order::new();
+    o.delete(page);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("lock.held"), "{e:?}");
+    // linking the locked file as a part of a whole in another room would move it: refused
+    let mut o = Order::new();
+    o.link("t:Scan.team", away, team);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("lock.held"), "{e:?}");
+    // the buffer: written under the lock, kept across UnlockAndRelock, not discarded while locked
+    assert_eq!(office.put(doc, &t, "L", b"draft", &[("X-COOL-WOPI-IsAutosave", "true")]).await.status().as_u16(), 200);
+    assert_eq!(office.post(doc, &t, "LOCK", "L2", &[("X-WOPI-OldLock", "L")]).await.status().as_u16(), 200);
+    let http = reqwest::Client::new();
+    let r = http.get(format!("{}/v1/objects/{doc}/wopi-buffer", env.admin.base_url())).bearer_auth(env.admin.token()).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.headers()["x-i3cm-buffer-locked"], "true", "the buffer follows the relocked lease");
+    let r = http.delete(format!("{}/v1/objects/{doc}/wopi-buffer", env.admin.base_url())).bearer_auth(env.admin.token()).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 409, "no discarding while the office holds the lock");
+    // an autosave with the replaced lock id is refused
+    assert_eq!(office.put(doc, &t, "L", b"late", &[("X-COOL-WOPI-IsAutosave", "true")]).await.status().as_u16(), 409);
+    // PutFile takes only X-WOPI-Override: PUT
+    let r = office.call(reqwest::Method::POST, doc, "/contents", &t, &[("X-WOPI-Override", "LOCK"), ("X-WOPI-Lock", "L2")], b"x".to_vec(), None).await;
+    assert_eq!(r.status().as_u16(), 400);
+    // a timestamp far out of range is refused, not a crash
+    let signed = format!("{PUBLIC}/wopi/files/{doc}?access_token={t}");
+    let sig = office.sign_with(&office.key, &t, &signed, i64::MIN);
+    let r = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], Some((sig, i64::MIN))).await;
+    assert_eq!(r.status().as_u16(), 500);
+    // CheckFileInfo names the user
+    let info: Value = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await.json().await.unwrap();
+    assert!(!info["UserFriendlyName"].as_str().unwrap_or("").is_empty(), "{info}");
+    // the session names the office page for the file
+    let (code, v) = session(&env.admin, doc, "edit").await;
+    assert_eq!(code, 200);
+    let url = v["actionUrl"].as_str().unwrap_or_default();
+    assert!(url.starts_with("https://office.test/browser/x/cool.html?WOPISrc=https%3A%2F%2F"), "{v}");
+    assert!(!url.contains('<'), "{url}");
+    let r: Value = http.get(format!("{}/v1/office", env.admin.base_url())).bearer_auth(env.admin.token()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["configured"], true, "{r}");
+    assert_eq!(r["origin"], "https://office.test");
+    assert!(r["extensions"]["docx"].as_array().unwrap().iter().any(|a| a == "edit"));
 }
 

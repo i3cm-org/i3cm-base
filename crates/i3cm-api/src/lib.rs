@@ -311,6 +311,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/ends/{end}", get(ends))
         .route("/v1/objects/{id}/content", get(get_content).put(put_content))
         .route("/v1/objects/{id}/wopi-session", post(wopi::open_session))
+        .route("/v1/office", get(wopi::office_info))
+        .route("/v1/objects/{id}/locks", get(object_locks))
         .route("/v1/objects/{id}/wopi-buffer", get(wopi::get_buffer).delete(wopi::drop_buffer))
         .route("/v1/objects/{id}/wopi-buffer/adopt", post(wopi::adopt_buffer))
         .route("/wopi/files/{id}", get(wopi::check_file_info).post(wopi::file_post))
@@ -961,6 +963,11 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
 const EVENT_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The locks the caller holds.
+async fn object_locks(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(json!({"locks": s.object_locks(&r.ctx, id).await?})))
+}
+
 async fn held_locks(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(json!({"locks": s.held_locks(&r.ctx).await?})))

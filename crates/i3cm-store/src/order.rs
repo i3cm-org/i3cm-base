@@ -507,6 +507,18 @@ impl Exec<'_> {
     async fn check_content_lease(&mut self, ids: &[Uuid]) -> Result<()> {
         let tenant = self.tenant();
         let mine = self.ctx.order.wopi.clone().unwrap_or_default();
+        // a save of the office presents its lease: it must still run (an unlock or a relock in
+        // between ends it, and the save is refused instead of writing past the lock)
+        if !mine.is_empty()
+            && self
+                .tx
+                .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id = ANY($3) AND scope='content' AND expires_at > now() LIMIT 1", &[&tenant, &mine, &ids])
+                .await
+                .map_err(db)?
+                .is_none()
+        {
+            return Err(BaseError::conflict("wopi.not_locked", "the office's lock ended before the save").hint("lock the file again (WOPI Lock) and save"));
+        }
         if let Some(r) = self
             .tx
             .query_opt(
@@ -960,6 +972,11 @@ impl Exec<'_> {
                 }
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
+                // dropping the type that carries the content is refused while an online office
+                // edits the file
+                if old_tables.difference(&new_tables).any(|t| self.store.model.type_def(t).is_some_and(|d| d.content.is_some())) {
+                    self.check_content_lease(&[id]).await?;
+                }
                 for t in cur.keys().filter(|t| !closure.contains(*t)) {
                     self.set_type_entry(id, t, cur[t], true).await?;
                 }
@@ -1089,6 +1106,10 @@ impl Exec<'_> {
                     self.ctx.rooms.parent.insert(a, Some(b));
                 }
                 if relocate {
+                    // moving the part (and its parts) into the whole's room is refused while an
+                    // online office holds one of them
+                    let all = self.with_parts(a).await?;
+                    self.check_content_lease(&all).await?;
                     self.relocate(a, room_b).await?;
                 }
                 self.links.push(rid);

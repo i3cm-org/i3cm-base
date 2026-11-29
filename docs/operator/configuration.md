@@ -36,7 +36,8 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_OPERATOR_TOKEN` | — (surface off) | secret of the operator surface over HTTP, at least 32 characters; a shorter one, or one without a modules directory, stops the start with a message |
 | — | `I3CM_ALLOW_DEVELOPMENT` | off | `true`, `1` or `yes` (any case): development tenants may be created, and module packages without a trusted signature are installed (with a warning); `false`, `0`, `no`, empty or unset: off; any other value stops every command |
 | — | `I3CM_PUBLIC_URL` | unset | address of the web interface (`https://erp.example.org`); invitation links start with it, and the online office signs its calls with it (required with `I3CM_WOPI_DISCOVERY` in `enforce`: without it the server does not start) |
-| — | `I3CM_WOPI_DISCOVERY` | unset (online office off) | discovery URL of the online office (`http://collabora:9980/hosting/discovery`); the server reads the office's proof keys from it at start and every hour (no redirects, at most 1 MiB, no document type declarations) |
+| — | `I3CM_WOPI_DISCOVERY` | unset (online office off) | discovery URL of the online office (`https://office.example.com/hosting/discovery`); the server reads the office's proof keys and pages from it at start (retrying from 5 s up to every 5 minutes until it answers), every 12 hours and early after a failed proof (keys rotate; at most once a minute); no redirects, at most 1 MiB, no document type declarations. With it, `I3CM_PUBLIC_URL` is required |
+| web | `I3CM_OFFICE_ORIGIN` | empty | origin of the online office (`https://office.example.com`): added to `frame-src` and `form-action` of the page's content security policy, so the office page may be framed and receive the session form. `i3cm-server offers` sets it |
 | — | `I3CM_WOPI_PROOF` | `enforce` | `enforce`: WOPI calls without a valid proof of the office are refused; `log`: in development tenants a bad proof is only logged (other tenants: as `enforce`) |
 | — | `I3CM_TRUSTED_PROXIES` | unset | addresses or CIDR ranges of proxies whose `X-Real-IP` names the client (redeem limit per address); unset: the peer address counts |
 | — | `I3CM_DEV_HTTP` | off | `true`, `1` or `yes`: plain-HTTP development instance, device cookies of development tenants go without `Secure` (warning at start); never on a production instance; other values as for `I3CM_ALLOW_DEVELOPMENT` |
@@ -77,3 +78,20 @@ shown.
 
 `I3CM_TEST_DATABASE_URL` runs the integration tests against an existing database instead of the embedded
 one; `I3CM_TEST_CATALOG` selects the catalog for them.
+
+## Online office (offers)
+
+`i3cm-server offers list` names what may be added. `i3cm-server offers enable collabora|onlyoffice
+--public-url <instance URL> --office-url <office origin> [--dir <directory of compose.ui.yaml>]`
+writes the overlay `offers/office/<name>.yaml` (with its proxy configuration) and the settings
+`offers/office.env`; `offers external <office origin>` does the same for an office run elsewhere. The
+command starts nothing; the operator runs
+`docker compose -f compose.ui.yaml -f offers/office/<name>.yaml --env-file offers/office.env up -d`.
+
+* The office (official image, unchanged) runs in its own network without a published port; the web
+  proxy serves it on its own port (`I3CM_OFFICE_PORT`, the port of the office URL), so the office has
+  its own origin.
+* The office calls the WOPI host at `I3CM_PUBLIC_URL`; the server reads the discovery through the
+  office URL, so the pages it names are the ones the browser reaches.
+* Tenants activate the module `office` to get "Open in office" next to files the office opens.
+* Behind TLS the outer proxy terminates it; the overlay then tells the office (`I3CM_OFFICE_TLS`).

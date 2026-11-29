@@ -2,6 +2,7 @@
 //! development, tests and load tests.
 
 pub mod install;
+pub mod offers;
 
 use anyhow::{Context, Result};
 use i3cm_core::Model;

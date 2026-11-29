@@ -1,0 +1,29 @@
+{
+ "format": 1,
+ "modules": [
+  {
+   "name": "office",
+   "requires": [
+    "base"
+   ],
+   "rooms": [],
+   "profiles": [],
+   "i18n": {
+    "de": "office-open-edit = Im Office öffnen\noffice-open-view = Im Office ansehen\noffice-not-configured = Auf dieser Instanz ist kein Online-Office eingerichtet.\n",
+    "en": "office-open-edit = Open in office\noffice-open-view = View in office\noffice-not-configured = No online office is set up on this instance.\n"
+   },
+   "aspects": [],
+   "operations": [],
+   "hooks": [],
+   "schedules": [],
+   "carriers": [],
+   "filters": [],
+   "mandatory": false,
+   "developmentOnly": false,
+   "ui": "office.js"
+  }
+ ],
+ "types": [],
+ "references": [],
+ "textTypes": []
+}

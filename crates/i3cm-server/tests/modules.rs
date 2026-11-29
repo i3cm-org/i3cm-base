@@ -627,8 +627,9 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         let store = Store::connect(&db_named("image_test"), model, 8).await.unwrap();
         let init = store.init_tenant(&format!("mand-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
-        // tasks and dms are active without activation; only the optional fibu example is not
-        assert_eq!(ctx.inactive.iter().cloned().collect::<Vec<_>>(), vec!["fibu".to_string()]);
+        // tasks and dms are active without activation; the optional fibu example and the bundled
+        // but optional office module are not
+        assert_eq!(ctx.inactive.iter().cloned().collect::<Vec<_>>(), vec!["fibu".to_string(), "office".to_string()]);
         // the code of tasks comes with the image (deploy/modules/tasks.wasm)
         let rt = i3cm_server::runtime(&store, &root().join("deploy/modules")).unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -2510,7 +2511,7 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
         let xml = format!(r#"<wopi-discovery><proof-key value="" modulus="{}" exponent="{}"/></wopi-discovery>"#, b64(&n), b64(&x));
         let (current, old) = i3cm_api::wopi::parse_discovery(&xml).unwrap();
         let public = "https://erp.example.test";
-        i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig { public_url: public.into(), mode: i3cm_api::wopi::ProofMode::Enforce, current, old });
+        i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig { public_url: public.into(), mode: i3cm_api::wopi::ProofMode::Enforce, current, old, actions: vec![] });
         let (code, v) = e.post("/v1/orders", json!({"ops": [
             {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "doc"}}},
             {"op": "content", "id": "d", "mediaType": "text/plain", "filename": "a.txt", "base64": "YQ=="}]})).await;

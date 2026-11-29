@@ -132,7 +132,10 @@ names the lock (`lock`), the objects and when it expires:
 `{"lock": "lk_…", "mode": "write", "objects": ["<id>"], "expires": "2026-11-29T10:00:00Z"}`. A lock by
 filter that finds nothing to lock creates no lock and answers `{"lock": null, "objects": [],
 "expires": null}`. `GET /v1/locks` lists the caller's locks that have not expired
-(`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts). Orders present the locks they hold with
+(`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts).
+`GET /v1/objects/{id}/locks` shows a reader of the object how it is locked, without lock ids:
+`{"locks": [{"mode", "scope", "holder", "mine", "expires"}]}` (`scope: "content"`: an online office
+edits the file; attributes stay writable). Orders present the locks they hold with
 `"locks": ["lk_…"]` (or the header `I3cm-Lock: lk_…`, on every writing request including files of
 aspects); `"release": true` (header `I3cm-Lock-Release: true`) releases, when the order commits,
 the objects of those locks that the order wrote; the other objects stay locked.
@@ -580,9 +583,14 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 `wopi.not_configured`.
 
 - `POST /v1/objects/{id}/wopi-session` with `{"mode": "view"}` or `{"mode": "edit"}` answers
-  `access_token`, `access_token_ttl` (milliseconds since 1970) and `wopiSrc`; the browser posts the
-  token to the office's editor URL (the module `office` does that). `view` needs the right to read the
-  content, `edit` the right to write it.
+  `access_token`, `access_token_ttl` (milliseconds since 1970), `wopiSrc` and `actionUrl`, the
+  office's page for the file (from the office's discovery by the file's extension; `null` when the
+  office does not open it; `edit` falls back to the office's `view` page for formats it only shows).
+  The browser posts the token to `actionUrl` into an iframe (the module `office` does that). `view`
+  needs the right to read the content, `edit` the right to write it.
+- `GET /v1/office` answers whether an office is set up, its origin and the extensions it opens per
+  action: `{"configured": true, "origin": "https://office.example.com", "extensions": {"docx":
+  ["edit", "view"], …}}` (`{"configured": false}` without one).
 - **The pass has no rights of its own.** Every WOPI call checks the current rights of the account the
   pass was issued to; a withdrawn right or a deactivated account counts at once. A pass for another
   file answers 401, an expired one 401 `wopi.session_expired`. A `view` pass refuses every writing
@@ -593,8 +601,10 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   and with `X-WOPI-Override` LOCK (with `X-WOPI-OldLock`: UnlockAndRelock, atomic), UNLOCK,
   REFRESH_LOCK, GET_LOCK. PutRelativeFile answers 501 (`UserCanNotWriteRelative`).
   `X-WOPI-ItemVersion` is the object's `_version`.
-- **Locks.** A WOPI lock is a lock (`GET /v1/locks`) with `scope: "content"`: while it runs, writing the
-  content through the API answers `lock.held`, and the object and its parts cannot be deleted or moved;
+- **Locks.** A WOPI lock is a lock (`GET /v1/locks`) with `scope: "content"` over the object and its
+  parts: while it runs, writing the content through the API answers `lock.held`, the object and its
+  parts cannot be deleted or moved (also not by linking them as a part elsewhere), and the type that
+  carries the content cannot be detached;
   attributes stay writable. Any edit pass of the same file with the matching lock id and the right to
   write may use, refresh or release it, whoever set it (co-editing). A lock of the API (`scope:
   "all"`) refuses WOPI locks and saves (409). Another lock id answers 409 with the current one in

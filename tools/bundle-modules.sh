@@ -1,6 +1,6 @@
 #!/bin/sh
 # Bundle the mandatory modules into the kernel image: for each "name repo ref [package]" line of
-# deploy/modules/SOURCES, export the repo at ref, take the module's part of the catalog, its UI
+# deploy/modules/SOURCES, export the repo at ref (ref "-": a module directory of this repository), take the module's part of the catalog, its UI
 # templates and sources into deploy/modules/, and its code as <name>.wasm when the module has
 # code (ops/):
 # - with a package (the module's release package <name>-<version>.tar.gz, a path), module.wasm
@@ -19,7 +19,8 @@ mods=""
 while read -r name repo ref pkg; do
   case "$name" in ''|'#'*) continue ;; esac
   mkdir -p "$work/$name"
-  git -C "$repo" archive "$ref" | tar -x -C "$work/$name"
+  # ref "-": a module kept in this repository (path relative to the root), taken as it is
+  if [ "$ref" = "-" ]; then cp -R "$repo/." "$work/$name"; else git -C "$repo" archive "$ref" | tar -x -C "$work/$name"; fi
   mods="$mods --module $work/$name"
 done < "$out/SOURCES"
 # shellcheck disable=SC2086
@@ -56,5 +57,6 @@ while read -r name repo ref pkg; do
     [ -n "$wasm" ] || { echo "bundle-modules: $name: building ops/ produced no component" >&2; exit 1; }
     cp "$wasm" "$out/$name.wasm"
   fi
-  echo "$name $(git -C "$repo" rev-parse --short "$ref")$( [ -f "$out/$name.wasm" ] && echo ' (with code)')"
+  if [ "$ref" = "-" ]; then rev=local; else rev=$(git -C "$repo" rev-parse --short "$ref"); fi
+  echo "$name $rev$( [ -f "$out/$name.wasm" ] && echo ' (with code)')"
 done < "$out/SOURCES"

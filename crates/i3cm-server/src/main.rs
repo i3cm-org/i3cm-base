@@ -24,6 +24,33 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum OffersCmd {
+    /// Name the offers
+    List,
+    /// Write the overlay of an offer (collabora, onlyoffice) and offers/office.env into --dir
+    Enable {
+        name: String,
+        /// External base URL of this instance (the office calls and signs it)
+        #[arg(long, env = "I3CM_PUBLIC_URL")]
+        public_url: String,
+        /// Origin of the office as the browser reaches it (e.g. https://office.example.com)
+        #[arg(long)]
+        office_url: String,
+        /// Directory of compose.ui.yaml
+        #[arg(long, default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+    /// An office run elsewhere: its origin (the discovery is <url>/hosting/discovery)
+    External {
+        office_url: String,
+        #[arg(long, env = "I3CM_PUBLIC_URL")]
+        public_url: String,
+        #[arg(long, default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Run the REST API
     Serve {
@@ -57,6 +84,12 @@ enum Cmd {
         /// Lifetime in hours (default 72, at most 720)
         #[arg(long)]
         ttl: Option<i64>,
+    },
+    /// What the operator may add (online office): writes Compose overlays and settings, starts
+    /// nothing
+    Offers {
+        #[command(subcommand)]
+        what: OffersCmd,
     },
     /// Move content still held in the database to the data directory (once, after upgrading)
     MigrateBlobs,
@@ -152,20 +185,37 @@ fn development_allowed() -> Result<bool> {
 
 use i3cm_server::install::flag;
 
-/// Read the office's proof keys now and every hour (keys rotate; the old key stays valid for a while).
+/// Read the office's discovery (proof keys, actions): at start until it answers (backoff 5 s to
+/// 5 minutes; the office often starts after the server), then every 12 hours, and early when a
+/// proof failed (keys rotate), at most once a minute.
 fn spawn_discovery(url: String, mode: i3cm_api::wopi::ProofMode, public_url: String) {
     tokio::spawn(async move {
+        let mut backoff = 5u64;
         loop {
-            match i3cm_api::wopi::fetch_discovery(&url).await {
-                Ok((current, old)) => {
-                    if current.is_none() {
+            let ok = match i3cm_api::wopi::fetch_discovery(&url).await {
+                Ok(d) => {
+                    if d.current.is_none() {
                         tracing::warn!(%url, "WOPI discovery without proof key: calls of the office are refused in `enforce`");
                     }
-                    i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig { public_url: public_url.clone(), mode, current, old });
+                    i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig { public_url: public_url.clone(), mode, current: d.current, old: d.old, actions: d.actions });
+                    true
                 }
-                Err(e) => tracing::warn!(error = %e, "WOPI discovery failed; trying again"),
+                Err(e) => {
+                    tracing::warn!(error = %e, retry_secs = backoff, "WOPI discovery failed; trying again");
+                    false
+                }
+            };
+            if ok {
+                backoff = 5;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(12 * 3600)) => {}
+                    _ = i3cm_api::wopi::REFRESH.notified() => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                backoff = (backoff * 3).min(300);
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
 }
@@ -348,6 +398,11 @@ async fn main() -> Result<()> {
             }
             println!("{}", issued.token);
         }
+        Cmd::Offers { what } => match what {
+            OffersCmd::List => i3cm_server::offers::list(),
+            OffersCmd::Enable { name, public_url, office_url, dir } => i3cm_server::offers::enable(&dir, &name, &public_url, &office_url)?,
+            OffersCmd::External { office_url, public_url, dir } => i3cm_server::offers::external(&dir, &office_url, &public_url)?,
+        },
         Cmd::Invite { tenant, login, ttl } => {
             let store = connect(&db()?, &catalog, 4).await?;
             let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;

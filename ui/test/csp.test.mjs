@@ -21,8 +21,24 @@ test("the import map is the only inline script and nginx allows exactly its hash
     // where code in the page may send data: only back to the same origin
     // the PDF preview shows a blob: URL in an iframe, which default-src 'self' alone would block
     for (const d of ["default-src 'self'", "connect-src 'self'", "frame-src 'self' blob:", "form-action 'self'"]) assert.ok(p.includes(d), `policy has ${d}`);
+    // the online office: its origin may be framed and receive the session form (both, or the
+    // office page stays empty: a frame without form-action blocks the POST)
+    for (const d of ["frame-src 'self' blob: ${I3CM_OFFICE_ORIGIN}", "form-action 'self' ${I3CM_OFFICE_ORIGIN}"]) assert.ok(p.includes(d), `policy has ${d}`);
   }
   assert.equal(JSON.parse(inline[0][2]).imports["@i3cm/ui"], "./lib/i3cm-ui.js");
+});
+
+test("the template becomes a valid policy with and without an office", () => {
+  const fill = (o) => conf.replaceAll("${I3CM_OFFICE_ORIGIN}", o);
+  for (const o of ["", "https://office.example.com"]) {
+    const p = [...fill(o).matchAll(/Content-Security-Policy "([^"]+)"/g)].map((m) => m[1]);
+    for (const x of p) {
+      assert.ok(!x.includes("${"), "no placeholder left");
+      if (o) for (const d of ["frame-src", "form-action"]) assert.match(x, new RegExp(`${d} [^;]*${o.replaceAll(".", "\\.")}`));
+    }
+  }
+  // nginx's own variables are not touched by the template (only I3CM_ names are replaced)
+  assert.ok(conf.includes("$remote_addr") && conf.includes("$host"));
 });
 
 test("no inline event handlers in the frame", () => {

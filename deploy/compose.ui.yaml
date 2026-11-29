@@ -29,7 +29,13 @@ services:
     image: nginx:1.27-alpine
     volumes:
       - ../ui:/usr/share/nginx/html:ro
-      - ./ui/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./ui/nginx.conf:/etc/nginx/templates/default.conf.template:ro
+    environment:
+      # origin of an online office for the content security policy (empty: none; see
+      # i3cm-server offers)
+      I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_ORIGIN:-}
+      # only this variable is replaced in the template (nginx variables stay)
+      NGINX_ENVSUBST_FILTER: ^I3CM_
     ports: ["${I3CM_UI_PORT:-8090}:80"]
     restart: unless-stopped
     depends_on:

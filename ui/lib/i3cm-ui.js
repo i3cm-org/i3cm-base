@@ -28,6 +28,19 @@ export function svg(tag, attrs = {}, ...kids) {
 export { ApiError } from "./api-error.js";
 
 /**
+ * Actions on files that module code offers (e.g. "Open in office"): the frame shows a button
+ * for each action whose `applies({ id, name, api })` is (or resolves to) true next to a file of an
+ * object, and calls
+ * `run({ id, name, api, show })`; `show(element)` puts an element into the file's preview area.
+ */
+export const fileActions = [];
+export function registerFileAction(action) {
+  if (!action || typeof action.label !== "string" || typeof action.applies !== "function" || typeof action.run !== "function")
+    throw new TypeError("registerFileAction({ label, applies, run })");
+  fileActions.push(action);
+}
+
+/**
  * A path of the API, or a TypeError. Only a path with one leading slash passes: no scheme, no
  * `//host`, no `/\host` and no tab or line break (URL parsing drops those and turns `/\t/host`
  * into `//host`), so a token sent along never reaches another host.

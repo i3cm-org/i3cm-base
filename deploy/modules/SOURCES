@@ -1,3 +1,4 @@
 # name  repository (local checkout)        ref     [release package]
 tasks   ../../i3cm-tasks/product           v0.2.0
 dms     ../../i3cm-dms/product             d487e1f
+office  modules/office                      -
