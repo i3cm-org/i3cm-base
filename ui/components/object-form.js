@@ -154,7 +154,12 @@ export class BaseObjectForm extends HTMLElement {
         list.push(...page);
         // the server leaves out what the caller may not read after paging: only an empty page ends the list
         if (page.length === 0) break;
-        if (offset + ENDS_PAGE >= ENDS_MAX) this.#truncated.add(f.key);
+        if (offset + ENDS_PAGE >= ENDS_MAX) {
+          // read as much as the form keeps: only a target beyond it means the list is cut
+          const beyond = await (await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=1&offset=${ENDS_MAX}`)).json();
+          if (gen !== this.#gen) return null;
+          if (beyond.length) this.#truncated.add(f.key);
+        }
       }
       for (const s of list) this.#names.set(s.id, s.displayName || s.id);
       out[f.key] = list.map((s) => ({ id: s.id, link: s.link }));
@@ -233,11 +238,15 @@ export class BaseObjectForm extends HTMLElement {
     if (o.errors) { this.#errors = o.errors; this.#note = null; this.render(); this.focusFirst(); return null; }
     if (!o.order.ops.length) { this.#note = { kind: "info", text: this.t("Nothing changed.") }; this.render(); return null; }
     const gen = this.#gen, mode = this.#mode, savedId = this.#id;
+    // the control that sent the order (Enter in a field, Save, Check): the disabled fieldsets take its focus
+    const active = globalThis.document?.activeElement;
+    const focusKey = active && this.contains?.(active) ? active.getAttribute?.("data-focus") : null;
     this.#busy = true; this.#errors = { fields: {}, general: [] }; this.#note = null; this.render();
     try { return await this.#sendIn(dry, o, gen, mode, savedId); }
     finally {
       if (gen === this.#gen && this.#busy) { this.#busy = false; this.render(); }
       if (gen === this.#gen && Object.keys(this.#errors.fields).length) this.focusFirst();
+      else if (gen === this.#gen && this.isConnected) (this.querySelector?.(`[data-focus="${CSS.escape(focusKey ?? "save")}"]`) ?? this.querySelector?.('[data-focus="save"]'))?.focus?.();
     }
   }
 

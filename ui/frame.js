@@ -352,7 +352,8 @@ class BaseAction extends HTMLElement {
       // an answer that is not JSON is shown as text
       const text = await r.text().catch(() => "");
       let result = null;
-      if (text.trim()) { try { result = JSON.parse(text); } catch { result = text; } }
+      // a success without a body counts as an empty answer ("Done.")
+      if (text.trim()) { try { result = JSON.parse(text); } catch { result = text; } } else result = {};
       this.msg.textContent = "";
       this.result = result;
       this.dispatchEvent(new CustomEvent("done", { detail: result, bubbles: true }));
