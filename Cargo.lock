@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-api"
-version = "0.10.0-b"
+version = "0.10.0-c"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1520,6 +1520,9 @@ dependencies = [
  "i3cm-store",
  "i3cm-tools",
  "i3cm-wasm",
+ "quick-xml",
+ "reqwest",
+ "ring",
  "rust_xlsxwriter",
  "serde",
  "serde_json",
@@ -1532,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-cli"
-version = "0.10.0-b"
+version = "0.10.0-c"
 dependencies = [
  "base64 0.22.1",
  "fuser",
@@ -1552,7 +1555,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-client"
-version = "0.10.0-b"
+version = "0.10.0-c"
 dependencies = [
  "base64 0.22.1",
  "i3cm-sdk",
@@ -1565,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-core"
-version = "0.10.0-b"
+version = "0.10.0-c"
 dependencies = [
  "chrono",
  "fluent-bundle",
@@ -1580,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-loadtest"
-version = "0.10.0-b"
+version = "0.10.0-c"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1596,14 +1599,14 @@ dependencies = [
 
 [[package]]
 name = "i3cm-sdk"
-version = "0.10.0-b"
+version = "0.10.0-c"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "i3cm-server"
-version = "0.10.0-b"
+version = "0.10.0-c"
 dependencies = [
  "anyhow",
  "axum",
@@ -1622,6 +1625,7 @@ dependencies = [
  "i3cm-wasm",
  "postgresql_embedded",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -1635,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-store"
-version = "0.10.0-b"
+version = "0.10.0-c"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1660,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-tools"
-version = "0.10.0-b"
+version = "0.10.0-c"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1673,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-wasm"
-version = "0.10.0-b"
+version = "0.10.0-c"
 dependencies = [
  "chrono",
  "i3cm-core",
@@ -2543,6 +2547,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.38.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b66c2058c55a409d601666cffe35f04333cf1013010882cec174a7467cd4e21c"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

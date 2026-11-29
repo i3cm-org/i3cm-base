@@ -38,6 +38,10 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
 | objects per lock request (`MAX_LOCK_OBJECTS`) | 100 (parts not counted) | | `lock.objects` |
 | locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 | protects from forgotten locks | `lock.too_many` |
+| WOPI session pass (`PASS_TTL_SECS`) | 10 hours | WOPI practice | 401 `wopi.session_expired` |
+| file an online office saves, and its autosave buffer (`MAX_FILE_BYTES`) | 256 MiB; one buffer per object, kept 7 days after its lock ended | storage | 413 `wopi.file_too_large` |
+| WOPI lock id (`MAX_LOCK_ID`) | 1024 visible ASCII characters | WOPI `SupportsExtendedLockLength` | `wopi.bad_lock` |
+| WOPI lock (`LOCK_TTL_SECS`) | 30 minutes, refreshed by the office | WOPI | — |
 | event streams per tenant, Server-Sent Events and waiting long polls (`MAX_EVENT_STREAMS`) | 50 | connections of the server | 409 `events.too_many` |
 | wait of a long poll for events (`MAX_EVENT_WAIT`) | 60 s | proxies cut idle connections | `events.wait_too_long` |
 | events kept (`EVENT_RETENTION`) | 24 hours | a subscriber that was away longer reads the filter again | `events.gone` |
@@ -567,6 +571,44 @@ administrator (no drone) would hold a valid token or device: not revoked, not ex
 days. An expired token or one of a deactivated account does not count, nor one of an account that is
 no person or cannot grant rights on all types at the root room. Setting up the first administrator, or
 one who lost every device, is always possible from the command line (`i3cm-server invite`).
+
+## Online office (WOPI)
+
+An online office (Collabora Online, ONLYOFFICE, …) edits the content of an object over WOPI. The
+operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
+([configuration](../operator/configuration.md)); otherwise the calls below answer 409
+`wopi.not_configured`.
+
+- `POST /v1/objects/{id}/wopi-session` with `{"mode": "view"}` or `{"mode": "edit"}` answers
+  `access_token`, `access_token_ttl` (milliseconds since 1970) and `wopiSrc`; the browser posts the
+  token to the office's editor URL (the module `office` does that). `view` needs the right to read the
+  content, `edit` the right to write it.
+- **The pass has no rights of its own.** Every WOPI call checks the current rights of the account the
+  pass was issued to; a withdrawn right or a deactivated account counts at once. A pass for another
+  file answers 401, an expired one 401 `wopi.session_expired`. A `view` pass refuses every writing
+  call (Lock, Unlock, RefreshLock, UnlockAndRelock, PutFile), also for someone who may write. The
+  token is stored as a hash only and never logged (the shipped nginx configuration logs `/wopi/`
+  without its query).
+- `/wopi/files/{id}`: CheckFileInfo (`GET`), GetFile (`GET …/contents`), PutFile (`POST …/contents`),
+  and with `X-WOPI-Override` LOCK (with `X-WOPI-OldLock`: UnlockAndRelock, atomic), UNLOCK,
+  REFRESH_LOCK, GET_LOCK. PutRelativeFile answers 501 (`UserCanNotWriteRelative`).
+  `X-WOPI-ItemVersion` is the object's `_version`.
+- **Locks.** A WOPI lock is a lock (`GET /v1/locks`) with `scope: "content"`: while it runs, writing the
+  content through the API answers `lock.held`, and the object and its parts cannot be deleted or moved;
+  attributes stay writable. Any edit pass of the same file with the matching lock id and the right to
+  write may use, refresh or release it, whoever set it (co-editing). A lock of the API (`scope:
+  "all"`) refuses WOPI locks and saves (409). Another lock id answers 409 with the current one in
+  `X-WOPI-Lock`; PutFile on an unlocked file that is not empty answers 409 with an empty `X-WOPI-Lock`.
+- **Versions.** A save writes one version through an order (content hooks of module code run);
+  unchanged bytes write none. An autosave (`X-COOL-WOPI-IsAutosave: true` without `IsExitSave`)
+  writes no version: it replaces the object's autosave buffer. A regular save drops the buffer. When a
+  lock ends without a save, `GET /v1/objects/{id}/wopi-buffer` (right to write) returns the buffer
+  for 7 days, `POST …/wopi-buffer/adopt` makes it the new version, `DELETE` discards it.
+- **Conflicts.** A PutFile whose `X-COOL-WOPI-Timestamp` (or `X-LOOL-WOPI-Timestamp`) differs from the
+  `LastModifiedTime` of the stored content answers 409 with `{"COOLStatusCode": 1010}`.
+- **Proof keys.** Every call must carry the office's proof (`X-WOPI-Proof`, `X-WOPI-ProofOld`,
+  `X-WOPI-TimeStamp`, at most 20 minutes old), checked against `I3CM_PUBLIC_URL`, with the current and
+  the previous key of the discovery. A call without a valid proof answers 500 and is logged.
 
 ## Modules
 

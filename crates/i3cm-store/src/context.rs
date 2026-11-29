@@ -66,6 +66,9 @@ pub struct OrderCtx {
     pub idem: Option<String>,
     /// Who presented the locks (a carrier's handle writes with the locks of the order's caller).
     pub holder: Option<Uuid>,
+    /// The WOPI lock (lease id) a save of an online office presents: content writes and the
+    /// object's lock with `scope = content` let it through.
+    pub wopi: Option<String>,
 }
 
 impl Ctx {

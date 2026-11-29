@@ -955,7 +955,7 @@ impl Store {
         Ok(out)
     }
 
-    async fn type_with<'a, C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pick: impl Fn(&str) -> bool) -> Result<(String, Vec<Uuid>, i64)> {
+    pub(crate) async fn type_with<'a, C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pick: impl Fn(&str) -> bool) -> Result<(String, Vec<Uuid>, i64)> {
         let (room, deleted) = state_of(c, ctx.tenant, id, None).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
         if deleted.is_some() {
             return Err(BaseError::not_found("object.not_found", "object not found"));
@@ -968,7 +968,7 @@ impl Store {
 
     /// The object exists and the caller may write its type part picked by `pick`; else the
     /// answer a caller without rights gets.
-    async fn may_write_part<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pick: impl Fn(&str) -> bool) -> Result<()> {
+    pub(crate) async fn may_write_part<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pick: impl Fn(&str) -> bool) -> Result<()> {
         let (t, path, _) = self.type_with(c, ctx, id, pick).await?;
         if !self.may_obj(c, ctx, Art::Write, &t, &path, id).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("type", t));

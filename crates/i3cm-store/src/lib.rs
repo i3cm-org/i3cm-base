@@ -24,6 +24,7 @@ pub mod sql;
 pub mod tenant;
 pub mod uploads;
 pub mod write;
+pub mod wopi;
 
 use i3cm_core::i18n::I18n;
 use i3cm_core::{BaseError, Model, Result};

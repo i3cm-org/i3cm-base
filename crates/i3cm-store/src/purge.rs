@@ -212,7 +212,7 @@ impl Store {
         let uploads: Vec<String> =
             tx.query("SELECT id FROM upload WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         tx.execute("DELETE FROM upload_part WHERE upload_id = ANY($1)", &[&uploads]).await.map_err(db)?;
-        for (t, col) in [("lease", "holder"), ("upload", "account"), ("drone_error", "account"), ("idempotency", "account")] {
+        for (t, col) in [("lease", "holder"), ("upload", "account"), ("drone_error", "account"), ("idempotency", "account"), ("wopi_session", "account"), ("wopi_buffer", "account")] {
             let n = tx.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1 AND {col} = ANY($2)"), &[&tenant, &ids]).await.map_err(db)?;
             if n > 0 {
                 *counts.entry(t.to_string()).or_insert(0) += n;
@@ -296,6 +296,11 @@ impl Store {
                 keep.insert(h);
             }
         }
+        // autosave buffers of online offices keep their bytes while they live
+        for r in tx.query(&format!("SELECT DISTINCT sha256 FROM wopi_buffer b WHERE {}", crate::wopi::live_buffer("b")), &[]).await.map_err(db)? {
+            keep.insert(r.get(0));
+        }
+        tx.execute(&format!("DELETE FROM wopi_buffer b WHERE NOT {}", crate::wopi::live_buffer("b")), &[]).await.map_err(db)?;
         for r in tx.query("SELECT DISTINCT sha256 FROM upload WHERE sha256 IS NOT NULL AND state IN ('complete','completing','consumed')", &[]).await.map_err(db)? {
             keep.insert(r.get(0));
         }

@@ -1,0 +1,443 @@
+//! WOPI (Web Application Open Platform Interface): an online office edits the content of an
+//! object through a session pass. The pass has no rights of its own: every call checks the
+//! current rights of the account it was issued to. A WOPI lock is a lease with `scope =
+//! content` and the office's lock id; any edit pass of the same object with the matching lock id
+//! and the current right to write may use it (co-editing). A regular save writes one version
+//! through an order (content hooks run); an autosave goes to one buffer per object.
+
+use crate::{db, Ctx, Op, Order, Store};
+use i3cm_core::catalog::Art;
+use i3cm_core::{BaseError, Result};
+use sha2::Digest;
+use uuid::Uuid;
+
+/// Validity of a session pass.
+pub const PASS_TTL_SECS: i64 = 10 * 3600;
+/// Validity of a WOPI lock (WOPI: 30 minutes, refreshed by the office).
+pub const LOCK_TTL_SECS: f64 = 30.0 * 60.0;
+/// Largest file an office may save (also the autosave buffer).
+pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Longest lock id (WOPI with `SupportsExtendedLockLength`).
+pub const MAX_LOCK_ID: usize = 1024;
+/// How long an autosave buffer stays after its lock ended.
+pub const BUFFER_DAYS: f64 = 7.0;
+
+/// A session pass as resolved from its token.
+#[derive(Debug, Clone)]
+pub struct Pass {
+    pub tenant: Uuid,
+    pub account: Uuid,
+    pub object: Uuid,
+    /// `view` or `edit`.
+    pub mode: String,
+}
+
+/// What a lock call found.
+#[derive(Debug)]
+pub enum LockResult {
+    /// Done; the current lock id afterwards (empty when unlocked).
+    Ok,
+    /// The file is locked with another id (empty: locked by a lock of the API, or not locked at
+    /// all where a lock was required).
+    Conflict(String),
+}
+
+/// What a save found.
+#[derive(Debug)]
+pub enum PutResult {
+    /// Saved (or nothing changed); the version of the object afterwards.
+    Saved(i64),
+    Conflict(String),
+}
+
+/// Information for CheckFileInfo.
+#[derive(Debug)]
+pub struct FileInfo {
+    pub name: String,
+    pub size: u64,
+    pub version: i64,
+    pub owner: Option<Uuid>,
+    pub may_write: bool,
+    /// UTC time of the current content (ISO 8601), compared with the office's timestamp.
+    pub modified: String,
+}
+
+/// The autosave buffer of an object.
+#[derive(Debug)]
+pub struct Buffer {
+    pub sha256: String,
+    pub size: u64,
+    pub media_type: String,
+    pub updated: String,
+    /// Whether the WOPI lock it belongs to still runs.
+    pub locked: bool,
+}
+
+pub fn token_hash(t: &str) -> String {
+    hex::encode(sha2::Sha256::digest(t.as_bytes()))
+}
+
+/// A lock id: visible ASCII (and space), at most [`MAX_LOCK_ID`] characters.
+pub fn check_lock_id(l: &str) -> Result<()> {
+    if l.is_empty() || l.len() > MAX_LOCK_ID || !l.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return Err(BaseError::invalid("wopi.bad_lock", "a WOPI lock id is 1 to 1024 visible ASCII characters").with("max", MAX_LOCK_ID.to_string()));
+    }
+    Ok(())
+}
+
+const UTC_US: &str = "to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')";
+
+fn has_content(s: &Store) -> impl Fn(&str) -> bool + '_ {
+    move |t: &str| s.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false)
+}
+
+impl Store {
+    /// Open a session pass for an object: `view` needs the right to read its content, `edit`
+    /// the right to write it. Answers the token and its end (milliseconds since 1970, WOPI's
+    /// `access_token_ttl`).
+    pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str) -> Result<(String, i64)> {
+        if mode != "view" && mode != "edit" {
+            return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`").hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
+        }
+        let c = self.client().await?;
+        let (t, path, _) = self.type_with(&**c, ctx, id, has_content(self)).await?;
+        let art = if mode == "edit" { Art::Write } else { Art::Read };
+        if !self.may_obj(&**c, ctx, art, &t, &path, id).await? {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+        }
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).map_err(|e| BaseError::internal(format!("random: {e}")))?;
+        let token = hex::encode(raw);
+        let row = c
+            .query_one(
+                "INSERT INTO wopi_session (tenant_id, hash, account, object_id, mode, expires_at) VALUES ($1,$2,$3,$4,$5, now() + make_interval(secs => $6)) \
+                 RETURNING (extract(epoch FROM expires_at) * 1000)::bigint",
+                &[&ctx.tenant, &token_hash(&token), &ctx.me(), &id, &mode, &(PASS_TTL_SECS as f64)],
+            )
+            .await
+            .map_err(db)?;
+        // passes long expired are of no use to anybody
+        let _ = c.execute("DELETE FROM wopi_session WHERE expires_at < now() - interval '1 day'", &[]).await;
+        Ok((token, row.get(0)))
+    }
+
+    /// Resolve a session pass for object `id`: unknown, or for another object → unauthenticated
+    /// (WOPI: 401); expired → `wopi.session_expired` (401).
+    pub async fn wopi_pass(&self, token: &str, id: Uuid) -> Result<(Pass, Ctx)> {
+        let c = self.client().await?;
+        let unknown = || BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.bad_token", "unknown WOPI access token or a token for another file");
+        let r = c
+            .query_opt("SELECT tenant_id, account, object_id, mode, expires_at > now() FROM wopi_session WHERE hash=$1", &[&token_hash(token)])
+            .await
+            .map_err(db)?
+            .ok_or_else(unknown)?;
+        let pass = Pass { tenant: r.get(0), account: r.get(1), object: r.get(2), mode: r.get(3) };
+        if pass.object != id {
+            return Err(unknown());
+        }
+        if !r.get::<_, bool>(4) {
+            return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.session_expired", "the WOPI session has expired").hint("open the document again (POST /v1/objects/{id}/wopi-session)"));
+        }
+        // the account as it is now: deactivated accounts and withdrawn rights count at once
+        if !self.account_active(&**c, pass.tenant, pass.account).await? {
+            return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "auth.account_inactive", "the account is deactivated"));
+        }
+        let ctx = self.ctx_on(&**c, pass.tenant, pass.account).await?;
+        Ok((pass, ctx))
+    }
+
+    async fn may_content<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art) -> Result<bool> {
+        let (t, path, _) = self.type_with(c, ctx, id, has_content(self)).await?;
+        self.may_obj(c, ctx, art, &t, &path, id).await
+    }
+
+    /// CheckFileInfo: needs the right to read the content now.
+    pub async fn wopi_info(&self, ctx: &Ctx, pass: &Pass) -> Result<FileInfo> {
+        let c = self.client().await?;
+        let id = pass.object;
+        if !self.may_content(&**c, ctx, id, Art::Read).await? {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+        }
+        let may_write = pass.mode == "edit" && self.may_content(&**c, ctx, id, Art::Write).await?;
+        let o = c.query_one("SELECT created_by, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
+        let r = c
+            .query_opt(
+                &format!(
+                    "SELECT c.filename, c.size, (SELECT {UTC_US} FROM txn t WHERE t.tenant_id=c.tenant_id AND t.id=c.valid_from) FROM content c \
+                     WHERE c.tenant_id=$1 AND c.object_id=$2 AND c.valid_to IS NULL"
+                ),
+                &[&ctx.tenant, &id],
+            )
+            .await
+            .map_err(db)?;
+        let (name, size, modified) = match r {
+            Some(r) => (r.get::<_, Option<String>>(0).unwrap_or_else(|| id.to_string()), r.get::<_, i64>(1) as u64, r.get::<_, Option<String>>(2).unwrap_or_default()),
+            None => (id.to_string(), 0, String::new()),
+        };
+        Ok(FileInfo { name, size, version: o.get(1), owner: o.get(0), may_write, modified })
+    }
+
+    /// The running WOPI lock of an object: (lease id, lock id).
+    async fn wopi_lease_of<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Option<(String, String)>> {
+        Ok(c
+            .query_opt("SELECT id, coalesce(wopi_lock_id,'') FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope='content' AND expires_at > now() LIMIT 1", &[&tenant, &id])
+            .await
+            .map_err(db)?
+            .map(|r| (r.get(0), r.get(1))))
+    }
+
+    /// Calls that change locks or content: an edit pass and the right to write now.
+    async fn wopi_may_write<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, pass: &Pass) -> Result<()> {
+        if pass.mode != "edit" {
+            return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.view_only", "the WOPI session was opened for viewing").hint("open the document for editing (mode `edit`)"));
+        }
+        if !self.may_content(c, ctx, pass.object, Art::Write).await? {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write"));
+        }
+        Ok(())
+    }
+
+    /// GetLock: the current lock id ("" when not locked by WOPI).
+    pub async fn wopi_get_lock(&self, ctx: &Ctx, pass: &Pass) -> Result<String> {
+        let c = self.client().await?;
+        if !self.may_content(&**c, ctx, pass.object, Art::Read).await? {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+        }
+        Ok(self.wopi_lease_of(&**c, ctx.tenant, pass.object).await?.map(|(_, l)| l).unwrap_or_default())
+    }
+
+    /// Lock (with `old`: UnlockAndRelock), atomically under the object's row lock.
+    pub async fn wopi_lock(&self, ctx: &Ctx, pass: &Pass, lock: &str, old: Option<&str>) -> Result<LockResult> {
+        check_lock_id(lock)?;
+        if let Some(o) = old {
+            check_lock_id(o)?;
+        }
+        let mut c = self.client().await?;
+        self.wopi_may_write(&**c, ctx, pass).await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let id = pass.object;
+        // the object row serializes all lock calls on it (lock order: objects, then leases)
+        tx.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
+        // a lock of the API on the object (scope `all`) refuses WOPI
+        if tx
+            .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope='all' AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id])
+            .await
+            .map_err(db)?
+            .is_some()
+        {
+            return Ok(LockResult::Conflict(String::new()));
+        }
+        let cur = self.wopi_lease_of(&*tx, ctx.tenant, id).await?;
+        let res = match (cur, old) {
+            // Lock on an unlocked file
+            (None, None) => {
+                let lid = format!("wopi-{}", Uuid::new_v4());
+                tx.execute(
+                    "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, scope, wopi_lock_id) VALUES ($1,$2,$3,'write',$4, now() + make_interval(secs => $5),'content',$6)",
+                    &[&ctx.tenant, &lid, &id, &ctx.me(), &LOCK_TTL_SECS, &lock],
+                )
+                .await
+                .map_err(db)?;
+                // a buffer of an earlier, ended lock stays for retrieval; the new lock starts clean
+                LockResult::Ok
+            }
+            (None, Some(_)) => LockResult::Conflict(String::new()),
+            // Lock again with the same id: refresh
+            (Some((lid, cur)), None) if cur == lock => {
+                tx.execute("UPDATE lease SET expires_at = now() + make_interval(secs => $3) WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lid, &LOCK_TTL_SECS]).await.map_err(db)?;
+                LockResult::Ok
+            }
+            (Some((lid, cur)), Some(o)) if cur == o => {
+                tx.execute(
+                    "UPDATE lease SET wopi_lock_id=$3, expires_at = now() + make_interval(secs => $4) WHERE tenant_id=$1 AND id=$2",
+                    &[&ctx.tenant, &lid, &lock, &LOCK_TTL_SECS],
+                )
+                .await
+                .map_err(db)?;
+                LockResult::Ok
+            }
+            (Some((_, cur)), _) => LockResult::Conflict(cur),
+        };
+        tx.commit().await.map_err(db)?;
+        Ok(res)
+    }
+
+    /// Unlock or RefreshLock with the current lock id.
+    pub async fn wopi_unlock(&self, ctx: &Ctx, pass: &Pass, lock: &str, refresh: bool) -> Result<LockResult> {
+        check_lock_id(lock)?;
+        let mut c = self.client().await?;
+        self.wopi_may_write(&**c, ctx, pass).await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let id = pass.object;
+        tx.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
+        let res = match self.wopi_lease_of(&*tx, ctx.tenant, id).await? {
+            Some((lid, cur)) if cur == lock => {
+                if refresh {
+                    tx.execute("UPDATE lease SET expires_at = now() + make_interval(secs => $3) WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lid, &LOCK_TTL_SECS]).await.map_err(db)?;
+                } else {
+                    tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lid]).await.map_err(db)?;
+                }
+                LockResult::Ok
+            }
+            Some((_, cur)) => LockResult::Conflict(cur),
+            None => LockResult::Conflict(String::new()),
+        };
+        tx.commit().await.map_err(db)?;
+        Ok(res)
+    }
+
+    /// PutFile. A regular save (`autosave = false`) writes one version through an order with the
+    /// WOPI lock presented, so content hooks run; unchanged bytes write nothing. An autosave only
+    /// replaces the object's buffer. Without a WOPI lock only an empty file may be written.
+    pub async fn wopi_put(&self, ctx: &Ctx, pass: &Pass, lock: Option<&str>, data: &[u8], autosave: bool) -> Result<PutResult> {
+        if data.len() as u64 > MAX_FILE_BYTES {
+            return Err(file_too_large());
+        }
+        if let Some(l) = lock {
+            check_lock_id(l)?;
+        }
+        let id = pass.object;
+        let (lease, media, filename, cur_sha) = {
+            let c = self.client().await?;
+            self.wopi_may_write(&**c, ctx, pass).await?;
+            let cur = c
+                .query_opt("SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
+                .await
+                .map_err(db)?;
+            let lease = self.wopi_lease_of(&**c, ctx.tenant, id).await?;
+            match (&lease, lock) {
+                (Some((_, l)), Some(given)) if l == given => {}
+                (Some((_, l)), _) => return Ok(PutResult::Conflict(l.clone())),
+                // not locked: only an empty (or missing) file may be written
+                (None, _) if cur.as_ref().is_some_and(|r| r.get::<_, i64>(3) > 0) => return Ok(PutResult::Conflict(String::new())),
+                (None, _) => {}
+            }
+            let (media, filename, sha) = match &cur {
+                Some(r) => (r.get::<_, String>(1), r.get::<_, Option<String>>(2), Some(r.get::<_, String>(0))),
+                None => ("application/octet-stream".to_string(), None, None),
+            };
+            (lease.map(|(lid, _)| lid), media, filename, sha)
+        };
+        let sha = hex::encode(sha2::Sha256::digest(data));
+        if autosave {
+            let lid = lease.ok_or_else(|| BaseError::conflict("wopi.not_locked", "an autosave needs a WOPI lock"))?;
+            self.wopi_buffer_put(ctx, id, &lid, data, &media).await?;
+            return Ok(PutResult::Saved(self.object_version(ctx, id).await?));
+        }
+        if cur_sha.as_deref() != Some(sha.as_str()) {
+            let (sha, staged) = {
+                let c = self.client().await?;
+                self.stage_bytes(&**c, data).await?
+            };
+            let op = Op::SetContent { id: id.to_string(), sha256: sha, media_type: media.clone(), size: data.len() as i64, filename: filename.clone(), staged: staged.clone() };
+            let mut c = ctx.clone();
+            c.order.wopi = lease.clone();
+            let res = self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await;
+            if res.is_err()
+                && let (Some(st), Some(fs)) = (staged, self.files_opt())
+            {
+                fs.remove_staging(&st);
+            }
+            res?;
+        }
+        // a regular save makes the buffer obsolete
+        let c = self.client().await?;
+        c.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
+        Ok(PutResult::Saved(self.object_version(ctx, id).await?))
+    }
+
+    async fn object_version(&self, ctx: &Ctx, id: Uuid) -> Result<i64> {
+        let c = self.client().await?;
+        Ok(c.query_one("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.get(0))
+    }
+
+    async fn wopi_buffer_put(&self, ctx: &Ctx, id: Uuid, lease: &str, data: &[u8], media: &str) -> Result<()> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        // the blob collector waits for this transaction (and this one for a running collection)
+        tx.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
+        let (sha, staged) = self.stage_bytes(&*tx, data).await?;
+        tx.execute(
+            "INSERT INTO wopi_buffer (tenant_id, object_id, sha256, size, media_type, lease_id, account, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7, now()) \
+             ON CONFLICT (tenant_id, object_id) DO UPDATE SET sha256=EXCLUDED.sha256, size=EXCLUDED.size, media_type=EXCLUDED.media_type, lease_id=EXCLUDED.lease_id, account=EXCLUDED.account, updated_at=now()",
+            &[&ctx.tenant, &id, &sha, &(data.len() as i64), &media, &lease, &ctx.me()],
+        )
+        .await
+        .map_err(db)?;
+        match tx.commit().await.map_err(db) {
+            Ok(()) => {
+                if let Some(st) = staged {
+                    self.promote_uploads(&[(st, sha)]);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let (Some(st), Some(fs)) = (staged, self.files_opt()) {
+                    fs.remove_staging(&st);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The autosave buffer of an object (right to write the content). Buffers of locks that
+    /// ended more than [`BUFFER_DAYS`] ago are gone.
+    pub async fn wopi_buffer(&self, ctx: &Ctx, id: Uuid) -> Result<(Buffer, crate::uploads::ContentBody)> {
+        let c = self.client().await?;
+        self.may_write_part(&**c, ctx, id, has_content(self)).await?;
+        let r = c
+            .query_opt(
+                &format!(
+                    "SELECT b.sha256, b.size, b.media_type, to_char(b.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+                     EXISTS (SELECT 1 FROM lease l WHERE l.tenant_id=b.tenant_id AND l.id=b.lease_id AND l.expires_at > now()) \
+                     FROM wopi_buffer b WHERE b.tenant_id=$1 AND b.object_id=$2 AND {}",
+                    live_buffer("b")
+                ),
+                &[&ctx.tenant, &id],
+            )
+            .await
+            .map_err(db)?
+            .ok_or_else(|| BaseError::not_found("wopi.no_buffer", "the object has no autosave buffer"))?;
+        let b = Buffer { sha256: r.get(0), size: r.get::<_, i64>(1) as u64, media_type: r.get(2), updated: r.get(3), locked: r.get(4) };
+        let body = self.body_of(&**c, &b.sha256, b.size).await?;
+        Ok((b, body))
+    }
+
+    /// Take the buffer as the new version (an order: rights, locks and hooks as for any save).
+    pub async fn wopi_adopt_buffer(&self, ctx: &Ctx, id: Uuid) -> Result<i64> {
+        let (b, _) = self.wopi_buffer(ctx, id).await?;
+        let filename: Option<String> = {
+            let c = self.client().await?;
+            c.query_opt("SELECT filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id]).await.map_err(db)?.and_then(|r| r.get(0))
+        };
+        let op = Op::SetContent { id: id.to_string(), sha256: b.sha256, media_type: b.media_type, size: b.size as i64, filename, staged: None };
+        let mut c = ctx.clone();
+        let res = self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await?;
+        let cl = self.client().await?;
+        cl.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
+        Ok(res.txn)
+    }
+
+    /// Discard the buffer.
+    pub async fn wopi_drop_buffer(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
+        let c = self.client().await?;
+        self.may_write_part(&**c, ctx, id, has_content(self)).await?;
+        let n = c.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
+        if n == 0 {
+            return Err(BaseError::not_found("wopi.no_buffer", "the object has no autosave buffer"));
+        }
+        Ok(())
+    }
+}
+
+/// A buffer is live while its lock runs and for [`BUFFER_DAYS`] after its last write.
+pub(crate) fn live_buffer(b: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM lease l WHERE l.tenant_id={b}.tenant_id AND l.id={b}.lease_id AND l.expires_at > now()) OR {b}.updated_at > now() - make_interval(days => {}))",
+        BUFFER_DAYS as i64
+    )
+}
+
+pub fn file_too_large() -> BaseError {
+    BaseError::invalid("wopi.file_too_large", "the file is larger than an office may save").with("max", MAX_FILE_BYTES.to_string())
+}

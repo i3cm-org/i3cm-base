@@ -224,6 +224,17 @@ pub const HINTS: &[(&str, &str)] = &[
     ("value.not_unique", "choose a value no other object has"),
     ("value.required", "fill the required attribute"),
     ("version.changed", "read the current state (in this answer), merge your change and send it again"),
+    ("wopi.bad_lock", "send a WOPI lock id of 1 to 1024 visible ASCII characters"),
+    ("wopi.bad_mode", "open the session with mode `view` or `edit`"),
+    ("wopi.bad_override", "send X-WOPI-Override LOCK, UNLOCK, REFRESH_LOCK, GET_LOCK or PUT"),
+    ("wopi.bad_proof", "the office's proof keys do not match: the operator checks I3CM_PUBLIC_URL and I3CM_WOPI_DISCOVERY"),
+    ("wopi.bad_token", "open the document again; a session belongs to one file"),
+    ("wopi.file_too_large", "save the file in a smaller form; the office may save up to the documented limit"),
+    ("wopi.no_buffer", "nothing to recover: the office saved regularly or the buffer is older than seven days"),
+    ("wopi.not_configured", "the operator sets I3CM_WOPI_DISCOVERY and I3CM_PUBLIC_URL"),
+    ("wopi.not_locked", "lock the file before saving it automatically"),
+    ("wopi.session_expired", "open the document again"),
+    ("wopi.view_only", "open the document for editing (mode `edit`)"),
     ("write.unchanged", "nothing to write: the values are already set"),
 ];
 

@@ -152,6 +152,24 @@ fn development_allowed() -> Result<bool> {
 
 use i3cm_server::install::flag;
 
+/// Read the office's proof keys now and every hour (keys rotate; the old key stays valid for a while).
+fn spawn_discovery(url: String, mode: i3cm_api::wopi::ProofMode, public_url: String) {
+    tokio::spawn(async move {
+        loop {
+            match i3cm_api::wopi::fetch_discovery(&url).await {
+                Ok((current, old)) => {
+                    if current.is_none() {
+                        tracing::warn!(%url, "WOPI discovery without proof key: calls of the office are refused in `enforce`");
+                    }
+                    i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig { public_url: public_url.clone(), mode, current, old });
+                }
+                Err(e) => tracing::warn!(error = %e, "WOPI discovery failed; trying again"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // logs go to stderr so that command output on stdout stays machine-readable
@@ -172,6 +190,15 @@ async fn main() -> Result<()> {
             if i3cm_api::session::dev_http() {
                 tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
             }
+            // online office: with a discovery URL the WOPI host is on; proof keys in `enforce`
+            // need the external base URL, so a missing one stops the start
+            let wopi = match std::env::var("I3CM_WOPI_DISCOVERY").ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+                Some(url) => {
+                    let (mode, public) = i3cm_api::wopi::mode_from_env().map_err(|e| anyhow::anyhow!(e))?;
+                    Some((url, mode, public.unwrap_or_default()))
+                }
+                None => None,
+            };
             let operator_token = match std::env::var("I3CM_OPERATOR_TOKEN") {
                 Ok(t) if t.trim().chars().count() < 32 => anyhow::bail!(
                     "I3CM_OPERATOR_TOKEN has {} characters (without surrounding spaces), at least 32 are required; set a longer secret or unset the variable to run without the operator surface",
@@ -197,6 +224,9 @@ async fn main() -> Result<()> {
             })?;
             let store = with_data(connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), pool).await?, &data_dir)?;
             spawn_sweep(store.clone());
+            if let Some((url, mode, public_url)) = wopi {
+                spawn_discovery(url, mode, public_url);
+            }
             // bring tenants to the installed module versions (new profiles, rights, carriers)
             match store.sync_modules_all().await {
                 Ok(all) => {

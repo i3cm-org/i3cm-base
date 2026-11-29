@@ -2475,3 +2475,73 @@ fn commit_hooks_list_their_triggers_and_leave_hooks_get_the_old_references() {
         assert!(notes.contains(&format!("old {d} child gone parents 1")), "the leave hook saw the old reference: {notes:?}");
     });
 }
+
+/// Acceptance 43 (hooks): a regular save of the online office runs the content hooks of module
+/// code, an autosave does not.
+#[test]
+fn wopi_save_runs_content_hooks_autosave_does_not() {
+    rt().block_on(async {
+        use base64::Engine as _;
+        let e = Env::new().await;
+        e.activate().await;
+        let key = ring::signature::RsaKeyPair::from_der(include_bytes!("fixtures/wopi-test-key.der")).unwrap();
+        // modulus and exponent from the PKCS#1 key: let the kernel's discovery parser read them
+        // from a discovery document built here
+        let (n, x) = {
+            use ring::signature::KeyPair;
+            let der = key.public_key().as_ref().to_vec();
+            let mut at = if der[1] & 0x80 != 0 { 2 + (der[1] & 0x7f) as usize } else { 2 };
+            let mut int = || {
+                at += 1;
+                let mut len = der[at] as usize;
+                at += 1;
+                if len & 0x80 != 0 {
+                    let k = len & 0x7f;
+                    len = der[at..at + k].iter().fold(0, |a, b| (a << 8) | *b as usize);
+                    at += k;
+                }
+                let v: Vec<u8> = der[at..at + len].iter().copied().skip_while(|b| *b == 0).collect();
+                at += len;
+                v
+            };
+            (int(), int())
+        };
+        let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
+        let xml = format!(r#"<wopi-discovery><proof-key value="" modulus="{}" exponent="{}"/></wopi-discovery>"#, b64(&n), b64(&x));
+        let (current, old) = i3cm_api::wopi::parse_discovery(&xml).unwrap();
+        let public = "https://erp.example.test";
+        i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig { public_url: public.into(), mode: i3cm_api::wopi::ProofMode::Enforce, current, old });
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "doc"}}},
+            {"op": "content", "id": "d", "mediaType": "text/plain", "filename": "a.txt", "base64": "YQ=="}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let doc = v["created"]["d"].as_str().unwrap().to_string();
+        let count = |notes: &[String]| notes.iter().filter(|n| *n == &format!("content {doc}")).count();
+        let base = count(&e.notes().await);
+        let (code, v) = e.post(&format!("/v1/objects/{doc}/wopi-session"), json!({"mode": "edit"})).await;
+        assert_eq!(code, 200, "{v}");
+        let t = v["access_token"].as_str().unwrap().to_string();
+        let call = |ov: &str, body: &[u8], autosave: bool| {
+            let suffix = if ov == "PUT" { "/contents" } else { "" };
+            let url = format!("{}/wopi/files/{doc}{suffix}?access_token={t}", e.base);
+            let ticks = 621_355_968_000_000_000i64 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 * 10_000_000;
+            let msg = i3cm_api::wopi::proof_input(&t, &format!("{public}/wopi/files/{doc}{suffix}?access_token={t}"), ticks);
+            let mut sig = vec![0u8; key.public().modulus_len()];
+            key.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), &msg, &mut sig).unwrap();
+            e.http
+                .post(url)
+                .header("X-WOPI-Override", ov)
+                .header("X-WOPI-Lock", "L")
+                .header("X-WOPI-Proof", b64(&sig))
+                .header("X-WOPI-TimeStamp", ticks.to_string())
+                .header("X-COOL-WOPI-IsAutosave", if autosave { "true" } else { "false" })
+                .body(body.to_vec())
+                .send()
+        };
+        assert_eq!(call("LOCK", b"", false).await.unwrap().status().as_u16(), 200);
+        assert_eq!(call("PUT", b"draft", true).await.unwrap().status().as_u16(), 200);
+        assert_eq!(count(&e.notes().await), base, "an autosave runs no hook");
+        assert_eq!(call("PUT", b"saved", false).await.unwrap().status().as_u16(), 200);
+        assert_eq!(count(&e.notes().await), base + 1, "a save runs the content hook once");
+    });
+}

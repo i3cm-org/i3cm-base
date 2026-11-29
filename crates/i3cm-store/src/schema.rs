@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS object (tenant_id uuid NOT NULL, id uuid NOT NULL, cr
 ALTER TABLE object ADD COLUMN IF NOT EXISTS last_txn bigint;
 CREATE TABLE IF NOT EXISTS lease (tenant_id uuid NOT NULL, id text NOT NULL, object_id uuid NOT NULL, mode text NOT NULL, holder uuid NOT NULL, expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, id, object_id));
 CREATE INDEX IF NOT EXISTS lease_object ON lease (tenant_id, object_id);
+ALTER TABLE lease ADD COLUMN IF NOT EXISTS scope text NOT NULL DEFAULT 'all';
+ALTER TABLE lease ADD COLUMN IF NOT EXISTS wopi_lock_id text;
+CREATE TABLE IF NOT EXISTS wopi_session (tenant_id uuid NOT NULL, hash text PRIMARY KEY, account uuid NOT NULL, object_id uuid NOT NULL, mode text NOT NULL, expires_at timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS wopi_buffer (tenant_id uuid NOT NULL, object_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, media_type text NOT NULL, lease_id text NOT NULL, account uuid NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, object_id));
 CREATE TABLE IF NOT EXISTS lease_break (tenant_id uuid NOT NULL, lease text NOT NULL, broken_by uuid NOT NULL, holder uuid NOT NULL, at timestamptz NOT NULL DEFAULT now());
 CREATE SEQUENCE IF NOT EXISTS filter_event_seq;
 CREATE TABLE IF NOT EXISTS filter_event (seq bigint PRIMARY KEY DEFAULT nextval('filter_event_seq'), tenant_id uuid NOT NULL, filter text NOT NULL, object_id uuid NOT NULL, kind text NOT NULL, type_name text NOT NULL, room_id uuid, at timestamptz NOT NULL DEFAULT now());

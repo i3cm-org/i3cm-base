@@ -57,6 +57,9 @@ pub struct LockGrant {
 pub struct HeldLock {
     pub lock: String,
     pub mode: String,
+    /// `all` (a lock of the API) or `content` (an online office edits the file; attributes
+    /// stay writable).
+    pub scope: String,
     /// Every locked object, parts included.
     pub objects: Vec<Uuid>,
     pub expires: String,
@@ -319,12 +322,12 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                &format!("SELECT id, mode, array_agg(object_id ORDER BY object_id), min({UTC}) FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now() GROUP BY id, mode ORDER BY min(expires_at), id"),
+                &format!("SELECT id, mode, array_agg(object_id ORDER BY object_id), min({UTC}), scope FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now() GROUP BY id, mode, scope ORDER BY min(expires_at), id"),
                 &[&ctx.tenant, &ctx.me()],
             )
             .await
             .map_err(db)?;
-        Ok(rows.iter().map(|r| HeldLock { lock: r.get(0), mode: r.get(1), objects: r.get(2), expires: r.get(3) }).collect())
+        Ok(rows.iter().map(|r| HeldLock { lock: r.get(0), mode: r.get(1), scope: r.get(4), objects: r.get(2), expires: r.get(3) }).collect())
     }
 
     /// Set a lock the caller holds to expire `ttl` seconds from now (shorter or longer than

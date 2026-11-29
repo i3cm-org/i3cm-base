@@ -467,7 +467,7 @@ impl Exec<'_> {
             .tx
             .query_opt(
                 "SELECT id, object_id, holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), mode FROM lease \
-                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND NOT (id = ANY($3) AND holder = $4 AND mode = 'write') LIMIT 1",
+                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND NOT (id = ANY($3) AND holder = $4 AND mode = 'write') LIMIT 1",
                 &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me())],
             )
             .await
@@ -499,6 +499,35 @@ impl Exec<'_> {
         }
         self.tx.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &want, &self.txn]).await.map_err(db)?;
         self.locked.extend(want);
+        Ok(())
+    }
+
+    /// A lock with `scope = content` (an online office edits the file) refuses writing the
+    /// content and deleting or moving the object or its parts, unless the order presents it.
+    async fn check_content_lease(&mut self, ids: &[Uuid]) -> Result<()> {
+        let tenant = self.tenant();
+        let mine = self.ctx.order.wopi.clone().unwrap_or_default();
+        if let Some(r) = self
+            .tx
+            .query_opt(
+                "SELECT object_id, holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM lease \
+                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'content' AND id <> $3 LIMIT 1",
+                &[&tenant, &ids, &mine],
+            )
+            .await
+            .map_err(db)?
+        {
+            let oid: Uuid = r.get(0);
+            if !self.store.readable_on(self.tx, self.ctx, oid).await? {
+                return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+            }
+            return Err(BaseError::conflict("lock.held", "the file is being edited in an online office")
+                .with("id", oid.to_string())
+                .with("holder", r.get::<_, Uuid>(1).to_string())
+                .with("expires", r.get::<_, String>(2))
+                .with("scope", "content")
+                .hint("wait until the office session ends (its lock expires 30 minutes after the last activity), or ask the editor to close the document"));
+        }
         Ok(())
     }
 
@@ -735,6 +764,7 @@ impl Exec<'_> {
         let tenant = self.ctx.tenant;
         let id = self.resolve(id)?;
         self.lock(&[id]).await?;
+        self.check_content_lease(&[id]).await?;
         let (_, path) = self.live(id).await?;
         let set = types_of(self.tx, tenant, id, None).await?;
         let tables = self.m.table_types(&set.keys().cloned().collect());
@@ -946,6 +976,8 @@ impl Exec<'_> {
                 let id = self.resolve(id)?;
                 // the object, its parts and everything a reference of them ends at
                 self.lock_parts(&[id], true).await?;
+                let parts = self.with_parts(id).await?;
+                self.check_content_lease(&parts).await?;
                 let (_, path) = self.live(id).await?;
                 // delete on all types, or on each type the object carries (explicit ones; implied
                 // types go with them)
@@ -999,6 +1031,8 @@ impl Exec<'_> {
                 self.lock(&below).await?;
                 self.hold_target_room(target).await?;
                 self.lock_parts(&[id], false).await?;
+                let all = self.with_parts(id).await?;
+                self.check_content_lease(&all).await?;
                 let (_, from) = self.live(id).await?;
                 let to = self.ctx.rooms.path(target)?;
                 self.check_relocate(id, &from, &to).await?;

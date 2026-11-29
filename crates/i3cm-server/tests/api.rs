@@ -123,6 +123,7 @@ fn test_model() -> Model {
                 {"name": "t:read-special", "rights": [{"sign": "+", "art": ["read"], "types": ["t:SpecialLeave"], "room": "root"}]},
                 {"name": "t:read-receipt", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Receipt"], "room": "root"}]},
                 {"name": "t:read-stamp", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Stamp", "t:Scan"], "room": "root"}]},
+                {"name": "t:scan-editor", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["t:Scan"], "room": "root"}]},
                 {"name": "t:attach-sub", "rights": [{"sign": "+", "art": ["create", "write", "read"], "types": ["sample:MailAttachment"], "room": "tsub"},
                     {"sign": "+", "art": ["read", "write"], "types": ["sample:MailAttachment"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
@@ -2799,3 +2800,364 @@ async fn device_names_and_numbers_are_limited() {
     let (st, _, v) = redeem(&env, &refused, &some_ip()).await;
     assert_eq!(st, 200, "the refused invitation is still open: {v}");
 }
+
+// ---- WOPI (online office) -------------------------------------------------------------------
+
+/// The office side of the WOPI tests: signs calls with its proof key like Collabora does.
+struct Office {
+    http: reqwest::Client,
+    base: String,
+    key: ring::signature::RsaKeyPair,
+}
+
+fn proof_key(k: &ring::signature::RsaKeyPair) -> i3cm_api::wopi::ProofKey {
+    use ring::signature::KeyPair;
+    let p = k.public_key();
+    let der = p.as_ref();
+    // RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+    fn read(d: &[u8], at: &mut usize) -> Vec<u8> {
+        assert_eq!(d[*at], 0x02);
+        *at += 1;
+        let mut len = d[*at] as usize;
+        *at += 1;
+        if len & 0x80 != 0 {
+            let n = len & 0x7f;
+            len = 0;
+            for _ in 0..n {
+                len = (len << 8) | d[*at] as usize;
+                *at += 1;
+            }
+        }
+        let mut v = d[*at..*at + len].to_vec();
+        *at += len;
+        while v.len() > 1 && v[0] == 0 {
+            v.remove(0);
+        }
+        v
+    }
+    let mut at = 1;
+    if der[at] & 0x80 != 0 {
+        at += 1 + (der[at] & 0x7f) as usize;
+    } else {
+        at += 1;
+    }
+    let modulus = read(der, &mut at);
+    let exponent = read(der, &mut at);
+    i3cm_api::wopi::ProofKey { modulus, exponent }
+}
+
+fn office_keys() -> (ring::signature::RsaKeyPair, ring::signature::RsaKeyPair) {
+    (
+        ring::signature::RsaKeyPair::from_der(include_bytes!("fixtures/wopi-test-key.der")).unwrap(),
+        ring::signature::RsaKeyPair::from_der(include_bytes!("fixtures/wopi-test-key-old.der")).unwrap(),
+    )
+}
+
+/// The external base URL the office signs (behind a proxy, like a real instance).
+const PUBLIC: &str = "https://erp.example.test";
+/// The WOPI settings are per instance: the WOPI tests take turns.
+static WOPI_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Switch the WOPI host on for a test server (all WOPI tests use the same keys and mode).
+fn wopi_on(base: &str) -> Office {
+    let (cur, old) = office_keys();
+    i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig {
+        public_url: PUBLIC.to_string(),
+        mode: i3cm_api::wopi::ProofMode::Enforce,
+        current: Some(proof_key(&cur)),
+        old: Some(proof_key(&old)),
+    });
+    Office { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_string(), key: cur }
+}
+
+fn ticks_now(offset_secs: i64) -> i64 {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + offset_secs;
+    621_355_968_000_000_000 + s * 10_000_000
+}
+
+impl Office {
+    fn sign_with(&self, key: &ring::signature::RsaKeyPair, token: &str, url: &str, ticks: i64) -> String {
+        use base64::Engine as _;
+        let msg = i3cm_api::wopi::proof_input(token, url, ticks);
+        let mut sig = vec![0u8; key.public().modulus_len()];
+        key.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), &msg, &mut sig).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(sig)
+    }
+
+    /// A WOPI call on `/wopi/files/{id}{suffix}` with proof (`proof: None` = sign correctly).
+    async fn call(&self, method: reqwest::Method, id: Uuid, suffix: &str, token: &str, headers: &[(&str, &str)], body: Vec<u8>, proof: Option<(String, i64)>) -> reqwest::Response {
+        let url = format!("{}/wopi/files/{id}{suffix}?access_token={token}", self.base);
+        let signed = format!("{PUBLIC}/wopi/files/{id}{suffix}?access_token={token}");
+        let (sig, ticks) = proof.unwrap_or_else(|| {
+            let t = ticks_now(0);
+            (self.sign_with(&self.key, token, &signed, t), t)
+        });
+        let mut rb = self.http.request(method, &url).header("X-WOPI-Proof", sig).header("X-WOPI-TimeStamp", ticks.to_string());
+        for (k, v) in headers {
+            rb = rb.header(*k, *v);
+        }
+        rb.body(body).send().await.unwrap()
+    }
+
+    async fn post(&self, id: Uuid, token: &str, ov: &str, lock: &str, extra: &[(&str, &str)]) -> reqwest::Response {
+        let mut h = vec![("X-WOPI-Override", ov), ("X-WOPI-Lock", lock)];
+        h.extend_from_slice(extra);
+        self.call(reqwest::Method::POST, id, "", token, &h, vec![], None).await
+    }
+
+    async fn put(&self, id: Uuid, token: &str, lock: &str, body: &[u8], extra: &[(&str, &str)]) -> reqwest::Response {
+        let mut h = vec![("X-WOPI-Override", "PUT"), ("X-WOPI-Lock", lock)];
+        h.extend_from_slice(extra);
+        self.call(reqwest::Method::POST, id, "/contents", token, &h, body.to_vec(), None).await
+    }
+}
+
+async fn session(c: &Client, id: Uuid, mode: &str) -> (u16, Value) {
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/objects/{id}/wopi-session", c.base_url()))
+        .bearer_auth(c.token())
+        .json(&json!({"mode": mode}))
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+async fn token(c: &Client, id: Uuid, mode: &str) -> String {
+    let (code, v) = session(c, id, mode).await;
+    assert_eq!(code, 200, "{v}");
+    v["access_token"].as_str().unwrap().to_string()
+}
+
+async fn scan(env: &Env, data: &[u8]) -> Uuid {
+    let mut o = Order::new();
+    o.create("d", None, json!({"t:Scan": {"label": "doc"}}));
+    o.content("d", data, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Some("brief.docx"));
+    env.admin.order(&o).await.unwrap().created["d"]
+}
+
+/// Acceptance 42: the pass has no rights of its own.
+#[tokio::test]
+async fn wopi_pass_carries_no_rights() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let other = scan(&env, b"other").await;
+    let (pid, person) = env.person("wopi-ed", &[]).await;
+    let asg = env.admin.assign("t:scan-editor", pid).await.unwrap();
+    let t = token(&person, doc, "edit").await;
+    // CheckFileInfo works and tells the office it may write
+    let r = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await;
+    assert_eq!(r.status().as_u16(), 200);
+    let info: Value = r.json().await.unwrap();
+    assert_eq!(info["UserCanWrite"], true, "{info}");
+    assert_eq!(info["BaseFileName"], "brief.docx");
+    // a pass for A on B: 401
+    assert_eq!(office.call(reqwest::Method::GET, other, "", &t, &[], vec![], None).await.status().as_u16(), 401);
+    // the right withdrawn: the same pass can no longer lock or save
+    let lock = office.post(doc, &t, "LOCK", "L1", &[]).await;
+    assert_eq!(lock.status().as_u16(), 200);
+    env.admin.unassign(asg).await.unwrap();
+    let r = office.put(doc, &t, "L1", b"v2", &[]).await;
+    assert!(matches!(r.status().as_u16(), 401 | 404), "{}", r.status());
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+    // view passes refuse every writing call, also with the right to write (the admin may write)
+    let v = token(&env.admin, other, "view").await;
+    assert_eq!(office.post(other, &v, "LOCK", "L2", &[]).await.status().as_u16(), 401);
+    assert_eq!(office.put(other, &v, "", b"x", &[]).await.status().as_u16(), 401);
+    // a person without read right gets no pass
+    let (_, stranger) = env.person("wopi-none", &[]).await;
+    assert_eq!(session(&stranger, doc, "view").await.0, 404);
+    // an expired pass: wopi.session_expired
+    let t2 = token(&env.admin, other, "edit").await;
+    let c = env.store.client().await.unwrap();
+    c.execute("UPDATE wopi_session SET expires_at = now() - interval '1 second' WHERE hash=$1", &[&i3cm_store::wopi::token_hash(&t2)]).await.unwrap();
+    let r = office.call(reqwest::Method::GET, other, "", &t2, &[], vec![], None).await;
+    assert_eq!(r.status().as_u16(), 401);
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
+}
+
+/// Acceptance 43 (without hooks; see the module tests): one version per save, none for an
+/// autosave or unchanged bytes; the buffer after the lock ended.
+#[tokio::test]
+async fn wopi_versions_and_autosave_buffer() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let t = token(&env.admin, doc, "edit").await;
+    let versions = || async { env.admin.versions(doc).await.unwrap().len() };
+    let before = versions().await;
+    assert_eq!(office.post(doc, &t, "LOCK", "L", &[]).await.status().as_u16(), 200);
+    // autosave: no version, the buffer holds it
+    let r = office.put(doc, &t, "L", b"draft", &[("X-COOL-WOPI-IsAutosave", "true")]).await;
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(versions().await, before, "autosave writes no version");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+    // save: exactly one version, the buffer is gone
+    let r = office.put(doc, &t, "L", b"v2", &[]).await;
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r.headers().get("x-wopi-itemversion").is_some());
+    assert_eq!(versions().await, before + 1);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v2");
+    let http = reqwest::Client::new();
+    let buf = |m: reqwest::Method, suffix: &str| http.request(m, format!("{}/v1/objects/{doc}/wopi-buffer{suffix}", env.admin.base_url())).bearer_auth(env.admin.token()).send();
+    assert_eq!(buf(reqwest::Method::GET, "").await.unwrap().status().as_u16(), 404, "a save drops the buffer");
+    // unchanged bytes: no version
+    office.put(doc, &t, "L", b"v2", &[]).await;
+    assert_eq!(versions().await, before + 1, "unchanged content writes no version");
+    // an exit save is a save even when flagged as autosave
+    office.put(doc, &t, "L", b"v3", &[("X-COOL-WOPI-IsAutosave", "true"), ("X-COOL-WOPI-IsExitSave", "true")]).await;
+    assert_eq!(versions().await, before + 2);
+    // crash: autosave, then the lock ends without a save; the buffer stays and can be taken
+    office.put(doc, &t, "L", b"unsaved", &[("X-COOL-WOPI-IsAutosave", "true")]).await;
+    assert_eq!(office.post(doc, &t, "UNLOCK", "L", &[]).await.status().as_u16(), 200);
+    let r = buf(reqwest::Method::GET, "").await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.headers()["x-i3cm-buffer-locked"], "false");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"unsaved");
+    // the blob collector keeps a live buffer
+    env.store.gc_blobs(0).await.unwrap();
+    assert_eq!(buf(reqwest::Method::GET, "").await.unwrap().bytes().await.unwrap().as_ref(), b"unsaved");
+    assert_eq!(buf(reqwest::Method::POST, "/adopt").await.unwrap().status().as_u16(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"unsaved");
+    assert_eq!(versions().await, before + 3);
+    // a buffer older than seven days after its lock is gone
+    office.post(doc, &t, "LOCK", "M", &[]).await;
+    office.put(doc, &t, "M", b"old draft", &[("X-COOL-WOPI-IsAutosave", "true")]).await;
+    office.post(doc, &t, "UNLOCK", "M", &[]).await;
+    let c = env.store.client().await.unwrap();
+    c.execute("UPDATE wopi_buffer SET updated_at = now() - interval '8 days' WHERE object_id=$1", &[&doc]).await.unwrap();
+    assert_eq!(buf(reqwest::Method::GET, "").await.unwrap().status().as_u16(), 404);
+}
+
+/// Acceptance 44: the lock works in both directions; co-editing by lock id.
+#[tokio::test]
+async fn wopi_lock_both_ways_and_co_editing() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let a = token(&env.admin, doc, "edit").await;
+    assert_eq!(office.post(doc, &a, "LOCK", "LOCK-A", &[]).await.status().as_u16(), 200);
+    // content over the API: lock.held; attributes stay writable; delete refused
+    let err = env.admin.put_content(doc, b"api".to_vec(), "text/plain", None).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("lock.held"), "{err:?}");
+    let mut o = Order::new();
+    o.update(doc, json!({"t:Scan": {"label": "renamed"}}));
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.delete(doc);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("lock.held"));
+    // another lock id: 409 with the current one
+    let r = office.post(doc, &a, "LOCK", "LOCK-B", &[]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(r.headers()["x-wopi-lock"], "LOCK-A");
+    let r = office.put(doc, &a, "LOCK-B", b"x", &[]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(r.headers()["x-wopi-lock"], "LOCK-A");
+    // a second person with an edit pass and the lock id writes and unlocks
+    let (pid, person) = env.person("wopi-co", &[]).await;
+    env.admin.assign("t:scan-editor", pid).await.unwrap();
+    let b = token(&person, doc, "edit").await;
+    assert_eq!(office.put(doc, &b, "LOCK-A", b"by b", &[]).await.status().as_u16(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"by b");
+    // GetLock and UnlockAndRelock (atomic: the old id must match)
+    let r = office.post(doc, &b, "GET_LOCK", "", &[]).await;
+    assert_eq!(r.headers()["x-wopi-lock"], "LOCK-A");
+    let r = office.post(doc, &b, "LOCK", "LOCK-C", &[("X-WOPI-OldLock", "WRONG")]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(office.post(doc, &b, "LOCK", "LOCK-C", &[("X-WOPI-OldLock", "LOCK-A")]).await.status().as_u16(), 200);
+    assert_eq!(office.post(doc, &b, "GET_LOCK", "", &[]).await.headers()["x-wopi-lock"], "LOCK-C");
+    assert_eq!(office.post(doc, &b, "REFRESH_LOCK", "LOCK-C", &[]).await.status().as_u16(), 200);
+    assert_eq!(office.post(doc, &b, "UNLOCK", "LOCK-C", &[]).await.status().as_u16(), 200);
+    // unlocked, not empty: PutFile 409 with an empty lock header
+    let r = office.put(doc, &a, "", b"nolock", &[]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(r.headers()["x-wopi-lock"], "");
+    // a lock of the API (scope all) refuses the office
+    let lock: Value = env.admin.post_value("/locks", &json!({"objects": [doc], "ttl": 60})).await.unwrap();
+    let r = office.post(doc, &a, "LOCK", "LOCK-D", &[]).await;
+    assert_eq!(r.status().as_u16(), 409, "{lock}");
+    // the office's lock shows its scope in GET /v1/locks
+    let locks = env.admin.get_q_value("/locks", &[]).await.unwrap();
+    assert!(locks.to_string().contains("\"scope\":\"all\""), "{locks}");
+}
+
+/// Acceptance 45 and 57: stale timestamps, sizes, lock ids, tokens out of logs.
+#[tokio::test]
+async fn wopi_conflict_limits_and_lock_ids() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let t = token(&env.admin, doc, "edit").await;
+    let info: Value = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await.json().await.unwrap();
+    let ts = info["LastModifiedTime"].as_str().unwrap().to_string();
+    assert!(!ts.is_empty());
+    let long = "x".repeat(1024);
+    assert_eq!(office.post(doc, &t, "LOCK", &long, &[]).await.status().as_u16(), 200, "1024 characters go");
+    let longer = "x".repeat(1025);
+    let r = office.post(doc, &t, "REFRESH_LOCK", &longer, &[]).await;
+    assert_eq!(r.status().as_u16(), 400);
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.bad_lock");
+    for h in ["X-COOL-WOPI-Timestamp", "X-LOOL-WOPI-Timestamp"] {
+        let r = office.put(doc, &t, &long, b"v2", &[(h, "2001-01-01T00:00:00.000000Z")]).await;
+        assert_eq!(r.status().as_u16(), 409, "{h}");
+        assert_eq!(r.json::<Value>().await.unwrap()["COOLStatusCode"], 1010);
+    }
+    assert_eq!(office.put(doc, &t, &long, b"v2", &[("X-COOL-WOPI-Timestamp", ts.as_str())]).await.status().as_u16(), 200, "matching timestamp saves");
+    // over the byte limit: 413 before the body is read
+    let big = vec![0u8; (i3cm_store::wopi::MAX_FILE_BYTES + 1) as usize];
+    let r = office.put(doc, &t, &long, &big, &[]).await;
+    assert_eq!(r.status().as_u16(), 413);
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.file_too_large");
+    // PutRelativeFile is not offered
+    assert_eq!(office.post(doc, &t, "PUT_RELATIVE", "", &[]).await.status().as_u16(), 501);
+    // the token is stored only as a hash
+    let c = env.store.client().await.unwrap();
+    let n: i64 = c.query_one("SELECT count(*) FROM wopi_session WHERE hash=$1", &[&t]).await.unwrap().get(0);
+    assert_eq!(n, 0);
+}
+
+/// Acceptance 46: proof keys.
+#[tokio::test]
+async fn wopi_proof_keys() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let t = token(&env.admin, doc, "view").await;
+    let url = format!("{PUBLIC}/wopi/files/{doc}?access_token={t}");
+    let (cur, old) = office_keys();
+    let get = |proof: Option<(String, i64)>| office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], proof);
+    assert_eq!(get(None).await.status().as_u16(), 200);
+    // forged: signed with another key, or for another URL
+    let (_, stranger) = office_keys();
+    let _ = stranger;
+    let now = ticks_now(0);
+    let forged = office.sign_with(&old, &t, &format!("{url}&x=1"), now);
+    assert_eq!(get(Some((forged, now))).await.status().as_u16(), 500);
+    // the old key is accepted (keys rotate)
+    let by_old = office.sign_with(&old, &t, &url, now);
+    assert_eq!(get(Some((by_old, now))).await.status().as_u16(), 200);
+    // older than 20 minutes: refused
+    let then = ticks_now(-21 * 60);
+    let late = office.sign_with(&cur, &t, &url, then);
+    assert_eq!(get(Some((late, then))).await.status().as_u16(), 500);
+    // `log` lets bad proofs through only in development tenants (this tenant is not one)
+    i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig {
+        public_url: PUBLIC.to_string(),
+        mode: i3cm_api::wopi::ProofMode::Log,
+        current: Some(proof_key(&cur)),
+        old: Some(proof_key(&old)),
+    });
+    let bad = office.sign_with(&old, &t, "https://elsewhere", now);
+    let r = get(Some((bad, now))).await.status().as_u16();
+    wopi_on(env.admin.base_url());
+    assert_eq!(r, 500, "log mode outside development tenants enforces");
+    // without the public URL `enforce` does not start
+    assert!(i3cm_api::wopi::check_mode(i3cm_api::wopi::ProofMode::Enforce, None).is_err());
+}
+

@@ -1,0 +1,467 @@
+//! WOPI host: an online office (Collabora Online, ONLYOFFICE, …) opens, locks and saves the
+//! content of an object under `/wopi/files/{id}` with a session pass from
+//! `POST /v1/objects/{id}/wopi-session`. Every call is checked against the current rights of the
+//! pass's account and, by default, against the office's proof keys.
+
+use super::{auth, files, ApiError, R};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use base64::Engine;
+use i3cm_core::{BaseError, ErrorKind};
+use i3cm_store::wopi::{FileInfo, LockResult, Pass, PutResult, MAX_FILE_BYTES};
+use i3cm_store::{Ctx, Store};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::RwLock;
+use uuid::Uuid;
+
+/// How the proof keys of the office are checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofMode {
+    /// A call without a valid proof is refused (500 for the office).
+    Enforce,
+    /// Development tenants: a bad proof is logged and let through; other tenants as `Enforce`.
+    Log,
+}
+
+/// An RSA public key of the office (big-endian modulus and exponent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofKey {
+    pub modulus: Vec<u8>,
+    pub exponent: Vec<u8>,
+}
+
+/// Settings of the WOPI host.
+#[derive(Debug, Clone)]
+pub struct WopiConfig {
+    /// Canonical external base URL of this instance (`I3CM_PUBLIC_URL`), e.g.
+    /// `https://erp.example.com`: the office signs the URLs it calls with it.
+    pub public_url: String,
+    pub mode: ProofMode,
+    /// Current and old proof key from the office's discovery.
+    pub current: Option<ProofKey>,
+    pub old: Option<ProofKey>,
+}
+
+static CONFIG: RwLock<Option<WopiConfig>> = RwLock::new(None);
+
+/// Switch the WOPI host on (or replace its settings, e.g. after reading the discovery again).
+pub fn configure(c: WopiConfig) {
+    if let Ok(mut g) = CONFIG.write() {
+        *g = Some(c);
+    }
+}
+
+fn config() -> Result<WopiConfig, BaseError> {
+    CONFIG.read().ok().and_then(|g| g.clone()).ok_or_else(|| {
+        BaseError::conflict("wopi.not_configured", "online office is not set up on this instance")
+            .hint("the operator sets I3CM_WOPI_DISCOVERY (the office's /hosting/discovery URL) and I3CM_PUBLIC_URL")
+    })
+}
+
+/// Settings from the environment: `I3CM_WOPI_PROOF` (`enforce`, default, or `log`) and
+/// `I3CM_PUBLIC_URL` (required with `enforce`). Answers an operator message when they do not fit.
+pub fn mode_from_env() -> Result<(ProofMode, Option<String>), String> {
+    let mode = match std::env::var("I3CM_WOPI_PROOF").unwrap_or_default().trim() {
+        "" | "enforce" => ProofMode::Enforce,
+        "log" => ProofMode::Log,
+        other => return Err(format!("I3CM_WOPI_PROOF={other}: use `enforce` (default) or `log` (development tenants only)")),
+    };
+    let url = std::env::var("I3CM_PUBLIC_URL").ok().map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+    check_mode(mode, url.as_deref())?;
+    Ok((mode, url))
+}
+
+/// Proof keys in `enforce` are checked against the canonical external URL: without it the
+/// instance does not start.
+pub fn check_mode(mode: ProofMode, public_url: Option<&str>) -> Result<(), String> {
+    if mode == ProofMode::Enforce && public_url.is_none() {
+        return Err("online office (I3CM_WOPI_DISCOVERY) with proof keys in `enforce` needs I3CM_PUBLIC_URL, the external base URL the office calls (e.g. https://erp.example.com)".into());
+    }
+    if let Some(u) = public_url
+        && !(u.starts_with("https://") || u.starts_with("http://"))
+    {
+        return Err(format!("I3CM_PUBLIC_URL={u}: give the full base URL with scheme (https://…)"));
+    }
+    Ok(())
+}
+
+/// Read the proof keys from a discovery document (`<proof-key value= modulus= exponent=
+/// oldmodulus= oldexponent= …/>`). A document type declaration is refused: no entities, no
+/// external references (XXE).
+pub fn parse_discovery(xml: &str) -> Result<(Option<ProofKey>, Option<ProofKey>), String> {
+    use quick_xml::events::Event;
+    let mut r = quick_xml::Reader::from_str(xml);
+    let b64 = |v: &str| base64::engine::general_purpose::STANDARD.decode(v.trim()).map_err(|e| format!("proof key: {e}"));
+    loop {
+        match r.read_event().map_err(|e| format!("discovery: {e}"))? {
+            Event::DocType(_) => return Err("discovery: a document type declaration is not accepted".into()),
+            Event::Empty(e) | Event::Start(e) if e.name().as_ref() == b"proof-key" => {
+                let get = |k: &[u8]| -> Result<Option<String>, String> {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == k {
+                            return Ok(Some(a.unescape_value().map_err(|e| format!("discovery: {e}"))?.to_string()));
+                        }
+                    }
+                    Ok(None)
+                };
+                let key = |m: Option<String>, x: Option<String>| -> Result<Option<ProofKey>, String> {
+                    match (m, x) {
+                        (Some(m), Some(x)) if !m.trim().is_empty() => Ok(Some(ProofKey { modulus: b64(&m)?, exponent: b64(&x)? })),
+                        _ => Ok(None),
+                    }
+                };
+                let cur = key(get(b"modulus")?, get(b"exponent")?)?;
+                let old = key(get(b"oldmodulus")?, get(b"oldexponent")?)?;
+                return Ok((cur, old));
+            }
+            Event::Eof => return Ok((None, None)),
+            _ => {}
+        }
+    }
+}
+
+/// Fetch the discovery of the office: only the URL the operator configured, no redirects, at
+/// most 1 MiB, 10 seconds (no requests to addresses taken from callers: SSRF).
+pub async fn fetch_discovery(url: &str) -> Result<(Option<ProofKey>, Option<ProofKey>), String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = client.get(url).send().await.map_err(|e| format!("discovery {url}: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("discovery {url}: HTTP {}", res.status()));
+    }
+    if res.content_length().is_some_and(|l| l > 1 << 20) {
+        return Err(format!("discovery {url}: larger than 1 MiB"));
+    }
+    let body = res.bytes().await.map_err(|e| format!("discovery {url}: {e}"))?;
+    if body.len() > 1 << 20 {
+        return Err(format!("discovery {url}: larger than 1 MiB"));
+    }
+    parse_discovery(&String::from_utf8_lossy(&body))
+}
+
+/// .NET ticks (100 ns since 0001-01-01) of 1970-01-01.
+const TICKS_1970: i64 = 621_355_968_000_000_000;
+/// Oldest accepted proof timestamp.
+const PROOF_MAX_AGE_SECS: i64 = 20 * 60;
+
+/// The bytes the office signs: token, URL (upper case) and timestamp, each with its length.
+pub fn proof_input(token: &str, url: &str, ticks: i64) -> Vec<u8> {
+    let url = url.to_uppercase();
+    let mut v = vec![];
+    v.extend((token.len() as u32).to_be_bytes());
+    v.extend(token.as_bytes());
+    v.extend((url.len() as u32).to_be_bytes());
+    v.extend(url.as_bytes());
+    v.extend(8u32.to_be_bytes());
+    v.extend(ticks.to_be_bytes());
+    v
+}
+
+fn verify(key: &ProofKey, msg: &[u8], sig_b64: &str) -> bool {
+    let Ok(sig) = base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()) else { return false };
+    let k = ring::signature::RsaPublicKeyComponents { n: &key.modulus, e: &key.exponent };
+    k.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, msg, &sig).is_ok()
+}
+
+/// Check the proof of a call: the current key with the proof or the old proof, or the old key
+/// with the proof (keys rotate); timestamp at most 20 minutes old.
+fn check_proof(c: &WopiConfig, h: &HeaderMap, token: &str, path_and_query: &str) -> Result<(), String> {
+    let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let ticks: i64 = get("x-wopi-timestamp").and_then(|t| t.trim().parse().ok()).ok_or("no X-WOPI-TimeStamp")?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let at = (ticks - TICKS_1970) / 10_000_000;
+    if now - at > PROOF_MAX_AGE_SECS {
+        return Err("X-WOPI-TimeStamp older than 20 minutes".into());
+    }
+    let url = format!("{}{}", c.public_url, path_and_query);
+    let msg = proof_input(token, &url, ticks);
+    let proof = get("x-wopi-proof").unwrap_or_default();
+    let proof_old = get("x-wopi-proofold").unwrap_or_default();
+    let ok = c.current.as_ref().is_some_and(|k| verify(k, &msg, &proof) || verify(k, &msg, &proof_old)) || c.old.as_ref().is_some_and(|k| verify(k, &msg, &proof));
+    if ok { Ok(()) } else { Err("proof does not verify with the office's keys".into()) }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TokenQ {
+    access_token: Option<String>,
+}
+
+/// Errors in WOPI terms: the office reads the status (401 token, 404 file, 409 lock, 413 size,
+/// 500 proof); the body names the error for people reading logs.
+fn wopi_error(e: BaseError) -> Response {
+    let status = match (e.kind, e.error_id.as_str()) {
+        (_, "wopi.file_too_large") => StatusCode::PAYLOAD_TOO_LARGE,
+        (ErrorKind::Unauthenticated, _) => StatusCode::UNAUTHORIZED,
+        (ErrorKind::NotFound, _) => StatusCode::NOT_FOUND,
+        (ErrorKind::Conflict, _) => StatusCode::CONFLICT,
+        (ErrorKind::Internal, _) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    let mut e = e;
+    if e.hint.is_none() {
+        e.hint = i3cm_core::hints::hint_for(&e.error_id).map(str::to_string);
+    }
+    (status, Json(e)).into_response()
+}
+
+/// Resolve the pass and check the proof. The access token never goes to a log.
+async fn open(s: &Store, h: &HeaderMap, uri: &axum::http::Uri, id: Uuid, q: &TokenQ) -> Result<(Pass, Ctx), Response> {
+    let token = q.access_token.clone().unwrap_or_default();
+    let (pass, ctx) = s.wopi_pass(&token, id).await.map_err(wopi_error)?;
+    let cfg = config().map_err(wopi_error)?;
+    let pq = uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+    if let Err(why) = check_proof(&cfg, h, &token, &pq) {
+        if cfg.mode == ProofMode::Log && ctx.development {
+            tracing::warn!(object = %id, reason = %why, "WOPI proof failed (log mode, development tenant): let through");
+        } else {
+            tracing::warn!(object = %id, reason = %why, "WOPI proof failed: refused");
+            return Err(wopi_error(BaseError::new(ErrorKind::Internal, "wopi.bad_proof", "the call does not carry a valid proof of the office")));
+        }
+    }
+    Ok((pass, ctx))
+}
+
+fn info_json(i: &FileInfo, pass: &Pass, name: &str) -> serde_json::Value {
+    json!({
+        "BaseFileName": i.name,
+        "Size": i.size,
+        "Version": i.version.to_string(),
+        "OwnerId": i.owner.map(|o| o.to_string()).unwrap_or_default(),
+        "UserId": pass.account.to_string(),
+        "UserFriendlyName": name,
+        "LastModifiedTime": i.modified,
+        "UserCanWrite": i.may_write,
+        "ReadOnly": !i.may_write,
+        "SupportsLocks": true,
+        "SupportsGetLock": true,
+        "SupportsExtendedLockLength": true,
+        "SupportsUpdate": true,
+        "UserCanNotWriteRelative": true,
+        "SupportsRename": false,
+        "UserCanRename": false,
+    })
+}
+
+fn with_lock(mut r: Response, lock: &str) -> Response {
+    if let Ok(v) = HeaderValue::from_str(lock) {
+        r.headers_mut().insert("x-wopi-lock", v);
+    }
+    r
+}
+
+fn conflict(lock: &str, reason: &str) -> Response {
+    let mut r = with_lock(StatusCode::CONFLICT.into_response(), lock);
+    if let Ok(v) = HeaderValue::from_str(reason) {
+        r.headers_mut().insert("x-wopi-lockfailurereason", v);
+    }
+    r
+}
+
+/// CheckFileInfo.
+pub(crate) async fn check_file_info(State(s): State<Store>, h: HeaderMap, uri: axum::http::Uri, Path(id): Path<Uuid>, Query(q): Query<TokenQ>) -> Response {
+    let (pass, ctx) = match open(&s, &h, &uri, id, &q).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match s.wopi_info(&ctx, &pass).await {
+        Ok(i) => {
+            let name = s
+                .get_object(&ctx, pass.account, None, "en")
+                .await
+                .ok()
+                .and_then(|o| serde_json::to_value(o).ok())
+                .and_then(|v| v.get("displayName").and_then(|n| n.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            let mut r = Json(info_json(&i, &pass, &name)).into_response();
+            r.headers_mut().insert("x-wopi-itemversion", HeaderValue::from(i.version));
+            r
+        }
+        Err(e) => wopi_error(e),
+    }
+}
+
+/// GetFile.
+pub(crate) async fn get_file(State(s): State<Store>, h: HeaderMap, uri: axum::http::Uri, Path(id): Path<Uuid>, Query(q): Query<TokenQ>) -> Response {
+    let (_, ctx) = match open(&s, &h, &uri, id, &q).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let info = match s.content_info(&ctx, id).await {
+        Ok(i) => i,
+        Err(e) => return wopi_error(e),
+    };
+    let version = s.wopi_info(&ctx, &Pass { tenant: ctx.tenant, account: ctx.me(), object: id, mode: "view".into() }).await.map(|i| i.version).unwrap_or(0);
+    match files::stream(&HeaderMap::new(), info, false).await {
+        Ok(mut r) => {
+            r.headers_mut().insert("x-wopi-itemversion", HeaderValue::from(version));
+            r
+        }
+        Err(ApiError(e)) => wopi_error(e),
+    }
+}
+
+fn header<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
+    h.get(k).and_then(|v| v.to_str().ok())
+}
+
+/// Lock, Unlock, RefreshLock, UnlockAndRelock, GetLock and PutRelativeFile (`X-WOPI-Override`).
+pub(crate) async fn file_post(State(s): State<Store>, h: HeaderMap, uri: axum::http::Uri, Path(id): Path<Uuid>, Query(q): Query<TokenQ>) -> Response {
+    let (pass, ctx) = match open(&s, &h, &uri, id, &q).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let lock = header(&h, "x-wopi-lock").unwrap_or("").to_string();
+    let res = match header(&h, "x-wopi-override").unwrap_or("") {
+        "LOCK" => s.wopi_lock(&ctx, &pass, &lock, header(&h, "x-wopi-oldlock")).await,
+        "UNLOCK" => s.wopi_unlock(&ctx, &pass, &lock, false).await,
+        "REFRESH_LOCK" => s.wopi_unlock(&ctx, &pass, &lock, true).await,
+        "GET_LOCK" => {
+            return match s.wopi_get_lock(&ctx, &pass).await {
+                Ok(l) => with_lock(StatusCode::OK.into_response(), &l),
+                Err(e) => wopi_error(e),
+            };
+        }
+        "PUT_RELATIVE" => return StatusCode::NOT_IMPLEMENTED.into_response(),
+        other => {
+            return wopi_error(BaseError::invalid("wopi.bad_override", "unknown X-WOPI-Override").with("override", other.to_string()));
+        }
+    };
+    match res {
+        Ok(LockResult::Ok) => {
+            let v = s.wopi_info(&ctx, &pass).await.map(|i| i.version).unwrap_or(0);
+            let mut r = StatusCode::OK.into_response();
+            r.headers_mut().insert("x-wopi-itemversion", HeaderValue::from(v));
+            r
+        }
+        Ok(LockResult::Conflict(cur)) => conflict(&cur, if cur.is_empty() { "the file is not locked by the office or is locked through the API" } else { "the file is locked with another lock id" }),
+        Err(e) => wopi_error(e),
+    }
+}
+
+/// A body announced larger than an office may save is refused before it is read.
+pub(crate) async fn refuse_too_large(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let len = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if len.is_some_and(|l| l > MAX_FILE_BYTES) {
+        return wopi_error(i3cm_store::wopi::file_too_large());
+    }
+    next.run(req).await
+}
+
+/// PutFile.
+pub(crate) async fn put_file(State(s): State<Store>, h: HeaderMap, uri: axum::http::Uri, Path(id): Path<Uuid>, Query(q): Query<TokenQ>, body: Bytes) -> Response {
+    let (pass, ctx) = match open(&s, &h, &uri, id, &q).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if body.len() as u64 > MAX_FILE_BYTES {
+        return wopi_error(i3cm_store::wopi::file_too_large());
+    }
+    let truthy = |k: &str| header(&h, k).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let autosave = truthy("x-cool-wopi-isautosave") || truthy("x-lool-wopi-isautosave");
+    let exit = truthy("x-cool-wopi-isexitsave") || truthy("x-lool-wopi-isexitsave");
+    // the office saw another state of the file than the one stored now
+    if let Some(ts) = header(&h, "x-cool-wopi-timestamp").or_else(|| header(&h, "x-lool-wopi-timestamp")).filter(|t| !t.is_empty()) {
+        match s.wopi_info(&ctx, &pass).await {
+            Ok(i) if !i.modified.is_empty() && i.modified != ts => {
+                return (StatusCode::CONFLICT, Json(json!({"COOLStatusCode": 1010, "LOOLStatusCode": 1010}))).into_response();
+            }
+            Err(e) => return wopi_error(e),
+            _ => {}
+        }
+    }
+    let lock = header(&h, "x-wopi-lock").filter(|l| !l.is_empty());
+    match s.wopi_put(&ctx, &pass, lock, &body, autosave && !exit).await {
+        Ok(PutResult::Saved(v)) => {
+            let modified = s.wopi_info(&ctx, &pass).await.map(|i| i.modified).unwrap_or_default();
+            let mut r = Json(json!({"LastModifiedTime": modified})).into_response();
+            r.headers_mut().insert("x-wopi-itemversion", HeaderValue::from(v));
+            r
+        }
+        Ok(PutResult::Conflict(cur)) => conflict(&cur, if cur.is_empty() { "the file is not locked" } else { "the file is locked with another lock id" }),
+        Err(e) if e.error_id == "lock.held" => conflict("", "the file is locked through the API"),
+        Err(e) => wopi_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SessionBody {
+    mode: String,
+}
+
+/// `POST /v1/objects/{id}/wopi-session`: a pass for the office.
+pub(crate) async fn open_session(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<SessionBody>) -> R<Json<serde_json::Value>> {
+    let r = auth(&s, &h).await?;
+    let cfg = config()?;
+    let (token, ttl) = s.wopi_open(&r.ctx, id, &b.mode).await?;
+    Ok(Json(json!({"access_token": token, "access_token_ttl": ttl, "wopiSrc": format!("{}/wopi/files/{id}", cfg.public_url)})))
+}
+
+/// `GET /v1/objects/{id}/wopi-buffer`: the autosave buffer (bytes; `X-I3cm-Buffer-Updated`,
+/// `X-I3cm-Buffer-Locked`).
+pub(crate) async fn get_buffer(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let (b, body) = s.wopi_buffer(&r.ctx, id).await?;
+    let info = i3cm_store::uploads::ContentInfo { body, media_type: b.media_type.clone(), filename: None, sha256: b.sha256.clone(), size: b.size };
+    let mut resp = files::stream(&h, info, true).await?;
+    if let Ok(v) = HeaderValue::from_str(&b.updated) {
+        resp.headers_mut().insert("x-i3cm-buffer-updated", v);
+    }
+    resp.headers_mut().insert("x-i3cm-buffer-locked", HeaderValue::from_static(if b.locked { "true" } else { "false" }));
+    Ok(resp)
+}
+
+/// `POST /v1/objects/{id}/wopi-buffer/adopt`: the buffer becomes the new version.
+pub(crate) async fn adopt_buffer(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<serde_json::Value>> {
+    let r = auth(&s, &h).await?;
+    let txn = s.wopi_adopt_buffer(&r.ctx, id).await?;
+    Ok(Json(json!({"txn": txn})))
+}
+
+/// `DELETE /v1/objects/{id}/wopi-buffer`.
+pub(crate) async fn drop_buffer(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<StatusCode> {
+    let r = auth(&s, &h).await?;
+    s.wopi_drop_buffer(&r.ctx, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_with_doctype_is_refused() {
+        let xml = r#"<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><wopi-discovery><proof-key modulus="&e;" exponent="AQAB"/></wopi-discovery>"#;
+        assert!(parse_discovery(xml).unwrap_err().contains("document type"));
+    }
+
+    #[test]
+    fn discovery_keys_are_read() {
+        let xml = r#"<wopi-discovery><net-zone/><proof-key oldvalue="" oldmodulus="AQID" oldexponent="AQAB" value="x" modulus="BAUG" exponent="AQAB"/></wopi-discovery>"#;
+        let (cur, old) = parse_discovery(xml).unwrap();
+        assert_eq!(cur.unwrap().modulus, vec![4, 5, 6]);
+        assert_eq!(old.unwrap().modulus, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn enforce_needs_the_public_url() {
+        assert!(check_mode(ProofMode::Enforce, None).unwrap_err().contains("I3CM_PUBLIC_URL"));
+        assert!(check_mode(ProofMode::Enforce, Some("https://erp.example.com")).is_ok());
+        assert!(check_mode(ProofMode::Log, None).is_ok());
+        assert!(check_mode(ProofMode::Enforce, Some("erp.example.com")).is_err());
+    }
+
+    #[test]
+    fn proof_input_layout() {
+        let v = proof_input("tok", "https://h/wopi/files/1?access_token=tok", 5);
+        assert_eq!(&v[0..4], &3u32.to_be_bytes());
+        assert_eq!(&v[4..7], b"tok");
+        assert!(v.ends_with(&5i64.to_be_bytes()));
+    }
+}

@@ -293,6 +293,16 @@ impl Client {
         &self.base
     }
 
+    /// The token this client sends.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// POST a JSON body to a path under `/v1`, answer as JSON.
+    pub async fn post_value(&self, path: &str, body: &Value) -> Result<Value> {
+        self.post(path, body).await
+    }
+
     /// GET with query parameters, answer as JSON.
     pub async fn get_q_value(&self, path: &str, q: &[(&str, &str)]) -> Result<Value> {
         self.get_q(path, &q).await

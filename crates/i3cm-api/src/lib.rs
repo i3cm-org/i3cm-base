@@ -8,6 +8,7 @@ pub mod describe;
 pub mod dev;
 mod files;
 pub mod session;
+pub mod wopi;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -184,8 +185,15 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .route("/v1/catalog/check", post(catalog_check))
         .with_state(Mods { store: store.clone(), rt })
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20));
+    // files from the office may be larger than other requests; the size is refused before the body is read
+    let wopi_files = Router::new()
+        .route("/wopi/files/{id}/contents", get(wopi::get_file).post(wopi::put_file))
+        .with_state(store.clone())
+        .layer(axum::extract::DefaultBodyLimit::max((i3cm_store::wopi::MAX_FILE_BYTES + 1) as usize))
+        .layer(axum::middleware::from_fn(wopi::refuse_too_large));
     base_router(store)
         .merge(mods)
+        .merge(wopi_files)
         .layer(axum::middleware::from_fn(session::require_request_header))
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn(localize_hints))
@@ -302,6 +310,10 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/versions", get(versions))
         .route("/v1/objects/{id}/ends/{end}", get(ends))
         .route("/v1/objects/{id}/content", get(get_content).put(put_content))
+        .route("/v1/objects/{id}/wopi-session", post(wopi::open_session))
+        .route("/v1/objects/{id}/wopi-buffer", get(wopi::get_buffer).delete(wopi::drop_buffer))
+        .route("/v1/objects/{id}/wopi-buffer/adopt", post(wopi::adopt_buffer))
+        .route("/wopi/files/{id}", get(wopi::check_file_info).post(wopi::file_post))
         .route("/v1/uploads", post(files::open_upload))
         .route("/v1/uploads/{id}", get(files::upload_info))
         .route("/v1/uploads/{id}/parts/{n}", axum::routing::put(files::put_part))
