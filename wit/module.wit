@@ -64,13 +64,19 @@ interface host {
     generator: func(request: string) -> result<string, string>;
     /// May this handle's identity do `art` (`read`, `write`, `remove` or `delete`) on object
     /// `id` now, in the open order? `read`: on at least one type of the object; `write`: on
-    /// each explicit type (0.6.5; `write@ns:Type` asks for one type the object carries);
-    /// `remove`: as a move checks it, for the object and its parts; `delete`: as a delete needs
-    /// it. `create@ns:Type`: on a room, may an object of the type be created in it; on an object
-    /// the type can be attached to (the type requires one of the object's types), may it be
-    /// attached (as an order's attach checks it); on any other object, may an object of the type
-    /// be created in that object's room. A create right that holds only under a condition counts
-    /// as `false` (the order decides on the object it writes). Unknown objects and objects the identity cannot see give `false` (nothing is revealed).
+    /// each explicit type; `art@ns:Type` asks for one type: `read@`/`write@` also for a
+    /// supertype part the object carries (a mail is a document), `remove@`/`delete@` only for a
+    /// type of the object itself. `remove`: as a move checks it, for the object and its parts;
+    /// `delete`: as a delete needs it. `create@ns:Type`, as an order's create and attach check
+    /// it: on a room, may an object of the type be created in it; a type that needs a host
+    /// (`@requires`, `@requiresAll`): may it be attached to this object (false if the object
+    /// does not meet the requirement or already carries the type); any other type: may an object
+    /// of it be created in this object's room. Rights for supertypes and brought types with
+    /// required attributes count too. Only types the identity can read count; a create right
+    /// that holds only under a condition counts as `false` (the order decides). Unknown objects
+    /// and objects the identity cannot see give `false` (nothing is revealed).
+    /// A failed `order` or `call` aborts the whole order at its end, even when the module goes
+    /// on and returns success.
     may: func(id: string, art: string) -> result<bool, string>;
     /// What lies directly in room `room` (0.6.6): `{"objects": [{"id", "types"}], "rooms":
     /// [{"id"}], "roomsMore", "next"}`, only what the identity may read (`types`: the types it may read,

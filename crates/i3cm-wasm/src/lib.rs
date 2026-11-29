@@ -299,24 +299,46 @@ impl Runtime {
     /// Run an operation inside an already open session (scheduler: the claim is part of it).
     pub(crate) async fn run_in(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<Value> {
         let order = self.shared(session);
-        let mut res = run_frame(self.inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, params.to_string()).await;
-        if let (Ok(Ok(_)), Some(e)) = (&res, order.failure()) {
-            res = Ok(Err(err(e)));
-        }
-        if let Ok(Ok(_)) = &res {
-            let mut c = ctx.clone();
-            let end = async {
-                settle(&self.inner, &order, &mut c).await?;
-                run_commit_hooks(&self.inner, &order, &mut c).await
-            };
-            if let Err(e) = end.await {
-                res = Ok(Err(err(e)));
-            } else if let Some(e) = order.failure() {
-                res = Ok(Err(err(e)));
+        let res = run_frame(self.inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, params.to_string()).await;
+        // a kernel error keeps its kind (status): it is not passed through the module's error text
+        let mut kernel: Option<BaseError> = None;
+        match &res {
+            Ok(Ok(_)) => {
+                if let Some(e) = order.failure() {
+                    kernel = Some(e);
+                } else {
+                    let mut c = ctx.clone();
+                    let end = async {
+                        settle(&self.inner, &order, &mut c).await?;
+                        run_commit_hooks(&self.inner, &order, &mut c).await
+                    };
+                    // the first failed order or call of the module comes first: a later error
+                    // may only be its consequence (an aborted transaction)
+                    if let Err(e) = end.await {
+                        kernel = Some(order.failure().unwrap_or(e));
+                    } else if let Some(e) = order.failure() {
+                        kernel = Some(e);
+                    }
+                }
             }
+            // the module passed on the error of a failed order or call: the kernel's own error
+            // keeps its status
+            Ok(Err(e)) => {
+                if let Some(f) = order.failure() {
+                    if module_error(e).error_id == f.error_id {
+                        kernel = Some(f);
+                    }
+                }
+            }
+            Err(_) => {}
         }
         let session = order.session.lock().await.take();
         let Some(session) = session else { return Err(BaseError::internal("order lost its session")) };
+        if let Some(e) = kernel {
+            session.discard_staged(&self.store);
+            session.abort().await;
+            return Err(e.with("module", module).with("op", op));
+        }
         match res {
             Ok(Ok(out)) => {
                 let mut c = ctx.clone();
@@ -388,11 +410,20 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
     let rooms_before = ctx.rooms.clone();
     let shared = shared_with(inner, store, session);
     let res = async {
+        // the first failed order or call of a hook comes first, and nothing runs on after it: a
+        // later error may only be its consequence (an aborted transaction)
+        let first = |e: BaseError| shared.failure().unwrap_or(e);
         for (i, op) in order.ops.iter().enumerate() {
-            apply_with_hooks(inner, &shared, ctx, op, 0).await.map_err(|e| e.with("op_index", i))?;
+            apply_with_hooks(inner, &shared, ctx, op, 0).await.map_err(|e| first(e).with("op_index", i))?;
+            if let Some(e) = shared.failure() {
+                return Err(e.with("op_index", i));
+            }
         }
-        settle(inner, &shared, ctx).await?;
-        run_commit_hooks(inner, &shared, ctx).await?;
+        settle(inner, &shared, ctx).await.map_err(first)?;
+        if let Some(e) = shared.failure() {
+            return Err(e);
+        }
+        run_commit_hooks(inner, &shared, ctx).await.map_err(first)?;
         // a hook that went on after a failed order or call does not get half of it committed
         match shared.failure() {
             Some(e) => Err(e),

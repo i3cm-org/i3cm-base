@@ -2812,6 +2812,10 @@ fn may_create_answers_as_the_order_checks() {
             profiles.push(json!({"name": "example:personDoc", "includes": [], "guardian": false, "rights": [
                 {"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"},
                 {"sign": "+", "art": ["create"], "types": ["example:Doc"], "room": "root"}]}));
+            profiles.push(json!({"name": "example:blindDoc", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "root"},
+                {"sign": "+", "art": ["create"], "types": ["example:Doc"], "room": "root"},
+                {"sign": "block", "art": ["read"], "types": ["example:Doc"], "room": "root"}]}));
         });
         let e = Env::with_catalog(&cat, &db_named("mo_test")).await;
         e.activate().await;
@@ -2848,6 +2852,22 @@ fn may_create_answers_as_the_order_checks() {
         let (_, pt) = person(&e, &format!("mp{}", rand_u128() % 100000), &["example:personDoc"]).await;
         let (code, v) = call(&e, Method::POST, &pt, "/v1/modules/example/ops/may", Some(json!({"id": o, "art": "create@example:Doc"}))).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "the note part is unreadable: {v}");
+        // a supertype part is read and written through the subtype, but not deleted on its own
+        let (code, v) = e.op("may", json!({"id": m, "art": "delete@example:Note"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "delete asks for a type of the object itself: {v}");
+        let (code, v) = e.op("may", json!({"id": m, "art": "delete@example:Memo"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
+        // an unreadable type already attached tells nothing: the answer is the same with or
+        // without it
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "p", "types": {"example:Note": {"title": "plain"}}},
+            {"op": "create", "ref": "q", "types": {"example:Note": {"title": "with"}, "example:Doc": {"name": "hidden"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (p, q) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["q"].as_str().unwrap().to_string());
+        let (_, bt) = person(&e, &format!("mb{}", rand_u128() % 100000), &["example:blindDoc"]).await;
+        let (_, vp) = call(&e, Method::POST, &bt, "/v1/modules/example/ops/may", Some(json!({"id": p, "art": "create@example:Doc"}))).await;
+        let (_, vq) = call(&e, Method::POST, &bt, "/v1/modules/example/ops/may", Some(json!({"id": q, "art": "create@example:Doc"}))).await;
+        assert_eq!(vp["may"], vq["may"], "no oracle on an unreadable attached type: {vp} {vq}");
     });
 }
 

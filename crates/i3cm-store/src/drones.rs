@@ -329,11 +329,14 @@ impl Store {
                     RequireMode::Any => def.requires.types.iter().any(|r| self.model.set_is_a(&readable, r)),
                     RequireMode::All => def.requires.types.iter().all(|r| self.model.set_is_a(&readable, r)),
                 };
-                if !met || types.get(t) == Some(&false) {
+                // already attached: only a readable type says so (an unreadable one tells nothing,
+                // the order decides)
+                if !met || (readable.contains(t) && types.get(t) == Some(&false)) {
                     return Ok(false);
                 }
-                let explicit: BTreeSet<String> = types.iter().filter(|(_, imp)| !**imp).map(|(x, _)| x.clone()).chain([t.to_string()]).collect();
-                let old = self.model.table_types(&types.keys().cloned().collect());
+                // what the object carries counts as far as the identity can read it
+                let explicit: BTreeSet<String> = types.iter().filter(|(x, imp)| !**imp && readable.contains(x.as_str())).map(|(x, _)| x.clone()).chain([t.to_string()]).collect();
+                let old = readable.clone();
                 let fresh: BTreeSet<String> = self.model.table_types(&self.model.implied_closure_in(&explicit, &ctx.inactive)).difference(&old).cloned().collect();
                 return Ok(creates(&fresh, &path));
             }
@@ -353,7 +356,13 @@ impl Store {
         // types (a mail is a document: write@dms:Document asks for its document part, as an
         // update of that part checks it)
         if let Some(t) = only {
-            if !self.model.table_types(&types.keys().cloned().collect()).contains(t) || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+            // read and write reach a supertype part; delete and remove only a type of the object
+            // itself (a supertype is neither detached nor moved on its own)
+            let carried = match art {
+                Art::Read | Art::Write => self.model.table_types(&types.keys().cloned().collect()).contains(t),
+                _ => types.contains_key(t),
+            };
+            if !carried || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
                 return Ok(false);
             }
             return self.may_obj(c, ctx, art, t, &path, id).await;
