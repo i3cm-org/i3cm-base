@@ -2,7 +2,7 @@
 # Written by `i3cm-server offers enable collabora`; start with
 #   docker compose -f compose.ui.yaml -f offers/office/collabora.yaml --env-file offers/office.env up -d
 # The office has its own network and no published port: the browser reaches it through the web
-# proxy (I3CM_OFFICE_PORT), the office calls the WOPI host at the public base URL.
+# proxy (I3CM_OFFICE_BIND), the office calls the WOPI host at the public base URL.
 services:
   office:
     image: collabora/code:${I3CM_OFFICE_TAG:-latest}
@@ -34,7 +34,8 @@ services:
   web:
     environment:
       I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}
-    ports: ["${I3CM_OFFICE_PORT:-9980}:9980"]
+    # plain HTTP: TLS ends at a proxy in front (then bound to the loopback address)
+    ports: ["${I3CM_OFFICE_BIND:-127.0.0.1:9980}:9980"]
     volumes:
       - ./offers/office/collabora.nginx.conf:/etc/nginx/conf.d/office.conf:ro
     networks: [default, office]

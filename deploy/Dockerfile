@@ -17,10 +17,12 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY wit wit
 COPY deploy/keys deploy/keys
+# the office offers are compiled into the server (`i3cm-server offers`)
+COPY deploy/offers deploy/offers
 RUN cargo build --release -p i3cm-server -p i3cm-cli
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssl && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 i3cm && useradd --system --uid 10001 --gid i3cm --home-dir /var/lib/i3cm --shell /usr/sbin/nologin i3cm \
  && mkdir -p /var/lib/i3cm/modules /var/lib/i3cm/data && chown -R i3cm:i3cm /var/lib/i3cm
 # node and typecat for source checks in development tenants (POST /v1/catalog/check)

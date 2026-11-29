@@ -88,6 +88,10 @@ fn test_model() -> Model {
     // pages are parts of a scan (deleted and moved with it)
     c.references.push(serde_json::from_value(json!({"name": "t:Page.scan", "holder": {"type": "t:Page", "end": "scan", "min": 0, "max": 1}, "target": {"type": "t:Scan", "end": "pages", "min": 0, "max": null},
         "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
+    // a scan attached to another scan as its part (both with content: the part is guarded by an
+    // office lock of the whole, but holds no lock of its own)
+    c.references.push(serde_json::from_value(json!({"name": "t:Scan.attachedTo", "holder": {"type": "t:Scan", "end": "attachedTo", "min": 0, "max": 1}, "target": {"type": "t:Scan", "end": "attachments", "min": 0, "max": null},
+        "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
     // a scan filed into a team (part of it: linking moves the scan into the team's room)
     c.references.push(serde_json::from_value(json!({"name": "t:Scan.team", "holder": {"type": "t:Scan", "end": "filedIn", "min": 0, "max": 1}, "target": {"type": "t:Team", "end": "scans", "min": 0, "max": null},
         "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
@@ -3244,3 +3248,105 @@ async fn wopi_lock_covers_parts_and_guards_the_buffer() {
     assert!(r["extensions"]["docx"].as_array().unwrap().iter().any(|a| a == "edit"));
 }
 
+
+/// A part of an office-locked file is guarded, but holds no lock: it can neither read, break nor
+/// take over the lock of its whole. View falls back to the edit page; no page, no pass.
+#[tokio::test]
+async fn wopi_parts_hold_no_lock_and_view_falls_back() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let whole = scan(&env, b"w").await;
+    let part = scan(&env, b"p").await;
+    let mut o = Order::new();
+    o.link("t:Scan.attachedTo", part, whole);
+    env.admin.order(&o).await.unwrap();
+    let tw = token(&env.admin, whole, "edit").await;
+    assert_eq!(office.post(whole, &tw, "LOCK", "W", &[]).await.status().as_u16(), 200);
+    let tp = token(&env.admin, part, "edit").await;
+    // the part does not show the whole's lock id
+    let r = office.call(reqwest::Method::POST, part, "", &tp, &[("X-WOPI-Override", "GET_LOCK")], vec![], None).await;
+    assert_eq!(r.headers().get("x-wopi-lock").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default(), "", "no lock id through the part");
+    // unlocking, relocking or saving through the part with the whole's id: refused
+    assert_eq!(office.post(part, &tp, "UNLOCK", "W", &[]).await.status().as_u16(), 409);
+    assert_eq!(office.post(part, &tp, "LOCK", "X", &[("X-WOPI-OldLock", "W")]).await.status().as_u16(), 409);
+    assert_eq!(office.put(part, &tp, "W", b"take", &[]).await.status().as_u16(), 409);
+    // a lock of its own on the part is refused while the whole is locked
+    assert_eq!(office.post(part, &tp, "LOCK", "P", &[]).await.status().as_u16(), 409);
+    // the whole keeps its lock
+    let r = office.call(reqwest::Method::POST, whole, "", &tw, &[("X-WOPI-Override", "GET_LOCK")], vec![], None).await;
+    assert_eq!(r.headers()["x-wopi-lock"], "W");
+    // the lock list of the object: scope, no lock ids; nothing for a reader without rights
+    let http = reqwest::Client::new();
+    let r = http.get(format!("{}/v1/objects/{whole}/locks", env.admin.base_url())).bearer_auth(env.admin.token()).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let body = r.text().await.unwrap();
+    assert!(body.contains("\"content\"") && !body.contains("\"W\""), "{body}");
+    let (_, stranger) = env.person("lock-stranger", &[]).await;
+    let r = http.get(format!("{}/v1/objects/{whole}/locks", env.admin.base_url())).bearer_auth(stranger.token()).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+    // unchanged bytes with a lock that ended: refused, not saved
+    assert_eq!(office.post(whole, &tw, "UNLOCK", "W", &[]).await.status().as_u16(), 200);
+    assert_eq!(office.put(whole, &tw, "W", b"w", &[]).await.status().as_u16(), 409, "unchanged bytes still need the running lock");
+    // detaching the content type of a locked file: refused
+    let mut o = Order::new();
+    o.create("x", None, json!({"t:Scan": {"label": "x"}, "t:Team": {"name": "x"}}));
+    o.content("x", b"x", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Some("x.docx"));
+    let x = env.admin.order(&o).await.unwrap().created["x"];
+    let tx = token(&env.admin, x, "edit").await;
+    assert_eq!(office.post(x, &tx, "LOCK", "X", &[]).await.status().as_u16(), 200);
+    let mut o = Order::new();
+    o.detach(x, "t:Scan");
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("lock.held"));
+    // view on an office that only names an edit page for docx: the edit page, opened read-only
+    let (code, v) = session(&env.admin, whole, "view").await;
+    assert_eq!(code, 200, "{v}");
+    assert!(v["actionUrl"].as_str().is_some_and(|u| u.starts_with("https://office.test/")), "{v}");
+    let tv = v["access_token"].as_str().unwrap().to_string();
+    assert_eq!(office.post(whole, &tv, "LOCK", "V", &[]).await.status().as_u16(), 401, "a view pass writes nothing");
+    // a file type the office does not open: no pass at all
+    let mut o = Order::new();
+    o.create("z", None, json!({"t:Scan": {"label": "z"}}));
+    o.content("z", b"z", "application/zip", Some("z.zip"));
+    let z = env.admin.order(&o).await.unwrap().created["z"];
+    let before: i64 = env.store.client().await.unwrap().query_one("SELECT count(*) FROM wopi_session", &[]).await.unwrap().get(0);
+    let (code, v) = session(&env.admin, z, "view").await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("wopi.no_action")), "{v}");
+    assert!(v["hint"].as_str().is_some());
+    let after: i64 = env.store.client().await.unwrap().query_one("SELECT count(*) FROM wopi_session", &[]).await.unwrap().get(0);
+    assert_eq!(before, after, "no pass without an office page");
+}
+
+/// The last administrator counts only administrators who can get in (valid token or device),
+/// for deactivation as for revoking; inactive accounts are not invited; the token list names kinds.
+#[tokio::test]
+async fn the_last_admin_needs_a_way_in_and_inactive_accounts_are_not_invited() {
+    let env = env().await;
+    let admin = env.init.admin_account;
+    let admins = env.init.admin_group;
+    // a second administrator without any token or device yet
+    let mut o = Order::new();
+    o.create("p", None, json!({"base:Person": {"lastName": "Nowayin"}, "base:PersonAccount": {"login": "nowayin"}}));
+    o.create("m", None, json!({"base:GroupMembership": {}}));
+    o.link("base:GroupMembership.group", "m", admins).link("base:GroupMembership.member", "m", "p");
+    let second = env.admin.order(&o).await.unwrap().created["p"];
+    let mut o = Order::new();
+    o.update(admin, json!({"base:PersonAccount": {"deactivated": true}}));
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("tenant.last_admin"), "the second administrator cannot sign in yet: {e:?}");
+    // inviting a deactivated person: its own error
+    let mut o = Order::new();
+    o.create("q", None, json!({"base:Person": {"lastName": "Off"}, "base:PersonAccount": {"login": "off", "deactivated": true}}));
+    let off = env.admin.order(&o).await.unwrap().created["q"];
+    let (st, v) = invite(&env, &env.init.token, Some(off)).await;
+    assert_eq!((st, v["error_id"].as_str()), (400, Some("invitation.inactive")), "{v}");
+    assert!(v["hint"].as_str().is_some_and(|h| h.contains("deactivated")), "{v}");
+    // once the second administrator holds a valid token, the first may step down
+    let t = env.admin.create_token(second).await.unwrap();
+    let kinds: Vec<String> = env.admin.tokens().await.unwrap().into_iter().map(|t| t.kind).collect();
+    assert!(kinds.iter().all(|k| k == "bearer" || k == "device") && !kinds.is_empty(), "{kinds:?}");
+    let mut o = Order::new();
+    o.update(admin, json!({"base:PersonAccount": {"deactivated": true}}));
+    env.admin.order(&o).await.unwrap();
+    let _ = t;
+}

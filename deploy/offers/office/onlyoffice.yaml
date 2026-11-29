@@ -2,14 +2,16 @@
 # as the online office. Written by `i3cm-server offers enable onlyoffice`; start with
 #   docker compose -f compose.ui.yaml -f offers/office/onlyoffice.yaml --env-file offers/office.env up -d
 # The office has its own network and no published port: the browser reaches it through the web
-# proxy (I3CM_OFFICE_PORT), the office calls the WOPI host at the public base URL.
+# proxy (I3CM_OFFICE_BIND), the office calls the WOPI host at the public base URL.
 services:
   office:
     image: onlyoffice/documentserver:${I3CM_OFFICE_TAG:-latest}
     environment:
       WOPI_ENABLED: "true"
-      # the WOPI interface does not use the JWT of the editor API
-      JWT_ENABLED: "false"
+      # the editor API (conversion, commands) answers only requests signed with this secret;
+      # the WOPI interface itself is protected by the kernel's session pass and proof keys
+      JWT_ENABLED: "true"
+      JWT_SECRET: ${I3CM_OFFICE_JWT:?set I3CM_OFFICE_JWT (written by i3cm-server offers enable onlyoffice)}
     networks: [office]
     restart: unless-stopped
     deploy:
@@ -23,9 +25,12 @@ services:
   web:
     environment:
       I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}
-    ports: ["${I3CM_OFFICE_PORT:-9980}:9980"]
+      # only the WOPI host may frame the office (filled into the proxy template)
+      I3CM_PUBLIC_URL: ${I3CM_PUBLIC_URL}
+    # plain HTTP: TLS ends at a proxy in front (then bound to the loopback address)
+    ports: ["${I3CM_OFFICE_BIND:-127.0.0.1:9980}:9980"]
     volumes:
-      - ./offers/office/onlyoffice.nginx.conf:/etc/nginx/conf.d/office.conf:ro
+      - ./offers/office/onlyoffice.nginx.conf:/etc/nginx/templates/office.conf.template:ro
     networks: [default, office]
 networks:
   office: {}

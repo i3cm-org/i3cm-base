@@ -19,7 +19,9 @@ is no build step and no server-side rendering. Deploying is copying the director
 ## Frame and modules
 
 `index.html` is the **frame** of the base: sign-in, theme, tree, detail pane and the web components
-modules rely on. Each module delivers **one** file `modules/<namespace>.html` with `<template>`
+modules rely on. The frame speaks the browser's language where it has texts (German, otherwise
+English) and asks the API for error hints in that same language (`Accept-Language`), so a page does
+not mix languages; display names of types and views follow the instance's `I3CM_LANG`. Each module delivers **one** file `modules/<namespace>.html` with `<template>`
 elements (no data) and, if it needs them, its own components (below); the frame loads both for every
 active namespace. Frame and module files do not overlap. The server serves the files of the installed
 modules under `/v1/ui/modules/{path}` without a token (they come from the packages); nginx maps
@@ -55,9 +57,12 @@ A module may bring its own web components and further code for the browser:
   the rest of the UI keeps working.
 * **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
   `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire` and
-  `registerFileAction({ label, applies, run })`: a button next to the files of an object where
-  `applies({ id, name, api })` is (or resolves to) true; `run({ id, name, api, show })` may put an
-  element into the file's preview area with `show` (the module `office` opens files this way);
+  `registerFileAction({ label, applies, run, module?, labelKey? })`: a button next to the files of an
+  object where `applies({ id, name, api })` is (or resolves to) true; `run({ id, name, api, show })` may
+  put an element into the file's preview area with `show`, which wires it like any module element
+  (the module `office` opens files this way). With `module` the button appears only while that module
+  is active in the tenant; `labelKey` names the button text in the module's texts (`label` is the
+  English fallback);
   TypeScript declarations: `tools/typecat/ui-types/i3cm-ui.d.ts`. The frame's components
   (`<base-action>`, `<base-grid-view>`, Fluent) are used by their tags.
 * **Checks** (`typecat check`, the studio, `POST /v1/catalog/check`; `pack` refuses): `ui.compile_error`

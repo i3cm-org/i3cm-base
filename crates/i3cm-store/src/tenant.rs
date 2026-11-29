@@ -255,14 +255,14 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                "SELECT id, account, label, created_at, expires_at, revoked_at, last_used FROM token WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at, id",
+                "SELECT id, account, label, created_at, expires_at, revoked_at, last_used, kind FROM token WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at, id",
                 &[&ctx.tenant, &filter],
             )
             .await
             .map_err(db)?;
         Ok(rows
             .iter()
-            .map(|r| TokenInfo { id: r.get(0), account: r.get(1), label: r.get(2), created_at: r.get(3), expires_at: r.get(4), revoked_at: r.get(5), last_used: r.get(6) })
+            .map(|r| TokenInfo { id: r.get(0), account: r.get(1), label: r.get(2), created_at: r.get(3), expires_at: r.get(4), revoked_at: r.get(5), last_used: r.get(6), kind: r.get(7) })
             .collect())
     }
 
@@ -306,6 +306,9 @@ pub struct TokenInfo {
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub last_used: Option<DateTime<Utc>>,
+    /// `bearer` (a token) or `device` (the cookie of a signed-in browser).
+    #[serde(default)]
+    pub kind: String,
 }
 
 impl Store {

@@ -196,8 +196,7 @@ impl Session {
             .with("id", id.to_string())
             .with("expected", expected.to_string())
             .with("current", current.to_string())
-            .with("objects", serde_json::Value::Array(objects))
-            .hint("decide on the current state in `objects` and repeat with its version"))
+            .with("objects", serde_json::Value::Array(objects)))
     }
 
     pub fn resolve_id(&self, s: &str) -> Option<Uuid> {

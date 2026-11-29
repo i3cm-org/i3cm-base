@@ -38,7 +38,12 @@ export function wire(root: ParentNode, props: Record<string, unknown>): number;
 
 /** An action on a file of an object, offered by module code next to the file in the frame. */
 export interface FileAction {
+  /** The button text (English); with `module` and `labelKey` the module's text in the user's language. */
   label: string;
+  /** The module offering the action: shown only while the module is active in the tenant. */
+  module?: string;
+  /** Key of the button text in the module's texts (i18n). */
+  labelKey?: string;
   applies(file: { id: string; name: string; api: Api }): boolean | Promise<boolean>;
   run(ctx: { id: string; name: string; api: Api; show: (element: Node) => void }): void | Promise<void>;
 }

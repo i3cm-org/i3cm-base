@@ -130,7 +130,7 @@ pub fn normalize(vt: &ValueType, attr: &str, v: &Value) -> Result<Value> {
         ValueType::Enum { values } => {
             let x = s()?;
             if !values.iter().any(|e| e == x) {
-                return Err(bad(attr, "value not in enum").with("allowed", values.join(", ")).hint(format!("send one of: {}", values.join(", "))));
+                return Err(bad(attr, "value not in enum").with("allowed", values.join(", ")));
             }
             Value::String(x.to_string())
         }

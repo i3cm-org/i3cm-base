@@ -460,8 +460,7 @@ impl Exec<'_> {
                 .with("id", id.to_string())
                 .with("expected", expected.to_string())
                 .with("current", version.to_string())
-                .with("objects", Value::Array(objects))
-                .hint("decide on the current state in `objects` and repeat with its version"));
+                .with("objects", Value::Array(objects)));
         }
         if let Some(r) = self
             .tx
@@ -1086,6 +1085,10 @@ impl Exec<'_> {
                 let relocate = def.part_of && room_a != room_b;
                 if relocate {
                     self.check_relocate(a, &pa, &pb).await?;
+                    // moving the part (and its parts) into the whole's room is refused while an
+                    // online office holds one of them
+                    let all = self.with_parts(a).await?;
+                    self.check_content_lease(&all).await?;
                 }
                 if def.name == "base:Room.parent" {
                     let mut tree = self.ctx.rooms.clone();
@@ -1106,10 +1109,6 @@ impl Exec<'_> {
                     self.ctx.rooms.parent.insert(a, Some(b));
                 }
                 if relocate {
-                    // moving the part (and its parts) into the whole's room is refused while an
-                    // online office holds one of them
-                    let all = self.with_parts(a).await?;
-                    self.check_content_lease(&all).await?;
                     self.relocate(a, room_b).await?;
                 }
                 self.links.push(rid);

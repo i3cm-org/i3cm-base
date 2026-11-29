@@ -35,8 +35,9 @@ export { ApiError } from "./api-error.js";
  */
 export const fileActions = [];
 export function registerFileAction(action) {
-  if (!action || typeof action.label !== "string" || typeof action.applies !== "function" || typeof action.run !== "function")
-    throw new TypeError("registerFileAction({ label, applies, run })");
+  if (!action || typeof action.label !== "string" || typeof action.applies !== "function" || typeof action.run !== "function"
+    || (action.module !== undefined && typeof action.module !== "string") || (action.labelKey !== undefined && typeof action.labelKey !== "string"))
+    throw new TypeError("registerFileAction({ label, applies, run, module?, labelKey? })");
   fileActions.push(action);
 }
 

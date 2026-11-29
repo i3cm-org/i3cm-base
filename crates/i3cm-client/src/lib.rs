@@ -277,6 +277,9 @@ pub struct TokenInfo {
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
     pub last_used: Option<String>,
+    /// `bearer` or `device`.
+    #[serde(default)]
+    pub kind: String,
 }
 
 #[derive(Clone)]

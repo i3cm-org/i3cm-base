@@ -10,6 +10,9 @@ use i3cm_core::{BaseError, Result};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
+/// A token or device that still lets its account in.
+pub(crate) const VALID_TOKEN: &str = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND coalesce(last_used, created_at) >= now() - interval '90 days'";
+
 /// The error for an order that would remove the last administrator.
 pub fn last_admin_error() -> BaseError {
     BaseError::conflict(
@@ -27,11 +30,23 @@ pub(crate) async fn lock_admins<C: GenericClient>(c: &C, tenant: Uuid) -> Result
 }
 
 impl Store {
-    /// Whether the tenant has at least one active (not deleted, not deactivated) account that may
-    /// grant rights at the root room, in the state visible to `c` (inside an open transaction: the
-    /// state including its own writes).
+    /// Whether the tenant has an administrator who can still get in, in the state visible to `c`
+    /// (inside an open transaction: the state including its own writes): an active person account
+    /// (not deleted, not deactivated, no agent or drone) that may grant rights on all types at
+    /// the root room and holds a valid token or device (not revoked, not expired, used within 90
+    /// days). The same measure as for revoking a token or device, so deactivating or demoting an
+    /// administrator is refused when the remaining ones have no way in.
     pub(crate) async fn has_admin<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<bool> {
-        Ok(!self.admins_of(c, tenant, true).await?.is_empty())
+        for a in self.admins_of(c, tenant, false).await? {
+            let actx = self.load_ctx(c, tenant, a).await?;
+            if !actx.subject.may(Art::Grant, ANY, &[actx.rooms.root]) || !self.is_human(c, tenant, a).await? {
+                continue;
+            }
+            if c.query_opt(&format!("SELECT 1 FROM token WHERE tenant_id=$1 AND account=$2 AND {VALID_TOKEN} LIMIT 1"), &[&tenant, &a]).await.map_err(db)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The active accounts that may grant rights at the root room (all of them, or only the

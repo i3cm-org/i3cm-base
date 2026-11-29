@@ -182,7 +182,7 @@ impl Store {
     /// The running WOPI lock of an object: (lease id, lock id).
     async fn wopi_lease_of<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Option<(String, String)>> {
         Ok(c
-            .query_opt("SELECT id, coalesce(wopi_lock_id,'') FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope='content' AND expires_at > now() LIMIT 1", &[&tenant, &id])
+            .query_opt("SELECT id, wopi_lock_id FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope='content' AND wopi_lock_id IS NOT NULL AND expires_at > now() LIMIT 1", &[&tenant, &id])
             .await
             .map_err(db)?
             .map(|r| (r.get(0), r.get(1))))
@@ -265,13 +265,15 @@ impl Store {
             return Ok(LockResult::Conflict(r.get(0)));
         }
         let res = match (cur, old) {
-            // Lock on an unlocked file: one lease id over the object and its parts
+            // Lock on an unlocked file: one lease id over the object and its parts; only the
+            // locked object carries the lock id (a part is guarded, it holds no lock of its own)
             (None, None) => {
                 let lid = format!("wopi-{}", Uuid::new_v4());
                 for o in &all {
+                    let lock_id: Option<&str> = (*o == id).then_some(lock);
                     tx.execute(
                         "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, scope, wopi_lock_id) VALUES ($1,$2,$3,'write',$4, now() + make_interval(secs => $5),'content',$6)",
-                        &[&ctx.tenant, &lid, o, &ctx.me(), &LOCK_TTL_SECS, &lock],
+                        &[&ctx.tenant, &lid, o, &ctx.me(), &LOCK_TTL_SECS, &lock_id],
                     )
                     .await
                     .map_err(db)?;
@@ -289,8 +291,8 @@ impl Store {
             (Some((lid, cur)), Some(o)) if cur == o => {
                 let new_lid = format!("wopi-{}", Uuid::new_v4());
                 tx.execute(
-                    "UPDATE lease SET id=$3, wopi_lock_id=$4, expires_at = now() + make_interval(secs => $5) WHERE tenant_id=$1 AND id=$2",
-                    &[&ctx.tenant, &lid, &new_lid, &lock, &LOCK_TTL_SECS],
+                    "UPDATE lease SET id=$3, wopi_lock_id = CASE WHEN object_id=$6 THEN $4 END, expires_at = now() + make_interval(secs => $5) WHERE tenant_id=$1 AND id=$2",
+                    &[&ctx.tenant, &lid, &new_lid, &lock, &LOCK_TTL_SECS, &id],
                 )
                 .await
                 .map_err(db)?;
@@ -310,7 +312,8 @@ impl Store {
         self.wopi_may_write(&**c, ctx, pass).await?;
         let tx = c.transaction().await.map_err(db)?;
         let id = pass.object;
-        tx.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
+        // the same row locks as Lock (object and parts in id order)
+        self.wopi_lock_rows(&tx, ctx.tenant, id).await?;
         let res = match self.wopi_lease_of(&*tx, ctx.tenant, id).await? {
             Some((lid, cur)) if cur == lock => {
                 if refresh {
@@ -341,7 +344,7 @@ impl Store {
             check_lock_id(l)?;
         }
         let id = pass.object;
-        let (lease, media, filename, cur_sha, start) = {
+        let (lease, media, filename, cur_sha, start, version) = {
             let c = self.client().await?;
             self.wopi_may_write(&**c, ctx, pass).await?;
             let cur = c
@@ -360,9 +363,13 @@ impl Store {
                 Some(r) => (r.get::<_, String>(1), r.get::<_, Option<String>>(2), Some(r.get::<_, String>(0))),
                 None => ("application/octet-stream".to_string(), None, None),
             };
-            let start: std::time::SystemTime = c.query_one("SELECT now()", &[]).await.map_err(db)?.get(0);
-            (lease.map(|(lid, _)| lid), media, filename, sha, start)
+            let r = c.query_one("SELECT now(), coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
+            let (start, version): (std::time::SystemTime, i64) = (r.get(0), r.get(1));
+            (lease.map(|(lid, _)| lid), media, filename, sha, start, version)
         };
+        // without a lock the file was empty when checked: the write expects that state (a
+        // parallel write in between makes the order refuse it)
+        let expect = if lease.is_none() { Some(expect.unwrap_or(version)) } else { expect };
         let sha = hex::encode(sha2::Sha256::digest(data));
         if autosave {
             let (Some(lid), Some(l)) = (lease, lock) else {
@@ -408,9 +415,30 @@ impl Store {
                 Err(e) => return Err(e),
             }
         }
-        // a regular save makes the buffer obsolete: only a buffer written before this save
-        let c = self.client().await?;
-        c.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND updated_at <= $3", &[&ctx.tenant, &id, &start]).await.map_err(db)?;
+        // a regular save makes the buffer obsolete: only a buffer written before this save. With
+        // unchanged bytes nothing was written, so lock and version are checked here under the
+        // object's row lock before the buffer goes
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let now: i64 = tx.query_one("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?.get(0);
+        if cur_sha.as_deref() == Some(sha.as_str()) {
+            if let (Some(lid), Some(l)) = (&lease, lock) {
+                let live = tx
+                    .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id=$3 AND wopi_lock_id=$4 AND expires_at > now()", &[&ctx.tenant, lid, &id, &l])
+                    .await
+                    .map_err(db)?
+                    .is_some();
+                if !live {
+                    let cur = self.wopi_lease_of(&*tx, ctx.tenant, id).await?.map(|(_, l)| l).unwrap_or_default();
+                    return Ok(PutResult::Conflict(cur));
+                }
+            }
+            if expect.is_some_and(|v| v != now) {
+                return Ok(PutResult::Stale);
+            }
+        }
+        tx.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND updated_at <= $3", &[&ctx.tenant, &id, &start]).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
         Ok(PutResult::Saved(self.object_version(ctx, id).await?))
     }
 
@@ -430,9 +458,9 @@ impl Store {
                 (sha, st)
             }
             None => {
-                    let c = self.client().await?;
-                    self.stage_bytes(&**c, data).await?
-                }
+                let c = self.client().await?;
+                self.stage_bytes(&**c, data).await?
+            }
         };
         let cleanup = |st: &Option<String>| {
             if let (Some(st), Some(fs)) = (st, self.files_opt()) {
@@ -469,7 +497,10 @@ impl Store {
         )
         .await
         .map_err(db)?;
-        tx.commit().await.map_err(db)?;
+        let done = tx.commit().await.map_err(db);
+        // the blob is in place; the staging directory is not needed any more
+        cleanup(&staged);
+        done?;
         Ok(None)
     }
 
@@ -515,8 +546,11 @@ impl Store {
 
     /// Discard the buffer.
     pub async fn wopi_drop_buffer(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
-        let c = self.client().await?;
-        self.may_write_part(&**c, ctx, id, has_content(self)).await?;
+        let mut cl = self.client().await?;
+        self.may_write_part(&**cl, ctx, id, has_content(self)).await?;
+        let c = cl.transaction().await.map_err(db)?;
+        // under the object's row lock: a lock taken in between is seen
+        c.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
         // the office may still write the buffer while its lock runs (and an API lock protects it)
         if c.query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id]).await.map_err(db)?.is_some() {
             return Err(BaseError::conflict("lock.held", "the object is locked; the buffer is discarded after the lock ends").hint("wait until the office session or the lock ends, then discard the buffer"));
@@ -525,6 +559,7 @@ impl Store {
         if n == 0 {
             return Err(BaseError::not_found("wopi.no_buffer", "the object has no autosave buffer"));
         }
+        c.commit().await.map_err(db)?;
         Ok(())
     }
 }

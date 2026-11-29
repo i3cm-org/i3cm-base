@@ -190,12 +190,12 @@
   <form>
     <h1 class="app-name">i3cm</h1>
     <fluent-field label-position="above">
-      <label slot="label" for="token">Token</label>
+      <label slot="label" for="token" data-t>Token</label>
       <fluent-text-input slot="input" id="token" type="password" autocomplete="off"></fluent-text-input>
-      <fluent-text slot="message" size="200">People sign in by opening the invitation link they were sent. A token (<code>i3cm-server create-token</code>, <code>POST /v1/tokens</code>) can be pasted here instead; it is kept for this page only.</fluent-text>
+      <fluent-text slot="message" size="200"><span data-t>People sign in by opening the invitation link they were sent. A token</span> (<code>i3cm-server create-token</code>, <code>POST /v1/tokens</code>) <span data-t>can be pasted here instead; it is kept for this page only.</span></fluent-text>
     </fluent-field>
     <div class="error" id="login-error"></div>
-    <fluent-button appearance="primary" type="submit">Sign in</fluent-button>
+    <fluent-button appearance="primary" type="submit" data-t>Sign in</fluent-button>
   </form>
 </div>
 
@@ -205,16 +205,16 @@
     <span id="pages"></span>
     <span class="spacer"></span>
     <span class="user" id="user"></span>
-    <fluent-button appearance="transparent" id="theme-toggle" title="Light or dark">Dark</fluent-button>
-    <fluent-button appearance="transparent" id="devices" title="Devices and sign-in links">Devices</fluent-button>
-    <fluent-button appearance="transparent" id="logout">Sign out</fluent-button>
+    <fluent-button appearance="transparent" id="theme-toggle" title="Light or dark" data-t-title>Dark</fluent-button>
+    <fluent-button appearance="transparent" id="devices" title="Devices and sign-in links" data-t data-t-title>Devices</fluent-button>
+    <fluent-button appearance="transparent" id="logout" data-t>Sign out</fluent-button>
   </header>
   <!-- Modules whose code did not load (no silent fallback). -->
   <div id="module-errors" role="alert" hidden></div>
   <main>
     <nav><fluent-tree id="tree" size="small"></fluent-tree></nav>
     <section id="detail">
-      <p class="empty" id="hint">Select an entry in the tree.</p>
+      <p class="empty" id="hint" data-t>Select an entry in the tree.</p>
       <div id="view" hidden>
         <h2 id="title"></h2>
         <div class="meta" id="meta"></div>

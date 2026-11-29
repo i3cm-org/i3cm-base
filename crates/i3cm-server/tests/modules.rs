@@ -2511,7 +2511,8 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
         let xml = format!(r#"<wopi-discovery><proof-key value="" modulus="{}" exponent="{}"/></wopi-discovery>"#, b64(&n), b64(&x));
         let (current, old) = i3cm_api::wopi::parse_discovery(&xml).unwrap();
         let public = "https://erp.example.test";
-        i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig { public_url: public.into(), mode: i3cm_api::wopi::ProofMode::Enforce, current, old, actions: vec![] });
+        i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig { public_url: public.into(), mode: i3cm_api::wopi::ProofMode::Enforce, current, old,
+            actions: vec![i3cm_api::wopi::Action { ext: "txt".into(), name: "edit".into(), urlsrc: "https://office.example.test/edit?".into() }] });
         let (code, v) = e.post("/v1/orders", json!({"ops": [
             {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "doc"}}},
             {"op": "content", "id": "d", "mediaType": "text/plain", "filename": "a.txt", "base64": "YQ=="}]})).await;

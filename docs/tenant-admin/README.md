@@ -59,13 +59,43 @@ and memberships, but its tokens are refused (`auth.account_inactive`) until `dea
 {"ops": [{"op": "update", "id": "<account id>", "types": {"base:PersonAccount": {"deactivated": true}}}]}
 ```
 
-A tenant always keeps at least one active account that can grant rights at the root room. An order that
-would remove the last one (deleting or deactivating the account, detaching its account type, deleting its
-group or membership, unlinking the membership, ending or overriding its profile assignment with `-` or
-`block` rights) is refused with `tenant.last_admin`; make another account an
-administrator first, for example by adding it to the group `admins`.
+A tenant always keeps an administrator who can get in: an active person account that may grant rights
+on all types at the root room and holds a valid token or device (not revoked, not expired, used within
+90 days). An order that would remove the last one (deleting or deactivating the account, detaching its
+account type, deleting its group or membership, unlinking the membership, ending or overriding its
+profile assignment with `-` or `block` rights) is refused with `tenant.last_admin`, and so is revoking
+that administrator's last token or device. The same measure applies everywhere: deactivating the start
+administrator while the second one has not yet redeemed an invitation is refused. Make another person an
+administrator and let them sign in first. If all administrators lost their way in anyway, the operator
+issues a new start token (`i3cm-server create-token`).
 
 ## Inviting people
+
+A person is one object with two parts: `base:Person` (the person) and `base:PersonAccount` (the
+login; it requires the person part). Create both in one step, in the root room:
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"room": "<root room id>", "types": {"base:Person": {"lastName": "Berg", "firstName": "Anna"},
+          "base:PersonAccount": {"login": "anna", "email": "anna@example.org"}}}' $SERVER/v1/objects
+```
+
+`login` is unique in the tenant. The answer names the new object (`id`): that is the account to
+invite. `GET /v1/rooms` names the root room (`init-tenant` printed its id as well).
+
+To make the person an administrator, add the account to the group `admins` (its id: `init-tenant`
+printed it as `admin_group`, or `GET /v1/me/groups` as an administrator):
+
+```json
+{"ops": [
+  {"op": "create", "ref": "m", "room": "<root room id>", "types": {"base:GroupMembership": {}}},
+  {"op": "link", "reference": "base:GroupMembership.group", "from": "m", "to": "<admins group id>"},
+  {"op": "link", "reference": "base:GroupMembership.member", "from": "m", "to": "<account id>"}
+]}
+```
+
+Then invite the person. Until they have redeemed the invitation they have no way in: the protection
+of the last administrator (above) counts only administrators who can sign in.
 
 People sign in through a link, without a password: `POST /v1/invitations {"account": "<person account id>"}`
 (only administrators invite others, and only person accounts) answers a `link` valid for 72 hours
@@ -74,7 +104,9 @@ becomes a device of that person. `GET /v1/invitations` lists open, used, revoked
 invitations, `DELETE /v1/invitations/{id}` revokes one. `GET /v1/devices?account=<id>` lists a person's
 devices and `DELETE /v1/devices/{id}` revokes a lost one at once. A person adds another device of their
 own in the web interface (Devices, "Create a sign-in link"). The last administrator's last device or
-token cannot be revoked (`tenant.last_admin`).
+token cannot be revoked (`tenant.last_admin`). A deactivated or deleted account cannot be invited
+(`invitation.inactive`: activate it first); agent and drone accounts get tokens instead
+(`invitation.not_human`).
 
 ## Tokens for agents
 
@@ -87,8 +119,10 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 ```
 
 The answer shows the token once. `ttl` is in days (default 90, at most 365); a token unused for 90 days
-lapses. `GET /v1/tokens` lists tokens without their secrets (`?account=` filters), `DELETE /v1/tokens/{id}`
-revokes one at once. Anyone may issue a token for themselves without `account`; it never outlives the token
+lapses. `GET /v1/tokens` lists tokens without their secrets (`?account=` filters); it lists the device
+tokens of signed-in people as well (with the device name as label and `kind` `device`; tokens have `kind` `bearer`), so filter by
+`kind` or `account` when looking for agent tokens. `DELETE /v1/tokens/{id}` revokes one at once;
+revoking a token that is already revoked answers `revoked` again (nothing changes). Anyone may issue a token for themselves without `account`; it never outlives the token
 used to issue it.
 
 The agent stores it with `i3cm-init --server … --tenant … < token.txt` and finds everything else in the

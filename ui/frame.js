@@ -15,6 +15,35 @@ import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } 
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
+
+// ---- language of the frame ------------------------------------------------------------------
+// The frame speaks the browser's language when it has texts for it (German), otherwise English,
+// and asks the API for hints in the same language: one language on a page.
+const uiLang = (navigator.language || "en").toLowerCase().startsWith("de") ? "de" : "en";
+const UI_DE = {
+  "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
+  "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
+  "Select an entry in the tree.": "Wähle einen Eintrag im Baum.",
+  "People sign in by opening the invitation link they were sent. A token": "Personen melden sich an, indem sie den Einladungslink öffnen, den sie bekommen haben. Ein Token",
+  "can be pasted here instead; it is kept for this page only.": "kann stattdessen hier eingefügt werden; es gilt nur für diese Seite.",
+  "The token was not accepted.": "Das Token wurde nicht angenommen.",
+  "Load more": "Mehr laden", "List": "Liste", "No entries.": "Keine Einträge.", "Download as XLSX": "Als XLSX herunterladen",
+  "Download as CSV": "Als CSV herunterladen", "Previous": "Zurück", "Next": "Weiter", "Preview": "Vorschau", "Details": "Details",
+  "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter",
+  "Markdown source": "Markdown-Quelle", "This node has no files.": "Dieser Knoten hat keine Dateien.", "Download": "Herunterladen",
+  "No preview for this type.": "Keine Vorschau für diesen Typ.",
+  "This browser is signed in already. Switch it to the invited account?": "Dieser Browser ist schon angemeldet. Zum eingeladenen Konto wechseln?",
+  "Name": "Name", "Signed in": "Angemeldet", "Last used": "Zuletzt genutzt", "Expires": "Läuft ab", "Revoke": "Widerrufen",
+  "Add a device": "Gerät hinzufügen", "Open the link once on the other device. It is valid for 72 hours.": "Öffne den Link einmal auf dem anderen Gerät. Er gilt 72 Stunden.",
+  "Create a sign-in link": "Anmeldelink erstellen", "Open invitations": "Offene Einladungen", "until": "bis", "device": "Gerät",
+  " (this browser)": " (dieser Browser)",
+};
+/** A text of the frame in its language (English is the key). */
+const T = (en) => (uiLang === "de" && UI_DE[en]) || en;
+// static texts of the page (elements marked data-t)
+for (const e of document.querySelectorAll("[data-t]")) e.textContent = T(e.dataset.t || e.textContent.trim());
+for (const e of document.querySelectorAll("[data-t-title]")) e.title = T(e.title);
+document.documentElement.lang = uiLang;
 // ---- configuration and theme --------------------------------------------------------------
 let config = { apiBase: "", appName: "i3cm", brandColor: "#0f6cbd" };
 try { config = { ...config, ...(await (await fetch("config.json", { cache: "no-cache" })).json()) }; } catch {}
@@ -39,7 +68,7 @@ let dark = load("dark") ? load("dark") === "1" : matchMedia("(prefers-color-sche
 function applyTheme() {
   setTheme(dark ? createDarkTheme(brand) : createLightTheme(brand));
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
-  $("#theme-toggle").textContent = dark ? "Light" : "Dark";
+  $("#theme-toggle").textContent = dark ? "Light" : T("Dark");
   // module components follow the theme
   for (const e of wired) e.theme = dark ? "dark" : "light";
   document.dispatchEvent(new CustomEvent("i3cm-theme", { detail: { theme: dark ? "dark" : "light" } }));
@@ -55,7 +84,7 @@ let token = null;
 const authHeaders = () => ({ "X-I3cm-Request": "1", ...(token ? { Authorization: `Bearer ${token}` } : {}) });
 async function api(path, opts = {}) {
   // only paths of the API: nothing goes to another host
-  const r = await fetch(config.apiBase + apiPath(path), { credentials: "same-origin", ...opts, headers: { ...authHeaders(), "Accept-Language": navigator.language, ...(opts.headers || {}) } });
+  const r = await fetch(config.apiBase + apiPath(path), { credentials: "same-origin", ...opts, headers: { ...authHeaders(), "Accept-Language": uiLang, ...(opts.headers || {}) } });
   if (r.status === 401) { resetSession(); throw new ApiError(401, { error_id: "auth.not_signed_in", description: "not signed in" }); }
   // errors carry status, error_id, description, hint and params (module code: instanceof ApiError)
   if (!r.ok) throw await ApiError.from(r);
@@ -155,7 +184,7 @@ const ICONS = {
 };
 
 /**
- * <base-list-view>: items with icon, display name and a secondary line; paged with "Load more",
+ * <base-list-view>: items with icon, display name and a secondary line; paged with T("Load more"),
  * selectable with mouse and keyboard; fires `open` with the item.
  * Set `source = async (offset, limit) => items` (item: {displayName, secondary?, badge?, icon?}).
  */
@@ -163,7 +192,7 @@ class BaseListView extends HTMLElement {
   pageSize = 50;
   set source(fn) { this._source = fn; this.reload(); }
   async reload() {
-    this.items = []; this.replaceChildren(this.ul = el("ul", { class: "lv", role: "listbox", "aria-label": this.getAttribute("label") || "List" }), this.foot = el("div", { class: "lv-foot" }));
+    this.items = []; this.replaceChildren(this.ul = el("ul", { class: "lv", role: "listbox", "aria-label": this.getAttribute("label") || T("List") }), this.foot = el("div", { class: "lv-foot" }));
     this.ul.addEventListener("keydown", (ev) => this.key(ev));
     await this.more();
   }
@@ -182,8 +211,8 @@ class BaseListView extends HTMLElement {
       this.items.push(it); this.ul.append(li);
     }
     this.foot.replaceChildren(
-      this.items.length ? el("span", { class: "gv-info" }, `${this.items.length} shown`) : el("span", { class: "empty" }, "No entries."),
-      page.length === this.pageSize ? el("fluent-button", { size: "small", onclick: () => this.more() }, "Load more") : null);
+      this.items.length ? el("span", { class: "gv-info" }, `${this.items.length} shown`) : el("span", { class: "empty" }, T("No entries.")),
+      page.length === this.pageSize ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : null);
   }
   choose(li, it, open) {
     this.ul.querySelectorAll("li").forEach((x) => { x.setAttribute("aria-selected", x === li ? "true" : "false"); x.tabIndex = x === li ? 0 : -1; });
@@ -212,11 +241,11 @@ class BaseGridView extends HTMLElement {
   async load() {
     const bar = el("div", { class: "gv-bar" },
       this.info = el("span", { class: "gv-info" }, "Loading…"), el("span", { class: "spacer" }),
-      el("fluent-button", { size: "small", onclick: () => this.export("xlsx") }, "Download as XLSX"),
-      el("fluent-button", { size: "small", onclick: () => this.export("csv") }, "Download as CSV"));
+      el("fluent-button", { size: "small", onclick: () => this.export("xlsx") }, T("Download as XLSX")),
+      el("fluent-button", { size: "small", onclick: () => this.export("csv") }, T("Download as CSV")));
     const page = el("div", { class: "lv-foot" },
-      this.prev = el("fluent-button", { size: "small", onclick: () => { this.offset = Math.max(0, this.offset - this.pageSize); this.fill(); } }, "Previous"),
-      this.next = el("fluent-button", { size: "small", onclick: () => { this.offset += this.pageSize; this.fill(); } }, "Next"));
+      this.prev = el("fluent-button", { size: "small", onclick: () => { this.offset = Math.max(0, this.offset - this.pageSize); this.fill(); } }, T("Previous")),
+      this.next = el("fluent-button", { size: "small", onclick: () => { this.offset += this.pageSize; this.fill(); } }, T("Next")));
     this.replaceChildren(el("div", { class: "gv" }, bar, this.tableBox = el("div"), page));
     await this.fill();
   }
@@ -228,7 +257,7 @@ class BaseGridView extends HTMLElement {
       c, this.sort === i ? el("span", { class: "dir" }, this.desc ? "▼" : "▲") : null)));
     const body = r.rows.map((row) => el("tr", { onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: row })) },
       (row.cells.length ? row.cells : [row.displayName]).map((c) => el("td", {}, fmt(c)))));
-    this.tableBox.replaceChildren(r.rows.length ? el("table", {}, el("thead", {}, head), el("tbody", {}, body)) : el("p", { class: "empty" }, "No entries."));
+    this.tableBox.replaceChildren(r.rows.length ? el("table", {}, el("thead", {}, head), el("tbody", {}, body)) : el("p", { class: "empty" }, T("No entries.")));
     this.info.textContent = r.total ? `${this.offset + 1}–${this.offset + r.rows.length} of ${r.total}` : "0 rows";
     this.prev.disabled = this.offset === 0; this.next.disabled = this.offset + r.rows.length >= r.total;
   }
@@ -415,7 +444,7 @@ function tabs(list) {
 }
 
 function table(columns, rows, cell = (r, c) => r[c]) {
-  if (!rows.length) return el("p", { class: "empty" }, "No entries.");
+  if (!rows.length) return el("p", { class: "empty" }, T("No entries."));
   return el("table", {}, el("thead", {}, el("tr", {}, columns.map((c) => el("th", {}, c)))),
     el("tbody", {}, rows.map((r) => el("tr", {}, columns.map((c) => el("td", {}, fmt(cell(r, c))))))));
 }
@@ -448,18 +477,18 @@ async function select(aspect, entry, parentName) {
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   $("#summary").querySelectorAll("base-action").forEach((b) => b.addEventListener("done", () => { if (current?.entry === entry) select(aspect, entry, parentName); }));
   tabs([
-    ...(isObject ? [["Details", async () => table(["Attribute", "Value"], detail.attributes, (r, c) => (c === "Attribute" ? r.label : r.values))]] : []),
+    ...(isObject ? [[T("Details"), async () => table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : r.values))]] : []),
     ...(detail.tabs || []).map((t) => [t.label, async () => tabView(aspect, entry.node, t)]),
-    ["Contents", async () => contentsView(aspect, entry)],
-    ["Index", async () => indexView(aspect, entry, await nodeIndex(aspect, entry.node, entry.name))],
-    ...(isObject ? [["Files", async () => filesView(aspect, entry.node, detail.files || [], detail.node?.id ?? entry.id)]] : []),
+    [T("Contents"), async () => contentsView(aspect, entry)],
+    [T("Index"), async () => indexView(aspect, entry, await nodeIndex(aspect, entry.node, entry.name))],
+    ...(isObject ? [[T("Files"), async () => filesView(aspect, entry.node, detail.files || [], detail.node?.id ?? entry.id)]] : []),
   ]);
   if (isObject) showLocks(detail.node?.id ?? entry.id, entry);
 }
 
 /** Children of a node as a list; opening an item shows it here. */
 function contentsView(aspect, entry) {
-  const lv = el("base-list-view", { label: "Contents" });
+  const lv = el("base-list-view", { label: T("Contents") });
   lv.source = (offset, limit) => api(`/v1/aspects/${encodeURIComponent(aspect)}/children?${q({ node: entry.node, offset, limit })}`).then((r) => r.json())
     .then((xs) => xs.map((c) => ({ ...c, icon: c.file ? "file" : c.id ? "object" : "node", badge: c.count,
       secondary: [c.type, c.file && c.size != null ? `${c.size} bytes` : null, c.changedAt && new Date(c.changedAt).toLocaleString()].filter(Boolean).join(" · ") })));
@@ -499,8 +528,8 @@ function indexView(aspect, entry, md) {
   box.querySelectorAll('a[href^="#link:"]').forEach((a) => a.addEventListener("click", (ev) => {
     ev.preventDefault(); follow(aspect, entry, decodeURIComponent(a.getAttribute("href").slice(6)));
   }));
-  return el("div", {}, front ? el("details", {}, el("summary", {}, "Front matter"), el("pre", {}, front)) : null, box,
-    el("details", {}, el("summary", {}, "Markdown source"), el("pre", {}, md)));
+  return el("div", {}, front ? el("details", {}, el("summary", {}, T("Front matter")), el("pre", {}, front)) : null, box,
+    el("details", {}, el("summary", {}, T("Markdown source")), el("pre", {}, md)));
 }
 
 /** Follow a link of an index: `/_id/<id>` or a path below the node's own directory. */
@@ -525,11 +554,11 @@ async function follow(aspect, entry, target) {
 }
 
 function filesView(aspect, node, files, id) {
-  if (!files.length) return el("p", { class: "empty" }, "This node has no files.");
+  if (!files.length) return el("p", { class: "empty" }, T("This node has no files."));
   const out = el("div", { class: "preview" });
   return el("div", {}, el("ul", { class: "files" }, files.map((f) => el("li", {},
     el("a", { class: "link", onclick: async () => out.replaceChildren(await preview(aspect, node, f)) }, f),
-    el("fluent-button", { size: "small", onclick: () => download(aspect, node, f) }, "Download"),
+    el("fluent-button", { size: "small", onclick: () => download(aspect, node, f) }, T("Download")),
     moduleFileActions(id, f, out)))), out);
 }
 
@@ -537,14 +566,18 @@ function filesView(aspect, node, files, id) {
 function moduleFileActions(id, name, out) {
   const box = el("span", { class: "file-actions" });
   if (!id) return box;
-  // applies may answer later (it may ask the API); buttons appear when it says yes
+  // applies may answer later (it may ask the API); buttons appear when it says yes. Module code
+  // stays loaded in the page: an action of a module not active in this tenant is not offered
   for (const a of fileActions) {
+    if (a.module && !moduleInfo.has(a.module)) continue;
+    const label = a.module && a.labelKey ? textsOf(a.module)(a.labelKey) : a.label;
     Promise.resolve().then(() => a.applies({ id, name, api })).then((yes) => {
       if (!yes) return;
       box.append(el("fluent-button", { size: "small", onclick: async () => {
-        try { await a.run({ id, name, api, show: (e) => out.replaceChildren(e) }); }
+        // what the action shows is wired like any module element (api, texts, language, theme)
+        try { await a.run({ id, name, api, show: (e) => { out.replaceChildren(e); wireModules(out, {}); } }); }
         catch (e) { out.replaceChildren(errorView(e)); }
-      } }, a.label));
+      } }, label && label !== a.labelKey ? label : a.label));
     }).catch(() => {});
   }
   return box;
@@ -565,13 +598,13 @@ async function preview(aspect, node, name) {
   const type = r.headers.get("content-type") || "application/octet-stream";
   const blob = await r.blob();
   const wrap = el("div", {}, el("div", { class: "meta" }, `${name} · ${type} · ${blob.size} bytes `,
-    el("fluent-button", { size: "small", onclick: () => save(blob, name) }, "Download")));
+    el("fluent-button", { size: "small", onclick: () => save(blob, name) }, T("Download"))));
   if (type.startsWith("image/")) wrap.append(el("img", { src: URL.createObjectURL(blob), alt: name }));
   else if (type.startsWith("text/html")) wrap.append(el("iframe", { sandbox: "", srcdoc: await blob.text() }));
   else if (type.startsWith("text/markdown")) { const d = el("div", { class: "md" }); d.innerHTML = DOMPurify.sanitize(marked.parse(await blob.text())); wrap.append(d); }
   else if (type.startsWith("text/") || type.includes("rfc822") || type.includes("json")) wrap.append(el("pre", {}, await blob.text()));
   else if (type === "application/pdf") wrap.append(el("iframe", { src: URL.createObjectURL(blob) }));
-  else wrap.append(el("p", { class: "empty" }, "No preview for this type."));
+  else wrap.append(el("p", { class: "empty" }, T("No preview for this type.")));
   return wrap;
 }
 async function download(aspect, node, name) { save(await (await fileOf(aspect, node, name)).blob(), name); }
@@ -609,11 +642,11 @@ window.addEventListener("hashchange", () => {
 async function redeemInvite(secret) {
   history.replaceState(null, "", location.pathname + location.search);
   const signedIn = await fetch(config.apiBase + "/v1/me", { credentials: "same-origin" }).then((r) => r.ok).catch(() => false);
-  if (signedIn && !confirm("This browser is signed in already. Switch it to the invited account?")) return start();
+  if (signedIn && !confirm(T("This browser is signed in already. Switch it to the invited account?"))) return start();
   const deviceName = (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100);
   const r = await fetch(config.apiBase + "/v1/invitations/redeem", {
     method: "POST", credentials: "same-origin",
-    headers: { "Content-Type": "application/json", "X-I3cm-Request": "1", "Accept-Language": navigator.language },
+    headers: { "Content-Type": "application/json", "X-I3cm-Request": "1", "Accept-Language": uiLang },
     body: JSON.stringify({ secret, deviceName, replace: signedIn }),
   });
   if (!r.ok) {
@@ -638,13 +671,13 @@ async function showDevices() {
       catch (e) { msg.textContent = `${e.message}${e.hint ? " — " + e.hint : ""}`; }
     };
     page.replaceChildren(
-      el("h2", {}, "Devices"),
-      el("table", {}, el("tr", {}, ...["Name", "Signed in", "Last used", "Expires", ""].map((h) => el("th", {}, h))),
+      el("h2", {}, T("Devices")),
+      el("table", {}, el("tr", {}, ...["Name", T("Signed in"), T("Last used"), T("Expires"), ""].map((h) => el("th", {}, h))),
         ...devices.filter((d) => !d.revokedAt).map((d) => el("tr", {},
-          el("td", {}, d.name || "device", d.current ? " (this browser)" : ""), el("td", {}, fmtTime(d.createdAt)), el("td", {}, fmtTime(d.lastUsed)), el("td", {}, fmtTime(d.expiresAt)),
-          el("td", {}, el("fluent-button", { size: "small", onclick: revoke(`/v1/devices/${d.id}`) }, "Revoke"))))),
-      el("h2", {}, "Add a device"),
-      el("p", {}, "Open the link once on the other device. It is valid for 72 hours."),
+          el("td", {}, d.name || T("device"), d.current ? " (this browser)" : ""), el("td", {}, fmtTime(d.createdAt)), el("td", {}, fmtTime(d.lastUsed)), el("td", {}, fmtTime(d.expiresAt)),
+          el("td", {}, el("fluent-button", { size: "small", onclick: revoke(`/v1/devices/${d.id}`) }, T("Revoke")))))),
+      el("h2", {}, T("Add a device")),
+      el("p", {}, T("Open the link once on the other device. It is valid for 72 hours.")),
       el("fluent-button", { appearance: "primary", onclick: async () => {
         try {
           const i = await (await api("/v1/invitations", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).json();
@@ -653,10 +686,10 @@ async function showDevices() {
           navigator.clipboard?.writeText(link).catch(() => {});
           render();
         } catch (e) { msg.textContent = `${e.message}${e.hint ? " — " + e.hint : ""}`; }
-      } }, "Create a sign-in link"),
+      } }, T("Create a sign-in link")),
       msg,
-      invitations.length ? el("h2", {}, "Open invitations") : "",
-      ...invitations.map((i) => el("div", {}, `until ${fmtTime(i.expiresAt)} `, el("fluent-button", { size: "small", onclick: revoke(`/v1/invitations/${i.id}`) }, "Revoke"))),
+      invitations.length ? el("h2", {}, T("Open invitations")) : "",
+      ...invitations.map((i) => el("div", {}, `${T("until")} ${fmtTime(i.expiresAt)} `, el("fluent-button", { size: "small", onclick: revoke(`/v1/invitations/${i.id}`) }, T("Revoke")))),
     );
   };
   document.querySelector("main").hidden = true;

@@ -80,9 +80,16 @@ pub fn action_url(urlsrc: &str, wopi_src: &str) -> String {
 }
 
 /// The origin (scheme, host, port) of a URL, for the content security policy.
+/// Scheme and host in lower case, the default port (80 for http, 443 for https) left out, so
+/// equal origins compare equal.
 pub fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
-    let host = rest.split(['/', '?', '#']).next()?;
+    let scheme = scheme.to_ascii_lowercase();
+    let host = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    let host = match (scheme.as_str(), host.rsplit_once(':')) {
+        ("http", Some((h, "80"))) | ("https", Some((h, "443"))) => h.to_string(),
+        _ => host,
+    };
     (!host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
 
@@ -146,7 +153,7 @@ fn config() -> Result<WopiConfig, BaseError> {
 }
 
 /// Settings from the environment: `I3CM_WOPI_PROOF` (`enforce`, default, or `log`) and
-/// `I3CM_PUBLIC_URL` (required with `enforce`). Answers an operator message when they do not fit.
+/// `I3CM_PUBLIC_URL` (required in both modes). Answers an operator message when they do not fit.
 pub fn mode_from_env() -> Result<(ProofMode, Option<String>), String> {
     let mode = match std::env::var("I3CM_WOPI_PROOF").unwrap_or_default().trim() {
         "" | "enforce" => ProofMode::Enforce,
@@ -158,7 +165,7 @@ pub fn mode_from_env() -> Result<(ProofMode, Option<String>), String> {
     Ok((mode, url))
 }
 
-/// Proof keys in `enforce` are checked against the canonical external URL: without it the
+/// Proof keys are checked (or logged) against the canonical external URL: without it the
 /// instance does not start.
 pub fn check_mode(mode: ProofMode, public_url: Option<&str>) -> Result<(), String> {
     if public_url.is_none() {
@@ -485,7 +492,13 @@ pub(crate) async fn put_file(State(s): State<Store>, h: HeaderMap, uri: axum::ht
     let budget = match tokio::time::timeout(std::time::Duration::from_secs(30), IN_FLIGHT.acquire_many(mib)).await {
         Ok(Ok(p)) => p,
         Ok(Err(_)) => return wopi_error(BaseError::internal("save budget closed")),
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error_id": "wopi.busy", "description": "too many saves at the same time"}))).into_response(),
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error_id": "wopi.busy", "description": "too many saves at the same time", "hint": i3cm_core::hints::hint_for("wopi.busy")})),
+            )
+                .into_response()
+        }
     };
     // reading the body is bounded in time too; an aborted transfer is not a size error
     let body: Bytes = match tokio::time::timeout(std::time::Duration::from_secs(300), axum::body::to_bytes(body, MAX_FILE_BYTES as usize + 1)).await {
@@ -533,16 +546,20 @@ pub(crate) struct SessionBody {
 pub(crate) async fn open_session(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<SessionBody>) -> R<Json<serde_json::Value>> {
     let r = auth(&s, &h).await?;
     let cfg = config()?;
-    let (token, ttl) = s.wopi_open(&r.ctx, id, &b.mode).await?;
     let wopi_src = format!("{}/wopi/files/{id}", cfg.public_url);
-    // the office page for the file's extension and the mode (edit falls back to view when the
-    // office only views this format)
-    let name = s.wopi_info(&r.ctx, &Pass { tenant: r.ctx.tenant, account: r.ctx.me(), object: id, mode: b.mode.clone() }).await.map(|i| i.name).unwrap_or_default();
+    // the office page for the file's extension and the mode, chosen before a pass exists: edit
+    // falls back to view when the office only views this format; view falls back to the edit
+    // page, which a view pass opens read-only (the kernel refuses every write of a view pass)
+    let name = s.wopi_info(&r.ctx, &Pass { tenant: r.ctx.tenant, account: r.ctx.me(), object: id, mode: "view".into() }).await?.name;
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let pick = |n: &str| cfg.actions.iter().find(|a| a.ext == ext && a.name == n);
-    let action = if b.mode == "edit" { pick("edit").or_else(|| pick("view")) } else { pick("view").or_else(|| pick("embedview")) };
-    let url = action.map(|a| action_url(&a.urlsrc, &wopi_src));
-    Ok(Json(json!({"access_token": token, "access_token_ttl": ttl, "wopiSrc": wopi_src, "actionUrl": url, "action": action.map(|a| a.name.clone())})))
+    let action = if b.mode == "edit" { pick("edit").or_else(|| pick("view")) } else { pick("view").or_else(|| pick("embedview")).or_else(|| pick("edit")) };
+    let Some(action) = action else {
+        return Err(BaseError::not_found("wopi.no_action", "the online office does not open this file type").with("extension", ext).into());
+    };
+    let (token, ttl) = s.wopi_open(&r.ctx, id, &b.mode).await?;
+    let url = action_url(&action.urlsrc, &wopi_src);
+    Ok(Json(json!({"access_token": token, "access_token_ttl": ttl, "wopiSrc": wopi_src, "actionUrl": url, "action": action.name})))
 }
 
 /// `GET /v1/office`: whether an online office is set up, its origin and the extensions it
@@ -624,6 +641,9 @@ mod tests {
         assert_eq!(action_url(&a[0].urlsrc, "https://h/wopi/files/1"), "http://o:9980/browser/h/cool.html?WOPISrc=https%3A%2F%2Fh%2Fwopi%2Ffiles%2F1");
         assert_eq!(action_url(&a[1].urlsrc, "https://h/w"), "https://o/x?WOPISrc=https%3A%2F%2Fh%2Fw");
         assert_eq!(origin_of("http://o:9980/browser/x"), Some("http://o:9980".into()));
+        assert_eq!(origin_of("HTTPS://Office.Example.com:443/x"), Some("https://office.example.com".into()));
+        assert_eq!(origin_of("http://o:80/x"), origin_of("http://o/y"));
+        assert_ne!(origin_of("https://o:80/x"), origin_of("https://o/x"));
         assert!(parse_actions(r#"<!DOCTYPE x><wopi-discovery/>"#).is_err());
         // only the discovery's origin (the one the CSP allows)
         let kept = same_origin(a, "http://o:9980/hosting/discovery");

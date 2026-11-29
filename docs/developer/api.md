@@ -526,8 +526,10 @@ request. A token for another account needs the right to grant rights. `ttl` is i
 (default 90, at most 365). Tokens created on the command line expire as well:
 `i3cm-server create-token <tenant> <login> [--ttl <days>]` (default 90, at most 365); the first
 token printed by `init-tenant` is a start key valid for one day. `GET /v1/tokens` lists the caller's tokens, or all tokens of the
-tenant with the right to grant rights (`?account=` filters); `DELETE /v1/tokens/{id}` revokes a
-token at once. A token unused for 90 days lapses (`auth.unused_token`). The tokens of a deactivated
+tenant with the right to grant rights (`?account=` filters). The list holds the device tokens of
+signed-in people too: `kind` is `bearer` for a token and `device` for a browser's cookie (label: the
+device name). `DELETE /v1/tokens/{id}` revokes a token at once; revoking it again answers the same
+(idempotent). A token unused for 90 days lapses (`auth.unused_token`). The tokens of a deactivated
 (`deactivated: true` on the account) or deleted account are refused (`auth.account_inactive`); after
 reactivation they work again.
 
@@ -544,7 +546,8 @@ browser gets a token of its own for that device, kept as a cookie the page canno
 
 - `POST /v1/invitations {"account"?, "ttl"?}` invites the caller (another device; no right needed) or,
   with the right to grant rights at the root room, another account. Only active person accounts
-  (`base:PersonAccount`) are invited; agents and drones get tokens (`invitation.not_human`). A
+  (`base:PersonAccount`) are invited; agents and drones get tokens (`invitation.not_human`), a
+  deactivated or deleted account is refused with `invitation.inactive`. A
   self-invitation, and the device it yields, never outlive the token or device it was made with. The
   answer carries `secret` and `link` (`<I3CM_PUBLIC_URL>/#invite=<secret>`) once; the server keeps only a hash.
   The secret sits in the fragment, so it reaches no server or proxy log.
@@ -584,8 +587,11 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 - `POST /v1/objects/{id}/wopi-session` with `{"mode": "view"}` or `{"mode": "edit"}` answers
   `access_token`, `access_token_ttl` (milliseconds since 1970), `wopiSrc` and `actionUrl`, the
-  office's page for the file (from the office's discovery by the file's extension; `null` when the
-  office does not open it; `edit` falls back to the office's `view` page for formats it only shows).
+  office's page for the file (from the office's discovery by the file's extension). `edit` falls
+  back to the office's `view` page for formats it only shows; `view` falls back to `embedview` and
+  then to the `edit` page, which a view pass opens read-only (every write of a view pass is
+  refused). When the office opens no page for the extension the answer is `404 wopi.no_action` and
+  no pass is issued.
   The browser posts the token to `actionUrl` into an iframe (the module `office` does that). `view`
   needs the right to read the content, `edit` the right to write it.
 - `GET /v1/office` answers whether an office is set up, its origin and the extensions it opens per

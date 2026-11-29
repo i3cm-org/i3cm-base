@@ -18,6 +18,11 @@ const extOf = (name: string) => (name.includes(".") ? name.slice(name.lastIndexO
 
 export class OfficeFrame extends I3cmElement {
   private opened = "";
+  /** A text of the module, or the English one while the frame has not wired its texts. */
+  private text(key: string, english: string): string {
+    const v = this.t ? this.t(key) : key;
+    return v && v !== key ? v : english;
+  }
   update(): void {
     const id = this.getAttribute("object");
     const mode = this.getAttribute("mode") === "view" ? "view" : "edit";
@@ -37,7 +42,7 @@ export class OfficeFrame extends I3cmElement {
       });
       const s = (await r.json()) as { access_token: string; access_token_ttl: number; actionUrl?: string | null };
       if (!s.actionUrl) {
-        this.replaceChildren(el("p", { class: "empty" }, this.t ? this.t("office-not-configured") : "No online office for this file."));
+        this.replaceChildren(el("p", { class: "empty" }, this.text("office-not-configured", "No online office is set up on this instance.")));
         return;
       }
       // a name for the iframe the form posts into (crypto.randomUUID needs a secure context)
@@ -65,6 +70,8 @@ customElements.define("office-frame", OfficeFrame);
 // "Open in office" / "View in office" next to files the office opens
 for (const mode of ["edit", "view"] as const) {
   registerFileAction({
+    module: "office",
+    labelKey: mode === "edit" ? "office-open-edit" : "office-open-view",
     label: mode === "edit" ? "Open in office" : "View in office",
     applies: async ({ name, api }) => {
       const info = await officeInfo(api);

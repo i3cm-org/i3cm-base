@@ -207,11 +207,14 @@ fn spawn_discovery(url: String, mode: i3cm_api::wopi::ProofMode, public_url: Str
             };
             if ok {
                 backoff = 5;
+                let fetched = tokio::time::Instant::now();
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(12 * 3600)) => {}
-                    _ = i3cm_api::wopi::REFRESH.notified() => {}
+                    _ = i3cm_api::wopi::REFRESH.notified() => {
+                        // at most once a minute, counted from the last read (not after the wake-up)
+                        tokio::time::sleep_until(fetched + std::time::Duration::from_secs(60)).await;
+                    }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             } else {
                 tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
                 backoff = (backoff * 3).min(300);

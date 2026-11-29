@@ -130,6 +130,9 @@ impl Store {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let c = self.client().await?;
+        if !self.account_active(&**c, ctx.tenant, target).await? {
+            return Err(BaseError::invalid("invitation.inactive", "the account is deactivated or deleted; an invitation would not let it in").with("account", target.to_string()));
+        }
         if !self.is_human(&**c, ctx.tenant, target).await? {
             return Err(not_human());
         }
@@ -332,7 +335,7 @@ impl Store {
     /// device: not revoked, not expired, used within 90 days. A token that is no longer valid
     /// itself never blocks.
     pub(crate) async fn keeps_admin_access<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
-        const VALID: &str = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND coalesce(last_used, created_at) >= now() - interval '90 days'";
+        const VALID: &str = crate::admin::VALID_TOKEN;
         let Some(row) = c.query_opt(&format!("SELECT account FROM token WHERE tenant_id=$1 AND id=$2 AND {VALID}"), &[&tenant, &id]).await.map_err(db)? else {
             return Ok(true);
         };
