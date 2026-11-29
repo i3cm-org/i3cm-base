@@ -2424,6 +2424,13 @@ fn room_children_lists_direct_readable_children_page_by_page() {
         assert_eq!(code, 200, "{v}");
         let ids: Vec<&str> = v["objects"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap()).collect();
         assert!(ids.contains(&a.as_str()) && ids.contains(&b.as_str()) && !ids.contains(&d.as_str()), "{v}");
+        // a part the reader may not read is not named: an open note that also carries a document
+        let (code, w) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "m", "room": r, "types": {"example:Note": {"title": "mixed", "status": "open"}, "example:Doc": {"name": "hidden"}}}]})).await;
+        assert_eq!(code, 200, "{w}");
+        let m = w["created"]["m"].as_str().unwrap().to_string();
+        let (_, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/children", Some(json!({"room": r, "limit": 500}))).await;
+        let mixed = v["objects"].as_array().unwrap().iter().find(|o| o["id"] == m.as_str()).cloned().unwrap_or_default();
+        assert_eq!(mixed["types"], json!(["example:Note"]), "{v}");
         let (code, v) = e.op("children", json!({"room": r, "limit": 501})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("value.out_of_range")), "{v}");
     });

@@ -141,8 +141,16 @@ impl Store {
                     next = objects.last().and_then(|o: &serde_json::Value| o["id"].as_str()).and_then(|s| Uuid::parse_str(s).ok());
                     break 'scan;
                 }
-                if self.readable_on(c, ctx, id).await? {
-                    let ts: Vec<String> = types_of(c, ctx.tenant, id, None).await?.into_iter().filter(|(_, implied)| !implied).map(|(t, _)| t).collect();
+                // only the types the caller may read are named (nothing about the others)
+                let Some((r, None)) = state_of(c, ctx.tenant, id, None).await? else { continue };
+                let Ok(path) = ctx.rooms.path(r) else { continue };
+                let mut ts: Vec<String> = vec![];
+                for (t, implied) in types_of(c, ctx.tenant, id, None).await? {
+                    if !implied && !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj(c, ctx, Art::Read, &t, &path, id).await? {
+                        ts.push(t);
+                    }
+                }
+                if !ts.is_empty() || self.readable_on(c, ctx, id).await? {
                     objects.push(serde_json::json!({"id": id, "types": ts}));
                 }
             }
