@@ -271,10 +271,8 @@ impl Store {
                     let Some((r, None)) = state_of(c, ctx.tenant, x, None).await? else { continue };
                     let Ok(p) = ctx.rooms.path(r) else { return Ok(false) };
                     let tx = types_of(c, ctx.tenant, x, None).await?;
-                    let blocked = tx.keys().flat_map(|t| self.model.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).any(|t| {
-                        matches!(ctx.subject.decide(Art::Remove, &t, &p), i3cm_core::rights::Decision::Blocked { .. })
-                    });
-                    if blocked || self.blocked_on(c, ctx, Art::Remove, x, &p).await?.is_some() {
+                    // a block on any type, implied ones and supertypes included, with or without condition
+                    if self.blocked_on(c, ctx, Art::Remove, x, &p).await?.is_some() {
                         return Ok(false);
                     }
                     let ex: Vec<&String> = tx.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();

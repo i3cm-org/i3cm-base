@@ -120,8 +120,10 @@ impl Store {
     }
 
     /// Invite an account (default: the caller, for another device). Another account needs the
-    /// right to grant rights at the root room.
-    pub async fn create_invitation(&self, ctx: &Ctx, account: Option<Uuid>, ttl_hours: Option<i64>) -> Result<InvitationIssued> {
+    /// right to grant rights at the root room. A self-invitation never outlives the credential it
+    /// was made with (`caller_expires`): neither the invitation nor the device it yields, as a
+    /// token issued for oneself never outlives the token of the request.
+    pub async fn create_invitation(&self, ctx: &Ctx, account: Option<Uuid>, ttl_hours: Option<i64>, caller_expires: Option<DateTime<Utc>>) -> Result<InvitationIssued> {
         let hours = check_invite_ttl(ttl_hours)?;
         let target = account.unwrap_or_else(|| ctx.me());
         if target != ctx.me() && !Self::may_grant_root(ctx) {
@@ -131,7 +133,8 @@ impl Store {
         if !self.is_human(&**c, ctx.tenant, target).await? {
             return Err(not_human());
         }
-        self.insert_invitation(&**c, ctx.tenant, target, ctx.me(), hours).await
+        let cap = if target == ctx.me() { caller_expires } else { None };
+        self.insert_invitation(&**c, ctx.tenant, target, ctx.me(), hours, cap).await
     }
 
     /// Invite an account without rights check (command line: the first link for the first
@@ -142,16 +145,19 @@ impl Store {
         if !self.is_human(&**c, tenant, account).await? {
             return Err(not_human());
         }
-        self.insert_invitation(&**c, tenant, account, account, hours).await
+        self.insert_invitation(&**c, tenant, account, account, hours, None).await
     }
 
-    async fn insert_invitation<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid, by: Uuid, hours: i64) -> Result<InvitationIssued> {
+    async fn insert_invitation<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid, by: Uuid, hours: i64, cap: Option<DateTime<Utc>>) -> Result<InvitationIssued> {
         let secret = new_secret()?;
-        let expires_at = Utc::now() + Duration::hours(hours);
+        let mut expires_at = Utc::now() + Duration::hours(hours);
+        if let Some(cap) = cap {
+            expires_at = expires_at.min(cap);
+        }
         let id: Uuid = c
             .query_one(
-                "INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING id",
-                &[&tenant, &account, &hash_token(&secret), &by, &expires_at],
+                "INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at, device_expires_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
+                &[&tenant, &account, &hash_token(&secret), &by, &expires_at, &cap],
             )
             .await
             .map_err(db)?
@@ -214,7 +220,7 @@ impl Store {
         let tx = c.transaction().await.map_err(db)?;
         let row = tx
             .query_opt(
-                "UPDATE invitation SET used_at=now() WHERE hash=$1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now() RETURNING id, tenant_id, account",
+                "UPDATE invitation SET used_at=now() WHERE hash=$1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now() RETURNING id, tenant_id, account, device_expires_at",
                 &[&hash],
             )
             .await
@@ -233,6 +239,9 @@ impl Store {
             });
         };
         let (invitation, tenant, account): (Uuid, Uuid, Uuid) = (row.get(0), row.get(1), row.get(2));
+        let cap: Option<DateTime<Utc>> = row.get(3);
+        // one redemption per account at a time: the device limit holds under concurrent attempts
+        tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &account]).await.map_err(db)?;
         if !self.is_human(&*tx, tenant, account).await? {
             return Err(not_human());
         }
@@ -248,7 +257,10 @@ impl Store {
             return Err(BaseError::conflict("device.too_many", "this account has the most devices allowed").with("max", DEVICES_MAX));
         }
         let token = crate::tenant::new_token();
-        let expires_at = Utc::now() + Duration::days(DEVICE_TTL_DAYS);
+        let mut expires_at = Utc::now() + Duration::days(DEVICE_TTL_DAYS);
+        if let Some(cap) = cap {
+            expires_at = expires_at.min(cap);
+        }
         let device: Uuid = tx
             .query_one(
                 "INSERT INTO token (hash, tenant_id, account, label, expires_at, kind) VALUES ($1,$2,$3,$4,$5,'device') RETURNING id",
@@ -266,7 +278,12 @@ impl Store {
     /// Devices of the caller; with the right to grant rights those of another account.
     pub async fn devices(&self, ctx: &Ctx, account: Option<Uuid>) -> Result<Vec<DeviceInfo>> {
         let who = match account {
-            Some(a) if a != ctx.me() && Self::may_grant_root(ctx) => a,
+            Some(a) if a != ctx.me() => {
+                if !Self::may_grant_root(ctx) {
+                    return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
+                }
+                a
+            }
             _ => ctx.me(),
         };
         let c = self.client().await?;
@@ -281,12 +298,6 @@ impl Store {
             .iter()
             .map(|r| DeviceInfo { id: r.get(0), account: r.get(1), name: r.get(2), created_at: r.get(3), last_used: r.get(4), expires_at: r.get(5), revoked_at: r.get(6) })
             .collect())
-    }
-
-    /// Whether a token is a device token.
-    pub async fn is_device(&self, token: Uuid) -> Result<bool> {
-        let c = self.client().await?;
-        Ok(c.query_opt("SELECT kind = 'device' FROM token WHERE id=$1", &[&token]).await.map_err(db)?.is_some_and(|r| r.get(0)))
     }
 
     /// Revoke a token or device (`kind`: `Some("device")` for devices only): one's own, or any of
@@ -317,7 +328,7 @@ impl Store {
         Ok(())
     }
 
-    /// Whether, without the token `id`, an active administrator (no drone) keeps a valid token or
+    /// Whether, without the token `id`, an active administrator (a person) keeps a valid token or
     /// device: not revoked, not expired, used within 90 days. A token that is no longer valid
     /// itself never blocks.
     pub(crate) async fn keeps_admin_access<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
@@ -326,9 +337,12 @@ impl Store {
             return Ok(true);
         };
         let account: Uuid = row.get(0);
+        // a way in counts for a person who can administer everything: grant on all types at the
+        // root room (not only memberships), a person account (no agent, drone or carrier)
         let mut admins = Vec::new();
         for a in self.admins_of(c, tenant, false).await? {
-            if !self.is_drone(c, tenant, a).await? {
+            let actx = self.load_ctx(c, tenant, a).await?;
+            if actx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[actx.rooms.root]) && self.is_human(c, tenant, a).await? {
                 admins.push(a);
             }
         }
@@ -340,5 +354,13 @@ impl Store {
             .await
             .map_err(db)?
             .is_some())
+    }
+}
+
+impl Store {
+    /// Whether a tenant is a development tenant.
+    pub async fn tenant_is_development(&self, tenant: Uuid) -> Result<bool> {
+        let c = self.client().await?;
+        Ok(c.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.is_some_and(|r| r.get(0)))
     }
 }

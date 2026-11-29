@@ -2508,6 +2508,9 @@ async fn list_display_names_from_hosts_without_a_query_per_object() {
 /// A raw request: bearer token and/or device cookie, `X-I3cm-Request` on demand, a source
 /// address of its own (the redeem limit counts per address).
 async fn raw(env: &Env, method: &str, path: &str, body: Option<Value>, bearer: Option<&str>, cookie: Option<&str>, header: bool, ip: &str) -> (u16, reqwest::header::HeaderMap, Value) {
+    // the test client stands for a proxy on the loopback address that names the source address
+    static PROXY: std::sync::Once = std::sync::Once::new();
+    PROXY.call_once(|| unsafe { std::env::set_var("I3CM_TRUSTED_PROXIES", "127.0.0.1") });
     let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
     let mut r = reqwest::Client::new().request(m, format!("{}{}", env.admin.base_url(), path)).header("x-real-ip", ip);
     if let Some(b) = body {
@@ -2677,6 +2680,8 @@ async fn devices_are_listed_and_revoked() {
     let admin_device = v["device"].as_str().unwrap().to_string();
     let (st, _, v) = raw(&env, "DELETE", &format!("/v1/devices/{admin_device}"), None, None, Some(&lea_device), true, &ip).await;
     assert_eq!((st, v["error_id"].as_str()), (404, Some("device.not_found")));
+    let (st, _, v) = raw(&env, "GET", &format!("/v1/devices?account={}", env.init.admin_account), None, None, Some(&lea_device), false, &ip).await;
+    assert_eq!((st, v["error_id"].as_str()), (404, Some("rights.denied")), "no silent fallback to one's own devices");
     // an administrator revokes lea's device: it gets 401 from then on
     let (st, _, v) = raw(&env, "DELETE", &format!("/v1/devices/{lea_device_id}"), None, Some(&env.init.token), None, false, &ip).await;
     assert_eq!(st, 200, "{v}");
@@ -2710,6 +2715,11 @@ async fn the_last_admin_keeps_a_way_in() {
     let (_, h, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
     let device = set_cookie_token(&h);
     let device_id = v["device"].as_str().unwrap().to_string();
+    // a device from a self-invitation never outlives the token it was made with (a one-day start key)
+    let exp = chrono::DateTime::parse_from_rfc3339(v["expiresAt"].as_str().unwrap()).unwrap();
+    assert!(exp < chrono::Utc::now() + chrono::Duration::days(2), "capped by the start key: {exp}");
+    let max_age: i64 = h.get("set-cookie").unwrap().to_str().unwrap().split(';').find_map(|p| p.trim().strip_prefix("Max-Age=")).unwrap().parse().unwrap();
+    assert!(max_age <= 86_400 + 60, "cookie lifetime follows the device: {max_age}");
     let start = env.admin.tokens().await.unwrap().into_iter().find(|t| t.account == env.init.admin_account).unwrap().id;
     let (st, _, v) = raw(&env, "DELETE", &format!("/v1/tokens/{start}"), None, None, Some(&device), true, &ip).await;
     assert_eq!(st, 200, "{v}");
@@ -2725,8 +2735,11 @@ async fn the_last_admin_keeps_a_way_in() {
     env.store.client().await.unwrap().execute("UPDATE token SET expires_at = now() - interval '1 second' WHERE id=$1", &[&Uuid::parse_str(t["id"].as_str().unwrap()).unwrap()]).await.unwrap();
     last(&raw(&env, "DELETE", &format!("/v1/devices/{device_id}"), None, None, Some(&device), true, &ip).await.2);
     // nor the valid token of the deactivated administrator (bob, see above)
+    // signing out needs the request header too (it revokes the device)
+    let (st, _, v) = raw(&env, "POST", "/v1/session/signout", None, None, Some(&device), false, &ip).await;
+    assert_eq!((st, v["error_id"].as_str()), (400, Some("auth.request_header_missing")));
     // signing out removes the cookie, the device stays valid and the answer says why
-    let (st, h, v) = raw(&env, "POST", "/v1/session/signout", None, None, Some(&device), false, &ip).await;
+    let (st, h, v) = raw(&env, "POST", "/v1/session/signout", None, None, Some(&device), true, &ip).await;
     assert_eq!((st, v["revoked"].as_bool(), v["reason"].as_str()), (200, Some(false), Some("tenant.last_admin")), "{v}");
     let c = h.get("set-cookie").unwrap().to_str().unwrap();
     assert!(c.starts_with("i3cm_device=;") && c.contains("Max-Age=0"), "{c}");
@@ -2734,7 +2747,7 @@ async fn the_last_admin_keeps_a_way_in() {
     // with an active second administrator holding a valid token, the device may go
     let (st, _, v) = raw(&env, "PATCH", &format!("/v1/objects/{bob_id}"), Some(json!({"types": {"base:PersonAccount": {"deactivated": false}}})), None, Some(&device), true, &ip).await;
     assert_eq!(st, 200, "{v}");
-    let (st, h, v) = raw(&env, "POST", "/v1/session/signout", None, None, Some(&device), false, &ip).await;
+    let (st, h, v) = raw(&env, "POST", "/v1/session/signout", None, None, Some(&device), true, &ip).await;
     assert_eq!((st, v["revoked"].as_bool()), (200, Some(true)), "{v}");
     assert!(h.get("set-cookie").unwrap().to_str().unwrap().contains("Max-Age=0"));
     assert_eq!(raw(&env, "GET", "/v1/me", None, None, Some(&device), false, &ip).await.0, 401);
@@ -2756,4 +2769,27 @@ async fn redeem_attempts_are_limited() {
     assert_eq!(redeem(&env, "inv_wrong", &some_ip()).await.0, 401);
     tokio::time::sleep(std::time::Duration::from_millis(6500)).await;
     assert_eq!(redeem(&env, "inv_wrong", &ip).await.0, 401);
+}
+
+#[tokio::test]
+async fn device_names_and_numbers_are_limited() {
+    let env = env().await;
+    let (lea_id, _) = env.person("lea-many", &[]).await;
+    let (_, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
+    let long = "x".repeat(101);
+    let (st, _, v) = raw(&env, "POST", "/v1/invitations/redeem", Some(json!({"secret": inv["secret"], "deviceName": long})), None, None, true, &some_ip()).await;
+    assert_eq!((st, v["error_id"].as_str()), (400, Some("device.bad_name")));
+    // up to 20 devices, redeemed concurrently: never more
+    let mut secrets = vec![inv["secret"].as_str().unwrap().to_string()];
+    for _ in 0..21 {
+        secrets.push(invite(&env, &env.init.token, Some(lea_id)).await.1["secret"].as_str().unwrap().to_string());
+    }
+    let codes = futures_util::future::join_all(secrets.iter().map(|s| {
+        let env = &env;
+        async move { redeem(env, s, &some_ip()).await }
+    }))
+    .await;
+    let ok = codes.iter().filter(|c| c.0 == 200).count();
+    assert_eq!(ok, 20, "{:?}", codes.iter().map(|c| (c.0, c.2["error_id"].clone())).collect::<Vec<_>>());
+    assert!(codes.iter().filter(|c| c.0 != 200).all(|c| c.2["error_id"] == "device.too_many"));
 }

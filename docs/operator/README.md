@@ -40,8 +40,10 @@ address of the web interface (for example `https://erp.example.org`) so that lin
 link is valid once; the browser that opens it keeps a device cookie with the `Secure` flag, so the web
 interface must be reached over HTTPS. Only for a development instance on plain HTTP, set
 `I3CM_DEV_HTTP=1`: cookies of development tenants then go without `Secure` (the server warns at start;
-never on a production instance). Redeeming is limited per source address; behind the bundled nginx the
-server takes the address from `X-Real-IP`.
+never on a production instance). Redeeming is limited per source address. Behind a proxy, name the
+proxy in `I3CM_TRUSTED_PROXIES` (addresses or CIDR ranges, for compose the network of the web
+container, e.g. `172.16.0.0/12`): only from there does the server believe the `X-Real-IP` the bundled
+nginx sets; otherwise every request counts for the proxy's own address.
 
 `deploy/compose.ui.yaml` adds the browser UI: a static file server (nginx) delivers `ui/` at `/` and
 passes everything under `/v1`, `/health`, `/guide/agents`, `/openapi.json` and `/skill.zip` to the server under the

@@ -79,6 +79,7 @@ CREATE INDEX IF NOT EXISTS token_account ON token (tenant_id, account);
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'kind') THEN ALTER TABLE token ADD COLUMN kind text NOT NULL DEFAULT 'bearer'; END IF; END $$;
 CREATE TABLE IF NOT EXISTS invitation (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tenant_id uuid NOT NULL, account uuid NOT NULL, hash text UNIQUE NOT NULL, created_by uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, used_at timestamptz, revoked_at timestamptz, device uuid);
 CREATE INDEX IF NOT EXISTS invitation_account ON invitation (tenant_id, account);
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'invitation' AND column_name = 'device_expires_at') THEN ALTER TABLE invitation ADD COLUMN device_expires_at timestamptz; END IF; END $$;
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'profile_right' AND column_name = 'cond') THEN ALTER TABLE profile_right ADD COLUMN cond text; END IF; END $$;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'txn' AND column_name = 'module') THEN

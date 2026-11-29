@@ -53,8 +53,7 @@ fn header_missing() -> BaseError {
 /// Refuse cookie requests that change something without `X-I3cm-Request: 1` (cross-site forms
 /// cannot set the header; SameSite=Strict keeps the cookie off cross-site requests anyway).
 pub async fn require_request_header(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    // sign-out always clears the cookie, also without the header (it only ends a session)
-    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) || req.uri().path() == "/v1/session/signout";
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let h = req.headers();
     if !safe && !has_bearer(h) && cookie_token(h).is_some() && !has_request_header(h) {
         return ApiError::from(header_missing()).into_response();
@@ -76,9 +75,10 @@ fn cookie(value: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
     HeaderValue::from_str(&c).unwrap_or_else(|_| HeaderValue::from_static("i3cm_device=; Path=/v1; Max-Age=0"))
 }
 
-/// The header that removes the cookie in the browser.
-fn clear_cookie() -> HeaderValue {
-    cookie("", 0, !dev_http())
+/// The header that removes the cookie in the browser, with the flags it was set with (`Secure`
+/// unless a development tenant on a plain-HTTP development instance).
+fn clear_cookie(development: bool) -> HeaderValue {
+    cookie("", 0, !(dev_http() && development))
 }
 
 // ---- rate limit ------------------------------------------------------------------------------
@@ -109,36 +109,83 @@ struct Limiter {
 
 static LIMITER: Mutex<Option<Limiter>> = Mutex::new(None);
 
-/// One redeem attempt from `addr`: within 10 per minute per address and 100 per instance.
+/// Addresses kept in the per-address table at most (an attacker rotating addresses is held by
+/// the instance limit; the table stays bounded).
+const LIMITER_MAX_ADDRESSES: usize = 10_000;
+
+/// One redeem attempt from `addr`: within 10 per minute per address and 100 per instance. The
+/// instance limit is taken first, so refused attempts leave no entry behind.
 fn allow_redeem(addr: IpAddr) -> bool {
     let now = Instant::now();
     let mut g = LIMITER.lock().unwrap_or_else(|e| e.into_inner());
     let l = g.get_or_insert_with(|| Limiter { global: Bucket { tokens: REDEEM_PER_INSTANCE, at: now }, per: HashMap::new() });
-    if l.per.len() > 10_000 {
-        // forget addresses whose bucket is full again
+    // an address whose bucket refilled completely (one minute) needs no entry any more
+    if l.per.len() >= LIMITER_MAX_ADDRESSES {
         l.per.retain(|_, b| now.duration_since(b.at).as_secs() < 60);
     }
-    let b = l.per.entry(addr).or_insert(Bucket { tokens: REDEEM_PER_ADDRESS, at: now });
-    if !b.take(REDEEM_PER_ADDRESS, now) {
+    if let Some(b) = l.per.get_mut(&addr) {
+        let mut probe = Bucket { tokens: b.tokens, at: b.at };
+        if !probe.take(REDEEM_PER_ADDRESS, now) {
+            return false;
+        }
+        if !l.global.take(REDEEM_PER_INSTANCE, now) {
+            return false;
+        }
+        *b = probe;
+        return true;
+    }
+    if !l.global.take(REDEEM_PER_INSTANCE, now) {
         return false;
     }
-    l.global.take(REDEEM_PER_INSTANCE, now)
+    if l.per.len() < LIMITER_MAX_ADDRESSES {
+        l.per.insert(addr, Bucket { tokens: REDEEM_PER_ADDRESS - 1.0, at: now });
+    }
+    true
 }
 
-/// The source address: the peer, or behind a proxy on a private or loopback address the
-/// address the proxy names in `X-Real-IP`.
+/// Proxies whose `X-Real-IP` is believed (`I3CM_TRUSTED_PROXIES`: addresses or CIDR ranges,
+/// comma-separated); without it the peer address counts, whatever a client sends.
+fn trusted_proxy(peer: IpAddr) -> bool {
+    std::env::var("I3CM_TRUSTED_PROXIES").is_ok_and(|list| in_list(&list, peer))
+}
+
+/// Whether `peer` is one of the addresses or CIDR ranges in `list` (comma-separated).
+fn in_list(list: &str, peer: IpAddr) -> bool {
+    let peer = peer.to_canonical();
+    list.split(',').map(str::trim).filter(|x| !x.is_empty()).any(|entry| {
+        let (net, bits) = match entry.split_once('/') {
+            Some((n, b)) => (n, b.parse::<u32>().ok()),
+            None => (entry, None),
+        };
+        let Ok(net) = net.parse::<IpAddr>() else { return false };
+        match (net.to_canonical(), peer) {
+            (IpAddr::V4(n), IpAddr::V4(p)) => {
+                let bits = bits.unwrap_or(32).min(32);
+                let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+                (u32::from(n) & mask) == (u32::from(p) & mask)
+            }
+            (IpAddr::V6(n), IpAddr::V6(p)) => {
+                let bits = bits.unwrap_or(128).min(128);
+                let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+                (u128::from(n) & mask) == (u128::from(p) & mask)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The source address: the peer (IPv4-mapped addresses as IPv4), or the address a trusted
+/// proxy names in `X-Real-IP`.
 fn source(ext: &axum::http::Extensions, h: &HeaderMap) -> IpAddr {
-    let peer = ext.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let trusted = peer.is_none_or(|ip| match ip {
-        IpAddr::V4(v) => v.is_loopback() || v.is_private(),
-        IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00,
-    });
-    let forwarded = h.get("x-real-ip").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<IpAddr>().ok());
-    match (trusted, forwarded, peer) {
-        (true, Some(f), _) => f,
-        (_, _, Some(p)) => p,
-        _ => IpAddr::from([0, 0, 0, 0]),
+    let Some(peer) = ext.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical()) else {
+        return IpAddr::from([0, 0, 0, 0]);
+    };
+    if trusted_proxy(peer)
+        && let Some(f) = h.get("x-real-ip").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<IpAddr>().ok())
+    {
+        return f.to_canonical();
     }
+    peer
 }
 
 // ---- handlers --------------------------------------------------------------------------------
@@ -153,7 +200,7 @@ pub struct InviteBody {
 /// `POST /v1/invitations`: invite oneself (another device) or, as administrator, a person.
 pub async fn invite(State(s): State<Store>, h: HeaderMap, Json(b): Json<InviteBody>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let i = s.create_invitation(&r.ctx, b.account, b.ttl).await?;
+    let i = s.create_invitation(&r.ctx, b.account, b.ttl, r.auth.expires_at).await?;
     let base = std::env::var("I3CM_PUBLIC_URL").unwrap_or_default();
     let link = format!("{}/#invite={}", base.trim_end_matches('/'), i.secret);
     let mut v = serde_json::to_value(&i).unwrap_or_default();
@@ -203,7 +250,7 @@ pub async fn redeem(State(s): State<Store>, ext: axum::http::Extensions, h: Head
         }
         let d = s.redeem_invitation(&b.secret, b.device_name.as_deref()).await?;
         let secure = !(dev_http() && d.development);
-        let max_age = i3cm_store::invitations::DEVICE_TTL_DAYS * 86_400;
+        let max_age = (d.expires_at.timestamp() - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)).max(0);
         let mut resp = Json(json!({"account": d.account, "device": d.device, "expiresAt": d.expires_at})).into_response();
         resp.headers_mut().insert(header::SET_COOKIE, cookie(&d.token, max_age, secure));
         resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -257,6 +304,7 @@ pub async fn revoke_device(State(s): State<Store>, h: HeaderMap, Path(id): Path<
 /// to revoke. Any other failure answers as an error (the cookie is removed all the same), so a
 /// sign-out is never reported done while the device still works.
 pub async fn signout(State(s): State<Store>, h: HeaderMap) -> Response {
+    let mut development = dev_http();
     let res: R<Value> = async {
         let mut body = json!({"signedOut": true, "revoked": false});
         let Some(t) = cookie_token(&h) else { return Ok(body) };
@@ -265,6 +313,7 @@ pub async fn signout(State(s): State<Store>, h: HeaderMap) -> Response {
             Err(e) if e.kind == ErrorKind::Unauthenticated => return Ok(body),
             Err(e) => return Err(e.into()),
         };
+        development = s.tenant_is_development(a.tenant).await.unwrap_or(false);
         let ctx = match s.ctx(a.tenant, a.account).await {
             Ok(c) => c,
             Err(e) if e.kind == ErrorKind::Unauthenticated => return Ok(body),
@@ -285,7 +334,39 @@ pub async fn signout(State(s): State<Store>, h: HeaderMap) -> Response {
         Ok(body) => Json(body).into_response(),
         Err(e) => e.into_response(),
     };
-    resp.headers_mut().insert(header::SET_COOKIE, clear_cookie());
+    resp.headers_mut().insert(header::SET_COOKIE, clear_cookie(development));
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxies_are_trusted_by_address_or_range_only() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(in_list("172.16.0.0/12", ip("172.18.0.5")));
+        assert!(in_list("172.16.0.0/12", ip("::ffff:172.18.0.5")), "IPv4-mapped counts as IPv4");
+        assert!(!in_list("172.16.0.0/12", ip("192.168.1.9")));
+        assert!(in_list("10.0.0.1, 127.0.0.1", ip("127.0.0.1")));
+        assert!(!in_list("10.0.0.1", ip("10.0.0.2")));
+        assert!(in_list("fd00::/8", ip("fd12::1")));
+        assert!(!in_list("", ip("127.0.0.1")));
+        assert!(!in_list("nonsense", ip("127.0.0.1")));
+    }
+
+    #[test]
+    fn refused_attempts_leave_no_entry_and_the_table_stays_bounded() {
+        let base = 0x0a00_0000u32;
+        let mut allowed = 0;
+        for i in 0..(REDEEM_PER_INSTANCE as u32 + 500) {
+            if allow_redeem(IpAddr::from(std::net::Ipv4Addr::from(base + i))) {
+                allowed += 1;
+            }
+        }
+        assert!(allowed <= REDEEM_PER_INSTANCE as u32 + 1, "the instance limit holds: {allowed}");
+        let n = LIMITER.lock().unwrap().as_ref().unwrap().per.len();
+        assert!(n <= allowed as usize, "only admitted addresses are kept: {n} > {allowed}");
+    }
 }

@@ -537,8 +537,9 @@ browser gets a token of its own for that device, kept as a cookie the page canno
 
 - `POST /v1/invitations {"account"?, "ttl"?}` invites the caller (another device; no right needed) or,
   with the right to grant rights at the root room, another account. Only active person accounts
-  (`base:PersonAccount`) are invited; agents and drones get tokens (`invitation.not_human`). The answer
-  carries `secret` and `link` (`<I3CM_PUBLIC_URL>/#invite=<secret>`) once; the server keeps only a hash.
+  (`base:PersonAccount`) are invited; agents and drones get tokens (`invitation.not_human`). A
+  self-invitation, and the device it yields, never outlive the token or device it was made with. The
+  answer carries `secret` and `link` (`<I3CM_PUBLIC_URL>/#invite=<secret>`) once; the server keeps only a hash.
   The secret sits in the fragment, so it reaches no server or proxy log.
 - `GET /v1/invitations` lists the caller's invitations (an administrator: all of the tenant) with
   `state` (`open`, `used`, `revoked`, `expired`), never the secret; `DELETE /v1/invitations/{id}`
@@ -549,20 +550,23 @@ browser gets a token of its own for that device, kept as a cookie the page canno
   signed in already gets 409 `invitation.session_active` until the request says `"replace": true`
   (no silent switch to another account). The answer sets the cookie `i3cm_device` (`HttpOnly`,
   `SameSite=Strict`, `Path=/v1`, `Secure`) and names account and device; the token is never in the body.
-- With the cookie, a request that changes something must carry `X-I3cm-Request: 1`
+- With the cookie, a request that changes something (sign-out included) must carry `X-I3cm-Request: 1`
   (`auth.request_header_missing` otherwise); reading requests and requests with a bearer token need no
   such header. The server sets no CORS headers: the cookie works on the server's own origin only.
-- `GET /v1/devices` lists the caller's devices (`current` marks this one; an administrator: `?account=`),
+- `GET /v1/devices` lists the caller's devices (`current` marks this one; an administrator: `?account=`,
+  anyone else asking for another account gets 404 `rights.denied`),
   `DELETE /v1/devices/{id}` revokes one (one's own, or any as administrator). A device token lapses
   after 90 days without use and after one year at the latest.
-- `POST /v1/session/signout` always removes the cookie in the browser and revokes the device, unless that
+- `POST /v1/session/signout` (with `X-I3cm-Request: 1`) removes the cookie in the browser and revokes the device, unless that
   would leave no administrator a way in: then `revoked` is false, `reason` is `tenant.last_admin`, and
   the device stays valid.
 
 **The last administrator keeps a way in.** Revoking a device or a token (`DELETE /v1/devices/{id}`,
 `DELETE /v1/tokens/{id}`) is refused with 409 `tenant.last_admin` when afterwards no active
 administrator (no drone) would hold a valid token or device: not revoked, not expired, used within 90
-days. An expired token or one of a deactivated account does not count.
+days. An expired token or one of a deactivated account does not count, nor one of an account that is
+no person or cannot grant rights on all types at the root room. Setting up the first administrator, or
+one who lost every device, is always possible from the command line (`i3cm-server invite`).
 
 ## Modules
 
