@@ -52,6 +52,8 @@ test("inactive requirements are activated first, active ones are skipped", () =>
 test("registry: newest version first by number, installed by name", () => {
   assert.equal(compareVersions("0.10.0", "0.9.2"), 1);
   assert.equal(compareVersions("1.0.0", "1.0.0"), 0);
+  assert.equal(compareVersions("1.0.0", "1.0.0-rc1"), 1, "a release is newer than its prerelease");
+  assert.equal(compareVersions("1.0.0.1", "1.0.0"), 1);
   const v = registryView([
     { name: "crm", version: "0.9.0", requires: [] }, { name: "crm", version: "0.10.1", requires: ["base"], key: "k1" }, { name: "abc", version: "1.0.0" },
   ], [{ name: "crm" }]);
@@ -139,4 +141,26 @@ test("the operator secret goes only to the operator surface and installs from th
   c.forgetSecret();
   await assert.doesNotReject(c.loadRegistry());
   assert.equal(c.operatorApi.calls.length, 2, "without a secret nothing is sent");
+});
+
+test("a refused operator secret is forgotten and does not touch the tenant session", async () => {
+  const c = consoleWith({}, { "GET /v1/operator/registry": { status: 401, body: { error_id: "operator.denied", description: "operator secret required" } } });
+  document.connect(c);
+  await settle();
+  assert.equal(await c.loadRegistry("wrong".repeat(8)), null);
+  assert.ok(c.textContent.includes("operator secret required"));
+  assert.ok(c.textContent.includes("Show registry"), "the form asks again");
+  assert.ok(!c.api.calls.some((x) => x.path.startsWith("/v1/operator")));
+});
+
+test("a failed installation frees the console again", async () => {
+  const c = consoleWith({}, { "GET /v1/operator/registry": { body: [{ name: "crm", version: "1.0.0" }] }, "POST /v1/operator/modules/install": { status: 400, body: { error_id: "operator.install_failed", description: "package checksum differs" } } });
+  document.connect(c);
+  await settle();
+  await c.loadRegistry("s".repeat(40));
+  assert.equal(await c.install("crm"), null);
+  assert.ok(c.textContent.includes("package checksum differs"));
+  const again = await c.install("crm");
+  assert.equal(again, null, "a second attempt is sent, not blocked");
+  assert.equal(c.operatorApi.calls.filter((x) => x.path.endsWith("/install")).length, 2);
 });

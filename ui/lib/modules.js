@@ -82,6 +82,8 @@ export function compareVersions(a, b) {
   const pa = String(a ?? "").split(/[.+-]/), pb = String(b ?? "").split(/[.+-]/);
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
     const x = pa[i] ?? "", y = pb[i] ?? "";
+    // a release is newer than its prerelease (1.0.0 > 1.0.0-rc1)
+    if (x === "" || y === "") { if (x === y) continue; return x === "" ? (/^\d+$/.test(y) ? -1 : 1) : (/^\d+$/.test(x) ? 1 : -1); }
     const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
     const c = nx && ny ? Number(x) - Number(y) : x.localeCompare(y);
     if (c) return c < 0 ? -1 : 1;

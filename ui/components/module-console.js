@@ -4,7 +4,7 @@ import { rightsPreview, activationPlan, activationOrder, registryView, compareRi
 
 const T0 = (s) => s;
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
-const errLine = (e) => el("div", { class: "error" }, e?.message ?? String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
+const errLine = (e) => el("div", { class: "error", role: "alert" }, e?.message ?? String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
 
 /**
  * <base-module-console>: modules of the tenant for its administrators.
@@ -28,11 +28,13 @@ export class BaseModuleConsole extends HTMLElement {
   #error = null;
   #loadError = null;
   #secret = "";
-  #registry = null;
+  #registry = null;   // raw entries of the registry; the view is derived on render
   #regError = null;
   #installNote = null;
   /** Modules installed in this page, in force after the next start of the server. */
   #pending = new Set();
+  /** The version chosen per registry entry (kept across renders). */
+  #picked = new Map();
   #busy = false;
 
   connectedCallback() { if (!this.#modules) this.load(); else this.render(); }
@@ -57,7 +59,7 @@ export class BaseModuleConsole extends HTMLElement {
     this.render();
     return this.#prepared;
   }
-  cancel() { this.#prepared = null; this.render(); }
+  cancel() { this.#prepared = null; this.#error = null; this.render(); }
   /** Accept the red rights of the prepared activation (a click on the box, or a test). */
   accept(yes = true) { if (this.#prepared) { this.#prepared.accepted = yes; this.render(); } }
   get prepared() { return this.#prepared; }
@@ -69,7 +71,7 @@ export class BaseModuleConsole extends HTMLElement {
     if (!p || this.#busy) return null;
     const red = p.steps.some((s) => s.rights.some((r) => r.color === "red"));
     if (red && !p.accepted) { this.#error = new Error(this.t("Accept the rights marked red first.")); this.render(); return null; }
-    if (p.order.missing.length || p.order.cycle) return null;
+    if (p.order.missing.length || p.order.cycle) { this.#error = new Error(this.t("This module cannot be activated: see above.")); this.render(); return null; }
     this.#busy = true; this.#error = null; this.render();
     const done = [];
     try {
@@ -81,6 +83,8 @@ export class BaseModuleConsole extends HTMLElement {
     this.#busy = false;
     this.#result = { done, failed: this.#error ? p.steps[done.length]?.name ?? null : null };
     this.#prepared = null;
+    // what the server answered counts even if reading the list again fails
+    for (const a of done) { const m = this.#modules?.find((x) => x.name === a.module); if (m) m.active = true; }
     if (done.length) this.dispatchEvent(new CustomEvent("activated", { detail: done, bubbles: true }));
     await this.load();
     return this.#result;
@@ -89,11 +93,11 @@ export class BaseModuleConsole extends HTMLElement {
   // ---- operator: registry and installation ----
   /** Keep the operator secret in memory (never stored) and list the registry with it. */
   async loadRegistry(secret = this.#secret) {
-    this.#secret = secret; this.#regError = null; this.#installNote = null;
-    try { this.#registry = registryView(await (await this.#operator("/v1/operator/registry")).json(), this.#modules); }
-    catch (e) { this.#regError = e; this.#registry = null; }
+    this.#secret = secret; this.#regError = null;
+    try { this.#registry = await (await this.#operator("/v1/operator/registry")).json(); }
+    catch (e) { this.#regError = e; this.#registry = null; this.#denied(e); }
     this.render();
-    return this.#registry;
+    return this.#registry && registryView(this.#registry, this.#modules);
   }
   /** Install `name` (at `version`, else the newest) from the registry; in force after the next start. */
   async install(name, version) {
@@ -105,11 +109,13 @@ export class BaseModuleConsole extends HTMLElement {
       this.#installNote = { name, version, answer };
       this.#pending.add(name);
       this.dispatchEvent(new CustomEvent("installed", { detail: answer, bubbles: true }));
-    } catch (e) { this.#regError = e; }
+    } catch (e) { this.#regError = e; this.#denied(e); }
     this.#busy = false;
     this.render();
     return answer;
   }
+  /** A refused secret is forgotten, so that the form asks again (the tenant session is not touched). */
+  #denied(e) { if (e?.status === 401) { this.#secret = ""; this.#registry = null; } }
   forgetSecret() { this.#secret = ""; this.#registry = null; this.#installNote = null; this.render(); }
   async #operator(path, init = {}) {
     if (!this.#secret) throw new ApiError(401, { error_id: "operator.denied", description: this.t("The operator secret is missing.") });
@@ -120,6 +126,13 @@ export class BaseModuleConsole extends HTMLElement {
 
   // ---- rendering ----
   render() {
+    // the whole component is rebuilt: the focused control (data-focus) gets the focus back
+    const active = globalThis.document?.activeElement;
+    const focus = active && this.contains?.(active) ? active.getAttribute?.("data-focus") : null;
+    this.#render();
+    if (focus) this.querySelector?.(`[data-focus="${CSS.escape(focus)}"]`)?.focus();
+  }
+  #render() {
     const t = this.t;
     const mods = this.#modules ?? [];
     const rows = mods.map((m) => el("tr", { "data-module": m.name },
@@ -127,13 +140,13 @@ export class BaseModuleConsole extends HTMLElement {
       el("td", { class: m.active ? "mc-active" : "mc-inactive" }, m.active ? t("active") : t("not active")),
       el("td", {}, [m.mandatory ? t("mandatory") : null, m.developmentOnly ? t("development only") : null, m.code ? t("with code") : null].filter(Boolean).join(", ")),
       el("td", {}, (m.requires ?? []).join(", ") || "—"),
-      el("td", {}, m.active ? "" : el("fluent-button", { size: "small", onclick: () => this.prepare(m.name), disabled: this.#busy }, t("Activate…")))));
-    this.replaceChildren(el("div", { class: "mc" },
+      el("td", {}, m.active ? "" : el("fluent-button", { size: "small", "data-focus": `activate-${m.name}`, onclick: () => this.prepare(m.name), disabled: this.#busy }, t("Activate…")))));
+    this.replaceChildren(el("div", { class: "mc", "aria-busy": this.#busy ? "true" : "false" },
       el("h2", {}, t("Modules")),
       this.#loadError ? errLine(this.#loadError) : null,
       this.#error ? errLine(this.#error) : null,
       this.#modules == null ? el("fluent-spinner", { size: "tiny" }) :
-        mods.length ? el("table", { class: "mc-modules" }, el("thead", {}, el("tr", {}, ...[t("Module"), t("State"), t("Kind"), t("Requires"), ""].map((h) => el("th", {}, h)))), el("tbody", {}, rows))
+        mods.length ? el("table", { class: "mc-modules" }, el("thead", {}, el("tr", {}, ...[t("Module"), t("State"), t("Kind"), t("Requires"), t("Action")].map((h) => el("th", {}, h)))), el("tbody", {}, rows))
           : el("p", { class: "empty" }, t("No modules.")),
       this.#prepared ? this.#renderPrepared() : null,
       this.#result ? this.#renderResult() : null,
@@ -148,13 +161,14 @@ export class BaseModuleConsole extends HTMLElement {
       el("h3", {}, fill(t("Activate {name}"), { name: p.name })),
       p.order.missing.length ? el("p", { class: "error" }, fill(t("Required modules are not installed: {list}"), { list: p.order.missing.join(", ") })) : null,
       p.order.cycle ? el("p", { class: "error" }, fill(t("The modules require each other: {list}"), { list: p.order.cycle.join(" → ") })) : null,
+      p.steps.some((s) => s.plan?.developmentOnly) ? el("p", { class: "error-hint" }, fill(t("Only a development tenant can activate: {list}"), { list: p.steps.filter((s) => s.plan?.developmentOnly).map((s) => s.name).join(", ") })) : null,
       p.steps.length > 1 ? el("p", {}, fill(t("Activated in this order: {list}"), { list: p.steps.map((s) => s.name).join(" → ") })) : null,
       ...p.steps.map((s) => this.#renderStep(s)),
       red ? el("label", { class: "mc-accept" },
-        el("input", { type: "checkbox", checked: p.accepted, onchange: (ev) => this.accept(!!ev.target.checked) }),
+        el("input", { type: "checkbox", "data-focus": "accept", checked: p.accepted, onchange: (ev) => this.accept(!!ev.target.checked) }),
         " ", t("I accept the rights marked red: they reach beyond the module's own rooms or types.")) : null,
       el("div", { class: "mc-bar" },
-        el("fluent-button", { appearance: "primary", disabled: !!blocked || (red && !p.accepted) || this.#busy, onclick: () => this.activate() }, t("Activate")),
+        el("fluent-button", { appearance: "primary", "data-focus": "activate", disabled: !!blocked || (red && !p.accepted) || this.#busy, onclick: () => this.activate() }, t("Activate")),
         el("fluent-button", { onclick: () => this.cancel() }, t("Cancel"))));
   }
 
@@ -176,21 +190,21 @@ export class BaseModuleConsole extends HTMLElement {
     if (!rights.length) return el("p", { class: "empty" }, t("The module brings no rights."));
     const why = { root: t("root room"), room: t("room of another module"), "any-type": t("all types"), "foreign-type": t("types of other modules") };
     return el("table", { class: "mc-rights" },
-      el("thead", {}, el("tr", {}, ...["", t("Profile"), t("Sign"), t("Rights"), t("Types"), t("Room"), t("Condition")].map((h) => el("th", {}, h)))),
+      el("thead", {}, el("tr", {}, ...[t("Reach"), t("Profile"), t("Sign"), t("Rights"), t("Types"), t("Room"), t("Condition")].map((h) => el("th", {}, h)))),
       el("tbody", {}, rights.map((r) => el("tr", { class: `mc-${r.color}`, "data-color": r.color },
-        el("td", { class: "mc-mark", title: r.reasons.map((x) => why[x]).join(", ") }, r.color === "red" ? `▲ ${t("beyond")}` : `● ${t("within")}`),
+        el("td", { class: "mc-mark" }, r.color === "red" ? `▲ ${t("beyond")}` : `● ${t("within")}`, r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why[x]).join(", ")) : null),
         el("td", {}, r.profile), el("td", {}, r.sign ?? ""), el("td", {}, r.art.join(", ")), el("td", {}, r.types.join(", ")),
         el("td", {}, r.room), el("td", {}, r.when ?? "")))));
   }
 
   #renderResult() {
     const t = this.t, res = this.#result;
-    return el("section", { class: "panel mc-result" },
+    return el("section", { class: "panel mc-result", role: "status" },
       ...res.done.map((a) => el("div", { "data-activated": a.module },
         el("h3", {}, fill(t("{name} is active"), { name: a.module })),
-        el("p", {}, [a.txn != null ? `${t("Version")} ${a.txn}` : null, a.rooms?.length ? `${t("Rooms")}: ${a.rooms.join(", ")}` : null,
+        el("p", {}, [a.txn != null ? `${t("Transaction")} ${a.txn}` : null, a.rooms?.length ? `${t("Rooms")}: ${a.rooms.join(", ")}` : null,
           a.carriers?.length ? `${t("Carriers")}: ${a.carriers.join(", ")}` : null, a.imprinted ? fill(t("{n} objects received imprinted types"), { n: a.imprinted }) : null].filter(Boolean).join(" · ")),
-        a.differences.length ? el("div", { class: "error mc-diff" }, t("The server granted other rights than the preview showed:"),
+        a.differences.length ? el("div", { class: "error mc-diff", role: "alert" }, t("The server granted other rights than the preview showed:"),
           el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${d.preview} → ${d.server}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${d.right.room}`)))) : null,
         this.#rightsTable((a.rights ?? []).map((r) => ({ ...r, art: r.art ?? [], types: r.types ?? [], reasons: [] }))))),
       res.failed ? el("p", { class: "error" }, fill(t("{name} was not activated."), { name: res.failed })) : null,
@@ -200,7 +214,7 @@ export class BaseModuleConsole extends HTMLElement {
 
   #renderOperator() {
     const t = this.t;
-    const input = el("input", { type: "password", autocomplete: "off", class: "mc-secret", "aria-label": t("Operator secret") });
+    const input = el("input", { type: "password", autocomplete: "new-password", class: "mc-secret", "aria-label": t("Operator secret"), "data-focus": "secret" });
     return el("section", { class: "panel mc-operator" },
       el("h3", {}, t("Install from the registry")),
       el("p", {}, t("Installing is for the operator of the instance and needs its operator secret (I3CM_OPERATOR_TOKEN). It stays in this page's memory only. A module takes effect after the next start of the server, and is then activated per tenant.")),
@@ -213,10 +227,11 @@ export class BaseModuleConsole extends HTMLElement {
         fill(t("{name} installed"), { name: this.#installNote.answer?.installed?.module ?? this.#installNote.name }), " — ",
         this.#installNote.answer?.note ?? t("in force after the next start"),
         ...(this.#installNote.answer?.installed?.warnings ?? []).map((w) => el("div", { class: "error-hint" }, w))) : null,
-      this.#registry ? (this.#registry.length ? el("table", { class: "mc-registry" },
-        el("thead", {}, el("tr", {}, ...[t("Module"), t("Version"), t("Requires"), t("Installed"), ""].map((h) => el("th", {}, h)))),
-        el("tbody", {}, this.#registry.map((r) => {
-          const pick = el("select", { class: "mc-version", "aria-label": t("Version") }, r.versions.map((v) => el("option", { value: v }, v)));
+      this.#registry ? (registryView(this.#registry, this.#modules).length ? el("table", { class: "mc-registry" },
+        el("thead", {}, el("tr", {}, ...[t("Module"), t("Version"), t("Requires"), t("Installed"), t("Action")].map((h) => el("th", {}, h)))),
+        el("tbody", {}, registryView(this.#registry, this.#modules).map((r) => {
+          const pick = el("select", { class: "mc-version", "aria-label": t("Version"), "data-focus": `version-${r.name}`, onchange: () => this.#picked.set(r.name, pick.value) },
+            r.versions.map((v) => el("option", { value: v, selected: (this.#picked.get(r.name) ?? r.latest) === v }, v)));
           return el("tr", { "data-registry": r.name },
             el("td", {}, r.name), el("td", {}, pick), el("td", {}, r.requires.join(", ") || "—"),
             el("td", {}, this.#pending.has(r.name) ? t("after the next start") : r.installed ? t("yes") : t("no")),
