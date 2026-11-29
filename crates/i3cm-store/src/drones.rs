@@ -57,6 +57,10 @@ fn secret_value(v: &str) -> bool {
     if lower.starts_with("bearer ") || lower.starts_with("basic ") || lower.contains("-----begin") && lower.contains("private key") {
         return true;
     }
+    // a header written into a string: `Authorization: …`, `… Bearer abc…` anywhere
+    if lower.contains("authorization:") || lower.contains("proxy-authorization") || lower.contains("cookie:") || lower.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| (w[0] == "bearer" || w[0].ends_with(":bearer") || w[0] == "basic") && w[1].len() >= 8) {
+        return true;
+    }
     // scheme://user:password@host
     if let Some(i) = t.find("://") {
         let rest = &t[i + 3..];
@@ -1102,10 +1106,16 @@ mod settings_tests {
             (r#"{"hbciPin": "1234"}"#, "hbciPin"),
             (r#"{"imap": {"url": "imaps://user:geheim@mail.example.org"}}"#, "imap.url"),
             (r#"{"header": "Bearer eyJabc"}"#, "header"),
+            (r#"{"headers": {"X-Auth": "Authorization: Bearer abc"}}"#, "headers.X-Auth"),
+            (r#"{"extra": "-H 'Proxy-Authorization: Basic dXNlcjpwYXNz'"}"#, "extra"),
+            (r#"{"h": "Cookie: session=abcdef"}"#, "h"),
+            (r#"{"h": "x Bearer abcdefgh1234"}"#, "h"),
             (r#"{"k": ["-----BEGIN PRIVATE KEY-----\nabc"]}"#, "k[0]"),
         ] {
             assert_eq!(refused(s).as_deref(), Some(key), "{s}");
         }
+        // ordinary prose is fine
+        assert_eq!(refused(r#"{"note": "a basic setting for the bearer of the scan"}"#), None);
         // a URL with a user but no password is fine
         assert_eq!(refused(r#"{"url": "imaps://user@mail.example.org"}"#), None);
     }

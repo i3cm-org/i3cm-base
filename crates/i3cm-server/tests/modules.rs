@@ -2770,6 +2770,25 @@ fn workers_install_signed_and_preview_without_tools() {
         let r2 = install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &dev).unwrap();
         assert!(!r2.signed && !r2.warnings.is_empty(), "{r2:?}");
 
+        // a copy of the modules directory with a changed worker.wasm: that worker stays off
+        let bad = work.join(format!("modules-bad-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(bad.join("workers/mdplain")).unwrap();
+        for f in std::fs::read_dir(&mods).unwrap().flatten().filter(|f| f.path().is_file()) {
+            std::fs::copy(f.path(), bad.join(f.file_name())).unwrap();
+        }
+        for f in std::fs::read_dir(mods.join("workers/mdplain")).unwrap().flatten() {
+            std::fs::copy(f.path(), bad.join("workers/mdplain").join(f.file_name())).unwrap();
+        }
+        let mut wasm = std::fs::read(bad.join("workers/mdplain/worker.wasm")).unwrap();
+        wasm.extend_from_slice(b"\0");
+        std::fs::write(bad.join("workers/mdplain/worker.wasm"), wasm).unwrap();
+        let tampered = Env::with_dir(&cat, &db_url(), &bad).await;
+        let (_, w) = tampered.get("/v1/workers").await;
+        let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
+        assert!(m["loadError"].as_str().is_some_and(|e| e.contains("checksum")) && m["installed"] == false, "{w}");
+        let (code, p) = tampered.post("/v1/workers/mdplain/preview", json!({"inputs": []})).await;
+        assert_eq!((code, p["error_id"].as_str()), (404, Some("worker.unknown")), "{p}");
+
         let e = Env::with_dir(&cat, &db_url(), &mods).await;
         e.activate().await;
         // the control panel lists both with their signature

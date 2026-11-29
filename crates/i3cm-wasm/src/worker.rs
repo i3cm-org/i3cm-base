@@ -108,7 +108,15 @@ pub struct InstallRecord {
     pub key: Option<String>,
     /// SHA-256 of the package.
     pub sha256: String,
+    /// SHA-256 of `worker.wasm` and `worker.json` as unpacked from the package.
+    pub wasm_sha256: String,
+    pub manifest_sha256: String,
     pub installed_at: String,
+}
+
+/// SHA-256 in hex.
+pub fn sha256_hex(b: &[u8]) -> String {
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b))
 }
 
 /// One input of a preview: name, media type, the bytes.
@@ -255,12 +263,18 @@ impl Workers {
                 continue;
             }
             let one = || -> std::result::Result<Loaded, String> {
-                let manifest = Manifest::parse(&std::fs::read(d.join("worker.json")).map_err(|e| format!("worker.json: {e}"))?).map_err(|e| e.description.to_string())?;
+                let manifest_bytes = std::fs::read(d.join("worker.json")).map_err(|e| format!("worker.json: {e}"))?;
+                let manifest = Manifest::parse(&manifest_bytes).map_err(|e| e.description.to_string())?;
                 if manifest.name != name {
                     return Err(format!("worker.json names {}", manifest.name));
                 }
                 let record: InstallRecord = serde_json::from_slice(&std::fs::read(d.join("installed.json")).map_err(|e| format!("installed.json: {e}"))?).map_err(|e| format!("installed.json: {e}"))?;
                 let wasm = std::fs::read(d.join("worker.wasm")).map_err(|e| format!("worker.wasm: {e}"))?;
+                let pkg = std::fs::read(d.join("package.tar.gz")).map_err(|e| format!("package.tar.gz: {e}"))?;
+                // what runs is what was installed: any change since then and the worker stays off
+                if sha256_hex(&pkg) != record.sha256 || sha256_hex(&wasm) != record.wasm_sha256 || sha256_hex(&manifest_bytes) != record.manifest_sha256 {
+                    return Err("files changed since the installation (checksum mismatch); install the package again".into());
+                }
                 let comp = Component::new(&engine, &wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
                 let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
                 Ok(Loaded { manifest, record, pre, dir: d.clone() })

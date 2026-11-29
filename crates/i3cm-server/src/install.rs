@@ -232,7 +232,14 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
     let tmp = root.join(format!(".{}.install-{}", manifest.name, std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let record = InstallRecord { signed: key.is_some(), key, sha256: hex_sha(&pkg), installed_at: chrono::Utc::now().to_rfc3339() };
+    let record = InstallRecord {
+        signed: key.is_some(),
+        key,
+        sha256: hex_sha(&pkg),
+        wasm_sha256: hex_sha(wasm),
+        manifest_sha256: hex_sha(files.get("worker.json").expect("checked")),
+        installed_at: chrono::Utc::now().to_rfc3339(),
+    };
     std::fs::write(tmp.join("worker.json"), files.get("worker.json").expect("checked"))?;
     std::fs::write(tmp.join("worker.wasm"), wasm)?;
     std::fs::write(tmp.join("installed.json"), serde_json::to_vec_pretty(&record)?)?;
