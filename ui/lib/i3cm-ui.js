@@ -42,8 +42,10 @@ export function parseFtl(text) {
 
 /** t(key, args) over a module's i18n ({lang: ftl}) for a language ("de-DE" falls back to "de", then "en"). */
 export function translator(i18n = {}, lang = "en") {
-  const pick = [lang, lang.split("-")[0], "en", ...Object.keys(i18n)].find((l) => i18n[l] != null);
-  const msgs = pick ? parseFtl(i18n[pick]) : {};
+  // key by key: the chosen language over its base language over English (a missing key shows the next one, not its name)
+  const chain = [...new Set([lang, lang.split("-")[0], "en"])].filter((l) => i18n[l] != null);
+  if (!chain.length) { const any = Object.keys(i18n).find((l) => i18n[l] != null); if (any) chain.push(any); }
+  const msgs = Object.assign({}, ...chain.reverse().map((l) => parseFtl(i18n[l])));
   return (key, args = {}) => (msgs[key] ?? key).replace(/\{\s*\$(\w+)\s*\}/g, (_, n) => (args[n] ?? `{$${n}}`));
 }
 

@@ -51,6 +51,8 @@ document.title = config.appName;
 // ---- API ---------------------------------------------------------------------------------
 let token = load("token");
 async function api(path, opts = {}) {
+  // only paths of the API: the token never goes to another host
+  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) throw new TypeError("api(path): the path must start with a single /");
   const r = await fetch(config.apiBase + path, { ...opts, headers: { Authorization: `Bearer ${token}`, "Accept-Language": navigator.language, ...(opts.headers || {}) } });
   if (r.status === 401) { signOut(); throw new ApiError(401, { error_id: "auth.not_signed_in", description: "not signed in" }); }
   // errors carry status, error_id, description, hint and params (module code: instanceof ApiError)
@@ -65,7 +67,13 @@ const fileOf = (a, node, name) => api(`/v1/aspects/${encodeURIComponent(a)}/file
 
 // ---- sign in ----------------------------------------------------------------------------
 function show(id) { for (const s of ["#loading", "#login", "#app"]) $(s).hidden = s !== id; }
-function signOut() { token = null; store("token"); show("#login"); }
+function signOut() {
+  token = null; store("token");
+  // nothing of the previous session stays: catalog, module code state, templates, load errors
+  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map();
+  $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
+  show("#login");
+}
 $("#login form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   token = $("#token").value.trim();
@@ -293,7 +301,10 @@ function moduleFailed(ns, e) {
 }
 /** Give module components inside root the frame's properties (api, context, lang, theme, t, catalog). */
 let catalogPromise = null;
-const catalogOnce = () => (catalogPromise ??= api("/v1/catalog").then((r) => r.json()));
+// a failed read is not kept: the next caller asks again
+const catalogOnce = () => (catalogPromise ??= api("/v1/catalog").then((r) => r.json()).catch((e) => { catalogPromise = null; throw e; }));
+/** The module of a component tag: the longest active namespace `<ns>-` it starts with. */
+const nsOf = (tag) => [...moduleInfo.keys()].filter((ns) => tag.startsWith(`${ns}-`)).sort((a, b) => b.length - a.length)[0] ?? tag.split("-")[0];
 /** The translator of a module's texts (cached per module). */
 const moduleTexts = new Map();
 function textsOf(ns) {
@@ -309,7 +320,7 @@ function wireModules(root, context) {
   const lang = navigator.language || "en";
   const t = textsOf;
   for (const w of [...wired]) if (!w.isConnected) wired.delete(w);
-  wire(root, (e) => { wired.add(e); return { api, context, lang, theme: dark ? "dark" : "light", t: t(e.localName.split("-")[0]), catalog: catalogOnce }; });
+  wire(root, (e) => { wired.add(e); return { api, context, lang, theme: dark ? "dark" : "light", t: t(nsOf(e.localName)), catalog: catalogOnce }; });
 }
 // a component wrote: show the current state again
 document.addEventListener("i3cm-changed", () => {

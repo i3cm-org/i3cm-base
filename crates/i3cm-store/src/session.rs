@@ -95,7 +95,7 @@ pub(crate) async fn commit_seq<C: tokio_postgres::GenericClient>(c: &C, tenant: 
 /// rollback. Transaction numbers are therefore increasing in commit order within a tenant, so a
 /// version is never closed by an older transaction than the one that opened it, and `seq` counts
 /// the committed writing transactions of the tenant without gaps (a rollback undoes the step).
-/// Call this before taking any other lock of the transaction (lock order: clock, then admins).
+/// Lock order of a transaction: objects (by id), then admins, then leases, then the tenant clock.
 /// Seconds a writing transaction waits for the write turn of its tenant held in another container.
 pub const WRITE_WAIT_SECS: u64 = 20;
 
@@ -387,7 +387,7 @@ impl Session {
         if ctx.order.release && !ctx.order.locks.is_empty() {
             // only the objects this order wrote leave a lock that covers more
             c.execute(
-                "DELETE FROM lease WHERE tenant_id=$1 AND holder=$2 AND id = ANY($3) AND object_id = ANY($4)",
+                "DELETE FROM lease WHERE (tenant_id, id, object_id) IN (SELECT tenant_id, id, object_id FROM lease WHERE tenant_id=$1 AND holder=$2 AND id = ANY($3) AND object_id = ANY($4) ORDER BY object_id FOR UPDATE)",
                 &[&ctx.tenant, &ctx.order.holder.unwrap_or(ctx.me()), &ctx.order.locks, &written.iter().copied().collect::<Vec<_>>()],
             )
             .await

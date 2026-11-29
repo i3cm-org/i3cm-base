@@ -686,6 +686,31 @@ impl Store {
         Ok(v)
     }
 
+    /// `GET /v1/generators/{id}/preview`: the next occurrences of the rule and, for a generator
+    /// that clones, the operations its next run would send (templates with the rules applied).
+    /// Nothing is written; rights are checked when the run happens, as the run's account.
+    pub async fn generator_preview(&self, ctx: &Ctx, id: Uuid, count: usize) -> Result<Value> {
+        let g = self.visible_gen(ctx, id).await?;
+        let rule = Rule::parse(&g.rrule)?;
+        let mut next = vec![];
+        let mut t = Utc::now().max(g.since);
+        while next.len() < count.clamp(1, 20) {
+            let Some(n) = rule.next_after(t) else { break };
+            next.push(n);
+            t = n;
+        }
+        let c = self.client().await?;
+        let runs: i64 = c.query_one("SELECT runs FROM generator WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.get(0);
+        let ops = match (g.target.get("clone").and_then(Value::as_bool), next.first()) {
+            (Some(true), Some(due)) => match self.clone_ops(&**c, ctx, &g, *due, runs + 1).await {
+                Ok(ops) => json!(ops),
+                Err(e) => json!({"error": e}),
+            },
+            _ => Value::Null,
+        };
+        Ok(json!({"id": id, "state": g.state, "next": next.iter().map(|d| d.to_rfc3339()).collect::<Vec<_>>(), "run": runs + 1, "ops": ops}))
+    }
+
     /// `PATCH /v1/generators/{id}` (origin decides; identity and origin never change).
     pub async fn update_generator(&self, ctx: &Ctx, id: Uuid, p: &GeneratorPatch) -> Result<Value> {
         let g = self.changeable_gen(ctx, id).await?;

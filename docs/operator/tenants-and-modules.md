@@ -66,7 +66,8 @@ active module. The server serves them from its modules directory under `/v1/ui/m
 token); the nginx of `deploy/compose.ui.yaml` maps `/modules/` there, so installing a module needs no
 copying into the frame. The page is served with a Content Security Policy (`script-src 'self'` plus
 the hash of the frame's import map, `deploy/ui/nginx.conf`): a proxy of your own must pass that header
-on, or set the same value; changing `ui/index.html` changes the hash (`ui/test/csp.test.mjs` fails
+on, or set the same value. The policy allows connections only to the page's own origin
+(`connect-src 'self'`): an API on another host needs that host added there. Changing `ui/index.html` changes the hash (`ui/test/csp.test.mjs` fails
 until both agree).
 
 ## The operator surface over HTTP

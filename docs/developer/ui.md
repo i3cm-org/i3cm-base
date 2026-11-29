@@ -75,6 +75,8 @@ A module may bring its own web components and further code for the browser:
 * **Content Security Policy:** the page runs under `script-src 'self'` plus the hash of its import map
   (`deploy/ui/nginx.conf`, kept together by `ui/test/csp.test.mjs`): no inline scripts, no `eval`, in
   the frame and in module code. A module that needs a further library ships it as its own file.
+  `default-src`, `connect-src` and `form-action` are `'self'`: code in the page talks only to its own
+  origin, and `api(path)` accepts only paths that start with `/` (the token never goes to another host).
 
 ```ts
 // i3cm/ui/test.ts
@@ -98,8 +100,10 @@ DOM for `I3cmElement`), `fakeApi(routes)` (answers like the frame's `api`, `ApiE
 `tools/typecat/test/fixtures/test-module` shows sources, template and texts.
 
 **Versioned writes in the browser:** `ui/lib/client.js` (`client.d.ts`) reads objects with their version,
-returns a conflict as a result (`{saved}` or `{conflict}` with the current state), offers
-`throwOnConflict`, `retry` and locks with full or partial release.
+returns a conflict as a result (`{saved}` or `{conflict}` with the current state, `null` when it
+cannot be read: test with `"conflict" in r`), offers `throwOnConflict`, `retry` and locks with full
+or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POST /v1/orders` with
+`expectVersions` and an `Idempotency-Key`), so the module hooks run, and reads the object again.
 
 ## Components of the frame
 

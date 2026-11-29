@@ -18,6 +18,8 @@ With `deploy/compose.ui.yaml` the API is at `http://localhost:8090` (with `deplo
 `http://localhost:8480`). Create a tenant and keep the start token it prints (valid one day):
 
 ```sh
+# on the host that runs the containers (find the server container with `docker ps` if your
+# compose project has another name than i3cm-ui)
 docker compose -f deploy/compose.ui.yaml -p i3cm-ui exec server i3cm-server init-tenant acme
 export SERVER=http://localhost:8090 TOKEN=<start token>
 H="Authorization: Bearer $TOKEN"
@@ -35,10 +37,22 @@ with the version you read:
 ROOM=$(curl -s -H "$H" $SERVER/v1/rooms | python3 -c 'import json,sys; print(json.load(sys.stdin)["tasks"])')
 curl -s -H "$H" -H 'Content-Type: application/json' -X POST $SERVER/v1/objects \
   -d '{"room": "'$ROOM'", "types": {"tasks:Task": {"subject": "First task", "status": "open"}}}'
-# {"txn": 17, "dry_run": false, "created": {"new": "<id>"}, "links": []}
-curl -s -H "$H" $SERVER/v1/objects/<id>         # "_version": 17, also in the ETag header
-curl -s -H "$H" -H 'Content-Type: application/json' -H 'If-Match: "17"' -X PATCH $SERVER/v1/objects/<id> \
+# {"txn": 81960, "dry_run": false, "created": {"new": "<id>"}, "links": []}
+curl -s -H "$H" $SERVER/v1/objects/<id>         # "_version": 81960, also in the ETag header
+curl -s -H "$H" -H 'Content-Type: application/json' -H 'If-Match: "81960"' -X PATCH $SERVER/v1/objects/<id> \
   -d '{"types": {"tasks:Task": {"status": "done"}}}'
+# {"txn": 81961, ...}: the txn of a write is the object's new version
+```
+
+Versions are transaction numbers of the tenant, not counters per object: they are large and grow
+with every write anywhere in the tenant. The `txn` in the answer of a write is the new `_version`
+of every object the write changed.
+
+A filter in a list goes URL-encoded; curl does it with `-G --data-urlencode`:
+
+```sh
+curl -s -G -H "$H" $SERVER/v1/types/tasks:Task/objects --data-urlencode "where=status = 'open'"
+curl -s -H "$H" $SERVER/v1/filters             # named filters you can use (for events, rights, views)
 ```
 
 A file goes through an upload, then one order creates the document and assigns the file:
@@ -61,11 +75,12 @@ Each task needs only the API reference ([developer/api.md](developer/api.md)) an
 the usual first steps of an integration and a good check that the documentation is enough:
 
 1. **Upload a file and attach it to a new object** in one order: section *Uploads*, then *Orders*.
-2. **Follow a named filter:** read its events and resume after `events.gone`: *Events of a named
+2. **Follow a named filter** (`GET /v1/filters` lists them, for example `dms:needsMd`): read its events and resume after `events.gone`: *Events of a named
    filter*, *Filters and rights conditions*.
 3. **Lock two objects, change them, release one:** *Locks*.
 4. **Write with the version you read** and handle a conflict: *Versions and conflicts*.
-5. **Create a generator that clones a template** every month, with a date rule: *Generators*.
+5. **Create a generator that clones a template** every month, with a date rule, and look at its
+   next run without waiting for it (`GET /v1/generators/{id}/preview`): *Generators*.
 
 Limits (sizes, counts, time limits) are listed in one place: *Limits* in the API reference. Every
 error carries a `hint` with the next step.

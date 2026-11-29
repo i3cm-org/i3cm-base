@@ -470,12 +470,23 @@ impl Exec<'_> {
                 return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
             }
             let mine = holder == self.ctx.order.holder.unwrap_or(self.ctx.me());
-            return Err(BaseError::conflict("lock.held", if mine { "the object is under a lock of yours that this order did not present (or under a read lock)" } else { "the object is locked by someone else" })
+            let lock: String = r.get(0);
+            let hint = if mine && mode == "write" {
+                format!("present your lock {lock}: header I3cm-Lock: {lock}, or \"locks\": [\"{lock}\"] in the order")
+            } else if mine {
+                format!("your lock {lock} is a read lock; release it (DELETE /v1/locks/{lock}) or lock for write")
+            } else {
+                "wait until the lock expires or is released, or ask its holder".to_string()
+            };
+            let mut e = BaseError::conflict("lock.held", if mine { "the object is under a lock of yours that this order did not present (or under a read lock)" } else { "the object is locked by someone else" })
                 .with("id", oid.to_string())
                 .with("holder", holder.to_string())
                 .with("expires", until)
-                .with("mode", mode)
-                .hint("wait until the lock expires, or present the lock with the order"));
+                .with("mode", mode);
+            if mine {
+                e = e.with("lock", lock);
+            }
+            return Err(e.hint(hint));
         }
         self.tx.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &want, &self.txn]).await.map_err(db)?;
         self.locked.extend(want);

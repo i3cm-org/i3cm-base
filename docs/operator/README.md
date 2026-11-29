@@ -29,8 +29,9 @@ yourself, mount volumes there that uid 10001 can write; the server refuses to st
 right owner with `docker run --rm -v <volume>:/d debian chown -R 10001:10001 /d`. The image has a health check (`i3cm-server health`, which asks the
 local `GET /health`); compose restarts the server unless it was stopped.
 
-`init-tenant` prints a start token for the login `admin` that is valid for one day; use it to issue
-lasting tokens (see [tokens-backup-fuse.md](tokens-backup-fuse.md)). The server listens on port 8480.
+`init-tenant` prints a start token for the login `admin` that is valid for one day. A token issued
+with it over the API (`POST /v1/tokens`) never outlives it; a lasting token comes from the command
+line: `i3cm-server create-token <tenant> <login>` (see [tokens-backup-fuse.md](tokens-backup-fuse.md)). The server listens on port 8480.
 TLS belongs to a reverse proxy in front of it.
 
 `deploy/compose.ui.yaml` adds the browser UI: a static file server (nginx) delivers `ui/` at `/` and
@@ -85,14 +86,19 @@ These commands bypass versioning; they record who removed what and when in `purg
 
 * `i3cm-server purge-tenant <name>` removes a tenant with all data, history, uploads, idempotent
   answers and events, then the blobs nothing refers to any more. Only development tenants go
-  without `--confirm <name>`.
+  without `--confirm <name>`. Take the tenant's users and drones off first (revoke tokens, stop
+  importers): requests that arrive while it runs wait for it, but nothing keeps them from writing
+  again afterwards under a tenant that no longer exists.
 * `i3cm-server purge-object <tenant> <id>` removes one object with all versions, its parts (also
   former ones), references, content and texts. Outside development tenants only with
-  `--confirm <tenant name>`. With the operator surface:
+  `--confirm <tenant name>`. A purged account takes its tokens, locks, uploads, drone errors and
+  idempotent answers with it. Refused: the root room and module rooms, a room that still holds
+  objects (`purge.room_in_use`), and the carrier accounts of modules (`purge.carrier_in_use`). With the operator surface:
   `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`.
 * `i3cm-server gc-blobs` (or `POST /v1/operator/gc-blobs`) removes blobs no content version and no
   upload refers to; blobs younger than one hour stay (storing bytes that exist refreshes the
-  age). It runs exclusively against content writes, which wait for it.
+  age). It walks the file store first without holding anything, then removes, under a short
+  exclusive lock against content writes, only what is still old and unreferenced.
 
 After an upgrade, compare `GET /v1/version` with the version and revision you meant to deploy; the start
 log ends with a line `ready` that names address, version and revision.

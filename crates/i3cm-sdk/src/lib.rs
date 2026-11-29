@@ -109,7 +109,7 @@ pub fn conflict_of_error(error: &Value) -> Option<Conflict> {
     let objects: Vec<Changed> = match params.get("objects").and_then(Value::as_array) {
         Some(list) => list
             .iter()
-            .filter_map(|o| Some(Changed { id: o.get("id")?.as_str()?.to_string(), expected: num(o.get("expected"))?, current: num(o.get("current"))?, object: o.get("object").cloned() }))
+            .filter_map(|o| Some(Changed { id: o.get("id")?.as_str()?.to_string(), expected: num(o.get("expected"))?, current: num(o.get("current"))?, object: o.get("object").filter(|v| !v.is_null()).cloned() }))
             .collect(),
         None => vec![Changed { id: params.get("id")?.as_str()?.to_string(), expected: num(params.get("expected"))?, current: num(params.get("current"))?, object: None }],
     };
@@ -155,6 +155,12 @@ impl<E: fmt::Debug + fmt::Display> std::error::Error for RetryError<E> {}
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_unreadable_current_state_is_none_not_null() {
+        let e = serde_json::json!({"error_id": "version.changed", "params": {"objects": [{"id": "a", "expected": 1, "current": 2, "object": null}]}});
+        assert!(conflict_of_error(&e).unwrap().objects[0].object.is_none());
+    }
 
     #[test]
     fn conflicts_are_read_from_the_error_body_with_the_current_state() {

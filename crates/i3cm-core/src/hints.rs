@@ -6,7 +6,7 @@
 
 /// Errors raised only by the operator's command line (`i3cm-server …`); their hints speak of
 /// commands, all others of requests and the user interface.
-pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "module.not_installed", "module.no_sources", "module.development_only"];
+pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only"];
 
 /// The table: error id → next step.
 pub const HINTS: &[(&str, &str)] = &[
@@ -142,6 +142,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("profile.unknown", "assign a profile of an active module; GET /v1/catalog lists them"),
     ("purge.not_confirmed", "repeat with --confirm <tenant name> (operator surface: \"confirm\")"),
     ("purge.room_in_use", "purge the objects inside the room, not the root room or a module room"),
+    ("purge.carrier_in_use", "carriers belong to their module; remove the module from the tenant instead"),
     ("query.bad_after", "pass the after value the previous page returned"),
     ("query.bad_filter", "write where= in the documented filter language"),
     ("query.path_not_allowed", "filter on attributes of the listed type here"),
@@ -181,7 +182,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("type.already_attached", "update the attached type instead"),
     ("type.implied", "detach the type that implies this one"),
     ("type.last", "delete the object instead of detaching its last type"),
-    ("type.no_such_part", "write only parts the object has"),
+    ("type.no_such_part", "the object has no type with this part: content needs a type with content (for example dms:Document), a text a type that declares it; attach such a type first or write to another object"),
     ("type.not_attached", "attach the type first"),
     ("type.unknown", "use a type of an active module; GET /v1/types lists them"),
     ("upload.bad_checksum", "send the sha256 as 64 hexadecimal characters"),

@@ -165,6 +165,12 @@ pub fn verify_with(pkg: &[u8], sig_hex: Option<&str>, trust: &Trust) -> Result<(
         if name.contains("..") || name.starts_with('/') {
             bail!("unsafe path in package: {name}");
         }
+        // regular files only: a link would point anywhere once unpacked
+        match e.header().entry_type() {
+            tar::EntryType::Regular => {}
+            tar::EntryType::Directory => continue,
+            other => bail!("package entry {name} is not a regular file ({other:?})"),
+        }
         let mut b = vec![];
         e.read_to_end(&mut b)?;
         files.insert(name, b);
@@ -234,6 +240,14 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
         staged.push((tmp, dir.join(&name), name));
         Ok(())
     };
+    // browser code only in the module's own places: a package must not replace another module's
+    // template or code (served publicly under /v1/ui/modules/)
+    for name in files.keys().filter(|n| n.starts_with("ui/")) {
+        let own = *name == format!("ui/{module}.html") || name.starts_with(&format!("ui/{module}/"));
+        if !own || name.split('/').any(|c| c.is_empty() || c == "." || c == ".." || c.starts_with('.')) {
+            bail!("ui file {name} is outside the module's own places (ui/{module}.html, ui/{module}/...)");
+        }
+    }
     let staged_ok = (|| -> Result<()> {
         stage(format!("{module}.json"), &serde_json::to_vec_pretty(&part)?)?;
         if let Some(w) = files.get("module.wasm") {
@@ -535,7 +549,8 @@ fn copy_module(from: &Path, to: &Path, name: &str) -> Result<()> {
             let dst = to.join(sub).join(name);
             if src.is_dir() {
                 std::fs::create_dir_all(to.join(sub))?;
-                let tmp = to.join(sub).join(format!("{name}{tag}"));
+                // hidden while it is copied (the UI route never serves dot names)
+                let tmp = to.join(sub).join(format!(".{name}{tag}"));
                 if tmp.exists() {
                     std::fs::remove_dir_all(&tmp)?;
                 }

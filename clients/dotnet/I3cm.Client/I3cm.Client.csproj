@@ -4,7 +4,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <PackageId>I3cm.Client</PackageId>
-    <Version>0.9.0-h</Version>
+    <Version>0.9.0-i3</Version>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <Description>Client for the i3cm API: versioned objects, conflicts as results, locks.</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
@@ -13,7 +13,7 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- the analyzer travels with the package: an ignored SaveResult is a warning (I3CM001) -->
-    <ProjectReference Include="../I3cm.Client.Analyzers/I3cm.Client.Analyzers.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" PrivateAssets="none" />
+    <ProjectReference Include="../I3cm.Client.Analyzers/I3cm.Client.Analyzers.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" PrivateAssets="all" />
     <None Include="../README.md" Pack="true" PackagePath="/" Visible="false" />
     <None Include="../I3cm.Client.Analyzers/bin/$(Configuration)/netstandard2.0/I3cm.Client.Analyzers.dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
   </ItemGroup>

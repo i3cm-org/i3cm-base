@@ -110,14 +110,11 @@ impl FileStore {
     }
 
     /// Put bytes into the staging area under a new id (linked into the blobs by `promote` when
-    /// the order using them commits; never-used ids are swept like unassigned uploads). Returns
-    /// no id when the blob already exists.
+    /// the order using them commits; never-used ids are swept like unassigned uploads). Always
+    /// staged, also when the blob exists now: the blob collector may remove an unreferenced blob
+    /// before the order's reference is committed, and the staged copy then restores it.
     pub async fn stage_bytes(&self, data: &[u8]) -> Result<(Option<String>, String)> {
         let sha = hex::encode(Sha256::digest(data));
-        if self.has(&sha) {
-            self.touch(&sha);
-            return Ok((None, sha));
-        }
         let id = format!("inline-{}", uuid::Uuid::new_v4());
         let dir = self.staging(&id);
         tokio::fs::create_dir_all(&dir).await.map_err(|e| io("create staging", e))?;
@@ -261,7 +258,11 @@ impl FileStore {
         }
         std::fs::create_dir_all(dst.parent().expect("blob dir")).map_err(|e| io("create blob dir", e))?;
         match std::fs::hard_link(&src, &dst) {
-            Ok(()) => Ok(()),
+            // the link shares the staged file's age: refresh it, or the collector sees an old blob
+            Ok(()) => {
+                self.touch(sha);
+                Ok(())
+            }
             // another order stored the same content at the same moment
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(_) => {

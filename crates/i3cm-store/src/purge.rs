@@ -58,7 +58,18 @@ impl Store {
         let uploads: Vec<String> = tx.query("SELECT id FROM upload WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         tx.execute("DELETE FROM upload_part WHERE upload_id = ANY($1)", &[&uploads]).await.map_err(db)?;
         let mut counts = BTreeMap::new();
-        for t in tables_with(&*tx, &["tenant_id"]).await? {
+        // the global lock order: objects, then leases, then the tenant clock; the tenant's object
+        // rows are locked first so running orders of the tenant finish or wait
+        tx.query("SELECT id FROM object WHERE tenant_id=$1 ORDER BY id FOR UPDATE", &[&tenant]).await.map_err(db)?;
+        let mut tables = tables_with(&*tx, &["tenant_id"]).await?;
+        let rank = |t: &str| match t {
+            "object" => 0,
+            "lease" => 1,
+            "tenant_clock" => 3,
+            _ => 2,
+        };
+        tables.sort_by_key(|t| (rank(t), t.clone()));
+        for t in tables {
             if t == "purge_log" {
                 continue;
             }
@@ -99,28 +110,58 @@ impl Store {
                 .with("tenant", tenant_name)
                 .hint("repeat with --confirm <tenant name> (operator surface: \"confirm\")"));
         }
-        let exists = tx.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &id]).await.map_err(db)?.is_some();
+        let exists = tx.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.is_some();
         if !exists {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         }
-        // the object and every part it ever had
+        // the object and every part it ever had, locked in id order (the order every writer
+        // locks in); parts attached meanwhile are found by the next round
         let mut all = BTreeSet::from([id]);
-        let mut todo = vec![id];
-        while let Some(x) = todo.pop() {
-            for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                for row in tx.query(&format!("SELECT DISTINCT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2", ref_table(r)), &[&tenant, &x]).await.map_err(db)? {
-                    let p: Uuid = row.get(0);
-                    if all.insert(p) {
-                        todo.push(p);
+        let mut locked: BTreeSet<Uuid> = BTreeSet::new();
+        loop {
+            let mut todo: Vec<Uuid> = all.iter().copied().collect();
+            while let Some(x) = todo.pop() {
+                for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
+                    for row in tx.query(&format!("SELECT DISTINCT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2", ref_table(r)), &[&tenant, &x]).await.map_err(db)? {
+                        let p: Uuid = row.get(0);
+                        if all.insert(p) {
+                            todo.push(p);
+                        }
                     }
                 }
             }
+            let new: Vec<Uuid> = all.difference(&locked).copied().collect();
+            if new.is_empty() {
+                break;
+            }
+            tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &new]).await.map_err(db)?;
+            locked.extend(new);
         }
         let ids: Vec<Uuid> = all.iter().copied().collect();
         let rooms: i64 = tx.query_one("SELECT count(*) FROM module_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?.get(0);
         let root: Option<Uuid> = tx.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         if rooms > 0 || root.is_some_and(|r| all.contains(&r)) {
-            return Err(BaseError::invalid("purge.room_in_use", "the root room and rooms of modules cannot be purged"));
+            return Err(BaseError::invalid("purge.room_in_use", "the root room and rooms of modules cannot be purged")
+                .hint("purge the objects inside instead"));
+        }
+        // a room that still holds objects or rooms (other than the purged ones) stays
+        let inside: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM object_state WHERE tenant_id=$1 AND room_id = ANY($2) AND NOT (object_id = ANY($2)) AND valid_to IS NULL AND deleted_at IS NULL",
+                &[&tenant, &ids],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if inside > 0 {
+            return Err(BaseError::invalid("purge.room_in_use", "the room still holds objects")
+                .with("objects", inside.to_string())
+                .hint("move or purge the objects inside the room first"));
+        }
+        let carriers: i64 = tx.query_one("SELECT count(*) FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?.get(0);
+        if carriers > 0 {
+            return Err(BaseError::invalid("purge.carrier_in_use", "a carrier account of a module cannot be purged")
+                .hint("carriers belong to their module; remove the module from the tenant instead"));
         }
         let mut counts = BTreeMap::new();
         for t in tables_with(&*tx, &["tenant_id", "object_id"]).await? {
@@ -140,6 +181,17 @@ impl Store {
             counts.insert("assignment".into(), n);
         }
         tx.execute("DELETE FROM token WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+        // what a purged account still held or left: locks, uploads (files after the commit),
+        // drone errors, idempotent answers
+        let uploads: Vec<String> =
+            tx.query("SELECT id FROM upload WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        tx.execute("DELETE FROM upload_part WHERE upload_id = ANY($1)", &[&uploads]).await.map_err(db)?;
+        for (t, col) in [("lease", "holder"), ("upload", "account"), ("drone_error", "account"), ("idempotency", "account")] {
+            let n = tx.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1 AND {col} = ANY($2)"), &[&tenant, &ids]).await.map_err(db)?;
+            if n > 0 {
+                *counts.entry(t.to_string()).or_insert(0) += n;
+            }
+        }
         // generators owned by or running as a purged account go with it
         let gens: Vec<Uuid> = tx
             .query("SELECT id FROM generator WHERE tenant_id=$1 AND (owner = ANY($2) OR identity = ANY($2))", &[&tenant, &ids])
@@ -161,14 +213,50 @@ impl Store {
             .await
             .map_err(db)?;
         tx.commit().await.map_err(db)?;
+        if let Some(fs) = self.files_opt() {
+            for u in &uploads {
+                fs.remove_staging(u);
+            }
+        }
         let gc = self.gc_blobs(GC_MIN_AGE_SECS).await?;
         Ok(json!({"purged": summary, "gc": gc}))
     }
 
     /// Remove blobs (file store and database) that no content version and no unassigned upload
-    /// refers to; blobs younger than `min_age_secs` stay. Runs under the exclusive [`GC_LOCK`], so
-    /// no content row can be committed between finding the references and deleting.
+    /// refers to; blobs younger than `min_age_secs` stay. The file store is walked first without
+    /// any lock (old enough candidates only); then, under the exclusive [`GC_LOCK`], the
+    /// references are read and only candidates that are still old and unreferenced are removed,
+    /// so no content row can be committed between finding the references and deleting, and
+    /// writers wait only for the short second phase.
     pub async fn gc_blobs(&self, min_age_secs: u64) -> Result<Value> {
+        let min_age = std::time::Duration::from_secs(min_age_secs);
+        let old_enough = move |md: &std::fs::Metadata| {
+            md.modified().ok().and_then(|m| std::time::SystemTime::now().duration_since(m).ok()).is_some_and(|a| a >= min_age)
+        };
+        let candidates: Vec<(String, std::path::PathBuf)> = match self.files_opt() {
+            Some(fs) => {
+                let root = fs.root().join("blobs");
+                tokio::task::spawn_blocking(move || {
+                    let mut out = vec![];
+                    let mut dirs = vec![root];
+                    while let Some(d) = dirs.pop() {
+                        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+                        for e in rd.flatten() {
+                            let Ok(md) = e.metadata() else { continue };
+                            if md.is_dir() {
+                                dirs.push(e.path());
+                            } else if old_enough(&md) {
+                                out.push((e.file_name().to_string_lossy().to_string(), e.path()));
+                            }
+                        }
+                    }
+                    out
+                })
+                .await
+                .map_err(|e| BaseError::internal(format!("walking the file store: {e}")))?
+            }
+            None => vec![],
+        };
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&GC_LOCK]).await.map_err(db)?;
@@ -193,30 +281,15 @@ impl Store {
             .map_err(db)?;
         let mut files_removed = 0u64;
         let mut bytes = 0u64;
-        if let Some(fs) = self.files_opt() {
-            let root = fs.root().join("blobs");
-            let min_age = std::time::Duration::from_secs(min_age_secs);
-            let now = std::time::SystemTime::now();
-            let mut dirs = vec![root];
-            while let Some(d) = dirs.pop() {
-                let Ok(rd) = std::fs::read_dir(&d) else { continue };
-                for e in rd.flatten() {
-                    let p = e.path();
-                    let Ok(md) = e.metadata() else { continue };
-                    if md.is_dir() {
-                        dirs.push(p);
-                        continue;
-                    }
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if keep.contains(&name) {
-                        continue;
-                    }
-                    let old = md.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|a| a >= min_age);
-                    if old && std::fs::remove_file(&p).is_ok() {
-                        files_removed += 1;
-                        bytes += md.len();
-                    }
-                }
+        for (name, p) in candidates {
+            if keep.contains(&name) {
+                continue;
+            }
+            // stored again since the walk (a writer refreshes the age): keep
+            let Ok(md) = std::fs::metadata(&p) else { continue };
+            if old_enough(&md) && std::fs::remove_file(&p).is_ok() {
+                files_removed += 1;
+                bytes += md.len();
             }
         }
         tx.commit().await.map_err(db)?;

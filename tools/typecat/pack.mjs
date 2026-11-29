@@ -70,7 +70,10 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
   // ui: the template (ui/<name>.html) as it is, browser code translated per file into ui/<name>/
   const ui = path.join(root, "ui");
   if (fs.existsSync(ui)) {
-    for (const f of fs.readdirSync(ui).filter((f) => f.endsWith(".html")).sort()) entries.push([`ui/${f}`, fs.readFileSync(path.join(ui, f))]);
+    // only the module's own template: a package never carries another module's
+    const foreign = fs.readdirSync(ui).filter((f) => f.endsWith(".html") && f !== `${name}.html`);
+    if (foreign.length) throw new Error(`pack: ${foreign.map((f) => `i3cm/ui/${f}`).join(", ")}: the only template of module ${name} is i3cm/ui/${name}.html`);
+    if (fs.existsSync(path.join(ui, `${name}.html`))) entries.push([`ui/${name}.html`, fs.readFileSync(path.join(ui, `${name}.html`))]);
     const { files, issues } = compileUi(name, ui);
     if (issues.length) throw new Error(`pack: ${issues.map((i) => `${i.file}:${i.line}: ${i.error_id}: ${i.description}`).join("; ")}`);
     for (const [rel, data] of files) entries.push([`ui/${name}/${rel}`, data]);

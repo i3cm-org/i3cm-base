@@ -61,8 +61,19 @@ public sealed class Lock(I3cmClient client, string id, IReadOnlyList<string> obj
     public string Id { get; } = id;
     public IReadOnlyList<string> Objects { get; } = objects;
     /// <summary>Release the whole lock, or only some of its objects.</summary>
-    public Task ReleaseAsync(IEnumerable<string>? some = null, CancellationToken ct = default) => client.ReleaseAsync(Id, some, ct);
-    public async ValueTask DisposeAsync() => await ReleaseAsync();
+    public async Task ReleaseAsync(IEnumerable<string>? some = null, CancellationToken ct = default)
+    {
+        await client.ReleaseAsync(Id, some, ct);
+        if (some is null) _released = true;
+    }
+    private bool _released;
+    /// <summary>Releases the lock unless it was released already; a lock that expired meanwhile is no error.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (_released) return;
+        try { await ReleaseAsync(); }
+        catch (ApiException e) when (e.Status == 404) { _released = true; }
+    }
 }
 
 /// <summary>The i3cm API over HttpClient (base address: the server, without /v1).</summary>
@@ -70,7 +81,8 @@ public sealed class I3cmClient(HttpClient http, string token)
 {
     private HttpRequestMessage Req(HttpMethod m, string path, object? body = null)
     {
-        var r = new HttpRequestMessage(m, "/v1" + path);
+        // relative to the base address, so a path prefix there (https://host/i3cm/) is kept
+        var r = new HttpRequestMessage(m, "v1" + path);
         r.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         if (body is not null) r.Content = JsonContent.Create(body);
         return r;
@@ -80,7 +92,14 @@ public sealed class I3cmClient(HttpClient http, string token)
     {
         using var resp = await http.SendAsync(r, ct);
         var text = await resp.Content.ReadAsStringAsync(ct);
-        var node = string.IsNullOrWhiteSpace(text) ? null : JsonNode.Parse(text);
+        JsonNode? node;
+        try { node = string.IsNullOrWhiteSpace(text) ? null : JsonNode.Parse(text); }
+        catch (System.Text.Json.JsonException)
+        {
+            // an answer that is not JSON (a proxy's error page): still an ApiException
+            if (resp.IsSuccessStatusCode) throw;
+            throw new ApiException((int)resp.StatusCode, "http.not_json", text.Length > 200 ? text[..200] : text, "the answer did not come from the API (a proxy in between?); check the base address and the proxy", null);
+        }
         if (!resp.IsSuccessStatusCode)
             throw new ApiException((int)resp.StatusCode, (string?)node?["error_id"] ?? "unknown", (string?)node?["description"], (string?)node?["hint"], node?["params"] as JsonObject);
         return node;

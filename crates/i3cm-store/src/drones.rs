@@ -362,6 +362,24 @@ impl Store {
         Ok((n, t))
     }
 
+    /// The named filters of the catalog the caller can use: module active, type readable. Each with
+    /// its type, filter text and whether it serves events (`events: false` for filters with %me,
+    /// now(), today() or paths, which work in queries and rights only).
+    pub fn named_filters_for(&self, ctx: &Ctx) -> Vec<serde_json::Value> {
+        let mut out = vec![];
+        for f in self.model.catalog.modules.iter().flat_map(|m| m.filters.iter()) {
+            if ctx.inactive.contains(i3cm_core::Model::module_of(&f.name)) || ctx.inactive.contains(i3cm_core::Model::module_of(&f.type_name)) {
+                continue;
+            }
+            let Ok(a) = self.access(ctx, Art::Read, &f.type_name) else { continue };
+            if a.rooms.is_empty() && a.paths.is_empty() {
+                continue;
+            }
+            out.push(serde_json::json!({"name": f.name, "type": f.type_name, "where": f.filter, "events": self.event_filter(&f.name).is_ok()}));
+        }
+        out
+    }
+
     /// Reserve a stream slot of the tenant (SSE or long poll).
     pub fn stream_slot(&self, tenant: Uuid) -> Result<StreamSlot> {
         let mut m = self.streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -402,10 +420,27 @@ impl Store {
         let more = rows.len() as i64 == EVENT_BATCH;
         let mut out = vec![];
         let mut last = after;
+        // the cursor moves past every event read here, so a room created after the caller's
+        // context was loaded must not hide its events for good: the room tree is read again once
+        let mut ctx = std::borrow::Cow::Borrowed(ctx);
+        let mut reloaded = false;
         for r in rows {
             let (seq, id, kind, t, room): (i64, Uuid, String, String, Option<Uuid>) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
             last = seq;
-            let mut show = self.readable_on(&**c, ctx, id).await?;
+            let mut show = self.readable_on(&**c, &ctx, id).await?;
+            if !show && !reloaded {
+                let unknown = match state_of(&**c, ctx.tenant, id, None).await? {
+                    Some((now, None)) => ctx.rooms.path(now).is_err(),
+                    _ => room.is_some_and(|r| ctx.rooms.path(r).is_err()),
+                };
+                if unknown {
+                    reloaded = true;
+                    let mut fresh = ctx.into_owned();
+                    fresh.rooms = self.load_rooms(&**c, fresh.tenant).await?;
+                    ctx = std::borrow::Cow::Owned(fresh);
+                    show = self.readable_on(&**c, &ctx, id).await?;
+                }
+            }
             if !show && kind == "leave" && state_of(&**c, ctx.tenant, id, None).await?.is_none_or(|(_, d)| d.is_some()) {
                 // the last room must still be known with its parents (their `block` rights count)
                 let path = match room {

@@ -42,3 +42,9 @@ test("a write reports changes to the frame, an error answer arrives as ApiError"
   await h.save();
   assert.equal(h.dataset.error, "lock.held|wait or ask the holder");
 });
+
+test("texts fall back key by key: a key missing in German comes from English", () => {
+  const t = translator({ de: "hello = Hallo", en: "hello = Hello\nbye = Goodbye" }, "de-DE");
+  assert.equal(t("hello"), "Hallo");
+  assert.equal(t("bye"), "Goodbye");
+});

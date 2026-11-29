@@ -2080,5 +2080,131 @@ fn upgrading_a_module_removes_browser_code_the_new_package_no_longer_carries() {
         assert!(!mods.join("ui/test/hello.js").exists(), "removed file of the old version is gone");
         assert!(!mods.join("src/test/i3cm/ui/hello.ts").exists(), "old sources too");
         assert!(mods.join("ui/test.html").is_file());
+        // another module's template: pack refuses it, and a package carrying it is not installed
+        std::fs::write(repo.join("i3cm/ui/dms.html"), "<template></template>").unwrap();
+        let st = Command::new("node").arg(root.join("tools/typecat/pack.mjs")).arg(root.join("types")).arg(&repo).args(["--version", "0.3.0", "--out"]).arg(work.join("dist")).output().unwrap();
+        assert!(!st.status.success() && String::from_utf8_lossy(&st.stderr).contains("dms.html"), "pack refuses a foreign template");
+        std::fs::remove_file(repo.join("i3cm/ui/dms.html")).unwrap();
+        let good = std::fs::read(pack("0.3.0")).unwrap();
+        let foreign = repack_with(&good, "ui/dms.html", b"<template>taken over</template>");
+        let bad = work.join("dist/test-0.3.1.tar.gz");
+        std::fs::write(&bad, foreign).unwrap();
+        std::fs::write(mods.join("ui/dms.html"), "original").unwrap();
+        let e = install_with(&db, &i3cm_server::default_catalog(), &mods, &bad, &dev).await.unwrap_err();
+        assert!(e.to_string().contains("outside the module's own places"), "{e}");
+        assert_eq!(std::fs::read_to_string(mods.join("ui/dms.html")).unwrap(), "original");
     })
+}
+
+/// A package with one more file (listed in SHA256SUMS), as a foreign packer could build it.
+fn repack_with(pkg: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut files: Vec<(String, Vec<u8>)> = vec![];
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(pkg));
+    for e in ar.entries().unwrap() {
+        let mut e = e.unwrap();
+        let n = e.path().unwrap().to_string_lossy().to_string();
+        let mut b = vec![];
+        e.read_to_end(&mut b).unwrap();
+        files.push((n, b));
+    }
+    files.retain(|(n, _)| n != "SHA256SUMS");
+    files.push((name.to_string(), data.to_vec()));
+    let sums: String = files.iter().map(|(n, d)| format!("{}  {n}\n", hex::encode(sha2::Sha256::digest(d)))).collect();
+    files.push(("SHA256SUMS".into(), sums.into_bytes()));
+    let mut b = tar::Builder::new(flate2::write::GzEncoder::new(vec![], flate2::Compression::fast()));
+    for (n, d) in &files {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(d.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, n, d.as_slice()).unwrap();
+    }
+    b.into_inner().unwrap().finish().unwrap()
+}
+
+#[test]
+fn review_fixes_events_in_new_rooms_purge_guards_filters_list_preview_and_lock_hint() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, me) = e.get("/v1/me").await;
+        let admin = uuid::Uuid::parse_str(me["id"].as_str().or(me["account"].as_str()).unwrap()).unwrap();
+        // a subscriber's context loaded before a room exists still sees events from inside it
+        let old = e.store.ctx(e.tenant, admin).await.unwrap();
+        let head = e.store.filter_event_head(&old, "example:open").await.unwrap();
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "r", "types": {"base:Room": {"name": "fresh"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "r", "to": rooms["example"]},
+            {"op": "create", "ref": "n", "room": "r", "types": {"example:Note": {"title": "in a new room", "status": "open"}}}
+        ]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (room, note) = (v["created"]["r"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
+        let page = e.store.filter_events(&old, "example:open", head).await.unwrap();
+        assert!(page.events.iter().any(|x| x.id.to_string() == note), "event from the new room reaches the old context: {:?}", page.events);
+
+        // purge: a room that holds objects stays, a module carrier stays
+        let tname: String = e.store.client().await.unwrap().query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let err = e.store.purge_object(&tname, uuid::Uuid::parse_str(&room).unwrap(), Some(&tname), "test").await.unwrap_err();
+        assert_eq!(err.error_id, "purge.room_in_use", "{err:?}");
+        let carrier: uuid::Uuid = e.store.client().await.unwrap().query_one("SELECT account FROM module_carrier WHERE tenant_id=$1 LIMIT 1", &[&e.tenant]).await.unwrap().get(0);
+        let err = e.store.purge_object(&tname, carrier, Some(&tname), "test").await.unwrap_err();
+        assert_eq!(err.error_id, "purge.carrier_in_use", "{err:?}");
+        // a purged account takes its locks, uploads, drone errors and idempotent answers along
+        let (pid, _pt) = person(&e, &format!("gone-{}", uuid::Uuid::new_v4()), &["example:writer"]).await;
+        let puid = uuid::Uuid::parse_str(&pid).unwrap();
+        {
+            let c = e.store.client().await.unwrap();
+            let nid = uuid::Uuid::parse_str(&note).unwrap();
+            c.execute("INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at) VALUES ($1,'lk_gone',$3,'write',$2, now() + interval '10 minutes')", &[&e.tenant, &puid, &nid]).await.unwrap();
+            c.execute("INSERT INTO upload (id, tenant_id, account, state, expires_at) VALUES ('upl_gone',$1,$2,'open', now() + interval '1 hour')", &[&e.tenant, &puid]).await.unwrap();
+            c.execute("INSERT INTO drone_error (tenant_id, account, error_id, description) VALUES ($1,$2,'x','y')", &[&e.tenant, &puid]).await.unwrap();
+            c.execute("INSERT INTO idempotency (tenant_id, account, key, scope, body_sha, state) VALUES ($1,$2,'k','orders','s','done')", &[&e.tenant, &puid]).await.unwrap();
+        }
+        e.store.purge_object(&tname, puid, Some(&tname), "test").await.unwrap();
+        let c = e.store.client().await.unwrap();
+        for (t, col) in [("lease", "holder"), ("upload", "account"), ("drone_error", "account"), ("idempotency", "account")] {
+            let n: i64 = c.query_one(&format!("SELECT count(*) FROM {t} WHERE tenant_id=$1 AND {col}=$2"), &[&e.tenant, &puid]).await.unwrap().get(0);
+            assert_eq!(n, 0, "{t} of the purged account");
+        }
+
+        // named filters are listed; a clone generator shows its next run without running
+        let (code, f) = e.get("/v1/filters").await;
+        assert_eq!(code, 200, "{f}");
+        assert!(f["filters"].as_array().unwrap().iter().any(|x| x["name"] == "example:open" && x["events"] == true), "{f}");
+        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=MONTHLY", "target": {"clone": true, "room": rooms["example"]}, "rules": {"title": "Closing {month}"}})).await;
+        assert_eq!(code, 200, "{g}");
+        let gid = g["id"].as_str().unwrap().to_string();
+        let (code, t) = e.post(&format!("/v1/generators/{gid}/templates"), json!({"types": {"example:Note": {"status": "open"}}})).await;
+        assert_eq!(code, 200, "{t}");
+        let (code, p) = e.get(&format!("/v1/generators/{gid}/preview?count=3")).await;
+        assert_eq!(code, 200, "{p}");
+        assert_eq!(p["next"].as_array().unwrap().len(), 3, "{p}");
+        assert!(p["ops"][0]["types"]["example:Note"]["title"].as_str().unwrap().starts_with("Closing "), "{p}");
+        assert_eq!(p["run"], 1);
+
+        // lock.held names your own lock when you forgot to present it
+        let (code, lk) = e.post("/v1/locks", json!({"objects": [note], "ttl": 60})).await;
+        assert_eq!(code, 200, "{lk}");
+        let lock = lk["lock"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": note, "types": {"example:Note": {"title": "x"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("lock.held")), "{v}");
+        assert!(v["hint"].as_str().unwrap().contains(&lock), "{v}");
+        assert_eq!(v["params"]["lock"].as_str(), Some(lock.as_str()));
+
+        // bytes that exist as a blob are staged anyway: if the collector removes the old blob
+        // before the order commits, the staged copy brings it back
+        if let Some(fs) = e.store.files_opt() {
+            let data = format!("restore me {}", uuid::Uuid::new_v4());
+            let (first, sha) = fs.stage_bytes(data.as_bytes()).await.unwrap();
+            fs.promote(first.as_deref().unwrap(), &sha).unwrap();
+            let (again, _) = fs.stage_bytes(data.as_bytes()).await.unwrap();
+            let again = again.expect("staged although the blob exists");
+            std::fs::remove_file(fs.blob_path(&sha)).unwrap();
+            fs.promote(&again, &sha).unwrap();
+            assert!(fs.has(&sha), "the staged copy restored the blob");
+        }
+    });
 }

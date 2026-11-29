@@ -221,6 +221,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
         let code = match e.kind {
             i3cm_core::ErrorKind::NotFound => StatusCode::NOT_FOUND,
             i3cm_core::ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            i3cm_core::ErrorKind::Conflict => StatusCode::CONFLICT,
             _ => StatusCode::BAD_REQUEST,
         };
         (code, Json(serde_json::to_value(&e).unwrap_or_default()))

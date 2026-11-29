@@ -67,6 +67,26 @@ public class ClientTests
         Assert.Equal(["/v1/locks", "/v1/locks/lk_1/release", "/v1/locks/lk_1"], h.Calls.Select(c => c.Item2));
         Assert.Equal(HttpMethod.Delete, h.Calls[2].Item1);
     }
+    [Fact]
+    public async Task A_lock_released_by_hand_or_expired_is_no_error_at_dispose()
+    {
+        var h = new FakeHandler((r, _) => r.RequestUri!.AbsolutePath == "/v1/locks" ? (HttpStatusCode.OK, """{"lock":"lk_1","objects":["a"]}""") : (HttpStatusCode.OK, "{}"));
+        await using (var l = await Client(h).LockAsync(["a"]))
+            await l.ReleaseAsync();
+        Assert.Equal(2, h.Calls.Count);
+        var gone = new FakeHandler((r, _) => r.RequestUri!.AbsolutePath == "/v1/locks" ? (HttpStatusCode.OK, """{"lock":"lk_2","objects":["a"]}""") : (HttpStatusCode.NotFound, """{"error_id":"lock.unknown"}"""));
+        await using (await Client(gone).LockAsync(["a"])) { }
+    }
+
+    [Fact]
+    public async Task A_path_prefix_in_the_base_address_is_kept_and_a_proxy_page_is_an_ApiException()
+    {
+        var h = new FakeHandler((_, _) => (HttpStatusCode.BadGateway, "<html>bad gateway</html>"));
+        var c = new I3cmClient(new HttpClient(h) { BaseAddress = new Uri("http://host.test/i3cm/") }, "tok");
+        var e = await Assert.ThrowsAsync<ApiException>(() => c.GetAsync("a"));
+        Assert.Equal((502, "http.not_json"), (e.Status, e.ErrorId));
+        Assert.Equal("/i3cm/v1/objects/a", h.Calls[0].Item2);
+    }
 }
 
 public class AnalyzerTests
@@ -85,6 +105,13 @@ public class AnalyzerTests
     public async Task An_ignored_SaveResult_is_I3CM001()
     {
         var d = await Analyze(Head + " await c.SaveAsync(v, new JsonObject()); } }");
+        Assert.Equal("I3CM001", Assert.Single(d).Id);
+    }
+
+    [Fact]
+    public async Task ConfigureAwait_does_not_hide_an_ignored_SaveResult()
+    {
+        var d = await Analyze(Head + " await c.SaveAsync(v, new JsonObject()).ConfigureAwait(false); } }");
         Assert.Equal("I3CM001", Assert.Single(d).Id);
     }
 

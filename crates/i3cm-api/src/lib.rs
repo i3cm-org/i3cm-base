@@ -246,9 +246,11 @@ fn base_router(store: Store) -> Router {
         .route("/v1/generators", post(create_generator).get(generators))
         .route("/v1/generators/notices", get(generator_notices))
         .route("/v1/generators/{id}", get(generator).patch(update_generator).delete(delete_generator))
+        .route("/v1/generators/{id}/preview", get(generator_preview))
         .route("/v1/generators/{id}/resume", post(resume_generator))
         .route("/v1/generators/{id}/templates", post(add_template))
         .route("/v1/generators/{id}/templates/{tid}", axum::routing::put(put_template).delete(delete_template))
+        .route("/v1/filters", get(named_filters))
         .route("/v1/filters/{name}/events", get(filter_events))
         .route("/v1/locks/{id}", delete(release_lock))
         .route("/v1/locks/{id}/refresh", post(refresh_lock))
@@ -311,7 +313,13 @@ async fn module_ui_file(Path(path): Path<String>) -> Response {
     if !ok || ctype.is_empty() {
         return not_found();
     }
-    match std::fs::read(dev::modules_dir().join("ui").join(&path)) {
+    // the resolved file must stay inside the UI directory (no link pointing out of it)
+    let base = dev::modules_dir().join("ui");
+    let (Ok(root), Ok(file)) = (tokio::fs::canonicalize(&base).await, tokio::fs::canonicalize(base.join(&path)).await) else { return not_found() };
+    if !file.starts_with(&root) {
+        return not_found();
+    }
+    match tokio::fs::read(&file).await {
         Ok(data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
         Err(_) => not_found(),
     }
@@ -417,14 +425,15 @@ async fn run(s: &Store, h: &HeaderMap, mut order: Order) -> R<Json<Value>> {
 
 async fn mod_order(State(m): State<Mods>, h: HeaderMap, Json(mut o): Json<Order>) -> R<Response> {
     let r = auth(&m.store, &h).await?;
-    // locks presented as headers count like locks in the body
+    // the key covers the order as sent; locks presented as headers are added after, so a repeat
+    // without a lock that expired meanwhile still gets the recorded answer
+    let idem = files::idem_start(&m.store, &r.ctx, &h, "orders", &serde_json::to_vec(&o).unwrap_or_default()).await?;
     if o.locks.is_empty() {
         let mut c = r.ctx.clone();
         presented_locks(&h, &mut c);
         o.locks = c.order.locks;
         o.release = c.order.release;
     }
-    let idem = files::idem_start(&m.store, &r.ctx, &h, "orders", &serde_json::to_vec(&o).unwrap_or_default()).await?;
     let (store, rt, mut ctx) = (m.store.clone(), m.rt.clone(), r.ctx.clone());
     // the answer is recorded in the order's own transaction
     if let files::Idem::Key(k) = &idem {
@@ -683,6 +692,16 @@ async fn generator(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -
     Ok(Json(s.generator(&r.ctx, id).await?))
 }
 
+#[derive(Deserialize)]
+struct PreviewQ {
+    count: Option<usize>,
+}
+
+async fn generator_preview(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(q): Query<PreviewQ>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.generator_preview(&r.ctx, id, q.count.unwrap_or(5)).await?))
+}
+
 async fn update_generator(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<i3cm_store::generators::GeneratorPatch>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(s.update_generator(&r.ctx, id, &b).await?))
@@ -723,6 +742,11 @@ struct EventsQ {
 
 /// Events of a named filter: Server-Sent Events (`Accept: text/event-stream`, resumable with
 /// `Last-Event-ID`) or a long poll (`?after=&wait=`) answering `{events, next}`.
+async fn named_filters(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(json!({"filters": s.named_filters_for(&r.ctx)})))
+}
+
 async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<String>, Query(q): Query<EventsQ>) -> R<Response> {
     use axum::response::sse::{Event, KeepAlive, Sse};
     let r = auth(&s, &h).await?;
@@ -745,11 +769,20 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
     if !sse {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
         let mut cursor = start;
+        let mut ctx = r.ctx.clone();
+        let mut checked = std::time::Instant::now();
         loop {
-            let page = match s.filter_events(&r.ctx, &filter, cursor).await {
+            // a long poll checks token, account and rights again like an open stream does
+            if checked.elapsed() >= EVENT_RECHECK {
+                checked = std::time::Instant::now();
+                let fresh = auth(&s, &h).await?;
+                s.event_filter_for(&fresh.ctx, &filter)?;
+                ctx = fresh.ctx;
+            }
+            let page = match s.filter_events(&ctx, &filter, cursor).await {
                 Ok(p) => p,
                 Err(e) => {
-                    s.note_drone_error(&r.ctx, &e).await;
+                    s.note_drone_error(&ctx, &e).await;
                     return Err(e.into());
                 }
             };

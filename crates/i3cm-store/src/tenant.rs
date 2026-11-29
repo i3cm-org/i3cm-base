@@ -565,8 +565,9 @@ impl Store {
                 order: Default::default(),
             };
             let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
-            // module rooms, profiles and carriers are tenant-wide state: one sync at a time
-            sess.serialize_tenant(tenant).await?;
+            // module rooms, profiles and carriers are tenant-wide state: one sync at a time; an
+            // advisory lock of its own, not the tenant clock (taken last, at commit, after objects)
+            sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
             // what exists, read with the tenant held
             let (have_rooms, have_profiles, have_carriers) = {
                 let c = sess.client();

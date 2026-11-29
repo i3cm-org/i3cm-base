@@ -353,9 +353,31 @@ test("module browser code: tag outside the namespace, foreign import and syntax 
   fs.writeFileSync(path.join(dir, "ok.ts"), "export const a = 1;\n");
   fs.writeFileSync(path.join(dir, "broken.ts"), "export const = ;\n");
   const { issues } = compileUi("test", dir);
-  const ids = issues.map((i) => `${i.error_id} ${i.file}:${i.line}`).sort();
-  assert.deepEqual(ids, ["ui.compile_error i3cm/ui/broken.ts:1", "ui.import i3cm/ui/test.ts:1", "ui.tag_name i3cm/ui/test.ts:4"]);
+  const ids = issues.map((i) => `${i.error_id} ${path.relative(dir, i.file)}:${i.line}`).sort();
+  assert.deepEqual(ids, ["ui.compile_error broken.ts:1", "ui.import test.ts:1", "ui.tag_name test.ts:4"]);
   assert.equal(issues.find((i) => i.error_id === "ui.tag_name").params.tag, "hello-world");
+  // file names are absolute (the studio turns them into <module>:i3cm/ui/…)
+  assert.ok(issues.every((i) => path.isAbsolute(i.file)));
+});
+
+test("module browser code: own imports must exist, carry their extension and stay inside; only specifiers are rewritten", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-uiimp-"));
+  fs.mkdirSync(path.join(dir, "sub"));
+  fs.writeFileSync(path.join(dir, "test.js"), 'import "./missing.ts";\nimport "./helper";\nimport "../../lib/client.js";\nimport { b } from "./sub/b.mjs";\nexport const s = "./sub/b.mjs";\nexport const c = b;\n');
+  fs.writeFileSync(path.join(dir, "sub/b.mjs"), "export const b = 2;\n");
+  const { issues, files } = compileUi("test", dir);
+  const ids = issues.map((i) => `${i.error_id} ${i.line}`).sort();
+  assert.deepEqual(ids, ["ui.import 1", "ui.import 2", "ui.import 3"]);
+  const out = files.find(([f]) => f === "test.js")[1].toString();
+  assert.ok(out.includes('from "./sub/b.js"'), out);
+  assert.ok(out.includes('"./sub/b.mjs"'), "a plain string stays as it is");
+  assert.ok(files.some(([f]) => f === "sub/b.js"));
+});
+
+test("module browser code: more than 5 MiB is ui.too_large", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-uibig-"));
+  fs.writeFileSync(path.join(dir, "test.js"), `export const big = "${"x".repeat(5 * 1024 * 1024 + 10)}";\n`);
+  assert.deepEqual(compileUi("test", dir).issues.map((i) => i.error_id), ["ui.too_large"]);
 });
 
 test("pack puts the translated browser code under ui/<name>/ with SHA256SUMS, never the .ts sources there", () => {

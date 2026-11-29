@@ -1,6 +1,6 @@
 # REST API (v1)
 
-All requests send `Authorization: Bearer <token>` (401 with `auth.invalid_token`,
+All requests send `Authorization: Bearer <token>` (401 with `auth.missing_token`, `auth.invalid_token`,
 `auth.expired_token`, `auth.revoked_token`, `auth.unused_token` or `auth.account_inactive`
 otherwise), except the
 self-description: `GET /` (entry page), `/guide/agents` (guide for agents), `/openapi.json`,
@@ -90,7 +90,9 @@ single-object shortcuts (`PATCH`, `DELETE`, types, `move`, `PUT …/content`, `P
 `precondition.bad_if_match`). If the object changed meanwhile, the
 whole order is refused with 409 `version.changed` (`params.id`, `expected`, `current`, and
 `params.objects`: per changed object `{id, expected, current, object}` with the current state as
-`GET /v1/objects/{id}` shows it): decide on that state and repeat with its version. Ids in
+`GET /v1/objects/{id}` shows it; `object` is `null` for an object you cannot read). Like all error
+params, `params.id`, `expected` and `current` are strings; the entries of `params.objects` carry
+numbers. Decide on that state and repeat with its version. Ids in
 `expectVersions` that are not object ids are refused (`order.bad_expect`). The index file of an
 object in an aspect carries `_version` in its front matter; writing the index back with it
 writes only if nobody changed the object since. `GET /v1/objects/{id}?at=<version>` answers with
@@ -164,6 +166,10 @@ back as `integrity.violated` with a list of violations.
 
 ### Events of a named filter
 
+`GET /v1/filters` lists the named filters of the active modules whose type the caller may read:
+`{"filters": [{"name", "type", "where", "events"}]}` (`events: false` for filters with `%me`, time
+or reference paths, which work in queries and rights conditions only).
+
 `GET /v1/filters/{ns:name}/events` reports objects that entered or left a named filter (the same
 detection as filter hooks of modules: only filters without `%me`, time or reference paths). Each
 event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers grow per tenant in the
@@ -228,6 +234,10 @@ templates, in the identity it was made for, with that identity's rights at the t
   for any order. `rules` at the generator set attributes per run: `{"due": "P3D"}` (an ISO
   duration added to the run's date, for dates and date-times) or `{"title": "Closing {month}"}`
   (`{date}`, `{month}`, `{year}`, `{run}`); a key `ns:Type.attr` limits a rule to one type.
+* `GET /v1/generators/{id}/preview[?count=5]` shows what the generator will do without writing:
+  `next` (the next occurrences, at most 20), `run` (the number of the next run) and, for a
+  generator that clones, `ops`: the operations of the next run with the rules applied (or
+  `{"error": …}` if the templates cannot be cloned). Rights are checked at the run, as its account.
 * `GET /v1/generators` lists what the caller may change or resume, `GET /v1/generators/{id}` adds
   the templates, the last runs (`due`, `result`, `error`, `created`) and the open notice; `PATCH`
   changes `name`, `rrule`, `target`, `rules` (never origin or identity); `DELETE` removes the

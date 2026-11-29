@@ -189,8 +189,12 @@ async fn check_in(work: &Path, body: CheckBody, installed: &[(String, Vec<String
     if let Some(issues) = v["issues"].as_array_mut() {
         // self-service notes concern the modules being checked, not installed ones read along
         issues.retain(|i| {
-            i["error_id"] != "rights.self_service"
-                || i["params"]["profile"].as_str().and_then(|p| p.split(':').next()).is_some_and(|m| given.contains(m))
+            let id = i["error_id"].as_str().unwrap_or("");
+            if id.starts_with("ui.") {
+                // browser code of installed modules read along is not what is being checked
+                return i["params"]["module"].as_str().is_some_and(|m| given.contains(m));
+            }
+            id != "rights.self_service" || i["params"]["profile"].as_str().and_then(|p| p.split(':').next()).is_some_and(|m| given.contains(m))
         });
         for i in issues.iter_mut() {
             if let Some(f) = i["file"].as_str().map(strip) {

@@ -26,12 +26,41 @@ public sealed class IgnoredSaveResultAnalyzer : DiagnosticAnalyzer
     private static void Check(OperationAnalysisContext ctx)
     {
         var op = ((IExpressionStatementOperation)ctx.Operation).Operation;
-        if (op is IAwaitOperation aw) op = aw.Operation;
+        INamedTypeSymbol? t;
+        if (op is IAwaitOperation aw)
+        {
+            // the awaited value: SaveResult<T> whatever was awaited (Task, ValueTask, ConfigureAwait(false), …)
+            t = aw.Type as INamedTypeSymbol;
+            op = aw.Operation;
+        }
+        else t = null;
+        op = Unwrap(op);
         if (op is not IInvocationOperation inv) return;
-        var t = inv.Type as INamedTypeSymbol;
-        // Task<SaveResult<T>> awaited or not, ValueTask<SaveResult<T>>, SaveResult<T>
-        if (t is { Name: "Task" or "ValueTask", TypeArguments.Length: 1 }) t = t.TypeArguments[0] as INamedTypeSymbol;
+        if (t is null)
+        {
+            t = inv.Type as INamedTypeSymbol;
+            // a task not awaited: Task<SaveResult<T>> or ValueTask<SaveResult<T>>
+            if (t is { Name: "Task" or "ValueTask", TypeArguments.Length: 1 }) t = t.TypeArguments[0] as INamedTypeSymbol;
+        }
         if (t is { Name: "SaveResult", ContainingNamespace: { Name: "Client", ContainingNamespace.Name: "I3cm" } })
-            ctx.ReportDiagnostic(Diagnostic.Create(Rule, inv.Syntax.GetLocation(), inv.TargetMethod.Name));
+            ctx.ReportDiagnostic(Diagnostic.Create(Rule, inv.Syntax.GetLocation(), Target(inv).TargetMethod.Name));
     }
+
+    /// <summary>The call behind `.ConfigureAwait(…)`, `?.` and conversions.</summary>
+    private static IOperation Unwrap(IOperation op)
+    {
+        while (true)
+        {
+            switch (op)
+            {
+                case IConversionOperation c: op = c.Operand; break;
+                case IConditionalAccessOperation ca: op = ca.WhenNotNull; break;
+                default: return op;
+            }
+        }
+    }
+
+    /// <summary>For `x.SaveAsync(…).ConfigureAwait(false)` the save call, else the call itself.</summary>
+    private static IInvocationOperation Target(IInvocationOperation inv) =>
+        inv.TargetMethod.Name == "ConfigureAwait" && inv.Instance is IInvocationOperation inner ? inner : inv;
 }
