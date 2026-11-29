@@ -2,7 +2,6 @@
 //! that can grant rights at the root room.
 
 use crate::context::db;
-use crate::order::GROUP_MEMBERSHIP;
 use crate::schema::{ref_table, type_table};
 use crate::Store;
 use i3cm_core::catalog::{Art, ANY};
@@ -56,23 +55,6 @@ impl Store {
             let set = crate::read::types_of(c, tenant, account, None).await?;
             if self.model.set_is_a(set.keys(), "base:PersonAccount") && !self.model.set_is_a(set.keys(), "base:AgentAccount") {
                 out.push(account);
-            }
-        }
-        Ok(out)
-    }
-
-    /// The active accounts that may grant rights at the root room (all of them, or only the
-    /// first one found with `first`).
-    pub(crate) async fn admins_of<C: GenericClient>(&self, c: &C, tenant: Uuid, first: bool) -> Result<Vec<Uuid>> {
-        let mut out = Vec::new();
-        for account in self.admin_candidates(c, tenant).await? {
-            let ctx = self.load_ctx(c, tenant, account).await?;
-            let root = [ctx.rooms.root];
-            if ctx.subject.may(Art::Grant, ANY, &root) || ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &root) {
-                out.push(account);
-                if first {
-                    break;
-                }
             }
         }
         Ok(out)
