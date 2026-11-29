@@ -205,6 +205,29 @@
   .vh-diff tr.vh-changed td { background: color-mix(in srgb, var(--colorPaletteYellowBackground2, #fef7b2) 40%, transparent); }
   .vh-diff tr.vh-removed .vh-before, .vh-diff tr.vh-changed .vh-before { text-decoration: line-through; color: var(--colorNeutralForeground3); }
   .vh-mark { font-weight: var(--fontWeightSemibold); width: 1.5em; text-align: center; }
+  /* ---- object form ---- */
+  base-object-form { display: block; }
+  .of fieldset { border: 1px solid var(--colorNeutralStroke2); border-radius: var(--borderRadiusMedium, 4px); margin: 12px 0; padding: 8px 12px; }
+  .of legend { font-weight: var(--fontWeightSemibold); padding: 0 4px; }
+  .of-field { display: grid; grid-template-columns: minmax(140px, 220px) 1fr; gap: 4px 12px; align-items: start; padding: 6px 0; }
+  .of-field > .error { grid-column: 2; }
+  .of-field.of-changed > label { font-weight: var(--fontWeightSemibold); }
+  .of-field.of-changed > label::after { content: " •"; color: var(--colorBrandForeground1); }
+  .of-input, .of textarea { font: inherit; padding: 4px 6px; border-radius: 4px; border: 1px solid var(--colorNeutralStroke1);
+    background: var(--colorNeutralBackground1); color: var(--colorNeutralForeground1); width: 100%; max-width: 520px; }
+  .of-invalid .of-input, .of-invalid textarea { border-color: var(--colorPaletteRedBorder2, #d13438); }
+  .of-money { display: flex; gap: 6px; max-width: 520px; } .of-money .of-currency { max-width: 80px; }
+  .of-req { color: var(--colorPaletteRedForeground1); }
+  .of-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .of-note { padding: 8px 12px; border-radius: var(--borderRadiusMedium, 4px); margin: 8px 0; }
+  .of-ok, .of-info { background: color-mix(in srgb, var(--colorPaletteGreenBackground2, #9fd89f) 25%, transparent); }
+  .of-conflict { background: color-mix(in srgb, var(--colorPaletteYellowBackground2, #fef7b2) 45%, transparent); }
+  .of-chosen { list-style: none; margin: 0 0 4px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .of-chosen li { background: var(--colorNeutralBackground3); border-radius: 12px; padding: 2px 4px 2px 10px; }
+  .of-x { border: 0; background: none; color: inherit; cursor: pointer; font: inherit; padding: 0 4px; }
+  .of-options { list-style: none; margin: 4px 0; padding: 0; max-height: 240px; overflow: auto; border: 1px solid var(--colorNeutralStroke2); border-radius: 4px; max-width: 520px; }
+  .of-options li { padding: 4px 8px; cursor: pointer; } .of-options li:hover, .of-options li:focus { background: var(--colorNeutralBackground1Hover); outline: none; }
+  .of-options li[aria-selected="true"] { font-weight: var(--fontWeightSemibold); }
   @media (max-width: 720px) {
     main { grid-template-columns: 1fr; grid-template-rows: 40% 60%; }
     nav { border-right: 0; border-bottom: 1px solid var(--colorNeutralStroke2); }
@@ -234,6 +257,7 @@
     <span class="spacer"></span>
     <span class="user" id="user"></span>
     <fluent-button appearance="transparent" id="theme-toggle" title="Light or dark" data-t-title>Dark</fluent-button>
+    <fluent-button appearance="transparent" id="new" title="Create an object" data-t data-t-title hidden>New…</fluent-button>
     <fluent-button appearance="transparent" id="modules" title="Modules of this tenant" data-t data-t-title hidden>Modules</fluent-button>
     <fluent-button appearance="transparent" id="drones" title="Drones and workers" data-t data-t-title hidden>Drones</fluent-button>
     <fluent-button appearance="transparent" id="devices" title="Devices and sign-in links" data-t data-t-title>Devices</fluent-button>

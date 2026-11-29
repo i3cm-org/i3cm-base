@@ -13,6 +13,7 @@ import "./components/source-workbench.js";
 // frame components for people: module console
 import "./components/module-console.js";
 import "./components/version-history.js";
+import "./components/object-form.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
@@ -43,6 +44,27 @@ const UI_DE = {
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
   "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
   "changes the list does not name": "Änderungen, die die Liste nicht nennt", "No differences.": "Keine Unterschiede.",
+  "Edit": "Bearbeiten", "The form is still loading.": "Das Formular lädt noch.", "Someone else saved this object meanwhile. Correct the marked fields, then save again to merge.": "Jemand anderes hat dieses Objekt inzwischen gespeichert. Korrigiere die markierten Felder und speichere erneut, um zusammenzuführen.", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
+  "Enter true or false.": "Gib true oder false ein.", "The number is too large for this form.": "Die Zahl ist für dieses Formular zu groß.", "Conflicts": "Konflikte",
+  "Someone else saved this object meanwhile, and its current state cannot be read.": "Jemand anderes hat dieses Objekt inzwischen gespeichert, und sein aktueller Stand ist nicht lesbar.",
+  "Only the first {n} targets are shown and kept.": "Nur die ersten {n} Ziele werden gezeigt und behalten.", "New object": "Neues Objekt", "New…": "Neu…", "Create an object": "Ein Objekt anlegen", "Open the new object": "Das neue Objekt öffnen", "Start": "Beginnen",
+  "New {types}": "Neu: {types}", "Version {v} as read": "Gelesen in Version {v}", "Create": "Anlegen", "Save": "Speichern", "Check": "Prüfen",
+  "Lock while editing": "Beim Bearbeiten sperren", "Release lock": "Sperre freigeben", "Nothing changed.": "Nichts geändert.",
+  "The check passed: saving would succeed now.": "Die Prüfung ist bestanden: Speichern würde jetzt gelingen.", "Created.": "Angelegt.", "Saved.": "Gespeichert.",
+  "Locked for you until {time}.": "Für dich gesperrt bis {time}.",
+  "Being edited in an online office until {time} (attributes stay writable).": "Wird bis {time} in einem Online-Office bearbeitet (Attribute bleiben schreibbar).",
+  "Locked by someone else until {time}.": "Von jemand anderem gesperrt bis {time}.",
+  "The lock was not presented or has expired. Lock again and save.": "Die Sperre wurde nicht mitgeschickt oder ist abgelaufen. Sperre erneut und speichere.",
+  "Someone else holds a lock on this object until {time}. Saving is possible after that.": "Jemand anderes hält bis {time} eine Sperre auf diesem Objekt. Danach kann gespeichert werden.",
+  "Someone else saved this object meanwhile (now version {v}).": "Jemand anderes hat dieses Objekt inzwischen gespeichert (jetzt Version {v}).",
+  "Their changes are in the form; your changes are kept. Check and save again.": "Deren Änderungen sind im Formular, deine bleiben erhalten. Prüfe und speichere erneut.",
+  "Changed by them": "Von ihnen geändert", "Both changed these fields; decide which value counts:": "Beide haben diese Felder geändert; entscheide, welcher Wert gilt:",
+  "Field": "Feld", "Theirs": "Deren", "Yours": "Deiner", "Take theirs": "Deren übernehmen", "Keep mine": "Meinen behalten", "required": "Pflicht",
+  "one value per line": "ein Wert je Zeile", "currency": "Währung", "object id": "Objekt-Kennung", "filter loaded entries": "geladene Einträge filtern",
+  "Remove {name}": "{name} entfernen", "Add": "Hinzufügen", "Done": "Fertig", "Change…": "Ändern…", "Choose…": "Auswählen…",
+  "Enter an amount like 12.50.": "Gib einen Betrag wie 12.50 ein.", "Enter a currency code like EUR.": "Gib einen Währungscode wie EUR ein.",
+  "Enter a whole number.": "Gib eine ganze Zahl ein.", "Enter a number.": "Gib eine Zahl ein.", "Enter a date and time.": "Gib Datum und Uhrzeit ein.", "Enter valid JSON.": "Gib gültiges JSON ein.",
+  "Action": "Aktion", "Reach": "Reichweite", "Transaction": "Transaktion",
   "Name": "Name", "Signed in": "Angemeldet", "Last used": "Zuletzt genutzt", "Expires": "Läuft ab", "Revoke": "Widerrufen",
   "Add a device": "Gerät hinzufügen", "Open the link once on the other device. It is valid for 72 hours.": "Öffne den Link einmal auf dem anderen Gerät. Er gilt 72 Stunden.",
   "Create a sign-in link": "Anmeldelink erstellen", "Open invitations": "Offene Einladungen", "until": "bis", "device": "Gerät",
@@ -133,7 +155,7 @@ function resetSession() {
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map();
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
-  current = null; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
+  current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
   show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
@@ -385,8 +407,11 @@ function wireModules(root, context) {
   wire(root, (e) => { wired.add(e); return { api, context, lang, theme: dark ? "dark" : "light", t: t(nsOf(e.localName)), catalog: catalogOnce }; });
 }
 // a component wrote: show the current state again
-document.addEventListener("i3cm-changed", () => {
+document.addEventListener("i3cm-changed", (ev) => {
   if (!$("#page").hidden) return;
+  // an open form keeps its edits and its lock: only its own save shows the object again
+  const form = formOpen();
+  if (form && !form.contains(ev.target) && ev.target !== form) return;
   if (current) select(current.aspect, current.entry, current.parentName);
 });
 /** Fill a module template: `data-attr` takes the attribute values by key, `data-field` a field of the node. */
@@ -492,9 +517,10 @@ async function select(aspect, entry, parentName) {
   const summary = moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
   $("#summary").replaceChildren(summary ?? "");
   if (summary) wireModules($("#summary"), summary.i3cmContext);
-  $("#summary").querySelectorAll("base-action").forEach((b) => b.addEventListener("done", () => { if (current?.entry === entry) select(aspect, entry, parentName); }));
+  // an open form keeps its edits and its lock: an action then does not show the node again
+  $("#summary").querySelectorAll("base-action").forEach((b) => b.addEventListener("done", () => { if (current?.entry === entry && !formOpen()) select(aspect, entry, parentName); }));
   tabs([
-    ...(isObject ? [[T("Details"), async () => table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : r.values))]] : []),
+    ...(isObject ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),
     ...(detail.tabs || []).map((t) => [t.label, async () => tabView(aspect, entry.node, t)]),
     [T("Contents"), async () => contentsView(aspect, entry)],
     [T("Index"), async () => indexView(aspect, entry, await nodeIndex(aspect, entry.node, entry.name))],
@@ -503,6 +529,61 @@ async function select(aspect, entry, parentName) {
   ]);
   if (isObject) showLocks(detail.node?.id ?? entry.id, entry);
 }
+
+/** The attributes of an object, with "Edit": a form from the type definitions (the server checks the order). */
+function detailsView(detail, id) {
+  const box = el("div");
+  // a note of the last save of this object survives the frame showing the object again
+  const note = savedNote?.id === id ? savedNote : null;
+  savedNote = null;
+  const show = () => box.replaceChildren(
+    note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
+    el("div", { class: "of-bar" }, el("fluent-button", { size: "small", onclick: edit }, T("Edit"))),
+    table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : r.values)));
+  const edit = () => {
+    const f = el("base-object-form");
+    Object.assign(f, { api, t: T, lang: navigator.language || "en" });
+    // cancelled: the object as it is now (someone may have changed it meanwhile)
+    f.addEventListener("cancel", () => { if (current) select(current.aspect, current.entry, current.parentName); else show(); });
+    f.addEventListener("saved", (ev) => { savedNote = { id, text: T(ev.detail.mode === "create" ? "Created." : "Saved."), warnings: ev.detail.answer?.warnings ?? [] }; });
+    box.replaceChildren(f);
+    f.edit(id).then(() => f.focusFirst());
+  };
+  show();
+  return box;
+}
+/** The object form open in the detail pane, if any. */
+function formOpen() { const f = $("#panels")?.querySelector("base-object-form"); return f?.isConnected ? f : null; }
+/** The note of the last save, shown once by the details of that object. */
+let savedNote = null;
+
+/** A page to create an object: types and room, then the form. */
+async function showCreate() {
+  current = null;
+  const page = $("#page");
+  const msg = el("div", { class: "error", role: "status" });
+  document.querySelector("main").hidden = true;
+  page.hidden = false;
+  let types = [], rooms = {};
+  try { [types, rooms] = await Promise.all([api("/v1/types").then((r) => r.json()), api("/v1/rooms").then((r) => r.json())]); }
+  catch (e) { page.replaceChildren(errorView(e)); return; }
+  const typeSel = el("select", { class: "of-input", id: "new-type", "aria-label": T("Type") }, types.filter((x) => !x.abstract).map((x) => el("option", { value: x.type }, x.type)));
+  const roomSel = el("select", { class: "of-input", id: "new-room", "aria-label": T("Room") }, Object.entries(rooms).map(([n, id]) => el("option", { value: id }, n)));
+  const slot = el("div");
+  const start = () => {
+    const f = el("base-object-form");
+    Object.assign(f, { api, t: T, lang: navigator.language || "en" });
+    f.addEventListener("saved", (ev) => { msg.replaceChildren(el("a", { class: "link", href: `#${q({ a: "_id", n: `o:${ev.detail.id}` })}` }, T("Open the new object"))); });
+    f.addEventListener("cancel", () => slot.replaceChildren());
+    slot.replaceChildren(f);
+    f.create({ types: [typeSel.value], room: roomSel.value }).then(() => f.focusFirst());
+  };
+  page.replaceChildren(el("h2", {}, T("New object")),
+    el("div", { class: "of-bar" }, el("label", { for: "new-type" }, T("Type")), typeSel, el("label", { for: "new-room" }, T("Room")), roomSel,
+      el("fluent-button", { appearance: "primary", onclick: start }, T("Start"))),
+    msg, slot);
+}
+$("#new").addEventListener("click", () => showCreate());
 
 /** The versions of an object: list, a state of the past, comparison of two versions. */
 function versionsView(id) {
@@ -651,6 +732,7 @@ async function start() {
   // the control panel only for tenant administrators (others get 404 and see no button)
   const admin = await fetch(config.apiBase + "/v1/workers", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false);
   $("#drones").hidden = !admin; $("#modules").hidden = !admin;
+  $("#new").hidden = false;
   show("#app");
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get("p")) showPage(h.get("p"));
