@@ -231,6 +231,77 @@ two are compared. `GET /v1/modules` does not report installed versions, and the 
 no tenant to ask at all, so the registry table cannot say which version is installed or whether
 an update is available.
 
+### Version history
+
+`<base-version-history>` (`ui/components/version-history.js`) shows the versions of one object,
+the object as it was at a version, and the differences between two versions. The frame puts it
+into the **Versions** tab of every object (see Layout).
+
+* **List:** from `GET /v1/objects/{id}/versions`, newest first: version, time (in the browser's
+  language) and account. Versions are numbers of the tenant's sequence, not counters per object,
+  so the numbers of one object are not consecutive (see [api.md](api.md#versions-and-conflicts)).
+* **Current version:** the component also reads `GET /v1/objects/{id}` and marks the version equal
+  to `_version` as current. The server's list names only the versions in which the object's own
+  readable data changed; the object's version also rises for changes of references, links or
+  parts the caller cannot read. If the current version is newer than every listed one, it is
+  shown on top without time and account, labelled "changes the list does not name"; its
+  "Changes" compares it with the newest listed version.
+* **Accounts:** shown by display name where the caller may read the account, else by its id. Per
+  step of the list, the accounts not yet known are asked with `POST /v1/objects/batch`, in chunks
+  of at most 200 ids. An account that cannot be read keeps its id and is not asked again.
+* **A past state:** "Show" opens the object as it was at that version
+  (`GET /v1/objects/{id}?at=<version>`): the types it carried and its attributes, and the system
+  rows (room, content, texts, deleted) only where they have a value; yes and no are shown in the
+  frame's language. A deleted state is named as such in the heading.
+* **Comparing:** two versions are marked A and B with the radio buttons of the list and compared
+  with "Compare A with B"; "Changes" in a row compares that version with the one before it. The
+  older version is always the left side, whichever was marked A. After loading, the newest
+  version and the one before it are marked; nothing is compared until a button is pressed.
+* **What is compared:** the room, the deleted flag, the content's metadata (file name, media type,
+  size, SHA-256; not the bytes), the text types, every type the object carries (own or implied)
+  and every attribute per type. Each row is `added`, `removed`, `changed` or `same`, with a count
+  per kind above the table. An attribute that is null counts as absent. Records compare by
+  content: the order of their keys does not matter, the order of a list does.
+* **Only changes:** ticked by default, so rows that are the same on both sides are hidden; the
+  checkbox shows them.
+
+Properties set by the frame: `api` (the frame's authenticated fetch), `t` (the frame's texts; the
+English text is the key), `lang` (for the time format) and `objectId`. Set `objectId` last: it
+loads the list; setting it again clears the cached states and the marks A and B and loads the
+other object. `pageSize` (50) is the number of versions shown per step. Methods: `load()` (reads
+the list and the current version again), `open(version)`, `mark("a"|"b", version)`,
+`compare(a?, b?)` and `more()`; `view` is what is shown below the list (`{version, state}` or
+`{a, b, diff}`). An answer that arrives after a newer `load`, `open` or `compare` is discarded
+(`open` and `compare` then resolve to `null`); `more()` does not render an answer that arrives
+for an older object. The radio groups are named per instance, so several histories in one
+document do not share their marks. The component fires no events and writes nothing.
+
+Keyboard and screen readers: the component renders itself anew on every change and puts the
+focus back on the control that had it (radio buttons, "only changes", "Show", "Changes",
+"Compare A with B", "Load more"). After a click on "Show", "Changes" or "Compare A with B" the
+focus moves to the state or comparison that was opened, a focusable section, so it is read out.
+Column headers carry `scope="col"`.
+
+The logic without DOM is in `ui/lib/versions.js`: `showValue(v)` (a value as text: money, lists,
+records, null), `rows(state)` (a state as rows with unique keys: system fields, one row per type,
+one per attribute), `diffStates(a, b)` (the rows of both states with `kind`, `before` and `after`,
+ordered system fields, types, attributes), `changeCount(diff)` (`{added, removed, changed}`) and
+`versionList(list)` (newest first, each with its `previous` version). `ui/test/versions.test.mjs`
+tests these and the component itself with `fakeApi`.
+
+Known limits:
+
+* Changes the list does not name (references, links, parts the caller cannot read) have no
+  entry of their own; only a newer current version shows that there were some, not which or when.
+* A comparison shows attributes, types, room, content metadata and text types, not links.
+* Texts are compared by presence (their text type) only, not by their content; contents by
+  metadata, not line by line.
+* Each state is fetched once and kept in the component for as long as it shows the same object,
+  so a comparison is two requests at most; the cache is not shared between components and is
+  gone when the tab is built again.
+* The server does not page the version list: the component receives all versions in one answer
+  and only shows them 50 at a time with "Load more".
+
 ## Actions
 
 `<base-action>` runs an operation of a module from a snippet, without code of the module:
@@ -310,6 +381,7 @@ is one, and tabs:
 | Contents | the children of the node as a list view (also the type lists of `_type`) |
 | Index | the Markdown index from `index`; `[[target\|label]]` links open their node (relative paths are walked with `children`, `/_id/<id>` opens the object in the `_id` view) |
 | Files | the files of an object, with preview and download |
+| Versions | `GET /v1/objects/{id}/versions`, past states from `GET /v1/objects/{id}?at=<version>` (objects only) |
 
 Files are previewed by type (text, Markdown, sandboxed HTML, images, PDF) or downloaded.
 

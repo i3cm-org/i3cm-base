@@ -196,6 +196,15 @@
   .mc-secret, .mc-version { font: inherit; padding: 4px 6px; border-radius: 4px; border: 1px solid var(--colorNeutralStroke1);
     background: var(--colorNeutralBackground1); color: var(--colorNeutralForeground1); }
   .mc-installed { margin-top: 8px; }
+  /* ---- version history ---- */
+  base-version-history { display: block; }
+  .vh-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  .vh-list tr.vh-open td { background: var(--colorNeutralBackground1Selected); }
+  .vh-diff tr.vh-added td { background: color-mix(in srgb, var(--colorPaletteGreenBackground2, #9fd89f) 30%, transparent); }
+  .vh-diff tr.vh-removed td { background: color-mix(in srgb, var(--colorPaletteRedBackground2, #eeacb2) 30%, transparent); }
+  .vh-diff tr.vh-changed td { background: color-mix(in srgb, var(--colorPaletteYellowBackground2, #fef7b2) 40%, transparent); }
+  .vh-diff tr.vh-removed .vh-before, .vh-diff tr.vh-changed .vh-before { text-decoration: line-through; color: var(--colorNeutralForeground3); }
+  .vh-mark { font-weight: var(--fontWeightSemibold); width: 1.5em; text-align: center; }
   @media (max-width: 720px) {
     main { grid-template-columns: 1fr; grid-template-rows: 40% 60%; }
     nav { border-right: 0; border-bottom: 1px solid var(--colorNeutralStroke2); }
