@@ -35,18 +35,47 @@ pub const MAX_QUEUE_FILTERS: usize = 10;
 /// Queue counts are kept this long.
 pub const QUEUE_CACHE_SECS: u64 = 30;
 
-/// Words that mark a credential in the free settings of a drone (keys compared in lower case
-/// with everything but letters and digits removed); such keys are refused: credentials stay in
-/// the environment of the drone.
+/// Words that mark a credential in the free settings of a drone; such keys are refused:
+/// credentials stay in the environment of the drone. A key is split into words (at separators
+/// and lower-to-upper case changes); it is refused when one word, or two neighbouring words
+/// joined (`api_key`, `Pass-Word`), equals one of these (whole words only: `tokenizer` and
+/// `cookies_allowed` pass, `accessToken`, `smtp_password` and `imapPin` do not).
 const SECRET_WORDS: &[&str] = &[
-    "password", "passwort", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "credential", "privatekey", "authorization", "bearer", "cookie", "pin",
+    "password", "passwords", "passwort", "passwd", "passphrase", "pwd", "pass", "secret", "secrets", "token", "tokens", "apikey", "credential", "credentials",
+    "privatekey", "authorization", "bearer", "cookie", "pin",
 ];
 
-/// Whether a key names a credential: one of the words, in any case, with any separators.
+/// The words of a key: split at anything but letters and digits and where a lower-case letter
+/// or digit is followed by an upper-case one, in lower case.
+fn key_words(k: &str) -> Vec<String> {
+    let mut words: Vec<String> = vec![];
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in k.chars() {
+        if !ch.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_uppercase() && prev_lower && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+        cur.extend(ch.to_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// Whether a key names a credential: one of its words, or two neighbours joined, is a secret word.
 fn secret_key(k: &str) -> bool {
-    let n: String = k.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-    // `pin` and `pwd` only as the whole key or its end (`imapPin`), not inside other words (`spinner`)
-    SECRET_WORDS.iter().any(|w| if *w == "pin" || *w == "pwd" { n == *w || n.ends_with(w) } else { n.contains(w) })
+    let w = key_words(k);
+    let hit = |x: &str| SECRET_WORDS.contains(&x);
+    w.iter().any(|x| hit(x)) || w.windows(2).any(|p| hit(&format!("{}{}", p[0], p[1])))
 }
 
 /// Whether a value carries a credential in clear: a URL with user and password, an
@@ -1243,3 +1272,19 @@ mod settings_tests {
         assert_eq!(refused(r#"{"url": "imaps://user@mail.example.org"}"#), None);
     }
 }
+
+#[cfg(test)]
+mod secret_tests {
+    use super::secret_key;
+
+    #[test]
+    fn credential_keys_are_found_as_whole_words() {
+        for k in ["password", "Pass-Word", "smtp_password", "accessToken", "api_key", "apiKey", "imapPin", "PRIVATE_KEY", "credentials", "Authorization", "cookie", "pwd"] {
+            assert!(secret_key(k), "{k}");
+        }
+        for k in ["tokenizer", "cookies_allowed", "spinner", "passive", "compass", "pinned", "batch", "secretary_name"] {
+            assert!(!secret_key(k), "{k}");
+        }
+    }
+}
+

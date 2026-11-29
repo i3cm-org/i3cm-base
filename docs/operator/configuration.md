@@ -82,7 +82,7 @@ one; `I3CM_TEST_CATALOG` selects the catalog for them.
 ## Online office (offers)
 
 `i3cm-server offers list` names what may be added. `i3cm-server offers enable collabora|onlyoffice
---public-url <instance URL> --office-url <office origin> [--dir <directory of compose.ui.yaml>]`
+--public-url <instance URL> --office-url <office origin> [--dir <directory of compose.ui.yaml, default: the current directory>]`
 writes the overlay `offers/office/<name>.yaml` (with its proxy configuration) and the settings
 `offers/office.env`; `offers external <office origin>` does the same for an office run elsewhere. The
 command starts nothing; the operator runs
@@ -115,7 +115,7 @@ Drones (programs working for a tenant under their own drone account) call tools 
 through `i3cm-runner`, a small static program that is mounted read-only into the **unmodified**
 official tool image and set as its entrypoint. `i3cm-server offers list` names the tool offers;
 `i3cm-server offers tool ocrmypdf|docling|converter --runner <i3cm-runner binary>
---runner-sha256 <checksum from its release> [--dir <directory of compose.ui.yaml>]` writes the
+--runner-sha256 <checksum from its release> [--dir <directory of compose.ui.yaml, default: the current directory>]` writes the
 overlay `offers/tools/<name>.yaml`, copies the runner to `offers/tools/bin/i3cm-runner` and keeps its
 checksum in `offers/tools/runner.sha256`. The checksum is required: a different binary, or a file
 that is no 64-bit Linux executable for amd64 or arm64, is refused before anything is written. The command starts

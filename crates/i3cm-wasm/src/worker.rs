@@ -116,13 +116,14 @@ fn same_minor(a: &str, b: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallRecord {
-    /// Signed by a trusted key (false: accepted unsigned on a development instance).
+    /// Signed by a trusted key (false: accepted unsigned, or with a signature of an untrusted
+    /// key, on a development instance).
     pub signed: bool,
     /// The trusted key that signed it (hex).
     pub key: Option<String>,
     /// SHA-256 of the package.
     pub sha256: String,
-    /// SHA-256 of the signature file, when signed.
+    /// SHA-256 of the signature file, when the package came with one (trusted or not).
     #[serde(default)]
     pub sig_sha256: Option<String>,
     /// SHA-256 of `worker.wasm` and `worker.json` as unpacked from the package.
@@ -146,7 +147,8 @@ pub struct Input {
 struct Loaded {
     manifest: Manifest,
     record: InstallRecord,
-    /// The signature as checked at load (hex), when signed by a trusted key.
+    /// The signature as checked at load (hex), when the package came with one; `record.signed`
+    /// says whether a trusted key made it.
     sig: Option<String>,
     pre: wit::WorkerPre<State>,
     dir: PathBuf,
@@ -307,7 +309,7 @@ impl Workers {
                 }
                 let comp = Component::new(&engine, &wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
                 let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
-                let sig = if record.signed { sig.map(|b| String::from_utf8_lossy(&b).trim().to_string()) } else { None };
+                let sig = sig.map(|b| String::from_utf8_lossy(&b).trim().to_string());
                 Ok(Loaded { manifest, record, sig, pre, dir: d.clone() })
             };
             match one() {
@@ -347,7 +349,11 @@ impl Workers {
                 json!({
                     "name": n, "version": l.manifest.version, "description": l.manifest.description, "tools": l.manifest.tools, "inputs": l.manifest.inputs,
                     "previewable": l.manifest.tools.is_empty(),
-                    "signature": if l.record.signed { json!({"signed": true, "key": l.record.key}) } else { json!({"signed": false}) },
+                    "signature": match (&l.sig, l.record.signed) {
+                        (_, true) => json!({"signed": true, "trusted": true, "key": l.record.key}),
+                        (Some(_), false) => json!({"signed": true, "trusted": false}),
+                        (None, false) => json!({"signed": false, "trusted": false}),
+                    },
                     "sha256": l.record.sha256, "installedAt": l.record.installed_at, "loadError": null,
                 })
             })
@@ -356,17 +362,17 @@ impl Workers {
         out
     }
 
-    /// The installed package of a worker and its signature (hex, only when signed by a trusted
-    /// key), for drones to verify and run. The package is the one that was loaded: a package
+    /// The installed package of a worker, its signature (hex, when the package came with one)
+    /// and whether a trusted key of this instance made it, for drones to verify and run. The package is the one that was loaded: a package
     /// replaced since the start is not handed out until the next start.
-    pub fn package(&self, name: &str) -> IResult<(Vec<u8>, Option<String>, String)> {
+    pub fn package(&self, name: &str) -> IResult<(Vec<u8>, Option<String>, bool, String)> {
         let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
         let pkg = std::fs::read(l.dir.join("package.tar.gz")).map_err(|e| BaseError::internal(format!("worker package: {e}")).with("worker", name.to_string()))?;
         if sha256_hex(&pkg) != l.record.sha256 {
             return Err(BaseError::conflict("worker.changed", "the installed package changed since the start").with("worker", name.to_string()));
         }
         // the signature as it was checked at load, whatever the file says now
-        Ok((pkg, l.sig.clone(), l.manifest.version.clone()))
+        Ok((pkg, l.sig.clone(), l.record.signed, l.manifest.version.clone()))
     }
 
     /// Whether a worker is installed and runs without tools (checked before inputs are read);

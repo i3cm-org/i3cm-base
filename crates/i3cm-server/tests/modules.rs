@@ -1160,6 +1160,15 @@ fn control_panel_counts_queues_switches_and_rotates() {
             {"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open", "example:nope"], "worker": "mdplain", "pollSeconds": 600}},
             {"op": "text", "id": did, "textType": "base:settings", "content": "[1]"}]})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("droneconfig.bad_settings")), "{v}");
+        // whole words only: harmless keys that merely contain a word pass
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open"], "worker": "mdplain"}},
+            {"op": "text", "id": did, "textType": "base:settings", "content": "{\"tokenizer\": \"words\", \"cookies_allowed\": false}"}], "dry_run": true})).await;
+        assert_eq!(code, 200, "{v}");
+        // an update with `values` instead of `types`: the hint shows both forms and the text op
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": did, "values": {"settings": "{}"}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("request.invalid")), "{v}");
+        assert!(v["hint"].as_str().is_some_and(|h| h.contains("\"textType\"") && h.contains("\"types\"")), "{v}");
         let (code, v) = e.post("/v1/orders", json!({"ops": [
             {"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open", "example:nope", "example:late"], "worker": "mdplain", "pollSeconds": 600}},
             {"op": "text", "id": did, "textType": "base:settings", "content": "{\"batch\": 10}"}]})).await;
@@ -1216,7 +1225,7 @@ fn control_panel_counts_queues_switches_and_rotates() {
         let resp = e.http.get(format!("{}/v1/filters/example:open/events", e.base)).bearer_auth(&new).header("Accept", "text/event-stream").send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 200);
         let (code, v) = e.post(&format!("/v1/drones/{did}/deactivate"), json!({})).await;
-        assert_eq!(code, 200, "{v}");
+        assert_eq!((code, v["deactivated"].as_bool(), v["state"].as_str()), (200, Some(true), Some("deactivated")), "{v}");
         let mut stream = resp.bytes_stream();
         let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             use futures_util::StreamExt;
@@ -3013,7 +3022,27 @@ fn workers_install_signed_and_preview_without_tools() {
         assert!(format!("{e2:#}").contains("signature"), "{e2:#}");
         assert!(!mods.join("workers/mdplain").exists(), "nothing installed after a refusal");
         let r = install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
-        assert!(r.signed && r.tools.is_empty(), "{r:?}");
+        assert!(r.signed && r.signature_kept && r.tools.is_empty(), "{r:?}");
+        // signed by a key this instance does not trust, on a development instance: taken, and the
+        // signature is kept (marked untrusted) for drones that trust that key
+        let umods = work.join(format!("modules-u-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&umods).unwrap();
+        for f in std::fs::read_dir(&ex).unwrap().flatten() {
+            if f.path().is_file() {
+                std::fs::copy(f.path(), umods.join(f.file_name())).unwrap();
+            }
+        }
+        let ru = install_worker(&umods, &signed, &Trust { keys: vec!["00".repeat(32)], allow_unsigned: true }).unwrap();
+        assert!(!ru.signed && ru.signature_kept && !ru.warnings.is_empty(), "{ru:?}");
+        let ue = Env::with_dir(&cat, &db_url(), &umods).await;
+        let (code, w) = ue.get("/v1/workers").await;
+        assert_eq!(code, 200, "{w}");
+        let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
+        assert_eq!((m["signature"]["signed"].as_bool(), m["signature"]["trusted"].as_bool()), (Some(true), Some(false)), "{w}");
+        let rr = ue.http.get(format!("{}/v1/workers/mdplain/package", ue.base)).bearer_auth(&ue.token).send().await.unwrap();
+        assert_eq!(rr.status().as_u16(), 200);
+        assert!(rr.headers().get("I3cm-Signature").is_some());
+        assert_eq!(rr.headers().get("I3cm-Signature-Trusted").and_then(|v| v.to_str().ok()), Some("false"));
         // a worker that runs tools (same component, manifest says so), unsigned on development
         let tooldir = work.join(format!("ocr-probe-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tooldir).unwrap();
@@ -3121,10 +3150,12 @@ fn workers_install_signed_and_preview_without_tools() {
         let r = e.http.get(format!("{}/v1/workers/mdplain/package", e.base)).bearer_auth(&tok).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
         let sig = r.headers().get("I3cm-Signature").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let trusted_h = r.headers().get("I3cm-Signature-Trusted").and_then(|v| v.to_str().ok()).map(str::to_string);
         assert_eq!(r.headers().get("I3cm-Worker-Version").and_then(|v| v.to_str().ok()), Some("0.1.0"));
         let body = r.bytes().await.unwrap();
         assert_eq!(body.as_ref(), std::fs::read(&signed).unwrap().as_slice());
         assert_eq!(sig.as_deref(), Some(std::fs::read_to_string(format!("{}.sig", signed.display())).unwrap().trim()));
+        assert_eq!(trusted_h.as_deref(), Some("true"));
         let r = e.http.post(format!("{}/v1/workers/mdplain/preview", e.base)).bearer_auth(&tok).json(&json!({"inputs": []})).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 404);
         // an ordinary person without the right to grant: neither preview, package nor panel

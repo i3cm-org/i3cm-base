@@ -214,6 +214,9 @@ pub struct InstalledWorker {
     pub version: String,
     pub sha256: String,
     pub signed: bool,
+    /// The package came with a signature that was kept (also one of an untrusted key on a
+    /// development instance: drones verify it against their own keys).
+    pub signature_kept: bool,
     pub tools: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -241,8 +244,8 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
     let tmp = root.join(format!(".{}.install-{}", manifest.name, std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    // a signature only counts (and is kept) when a trusted key made it
-    let sig = if key.is_some() { sig } else { None };
+    // a signature is kept as it came, trusted or not: `signed` says whether a trusted key made it
+    let sig = sig.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let record = InstallRecord {
         signed: key.is_some(),
         key,
@@ -275,7 +278,7 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
         return Err(e.into());
     }
     let _ = std::fs::remove_dir_all(&old);
-    Ok(InstalledWorker { worker: manifest.name, version: manifest.version, sha256: record.sha256, signed: record.signed, tools: manifest.tools, warnings })
+    Ok(InstalledWorker { worker: manifest.name, version: manifest.version, sha256: record.sha256, signed: record.signed, signature_kept: sig.is_some(), tools: manifest.tools, warnings })
 }
 
 /// Install a package (signature in `<file>.sig`) with exactly these keys.

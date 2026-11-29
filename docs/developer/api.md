@@ -223,9 +223,10 @@ module runtime (the normal server).
 
 A drone is a program that works for a tenant without a person: it waits for events, locks
 objects, reads their content and writes results. `POST /v1/drones {"name": "ocr-1", "profiles":
-["dms:worker"], "ttl": 90}` (needs the right to grant rights at the root room) creates the account
+["dms:renderer"], "ttl": 90}` (needs the right to grant rights at the root room) creates the account
 `drone:<name>` (type `base:DroneAccount`) with the given profiles and answers its id and a token
-(`token.token`, shown once). A drone account never grants rights or issues tokens for others, even
+(`token.token`, shown once). The profiles are those of the active modules (`GET /v1/profiles`
+lists them; `dms:renderer` is the one for text recognition and conversion). A drone account never grants rights or issues tokens for others, even
 with an administrator profile; it has no password and no interactive login. Deactivating a drone
 or deleting it releases its locks at once.
 
@@ -233,10 +234,14 @@ or deleting it releases its locks at once.
 "<drone>", "type": "base:DroneConfig", "values": {"filters": ["dms:needsMdOcr"], "worker":
 "ocrmypdf", "concurrency": 2, "pollSeconds": 60}}`). `filters` names the named filters the drone
 works on (`ns:name`, see `GET /v1/filters`); free settings go into the text `base:settings`, a JSON
-object. Credentials never go there: a key that looks like one (`password`, `passwort`,
-`passphrase`, `pwd`, `pin`, `secret`, `token`, `apikey`, `credential`, `privatekey`,
-`authorization`, `bearer`, `cookie`; compared in lower case with everything but letters and digits
-removed, at any depth) or a value that carries one (a URL with user and password, a value starting
+object written as a text: `{"op": "text", "id": "<drone>", "textType": "base:settings", "content":
+"{\"batch\": 10}"}` (an `update` names values by type and does not take `values`). Credentials never
+go there: a key that names one is refused. A key is split into words (at separators and where a
+lower-case letter is followed by an upper-case one); one word, or two neighbours joined, that is
+`password`, `passwort`, `passwd`, `pass`, `passphrase`, `pwd`, `pin`, `secret`, `token`, `apikey`,
+`credential`, `privatekey`, `authorization`, `bearer` or `cookie` (or their plural) marks it, at any
+depth: `smtp_password`, `Pass-Word`, `accessToken` and `api_key` are refused, `tokenizer` and
+`cookies_allowed` pass. A value that carries one (a URL with user and password, a value starting
 with `Bearer ` or `Basic `, a private key block) is refused with `droneconfig.secret` (`key` names
 where), anything but a JSON object with `droneconfig.bad_settings`. Credentials stay in the
 environment of the drone. A drone reads its own entry (configuration, state, errors, queue) with
@@ -248,11 +253,11 @@ environment of the drone. A drone reads its own entry (configuration, state, err
 | Request | Answer |
 |---|---|
 | `GET /v1/drones` | all drone accounts, each as below |
-| `GET /v1/drones/{id}` | `id`, `name`, `profiles`, `state` (`active`: contact within `idleAfterSeconds`; `idle`; `deactivated`), `idleAfterSeconds` (300, or `pollSeconds × 3` when longer), `lastContact`, `openLocks`, `validTokens`, `errors` (last 20 failed requests: `at`, `errorId`, `description`, `hint` in the language of `Accept-Language`), `config` (as attached, with `settings`), `queue` (per configured filter: `filter`, `open` = objects matching it as the drone may read them, counted up to 10 000 with `more: true` above, kept 30 s; an unusable filter gives `open: null` with `errorId`) |
-| `POST /v1/drones/{id}/deactivate` | switches the drone off: its tokens stop working at once, open event streams end within 30 s, locks are released |
-| `POST /v1/drones/{id}/activate` | switches it on again (its tokens work again unless revoked or expired); answers `deactivated: false` and the `state` it is in now (`idle` until it is in contact again) |
+| `GET /v1/drones/{id}` | `id`, `name`, `profiles`, `state` (`active`: contact within `idleAfterSeconds`; `idle`; `deactivated`), `idleAfterSeconds` (300, or `pollSeconds × 3` when longer), `lastContact`, `openLocks`, `validTokens`, `errors` (the last 20 failed writes of the drone: orders and module operations, locks, uploads, content and text writes, event subscriptions — not reads that find nothing; `at`, `errorId`, `description`, `hint` in the language of `Accept-Language`), `config` (as attached, with `settings`), `queue` (per configured filter: `filter`, `open` = objects matching it as the drone may read them, counted up to 10 000 with `more: true` above, kept 30 s; an unusable filter gives `open: null` with `errorId`) |
+| `POST /v1/drones/{id}/deactivate` | switches the drone off: its tokens stop working at once, open event streams end within 30 s, locks are released; answers `deactivated: true`, `state: "deactivated"` |
+| `POST /v1/drones/{id}/activate` | switches it on again (its tokens work again unless revoked or expired); answers `deactivated: false` and the `state` it is in now by its last contact: `active` when that was within `idleAfterSeconds`, else `idle` until it is in contact again |
 | `POST /v1/drones/{id}/rotate-token` | body `{"ttl": 90}` optional; answers a new token once (`token.token`) and revokes every other token of the drone at once (`revoked`: how many) |
-| `GET /v1/workers` | installed workers and workers named in drone configurations: `name`, `version`, `description`, `tools`, `previewable`, `installed`, `signature` (`signed`, `key`), `sha256`, `loadError` (why an installed worker did not load), `drones` (ids) |
+| `GET /v1/workers` | installed workers and workers named in drone configurations: `name`, `version`, `description`, `tools`, `previewable`, `installed`, `signature` (`signed`: the package came with a signature; `trusted`: a key this instance trusts made it, with `key`), `sha256`, `loadError` (why an installed worker did not load), `drones` (ids). For tenant administrators only (it names the drones); a drone learns its worker from `GET /v1/drones/me` and the version from the package |
 
 The queue counts what a listing of the filter would show the drone (its rights, blocks with a
 condition included), at most for the first 10 configured filters of a drone. It takes any named
@@ -268,7 +273,7 @@ A worker is a WebAssembly component of the world `i3cm:worker` (`wit/worker/work
 | Request | Who | Answer |
 |---|---|---|
 | `POST /v1/workers/{name}/preview` | tenant administrators | body `{"task": {…}, "inputs": [{"name": "md", "object": "<id>"}, {"name": "scan", "upload": "<handle>", "mediaType": "application/pdf"}]}`; runs the worker without tools and stores nothing: `verdict`, `texts` (by text type), `blobs` (`name`, `mediaType`, `size`, `sha256`, `base64`), `metrics`, `note`, `toolVersion`, `log`, `durationMs` |
-| `GET /v1/workers/{name}/package` | drones of the tenant, tenant administrators | the installed package (`application/gzip`) with `I3cm-Signature` (hex ed25519 signature, when signed) and `I3cm-Worker-Version`; the drone verifies it itself |
+| `GET /v1/workers/{name}/package` | drones of the tenant, tenant administrators | the installed package (`application/gzip`) with `I3cm-Signature` (hex ed25519 signature, when the package came with one), `I3cm-Signature-Trusted` (`true` when a key this instance trusts made it; a development instance also takes and keeps a signature of another key, marked `false`) and `I3cm-Worker-Version`; the drone verifies it against its own keys |
 
 Inputs are object ids (read with the caller's rights: `404` otherwise) or the caller's own
 completed uploads, never checksums or bytes (`worker.bad_input`). When the worker declares its

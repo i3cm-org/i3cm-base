@@ -283,13 +283,22 @@ async fn json_errors(req: axum::extract::Request, next: axum::middleware::Next) 
     let e = BaseError::invalid(id, description);
     let mut v = serde_json::to_value(&e).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {
-        o.insert("hint".into(), json!(i3cm_core::hints::hint_for(id).unwrap_or("")));
+        o.insert("hint".into(), json!(request_hint(id, o.get("description").and_then(Value::as_str).unwrap_or(""))));
     }
     let mut out = (code, Json(v)).into_response();
     if let Some(a) = allow {
         out.headers_mut().insert(header::ALLOW, a);
     }
     out
+}
+
+/// The hint for a request the framework refused: the table's, or a sharper one where the
+/// message names a common mistake.
+fn request_hint(id: &str, description: &str) -> String {
+    if id == "request.invalid" && description.contains("missing field `types`") {
+        return "`create` and `update` name their values by type: {\"op\": \"update\", \"id\": \"<id>\", \"types\": {\"ns:Type\": {\"attr\": …}}}; `values` belongs to `attach`; a text (such as `base:settings`) is written with {\"op\": \"text\", \"id\": \"<id>\", \"textType\": \"base:settings\", \"content\": \"…\"}".into();
+    }
+    i3cm_core::hints::hint_for(id).unwrap_or("").to_string()
 }
 
 fn base_router(store: Store) -> Router {
@@ -778,7 +787,7 @@ async fn drone(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<
 async fn drone_deactivate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     s.set_drone_active(&r.ctx, id, false).await?;
-    Ok(Json(json!({"id": id, "state": "deactivated"})))
+    Ok(Json(json!({"id": id, "deactivated": true, "state": "deactivated"})))
 }
 
 async fn drone_activate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
@@ -910,12 +919,13 @@ async fn worker_package(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
         return Err(BaseError::not_found("rights.denied", "not allowed or not found").into());
     }
     let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.clone()))?;
-    let (pkg, sig, version) = rt.workers().package(&name)?;
+    let (pkg, sig, trusted, version) = rt.workers().package(&name)?;
     let mut hm = HeaderMap::new();
     hm.insert(header::CONTENT_TYPE, "application/gzip".parse().unwrap());
     hm.insert("I3cm-Worker-Version", version.parse().map_err(|_| BaseError::internal("worker version"))?);
     if let Some(s) = sig {
         hm.insert("I3cm-Signature", s.parse().map_err(|_| BaseError::internal("worker signature"))?);
+        hm.insert("I3cm-Signature-Trusted", if trusted { "true" } else { "false" }.parse().unwrap());
     }
     Ok((hm, pkg).into_response())
 }

@@ -131,8 +131,8 @@ server's self-description (`GET /guide/agents`).
 ## Drone accounts
 
 Programs that work for the tenant on their own (text recognition, conversion, import) get a drone
-account: `POST /v1/drones {"name": "ocr-1", "profiles": ["dms:worker"]}` creates it with its
-profiles and answers a token once. A drone never grants rights or issues tokens, whatever its
+account: `POST /v1/drones {"name": "ocr-1", "profiles": ["dms:renderer"]}` creates it with its
+profiles and answers a token once (`GET /v1/profiles` lists the profiles of your modules). A drone never grants rights or issues tokens, whatever its
 profiles say. Attach `base:DroneConfig` to name the filters it works on and its worker (no
 credentials: they stay in the drone's environment).
 

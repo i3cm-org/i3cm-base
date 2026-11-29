@@ -5,3 +5,4 @@ node_modules/
 /.pgdata
 examples/*/ops/target/
 examples/*/target/
+/dist/

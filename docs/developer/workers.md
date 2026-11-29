@@ -66,3 +66,20 @@ cargo build --release --target wasm32-wasip2 --manifest-path examples/worker-mdp
 
 Its task takes `pages`, `minCharsPerPage`, `maxReplacementRatio` and `minCharsTotal`; its input is
 `md`.
+
+### From source to a running worker
+
+```sh
+# needs Rust with the target wasm32-wasip2 (rustup target add wasm32-wasip2) and Node 20
+make worker-example                                   # builds and packs dist/workers/mdplain-0.1.0.tar.gz
+node tools/typecat/pack.mjs keygen keys               # once: keys/signing.pem (secret), keys/signing.pub
+I3CM_SIGNING_KEY="$(cat keys/signing.pem)" make worker-example   # the same, signed (…tar.gz.sig)
+docker compose -f deploy/compose.yaml cp dist/workers/. server:/tmp/workers/
+docker compose -f deploy/compose.yaml exec server i3cm-server worker install /tmp/workers/mdplain-0.1.0.tar.gz
+docker compose -f deploy/compose.yaml restart server  # workers are loaded at the start
+curl -H "Authorization: Bearer $TOKEN" "$I3CM/v1/workers"   # mdplain, previewable, signature
+```
+
+An instance trusts the key of i3cm-org and the keys in `I3CM_TRUSTED_KEYS` (operator guide). A
+development instance also takes an unsigned package, or one signed by another key; `GET
+/v1/workers` then shows `signature.trusted: false`, and drones decide by their own keys.

@@ -98,8 +98,8 @@ enum Cmd {
         #[arg(long)]
         ttl: Option<i64>,
     },
-    /// What the operator may add (online office): writes Compose overlays and settings, starts
-    /// nothing
+    /// What the operator may add (online office, tools for drones): writes Compose overlays and
+    /// settings, starts nothing
     Offers {
         #[command(subcommand)]
         what: OffersCmd,
