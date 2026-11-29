@@ -2831,6 +2831,10 @@ fn workers_install_signed_and_preview_without_tools() {
         assert_eq!((code, p["error_id"].as_str()), (400, Some("worker.needs_tools")), "{p}");
         let (code, p) = e.post("/v1/workers/nope/preview", json!({"inputs": []})).await;
         assert_eq!((code, p["error_id"].as_str()), (404, Some("worker.unknown")), "{p}");
+        // hints come from the table, in the asked language
+        let r = e.http.post(format!("{}/v1/workers/nope/preview", e.base)).bearer_auth(&e.token).header("Accept-Language", "de").json(&json!({"inputs": []})).send().await.unwrap();
+        let p: Value = r.json().await.unwrap();
+        assert!(p["hint"].as_str().is_some_and(|h| h.contains("installierten")), "{p}");
 
         // a drone fetches the package with its signature; it may not preview
         let (code, d) = e.post("/v1/drones", json!({"name": "worker-1", "profiles": []})).await;

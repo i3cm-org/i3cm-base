@@ -71,7 +71,7 @@ impl Manifest {
     /// Parse and check a manifest: name, version, world.
     pub fn parse(bytes: &[u8]) -> IResult<Manifest> {
         let m: Manifest = serde_json::from_slice(bytes).map_err(|e| {
-            BaseError::invalid("worker.bad_manifest", "worker.json is not a valid manifest").with("reason", e.to_string()).hint("give name, version, world and tools, see docs/developer/workers.md")
+            BaseError::invalid("worker.bad_manifest", "worker.json is not a valid manifest").with("reason", e.to_string())
         })?;
         let name_ok = !m.name.is_empty() && m.name.len() <= 64 && m.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !m.name.starts_with('-');
         if !name_ok {
@@ -81,7 +81,7 @@ impl Manifest {
             return Err(BaseError::invalid("worker.bad_manifest", "the version of a worker is like 1.2.3").with("version", m.version.clone()));
         }
         if !same_minor(&m.world, WORLD) {
-            return Err(BaseError::invalid("worker.bad_world", "the worker is built against another world").with("world", m.world.clone()).with("expected", WORLD).hint("build the worker against wit/worker/worker.wit of this kernel"));
+            return Err(BaseError::invalid("worker.bad_world", "the worker is built against another world").with("world", m.world.clone()).with("expected", WORLD));
         }
         for t in &m.tools {
             if t.is_empty() || t.len() > 64 || !t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
@@ -238,7 +238,7 @@ pub fn check_component(wasm: &[u8]) -> IResult<()> {
     linker(&engine)?
         .instantiate_pre(&comp)
         .and_then(wit::WorkerPre::new)
-        .map_err(|e| BaseError::invalid("worker.bad_component", "the component does not fit the worker world of this kernel").with("reason", format!("{e:#}")).hint("build against wit/worker/worker.wit"))?;
+        .map_err(|e| BaseError::invalid("worker.bad_component", "the component does not fit the worker world of this kernel").with("reason", format!("{e:#}")))?;
     Ok(())
 }
 
@@ -372,9 +372,9 @@ impl Workers {
             Err(trap) => {
                 let timed_out = trap.downcast_ref::<wasmtime::Trap>().is_some_and(|t| *t == wasmtime::Trap::Interrupt) || ms >= PREVIEW_TIMEOUT.as_millis() as u64;
                 if timed_out {
-                    return Err(BaseError::invalid("worker.timeout", "the worker ran out of time").with("seconds", PREVIEW_TIMEOUT.as_secs()).hint("preview smaller inputs; long runs belong in a drone"));
+                    return Err(BaseError::invalid("worker.timeout", "the worker ran out of time").with("seconds", PREVIEW_TIMEOUT.as_secs()));
                 }
-                return Err(BaseError::invalid("worker.trap", "the worker failed").with("worker", name.to_string()).with("detail", format!("{trap:#}")).hint("look at the worker's log and its build; memory is limited to 256 MiB"));
+                return Err(BaseError::invalid("worker.trap", "the worker failed").with("worker", name.to_string()).with("detail", format!("{trap:#}")));
             }
             Ok(Err(e)) => {
                 let mut err = BaseError::new(i3cm_core::ErrorKind::Unprocessable, "worker.failed", "the worker refused the task").with("worker", name.to_string()).with("workerErrorId", e.error_id).with("workerDescription", e.description);
@@ -418,11 +418,11 @@ fn verdict_name(v: Verdict) -> &'static str {
 }
 
 fn unknown(name: &str) -> BaseError {
-    BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.to_string()).hint("list installed workers with GET /v1/workers")
+    BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.to_string())
 }
 
 fn needs_tools(name: &str, tools: &str) -> BaseError {
-    BaseError::invalid("worker.needs_tools", "the worker runs tools, the preview offers none").with("worker", name.to_string()).with("tools", tools.to_string()).hint("run the worker in a drone whose runner provides the tool")
+    BaseError::invalid("worker.needs_tools", "the worker runs tools, the preview offers none").with("worker", name.to_string()).with("tools", tools.to_string())
 }
 
 /// Count, size and names of the inputs of a preview.

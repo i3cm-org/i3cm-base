@@ -1046,7 +1046,7 @@ impl Store {
     /// A drone's own entry (configuration, state, errors, queue) for its own token.
     pub async fn drone_self(&self, ctx: &Ctx, lang: &str) -> Result<Value> {
         if !ctx.subject.drone {
-            return Err(BaseError::not_found("drone.not_a_drone", "this token does not belong to a drone").hint("call GET /v1/drones/me with the token of a drone account"));
+            return Err(BaseError::not_found("drone.not_a_drone", "this token does not belong to a drone"));
         }
         self.drone_entry(ctx, ctx.me(), lang).await
     }

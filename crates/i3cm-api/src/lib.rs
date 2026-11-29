@@ -827,7 +827,7 @@ async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
     if b.inputs.len() > MAX_INPUTS {
         return Err(BaseError::invalid("worker.too_large", "too many inputs").with("what", "inputs").with("max", MAX_INPUTS).into());
     }
-    let bad = |d: &str| BaseError::invalid("worker.bad_input", d.to_string()).hint("give each input as {\"name\", \"object\": <object id>} or {\"name\", \"upload\": <your upload handle>}");
+    let bad = |d: &str| BaseError::invalid("worker.bad_input", d.to_string());
     let mut inputs = vec![];
     let mut total: u64 = 0;
     for v in &b.inputs {
