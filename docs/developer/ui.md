@@ -467,8 +467,10 @@ the aspect node) are filled in; a string that is exactly one placeholder keeps t
 The button calls `POST /v1/modules/{module}/ops/{op}`; the server checks the operation as any
 order. An error is shown next to the button with its hint. After success the answer of the
 operation is shown under the button and the node is loaded again; the answer is shown once more
-under the same button (events `started`, `done` and `failed`). `confirm` (optional) asks first,
-`appearance` sets the button style.
+under the same button (events `started`, `done` and `failed`). While a form is open in the detail
+pane, the node is not loaded again and the answer stays under the button; it is not kept for a
+later reload, so it does not reappear after the form is saved or cancelled. `confirm` (optional)
+asks first, `appearance` sets the button style.
 
 ### Answer of an operation
 
@@ -491,8 +493,9 @@ convention of the browser UI: the frame gives them a meaning, other clients may 
 
 * `message` (string): text for the person, shown as it is.
 * `messageKey` (string) with `messageArgs` (object, optional): a key of the module's texts, shown
-  as `t(key, args)` in the person's language; it wins over `message`. `messageArgs` is only read
-  together with `messageKey`.
+  as `t(key, args)` in the person's language; it wins over `message`. A key the module does not
+  know (its text equals the key) falls back to `message`; without `message`, the key itself is
+  shown. `messageArgs` is only read together with `messageKey`.
 * `files` (array): one download button per entry. An entry is one of:
   * `{ "object": "<id>", "name"? }`: the content of an object, fetched with
     `GET /v1/objects/{id}/content`. The file name is `name`, else the one `Content-Disposition`
@@ -516,12 +519,17 @@ Rules of reading:
   `files` that is not understood and an `open` that is no UUID are not offered; they stay
   visible under "Details".
 * File names, from the answer or from `Content-Disposition` (also `filename*`), are cleaned:
-  the reserved characters `\ / : * ? " < > |` become `_`, control characters, leading dots and
-  trailing dots and spaces are removed, and the name is cut to 200 characters.
-* An answer without any of these fields (also an empty answer) shows "Done.".
+  the reserved characters `\ / : * ? " < > |` become `_`; control characters, direction marks
+  and overrides (U+200E, U+200F, U+202A–U+202E, U+2066–U+2069), leading dots and trailing dots
+  and spaces are removed; the name is cut to 200 characters.
+* An explicitly empty answer (`{}`) shows "Done.". No answer shows nothing: while the operation
+  runs, when it was refused, and when the body of the answer is empty.
 * Downloads go through the frame's `api`, so they carry the token and stay on the same origin.
-  The button shows "…" while its download runs; an error, also when the browser cannot offer
-  the file for saving, is shown in the answer with its hint.
+  The button shows "…" while its download runs, with the accessible name "Downloading <name>"
+  and `aria-busy`; an error of the download is shown in the answer with its hint.
+* A download is saved as `application/octet-stream`, whatever the server called it, so the
+  browser saves it and never shows it in a page of the origin; the object URL is revoked
+  afterwards. This holds for the frame's save and for the component's own.
 * The answer is announced to screen readers: its live region stays in place when a new answer
   is shown.
 * The frame keeps the answer for one reload: when it has loaded the node again, it shows the
@@ -532,12 +540,13 @@ Rules of reading:
 The answer is shown by `<base-action-result>` (`ui/components/action-result.js`), which
 `<base-action>` creates under its button. Properties: `api`, `t` (texts of the frame), `mt` (texts
 of the module, for `messageKey`; without `mt`, `message` is shown even when `messageKey` is set),
-`save` (`(blob, name) => boolean`, offers a file for saving; `false` when the browser cannot)
-and `result` (the answer; set it last). Method: `focusResult()`
-moves the focus to the answer. Events: `open` (detail: the object id) and `downloaded` (detail:
-the file name). The reading itself is in `ui/lib/action-result.js` (`readResult`, `fileOf`,
-`fileName`, `sanitizeName`, `bytesOf`) and does not fetch; its tests are in
-`ui/test/action-result.test.mjs`.
+`save` (`(blob, name) => boolean`, offers a file for saving) and `result` (the answer; set it
+last; `null` shows nothing). The frame's `save` always offers the file; a `save` that answers
+`false` (the component used on its own, without a document) is reported as an error and the
+download does not count as done. Method: `focusResult()` moves the focus to the answer. Events:
+`open` (detail: the object id) and `downloaded` (detail: the file name). The reading itself is in
+`ui/lib/action-result.js` (`readResult`, `fileOf`, `fileName`, `sanitizeName`, `bytesOf`) and does
+not fetch; its tests are in `ui/test/action-result.test.mjs`.
 
 ## Tool pages
 
