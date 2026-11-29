@@ -342,10 +342,13 @@ checks everything again.
 * **References:** the chosen targets by display name, each with a button to remove it, and
   "Choose…" (or "Change…") opening a picker: the objects of the target type from
   `GET /v1/types/{type}/objects`, 50 per step with `after` and "Load more", a filter over the
-  entries loaded so far (display name, or the start of the id), usable by keyboard (arrows, Enter
-  or Space, Escape). A reference to any type (`*`) has a field for an object id instead. An end
+  entries loaded so far (display name, or the start of the id), usable by keyboard (in the
+  options arrows, Enter or Space, Escape; in the filter Escape closes the picker and arrow down
+  goes to the options). A reference to any type (`*`) has a field for an object id instead. An end
   that allows one target replaces the choice; others collect. For an edit the current targets
-  are read from `GET /v1/objects/{id}/ends/{end}` (`limit` 200, `offset`).
+  are read from `GET /v1/objects/{id}/ends/{end}` (`limit` 200, `offset`), page by page until
+  an empty one: the server leaves out targets the caller may not read after paging, so a short
+  page is not the end.
 * **Implied parts:** types the object carries as implied, and types that only implied types
   extend, are shown in a disabled group. Their attributes and their references are never sent.
 * **Check and Save:** both build the same order. "Check" sends it with `"dry_run": true` and
@@ -365,11 +368,14 @@ checks everything again.
     a save repeated after a lost answer is not written twice; a changed order gets a new key. A
     dry run carries none.
   * While the form loads, "Check" and "Save" send nothing and show "The form is still loading.".
+    While the form loads or an order is under way, the inputs (the groups of all types) are
+    disabled.
 * **Errors:** an error that names a type and an attribute, or a reference (attribute errors,
   violations of a cardinality with the allowed range and the count), is shown at its field, with
   the server's description and hint. Errors for fields the form does not show, violations of
   other objects and everything else appear above the form. Typing into a field removes its error
-  without rebuilding the form.
+  without rebuilding the form. After a refused check or save (by the server, or because of an
+  input the form cannot read), the focus goes to the first field with an error.
 * **Conflicts:** if someone else saved the object meanwhile, the order is refused with
   `version.changed` (see [api.md](api.md#versions-and-conflicts)). The form takes the current
   state from `params.objects` (or reads the object again), reads the current links and merges three
@@ -380,17 +386,23 @@ checks everything again.
   they changed, and lists the conflicts with their value and mine and the buttons "Take theirs"
   and "Keep mine"; until decided, the form keeps mine. The next save expects the new version.
   Nothing is saved by the merge itself. The current links are read before the new state is
-  applied: if that read fails, the form stays as it was and shows the error.
+  applied: if that read fails, the form stays as it was and shows the error. A text takes the
+  format of the state its content came from: theirs, or mine where my text stays, and theirs
+  again after "Take theirs". If an input cannot be read when the conflict arrives, nothing is
+  merged: the field is marked and the form says "Correct the marked fields, then save again to
+  merge.", because an unreadable input would count as unchanged and be overwritten by theirs.
 * **Locks:** an edit form shows the locks others hold (`GET /v1/objects/{id}/locks`), each with
   the time it expires: a lock of scope `content` (an online office edits the file) is shown as
   such and does not block saving attributes; other locks do. "Lock while editing" takes a write
   lock for 10 minutes (`POST /v1/locks`); the save presents it and releases it with the order
-  (`"locks"`, `"release": true`), and the form deletes it after the save in any case. "Release lock",
-  "Cancel" and removing the form from the document (another node, a reload of the view) release
-  it as well. A save refused with `lock.held` while the form holds no lock shows until when the
-  object is locked; with the form's own lock (not presented or expired) it advises to lock
-  again, as does a lock the server no longer knows. The lock is not refreshed while the form is
-  open.
+  (`"locks"`, `"release": true`), and the form deletes it after the save in any case. "Release
+  lock", "Cancel" and removing the form from the document (another node, a reload of the view)
+  release it as well. A save refused with `lock.held` shows until when the object is locked if
+  someone else holds the lock, and advises to lock again if it is the caller's own (not
+  presented or expired). Own means that `params.holder` is the account of `GET /v1/me`, so a
+  lock taken in another tab by the same person counts as own; without that answer, own means
+  that the form holds a lock. A lock the server no longer knows gets the same advice. The lock
+  is not refreshed while the form is open.
 
 Properties set by the frame: `api` (the frame's authenticated fetch), `t` (the frame's texts; the
 English text is the key) and `lang` (for times). Methods: `edit(id)` (loads the object, its type
@@ -399,7 +411,8 @@ empty form for a new object of these types in that room), `check()`, `save()` (b
 the answer of the order, or `null` when nothing was sent or it was refused), `lock(ttl = 600)`,
 `unlock()` and `cancel()`. `setValue(key, raw)`, `setFormat(key, format)`, `setRefs(key, ids)`,
 `takeTheirs(key)`, `keepMine(key)`, `openPicker(key)`, `morePicker()` and `closePicker()` do what
-the inputs and buttons do; `values()` answers `{values}` or `{errors}`. Field keys are
+the inputs and buttons do; `focusFirst()` focuses the first field with an error, else the first
+editable input; `values()` answers `{values}` or `{errors}`. Field keys are
 `ns:Type.attribute` and `ref:<reference>`. `mode`, `fields`, `errors`, `note` and `lockId` can be
 read. A newer `edit` or `create` makes the answers of older loads void and frees a form that was
 still sending; `check` and `save` send nothing while the form loads (a note says so) or while an
@@ -422,16 +435,21 @@ three-way merges). `ui/test/forms.test.mjs` tests these and the component itself
 In the frame (`ui/frame.js`):
 
 * **Edit:** the Details tab (`detailsView`) shows the attributes with an "Edit" button that puts
-  the form in their place. After a save the frame shows the object again (`i3cm-changed`), and
-  the Details tab shows the note of that save ("Saved." and the warnings of the answer) once.
-  "Cancel" also shows the object again, as it is now.
+  the form in their place and, once it is loaded, the focus into its first editable input. After
+  a save the frame shows the object again (`i3cm-changed`), and the Details tab shows the note
+  of that save ("Saved." and the warnings of the answer) once. "Cancel" also shows the object
+  again, as it is now.
 * **Changes from elsewhere:** while a form is open in the panels, the frame ignores `i3cm-changed`
-  of other components, so the form keeps its edits and its lock; only the form's own save shows
-  the object again.
+  of other components, and an action (`<base-action>`) of the node's template does not show the
+  node again, so the form keeps its edits and its lock; only the form's own save shows the
+  object again.
+* **Leaving:** showing another node removes the form without asking: its edits are gone and its
+  lock is released.
 * **New…:** the header button opens a page (`showCreate`) with a choice of the type (the types
   of `GET /v1/types` that are not abstract) and the room (`GET /v1/rooms`); "Start" puts an empty
-  form for that type and room below. After "Create" the form edits the new object, and a link
-  "Open the new object" leads to it in the `_id` view.
+  form for that type and room below and, once it is loaded, the focus into its first editable
+  input. After "Create" the form edits the new object, and a link "Open the new object" leads to
+  it in the `_id` view.
 
 Known limits:
 
@@ -443,8 +461,10 @@ Known limits:
 * Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
 * The filter of the picker looks only at the entries already loaded; there is no search on the
   server. A far entry is reached with "Load more".
-* At most 2000 targets of a reference are read. Further ones are not shown and not touched; the
-  field says so.
+* At most 2000 targets of a reference are read (10 pages of 200, counted before the server
+  leaves out unreadable ones). Further ones are not shown and not touched; the field says so.
+* There is no warning before unsaved edits are discarded: selecting another node in the tree
+  or following a link drops the form.
 * One type per new object: the page does not offer to combine types, and types are not attached
   or detached in the form (`create` itself takes several types).
 * Content, texts, the room and deleting are not part of the form.
