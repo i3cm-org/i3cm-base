@@ -88,7 +88,7 @@ fn test_model() -> Model {
     c.references.push(rf("t:Watch.on", "base:Person", "watches", "*", "watchers"));
     c.modules.push(
         serde_json::from_value(json!({
-            "name": "t", "requires": ["base"], "rooms": ["tsub"], "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\n"},
+            "name": "t", "requires": ["base"], "rooms": ["tsub"], "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\n", "en": "t-LeaveNote-name = { $mark } { $days }\n"},
             "filters": [{"name": "t:big", "type": "t:LeaveRequest", "where": "days > 5"},
                         {"name": "t:open", "type": "t:LeaveRequest", "where": "status in ('submitted', 'checked')"},
                         {"name": "t:team-a", "type": "t:LeaveRequest", "where": "applicant.team.name = 'a'"}],
@@ -126,6 +126,7 @@ fn test_model() -> Model {
                 {"name": "t:attach-sub", "rights": [{"sign": "+", "art": ["create", "write", "read"], "types": ["sample:MailAttachment"], "room": "tsub"},
                     {"sign": "+", "art": ["read", "write"], "types": ["sample:MailAttachment"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
+                {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveNote"], "room": "root"}]},
                 {"name": "t:read-persons", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
                 {"name": "t:team-writer", "rights": [{"sign": "+", "art": ["create", "write"], "types": ["t:Team"], "room": "root"}]},
                 {"name": "t:team-granter", "rights": [{"sign": "+", "art": ["write", "grant"], "types": ["t:Team"], "room": "root"}]},
@@ -1021,6 +1022,16 @@ fn rights_path_checker_limits() {
     assert_eq!(with("applicant.team.leader", "+", "t:LeaveRequest").as_deref(), Some("path.bad_filter"));
     assert_eq!(with("applicant.team.leader.leads.team = %me", "+", "t:LeaveRequest").as_deref(), Some("path.too_long"));
     assert_eq!(with("applicant.team.leader = %me", "-", "t:LeaveRequest").as_deref(), Some("profile.conditional_sign"));
+    // a block may carry a condition for read, write, delete and remove; create and place have no state to test it on
+    assert_eq!(with("status = 'done'", "block", "t:LeaveRequest"), None);
+    let with_arts = |arts: serde_json::Value| {
+        let mut m = test_model().catalog.clone();
+        m.modules.last_mut().unwrap().profiles.push(serde_json::from_value(json!({"name": "t:y", "rights": [{"sign": "block", "art": arts, "types": ["t:LeaveRequest"], "room": "root", "when": "status = 'done'"}]})).unwrap());
+        Model::new(m).err().map(|e| e.error_id)
+    };
+    assert_eq!(with_arts(json!(["write", "delete", "remove"])), None);
+    assert_eq!(with_arts(json!(["create"])).as_deref(), Some("profile.conditional_sign"));
+    assert_eq!(with_arts(json!(["place"])).as_deref(), Some("profile.conditional_sign"));
     assert_eq!(with("applicant.team.leader = %me", "+", "*").as_deref(), Some("profile.conditional_any"));
     assert_eq!(with("nothere = %me", "+", "t:LeaveRequest").as_deref(), Some("path.unknown_step"));
     // an end of an unrelated type is not resolved: Team.leader from a request
@@ -2419,4 +2430,59 @@ async fn client_save_returns_a_conflict_as_a_result_with_the_current_state() {
     let r = env.admin.save(&cur, json!({"base:Person": {"lastName": "sara-b"}})).await.unwrap();
     assert!(matches!(r, i3cm_sdk::Saved::Saved(v) if v > cur.version), "{r:?}");
     assert_eq!(env.admin.get_object(id, None).await.unwrap().attr("lastName"), Some(&json!("sara-b")));
+}
+
+/// Hints (and translated descriptions) in the caller's language; English where a language is
+/// not offered, and the code's own hints stay as written.
+#[tokio::test]
+async fn hints_follow_accept_language() {
+    let env = env().await;
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let get = |lang: &'static str| {
+        let (http, base, token) = (http.clone(), base.clone(), env.init.token.clone());
+        async move {
+            let r = http.get(format!("{base}/v1/objects/{}", Uuid::new_v4())).bearer_auth(token).header("accept-language", lang).send().await.unwrap();
+            let cl = r.headers().get("content-language").map(|v| v.to_str().unwrap().to_string());
+            (r.status().as_u16(), cl, r.json::<Value>().await.unwrap())
+        }
+    };
+    let (code, cl, v) = get("de-DE,de;q=0.9").await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
+    assert_eq!(v["hint"], json!("prüfe die Kennung; vielleicht fehlt dir das Leserecht am Objekt"), "{v}");
+    assert_eq!(v["description"], json!("das Objekt gibt es nicht, oder du darfst es nicht sehen"), "{v}");
+    assert_eq!(cl.as_deref(), Some("de"));
+    let (_, cl, v) = get("fr").await;
+    assert_eq!(v["hint"].as_str(), i3cm_core::hints::hint_for("object.not_found"), "{v}");
+    assert_eq!(cl, None);
+    // errors refused before an endpoint are translated too
+    let r = http.get(format!("{base}/v1/objects/xyz")).bearer_auth(&env.init.token).header("accept-language", "de").send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["hint"], json!("prüfe die Kennung (eine UUID) und den JSON-Körper an der API-Referenz"), "{v}");
+}
+
+/// A list of objects whose display name uses attributes of a host type asks the database a fixed
+/// number of times per page, and attributes of a host part the caller may not read stay out.
+#[tokio::test]
+async fn list_display_names_from_hosts_without_a_query_per_object() {
+    let env = env().await;
+    let mut o = Order::new();
+    for i in 0..100 {
+        o.create(&format!("n{i}"), None, json!({"t:LeaveRequest": {"days": 5 + i}, "t:LeaveNote": {"mark": "m"}}));
+    }
+    env.admin.order(&o).await.unwrap();
+    let q = i3cm_store::read::ListQuery { limit: Some(100), ..Default::default() };
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let (list, trips) = i3cm_store::read::count_trips(env.store.list(&ctx, "t:LeaveNote", &q, "en")).await;
+    let list = list.unwrap();
+    assert_eq!(list.len(), 100);
+    assert!(list.iter().all(|s| s.display_name.starts_with("m ") && s.display_name.len() > 2), "host attribute in the name: {:?}", list[0].display_name);
+    assert!(trips <= 3, "a page of 100 asked the database {trips} times");
+    // a reader of the notes only: the request's days never appear in the name
+    let (pid, _) = env.person("notes-only", &[]).await;
+    env.admin.assign("t:read-notes", pid).await.unwrap();
+    let ctx = env.store.ctx(env.init.tenant, pid).await.unwrap();
+    let list = env.store.list(&ctx, "t:LeaveNote", &q, "en").await.unwrap();
+    assert_eq!(list.len(), 100);
+    assert!(list.iter().all(|s| s.display_name.trim() == "m"), "attributes of an unreadable host leaked: {:?}", list[0].display_name);
 }

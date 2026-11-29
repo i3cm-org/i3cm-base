@@ -2,6 +2,8 @@
 //!
 //! Order of evaluation:
 //! 1. A matching block right of any carrier of `me` on the room path denies (guardians excepted).
+//!    A block with a condition denies only for objects the condition holds for
+//!    ([`Subject::block_conds`]); callers test it on the object.
 //! 2. Per carrier the room path is walked from the root down. On each level a matching
 //!    minus right denies, otherwise a matching plus right allows, otherwise the value from
 //!    above stays. The deepest room that says something wins.
@@ -23,7 +25,8 @@ pub struct EffRight {
     pub types: Vec<String>,
     pub room: Uuid,
     pub profile: String,
-    /// Rights path condition (plus rights only); `None` for an unconditional right.
+    /// Condition (plus rights and blocks); `None` for an unconditional right. A block with a
+    /// condition stops only the objects the condition holds for.
     pub cond: Option<String>,
 }
 
@@ -98,6 +101,27 @@ impl Subject {
 
     pub fn may(&self, art: Art, type_name: &str, path: &[Uuid]) -> bool {
         self.decide(art, type_name, path).allowed()
+    }
+
+    /// Conditions of blocks with a condition that apply to `art` on `type_name` in a room with
+    /// this path (any carrier of `me`). An object for which one of them holds is denied, whatever
+    /// else allows it. Empty for guardians.
+    pub fn block_conds(&self, art: Art, type_name: &str, path: &[Uuid]) -> Vec<String> {
+        if self.guardian {
+            return vec![];
+        }
+        let mut out: Vec<String> = vec![];
+        for c in &self.carriers {
+            for r in self.rights.get(c).into_iter().flatten() {
+                if let Some(cd) = &r.cond {
+                    if r.sign == Sign::Block && path.contains(&r.room) && r.covers(art, type_name) && !out.contains(cd) {
+                        out.push(cd.clone());
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     /// Rights path conditions under which `art` on `type_name` is allowed in a room with this
@@ -186,6 +210,20 @@ mod tests {
         assert!(s.may(Art::Read, "x:Person", &[f.root]));
         s.guardian = true;
         assert!(s.may(Art::Read, "x:Debtor", &[f.root]));
+    }
+
+    #[test]
+    fn a_block_with_a_condition_is_tested_on_the_object() {
+        let f = fx();
+        let mut s = Subject { account: f.me, carriers: vec![f.a], ..Default::default() };
+        let mut cb = r(Sign::Block, &[Art::Write], &["x:Debtor"], f.root);
+        cb.cond = Some("status = 'final'".into());
+        s.rights.insert(f.a, vec![cb, r(Sign::Plus, &[Art::Write], &["x:Debtor"], f.root)]);
+        assert!(s.may(Art::Write, "x:Debtor", &[f.root]), "it does not decide alone");
+        assert_eq!(s.block_conds(Art::Write, "x:Debtor", &[f.root]), vec!["status = 'final'".to_string()]);
+        assert!(s.block_conds(Art::Delete, "x:Debtor", &[f.root]).is_empty());
+        s.guardian = true;
+        assert!(s.block_conds(Art::Write, "x:Debtor", &[f.root]).is_empty(), "guardians are not blocked");
     }
 
     #[test]

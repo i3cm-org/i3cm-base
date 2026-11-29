@@ -205,6 +205,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("upload.too_large", "send the file in parts within the documented limit"),
     ("upload.too_many_open", "complete or cancel open uploads first"),
     ("value.invalid", "send a value of the attribute's type"),
+    ("value.out_of_range", "send a value within the documented range"),
     ("value.not_unique", "choose a value no other object has"),
     ("value.required", "fill the required attribute"),
     ("version.changed", "read the current state (in this answer), merge your change and send it again"),
@@ -214,6 +215,140 @@ pub const HINTS: &[(&str, &str)] = &[
 /// The table's hint for an error id.
 pub fn hint_for(error_id: &str) -> Option<&'static str> {
     HINTS.iter().find(|(id, _)| *id == error_id).map(|(_, h)| *h)
+}
+
+/// Translations of the table, one Fluent file per language beside it; English is the table.
+const TRANSLATIONS: &[(&str, &str)] = &[("de", include_str!("../i18n/hints.de.ftl"))];
+
+/// Languages hints come in, English first.
+pub fn languages() -> Vec<&'static str> {
+    std::iter::once("en").chain(TRANSLATIONS.iter().map(|(l, _)| *l)).collect()
+}
+
+/// The best language for an `Accept-Language` header among those hints come in (English if none).
+pub fn pick_language(accept: Option<&str>) -> &'static str {
+    let langs = languages();
+    for part in accept.unwrap_or("").split(',') {
+        let tag = part.split(';').next().unwrap_or("").trim().to_lowercase();
+        let primary = tag.split('-').next().unwrap_or("");
+        if let Some(l) = langs.iter().find(|l| **l == primary) {
+            return l;
+        }
+    }
+    "en"
+}
+
+/// The Fluent message id of an error id (`upload.too_large` → `upload-too_large`).
+fn message_id(error_id: &str) -> String {
+    error_id.replace('.', "-")
+}
+
+/// Placeholders `{ $name }` of a hint text (the only placeables hints use).
+pub fn placeholders(text: &str) -> std::collections::BTreeSet<String> {
+    spans(text).into_iter().map(|(_, _, n)| n).collect()
+}
+
+/// `(start, end, name)` of every `{ $name }` in a text.
+fn spans(text: &str) -> Vec<(usize, usize, String)> {
+    let b = text.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'{' {
+            let mut j = i + 1;
+            while j < b.len() && b[j] == b' ' {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'$' {
+                let start = j + 1;
+                let mut k = start;
+                while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_' || b[k] == b'-') {
+                    k += 1;
+                }
+                let name_end = k;
+                while k < b.len() && b[k] == b' ' {
+                    k += 1;
+                }
+                if name_end > start && b[start].is_ascii_alphabetic() && k < b.len() && b[k] == b'}' {
+                    out.push((i, k + 1, text[start..name_end].to_string()));
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A hint text as a Fluent pattern: `{ $name }` stays a placeable, every other brace is literal.
+fn fluent_pattern(text: &str) -> String {
+    let mut out = String::new();
+    let mut last = 0;
+    let lit = |s: &str| s.replace('{', "\u{1}").replace('}', "{\"}\"}").replace('\u{1}', "{\"{\"}");
+    for (a, z, _) in spans(text) {
+        out.push_str(&lit(&text[last..a]));
+        out.push_str(&text[a..z]);
+        last = z;
+    }
+    out.push_str(&lit(&text[last..]));
+    out
+}
+
+/// `(message id, text)` lines of a translation file (comments and blank lines skipped).
+pub fn translation_lines(src: &str) -> Vec<(String, String)> {
+    src.lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once(" = ").map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .collect()
+}
+
+type Bundle = fluent_bundle::concurrent::FluentBundle<fluent_bundle::FluentResource>;
+
+static BUNDLES: std::sync::LazyLock<Vec<(&'static str, Bundle)>> = std::sync::LazyLock::new(|| {
+    let mut out = vec![];
+    let mut make = |lang: &'static str, lines: Vec<(String, String)>| {
+        let id: unic_langid::LanguageIdentifier = lang.parse().expect("language tag");
+        let mut b = Bundle::new_concurrent(vec![id]);
+        b.set_use_isolating(false);
+        let src: String = lines.iter().map(|(k, v)| format!("{k} = {}\n", fluent_pattern(v))).collect();
+        if let Ok(res) = fluent_bundle::FluentResource::try_new(src) {
+            let _ = b.add_resource(res);
+        }
+        out.push((lang, b));
+    };
+    make("en", HINTS.iter().map(|(id, h)| (message_id(id), h.to_string())).collect());
+    for (lang, src) in TRANSLATIONS {
+        make(lang, translation_lines(src));
+    }
+    out
+});
+
+/// The hint for an error in a language, its placeholders filled from the error's parameters;
+/// a language without this message falls back to English.
+pub fn hint_in(error_id: &str, lang: &str, params: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let mid = message_id(error_id);
+    let render = |lang: &str| -> Option<String> {
+        let (_, b) = BUNDLES.iter().find(|(l, _)| *l == lang)?;
+        let pattern = b.get_message(&mid)?.value()?;
+        let mut args = fluent_bundle::FluentArgs::new();
+        for (k, v) in params {
+            args.set(k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+        }
+        let mut errs = vec![];
+        Some(b.format_pattern(pattern, Some(&args), &mut errs).into_owned())
+    };
+    render(lang).or_else(|| render("en"))
+}
+
+/// A translated description for an error (`<id>--description` in the language's file), if the
+/// language has one; descriptions without a translation stay as the code wrote them.
+pub fn description_in(error_id: &str, lang: &str) -> Option<String> {
+    let mid = format!("{}--description", message_id(error_id));
+    let (_, b) = BUNDLES.iter().find(|(l, _)| *l == lang)?;
+    let pattern = b.get_message(&mid)?.value()?;
+    let mut errs = vec![];
+    Some(b.format_pattern(pattern, None, &mut errs).into_owned())
 }
 
 #[cfg(test)]
@@ -233,6 +368,52 @@ mod tests {
                 out.push(p);
             }
         }
+    }
+
+    /// Every translation names known error ids, parses, and carries exactly the placeholders of
+    /// the English text; German renders and missing keys fall back to English.
+    #[test]
+    fn translations_match_the_table() {
+        for (lang, src) in TRANSLATIONS {
+            check_translation(lang, src).unwrap();
+        }
+        let none = serde_json::Map::new();
+        assert_eq!(hint_in("value.required", "de", &none).as_deref(), Some("fülle das Pflichtattribut"));
+        assert_eq!(hint_in("value.required", "en", &none).as_deref(), Some("fill the required attribute"));
+        assert_eq!(hint_in("template.no_clone", "en", &none).as_deref(), hint_for("template.no_clone"), "literal braces stay");
+        assert_eq!(hint_in("template.no_clone", "de", &none).as_deref(), Some("setze das Ziel des Generators auf {\"clone\": true, \"room\": \"<room id>\"}"));
+        assert_eq!(description_in("rights.denied", "de").as_deref(), Some("dafür fehlt dir das Recht"));
+        assert_eq!(description_in("rights.denied", "en"), None, "English descriptions stay as written");
+        assert_eq!(pick_language(Some("de-DE,de;q=0.9,en;q=0.8")), "de");
+        assert_eq!(pick_language(Some("fr")), "en");
+        // a placeholder that does not match the English text breaks the check
+        let bad = "value-required = fülle { $attribute }\n";
+        assert!(check_translation("de", bad).is_err());
+        assert!(check_translation("de", "no-such_error = x\n").is_err());
+    }
+
+    fn check_translation(lang: &str, src: &str) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        for (k, v) in translation_lines(src) {
+            if let Some(base) = k.strip_suffix("--description") {
+                if !HINTS.iter().any(|(id, _)| message_id(id) == base) {
+                    return Err(format!("{lang}: {k} names no error id of the table"));
+                }
+                if !placeholders(&v).is_empty() {
+                    return Err(format!("{lang}: {k}: descriptions take no placeholders"));
+                }
+                continue;
+            }
+            let Some((id, en)) = HINTS.iter().find(|(id, _)| message_id(id) == k) else { return Err(format!("{lang}: {k} is no error id of the table")) };
+            if !seen.insert(k.clone()) {
+                return Err(format!("{lang}: {k} twice"));
+            }
+            if placeholders(&v) != placeholders(en) {
+                return Err(format!("{lang}: {id}: placeholders {:?} differ from the English {:?}", placeholders(&v), placeholders(en)));
+            }
+            fluent_bundle::FluentResource::try_new(format!("{k} = {}\n", fluent_pattern(&v))).map_err(|e| format!("{lang}: {id}: {:?}", e.1))?;
+        }
+        Ok(())
     }
 
     /// Every error id raised in the kernel's crates has a hint; API hints name no shell

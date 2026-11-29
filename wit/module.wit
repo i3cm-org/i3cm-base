@@ -1,11 +1,11 @@
-package i3cm:module@0.6.5;
+package i3cm:module@0.6.6;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
 ///
 /// 0.6.1 (kernel 0.8) is a compatible extension of 0.6.0: `get` also reports reference ends,
 /// `query` takes a filter expression with paging, `ends` is new. 0.6.2 (kernel 0.9) adds
 /// `rooms`, `content`, `text`, `upload` and `put-upload`; 0.6.3 adds `generator`, 0.6.4 adds `may`, 0.6.5 lets `order` take
-/// `expectVersions` and errors carry an optional `status`. Components built
+/// `expectVersions` and errors carry an optional `status`; 0.6.6 adds `room-children`. Components built
 /// against earlier 0.6 versions keep running unchanged.
 ///
 /// Errors are JSON objects `{"error_id", "description", "params", "hint"?, "status"?}`; `hint`,
@@ -68,6 +68,12 @@ interface host {
     /// `remove`: as a move checks it, for the object and its parts; `delete`: as a delete needs
     /// it. Unknown objects and objects the identity cannot see give `false` (nothing is revealed).
     may: func(id: string, art: string) -> result<bool, string>;
+    /// What lies directly in room `room` (0.6.6): `{"objects": [{"id", "types"}], "rooms":
+    /// [{"id"}], "next"}`, only what the identity may read. Objects come in id order, at most
+    /// `limit` (1 to 500, else `value.out_of_range`) per call; pass `next` (opaque) as `cursor`
+    /// for the following page ("" for the first; child rooms come with the first page). A room the identity cannot read is
+    /// `object.not_found`. Lets a module clear and delete rooms it no longer needs.
+    room-children: func(room: string, limit: u32, cursor: string) -> result<string, string>;
   }
 }
 

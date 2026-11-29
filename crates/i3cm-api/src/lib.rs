@@ -183,7 +183,55 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .route("/v1/catalog/check", post(catalog_check))
         .with_state(Mods { store: store.clone(), rt })
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20));
-    base_router(store).merge(mods).layer(axum::middleware::from_fn(json_errors))
+    base_router(store).merge(mods).layer(axum::middleware::from_fn(json_errors)).layer(axum::middleware::from_fn(localize_hints))
+}
+
+/// Hints in the caller's language (`Accept-Language`): an error whose hint is the kernel's
+/// table entry gets the translation, English where a language lacks it. Hints set by the code
+/// or by module code stay as they are.
+async fn localize_hints(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let lang = i3cm_core::hints::pick_language(req.headers().get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
+    let res = next.run(req).await;
+    if lang == "en" || res.status().as_u16() < 400 {
+        return res;
+    }
+    let json = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("application/json"));
+    if !json {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap_or_default();
+    let mut v: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return Response::from_parts(parts, axum::body::Body::from(bytes)),
+    };
+    let mut changed = false;
+    if let Some(o) = v.as_object_mut()
+        && let Some(id) = o.get("error_id").and_then(Value::as_str).map(str::to_string)
+    {
+        let from_table = match o.get("hint").and_then(Value::as_str) {
+            None | Some("") => true,
+            Some(h) => i3cm_core::hints::hint_for(&id) == Some(h),
+        };
+        if let Some(d) = i3cm_core::hints::description_in(&id, lang) {
+            o.insert("description".into(), json!(d));
+            changed = true;
+        }
+        if from_table {
+            let params = o.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+            if let Some(h) = i3cm_core::hints::hint_in(&id, lang, &params) {
+                o.insert("hint".into(), json!(h));
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    let out = serde_json::to_vec(&v).unwrap_or_default();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(header::CONTENT_LANGUAGE, axum::http::HeaderValue::from_static(lang));
+    Response::from_parts(parts, axum::body::Body::from(out))
 }
 
 /// Requests the framework refuses before a handler runs (an id that is no UUID, a body that is not

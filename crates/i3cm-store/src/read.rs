@@ -23,8 +23,29 @@ fn at_cond(alias: &str, at: Option<i64>, p: usize) -> String {
     }
 }
 
+tokio::task_local! {
+    static TRIPS: std::cell::Cell<u64>;
+}
+
+/// Count one database round trip of a read (only inside [`count_trips`]).
+pub(crate) fn trip() {
+    let _ = TRIPS.try_with(|c| c.set(c.get() + 1));
+}
+
+/// Run `f` and count the database round trips the read paths make for it (tests: lists must not
+/// ask once per object).
+pub async fn count_trips<F: std::future::Future>(f: F) -> (F::Output, u64) {
+    TRIPS
+        .scope(std::cell::Cell::new(0), async {
+            let out = f.await;
+            (out, TRIPS.with(|c| c.get()))
+        })
+        .await
+}
+
 /// (room, deleted_at) of an object.
 pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at: Option<i64>) -> Result<Option<(Uuid, Option<chrono::DateTime<chrono::Utc>>)>> {
+    trip();
     let sql = format!("SELECT room_id, deleted_at FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND {}", at_cond("", at, 3));
     let row = match at {
         None => c.query_opt(&sql, &[&tenant, &id]).await,
@@ -142,19 +163,51 @@ impl Store {
             "SELECT object_id, to_jsonb(x) - 'object_id' FROM (SELECT object_id, {sel} FROM {} WHERE tenant_id=$1 AND object_id = ANY($2) AND deleted_at IS NULL AND valid_to IS NULL) x",
             type_table(def)
         );
+        trip();
         let rows = c.query(&sql, &[&tenant, &ids]).await.map_err(db)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let mut v: Value = r.get(1);
-                let mut m = v.as_object_mut().map(std::mem::take).unwrap_or_default();
-                m.remove("_");
-                m.retain(|_, v| !v.is_null());
-                (r.get(0), m)
-            })
-            .collect())
+        Ok(json_rows(rows))
     }
 
+    /// Like `rows_json`, only for the objects whose part of type `t` the caller may read: one
+    /// query for a whole page (display names from host attributes).
+    async fn rows_json_readable<C: GenericClient>(&self, c: &C, ctx: &Ctx, ids: &[Uuid], t: &str) -> Result<std::collections::HashMap<Uuid, Map<String, Value>>> {
+        let def = self.model.require_type(t)?;
+        let access = self.access(ctx, Art::Read, t)?;
+        if ids.is_empty() || access.is_empty() {
+            return Ok(Default::default());
+        }
+        let cols: Vec<String> = def.attributes.iter().map(|a| match Col::of(&a.vt) {
+            Col::Num if !a.list => format!("x.{}::text AS {}", col(&a.name), col(&a.name)),
+            _ => format!("x.{}", col(&a.name)),
+        }).collect();
+        let sel = if cols.is_empty() { "1 AS _".to_string() } else { cols.join(",") };
+        let mut params: Vec<Param> = vec![Box::new(ctx.tenant), Box::new(ids.to_vec())];
+        let rights = self.rights_clause(&access, ctx, &mut params)?;
+        let sql = format!(
+            "SELECT object_id, to_jsonb(y) - 'object_id' FROM (SELECT x.object_id, {sel} FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+             WHERE x.tenant_id=$1 AND x.object_id = ANY($2) AND x.deleted_at IS NULL AND x.valid_to IS NULL AND {rights}) y",
+            type_table(def)
+        );
+        trip();
+        let rows = c.query(&sql, &refs(&params)).await.map_err(db)?;
+        Ok(json_rows(rows))
+    }
+}
+
+/// `(object id, attributes)` rows as a map; nulls and the placeholder column dropped.
+fn json_rows(rows: Vec<tokio_postgres::Row>) -> std::collections::HashMap<Uuid, Map<String, Value>> {
+    rows.into_iter()
+        .map(|r| {
+            let mut v: Value = r.get(1);
+            let mut m = v.as_object_mut().map(std::mem::take).unwrap_or_default();
+            m.remove("_");
+            m.retain(|_, v| !v.is_null());
+            (r.get(0), m)
+        })
+        .collect()
+}
+
+impl Store {
     async fn row_json<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, t: &str, at: Option<i64>) -> Result<Option<Map<String, Value>>> {
         let def = self.model.require_type(t)?;
         let cols: Vec<String> = def.attributes.iter().map(|a| match Col::of(&a.vt) {
@@ -230,6 +283,9 @@ impl Store {
                 }
             }
             self.fill_missing(t, &mut merged);
+            for h in self.model.path_types(t) {
+                self.fill_missing(&h.name, &mut merged);
+            }
             let (n, d) = self.i18n.names(lang, t, &merged);
             types.push(Shown { type_name: t.clone(), implied: *implied, display_name: n, display_description: d });
         }
@@ -313,14 +369,6 @@ impl Store {
     pub async fn tenant_ids(&self) -> Result<Vec<Uuid>> {
         let c = self.client().await?;
         Ok(c.query("SELECT id FROM tenant ORDER BY id", &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
-    }
-
-    /// Read an object inside an open order (module code sees its own uncommitted writes).
-    /// May `ctx` read type part `t` of object `id`?
-    async fn readable_part_of<C: GenericClient>(&self, c: &C, ctx: &Ctx, t: &str, id: Uuid) -> Result<bool> {
-        let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
-        let Ok(path) = ctx.rooms.path(room) else { return Ok(false) };
-        self.may_obj(c, ctx, Art::Read, t, &path, id).await
     }
 
     /// The two objects of a live link (holder, target), for hooks on unlink.
@@ -728,6 +776,7 @@ impl Store {
             format!("SELECT object_id, v FROM ({}) u ORDER BY k {dir}, object_id {dir} LIMIT {limit} OFFSET {offset}", parts.join(" UNION "))
         };
         let c = self.client().await?;
+        trip();
         let rows = c.query(&sql, &refs(&params)).await.map_err(db)?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.get(0)).collect();
         // the attributes of the whole page in one query (display names)
@@ -735,25 +784,28 @@ impl Store {
         // attributes of guaranteed hosts (`@requires`, `@imprintsOn`) for name rules, where the
         // caller may read that part of the object
         let hosts: Vec<String> = self.model.path_types(t).into_iter().map(|d| d.name.clone()).filter(|h| h != t && !self.model.is_a(t, h)).collect();
-        let mut host_attrs: Vec<(String, AttrsById)> = vec![];
+        // (one query per host for the page, the rights on the host part included)
+        let mut host_attrs: Vec<AttrsById> = vec![];
         for h in &hosts {
-            host_attrs.push((h.clone(), self.rows_json(&**c, ctx.tenant, &ids, h).await?));
+            host_attrs.push(self.rows_json_readable(&**c, ctx, &ids, h).await?);
         }
         let mut out = vec![];
         for r in rows {
             let id: Uuid = r.get(0);
             let value: Option<Value> = r.get(1);
             let mut attrs = attrs_of.remove(&id).unwrap_or_default();
-            for (h, m) in &mut host_attrs {
-                if let Some(x) = m.remove(&id)
-                    && self.readable_part_of(&**c, ctx, h, id).await?
-                {
+            for m in &mut host_attrs {
+                if let Some(x) = m.remove(&id) {
                     for (k, v) in x {
                         attrs.entry(k).or_insert(v);
                     }
                 }
             }
             self.fill_missing(t, &mut attrs);
+            // host attributes the caller may not read render empty, like unset ones
+            for h in &hosts {
+                self.fill_missing(h, &mut attrs);
+            }
             let (n, _) = self.i18n.names(lang, t, &attrs);
             out.push(Summary { id, display_name: n, types: vec![t.to_string()], link: None, value });
         }

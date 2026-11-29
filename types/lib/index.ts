@@ -56,6 +56,9 @@ export function noGrep(..._names: string[]): ClassDeco { return noopC; }
 export function min(_n: number): FieldDeco { return noopF; }
 /** "Part of": this object is a part of the referenced whole. */
 export const partOf: FieldDeco = noopF;
+/** With `@partOf`: the part is read and written with the rights the caller has on its whole (a
+ *  right on the whole's type reaches the part; a block on the part's type still stops it). */
+export const inheritsRights: FieldDeco = noopF;
 /** @deprecated Ignored (typecat warns): a reference is rights-relevant when a profile's rights path runs over it. */
 export const rightsRelevant: FieldDeco = noopF;
 /** Ordered reference (rank per target). */

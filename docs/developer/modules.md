@@ -128,6 +128,7 @@ writes go in immediately, any error or trap aborts the whole order; every order 
 | `content(id)` | the bytes of an object's content (read right needed) |
 | `text(id, text-type)` | a text of an object |
 | `upload(handle)` | the bytes of a completed upload of the caller (`upl_…`), e.g. one a client handed to an operation |
+| `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor`; child rooms with the first page (0.6.6) |
 | `put-upload(data)` | stores bytes as a completed upload of the handle's identity and returns its handle; an `order` assigns it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "upload": "<handle>"}`; not on a read-only handle |
 
 In `order`, the `room` of `create` and `move` may also be the name of one of the module's own
@@ -147,11 +148,12 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.6.5`, a compatible extension of the earlier 0.6 versions:
+The WIT package is `i3cm:module@0.6.6`, a compatible extension of the earlier 0.6 versions:
 components built against those keep running; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
-for `expectVersions` in `order` and `status` in errors. Since 0.6.5 `may(id, "write")` asks for
+for `expectVersions` in `order` and `status` in errors, `0.6.6` for `room-children` (a module
+clears and deletes rooms it no longer needs). Since 0.6.5 `may(id, "write")` asks for
 every explicit type of the object (`"write@ns:Type"` for one of them) and `may(id, "remove")`
 checks what a move checks, the object's parts included.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
@@ -209,7 +211,7 @@ export const filters: Record<string, FilterDef> = {
   paths over references (`filter.not_bindable` when the catalog is loaded; time-driven work belongs
   to a schedule). What filter hooks write is tested again, up to depth 16 (`module.depth`).
   A `leave` caused by deleting the object adds `"deleted": true` and `"old"`, the object as the
-  order's identity could read it before the delete.
+  order's identity could read it before the delete, with its `references` as `get` shows them.
 * Hooks on references (`on: "link" | "unlink"`, `type`, `end`) run when a link at end `end` of an
   object of the type is made or ended (by link id or by end), in phase `before` or `after`, with
   `{"phase", "on", "type", "id", "end", "other", "reference", "op"}` (`id` the object at the end,
@@ -217,7 +219,9 @@ export const filters: Record<string, FilterDef> = {
 * Phase `commit` (any hook on a type or on references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state
   (references included): checks across several operations (schedules, fixing a record) return an
-  error to refuse the whole order. Parameters `{"phase": "commit", "on", "type", "id", …}`.
+  error to refuse the whole order. Parameters `{"phase": "commit", "on", "type", "id", …,
+  "triggers"}`: `triggers` lists every event of the order that called the hook for this object
+  (`create` and `update` of one object in one order: one call, two triggers).
 * Schedules are module generators: they run per tenant in the identity of the module's first
   carrier, exactly once per occurrence even with several main containers (rules as for
   [generators](api.md#generators); module generators may run more often than hourly).

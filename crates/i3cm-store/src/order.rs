@@ -244,6 +244,21 @@ impl Exec<'_> {
         self.store.may_obj(self.tx, self.ctx, art, t, path, id).await
     }
 
+    /// A block with a condition on `art` that holds for object `id` in a room with this path (on
+    /// any type it carries, supertypes included): the type it names.
+    async fn cond_blocked(&self, art: Art, id: Uuid, path: &[Uuid]) -> Result<Option<String>> {
+        let types = types_of(self.tx, self.tenant(), id, None).await?;
+        let all: BTreeSet<String> = types.keys().flat_map(|t| self.m.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).collect();
+        for t in all {
+            for cond in self.ctx.subject.block_conds(art, &t, path) {
+                if self.store.cond_holds(self.tx, self.ctx, &t, &cond, id).await? {
+                    return Ok(Some(t));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Rights to take an object and its parts (transitively) out of room path `from` and put
     /// them into `to`: remove and place per explicit type of each (a right on `*` covers every
     /// type; a right on a supertype does not move a subtype object; a block on any type of the
@@ -270,6 +285,9 @@ impl Exec<'_> {
                 })
             };
             if let Some(t) = (!new).then(|| blocked(Art::Remove, from)).flatten() {
+                return Err(denied(Art::Remove, &t));
+            }
+            if !new && let Some(t) = self.cond_blocked(Art::Remove, x, from).await? {
                 return Err(denied(Art::Remove, &t));
             }
             if let Some(t) = blocked(Art::Place, to) {
@@ -945,6 +963,10 @@ impl Exec<'_> {
                     for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
                         self.check_on(Art::Delete, t, &path, id).await?;
                     }
+                }
+                // a block with a condition stops the delete of the objects it holds for
+                if let Some(t) = self.cond_blocked(Art::Delete, id, &path).await? {
+                    return Err(denied(Art::Delete, &t));
                 }
                 // a room is deleted only when empty: no live object in it and no child room
                 // (objects deleted earlier in the same order no longer count)

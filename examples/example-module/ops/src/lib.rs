@@ -133,7 +133,9 @@ impl Guest for Example {
                 // a leave caused by a delete carries the state before it
                 if args["deleted"] == true {
                     let old = args["old"]["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).map(|p| p["attributes"]["title"].clone()).unwrap_or(Value::Null);
-                    ops.push(json!({ "op": "create", "ref": format!("old-{id}"), "types": { "example:Note": { "title": format!("old {id} {}", old.as_str().unwrap_or("?")), "author": conn.me() } } }));
+                    // the references it had (here: its parent), as `get` showed them
+                    let parents = args["old"]["references"]["parent"].as_array().map(|a| a.len()).unwrap_or(0);
+                    ops.push(json!({ "op": "create", "ref": format!("old-{id}"), "types": { "example:Note": { "title": format!("old {id} {} parents {parents}", old.as_str().unwrap_or("?")), "author": conn.me() } } }));
                 }
                 conn.order(&Value::Array(ops).to_string())?;
                 Ok("{}".into())
@@ -164,6 +166,11 @@ impl Guest for Example {
                 if title.contains("needsparent") && v["references"]["parent"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
                     return Err(json!({ "error_id": "example.no_parent", "description": "the note needs a parent at the end of the order", "params": {} }).to_string());
                 }
+                // the events that triggered the hook for this object in the order, reported back
+                if title.contains("whytriggered") {
+                    let ons: Vec<Value> = args["triggers"].as_array().map(|t| t.iter().map(|x| x["on"].clone()).collect()).unwrap_or_default();
+                    return Err(json!({ "error_id": "example.triggers", "description": "the triggers of the commit hook", "params": { "on": ons } }).to_string());
+                }
                 // read-only: writing must fail
                 if title.contains("commitwrite") {
                     return match conn.order("[]") {
@@ -172,6 +179,11 @@ impl Guest for Example {
                     };
                 }
                 Ok("{}".into())
+            }
+            // what lies in a room (only what this identity may read), page by page
+            "children" => {
+                let out = conn.room_children(args["room"].as_str().unwrap_or_default(), args["limit"].as_u64().unwrap_or(100) as u32, args["cursor"].as_str().unwrap_or(""))?;
+                Ok(out)
             }
             // may this identity do `art` on object `id`?
             "may" => {

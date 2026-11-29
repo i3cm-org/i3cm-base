@@ -154,13 +154,26 @@ pub fn check(m: &Model) -> Result<()> {
                         .with("module", o));
                 }
                 if let Some(w) = &right.when {
-                    if right.sign != crate::catalog::Sign::Plus {
-                        return Err(err("profile.conditional_sign", "only plus rights may carry a rights path").with("profile", r.name.clone()));
+                    if right.sign == crate::catalog::Sign::Minus {
+                        return Err(err("profile.conditional_sign", "only plus rights and blocks may carry a condition").with("profile", r.name.clone()));
+                    }
+                    // a block with a condition stops reading, changing, deleting or taking out the
+                    // objects it holds for, tested on the object as the order finds it; creating
+                    // and placing have no such state
+                    if right.sign == crate::catalog::Sign::Block
+                        && let Some(a) = right.art.iter().find(|a| !matches!(a, crate::catalog::Art::Read | crate::catalog::Art::Write | crate::catalog::Art::Delete | crate::catalog::Art::Remove))
+                    {
+                        return Err(err("profile.conditional_sign", "a block with a condition applies to read, write, delete and remove only")
+                            .hint("block create and place without a condition, or put the condition on a plus right")
+                            .with("profile", r.name.clone())
+                            .with("art", a.as_str()));
                     }
                     // conditions limit reading and changing an object; creating and placing test
                     // the object on the end state of the order; removing and granting have no
                     // state to test them on
-                    if let Some(a) = right.art.iter().find(|a| !matches!(a, crate::catalog::Art::Read | crate::catalog::Art::Write | crate::catalog::Art::Delete | crate::catalog::Art::Create | crate::catalog::Art::Place)) {
+                    if right.sign == crate::catalog::Sign::Plus
+                        && let Some(a) = right.art.iter().find(|a| !matches!(a, crate::catalog::Art::Read | crate::catalog::Art::Write | crate::catalog::Art::Delete | crate::catalog::Art::Create | crate::catalog::Art::Place))
+                    {
                         return Err(err("profile.conditional_art", "a condition applies to read, write, delete, create and place only")
                             .with("profile", r.name.clone())
                             .with("art", a.as_str()));

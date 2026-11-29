@@ -35,7 +35,7 @@ export const operations: OperationDef[] = [
   { name: "gen" },
   { name: "onLink" },
   { name: "checkAtEnd" },
-  { name: "may" },
+  { name: "may" }, { name: "children" },
   { name: "refuse" },
   { name: "orderRaw" },
 ];

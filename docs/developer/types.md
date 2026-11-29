@@ -31,12 +31,16 @@ export class JournalLine {
   this type), `@hasContent(mediaType?)`, `@texts("name:mediaType", ...)`, `@noGrep("name", ...)` (text
   types not searched by `grep`, e.g. the OCR layer of a scan).
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
-  on the end state of an order); reference decorators: `@partOf`, `@ordered`, `@min`.
+  on the end state of an order); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`),
+  `@ordered`, `@min`.
   `@rightsRelevant` is no longer needed and ignored (`typecat check` warns): a reference is
   rights-relevant when a rights path of some profile runs over it.
 * References have no direction: both ends are named, and rights and deletion treat both ends alike
   (see the API reference, "References, rights and deletion"). `@partOf` makes the object a part of
-  the referenced whole: parts move with the whole and are deleted with it.
+  the referenced whole: parts move with the whole and are deleted with it. With `@inheritsRights` the
+  part is also read and written with the rights the caller has on the whole (catalog
+  `"inheritRights": true`): read and write only, never delete, move, attach or grant; over a chain
+  of parts only where every level carries it; a block on the part's type still stops it.
 
 ## Value types
 

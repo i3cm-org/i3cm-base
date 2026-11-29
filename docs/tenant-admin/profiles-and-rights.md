@@ -36,7 +36,10 @@ the caller turn business roles into rights without a separate mechanism:
 
 `%me` is the calling account and every group it belongs to. A path has at most three steps and may run
 over any reference; conditions give `read`, `write` and `delete` on existing objects, never `create`,
-`place` or `remove`. A right on a type covers that type's part of every object carrying it, also of
+`place` or `remove`. A `block` may carry a condition too: it stops `read`, `write`, `delete` or
+`remove` of exactly the objects the condition holds for (a booked entry, a signed contract), whatever
+else allows them, on every way of reading (object, lists, views, events, module code); a block with a
+condition on `create` or `place` is refused when the catalog is loaded (`profile.conditional_sign`). A right on a type covers that type's part of every object carrying it, also of
 objects of a subtype: a right to read documents reads mails as documents (they show in document
 lists, with their document attributes, texts and content), but not what only mails have (sender,
 recipients, headers); that needs a right on mails. Moving an object needs `remove` and `place` on

@@ -1133,6 +1133,15 @@ impl HostConnection for HostState {
         Ok(self.order.store.may_on(sess.client(), &c.ctx, uid, art, only.as_deref()).await.map_err(err))
     }
 
+    async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let mut ctx = self.conn(&s)?.ctx;
+        self.order.rooms_in(&mut ctx);
+        let Ok(rid) = Uuid::parse_str(&room) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", room)))) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.room_children_on(sess.client(), &ctx, rid, limit, &cursor).await.map(|v| v.to_string()).map_err(err))
+    }
+
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         self.table.delete(rep)?;
         Ok(())

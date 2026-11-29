@@ -215,7 +215,7 @@ pub struct RightDef {
     /// "root" or the name of a module room.
     pub room: String,
     /// Rights path: the right applies only to objects for which this condition holds, e.g.
-    /// `applicant.team.leader = %me` (plus rights only).
+    /// `applicant.team.leader = %me` (plus rights and blocks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
 }
@@ -343,6 +343,10 @@ pub struct RefDef {
     pub target: End,
     #[serde(rename = "partOf")]
     pub part_of: bool,
+    /// The part (holder) is read and written with the rights the caller has on the whole
+    /// (target); only with `partOf` (`@inheritsRights`).
+    #[serde(rename = "inheritRights", default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_rights: bool,
     pub ordered: bool,
     /// Former `@rightsRelevant` marker; ignored. Which references are rights-relevant follows from
     /// the rights paths of the profiles (`Model::is_rights_relevant`).

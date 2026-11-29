@@ -8,7 +8,9 @@ self-description: `GET /` (entry page), `/guide/agents` (guide for agents), `/op
 `{"error_id": "...", "description": "...", "params": {...}, "hint": "..."}` with status 400 (invalid),
 401 (no or unknown token), 404 (not found or not allowed: both look the same), 409 (conflict,
 integrity), 422 (refused by a module's domain rules), 500. Every error carries a `hint` with the
-next step; the user interface shows it below the message. Requests refused before they reach an
+next step; the user interface shows it below the message. Hints follow `Accept-Language` (English,
+German; `Content-Language` names a translation); where a language lacks one, the English hint
+stays. Some descriptions are translated too; the others keep the words of the code. Requests refused before they reach an
 endpoint answer in the same form: an id that is no UUID or a body that is not the expected JSON is
 400 `request.invalid`, an unknown path 404 `request.unknown_path`, a method the path does not take
 405 `request.method_not_allowed`.
@@ -188,8 +190,9 @@ room). Two ways to receive them:
 The cursor also moves past events the subscriber may not see. An open stream checks token, account
 and rights again every 30 s; when they no longer hold, or on any error, it sends one `event: error`
 and ends (reconnect with `Last-Event-ID`). Events are kept 24 hours; a cursor behind events that
-were dropped (also `after=0`) gets `events.gone`: read the filter again (`GET /v1/types/{t}/objects?where=@ns:name`)
-and continue from `next` of a fresh call. Events are written only for orders that run with the
+were dropped (also `after=0`) gets `events.gone`. To set up again without a gap: first take the
+head (`next` of a call without `after`), then read the state (`GET /v1/types/{t}/objects?where=@ns:name`),
+then continue with `after=<head>`; what changed while you read comes as events after the head. Events are written only for orders that run with the
 module runtime (the normal server).
 
 ### Drone accounts

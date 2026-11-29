@@ -94,6 +94,82 @@ impl Store {
         Ok(false)
     }
 
+    /// What lies directly in room `room` and what the caller may read: objects (keyset by id after
+    /// `after`, at most `limit`) and child rooms (all, on the first page only). `next` names the
+    /// cursor for the next page, `null` at the end. A room the caller cannot read is unknown.
+    pub async fn room_children_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, room: Uuid, limit: u32, cursor: &str) -> Result<serde_json::Value> {
+        use base64::Engine as _;
+        let unknown = || BaseError::not_found("object.not_found", "no such room").with("id", room.to_string());
+        if !(1..=500).contains(&limit) {
+            return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 500").with("limit", limit.to_string()).hint("ask for at most 500 children per call and page with `next`"));
+        }
+        // the cursor is opaque to callers: the last id of the previous page, encoded
+        let after: Option<Uuid> = if cursor.is_empty() {
+            None
+        } else {
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cursor).ok().filter(|b| b.len() == 16);
+            match bytes {
+                Some(b) => Some(Uuid::from_slice(&b).map_err(|_| BaseError::invalid("query.bad_after", "not a cursor of room-children"))?),
+                None => return Err(BaseError::invalid("query.bad_after", "not a cursor of room-children").with("cursor", cursor)),
+            }
+        };
+        let types = types_of(c, ctx.tenant, room, None).await?;
+        if !types.contains_key("base:Room") || !self.readable_on(c, ctx, room).await? {
+            return Err(unknown());
+        }
+        let limit = limit as i64;
+        let mut objects = vec![];
+        let mut next: Option<Uuid> = None;
+        let mut cursor = after.unwrap_or(Uuid::nil());
+        // scan in id order until the page is full; objects the caller cannot read are skipped
+        'scan: loop {
+            let rows = c
+                .query(
+                    "SELECT object_id FROM object_state WHERE tenant_id=$1 AND room_id=$2 AND object_id<>$2 AND object_id>$3 AND valid_to IS NULL AND deleted_at IS NULL ORDER BY object_id LIMIT $4",
+                    &[&ctx.tenant, &room, &cursor, &(limit + 1)],
+                )
+                .await
+                .map_err(db)?;
+            if rows.is_empty() {
+                break;
+            }
+            let n = rows.len() as i64;
+            for r in rows {
+                let id: Uuid = r.get(0);
+                cursor = id;
+                if objects.len() as i64 == limit {
+                    next = objects.last().and_then(|o: &serde_json::Value| o["id"].as_str()).and_then(|s| Uuid::parse_str(s).ok());
+                    break 'scan;
+                }
+                if self.readable_on(c, ctx, id).await? {
+                    let ts: Vec<String> = types_of(c, ctx.tenant, id, None).await?.into_iter().filter(|(_, implied)| !implied).map(|(t, _)| t).collect();
+                    objects.push(serde_json::json!({"id": id, "types": ts}));
+                }
+            }
+            if n <= limit {
+                break;
+            }
+        }
+        let mut rooms = vec![];
+        if after.is_none()
+            && let Some(def) = self.model.ref_def("base:Room.parent")
+        {
+            let sql = format!(
+                "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL ORDER BY x.a_id LIMIT 500",
+                crate::schema::ref_table(def)
+            );
+            for r in c.query(&sql, &[&ctx.tenant, &room]).await.map_err(db)? {
+                let id: Uuid = r.get(0);
+                if self.readable_on(c, ctx, id).await? {
+                    rooms.push(serde_json::json!({"id": id}));
+                }
+            }
+        }
+        let next = next.map(|u| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(u.as_bytes()));
+        Ok(serde_json::json!({"objects": objects, "rooms": rooms, "next": next}))
+    }
+
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
     /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
     /// it (each explicit type of the object and its parts, no block); `delete`: on all types
@@ -356,7 +432,7 @@ impl Store {
             return Err(unknown());
         }
         let a = self.access(ctx, Art::Read, &t)?;
-        if a.rooms.is_empty() && a.paths.is_empty() {
+        if a.is_empty() {
             return Err(unknown());
         }
         Ok((n, t))
@@ -372,7 +448,7 @@ impl Store {
                 continue;
             }
             let Ok(a) = self.access(ctx, Art::Read, &f.type_name) else { continue };
-            if a.rooms.is_empty() && a.paths.is_empty() {
+            if a.is_empty() {
                 continue;
             }
             out.push(serde_json::json!({"name": f.name, "type": f.type_name, "where": f.filter, "events": self.event_filter(&f.name).is_ok()}));
