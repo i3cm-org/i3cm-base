@@ -114,10 +114,17 @@ impl Env {
     }
 
     /// Like `with_catalog`, with module code (and workers) from `dir`.
+    /// Workers trusted with the test key (when the test packages were built), as on a
+    /// development instance.
     async fn with_dir(model: &Path, url: &str, dir: &Path) -> Env {
+        let keys = WORKER_PACKAGES.get().map(|w| vec![w.1.clone()]).unwrap_or_default();
+        Env::with_dir_trust(model, url, dir, &i3cm_server::install::Trust { keys, allow_unsigned: true }).await
+    }
+
+    async fn with_dir_trust(model: &Path, url: &str, dir: &Path, trust: &i3cm_server::install::Trust) -> Env {
         let data = std::env::temp_dir().join(format!("i3cm-mod-data-{}", uuid::Uuid::new_v4()));
         let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
-        let rt = i3cm_server::runtime(&store, dir).unwrap();
+        let rt = i3cm_server::runtime_with(&store, dir, trust).unwrap();
         let init = store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt.clone()), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         Env { base: format!("http://{addr}"), token: init.token, store, rt, tenant: init.tenant, http: reqwest::Client::new(), data }
@@ -2717,9 +2724,10 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
 
 /// The example worker `mdplain` built as a component, packed signed and unsigned; returns
 /// (work dir, public key, signed package, unsigned package).
+static WORKER_PACKAGES: OnceLock<(PathBuf, String, PathBuf, PathBuf)> = OnceLock::new();
+
 fn worker_packages() -> &'static (PathBuf, String, PathBuf, PathBuf) {
-    static W: OnceLock<(PathBuf, String, PathBuf, PathBuf)> = OnceLock::new();
-    W.get_or_init(|| {
+    WORKER_PACKAGES.get_or_init(|| {
         let root = root();
         let wdir = root.join("examples/worker-mdplain");
         let st = Command::new("cargo").args(["build", "--release", "--target", "wasm32-wasip2", "--manifest-path"]).arg(wdir.join("Cargo.toml")).status().expect("cargo");
@@ -3034,7 +3042,7 @@ fn workers_install_signed_and_preview_without_tools() {
         }
         let ru = install_worker(&umods, &signed, &Trust { keys: vec!["00".repeat(32)], allow_unsigned: true }).unwrap();
         assert!(!ru.signed && ru.signature_kept && !ru.warnings.is_empty(), "{ru:?}");
-        let ue = Env::with_dir(&cat, &db_url(), &umods).await;
+        let ue = Env::with_dir_trust(&cat, &db_url(), &umods, &Trust { keys: vec!["00".repeat(32)], allow_unsigned: true }).await;
         let (code, w) = ue.get("/v1/workers").await;
         assert_eq!(code, 200, "{w}");
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
@@ -3081,6 +3089,22 @@ fn workers_install_signed_and_preview_without_tools() {
         assert!(m["loadError"].as_str().is_some_and(|e| e.contains("checksum")) && m["installed"] == false, "{w}");
         let (code, p) = tampered.post("/v1/workers/mdplain/preview", json!({"inputs": []})).await;
         assert_eq!((code, p["error_id"].as_str()), (404, Some("worker.unknown")), "{p}");
+
+        // trust is checked at every load: with the key gone from the trust list, the worker
+        // installed as trusted is not loaded on a production instance and is untrusted on a
+        // development instance
+        let prod = Env::with_dir_trust(&cat, &db_url(), &mods, &Trust { keys: vec!["00".repeat(32)], allow_unsigned: false }).await;
+        let (_, w) = prod.get("/v1/workers").await;
+        let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
+        assert!(m["loadError"].as_str().is_some_and(|e| e.contains("trust")), "{w}");
+        let m = w.as_array().unwrap().iter().find(|x| x["name"] == "ocr-probe").cloned().unwrap();
+        assert!(m["loadError"].as_str().is_some_and(|e| e.contains("unsigned")), "{w}");
+        let devk = Env::with_dir_trust(&cat, &db_url(), &mods, &Trust { keys: vec![], allow_unsigned: true }).await;
+        let (_, w) = devk.get("/v1/workers").await;
+        let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
+        assert_eq!((m["signature"]["signed"].as_bool(), m["signature"]["trusted"].as_bool(), m["loadError"].is_null()), (Some(true), Some(false), true), "{w}");
+        let rr = devk.http.get(format!("{}/v1/workers/mdplain/package", devk.base)).bearer_auth(&devk.token).send().await.unwrap();
+        assert_eq!(rr.headers().get("I3cm-Signature-Trusted").and_then(|v| v.to_str().ok()), Some("false"));
 
         let e = Env::with_dir(&cat, &db_url(), &mods).await;
         e.activate().await;

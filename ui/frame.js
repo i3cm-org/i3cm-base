@@ -43,7 +43,7 @@ const UI_DE = {
   "New token": "Neues Token", "Switch off this drone? Its token stops working at once.": "Diese Drohne abschalten? Ihr Token wirkt sofort nicht mehr.",
   "Issue a new token? The old one stops working at once.": "Ein neues Token ausstellen? Das alte wirkt sofort nicht mehr.",
   "The new token is shown only now:": "Das neue Token wird nur jetzt angezeigt:", "Used by": "Genutzt von", "installed": "installiert",
-  "not installed": "nicht installiert", "Settings": "Einstellungen", "Version": "Version", "Signature": "Signatur", "signed": "signiert", "unsigned": "unsigniert", "not loaded": "nicht geladen", "No drones.": "Keine Drohnen.", "No workers.": "Keine Worker.", "more than": "mehr als",
+  "not installed": "nicht installiert", "Settings": "Einstellungen", "Version": "Version", "Signature": "Signatur", "signed": "signiert", "signed, not trusted": "signiert, nicht vertraut", "unsigned": "unsigniert", "not loaded": "nicht geladen", "No drones.": "Keine Drohnen.", "No workers.": "Keine Worker.", "more than": "mehr als",
 };
 /** A text of the frame in its language (English is the key). */
 const T = (en) => (uiLang === "de" && UI_DE[en]) || en;
@@ -751,7 +751,7 @@ async function showDrones(openId) {
       workers.length ? el("table", {}, el("tr", {}, ...["Name", T("Version"), T("State"), T("Signature"), T("Used by")].map((h) => el("th", {}, h))),
         ...workers.map((w) => el("tr", {}, el("td", {}, w.name), el("td", {}, w.version || "—"),
           el("td", {}, w.loadError ? `${T("not loaded")}: ${w.loadError}` : T(w.installed ? "installed" : "not installed")),
-          el("td", {}, w.signature ? T(w.signature.signed ? "signed" : "unsigned") : "—"),
+          el("td", {}, w.signature ? T(w.signature.trusted ? "signed" : w.signature.signed ? "signed, not trusted" : "unsigned") : "—"),
           el("td", {}, w.drones.map((id) => drones.find((d) => d.id === id)?.name || id).join(", "))))) : el("p", {}, T("No workers.")),
     );
   };

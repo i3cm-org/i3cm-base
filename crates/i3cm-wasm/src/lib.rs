@@ -228,8 +228,9 @@ fn err(e: BaseError) -> String {
 }
 
 impl Runtime {
-    /// Load `<dir>/<module>.wasm` for every module of the catalog that declares operations.
-    pub fn new(store: Store, dir: &Path) -> IResult<Runtime> {
+    /// Load `<dir>/<module>.wasm` for every module of the catalog that declares operations, and
+    /// the workers in `<dir>/workers`, their signatures checked against `trust`.
+    pub fn new(store: Store, dir: &Path, trust: &worker::WorkerTrust) -> IResult<Runtime> {
         let mut cfg = Config::new();
         cfg.epoch_interruption(true);
         let engine = Engine::new(&cfg).map_err(|e| BaseError::internal(format!("wasm engine: {e}")))?;
@@ -264,7 +265,7 @@ impl Runtime {
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
         store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
         // workers installed next to the modules (`<dir>/workers/<name>/`)
-        let workers = Arc::new(worker::Workers::load(&dir.join("workers"))?);
+        let workers = Arc::new(worker::Workers::load(&dir.join("workers"), trust)?);
         store.set_workers_info(workers.list());
         Ok(Runtime { inner, store, workers })
     }

@@ -92,8 +92,12 @@ docker compose -f deploy/compose.yaml run --rm server i3cm-server worker install
 ```
 
 The signature (`<package>.sig`) is checked against the same trusted keys as for modules; an unsigned
-package is accepted only on a development instance (`I3CM_ALLOW_DEVELOPMENT`). A worker that does
-not load is listed with its reason in `GET /v1/workers` (`loadError`); the server starts anyway.
+package is accepted only on a development instance (`I3CM_ALLOW_DEVELOPMENT`). The server checks the
+signature again at every start, against the trusted keys it has then: remove a key from
+`I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE` and restart, and the workers it signed no longer load
+(on a development instance they load marked `trusted: false`, and drones get
+`I3cm-Signature-Trusted: false`). A worker that does not load is listed with its reason in
+`GET /v1/workers` (`loadError`); the server starts anyway.
 
 Upgrading from a version that kept contents in the database (before the file store): add the `data`
 volume, start the new version (it reads old contents from the database), then move them once with

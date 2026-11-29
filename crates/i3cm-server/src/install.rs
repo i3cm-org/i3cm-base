@@ -44,6 +44,13 @@ impl Trust {
         Trust { keys: keys.to_vec(), allow_unsigned: false }
     }
 
+    /// The trust workers are loaded with: the same keys; without a trusted signature a worker
+    /// loads (marked untrusted) only on a development instance.
+    pub fn for_workers(&self) -> i3cm_wasm::worker::WorkerTrust {
+        let keys = self.keys.clone();
+        i3cm_wasm::worker::WorkerTrust { verify: std::sync::Arc::new(move |pkg, sig| signing_key(pkg, Some(sig), &keys)), allow_untrusted: self.allow_unsigned }
+    }
+
     /// The built-in keys of i3cm-org.
     pub fn builtin() -> Vec<String> {
         parse_keys(BUILTIN_KEYS)

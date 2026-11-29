@@ -105,9 +105,15 @@ pub async fn serve(store: Store, addr: SocketAddr) -> Result<(SocketAddr, tokio:
     serve_with(store, None, addr).await
 }
 
-/// Load the module code from a directory (`<module>.wasm` per module with operations).
+/// Load the module code from a directory (`<module>.wasm` per module with operations) and the
+/// workers in it, trusted as the instance's settings say (`install::Trust::from_env`).
 pub fn runtime(store: &Store, dir: &Path) -> Result<i3cm_wasm::Runtime> {
-    i3cm_wasm::Runtime::new(store.clone(), dir).map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
+    runtime_with(store, dir, &install::Trust::from_env(&[])?)
+}
+
+/// Like `runtime`, with this trust for the workers' signatures.
+pub fn runtime_with(store: &Store, dir: &Path, trust: &install::Trust) -> Result<i3cm_wasm::Runtime> {
+    i3cm_wasm::Runtime::new(store.clone(), dir, &trust.for_workers()).map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
 }
 
 /// Run the scheduler every `every` (exactly once per due run across containers).

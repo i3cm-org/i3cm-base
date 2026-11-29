@@ -46,7 +46,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | bytes per `read-input` call of a worker (`MAX_READ_BYTES`) | 4 MiB | the worker reads large inputs in pieces | fewer bytes returned |
 | worker package (`MAX_PACKAGE_BYTES`) | 32 MiB | | install refused |
 | unpacked size of a module or worker package (`MAX_UNPACKED_BYTES`) | 512 MiB | a small archive can unpack to anything | install refused |
-| memory of a worker instance (`MAX_MEMORY_BYTES`) | 256 MiB | protects the kernel | `worker.trap` |
+| memory of a worker instance, all its linear memories together (`MAX_MEMORY_BYTES`) | 256 MiB | protects the kernel | `worker.trap` |
+| table elements of a worker instance, all its tables together (`MAX_TABLE_ELEMENTS`) | 1,048,576 | protects the kernel | `worker.trap` |
 | time of a worker preview (`PREVIEW_TIMEOUT`) | 10 s (as module code) | long runs belong in a drone | `worker.timeout` |
 | locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 | protects from forgotten locks | `lock.too_many` |
 | WOPI session pass (`PASS_TTL_SECS`) | 10 hours | WOPI practice | 401 `wopi.session_expired` |
@@ -236,14 +237,16 @@ or deleting it releases its locks at once.
 works on (`ns:name`, see `GET /v1/filters`); free settings go into the text `base:settings`, a JSON
 object written as a text: `{"op": "text", "id": "<drone>", "textType": "base:settings", "content":
 "{\"batch\": 10}"}` (an `update` names values by type and does not take `values`). Credentials never
-go there: a key that names one is refused. A key is split into words (at separators and where a
+go there. The check is a heuristic against mistakes, not a protection: a key that names one is
+refused when it holds a text, an object or a list (numbers, yes/no and empty texts pass, so
+`maxTokens: 4096` is a setting). A key is split into words (at separators and where a
 lower-case letter is followed by an upper-case one; trailing digits dropped). `password`,
-`passwort`, `passwd`, `passphrase`, `credential`, `apikey`, `privatekey`, `authorization` and
-`bearer` count anywhere in a word, `secret` and `token` at its end, `pass`, `pwd`, `pin` and
+`passwort`, `passwd`, `passphrase`, `credential`, `apikey`, `accesskey`, `secretkey`, `privatekey`,
+`authorization` and `bearer` count anywhere in a word, `secret` and `token` at its end, `pass`, `pwd`, `pin` and
 `cookie` only as a whole word; two neighbouring words also count joined. So `smtp_password`,
 `dbpassword`, `Pass-Word`, `accessToken`, `jwtsecret` and `api_key` are refused, `tokenizer`,
 `secretary` and `cookies_allowed` pass. A value that carries one (a URL with user and password, a value starting
-with `Bearer ` or `Basic `, a private key block) is refused with `droneconfig.secret` (`key` names
+with `Bearer `, `Basic` followed by base64, a private key block) is refused with `droneconfig.secret` (`key` names
 where), anything but a JSON object with `droneconfig.bad_settings`. Credentials stay in the
 environment of the drone. A drone reads its own entry (configuration, state, errors, queue) with
 `GET /v1/drones/me`; other accounts get `404 drone.not_a_drone` there.

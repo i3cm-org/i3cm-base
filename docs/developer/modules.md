@@ -167,8 +167,8 @@ one). Both need create on the type and on each further type whose rows get a req
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
 an object it cannot read at all gives `false`. A create right that holds only under a condition
 answers `false`, because it depends on the object the order would write. `may(id,
-"write@ns:Type")` and the other arts with a type also cover the part a subtype carries (a mail is a
-document).
+"read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
+document); `remove@` and `delete@` hold only for a type of the object itself.
 
 `module.ts` declares the code:
 

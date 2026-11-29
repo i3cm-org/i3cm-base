@@ -3,9 +3,10 @@
 //! A worker turns inputs into outputs (texts, files, a verdict). Drones run workers with tools
 //! through a runner; the kernel runs them only as a preview, without tools, on inputs the caller
 //! may read. Installed workers live in `<modules dir>/workers/<name>/`: `worker.json` (the
-//! manifest), `worker.wasm`, `installed.json` (what the installer checked: signature, key,
-//! checksum) and the package as it was installed (`package.tar.gz`, `package.tar.gz.sig`), which
-//! drones fetch to verify and run themselves.
+//! manifest), `worker.wasm`, `installed.json` (checksums of what was installed) and the package
+//! as it was installed (`package.tar.gz`, `package.tar.gz.sig`), which drones fetch to verify and
+//! run themselves. Whether a trusted key signed the package is checked again at every load,
+//! against the trust of the instance at that time.
 
 use i3cm_core::{BaseError, Result as IResult};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Config, Engine, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, ResourceLimiter};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 mod wit {
@@ -46,8 +47,54 @@ pub const MAX_LOG_BYTES: usize = 1 << 20;
 pub const MAX_READ_BYTES: u32 = 4 << 20;
 /// Bytes of a worker package.
 pub const MAX_PACKAGE_BYTES: usize = 32 << 20;
-/// Memory of a worker instance.
+/// Memory of a worker instance: all its linear memories together.
 pub const MAX_MEMORY_BYTES: usize = 256 << 20;
+/// Table elements of a worker instance, all tables together.
+pub const MAX_TABLE_ELEMENTS: usize = 1 << 20;
+/// Core instances, linear memories and tables of a worker instance.
+const MAX_CORE_INSTANCES: usize = 16;
+const MAX_MEMORIES: usize = 8;
+const MAX_TABLES: usize = 64;
+
+/// Limits of one preview, counted over all memories and tables of the store (a component may
+/// create several).
+#[derive(Default)]
+struct PreviewLimits {
+    memory: usize,
+    elements: usize,
+}
+
+impl ResourceLimiter for PreviewLimits {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        let total = self.memory.saturating_sub(current).saturating_add(desired);
+        if total > MAX_MEMORY_BYTES || maximum.is_some_and(|m| desired > m) {
+            return Ok(false);
+        }
+        self.memory = total;
+        Ok(true)
+    }
+
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        let total = self.elements.saturating_sub(current).saturating_add(desired);
+        if total > MAX_TABLE_ELEMENTS || maximum.is_some_and(|m| desired > m) {
+            return Ok(false);
+        }
+        self.elements = total;
+        Ok(true)
+    }
+
+    fn instances(&self) -> usize {
+        MAX_CORE_INSTANCES
+    }
+
+    fn memories(&self) -> usize {
+        MAX_MEMORIES
+    }
+
+    fn tables(&self) -> usize {
+        MAX_TABLES
+    }
+}
 /// Wall time of one preview (the limit of module code).
 pub const PREVIEW_TIMEOUT: Duration = crate::ORDER_TIMEOUT;
 const TICK_MS: u64 = 10;
@@ -112,7 +159,27 @@ fn same_minor(a: &str, b: &str) -> bool {
     matches!((split(a), split(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// What the installer checked, kept next to the worker (`installed.json`).
+/// `verify(package, signature hex)`: the trusted key (hex) that made the signature, if any.
+pub type VerifyFn = dyn Fn(&[u8], &str) -> Option<String> + Send + Sync;
+
+/// The keys a worker package is checked against at load: `verify(package, signature hex)`
+/// answers the trusted key (hex) that made the signature, if any; `allow_untrusted` (development
+/// instances) loads a worker without such a signature, marked untrusted.
+#[derive(Clone)]
+pub struct WorkerTrust {
+    pub verify: Arc<VerifyFn>,
+    pub allow_untrusted: bool,
+}
+
+impl WorkerTrust {
+    /// Trusts no key; loads workers only when `allow_untrusted`.
+    pub fn nothing(allow_untrusted: bool) -> WorkerTrust {
+        WorkerTrust { verify: Arc::new(|_, _| None), allow_untrusted }
+    }
+}
+
+/// What the installer checked, kept next to the worker (`installed.json`). `signed` and `key`
+/// record the installation only; the trust shown and handed out is the one checked at load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallRecord {
@@ -147,9 +214,10 @@ pub struct Input {
 struct Loaded {
     manifest: Manifest,
     record: InstallRecord,
-    /// The signature as checked at load (hex), when the package came with one; `record.signed`
-    /// says whether a trusted key made it.
+    /// The signature as checked at load (hex), when the package came with one.
     sig: Option<String>,
+    /// The trusted key that made the signature, checked at load against the instance's trust.
+    key: Option<String>,
     pre: wit::WorkerPre<State>,
     dir: PathBuf,
 }
@@ -168,7 +236,7 @@ pub struct Workers {
 struct State {
     table: ResourceTable,
     wasi: WasiCtx,
-    limits: StoreLimits,
+    limits: PreviewLimits,
     inputs: Vec<Input>,
     outputs: Vec<(String, String, Vec<u8>)>,
     out_bytes: usize,
@@ -271,9 +339,10 @@ impl Workers {
         Workers { engine: engine().expect("wasm engine"), ticks: Arc::new(AtomicU64::new(0)), stop: Default::default(), loaded: BTreeMap::new(), broken: BTreeMap::new() }
     }
 
-    /// Load the workers installed in `dir` (`<modules dir>/workers`). A worker that does not
-    /// load is listed with its reason; the others still run.
-    pub fn load(dir: &Path) -> IResult<Workers> {
+    /// Load the workers installed in `dir` (`<modules dir>/workers`), checking each package's
+    /// signature against `trust`. A worker that does not load is listed with its reason; the
+    /// others still run.
+    pub fn load(dir: &Path, trust: &WorkerTrust) -> IResult<Workers> {
         let engine = engine()?;
         let linker = linker(&engine)?;
         let mut loaded = BTreeMap::new();
@@ -310,7 +379,16 @@ impl Workers {
                 let comp = Component::new(&engine, &wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
                 let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
                 let sig = sig.map(|b| String::from_utf8_lossy(&b).trim().to_string());
-                Ok(Loaded { manifest, record, sig, pre, dir: d.clone() })
+                // trust as of now: a key removed from the trust list no longer vouches for it
+                let key = sig.as_deref().and_then(|s| (trust.verify)(&pkg, s));
+                if key.is_none() && !trust.allow_untrusted {
+                    return Err(if sig.is_some() {
+                        "the signature was not made by a key this instance trusts (was the key removed from the trust list?); install a package signed by a trusted key".into()
+                    } else {
+                        "unsigned; this instance runs only workers signed by a trusted key".into()
+                    });
+                }
+                Ok(Loaded { manifest, record, sig, key, pre, dir: d.clone() })
             };
             match one() {
                 Ok(l) => {
@@ -349,10 +427,10 @@ impl Workers {
                 json!({
                     "name": n, "version": l.manifest.version, "description": l.manifest.description, "tools": l.manifest.tools, "inputs": l.manifest.inputs,
                     "previewable": l.manifest.tools.is_empty(),
-                    "signature": match (&l.sig, l.record.signed) {
-                        (_, true) => json!({"signed": true, "trusted": true, "key": l.record.key}),
-                        (Some(_), false) => json!({"signed": true, "trusted": false}),
-                        (None, false) => json!({"signed": false, "trusted": false}),
+                    "signature": match (&l.sig, &l.key) {
+                        (_, Some(k)) => json!({"signed": true, "trusted": true, "key": k}),
+                        (Some(_), None) => json!({"signed": true, "trusted": false}),
+                        (None, None) => json!({"signed": false, "trusted": false}),
                     },
                     "sha256": l.record.sha256, "installedAt": l.record.installed_at, "loadError": null,
                 })
@@ -371,8 +449,8 @@ impl Workers {
         if sha256_hex(&pkg) != l.record.sha256 {
             return Err(BaseError::conflict("worker.changed", "the installed package changed since the start").with("worker", name.to_string()));
         }
-        // the signature as it was checked at load, whatever the file says now
-        Ok((pkg, l.sig.clone(), l.record.signed, l.manifest.version.clone()))
+        // the signature and trust as checked at load, whatever the files say now
+        Ok((pkg, l.sig.clone(), l.key.is_some(), l.manifest.version.clone()))
     }
 
     /// Whether a worker is installed and runs without tools (checked before inputs are read);
@@ -396,7 +474,7 @@ impl Workers {
         let state = State {
             table: ResourceTable::new(),
             wasi: WasiCtx::builder().build(),
-            limits: StoreLimitsBuilder::new().memory_size(MAX_MEMORY_BYTES).instances(16).build(),
+            limits: PreviewLimits::default(),
             inputs,
             outputs: vec![],
             out_bytes: 0,

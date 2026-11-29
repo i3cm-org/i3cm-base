@@ -41,7 +41,7 @@ pub const QUEUE_CACHE_SECS: u64 = 30;
 /// word (`dbpassword`, `clientapikey`); `secret` and `token` at the end of a word (`jwtsecret`,
 /// `accessToken`, not `secretary`, `tokenizer`); the short words only as a whole word; two
 /// neighbouring words also count joined (`api_key`, `Pass-Word`).
-const STRONG_WORDS: &[&str] = &["password", "passwort", "passwd", "passphrase", "credential", "apikey", "privatekey", "authorization", "bearer"];
+const STRONG_WORDS: &[&str] = &["password", "passwort", "passwd", "passphrase", "credential", "apikey", "accesskey", "secretkey", "privatekey", "authorization", "bearer"];
 const END_WORDS: &[&str] = &["secret", "secrets", "token", "tokens"];
 const WHOLE_WORDS: &[&str] = &["pass", "pwd", "pin", "cookie"];
 
@@ -81,16 +81,34 @@ fn secret_key(k: &str) -> bool {
     w.iter().any(|x| hit(x)) || w.windows(2).any(|p| hit(&format!("{}{}", p[0], p[1])))
 }
 
+/// Whether a word looks like base64 credentials (`dXNlcjpwYXNz`): at least 8 characters of the
+/// base64 alphabet with a digit, `+`, `/`, `=` or both upper- and lower-case letters, so that
+/// an ordinary word (`settings`) does not.
+fn base64_like(w: &str) -> bool {
+    w.len() >= 8
+        && w.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+        && (w.chars().any(|c| c.is_ascii_digit() || "+/=".contains(c)) || (w.chars().any(|c| c.is_ascii_uppercase()) && w.chars().any(|c| c.is_ascii_lowercase())))
+}
+
 /// Whether a value carries a credential in clear: a URL with user and password, an
 /// authorization header value, a private key.
 fn secret_value(v: &str) -> bool {
     let t = v.trim();
     let lower = t.to_ascii_lowercase();
-    if lower.starts_with("bearer ") || lower.starts_with("basic ") || lower.contains("-----begin") && lower.contains("private key") {
+    if lower.starts_with("bearer ") || lower.contains("-----begin") && lower.contains("private key") {
         return true;
     }
-    // a header written into a string: `Authorization: …`, `… Bearer abc…` anywhere
-    if lower.contains("authorization:") || lower.contains("proxy-authorization") || lower.contains("cookie:") || lower.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| (w[0] == "bearer" || w[0].ends_with(":bearer") || w[0] == "basic") && w[1].len() >= 8) {
+    // a header written into a string: `Authorization: …`, `… Bearer abc…` anywhere, `Basic`
+    // followed by base64
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if lower.contains("authorization:")
+        || lower.contains("proxy-authorization")
+        || lower.contains("cookie:")
+        || words.windows(2).any(|w| {
+            let first = w[0].to_ascii_lowercase();
+            ((first == "bearer" || first.ends_with(":bearer")) && w[1].len() >= 8) || (first == "basic" && base64_like(w[1].trim_end_matches(['\'', '"'])))
+        })
+    {
         return true;
     }
     // scheme://user:password@host
@@ -105,7 +123,9 @@ fn secret_value(v: &str) -> bool {
 }
 
 /// The settings of a drone configuration: a JSON object without keys or values that look like
-/// credentials.
+/// credentials. A heuristic against mistakes, not a protection: a key that names a credential
+/// counts only when it holds a text (or an object or list); numbers, yes/no and empty texts pass
+/// (`maxTokens: 4096`).
 pub(crate) fn check_drone_settings(content: &str) -> Result<()> {
     let v: Value = serde_json::from_str(content).map_err(|e| {
         BaseError::invalid("droneconfig.bad_settings", "the settings of a drone are a JSON object").with("reason", e.to_string())
@@ -117,7 +137,12 @@ pub(crate) fn check_drone_settings(content: &str) -> Result<()> {
         match v {
             Value::Object(m) => m.iter().find_map(|(k, x)| {
                 let here = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
-                if secret_key(k) { Some(here) } else { walk(x, &here) }
+                let holds_text = match x {
+                    Value::String(s) => !s.trim().is_empty(),
+                    Value::Object(_) | Value::Array(_) => true,
+                    _ => false,
+                };
+                if secret_key(k) && holds_text { Some(here) } else { walk(x, &here) }
             }),
             Value::Array(a) => a.iter().enumerate().find_map(|(i, x)| walk(x, &format!("{at}[{i}]"))),
             Value::String(s) if secret_value(s) => Some(at.to_string()),
@@ -951,9 +976,13 @@ impl Store {
     }
 
     async fn drone_ids(&self, ctx: &Ctx, only: Option<Uuid>) -> Result<Vec<Uuid>> {
+        let c = self.client().await?;
+        self.drone_ids_on(&**c, ctx, only).await
+    }
+
+    async fn drone_ids_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, only: Option<Uuid>) -> Result<Vec<Uuid>> {
         let acc = type_table(self.model.require_type("base:Account")?);
         let drone = type_table(self.model.require_type("base:DroneAccount")?);
-        let c = self.client().await?;
         Ok(c.query(
             &format!(
                 "SELECT a.object_id FROM {acc} a JOIN {drone} d ON d.tenant_id=a.tenant_id AND d.object_id=a.object_id AND d.valid_to IS NULL AND d.deleted_at IS NULL \
@@ -1152,6 +1181,10 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-rotate:' || $1::text, 0))", &[&id.to_string()]).await.map_err(db)?;
+        // still a drone of the tenant, inside the transaction that issues the token
+        if self.drone_ids_on(&*tx, ctx, Some(id)).await?.is_empty() {
+            return Err(denied().with("art", "grant"));
+        }
         let new_id: Uuid = tx
             .query_one(
                 "INSERT INTO token (hash, tenant_id, account, label, expires_at) VALUES ($1,$2,$3,'drone',$4) RETURNING id",
@@ -1271,6 +1304,15 @@ mod settings_tests {
         }
         // ordinary prose is fine
         assert_eq!(refused(r#"{"note": "a basic setting for the bearer of the scan"}"#), None);
+        assert_eq!(refused(r#"{"note": "a basic settings profile"}"#), None);
+        assert_eq!(refused(r#"{"mode": "Basic mode"}"#), None);
+        assert_eq!(refused(r#"{"h": "Basic dXNlcjpwYXNz"}"#).as_deref(), Some("h"));
+        // a credential word with a number, yes/no or nothing is a setting, not a credential
+        assert_eq!(refused(r#"{"maxTokens": 4096, "tokenLimit": 1, "pass": 2, "pin": true, "passwordless": true, "password": ""}"#), None);
+        assert_eq!(refused(r#"{"maxTokens": "4096"}"#).as_deref(), Some("maxTokens"));
+        assert_eq!(refused(r#"{"password": {"value": "x"}}"#).as_deref(), Some("password"));
+        assert_eq!(refused(r#"{"accessKey": "x", "a": 1}"#).as_deref(), Some("accessKey"));
+        assert_eq!(refused(r#"{"s3": {"secretKeys": ["x"]}}"#).as_deref(), Some("s3.secretKeys"));
         // a URL with a user but no password is fine
         assert_eq!(refused(r#"{"url": "imaps://user@mail.example.org"}"#), None);
     }
@@ -1290,4 +1332,3 @@ mod secret_tests {
         }
     }
 }
-
