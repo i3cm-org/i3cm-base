@@ -566,6 +566,9 @@ async function start() {
   else if (h.get("a")) select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 }
 window.addEventListener("hashchange", () => {
+  // an invitation link opened in a tab that is already open
+  const inv = inviteFromHash(location.hash);
+  if (inv) return redeemInvite(inv).catch(() => show("#login"));
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get("p")) return showPage(h.get("p"));
   if (h.get("a") && (h.get("a") !== current?.aspect || h.get("n") !== current?.entry.node))
@@ -592,7 +595,7 @@ async function redeemInvite(secret) {
   }
   return start();
 }
-const fmt = (t) => (t ? new Date(t).toLocaleString(navigator.language) : "—");
+const fmtTime = (t) => (t ? new Date(t).toLocaleString(navigator.language) : "—");
 /** Devices of this account, an invitation for another device, open invitations. */
 async function showDevices() {
   current = null;
@@ -609,7 +612,7 @@ async function showDevices() {
       el("h2", {}, "Devices"),
       el("table", {}, el("tr", {}, ...["Name", "Signed in", "Last used", "Expires", ""].map((h) => el("th", {}, h))),
         ...devices.filter((d) => !d.revokedAt).map((d) => el("tr", {},
-          el("td", {}, d.name || "device", d.current ? " (this browser)" : ""), el("td", {}, fmt(d.createdAt)), el("td", {}, fmt(d.lastUsed)), el("td", {}, fmt(d.expiresAt)),
+          el("td", {}, d.name || "device", d.current ? " (this browser)" : ""), el("td", {}, fmtTime(d.createdAt)), el("td", {}, fmtTime(d.lastUsed)), el("td", {}, fmtTime(d.expiresAt)),
           el("td", {}, el("fluent-button", { size: "small", onclick: revoke(`/v1/devices/${d.id}`) }, "Revoke"))))),
       el("h2", {}, "Add a device"),
       el("p", {}, "Open the link once on the other device. It is valid for 72 hours."),
@@ -624,7 +627,7 @@ async function showDevices() {
       } }, "Create a sign-in link"),
       msg,
       invitations.length ? el("h2", {}, "Open invitations") : "",
-      ...invitations.map((i) => el("div", {}, `until ${fmt(i.expiresAt)} `, el("fluent-button", { size: "small", onclick: revoke(`/v1/invitations/${i.id}`) }, "Revoke"))),
+      ...invitations.map((i) => el("div", {}, `until ${fmtTime(i.expiresAt)} `, el("fluent-button", { size: "small", onclick: revoke(`/v1/invitations/${i.id}`) }, "Revoke"))),
     );
   };
   document.querySelector("main").hidden = true;
