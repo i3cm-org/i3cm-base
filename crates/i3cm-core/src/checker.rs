@@ -377,6 +377,23 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
             return Err(bad("structured attributes cannot be grouped"));
         }
     }
+    if a.entry.group_tabs.len() > a.entry.group_by.len() {
+        return Err(err("aspect.bad_group_tabs", "groupTabs has more levels than groupBy")
+            .with("aspect", a.name.clone())
+            .with("levels", a.entry.group_by.len().to_string())
+            .with("groupTabs", a.entry.group_tabs.len().to_string()));
+    }
+    for level in &a.entry.group_tabs {
+        let mut seen = BTreeSet::new();
+        for t in level {
+            if !seen.insert(t.label.as_str()) {
+                return Err(err("aspect.bad_group_tabs", "a tab name is used twice on one grouping level").with("aspect", a.name.clone()).with("tab", t.label.clone()));
+            }
+            for c in &t.columns {
+                check_path(m, &a.name, Some(entry), &c.path)?;
+            }
+        }
+    }
     for (t, n) in &a.nodes {
         if m.type_def(t).is_none() {
             return Err(err("aspect.unknown_type", "aspect names an unknown type").with("aspect", a.name.clone()).with("type", t.clone()));

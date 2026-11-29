@@ -605,7 +605,13 @@ function aspectOf(name, def) {
       filesFirst: !("subNodes" in n) || !("files" in n) || Object.keys(n).indexOf("files") < Object.keys(n).indexOf("subNodes"),
     };
   }
-  return { name, entry: { type: def.entry.type, groupBy: def.entry.groupBy ?? [], ...(def.entry.where ? { where: def.entry.where } : {}) }, nodes };
+  // tabs of the group nodes: one record per grouping level, rows are the objects below the group
+  const groupBy = def.entry.groupBy ?? [];
+  const levels = def.entry.groupTabs ?? [];
+  if (!Array.isArray(levels) || levels.length > groupBy.length)
+    throw new CatError("aspect.bad_group_tabs", "groupTabs is a list with at most one entry per groupBy level", { aspect: name, levels: String(groupBy.length) });
+  const groupTabs = levels.map((level) => pairs(level).map(([label, v]) => ({ label, columns: pairs(v?.columns).map(([l, p]) => ({ label: l, path: p })) })));
+  return { name, entry: { type: def.entry.type, groupBy, ...(def.entry.where ? { where: def.entry.where } : {}), ...(groupTabs.some((l) => l.length) ? { groupTabs } : {}) }, nodes };
 }
 
 function valueType(tn, type, attr) {

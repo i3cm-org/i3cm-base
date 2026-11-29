@@ -124,7 +124,11 @@ export interface NodeDef {
 }
 export interface AspectDef {
   /** `where`: condition in the filter language or a named filter `@name` (runs in SQL). */
-  entry: { type: string; groupBy?: string[]; where?: string };
+  /** `groupTabs`: tabs of the group nodes, one record per `groupBy` level (first level first,
+   *  `{}` for a level without tabs). The rows of a group tab are the entry objects below the
+   *  group, over all deeper levels; column paths are relative to the entry type. With
+   *  `columns` shown as a grid, without as a list. */
+  entry: { type: string; groupBy?: string[]; where?: string; groupTabs?: Record<string, { columns?: Record<string, string> }>[] };
   nodes: Record<string, NodeDef>;
 }
 /** A business aspect: traversal and display rules. The order of keys is the display order. */

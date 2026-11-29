@@ -104,6 +104,30 @@ export const mailbox = aspect("mailbox", {
 });
 ```
 
+Group nodes carry tabs too: `entry.groupTabs` is a list with one record per `groupBy` level (first
+level first, `{}` for a level without tabs, at most as many entries as levels). The rows of a group
+tab are the entry objects below the group, over all deeper levels, with the same rights and the same
+`entry.where` as the group listing. Column paths are relative to the entry type. With `columns` the
+tab is a grid, without a list of the objects:
+
+```ts
+export const folders = aspect("folders", {
+  entry: {
+    type: "mail:Mail",
+    groupBy: ["folder", "receivedAt.toString().substring(0, 10)"],
+    groupTabs: [
+      { mails: {} }, // a folder: all its mails as a list
+      { mails: { columns: { sender: "sender", subject: "title", received: "receivedAt" } } }, // a day: a table
+    ],
+  },
+  nodes: { "mail:Mail": { attributes: { sender: "sender" } } },
+});
+```
+
+A column that is a plain attribute of the entry type itself sorts in the database; any other column
+(a computed path, an attribute of a supertype or host type) sorts in memory, for groups of up to
+5,000 objects. An export (CSV, XLSX) holds at most 20,000 rows; open a deeper group for more.
+
 A file may name a list of sources, `"mail.md": ["_texts.md", "_texts.txt"]`: the first one present
 is read; writing the file always writes the first source, never a fallback (a missing first source is
 created; content takes its media type from the file name).

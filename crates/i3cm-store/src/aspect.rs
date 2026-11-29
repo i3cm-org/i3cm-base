@@ -24,6 +24,12 @@ pub enum FileSource {
 }
 
 const MAX_LIST: i64 = 1000;
+/// Rows of a group tab that are exported at once (CSV, XLSX).
+pub const MAX_GROUP_TAB_ROWS: i64 = 20_000;
+/// Rows of a group tab that may be sorted by a column that is not an attribute of the entry type.
+pub const MAX_GROUP_TAB_SORT: i64 = 5_000;
+/// Objects read at the same time for the rows of a tab.
+const TAB_READ_PARALLEL: usize = 8;
 
 /// Built-in view: every object by its id (the stable address; the root lists nothing).
 pub const VIEW_ID: &str = "_id";
@@ -497,8 +503,8 @@ impl Store {
 
     /// Group keys of level `prefix.len()` below `prefix` (with counts), or the objects at full
     /// depth. Always in SQL; a list attribute places an object under each of its values.
-    async fn group_level(&self, ctx: &Ctx, nav: &StoreNav<'_>, a: &AspectDef, prefix: &[String], lang: &str, page: Page) -> Result<Vec<NodeOut>> {
-        let def = self.model.require_type(&a.entry.type_name)?;
+    /// The grouping columns of an aspect: SQL column, column kind, list attribute, key rule.
+    fn group_cols(&self, a: &AspectDef) -> Result<Vec<(String, Col, bool, GroupKey)>> {
         let mut cols = vec![];
         for g in &a.entry.group_by {
             let bad = || BaseError::invalid("aspect.bad_group", "grouping rule cannot run in SQL").with("rule", g.clone());
@@ -512,16 +518,11 @@ impl Store {
             // own column, or the column of a supertype or required host type (subquery)
             cols.push((self.attr_col(&a.entry.type_name, &owner.name, &k.attr), c, ad.list, k));
         }
-        let level = prefix.len();
-        if level > cols.len() {
-            return Err(BaseError::invalid("aspect.bad_node", "too many group levels"));
-        }
-        let access = self.access(ctx, i3cm_core::Art::Read, &a.entry.type_name)?;
-        if access.is_empty() {
-            return Ok(vec![]);
-        }
-        let limit = page.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST);
-        let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
+        Ok(cols)
+    }
+
+    /// Conditions (` AND …`) for the objects below the group `prefix`, with the view filter.
+    fn group_conds(&self, ctx: &Ctx, a: &AspectDef, cols: &[(String, Col, bool, GroupKey)], prefix: &[String], params: &mut Vec<Param>) -> Result<String> {
         let mut conds = String::new();
         for (i, k) in prefix.iter().enumerate() {
             let (c, ct, list, gk) = &cols[i];
@@ -535,12 +536,33 @@ impl Store {
         }
         if let Some(w) = &a.entry.filter {
             let f = i3cm_core::paths::filter_in(&self.model, &a.entry.type_name, w, i3cm_core::paths::Origin::Catalog, i3cm_core::Model::module_of(&a.name), &ctx.inactive)?;
-            conds.push_str(&format!(" AND {}", self.filter_sql(&f, &a.entry.type_name, ctx, &mut params)?));
+            conds.push_str(&format!(" AND {}", self.filter_sql(&f, &a.entry.type_name, ctx, params)?));
         }
-        let from = format!(
+        Ok(conds)
+    }
+
+    fn entry_from(def: &i3cm_core::catalog::TypeDef) -> String {
+        format!(
             "FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL",
             type_table(def)
-        );
+        )
+    }
+
+    async fn group_level(&self, ctx: &Ctx, nav: &StoreNav<'_>, a: &AspectDef, prefix: &[String], lang: &str, page: Page) -> Result<Vec<NodeOut>> {
+        let def = self.model.require_type(&a.entry.type_name)?;
+        let cols = self.group_cols(a)?;
+        let level = prefix.len();
+        if level > cols.len() {
+            return Err(BaseError::invalid("aspect.bad_node", "too many group levels"));
+        }
+        let access = self.access(ctx, i3cm_core::Art::Read, &a.entry.type_name)?;
+        if access.is_empty() {
+            return Ok(vec![]);
+        }
+        let limit = page.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST);
+        let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
+        let conds = self.group_conds(ctx, a, &cols, prefix, &mut params)?;
+        let from = Self::entry_from(def);
         let after = page.after.as_deref().map(parse_node).transpose()?;
         let offset = if after.is_some() { 0 } else { page.offset.max(0) };
         let c = self.client().await?;
@@ -748,10 +770,28 @@ impl Store {
             NodeRef::Object(id) => id,
             NodeRef::Group(keys) => {
                 let k = keys.last().cloned().unwrap_or_default();
+                let shown = if k.is_empty() { self.none_label(&a.name, lang) } else { k };
+                // the tabs of this grouping level; their rows come page by page from `aspect_tab`
+                let tabs = keys
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|l| a.entry.group_tabs.get(l))
+                    .map(|level| {
+                        level
+                            .iter()
+                            .map(|t| TabOut {
+                                key: t.label.clone(),
+                                label: self.i18n.label(&a.name, lang, &t.label),
+                                columns: t.columns.iter().map(|c| self.i18n.label(&a.name, lang, &c.label)).collect(),
+                                rows: vec![],
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 return Ok(NodeDetail {
-                    node: NodeOut { node: node.to_string(), file: false, display_name: k, display_description: String::new(), count: None, type_name: None, id: None, ..Default::default() },
+                    node: NodeOut { node: node.to_string(), file: false, display_name: shown, display_description: String::new(), count: None, type_name: None, id: None, ..Default::default() },
                     attributes: vec![],
-                    tabs: vec![],
+                    tabs,
                     files: vec![],
                     functions: vec![],
                 });
@@ -801,10 +841,13 @@ impl Store {
     /// (values compared as text), `limit: None` returns all rows (export). Every row carries
     /// the object's display name and type, so a tab without columns can be shown as a list.
     pub async fn aspect_tab(&self, ctx: &Ctx, aspect: &str, node: &str, tab: &str, sort: Option<(usize, bool)>, page: Page, lang: &str) -> Result<TabPage> {
+        Self::visible(ctx, aspect)?;
         let a = self.aspect_def(aspect)?;
         let nav = StoreNav::new(self, ctx);
-        let NodeRef::Object(id) = parse_node(node)? else {
-            return Err(BaseError::not_found("aspect.no_tab", "no such tab").with("tab", tab));
+        let id = match parse_node(node)? {
+            NodeRef::Object(id) => id,
+            NodeRef::Group(keys) => return self.group_tab(ctx, &nav, a, &keys, tab, sort, page, lang).await,
+            _ => return Err(BaseError::not_found("aspect.no_tab", "no such tab").with("tab", tab)),
         };
         let (_, _, n) = self.node_def(&nav, a, id).await?;
         let t = n.and_then(|n| n.tabs.iter().find(|t| t.label == tab)).ok_or_else(|| BaseError::not_found("aspect.no_tab", "no such tab").with("tab", tab))?.clone();
@@ -839,6 +882,116 @@ impl Store {
             total,
             rows,
         })
+    }
+
+    /// One tab of a group node: the entry objects below the group (all deeper levels), with the
+    /// rights and the view filter of the group listing. Ids, count and order come from SQL; a
+    /// column that is a plain attribute of the entry type sorts in SQL, any other column sorts
+    /// in memory up to [`MAX_GROUP_TAB_SORT`] rows. Only the rows of the page are read.
+    #[allow(clippy::too_many_arguments)]
+    async fn group_tab(&self, ctx: &Ctx, nav: &StoreNav<'_>, a: &AspectDef, keys: &[String], tab: &str, sort: Option<(usize, bool)>, page: Page, lang: &str) -> Result<TabPage> {
+        let no_tab = || BaseError::not_found("aspect.no_tab", "no such tab").with("tab", tab);
+        let cols = self.group_cols(a)?;
+        if keys.is_empty() || keys.len() > cols.len() {
+            return Err(no_tab());
+        }
+        let t = a.entry.group_tabs.get(keys.len() - 1).and_then(|l| l.iter().find(|t| t.label == tab)).ok_or_else(no_tab)?.clone();
+        let mut out = TabPage {
+            key: t.label.clone(),
+            label: self.i18n.label(&a.name, lang, &t.label),
+            columns: t.columns.iter().map(|c| self.i18n.label(&a.name, lang, &c.label)).collect(),
+            total: 0,
+            rows: vec![],
+        };
+        if let Some((col, _)) = sort {
+            if col >= t.columns.len() {
+                return Err(BaseError::invalid("aspect.bad_sort", "sort names a column index of the tab").with("sort", col.to_string()));
+            }
+        }
+        let access = self.access(ctx, i3cm_core::Art::Read, &a.entry.type_name)?;
+        if access.is_empty() {
+            return Ok(out);
+        }
+        let def = self.model.require_type(&a.entry.type_name)?;
+        let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
+        let conds = self.group_conds(ctx, a, &cols, keys, &mut params)?;
+        let from = Self::entry_from(def);
+        let branches = self.rights_branches(&access, ctx, &mut params)?;
+        let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{conds}");
+        let ids_sql = branches.iter().map(|b| format!("SELECT x.object_id {from} {wh} AND {b}")).collect::<Vec<_>>().join(" UNION ");
+        let c = self.client().await?;
+        let total: i64 = c.query_one(&format!("SELECT count(*) FROM ({ids_sql}) u"), &refs(&params)).await.map_err(db)?.get(0);
+        out.total = total as usize;
+        if total > MAX_GROUP_TAB_ROWS && page.limit.is_none() {
+            return Err(BaseError::invalid("aspect.tab_too_large", "too many rows to export the tab at once")
+                .with("rows", total.to_string())
+                .with("limit", MAX_GROUP_TAB_ROWS.to_string()));
+        }
+        let (offset, limit) = (page.offset.max(0), page.limit.map(|l| l.clamp(1, MAX_LIST)).unwrap_or(MAX_GROUP_TAB_ROWS));
+        // a plain attribute of the entry type's own table sorts in SQL
+        let sql_sort = sort.and_then(|(i, desc)| {
+            let k = group_key(&expr(&t.columns[i].path).ok()?)?;
+            if k.len.is_some() || k.case.is_some() {
+                return None;
+            }
+            let ad = def.attributes.iter().find(|x| x.name == k.attr)?;
+            let ct = Col::of(&ad.vt);
+            (!ad.list && ct != Col::Json).then(|| {
+                let v = format!("y.{}", col(&k.attr));
+                let v = if ct == Col::Text { format!("lower({v})") } else { v };
+                format!("{v} {} NULLS LAST, u.object_id", if desc { "DESC" } else { "ASC" })
+            })
+        });
+        let in_memory = sort.is_some() && sql_sort.is_none();
+        let ids: Vec<Uuid> = if !in_memory {
+            let order = sql_sort.unwrap_or_else(|| "u.object_id".into());
+            let sql = format!(
+                "SELECT u.object_id FROM ({ids_sql}) u JOIN {} y ON y.tenant_id=$1 AND y.object_id=u.object_id AND y.valid_to IS NULL AND y.deleted_at IS NULL ORDER BY {order} LIMIT {limit} OFFSET {offset}",
+                type_table(def)
+            );
+            c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+        } else {
+            if total > MAX_GROUP_TAB_SORT {
+                return Err(BaseError::invalid("aspect.bad_sort", "this column cannot be sorted for so many rows")
+                    .with("rows", total.to_string())
+                    .with("limit", MAX_GROUP_TAB_SORT.to_string())
+                    .hint("sort by a column that is an attribute of the entry type, or open a deeper group"));
+            }
+            c.query(&format!("SELECT object_id FROM ({ids_sql}) u ORDER BY object_id"), &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+        };
+        drop(c);
+        let mut rows = self.tab_rows(nav, &t.columns, &ids, lang).await?;
+        if let (true, Some((col, desc))) = (in_memory, sort) {
+            rows.sort_by_cached_key(|r| cell_text(&r.cells[col]).to_lowercase());
+            if desc {
+                rows.reverse();
+            }
+            rows = rows.into_iter().skip(offset as usize).take(limit as usize).collect();
+        }
+        out.rows = rows;
+        Ok(out)
+    }
+
+    /// Rows of a tab for the given objects, in their order; a few objects are read at a time.
+    /// Objects the caller can no longer read are left out.
+    async fn tab_rows(&self, nav: &StoreNav<'_>, columns: &[i3cm_core::catalog::Labeled], ids: &[Uuid], lang: &str) -> Result<Vec<TabRow>> {
+        use futures_util::stream::{self, StreamExt, TryStreamExt};
+        let exprs = columns.iter().map(|c| expr(&c.path)).collect::<Result<Vec<_>>>()?;
+        let exprs = &exprs;
+        let rows: Vec<Option<TabRow>> = stream::iter(ids.iter().copied())
+            .map(|row| async move {
+                let Some(o) = self.plain_object_out(nav, row, lang).await? else { return Ok::<_, BaseError>(None) };
+                let mut cells = vec![];
+                for e in exprs {
+                    let vals = eval(nav, e, &[Item::Obj(row)]).await?;
+                    cells.push(Value::Array(vals.iter().map(|i| i.to_json()).collect()));
+                }
+                Ok(Some(TabRow { node: o.node, display_name: o.display_name, type_name: o.type_name, cells }))
+            })
+            .buffered(TAB_READ_PARALLEL)
+            .try_collect()
+            .await?;
+        Ok(rows.into_iter().flatten().collect())
     }
 
     /// Content of a file of an object node: (bytes, media type).

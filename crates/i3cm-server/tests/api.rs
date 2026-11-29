@@ -118,6 +118,10 @@ fn test_model() -> Model {
                 "nodes": {"sample:Mail": {"attributes": [], "subNodes": [{"label": "attachments", "path": "attachments", "folder": true}],
                     "files": [{"name": "mail.md", "path": "_texts.`mail.md`", "fallback": ["_texts.`body.html`"]},
                               {"name": "mail.eml", "path": "_content", "fallback": ["_texts.`body.html`"]}], "tabs": [], "functions": [], "filesFirst": true}}},
+                {"name": "t:by-sender", "entry": {"type": "sample:Mail", "groupBy": ["sender", "receivedAt.toString().substring(0, 10)"], "where": "subject != 'Spam'",
+                    "groupTabs": [[{"label": "all", "columns": [{"label": "subject", "path": "subject"}, {"label": "day", "path": "receivedAt.toString().substring(0, 10)"}]}],
+                                  [{"label": "mails", "columns": [{"label": "subject", "path": "subject"}]}, {"label": "list", "columns": []}]]},
+                "nodes": {"sample:Mail": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
                 {"name": "t:due-mine", "entry": {"type": "sample:Task", "groupBy": [], "where": "due <= now() and status != 'done' and assignees = %me"},
                 "nodes": {"sample:Task": {"attributes": [{"label": "subject", "path": "subject"}], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}}],
             "profiles": [
@@ -138,6 +142,7 @@ fn test_model() -> Model {
                 {"name": "t:attach-sub", "rights": [{"sign": "+", "art": ["create", "write", "read"], "types": ["sample:MailAttachment"], "room": "tsub"},
                     {"sign": "+", "art": ["read", "write"], "types": ["sample:MailAttachment"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
+                {"name": "t:read-anna-mail", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root", "when": "sender = 'anna@example.org'"}]},
                 {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveNote"], "room": "root"}]},
                 {"name": "t:read-persons", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
                 {"name": "t:team-writer", "rights": [{"sign": "+", "art": ["create", "write"], "types": ["t:Team"], "room": "root"}]},
@@ -883,6 +888,75 @@ async fn tab_paging_sorting_and_export() {
     assert_eq!(env.admin.aspect_tab("sample:mailbox", &node, "nope", &[]).await.unwrap_err().status(), Some(404));
 }
 
+
+#[tokio::test]
+async fn group_tabs_list_the_objects_below_the_group() {
+    let env = env().await;
+    let mut o = Order::new();
+    let mails = [
+        ("a1", "anna@example.org", "Angebot", "2026-11-24T08:15:00+01:00"),
+        ("a2", "anna@example.org", "berichtigung", "2026-11-24T09:00:00+01:00"),
+        ("a3", "anna@example.org", "Zusage", "2026-11-25T10:00:00+01:00"),
+        ("a4", "anna@example.org", "Spam", "2026-11-25T11:00:00+01:00"),
+        ("b1", "bert@example.org", "Anfrage", "2026-11-24T12:00:00+01:00"),
+    ];
+    for (k, from, subject, at) in mails {
+        o.create(k, None, json!({"sample:Mail": {"receivedAt": at, "sender": from, "subject": subject, "recipients": ["x@example.org"]}}));
+    }
+    o.create("f", None, json!({"sample:MailAttachment": {"filename": "f.pdf"}}));
+    o.link("sample:MailAttachment.mail", "f", "a1");
+    env.admin.order(&o).await.unwrap();
+
+    // a day folder of the mailbox: the tab is in the node detail, its rows come page by page
+    let detail = env.admin.aspect_node("sample:mailbox", "g:2026-11-24").await.unwrap();
+    assert_eq!(detail["tabs"][0]["key"], "mails", "{detail}");
+    assert_eq!(detail["tabs"][0]["columns"].as_array().unwrap().len(), 4);
+    let page = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "1"), ("limit", "2")]).await.unwrap();
+    assert_eq!(page["total"], 3, "{page}");
+    let subjects = |p: &Value| p["rows"].as_array().unwrap().iter().map(|r| r["cells"][1][0].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    // a plain attribute sorts in SQL, without regard to case
+    assert_eq!(subjects(&page), vec!["Anfrage", "Angebot"]);
+    let rest = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "1"), ("offset", "2")]).await.unwrap();
+    assert_eq!(subjects(&rest), vec!["berichtigung"]);
+    let desc = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "1"), ("desc", "true"), ("limit", "1")]).await.unwrap();
+    assert_eq!(subjects(&desc), vec!["berichtigung"]);
+    // a computed column sorts in memory
+    let by_count = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "3"), ("desc", "true"), ("limit", "1")]).await.unwrap();
+    assert_eq!(subjects(&by_count), vec!["Angebot"], "{by_count}");
+    assert_eq!(page["rows"][0]["type"], "sample:Mail");
+    assert!(page["rows"][0]["node"].as_str().unwrap().starts_with("o:"));
+    // export: every row of the group
+    let (csv, _, _) = env.admin.aspect_tab_export("sample:mailbox", "g:2026-11-24", "mails", "csv").await.unwrap();
+    assert_eq!(String::from_utf8(csv).unwrap().trim_start_matches('\u{feff}').lines().count(), 4);
+    // a tab without columns is a list; a list attribute places the mail under each value
+    let list = env.admin.aspect_tab("sample:recipients", "g:x@example.org", "mails", &[]).await.unwrap();
+    assert_eq!(list["total"], 5);
+    assert!(list["columns"].as_array().unwrap().is_empty() && !list["rows"][0]["displayName"].as_str().unwrap().is_empty());
+
+    // a higher level lists the objects of all deeper levels, with the view filter
+    let all = env.admin.aspect_tab("t:by-sender", "g:anna@example.org", "all", &[("sort", "0")]).await.unwrap();
+    assert_eq!(all["total"], 3, "Spam is filtered out: {all}");
+    let deep = env.admin.aspect_tab("t:by-sender", "g:anna@example.org/2026-11-25", "mails", &[]).await.unwrap();
+    assert_eq!(deep["total"], 1);
+    let node = env.admin.aspect_node("t:by-sender", "g:anna@example.org/2026-11-25").await.unwrap();
+    assert_eq!(node["tabs"].as_array().unwrap().iter().map(|t| t["key"].as_str().unwrap()).collect::<Vec<_>>(), vec!["mails", "list"]);
+    // a tab of another level, the root and unknown tabs are not found; a bad column is refused
+    assert_eq!(env.admin.aspect_tab("t:by-sender", "g:anna@example.org", "mails", &[]).await.unwrap_err().status(), Some(404));
+    assert_eq!(env.admin.aspect_tab("t:by-sender", "", "all", &[]).await.unwrap_err().status(), Some(404));
+    assert_eq!(env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "nope", &[]).await.unwrap_err().status(), Some(404));
+    assert_eq!(env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "9")]).await.unwrap_err().status(), Some(400));
+
+    // the same rights as the group listing: a reader of Anna's mails sees only those
+    let (p, reader) = env.person("reader", &[]).await;
+    env.admin.assign("t:read-anna-mail", p).await.unwrap();
+    let mine = reader.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[]).await.unwrap();
+    assert_eq!(mine["total"], 2, "{mine}");
+    let days = reader.aspect_children("sample:mailbox", "").await.unwrap();
+    let day = days.iter().find(|d| d.node == "g:2026-11-24").unwrap();
+    assert_eq!(day.count, Some(mine["total"].as_i64().unwrap()));
+    let (_, nobody) = env.person("nobody", &[]).await;
+    assert_eq!(nobody.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[]).await.unwrap()["total"], 0);
+}
 
 #[tokio::test]
 async fn rights_path_team_leader_sees_team_requests() {

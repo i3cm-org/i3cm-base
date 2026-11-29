@@ -192,6 +192,23 @@ test("imports types of another module of the run as @i3cm/<module>; consts share
   for (const a of extra.aspects) assert.ok(a.nodes["extra:Tag"].tabs.some((t) => t.label === "thing"));
 });
 
+test("reads tabs of group nodes, one record per grouping level", () => {
+  const dir = tmpTypes({
+    "modules/m/module.ts": mod("m"),
+    "modules/m/types.ts": `import { ns } from "../../lib";\n@ns("m") export class A {\n  x!: string;\n  y!: string;\n}\n`,
+    "modules/m/aspects.ts": `import { aspect } from "../../lib";\nexport const v = aspect("v", { entry: { type: "m:A", groupBy: ["x", "y"], groupTabs: [{ all: { columns: { y: "y" } }, names: {} }] }, nodes: {} });\n`,
+  });
+  const cat = buildCatalog(dir);
+  const a = cat.modules.find((m) => m.name === "m").aspects[0];
+  assert.deepEqual(a.entry.groupTabs, [[{ label: "all", columns: [{ label: "y", path: "y" }] }, { label: "names", columns: [] }]]);
+  const bad = tmpTypes({
+    "modules/m/module.ts": mod("m"),
+    "modules/m/types.ts": `import { ns } from "../../lib";\n@ns("m") export class A {\n  x!: string;\n}\n`,
+    "modules/m/aspects.ts": `import { aspect } from "../../lib";\nexport const v = aspect("v", { entry: { type: "m:A", groupBy: ["x"], groupTabs: [{}, {}] }, nodes: {} });\n`,
+  });
+  assert.throws(() => buildCatalog(bad), (e) => e.id === "aspect.bad_group_tabs");
+});
+
 test("check mode collects all issues with positions instead of stopping at the first", () => {
   const dir = tmpTypes({
     "modules/m/module.ts": mod("m"),

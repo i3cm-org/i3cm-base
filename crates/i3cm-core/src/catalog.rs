@@ -130,6 +130,18 @@ pub struct AspectEntry {
     /// View filter (`entry.where`), see `paths::view_filter`.
     #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
+    /// Tabs of the group nodes, one list per grouping level (index 0 = first `groupBy`). The rows
+    /// of a group tab are the entry objects below the group, over all deeper levels.
+    #[serde(rename = "groupTabs", default, skip_serializing_if = "Vec::is_empty")]
+    pub group_tabs: Vec<Vec<GroupTabDef>>,
+}
+
+/// A tab of a group node: with columns a grid, without a list of the objects below the group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupTabDef {
+    pub label: String,
+    #[serde(default)]
+    pub columns: Vec<Labeled>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -5,12 +5,14 @@
 account-drone_fixed = ein Drohnenkonto bleibt ein Drohnenkonto; lege für eine Person oder einen Agenten ein neues Konto an
 account-not_found = prüfe die Kennung des Kontos; Konten listet GET /v1/types/base:Account/objects
 aspect-bad_group = gruppiere nach einer der Gruppierungen, die die Sicht erklärt
+aspect-bad_group_tabs = gib groupTabs höchstens einen Eintrag je Ebene von groupBy, mit verschiedenen Reiternamen und Spalten des Einstiegstyps
 aspect-bad_node = öffne einen Knoten, den die Sicht nennt; lade den Baum der Sicht neu
 aspect-bad_sort = sortiere nach einer der Spalten, die die Sicht erklärt
 aspect-no_file = öffne eine Datei, die die Sicht für dieses Objekt nennt
 aspect-no_tab = öffne einen der Reiter, die die Sicht erklärt
 aspect-not_droppable = lege Objekte nur dort ab, wo die Sicht sie annimmt
 aspect-not_writable = diese Sicht ist hier nur lesbar; ändere das Objekt selbst
+aspect-tab_too_large = exportiere eine tiefere Gruppe, oder lies den Reiter seitenweise mit offset und limit
 aspect-too_many_files = schreibe weniger Dateien in einer Anfrage
 aspect-unknown = nimm eine Sicht eines aktiven Moduls; GET /v1/catalog listet sie
 assignment-not_a_carrier = ordne Profile nur Konten, Gruppen oder Einheiten zu

@@ -37,6 +37,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | wait for tenant-wide setup (module sync, tenant creation, profile assignment) held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
 | objects per lock request (`MAX_LOCK_OBJECTS`) | 100 (parts not counted) | | `lock.objects` |
+| rows of a group tab in one export (`MAX_GROUP_TAB_ROWS`) | 20,000 | an export reads every row | `aspect.tab_too_large` |
+| rows of a group tab sorted by a column that is not an attribute of the entry type (`MAX_GROUP_TAB_SORT`) | 5,000 | such a column is computed for every row | `aspect.bad_sort` |
 | configured filters counted per drone in the control panel (`MAX_QUEUE_FILTERS`) | 10 | bounds the cost of the control panel | further filters are not counted |
 | inputs of a worker preview (`MAX_INPUTS`) | 16 | protects the kernel | `worker.too_large` |
 | bytes of all inputs of a worker preview (`MAX_INPUT_BYTES`) | 64 MiB | protects the kernel | `worker.too_large` |
@@ -459,7 +461,7 @@ fresh key with every order.
 | `PUT /v1/aspects/{aspect}/file?node=&name=` | write a file of a node: the content or text behind it (one order) |
 | `PUT /v1/aspects/{aspect}/index?node=` | write the index of an object: changed values in the front matter become an update (one order) |
 | `POST /v1/aspects/{aspect}/drop?node=&name=` | a new file in a folder whose sub node declares `dropType`: creates an object with the bytes as content, linked over the folder's reference end |
-| `GET /v1/aspects/{aspect}/tab?node=&tab=&offset=&limit=&sort=&desc=&format=` | one tab of an object node: `{key, label, columns, total, rows: [{node, displayName, type, cells}]}`, paged (default 100, at most 1000), sorted by the server by column index `sort` (as text, `desc=true` descending); `format=csv` or `format=xlsx` returns **all** rows as a download (CSV: UTF-8 with BOM, RFC 4180; a tab without columns exports the display names) |
+| `GET /v1/aspects/{aspect}/tab?node=&tab=&offset=&limit=&sort=&desc=&format=` | one tab of an object node or a group node: `{key, label, columns, total, rows: [{node, displayName, type, cells}]}`, paged (default 100, at most 1000), sorted by the server by column index `sort` (as text, `desc=true` descending; in a group tab a plain attribute of the entry type sorts by its value); `format=csv` or `format=xlsx` returns **all** rows as a download (CSV: UTF-8 with BOM, RFC 4180; a tab without columns exports the display names; a group tab exports at most 20,000 rows, `aspect.tab_too_large` beyond). The node details of a group list its tabs with empty `rows`; read them here |
 | `GET /v1/aspects/{aspect}/index?node=&name=` | the index of a node (Markdown, see below) |
 | `GET /v1/aspects/{aspect}/entry?node=&name=` | the node itself with the metadata of a listing |
 | `POST /v1/aspects/{aspect}/files` | several files at once: `{"items": [{"node", "name"}, {"node", "index": true, "name"}]}`, answers `[{"data": "<base64>"}, …]` |

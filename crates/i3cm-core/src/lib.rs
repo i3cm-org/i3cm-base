@@ -88,6 +88,19 @@ mod tests {
         let mut ok = c.clone();
         ok["modules"][0]["aspects"][0]["entry"]["groupBy"] = json!(["x.toString().substring(0, 2).upper()"]);
         assert!(Model::new(serde_json::from_value(ok).unwrap()).is_ok());
+        // tabs of group nodes: at most one level per grouping, columns relative to the entry type
+        let mut ok = c.clone();
+        ok["modules"][0]["aspects"][0]["entry"]["groupTabs"] = json!([[{"label": "all", "columns": [{"label": "x", "path": "x"}]}, {"label": "list"}]]);
+        assert!(Model::new(serde_json::from_value(ok).unwrap()).is_ok());
+        let mut bad = c.clone();
+        bad["modules"][0]["aspects"][0]["entry"]["groupTabs"] = json!([[], [{"label": "all"}]]);
+        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.bad_group_tabs");
+        let mut bad = c.clone();
+        bad["modules"][0]["aspects"][0]["entry"]["groupTabs"] = json!([[{"label": "a"}, {"label": "a"}]]);
+        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.bad_group_tabs");
+        let mut bad = c.clone();
+        bad["modules"][0]["aspects"][0]["entry"]["groupTabs"] = json!([[{"label": "a", "columns": [{"label": "n", "path": "nope"}]}]]);
+        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.unknown_name");
         let mut bad = c;
         bad["modules"][0]["aspects"][0]["nodes"]["m:A"]["files"] = json!([{"name": "f", "path": "_content"}]);
         assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.bad_file");
