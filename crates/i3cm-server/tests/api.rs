@@ -2792,4 +2792,10 @@ async fn device_names_and_numbers_are_limited() {
     let ok = codes.iter().filter(|c| c.0 == 200).count();
     assert_eq!(ok, 20, "{:?}", codes.iter().map(|c| (c.0, c.2["error_id"].clone())).collect::<Vec<_>>());
     assert!(codes.iter().filter(|c| c.0 != 200).all(|c| c.2["error_id"] == "device.too_many"));
+    // a refused redemption leaves the invitation open: after freeing a place it works
+    let refused = secrets.iter().zip(&codes).find(|(_, c)| c.0 != 200).map(|(s, _)| s.clone()).unwrap();
+    let one = codes.iter().find(|c| c.0 == 200).unwrap().2["device"].as_str().unwrap().to_string();
+    assert_eq!(raw(&env, "DELETE", &format!("/v1/devices/{one}"), None, Some(&env.init.token), None, false, "127.0.0.1").await.0, 200);
+    let (st, _, v) = redeem(&env, &refused, &some_ip()).await;
+    assert_eq!(st, 200, "the refused invitation is still open: {v}");
 }
