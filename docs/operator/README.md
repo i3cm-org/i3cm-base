@@ -73,6 +73,13 @@ are compared); a version the operator installed over them, or a copy that did no
 is kept (the log says so: `bundled modules: …`). A new image therefore updates the
 mandatory modules without touching modules you installed.
 
+Checks that became stricter (a module that passed before may be refused on install or at start):
+
+- **0.11:** a tab with an empty name, or two columns of a tab with the same label, is refused
+  (`aspect.bad_tab`); so is a `groupTabs` level that is not a record (`aspect.bad_group_tabs`). A group
+  node the caller cannot read any object of, or one that does not exist, now answers
+  `404 aspect.no_group` for its details and tabs.
+
 The server refuses to start when the catalog names a module with operations whose code is not in
 the modules directory (`module code missing … <module>.wasm`); it never runs such a module without
 its code. This happens when a modules volume is mounted that lacks a mandatory module (for example a

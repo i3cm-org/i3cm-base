@@ -332,7 +332,7 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
     Ok(())
 }
 
-/// Names that every object has in paths (DEC: reserved names with underscore).
+/// Names that every object has in paths; names with a leading underscore are reserved.
 pub const PATH_RESERVED: &[&str] = &["_content", "_texts", "_id", "_room", "_createdBy", "_createdAt", "_changedBy", "_changedAt", "_version"];
 
 /// The column labels of a tab are distinct and not empty (they are the keys of the cells).
