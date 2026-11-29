@@ -81,13 +81,19 @@ fn secret_key(k: &str) -> bool {
     w.iter().any(|x| hit(x)) || w.windows(2).any(|p| hit(&format!("{}{}", p[0], p[1])))
 }
 
-/// Whether a word looks like base64 credentials (`dXNlcjpwYXNz`): at least 8 characters of the
-/// base64 alphabet with a digit, `+`, `/`, `=` or both upper- and lower-case letters, so that
-/// an ordinary word (`settings`) does not.
+/// Whether a word looks like the base64 credentials of `Basic` (`dXNlcjpwYXNz`): standard
+/// base64 (letters of any case, digits, `+`, `/`, up to two `=` at the end), at least 8
+/// characters, a multiple of 4 long, and either padded with `=` or decoding to text with a `:`
+/// (`user:password`). An ordinary word (`Standard`, `Authentication`) does not.
 fn base64_like(w: &str) -> bool {
-    w.len() >= 8
-        && w.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
-        && (w.chars().any(|c| c.is_ascii_digit() || "+/=".contains(c)) || (w.chars().any(|c| c.is_ascii_uppercase()) && w.chars().any(|c| c.is_ascii_lowercase())))
+    use base64::Engine as _;
+    let body = w.trim_end_matches('=');
+    let pad = w.len() - body.len();
+    if w.len() < 8 || w.len() % 4 != 0 || pad > 2 || !body.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/') {
+        return false;
+    }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(w) else { return false };
+    pad > 0 || std::str::from_utf8(&bytes).is_ok_and(|t| t.contains(':') && !t.chars().any(char::is_control))
 }
 
 /// Whether a value carries a credential in clear: a URL with user and password, an
@@ -1181,6 +1187,9 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-rotate:' || $1::text, 0))", &[&id.to_string()]).await.map_err(db)?;
+        // the account's row locked as orders lock the objects they change: a deletion or
+        // deactivation of the drone waits for this rotation or comes first
+        tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
         // still a drone of the tenant, inside the transaction that issues the token
         if self.drone_ids_on(&*tx, ctx, Some(id)).await?.is_empty() {
             return Err(denied().with("art", "grant"));
@@ -1307,6 +1316,13 @@ mod settings_tests {
         assert_eq!(refused(r#"{"note": "a basic settings profile"}"#), None);
         assert_eq!(refused(r#"{"mode": "Basic mode"}"#), None);
         assert_eq!(refused(r#"{"h": "Basic dXNlcjpwYXNz"}"#).as_deref(), Some("h"));
+        // the case of the letters does not matter, padding counts, ordinary words pass
+        assert_eq!(refused(r#"{"h": "Basic QUJDREVGR0g="}"#).as_deref(), Some("h"));
+        assert_eq!(refused(r#"{"h": "basic VVNFUjpQQVNT"}"#).as_deref(), Some("h"));
+        assert_eq!(refused(r#"{"auth": "Basic Authentication"}"#), None);
+        assert_eq!(refused(r#"{"note": "basic Standard"}"#), None);
+        assert_eq!(refused(r#"{"note": "basic Settings2"}"#), None);
+        assert_eq!(refused(r#"{"note": "Basic Settings"}"#), None);
         // a credential word with a number, yes/no or nothing is a setting, not a credential
         assert_eq!(refused(r#"{"maxTokens": 4096, "tokenLimit": 1, "pass": 2, "pin": true, "passwordless": true, "password": ""}"#), None);
         assert_eq!(refused(r#"{"maxTokens": "4096"}"#).as_deref(), Some("maxTokens"));

@@ -123,6 +123,17 @@ fn add_column(tb: &str, name: &str, sql: &str) -> String {
     )
 }
 
+/// The columns a catalog expects on its type tables: (table, column, SQL type). An install
+/// compares them with the columns that exist: `catalog_ddl` only adds missing columns, so an
+/// attribute dropped by an earlier version and declared again with another value type would
+/// silently get the old column.
+pub fn expected_columns(m: &Model) -> Vec<(String, String, &'static str)> {
+    m.catalog.types.iter().flat_map(|t| {
+        let tb = type_table(t);
+        t.attributes.iter().map(move |a| (tb.clone(), a.name.replace('"', ""), Col::of(&a.vt).sql(a.list)))
+    }).collect()
+}
+
 pub fn catalog_ddl(m: &Model) -> Vec<String> {
     let mut out = Vec::new();
     for t in &m.catalog.types {

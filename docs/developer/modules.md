@@ -321,6 +321,16 @@ or types of other modules). Types of modules not active in a tenant do not exist
   offers `GET /v1/operator/registry` and `POST /v1/operator/modules/install` (`{"name", "version"?}`),
   authenticated with that secret, separate from tenant tokens. Off without the secret.
 
+An update changes the tables only by adding: tables and columns of the new types, attributes and
+references are created, nothing is dropped. What a new version no longer declares stays in the
+database but is gone for the API: values of a dropped attribute are not read, listed or written
+(`attribute.unknown`), and the next version of an object no longer carries them (they stay in
+the closed versions only); links of a dropped reference are not shown, not followed by
+conditions and not ended when one of their objects is deleted. An attribute declared again under
+the same name keeps its old column: with another value type the install is refused
+(`attribute.type_changed`), give it a new name. Moving values from a dropped attribute or
+reference to a new one is the module's work, in an operation run after the update.
+
 Packages carry the module's sources (`src/`, the files under `i3cm/`); the installer puts them in
 `<modules-dir>/src/<module>/i3cm/`. They serve `GET /v1/modules/{name}/sources` and source checks
 of modules that depend on it (`POST /v1/catalog/check`, see api.md).

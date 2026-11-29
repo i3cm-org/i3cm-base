@@ -97,7 +97,13 @@ signature again at every start, against the trusted keys it has then: remove a k
 `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE` and restart, and the workers it signed no longer load
 (on a development instance they load marked `trusted: false`, and drones get
 `I3cm-Signature-Trusted: false`). A worker that does not load is listed with its reason in
-`GET /v1/workers` (`loadError`); the server starts anyway.
+`GET /v1/workers` (`loadError`); the server starts anyway. The worker that runs in the preview and
+the manifest that is listed are the ones in the signed package: changed copies next to it keep the
+worker off. A key given with `worker install --trusted <key>` counts for the install only; the
+server checks at every start with its own keys, so on a production instance such an install is
+refused unless the key is also in `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE` (a development
+instance installs it with a warning and loads it marked untrusted). A key file that is set but
+cannot be read stops the start (and every install) with an error instead of running with fewer keys.
 
 Upgrading from a version that kept contents in the database (before the file store): add the `data`
 volume, start the new version (it reads old contents from the database), then move them once with

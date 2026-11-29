@@ -48,6 +48,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | unpacked size of a module or worker package (`MAX_UNPACKED_BYTES`) | 512 MiB | a small archive can unpack to anything | install refused |
 | memory of a worker instance, all its linear memories together (`MAX_MEMORY_BYTES`) | 256 MiB | protects the kernel | `worker.trap` |
 | table elements of a worker instance, all its tables together (`MAX_TABLE_ELEMENTS`) | 1,048,576 | protects the kernel | `worker.trap` |
+| linear memories, tables and core instances of a worker instance (`MAX_MEMORIES`, `MAX_TABLES`, `MAX_CORE_INSTANCES`) | 8, 64, 16 | protects the kernel | `worker.trap` |
 | time of a worker preview (`PREVIEW_TIMEOUT`) | 10 s (as module code) | long runs belong in a drone | `worker.timeout` |
 | locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 | protects from forgotten locks | `lock.too_many` |
 | WOPI session pass (`PASS_TTL_SECS`) | 10 hours | WOPI practice | 401 `wopi.session_expired` |

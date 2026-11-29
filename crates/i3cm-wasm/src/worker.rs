@@ -171,11 +171,34 @@ pub struct WorkerTrust {
     pub allow_untrusted: bool,
 }
 
-impl WorkerTrust {
-    /// Trusts no key; loads workers only when `allow_untrusted`.
-    pub fn nothing(allow_untrusted: bool) -> WorkerTrust {
-        WorkerTrust { verify: Arc::new(|_, _| None), allow_untrusted }
+/// Bytes a worker package may unpack to.
+const MAX_UNPACKED_BYTES: u64 = 512 << 20;
+
+/// `worker.wasm` and `worker.json` as they are in the package (regular files only, size limited).
+fn from_package(pkg: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
+    use std::io::Read;
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(pkg).take(MAX_UNPACKED_BYTES + 1));
+    let (mut wasm, mut manifest) = (None, None);
+    let mut unpacked: u64 = 0;
+    for e in ar.entries().map_err(|e| format!("package.tar.gz: {e}"))? {
+        let mut e = e.map_err(|e| format!("package.tar.gz: {e}"))?;
+        if e.header().entry_type() != tar::EntryType::Regular {
+            continue;
+        }
+        let name = e.path().map_err(|e| format!("package.tar.gz: {e}"))?.to_string_lossy().to_string();
+        let mut b = vec![];
+        e.read_to_end(&mut b).map_err(|e| format!("package.tar.gz: {e}"))?;
+        unpacked += b.len() as u64;
+        if unpacked > MAX_UNPACKED_BYTES {
+            return Err(format!("package.tar.gz unpacks to more than {} MiB", MAX_UNPACKED_BYTES >> 20));
+        }
+        match name.as_str() {
+            "worker.wasm" => wasm = Some(b),
+            "worker.json" => manifest = Some(b),
+            _ => {}
+        }
     }
+    Ok((wasm.ok_or("package.tar.gz without worker.wasm")?, manifest.ok_or("package.tar.gz without worker.json")?))
 }
 
 /// What the installer checked, kept next to the worker (`installed.json`). `signed` and `key`
@@ -376,7 +399,13 @@ impl Workers {
                 if sha256_hex(&pkg) != record.sha256 || sha256_hex(&wasm) != record.wasm_sha256 || sha256_hex(&manifest_bytes) != record.manifest_sha256 || !sig_ok {
                     return Err("files changed since the installation (checksum mismatch); install the package again".into());
                 }
-                let comp = Component::new(&engine, &wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
+                // what runs and what is listed come from the package the signature covers: the
+                // unpacked copies must be the same bytes, whatever installed.json says
+                let (pkg_wasm, pkg_manifest) = from_package(&pkg)?;
+                if pkg_wasm != wasm || pkg_manifest != manifest_bytes {
+                    return Err("worker.wasm or worker.json differ from the installed package; install the package again".into());
+                }
+                let comp = Component::new(&engine, &pkg_wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
                 let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
                 let sig = sig.map(|b| String::from_utf8_lossy(&b).trim().to_string());
                 // trust as of now: a key removed from the trust list no longer vouches for it

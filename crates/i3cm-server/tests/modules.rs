@@ -117,7 +117,9 @@ impl Env {
     /// Workers trusted with the test key (when the test packages were built), as on a
     /// development instance.
     async fn with_dir(model: &Path, url: &str, dir: &Path) -> Env {
-        let keys = WORKER_PACKAGES.get().map(|w| vec![w.1.clone()]).unwrap_or_default();
+        // a directory with workers was filled from the test packages: trust their key, whichever
+        // test runs first
+        let keys = if dir.join("workers").is_dir() { vec![worker_packages().1.clone()] } else { WORKER_PACKAGES.get().map(|w| vec![w.1.clone()]).unwrap_or_default() };
         Env::with_dir_trust(model, url, dir, &i3cm_server::install::Trust { keys, allow_unsigned: true }).await
     }
 
@@ -2272,6 +2274,11 @@ fn upgrading_a_module_removes_browser_code_the_new_package_no_longer_carries() {
         let e = install_with(&db, &i3cm_server::default_catalog(), &mods, &bad, &dev).await.unwrap_err();
         assert!(e.to_string().contains("outside the module's own places"), "{e}");
         assert_eq!(std::fs::read_to_string(mods.join("ui/dms.html")).unwrap(), "original");
+        // an attribute declared again with another value type: its old column stays, so the
+        // install is refused instead of storing numbers in a text column
+        std::fs::write(repo.join("i3cm/types/greeting.ts"), "import { ns, indexed } from \"@i3cm/lib\";\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting {\n  @indexed label!: boolean;\n}\n").unwrap();
+        let e = install_with(&db, &i3cm_server::default_catalog(), &mods, &pack("0.4.0"), &dev).await.unwrap_err();
+        assert!(e.to_string().contains("attribute.type_changed") && e.to_string().contains("label"), "{e}");
     })
 }
 
@@ -3071,6 +3078,18 @@ fn workers_install_signed_and_preview_without_tools() {
         let r2 = install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &dev).unwrap();
         assert!(!r2.signed && !r2.warnings.is_empty(), "{r2:?}");
 
+        // a key given only on the command line: the server would not load the worker, so a
+        // production instance refuses the install, a development instance warns
+        let cli = Trust { keys: vec![key.clone()], allow_unsigned: false };
+        let elsewhere = work.join(format!("modules-cli-{}", uuid::Uuid::new_v4()));
+        let err = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &Trust { keys: vec![], allow_unsigned: false }).unwrap_err();
+        assert!(err.to_string().contains("--trusted"), "{err}");
+        assert!(!elsewhere.join("workers/mdplain").exists());
+        let r3 = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &Trust { keys: vec![], allow_unsigned: true }).unwrap();
+        assert!(r3.warnings.iter().any(|w| w.contains("--trusted")), "{r3:?}");
+        let r4 = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &cli).unwrap();
+        assert!(r4.warnings.is_empty(), "{r4:?}");
+
         // a copy of the modules directory with a changed worker.wasm: that worker stays off
         let bad = work.join(format!("modules-bad-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(bad.join("workers/mdplain")).unwrap();
@@ -3089,6 +3108,16 @@ fn workers_install_signed_and_preview_without_tools() {
         assert!(m["loadError"].as_str().is_some_and(|e| e.contains("checksum")) && m["installed"] == false, "{w}");
         let (code, p) = tampered.post("/v1/workers/mdplain/preview", json!({"inputs": []})).await;
         assert_eq!((code, p["error_id"].as_str()), (404, Some("worker.unknown")), "{p}");
+
+        // the same change with installed.json made to match: the package the signature covers
+        // decides, so the worker still stays off, also where the key is trusted
+        let mut rec: Value = serde_json::from_slice(&std::fs::read(bad.join("workers/mdplain/installed.json")).unwrap()).unwrap();
+        rec["wasmSha256"] = json!(i3cm_wasm::worker::sha256_hex(&std::fs::read(bad.join("workers/mdplain/worker.wasm")).unwrap()));
+        std::fs::write(bad.join("workers/mdplain/installed.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+        let forged = Env::with_dir_trust(&cat, &db_url(), &bad, &Trust { keys: vec![key.clone()], allow_unsigned: false }).await;
+        let (_, w) = forged.get("/v1/workers").await;
+        let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
+        assert!(m["loadError"].as_str().is_some_and(|e| e.contains("differ from the installed package")), "{w}");
 
         // trust is checked at every load: with the key gone from the trust list, the worker
         // installed as trusted is not loaded on a production instance and is untrusted on a

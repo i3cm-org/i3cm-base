@@ -288,6 +288,26 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
     Ok(InstalledWorker { worker: manifest.name, version: manifest.version, sha256: record.sha256, signed: record.signed, signature_kept: sig.is_some(), tools: manifest.tools, warnings })
 }
 
+/// Install a worker as the command line does: checked with `trust` (the server's keys plus keys
+/// given with `--trusted`), but the server checks the signature again at every start with its own
+/// keys (`server`). A package signed only by a key given on the command line would not load on a
+/// production instance, so it is refused there; on a development instance it installs with a
+/// warning and loads marked untrusted.
+pub fn install_worker_for(modules_dir: &Path, pkg_path: &Path, trust: &Trust, server: &Trust) -> Result<InstalledWorker> {
+    let pkg = std::fs::read(pkg_path).with_context(|| format!("cannot read {}", pkg_path.display()))?;
+    let sig = std::fs::read_to_string(format!("{}.sig", pkg_path.display())).ok();
+    let only_cli = signing_key(&pkg, sig.as_deref(), &trust.keys).is_some() && signing_key(&pkg, sig.as_deref(), &server.keys).is_none();
+    let why = "the package is signed by a key given only with --trusted; the server checks workers at every start against its own trusted keys (built-in, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)";
+    if only_cli && !server.allow_unsigned {
+        bail!("{why} and would not load it on this production instance; add the key there and install again");
+    }
+    let mut r = install_worker(modules_dir, pkg_path, trust)?;
+    if only_cli {
+        r.warnings.push(format!("{why}: it loads marked untrusted until the key is added there"));
+    }
+    Ok(r)
+}
+
 /// Install a package (signature in `<file>.sig`) with exactly these keys.
 pub async fn install(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, keys: &[String]) -> Result<Installed> {
     install_with(db_url, base, dir, pkg_path, &Trust::keys(keys)).await
@@ -313,6 +333,22 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     tokio::spawn(conn);
     let tx = client.transaction().await?;
     tx.batch_execute(i3cm_store::schema::SYSTEM).await?;
+    // an existing column of another type (an attribute dropped by an earlier version and now
+    // declared again differently) is refused: the new type would silently get the old column
+    for (table, column, sql) in i3cm_store::schema::expected_columns(&model) {
+        let row = tx
+            .query_opt(
+                "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped AND a.atttypid <> $3::text::regtype",
+                &[&table, &column, &sql],
+            )
+            .await?;
+        if let Some(r) = row {
+            let have: String = r.get(0);
+            bail!(
+                "attribute.type_changed: the attribute {column} ({table}) is stored as {have} from an earlier version, the package declares {sql}; give the attribute a new name"
+            );
+        }
+    }
     let ddl = i3cm_store::schema::catalog_ddl(&model);
     for stmt in &ddl {
         tx.batch_execute(stmt).await?;

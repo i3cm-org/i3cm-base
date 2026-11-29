@@ -395,7 +395,8 @@ async fn main() -> Result<()> {
         Cmd::Worker { cmd: WorkerCmd::Install { package, trusted } } => {
             let dir = cli.modules_dir.clone().ok_or_else(|| anyhow::anyhow!("--modules-dir or I3CM_MODULES_DIR required"))?;
             let trust = i3cm_server::install::Trust::from_env(&trusted)?;
-            let r = i3cm_server::install::install_worker(&dir, &package, &trust)?;
+            let server = i3cm_server::install::Trust::from_env(&[])?;
+            let r = i3cm_server::install::install_worker_for(&dir, &package, &trust, &server)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::Module { cmd: ModuleCmd::Install { package, registry, trusted } } => {

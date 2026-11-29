@@ -36,11 +36,19 @@ the caller turn business roles into rights without a separate mechanism:
 | approval step | `write` on `hr:LeaveRequest` | `status = 'submitted' and applicant.team.leader = %me` |
 
 `%me` is the calling account and every group it belongs to. A path has at most three steps and may run
-over any reference; conditions give `read`, `write` and `delete` on existing objects, never `create`,
-`place` or `remove`. A `block` may carry a condition too: it stops `read`, `write`, `delete` or
-`remove` of exactly the objects the condition holds for (a booked entry, a signed contract), whatever
-else allows them, on every way of reading (object, lists, views, events, module code); a block with a
-condition on `create` or `place` is refused when the catalog is loaded (`profile.conditional_sign`).
+over any reference; conditions give `read`, `write` and `delete` on existing objects, and `create`
+and `place` on the end state of the order: a conditional `create` is decided after all operations of
+the order, on the object as it then is (with its links), so "create documents below a step whose
+lead I am" is one order of `create` and `link`. `remove` and `grant` need unconditional rights. A
+`block` may carry a condition too: it stops `read`, `write`, `delete` or `remove` of exactly the
+objects the condition holds for (a booked entry, a signed contract), whatever else allows them, on
+every way of reading (object, lists, views, events, module code); a block with a condition on
+`create` or `place` is refused when the catalog is loaded (`profile.conditional_sign`). A block
+binds the callers that hold the profile carrying it (through their account or one of their
+groups), not everyone: it does not stop a caller without that profile, and never a guardian such
+as `base:admin`. To seal booked entries for everyone, put the block into every profile that grants
+the art on the type, or refuse the change in a `before` hook of the module, which runs for every
+identity.
 A block on `read` or `write` of a supertype stops that supertype's part of an object; a block on
 `delete` or `remove` stops the whole object, whichever of its types or supertypes it names, and a
 block on a part stops deleting its whole. A right on a type covers that type's part of every object carrying it, also of
