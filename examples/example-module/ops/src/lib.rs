@@ -31,6 +31,18 @@ impl Guest for Example {
                 let id = note(&sys, args["title"].as_str().unwrap_or("stamped"))?;
                 Ok(json!({ "id": id, "as": sys.me(), "caller": conn.me() }).to_string())
             }
+            // a hook handler acting as the carrier its operation lists (named without namespace)
+            "stampHook" => {
+                let sys = conn.impersonate("system")?;
+                let id = args["id"].as_str().unwrap_or_default();
+                let ops = json!([{ "op": "create", "ref": format!("stamped-{id}"), "types": { "example:Note": { "title": format!("stamped by hook {id}"), "author": sys.me() } } }]);
+                sys.order(&ops.to_string())?;
+                Ok(json!({ "as": sys.me() }).to_string())
+            }
+            "stampMe" => {
+                note(conn, "stamp me")?;
+                Ok("{}".into())
+            }
             "stampDenied" => {
                 let sys = conn.impersonate("example:system")?;
                 Ok(json!({ "as": sys.me() }).to_string())

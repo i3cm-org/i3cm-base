@@ -246,6 +246,16 @@ impl Runtime {
             let bytes = std::fs::read(&path).map_err(|e| {
                 BaseError::internal(format!("module code missing: {e}")).with("module", m.name.clone()).with("path", path.display().to_string())
             })?;
+            // the code checked at the start (kept package or image bundle): the bytes compiled
+            // are those read here, and they must be the checked ones
+            if let Some(code) = store.model.code.get(&m.name) {
+                let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+                if code.wasm.as_deref() != Some(got.as_str()) {
+                    return Err(BaseError::invalid("module.code_changed", "module code differs from the checked package or bundle; the file changed after the start check")
+                        .with("module", m.name.clone())
+                        .hint("make the modules directory writable only by the server, then restart"));
+                }
+            }
             let comp = Component::new(&engine, &bytes).map_err(|e| BaseError::internal(format!("module code invalid: {e}")).with("module", m.name.clone()))?;
             let pre = linker.instantiate_pre(&comp).and_then(ModulePre::new).map_err(|e| BaseError::internal(format!("module code does not fit the kernel: {e}")).with("module", m.name.clone()))?;
             pres.insert(m.name.clone(), pre);
@@ -1082,7 +1092,13 @@ impl HostConnection for HostState {
                 },
                 Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
             };
-            let limit = f.get("limit").and_then(|l| l.as_i64()).unwrap_or(100);
+            let limit = match f.get("limit") {
+                None | Some(Value::Null) => 100,
+                Some(l) => match l.as_i64() {
+                    Some(n) => n,
+                    None => return Ok(Err(err(BaseError::invalid("query.bad_filter", "limit must be a whole number").with("limit", l.to_string())))),
+                },
+            };
             let (items, next) = match self.order.store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(err(e))),
@@ -1134,6 +1150,11 @@ impl HostConnection for HostState {
 
     async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
         let c = self.conn(&s)?;
+        // the frame's own operation (a hook frame runs its handler operation), and the carrier,
+        // both named with or without the module's namespace
+        let prefix = format!("{}:", c.module);
+        let own_op = c.op.strip_prefix(&prefix).unwrap_or(&c.op).to_string();
+        let carrier = if carrier.contains(':') { carrier } else { format!("{prefix}{carrier}") };
         let declared = self
             .rt
             .model
@@ -1141,8 +1162,8 @@ impl HostConnection for HostState {
             .modules
             .iter()
             .find(|m| m.name == c.module)
-            .and_then(|m| m.operations.iter().find(|o| o.name == c.op))
-            .map(|o| o.impersonates.contains(&carrier))
+            .and_then(|m| m.operations.iter().find(|o| o.name == own_op))
+            .map(|o| o.impersonates.iter().any(|x| *x == carrier || format!("{prefix}{x}") == carrier))
             .unwrap_or(false);
         if !declared {
             return Ok(Err(err(BaseError::not_found("module.impersonate_denied", "operation is not marked for this carrier").with("op", format!("{}:{}", c.module, c.op)).with("carrier", carrier))));

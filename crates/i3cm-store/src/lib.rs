@@ -105,7 +105,22 @@ impl Store {
         let i18n = I18n::new(&model)?;
         let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default(), streams: Default::default(), queue_cache: Default::default(), workers_info: Default::default() };
         store.trigram = store.migrate().await?;
+        store.revoke_foreign_guardians().await?;
         Ok(store)
+    }
+
+    /// Guardian profiles come only from `base`: rows of an earlier version marking a module's
+    /// profile as guardian are switched off at every start, each change logged.
+    async fn revoke_foreign_guardians(&self) -> Result<()> {
+        let c = self.client().await?;
+        let rows = c
+            .query("UPDATE profile SET guardian=false WHERE guardian AND split_part(name, ':', 1) <> 'base' RETURNING tenant_id, name", &[])
+            .await
+            .map_err(db)?;
+        for r in rows {
+            tracing::warn!(tenant = %r.get::<_, uuid::Uuid>(0), profile = %r.get::<_, String>(1), "guardian flag removed from a module profile: only the module base brings guardian profiles");
+        }
+        Ok(())
     }
 
     /// Wait for the write turn of a tenant in this process (see `turns`); held until dropped.

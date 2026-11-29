@@ -205,6 +205,33 @@ fn activation_makes_the_module_visible_per_tenant() {
     });
 }
 
+/// A hook handler impersonates the carrier its operation lists (carrier named without the
+/// module's namespace, as module code writes it): in a filter hook triggered by an order through
+/// the API, and in one triggered inside an operation that itself may not impersonate.
+#[test]
+fn hook_handlers_impersonate_the_carrier_their_operation_lists() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let sys = e.store.account_by_login(e.tenant, "example:system").await.unwrap();
+        let stamped = |v: &Value| v.as_array().unwrap_or_else(|| panic!("{v}")).iter().filter(|n| n["displayName"].as_str().is_some_and(|t| t.starts_with("stamped by hook"))).count();
+        // an order through the API: the filter hook writes as the carrier
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Note": {"title": "stamp me"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, list) = e.get("/v1/types/example:Note/objects?limit=100").await;
+        assert_eq!(stamped(&list), 1, "{list}");
+        let n = list.as_array().unwrap().iter().find(|n| n["displayName"].as_str().is_some_and(|t| t.starts_with("stamped by hook"))).unwrap();
+        let (_, obj) = e.get(&format!("/v1/objects/{}", n["id"].as_str().unwrap())).await;
+        let author = obj["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Note").map(|p| p["attributes"]["author"].clone()).unwrap_or_default();
+        assert_eq!(author.as_str(), Some(sys.to_string().as_str()), "written as the carrier: {obj}");
+        // inside an operation without impersonates: the hook still runs as its own operation
+        let (code, v) = e.op("stampMe", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, list) = e.get("/v1/types/example:Note/objects?limit=100").await;
+        assert_eq!(stamped(&list), 2, "{list}");
+    });
+}
+
 #[test]
 fn operations_write_call_and_impersonate_in_one_order() {
     rt().block_on(async {
@@ -950,14 +977,14 @@ fn hooks_of_inactive_modules_stay_silent_and_parts_deleted_with_their_whole_leav
 fn hooks_refuse_filters_with_me_time_or_paths_at_load() {
     for (tag, wher) in [("now", "due < now()"), ("path", "parent.status = 'done'"), ("me", "parent = %me")] {
         let p = example_catalog_variant(&format!("unbindable-{tag}"), |ex| {
-            ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": wher }]);
+            ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": wher }, { "name": "example:stampMe", "type": "example:Note", "where": "title = 'stamp me'" }]);
         });
         let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("filter.not_bindable"), "{tag}: {e}");
     }
     // the same filters are fine where no hook binds them (views, profiles)
     let p = example_catalog_variant("unbound-now", |ex| {
-        ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": "status = 'done'" }, { "name": "example:late", "type": "example:Note", "where": "due < now()" }]);
+        ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": "status = 'done'" }, { "name": "example:late", "type": "example:Note", "where": "due < now()" }, { "name": "example:stampMe", "type": "example:Note", "where": "title = 'stamp me'" }]);
     });
     assert!(i3cm_server::load_catalog(&p).is_ok());
     // a hook on a text its type cannot carry, a filter of a module not required
@@ -3641,6 +3668,9 @@ fn list_attributes_filter_by_membership_and_size() {
         let cat = catalog_variant("lists", |cat| {
             let note = cat["types"].as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "example:Note").unwrap();
             note["attributes"].as_array_mut().unwrap().push(json!({"name": "tags", "vt": {"kind": "string"}, "required": false, "list": true, "indexed": false, "unique": false}));
+            for (name, vt) in [("nums", json!({"kind": "int"})), ("days", json!({"kind": "date"})), ("amounts", json!({"kind": "decimal", "precision": 10, "scale": 2}))] {
+                note["attributes"].as_array_mut().unwrap().push(json!({"name": name, "vt": vt, "required": false, "list": true, "indexed": false, "unique": false}));
+            }
             let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
             ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:tagged", "includes": [], "guardian": false, "rights": [
                 {"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "root", "when": "tags = 'public'"}]}));
@@ -3648,8 +3678,8 @@ fn list_attributes_filter_by_membership_and_size() {
         let e = Env::with_catalog(&cat, &db_named("lists_test")).await;
         e.activate().await;
         let (code, v) = e.post("/v1/orders", json!({"ops": [
-            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "a", "tags": ["public", "x"]}}},
-            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b", "tags": ["x"]}}},
+            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "a", "tags": ["public", "x"], "nums": [1, 2], "days": ["2026-01-05"], "amounts": ["1.50"]}}},
+            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b", "tags": ["x"], "nums": [3], "days": ["2026-02-01", "2026-03-01"], "amounts": ["2.00"]}}},
             {"op": "create", "ref": "c", "types": {"example:Note": {"title": "c", "tags": []}}},
             {"op": "create", "ref": "d", "types": {"example:Note": {"title": "d"}}}]})).await;
         assert_eq!(code, 200, "{v}");
@@ -3678,6 +3708,18 @@ fn list_attributes_filter_by_membership_and_size() {
         let (_, v) = q("tags.exists()").await;
         assert_eq!(titles(&v), vec!["a", "b"], "{v}");
         let (code, v) = q("tags < 'x'").await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.bad_filter")), "{v}");
+        // in (...) over lists of other element types: the values take the column's type
+        let (code, v) = q("nums in (2, 3)").await;
+        assert_eq!((code, titles(&v)), (200, vec!["a".to_string(), "b".to_string()]), "{v}");
+        let (_, v) = q("nums in (1)").await;
+        assert_eq!(titles(&v), vec!["a"], "{v}");
+        let (code, v) = q("days in ('2026-03-01', '2027-01-01')").await;
+        assert_eq!((code, titles(&v)), (200, vec!["b".to_string()]), "{v}");
+        let (code, v) = q("amounts in (1.50)").await;
+        assert_eq!((code, titles(&v)), (200, vec!["a".to_string()]), "{v}");
+        // a quantity is not added to a list of dates: refused, not a server error
+        let (code, v) = q("days + 7 days > today()").await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("path.bad_filter")), "{v}");
         // a rights condition over a list attribute gives exactly the matching notes
         let (_, ut) = person(&e, &format!("tg{}", rand_u128() % 100000), &["example:tagged"]).await;
@@ -3771,13 +3813,88 @@ fn guardian_profiles_only_from_base() {
     });
 }
 
+/// Guardian profiles stay out of reach by every detour: a module part named unlike its module, a
+/// part holding the module base or no module, a profile including a guardian profile, a carrier
+/// holding one. Rows of an earlier version (a module profile marked guardian, a not loaded
+/// module's profile including `base:admin`, a module carrier assigned `base:admin`) give no
+/// guardian either.
+#[test]
+fn guardian_profiles_cannot_be_reached_by_detours() {
+    use i3cm_server::install::load_model;
+    rt().block_on(async {
+        let db = db_named("guard_detour_test");
+        let mods = std::env::temp_dir().join(format!("i3cm-guard-detour-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&mods).unwrap();
+        let base = i3cm_server::default_catalog();
+        let module = |name: &str, profiles: Value, carriers: Value| json!({"format": 1, "modules": [{"name": name, "requires": ["base"], "rooms": [], "profiles": profiles, "carriers": carriers, "i18n": {}}], "types": [], "references": [], "textTypes": []});
+        let w = |file: &str, v: Value| std::fs::write(mods.join(file), v.to_string()).unwrap();
+        w("inc.json", module("inc", json!([{"name": "inc:boss", "includes": ["base:admin"], "rights": []}]), json!([])));
+        w("deep.json", module("deep", json!([{"name": "deep:a", "includes": ["deep:b"], "rights": []}, {"name": "deep:b", "includes": ["base:admin"], "rights": []}]), json!([])));
+        w("carr.json", module("carr", json!([]), json!([{"name": "carr:agent", "profiles": ["base:admin"]}])));
+        w("zzz.json", module("plain", json!([]), json!([])));
+        w("base.json", module("base", json!([]), json!([])));
+        w("none.json", json!({"format": 1, "modules": [], "types": [], "references": [], "textTypes": []}));
+        w("ok.json", module("ok", json!([{"name": "ok:reader", "includes": [], "rights": []}]), json!([])));
+        let model = load_model(&base, Some(&mods)).unwrap();
+        let gone: std::collections::BTreeMap<&str, &str> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
+        for (n, id) in [("inc", "profile.guardian_not_allowed"), ("deep", "profile.guardian_not_allowed"), ("carr", "profile.guardian_not_allowed"), ("zzz", "module.bad_part"), ("base", "module.bad_part"), ("none", "module.bad_part")] {
+            assert_eq!(gone.get(n).copied(), Some(id), "{n}: {gone:?}");
+        }
+        let names: Vec<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"ok") && !names.contains(&"plain") && names.iter().filter(|n| **n == "base").count() == 1, "{names:?} {:?}", model.not_loaded);
+        assert_eq!(model.catalog.modules.iter().find(|m| m.name == "base").map(|m| m.profiles.iter().any(|p| p.guardian)), Some(true), "the kernel's base stays");
+        // Model::new refuses the detours as the second safeguard
+        let mut cat: i3cm_core::catalog::Catalog = serde_json::from_str(&std::fs::read_to_string(&base).unwrap()).unwrap();
+        cat.modules.extend(serde_json::from_value::<i3cm_core::catalog::Catalog>(module("inc", json!([{"name": "inc:boss", "includes": ["base:admin"], "rights": []}]), json!([]))).unwrap().modules);
+        assert_eq!(i3cm_core::Model::new(cat).map(|_| ()).unwrap_err().error_id, "profile.guardian_not_allowed");
+        // rows of an earlier version
+        let store = Store::connect(&db, model, 4).await.unwrap();
+        let init = store.init_tenant(&format!("gd-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let http = reqwest::Client::new();
+        let order = |body: Value| http.post(format!("http://{addr}/v1/orders")).bearer_auth(&init.token).json(&body).send();
+        let r: Value = order(json!({"ops": [{"op": "create", "ref": "a", "types": {"base:AgentAccount": {"login": "legacy-agent", "purpose": "test"}}}, {"op": "create", "ref": "b", "types": {"base:AgentAccount": {"login": "legacy-carrier", "purpose": "test"}}}]})).await.unwrap().json().await.unwrap();
+        let ids: Vec<uuid::Uuid> = ["a", "b"].iter().map(|k| r["created"][k].as_str().or_else(|| r["ids"][k].as_str()).map(|s| s.parse().unwrap()).unwrap_or_else(|| panic!("{r}"))).collect();
+        let (client, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let t = init.tenant;
+        // a profile of the module inc (not loaded) including base:admin, assigned to the first agent
+        client.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1, 'inc:boss', false), ($1, 'old:boss', true) ON CONFLICT DO NOTHING", &[&t]).await.unwrap();
+        client.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1, 'inc:boss', 'base:admin')", &[&t]).await.unwrap();
+        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'inc:boss', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &ids[0]]).await.unwrap();
+        // the second agent a carrier of the loaded module ok, assigned base:admin
+        client.execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'ok', 'ok:agent', $2)", &[&t, &ids[1]]).await.unwrap();
+        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'base:admin', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &ids[1]]).await.unwrap();
+        // the hint of a module not loaded is shown to guardians only
+        let guardian = |tok: String| {
+            let http = http.clone();
+            async move {
+                let v: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(tok).send().await.unwrap().json().await.unwrap();
+                v.as_array().unwrap().iter().find(|m| m["name"] == "inc").map(|m| m["loadError"]["hint"].is_string()).unwrap()
+            }
+        };
+        assert!(guardian(init.token.clone()).await, "the tenant administrator is a guardian");
+        for id in &ids {
+            let tok = store.create_token_unchecked(t, *id, Some(1)).await.unwrap().token;
+            assert!(!guardian(tok).await, "no guardian through rows of an earlier version");
+        }
+        // a module profile marked guardian in the database is switched off at the next start
+        let again = Store::connect(&db, load_model(&base, Some(&mods)).unwrap(), 2).await.unwrap();
+        drop(again);
+        let left: bool = client.query_one("SELECT guardian FROM profile WHERE tenant_id=$1 AND name='old:boss'", &[&t]).await.unwrap().get(0);
+        assert!(!left, "guardian flag of a module profile removed at start");
+        let admin: bool = client.query_one("SELECT guardian FROM profile WHERE tenant_id=$1 AND name='base:admin'", &[&t]).await.unwrap().get(0);
+        assert!(admin, "base keeps its guardian");
+    });
+}
+
 /// Modules are checked like workers at every start: a kept package signed by a key trusted now,
 /// holding the files in use; the image's bundle is trusted through the image; a module whose key
 /// was removed stays out on production (loads untrusted on development) and comes back with the
 /// key; packages missing after an update are fetched from the registry, the start not waiting.
 #[test]
 fn module_packages_are_checked_at_every_start() {
-    use i3cm_server::install::{fetch_missing_packages, install_with, kept_package, load_model_checked, trust_check, Trust, Verdict, FETCHING};
+    use i3cm_server::install::{fetch_missing_packages, install_with, installed_packages, kept_package, load_model_checked, trust_check, Trust, Verdict, FETCHING};
     rt().block_on(async {
         let (_, _) = example();
         let db = db_named("mtrust_test");
@@ -3788,28 +3905,46 @@ fn module_packages_are_checked_at_every_start() {
         let base = i3cm_server::default_catalog();
         let prod = Trust { keys: vec![key.clone()], allow_unsigned: false };
         install_with(&db, &base, &mods, &pkg, &prod).await.unwrap();
+        let installed = installed_packages(&db).await;
         let (kp, ks) = kept_package(&mods, "example");
         assert!(kp.exists() && ks.exists(), "package and signature are kept");
-        let part: i3cm_core::catalog::Catalog = serde_json::from_str(&std::fs::read_to_string(mods.join("example.json")).unwrap()).unwrap();
         let p = mods.join("example.json");
-        assert_eq!(trust_check(&mods, None, &prod)(&p, &part), Verdict::Load);
+        let bytes = std::fs::read(&p).unwrap();
+        let part: i3cm_core::catalog::Catalog = serde_json::from_slice(&bytes).unwrap();
+        let verified = |v: Verdict| matches!(v, Verdict::Verified(c) if c.wasm.is_some());
+        assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
         // the key removed: production leaves the module out, the server starts with the rest
         let nokey = Trust { keys: vec![], allow_unsigned: false };
-        assert!(matches!(trust_check(&mods, None, &nokey)(&p, &part), Verdict::Drop(ref id, _) if id == "module.untrusted"));
-        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &nokey)).unwrap();
-        assert!(model.catalog.modules.iter().all(|m| m.name != "example") && model.not_loaded.iter().any(|n| n.name == "example" && n.error_id == "module.untrusted"));
+        assert!(matches!(trust_check(&mods, None, &nokey, &installed)(&p, &bytes, &part), Verdict::Drop(ref id, _) if id == "module.untrusted"));
+        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &nokey, &installed)).unwrap();
+        assert!(model.catalog.modules.iter().all(|m| m.name != "example") && model.not_loaded.iter().any(|n| n.name == "example" && n.error_id == "module.untrusted" && !n.fetch));
         assert!(model.catalog.modules.iter().any(|m| m.name == "base"));
         // development loads it marked untrusted; the key back, it loads trusted again
         let dev = Trust { keys: vec![], allow_unsigned: true };
-        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &dev)).unwrap();
-        assert!(model.catalog.modules.iter().any(|m| m.name == "example") && model.untrusted == vec!["example".to_string()]);
-        assert_eq!(trust_check(&mods, None, &prod)(&p, &part), Verdict::Load);
+        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &dev, &installed)).unwrap();
+        assert!(model.catalog.modules.iter().any(|m| m.name == "example") && model.untrusted == vec!["example".to_string()] && model.code.is_empty());
+        assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
+        // a kept package that is validly signed but not the one installed (module_install) stays
+        // out: an older or never installed package does not load
+        let other = std::collections::BTreeMap::from([("example".to_string(), "0".repeat(64))]);
+        assert!(matches!(trust_check(&mods, None, &prod, &other)(&p, &bytes, &part), Verdict::Drop(_, ref h) if h.contains("not the one installed")));
+        assert!(matches!(trust_check(&mods, None, &prod, &std::collections::BTreeMap::new())(&p, &bytes, &part), Verdict::Drop(..)));
         // a file changed by hand no longer matches the kept package
         let wasm = std::fs::read(mods.join("example.wasm")).unwrap();
         std::fs::write(mods.join("example.wasm"), b"changed").unwrap();
-        assert!(matches!(trust_check(&mods, None, &prod)(&p, &part), Verdict::Drop(..)));
+        assert!(matches!(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part), Verdict::Drop(..)));
         std::fs::write(mods.join("example.wasm"), &wasm).unwrap();
-        // the image's bundle: same files, trusted without a package; a changed file is not
+        // checked, then the code swapped before it is compiled: the runtime refuses it
+        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &prod, &installed)).unwrap();
+        assert!(model.code.get("example").and_then(|c| c.wasm.clone()).is_some(), "the checked code's checksum is kept");
+        let store = Store::connect(&db, model, 4).await.unwrap();
+        std::fs::write(mods.join("example.wasm"), b"swapped after the check").unwrap();
+        let e = i3cm_server::runtime_with(&store, &mods, &prod).map(|_| ()).unwrap_err();
+        assert!(format!("{e:#}").contains("module.code_changed"), "{e:#}");
+        std::fs::write(mods.join("example.wasm"), &wasm).unwrap();
+        assert!(i3cm_server::runtime_with(&store, &mods, &prod).is_ok(), "the checked code loads");
+        // the image's bundle: the part byte for byte and the same files, trusted without a package;
+        // a changed file is not
         let bundled = work.join("bundled");
         std::fs::create_dir_all(&bundled).unwrap();
         std::fs::copy(mods.join("example.json"), bundled.join("example.json")).unwrap();
@@ -3818,9 +3953,20 @@ fn module_packages_are_checked_at_every_start() {
         let st = Command::new("cp").arg("-r").arg(mods.join("src")).arg(&bundled).status().unwrap();
         assert!(st.success());
         std::fs::remove_file(&kp).unwrap();
-        assert_eq!(trust_check(&mods, Some(&bundled), &nokey)(&p, &part), Verdict::Load);
+        assert!(verified(trust_check(&mods, Some(&bundled), &nokey, &installed)(&p, &bytes, &part)));
+        // the part named like a bundled module but with other bytes is not the bundle
+        let mut changed = bytes.clone();
+        changed.push(b'\n');
+        assert!(matches!(trust_check(&mods, Some(&bundled), &nokey, &installed)(&p, &changed, &part), Verdict::Fetch(ref h) if h == FETCHING));
         std::fs::write(bundled.join("example.wasm"), b"other").unwrap();
-        assert!(matches!(trust_check(&mods, Some(&bundled), &nokey)(&p, &part), Verdict::Drop(_, ref h) if h == FETCHING));
+        assert!(matches!(trust_check(&mods, Some(&bundled), &nokey, &installed)(&p, &bytes, &part), Verdict::Fetch(ref h) if h == FETCHING));
+        // a package without its signature is fetched as well
+        std::fs::copy(&pkg, &kp).unwrap();
+        std::fs::remove_file(&ks).unwrap();
+        assert!(matches!(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part), Verdict::Fetch(_)));
+        std::fs::remove_file(&kp).unwrap();
+        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &prod, &installed)).unwrap();
+        assert!(model.not_loaded.iter().any(|n| n.name == "example" && n.fetch), "marked for fetching, not by its text");
         // update from a version that kept no package: fetched from the registry by name, version
         // and checksum of module_install, then trusted at the next start
         let entry: Value = serde_json::from_slice(&std::fs::read(work.join("dist/example-0.9.0.json")).unwrap()).unwrap();
@@ -3829,7 +3975,9 @@ fn module_packages_are_checked_at_every_start() {
         let per = std::time::Duration::from_secs(2);
         let lines = fetch_missing_packages(&db, &mods, Some(&reg.display().to_string()), &prod, &["example".to_string()], per, per * 3).await;
         assert!(lines[0].contains("restart needed"), "{lines:?}");
-        assert_eq!(trust_check(&mods, None, &prod)(&p, &part), Verdict::Load);
+        assert!(kp.exists() && ks.exists(), "package and signature kept together");
+        assert!(std::fs::read_dir(kp.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".part-")), "no temporary files left");
+        assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
         // a registry without the package, a registry that hangs, no registry: only lines, quickly
         std::fs::remove_file(&kp).unwrap();
         std::fs::write(&reg, json!({"format": 1, "modules": []}).to_string()).unwrap();

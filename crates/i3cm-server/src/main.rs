@@ -315,7 +315,7 @@ async fn main() -> Result<()> {
             // modules left out because their package was not kept yet (installed before 0.11.1):
             // fetched from the registry in the background; the start does not wait
             if let Some(dir) = cli.modules_dir.clone() {
-                let missing: Vec<String> = store.model.not_loaded.iter().filter(|n| n.error_id == "module.untrusted" && n.hint == i3cm_server::install::FETCHING).map(|n| n.name.clone()).collect();
+                let missing: Vec<String> = store.model.not_loaded.iter().filter(|n| n.fetch).map(|n| n.name.clone()).collect();
                 if !missing.is_empty() {
                     let (url, trust, reg) = (db()?, server_trust.clone(), std::env::var("I3CM_REGISTRY").ok());
                     tokio::spawn(async move {

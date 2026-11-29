@@ -98,10 +98,28 @@ server checks each installed module against the trusted keys it has then and aga
 use: a package signed by a key that was removed from `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE`,
 an unsigned package, or files that differ from the kept package (`<module>.json`, `<module>.wasm`)
 keep the module out on a production instance (`module.untrusted`); a development instance loads it,
-listed with `"trusted": false`. Give the key back and restart, and it loads again. The mandatory modules
-of the image need no package: a module whose files are those of the image's bundle
-(`I3CM_BUNDLED_MODULES`) is trusted through the image; once you install another version over it, its
-package counts.
+listed with `"trusted": false`. Give the key back and restart, and it loads again. The kept package
+must also be the one recorded at installation (`module_install`): an older package, or one of a module
+never installed, keeps the module out even when it is validly signed. The mandatory modules of the
+image need no package: a module whose catalog part is byte for byte the bundle's
+(`I3CM_BUNDLED_MODULES`), with the same files, is trusted through the image; once you install another
+version over it, its package counts.
+
+Each module's catalog part is `<module>.json` holding exactly that module; another layout, or a part
+named `base` (which comes only with the kernel), is left out (`module.bad_part`). A module's profiles
+may not be or include a guardian profile, and its carriers may not hold one
+(`profile.guardian_not_allowed`). Rows of an earlier version are made harmless at every start: a
+module profile still marked as guardian loses the mark (logged as `guardian flag removed`), profiles of
+modules not loaded give no rights, and a module's carrier never acts as a guardian.
+
+The checked files are the ones used: the server reads a module's code once, compares it with the
+checksum taken from the kept package (or the bundle) and compiles exactly those bytes; a file changed
+after the check stops the start (`module.code_changed`). Browser files (`ui/…`) are served only for
+loaded modules and, for a checked module, only while they are byte for byte the package's. Keep the
+modules directory writable by the server user only: a process that can write there could still
+replace a file before the server reads it, and the checks above then refuse it rather than run it.
+The hint of `loadError` in `GET /v1/modules` (it names keys and packages) is shown to tenant
+administrators only.
 
 **Module packages after an upgrade from 0.11.0.** Modules installed with 0.11.0 or earlier have no
 kept package. At start the server fetches their packages in the background from the registry
@@ -113,7 +131,12 @@ or when it lacks the package or does not answer, the module stays out with a hin
 again; the service and the other modules run. To avoid the second start, install the modules again
 with the 0.11.1 tools before the upgrade, or put each package and its signature at
 `<modules dir>/.packages/<module>.tar.gz` (`.sig`) before starting 0.11.1. A module placed by hand in
-the modules directory, without an installation, is never fetched.
+the modules directory, without an installation, is never fetched. A package is also fetched when its
+signature is missing; package and signature are written under temporary names and placed together.
+Development instances do not fetch: they load such modules marked untrusted; install them again to
+have them trusted. `I3CM_REGISTRY_TOKEN` is sent only to the registry's own host and to the hosts
+listed in `I3CM_REGISTRY_TOKEN_HOSTS` (comma separated, for example the host serving release assets),
+never to another host a registry entry points to.
 
 The server refuses to start when the catalog names a module with operations whose code is not in
 the modules directory (`module code missing … <module>.wasm`); it never runs such a module without

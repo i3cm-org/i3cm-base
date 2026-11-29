@@ -434,6 +434,23 @@ test("pack puts the translated browser code under ui/<name>/ with SHA256SUMS, ne
   assert.ok(!names.some((n) => n.startsWith("ui/") && n.endsWith(".ts")), "no TypeScript under ui/");
 });
 
+test("refuses detours to a guardian profile: includes, carriers, a second module base", () => {
+  const mk = (moduleTs) => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-guard2-"));
+    fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "i3cm/module.ts"), moduleTs);
+    fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("boss") export class A { x!: string; }\n`);
+    return repo;
+  };
+  const head = `export const module = { name: "boss", requires: ["base"] };\nexport const rooms: string[] = [];\n`;
+  const inc = mk(head + `export const profiles = [{ name: "a", includes: ["boss:b"], rights: [] }, { name: "b", includes: ["base:admin"], rights: [] }];\n`);
+  assert.throws(() => buildCatalog(typesDir, { modules: [inc] }), (e) => e.id === "profile.guardian_not_allowed" && e.params.module === "boss");
+  const carrier = mk(head + `export const profiles = [];\nexport const carriers = [{ name: "agent", profiles: ["base:admin"] }];\n`);
+  assert.throws(() => buildCatalog(typesDir, { modules: [carrier] }), (e) => e.id === "profile.guardian_not_allowed" && e.params.carrier === "boss:agent");
+  const plain = mk(head + `export const profiles = [{ name: "r", includes: [], rights: [] }];\n`);
+  assert.ok(buildCatalog(typesDir, { modules: [plain] }).modules.some((m) => m.name === "boss"));
+});
+
 test("refuses a guardian profile outside the module base, also with mandatory: true", () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-guard-"));
   fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });

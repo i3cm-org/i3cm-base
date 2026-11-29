@@ -412,6 +412,19 @@ pub struct Model {
     pub not_loaded: Vec<NotLoaded>,
     /// Modules loaded although their package is not trusted (development instances only).
     pub untrusted: Vec<String>,
+    /// The checked code of the modules loaded from a trusted package or from the image's bundle:
+    /// what the code and browser files must be when they are read for use (a file changed after
+    /// the check is refused). Modules without an entry were loaded unchecked.
+    pub code: BTreeMap<String, ModuleCode>,
+}
+
+/// The checksums (SHA-256, hex) a module's files had when its package or bundle was checked.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModuleCode {
+    /// `<module>.wasm`, if the module brings code.
+    pub wasm: Option<String>,
+    /// Browser files, by their path below the UI directory (`<module>.html`, `<module>/…`).
+    pub ui: BTreeMap<String, String>,
 }
 
 /// A module that was not loaded, and why.
@@ -420,18 +433,62 @@ pub struct NotLoaded {
     pub name: String,
     pub error_id: String,
     pub hint: String,
+    /// Its kept package or signature is missing: fetched from the registry after the start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fetch: bool,
 }
 
-/// The first profile with `guardian: true` of a module other than `base`: guardian profiles
-/// come only from `base`.
+/// The first way a module other than `base` in `catalog` reaches a guardian profile: a profile
+/// of its own that is a guardian, a profile that includes one (directly or through other
+/// includes), or a carrier holding one. Guardian profiles come only from `base`. Returns the
+/// module and a description. See [`guardian_reached_with`] for a part checked against others.
 pub fn guardian_outside_base(catalog: &Catalog) -> Option<(String, String)> {
-    catalog.modules.iter().filter(|m| m.name != "base").find_map(|m| m.profiles.iter().find(|p| p.guardian).map(|p| (m.name.clone(), p.name.clone())))
+    guardian_reached_with(catalog, &[])
+}
+
+/// Like [`guardian_outside_base`] for the modules of `part`, the profiles it includes or its
+/// carriers hold looked up in `part` and in `others` (the base catalog and the other parts).
+pub fn guardian_reached_with(part: &Catalog, others: &[&Catalog]) -> Option<(String, String)> {
+    let mut profiles: HashMap<&str, &ProfileDef> = HashMap::new();
+    for c in others.iter().copied().chain(std::iter::once(part)) {
+        for m in &c.modules {
+            for p in &m.profiles {
+                profiles.insert(p.name.as_str(), p);
+            }
+        }
+    }
+    fn reaches(name: &str, profiles: &HashMap<&str, &ProfileDef>, seen: &mut HashSet<String>) -> bool {
+        if !seen.insert(name.to_string()) {
+            return false;
+        }
+        match profiles.get(name) {
+            Some(p) => p.guardian || p.includes.iter().any(|i| reaches(i, profiles, seen)),
+            // an unknown profile is refused by the catalog check itself
+            None => false,
+        }
+    }
+    for m in part.modules.iter().filter(|m| m.name != "base") {
+        for p in &m.profiles {
+            if p.guardian {
+                return Some((m.name.clone(), format!("the profile {} is a guardian", p.name)));
+            }
+            if let Some(i) = p.includes.iter().find(|i| reaches(i, &profiles, &mut HashSet::new())) {
+                return Some((m.name.clone(), format!("the profile {} includes {i}, a guardian profile or one including it", p.name)));
+            }
+        }
+        for c in &m.carriers {
+            if let Some(p) = c.profiles.iter().find(|p| reaches(p, &profiles, &mut HashSet::new())) {
+                return Some((m.name.clone(), format!("the carrier {} holds {p}, a guardian profile or one including it", c.name)));
+            }
+        }
+    }
+    None
 }
 
 impl Model {
     pub fn new(catalog: Catalog) -> Result<Model> {
-        if let Some((module, profile)) = guardian_outside_base(&catalog) {
-            return Err(BaseError::invalid("profile.guardian_not_allowed", "only the module base brings guardian profiles").with("module", module).with("profile", profile));
+        if let Some((module, how)) = guardian_outside_base(&catalog) {
+            return Err(BaseError::invalid("profile.guardian_not_allowed", "only the module base brings guardian profiles").with("module", module).with("profile", how));
         }
         let mut types = HashMap::new();
         for (i, t) in catalog.types.iter().enumerate() {
@@ -451,7 +508,7 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), not_loaded: vec![], untrusted: vec![] };
+        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), not_loaded: vec![], untrusted: vec![], code: BTreeMap::new() };
         crate::checker::check(&m)?;
         let mut relevant: HashSet<String> = HashSet::new();
         for p in m.profiles() {

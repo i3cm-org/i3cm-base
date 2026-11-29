@@ -401,7 +401,7 @@ fn base_router(store: Store) -> Router {
 /// A file of the installed modules' UI (`<modules dir>/ui/…`): templates (`<ns>.html`) and browser
 /// code (`<ns>/….js`). Public like the packages they come from; the frame loads them before it has
 /// a token (`import()` sends no Authorization header).
-async fn module_ui_file(Path(path): Path<String>) -> Response {
+async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) -> Response {
     let ok = !path.is_empty()
         && path.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch)));
     let ctype = match path.rsplit('.').next() {
@@ -423,8 +423,54 @@ async fn module_ui_file(Path(path): Path<String>) -> Response {
         return not_found();
     }
     match tokio::fs::read(&file).await {
-        Ok(data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
-        Err(_) => not_found(),
+        Ok(data) if ui_file_allowed(&store.model, &path, &data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
+        _ => not_found(),
+    }
+}
+
+/// Whether a file of the modules' UI (`path` below the UI directory, its bytes as read) may be
+/// served: it belongs to a loaded module (`<module>.html`, `<module>/…`), and a module loaded from
+/// a checked package or bundle serves only its checked files, unchanged.
+fn ui_file_allowed(model: &i3cm_core::Model, path: &str, data: &[u8]) -> bool {
+    let first = path.split('/').next().unwrap_or_default();
+    let module = if path.contains('/') { first } else { first.strip_suffix(".html").unwrap_or("") };
+    if module.is_empty() || !model.catalog.modules.iter().any(|m| m.name == module) {
+        return false;
+    }
+    match model.code.get(module) {
+        None => true,
+        Some(code) => {
+            let ok = code.ui.get(path).is_some_and(|want| *want == hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data)));
+            if !ok {
+                tracing::error!(module = %module, file = %path, "module UI file differs from the checked package; not served");
+            }
+            ok
+        }
+    }
+}
+
+#[cfg(test)]
+mod ui_file_tests {
+    use super::ui_file_allowed;
+    use i3cm_core::catalog::{Catalog, ModuleCode};
+
+    #[test]
+    fn only_files_of_loaded_modules_and_only_checked_ones_are_served() {
+        let base: Catalog = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog.json")).unwrap()).unwrap();
+        let mut cat = base.clone();
+        cat.modules.push(serde_json::from_value(serde_json::json!({"name": "crm", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}})).unwrap());
+        let mut m = i3cm_core::Model::new(cat).unwrap();
+        // unchecked (development, or no check): served while the module is loaded
+        assert!(ui_file_allowed(&m, "crm/a.js", b"x"));
+        assert!(ui_file_allowed(&m, "crm.html", b"x"));
+        assert!(!ui_file_allowed(&m, "gone/a.js", b"x"), "a module not loaded serves nothing");
+        assert!(!ui_file_allowed(&m, "gone.html", b"x"));
+        // checked: only the file with the checked bytes
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"x"));
+        m.code.insert("crm".into(), ModuleCode { wasm: None, ui: [("crm/a.js".to_string(), sha)].into() });
+        assert!(ui_file_allowed(&m, "crm/a.js", b"x"));
+        assert!(!ui_file_allowed(&m, "crm/a.js", b"changed"), "a file changed after the check");
+        assert!(!ui_file_allowed(&m, "crm/b.js", b"x"), "a file the package does not carry");
     }
 }
 
@@ -573,7 +619,12 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
         .collect();
     // installed but not loaded, with the reason: nothing is switched off silently
     let mut list = list;
-    list.extend(m.store.model.not_loaded.iter().map(|n| json!({ "name": n.name, "loaded": false, "active": false, "loadError": { "error_id": n.error_id, "hint": n.hint } })));
+    // the hint tells about keys and packages: for tenant administrators only
+    let admin = r.ctx.subject.guardian;
+    list.extend(m.store.model.not_loaded.iter().map(|n| {
+        let err = if admin { json!({ "error_id": n.error_id, "hint": n.hint }) } else { json!({ "error_id": n.error_id }) };
+        json!({ "name": n.name, "loaded": false, "active": false, "loadError": err })
+    }));
     Ok(Json(json!(list)))
 }
 

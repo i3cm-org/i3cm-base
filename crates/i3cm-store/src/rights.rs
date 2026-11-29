@@ -638,7 +638,13 @@ impl Store {
                 for v in vals {
                     items.push(self.lit_param(Some(o), v, params)?);
                 }
-                let cond = if self.list_attr(o).is_some() { format!("{lhs} && ARRAY[{}]", items.join(", ")) } else { format!("{lhs} IN ({})", items.join(", ")) };
+                // a list contains one of the values: `= ANY` per value takes the element type of
+                // the column (an ARRAY[...] of untyped parameters would be text[])
+                let cond = if self.list_attr(o).is_some() {
+                    format!("({})", items.iter().map(|i| format!("{i} = ANY({lhs})")).collect::<Vec<_>>().join(" OR "))
+                } else {
+                    format!("{lhs} IN ({})", items.join(", "))
+                };
                 match path_attr(o) {
                     Some(a) => self.over_path(&a, &cond)?,
                     None => format!("({cond})"),

@@ -141,22 +141,36 @@ impl Store {
             let cond: Option<String> = r.get::<_, Option<String>>(5).map(|c| i3cm_core::paths::qualify_named(&c, i3cm_core::Model::module_of(&profile)));
             profile_rights.entry(profile.clone()).or_default().push(EffRight { sign, arts, types, room: r.get(4), profile, cond });
         }
+        // profiles of modules installed but not loaded give nothing, not even what they include
+        // (rows of an earlier version stay in the database)
+        let loaded: BTreeSet<&str> = self.model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
+        let not_loaded: BTreeSet<&str> = self.model.not_loaded.iter().map(|n| n.name.as_str()).filter(|n| !loaded.contains(n)).collect();
+        let off = |p: &str| not_loaded.contains(i3cm_core::Model::module_of(p));
         let expand = |profile: &str| -> BTreeSet<String> {
+            if off(profile) {
+                return BTreeSet::new();
+            }
             let mut set: BTreeSet<String> = [profile.to_string()].into();
             loop {
-                let more: Vec<String> = includes.iter().filter(|(r, i)| set.contains(r) && !set.contains(i)).map(|(_, i)| i.clone()).collect();
+                let more: Vec<String> = includes.iter().filter(|(r, i)| set.contains(r) && !off(r) && !set.contains(i)).map(|(_, i)| i.clone()).collect();
                 if more.is_empty() {
                     return set;
                 }
                 set.extend(more);
             }
         };
+        // a module's carrier never acts as a guardian (assignments of an earlier version stay)
+        let module_carriers: BTreeSet<Uuid> =
+            c.query("SELECT account FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &carriers]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         let mut subject = Subject { account, carriers: carriers.clone(), ..Default::default() };
         for r in rows {
             let carrier: Uuid = r.get(0);
             let profile: String = r.get(1);
             for x in expand(&profile) {
-                if guardians.contains(&x) {
+                if off(&x) {
+                    continue;
+                }
+                if guardians.contains(&x) && !module_carriers.contains(&carrier) {
                     subject.guardian = true;
                 }
                 if let Some(rs) = profile_rights.get(&x) {

@@ -117,6 +117,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ("lock.source", "lock objects by ids or by a filter, not both"),
     ("lock.too_many", "release locks you no longer need"),
     ("lock.unknown", "the lock expired or was released; lock the objects again"),
+    ("module.code_changed", "make the modules directory writable only by the server, then restart"),
+    ("module.bad_part", "install the module again; a part is <module>.json holding that module only, and base comes with the kernel"),
     ("module.untrusted", "install the module's package again, signed by a key the server trusts (built-in, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)"),
     ("module.active", "deactivate the module in every tenant first"),
     ("module.bad_art", "ask with read, write, remove, delete or create@ns:Type (write@ns:Type asks for one type)"),

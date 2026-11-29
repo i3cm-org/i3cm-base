@@ -184,7 +184,11 @@ fn ui_files_of_installed_modules_are_served_without_token_and_only_from_the_ui_d
     rt().block_on(async {
         let e = Env::new(false).await;
         let ui = root().join("deploy/modules/ui");
-        let probe = ui.join("zzprobe");
+        // files of a loaded module only (dms); a directory of no loaded module serves nothing
+        let probe = ui.join("dms");
+        let stray = ui.join("zzprobe");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("zzprobe.js"), "x").unwrap();
         std::fs::create_dir_all(&probe).unwrap();
         std::fs::write(probe.join("zzprobe.js"), "export const a = 1;\n").unwrap();
         std::fs::write(probe.join(".hidden.js"), "x").unwrap();
@@ -193,17 +197,20 @@ fn ui_files_of_installed_modules_are_served_without_token_and_only_from_the_ui_d
         std::fs::write(&secret, "secret").unwrap();
         let http = reqwest::Client::new();
         let get = |p: &str| http.get(format!("{}{p}", e.base)).send();
-        let r = get("/v1/ui/modules/zzprobe/zzprobe.js").await.unwrap();
+        let r = get("/v1/ui/modules/dms/zzprobe.js").await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(r.headers()["content-type"], "text/javascript; charset=utf-8");
         assert_eq!(r.headers()["x-content-type-options"], "nosniff");
         assert_eq!(r.text().await.unwrap(), "export const a = 1;\n");
         assert_eq!(get("/v1/ui/modules/dms.html").await.unwrap().status().as_u16(), 200, "templates too");
-        for bad in ["/v1/ui/modules/zzprobe%2F..%2F..%2Fzzsecret.js", "/v1/ui/modules/..%2Fzzsecret.js", "/v1/ui/modules/zzprobe/.hidden.js", "/v1/ui/modules/zzprobe/zzprobe.wasm", "/v1/ui/modules/nope.js"] {
+        for bad in ["/v1/ui/modules/dms%2F..%2F..%2Fzzsecret.js", "/v1/ui/modules/..%2Fzzsecret.js", "/v1/ui/modules/dms/.hidden.js", "/v1/ui/modules/dms/zzprobe.wasm", "/v1/ui/modules/nope.js", "/v1/ui/modules/zzprobe/zzprobe.js"] {
             let r = get(bad).await.unwrap();
             assert_eq!(r.status().as_u16(), 404, "{bad}");
         }
-        std::fs::remove_dir_all(&probe).unwrap();
+        std::fs::remove_file(probe.join("zzprobe.js")).unwrap();
+        std::fs::remove_file(probe.join(".hidden.js")).unwrap();
+        let _ = std::fs::remove_dir(&probe);
+        std::fs::remove_dir_all(&stray).unwrap();
         std::fs::remove_file(&secret).unwrap();
         // /v1/modules names the entry of a module's browser code (none for dms)
         let (code, v) = e.get("/v1/modules").await;

@@ -519,9 +519,9 @@ impl Lower<'_> {
             Expr::Bin(op @ ("+" | "-"), a, b) => match b.as_ref() {
                 Expr::Lit(q) if q.get("quantity").is_some() => {
                     let base = self.operand(t, a)?;
-                    let date_attr = matches!(&base, Operand::Attr(x) if matches!(self.col_of(x), Some(crate::values::Col::Date | crate::values::Col::Ts)));
+                    let date_attr = matches!(&base, Operand::Attr(x) if !self.is_list(x) && matches!(self.col_of(x), Some(crate::values::Col::Date | crate::values::Col::Ts)));
                     if !(date_attr || matches!(base, Operand::Now | Operand::Today | Operand::CreatedAt)) {
-                        return Err(self.bad("path.bad_filter", "a quantity is added to now(), today() or a date attribute (once)"));
+                        return Err(self.bad("path.bad_filter", "a quantity is added to now(), today() or a date attribute that is not a list (once)"));
                     }
                     let n = q["quantity"].as_f64().unwrap_or(0.0);
                     Ok(Operand::Shifted(Box::new(base), op, n, q["unit"].as_str().unwrap_or("day").to_string()))

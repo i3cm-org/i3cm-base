@@ -404,6 +404,31 @@ export function buildCatalog(typesDir, opts = {}) {
         if (!known.has(r))
           throw new CatError("typecat.unknown_module", "module requires a module that is not part of the build", { module: m.name, requires: r });
       });
+  // guardian profiles stay out of reach of other modules: no profile including one (directly or
+  // through other includes), no carrier holding one, no module named base beside the kernel's
+  {
+    const profiles = new Map();
+    for (const m of modules) for (const p of m.profiles) profiles.set(p.name, p);
+    const reaches = (n, seen = new Set()) => {
+      if (seen.has(n)) return false;
+      seen.add(n);
+      const p = profiles.get(n);
+      return !!p && (p.guardian || p.includes.some((i) => reaches(i, seen)));
+    };
+    if (modules.filter((m) => m.name === "base").length > 1)
+      throw new CatError("module.bad_part", "the module base comes only with the kernel", { module: "base" });
+    for (const m of modules) {
+      if (m.name === "base") continue;
+      for (const p of m.profiles)
+        for (const i of p.includes)
+          if (reaches(i))
+            throw new CatError("profile.guardian_not_allowed", "a module's profile may not include a guardian profile (only the module base brings them)", { module: m.name, profile: p.name, includes: i });
+      for (const c of m.carriers)
+        for (const p of c.profiles)
+          if (reaches(p))
+            throw new CatError("profile.guardian_not_allowed", "a module's carrier may not hold a guardian profile (only the module base brings them)", { module: m.name, carrier: c.name, profile: p });
+    }
+  }
   guarded(issues, null, () => checkNames(types, references, moduleOf));
   types.sort((a, b) => a.name.localeCompare(b.name));
   references.sort((a, b) => a.name.localeCompare(b.name));

@@ -119,11 +119,11 @@ writes go in immediately, any error or trap aborts the whole order; every order 
 | Function | What it does |
 |---|---|
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
-| `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals` |
+| `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
 | `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id}` |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
-| `impersonate(carrier)` | a handle acting as a carrier of this module, for operations marked for it |
+| `impersonate(carrier)` | a handle acting as a carrier of this module (`system` or `<ns>:system`), for operations marked for it; a hook's handler is such an operation: a hook may impersonate when the operation its `op` names lists the carrier, also when the hook runs inside another operation |
 | `rooms()` | the rooms of this module in the tenant as `{name: id}` |
 | `content(id)` | the bytes of an object's content (read right needed) |
 | `text(id, text-type)` | a text of an object |
@@ -218,7 +218,9 @@ export const filters: Record<string, FilterDef> = {
   `before`). Detaching a type (`detach`) runs the `delete` hooks of that type only (`op` is
   `{"op": "detach", "id", "type"}`); the object stays, so hooks of its other types do not run.
   Moving an object (`move`) runs no hook: it sets no values, and the rights `remove` and `place`
-  decide it. Links have their own events (below). Content and text hooks run on every way of writing: orders,
+  decide it. Limit: the hooks run for the type named in the operation only. Types attached or
+  detached along with it (imprinted or implied by rules) and the parts deleted with a whole run no
+  hooks of their own; a check that must hold for them belongs on the named type or on the whole. Links have their own events (below). Content and text hooks run on every way of writing: orders,
   `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
   be a text an object of the type can carry (`text.wrong_type`). Hooks of a module not active in a
   tenant do not run there.

@@ -32,7 +32,8 @@ the default. The image sets the variables marked "image".
 | `module install --registry` | `I3CM_REGISTRY` | — | registry (URL or file of `registry.json`) |
 | `module install --trusted` | `I3CM_TRUSTED_KEYS` | — | further trusted ed25519 public keys (hex), comma-separated; added to the built-in key of i3cm-org |
 | — | `I3CM_TRUSTED_KEYS_FILE` | — | file with further trusted keys, one hex key per line, `#` comments |
-| — | `I3CM_REGISTRY_TOKEN` | — | bearer token for private release assets when fetching packages |
+| — | `I3CM_REGISTRY_TOKEN` | — | bearer token for private release assets when fetching packages; sent to the registry's host and to `I3CM_REGISTRY_TOKEN_HOSTS` only |
+| — | `I3CM_REGISTRY_TOKEN_HOSTS` | — | further hosts (comma separated) that receive `I3CM_REGISTRY_TOKEN`, e.g. the host of release assets |
 | — | `I3CM_OPERATOR_TOKEN` | — (surface off) | secret of the operator surface over HTTP, at least 32 characters; a shorter one, or one without a modules directory, stops the start with a message |
 | — | `I3CM_ALLOW_DEVELOPMENT` | off | `true`, `1` or `yes` (any case): development tenants may be created, and module packages without a trusted signature are installed (with a warning); `false`, `0`, `no`, empty or unset: off; any other value stops every command |
 | — | `I3CM_PUBLIC_URL` | unset | address of the web interface (`https://erp.example.org`); invitation links start with it, and the online office signs its calls with it (required with `I3CM_WOPI_DISCOVERY`, in both proof modes: without it the server does not start) |

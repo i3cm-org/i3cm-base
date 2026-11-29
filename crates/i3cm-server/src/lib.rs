@@ -104,7 +104,8 @@ pub async fn connect_with(url: &str, catalog: &Path, modules_dir: Option<&Path>,
 /// `base`, packages signed by a key trusted now or files of the image's bundle, see
 /// [`install::trust_check`]); parts that may not load stay out instead of stopping the start.
 pub async fn connect_serving(url: &str, catalog: &Path, modules_dir: &Path, bundled: Option<&Path>, trust: &install::Trust, pool: usize) -> Result<Store> {
-    let check = install::trust_check(modules_dir, bundled, trust);
+    let installed = install::installed_packages(url).await;
+    let check = install::trust_check(modules_dir, bundled, trust, &installed);
     let model = install::load_model_checked(catalog, Some(modules_dir), &check)?;
     Store::connect(url, model, pool).await.map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
 }

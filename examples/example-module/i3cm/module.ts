@@ -43,6 +43,9 @@ export const operations: OperationDef[] = [
   { name: "onNoteDelete" },
   { name: "onDocDelete" },
   { name: "rawQuery" },
+  /** A hook handler writing as the module's carrier, and an operation that triggers it. */
+  { name: "stampHook", impersonates: ["system"] },
+  { name: "stampMe" },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {
@@ -51,6 +54,8 @@ export const filters: Record<string, FilterDef> = {
   open: { type: "example:Note", where: "status = 'open'" },
   /** With time: no events, but drones poll it (`POST /v1/locks {"filter": "@example:late"}`). */
   late: { type: "example:Note", where: "due < now() and status != 'done'" },
+  /** Notes to be stamped by the module's carrier (hook `stampHook`). */
+  stampMe: { type: "example:Note", where: "title = 'stamp me'" },
 };
 export const hooks: HookDef[] = [
   { type: "example:Note", on: "create", phase: "before", op: "checkNote" },
@@ -68,5 +73,7 @@ export const hooks: HookDef[] = [
   /** Detaching a type runs the delete hooks of that type only. */
   { type: "example:Note", on: "delete", phase: "before", op: "onNoteDelete" },
   { type: "example:Doc", on: "delete", phase: "before", op: "onDocDelete" },
+  /** A hook handler may impersonate a carrier its operation lists. */
+  { filter: "@stampMe", on: "enter", op: "stampHook" },
 ];
 export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];
