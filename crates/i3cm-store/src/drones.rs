@@ -37,13 +37,13 @@ pub const QUEUE_CACHE_SECS: u64 = 30;
 
 /// Words that mark a credential in the free settings of a drone; such keys are refused:
 /// credentials stay in the environment of the drone. A key is split into words (at separators
-/// and lower-to-upper case changes); it is refused when one word, or two neighbouring words
-/// joined (`api_key`, `Pass-Word`), equals one of these (whole words only: `tokenizer` and
-/// `cookies_allowed` pass, `accessToken`, `smtp_password` and `imapPin` do not).
-const SECRET_WORDS: &[&str] = &[
-    "password", "passwords", "passwort", "passwd", "passphrase", "pwd", "pass", "secret", "secrets", "token", "tokens", "apikey", "credential", "credentials",
-    "privatekey", "authorization", "bearer", "cookie", "pin",
-];
+/// and lower-to-upper case changes, trailing digits dropped). Strong words count anywhere in a
+/// word (`dbpassword`, `clientapikey`); `secret` and `token` at the end of a word (`jwtsecret`,
+/// `accessToken`, not `secretary`, `tokenizer`); the short words only as a whole word; two
+/// neighbouring words also count joined (`api_key`, `Pass-Word`).
+const STRONG_WORDS: &[&str] = &["password", "passwort", "passwd", "passphrase", "credential", "apikey", "privatekey", "authorization", "bearer"];
+const END_WORDS: &[&str] = &["secret", "secrets", "token", "tokens"];
+const WHOLE_WORDS: &[&str] = &["pass", "pwd", "pin", "cookie"];
 
 /// The words of a key: split at anything but letters and digits and where a lower-case letter
 /// or digit is followed by an upper-case one, in lower case.
@@ -71,10 +71,13 @@ fn key_words(k: &str) -> Vec<String> {
     words
 }
 
-/// Whether a key names a credential: one of its words, or two neighbours joined, is a secret word.
+/// Whether a key names a credential (see the word lists above).
 fn secret_key(k: &str) -> bool {
+    let hit = |x: &str| {
+        let x = x.trim_end_matches(|c: char| c.is_ascii_digit());
+        STRONG_WORDS.iter().any(|w| x.contains(w)) || END_WORDS.iter().any(|w| x.ends_with(w)) || WHOLE_WORDS.contains(&x)
+    };
     let w = key_words(k);
-    let hit = |x: &str| SECRET_WORDS.contains(&x);
     w.iter().any(|x| hit(x)) || w.windows(2).any(|p| hit(&format!("{}{}", p[0], p[1])))
 }
 
@@ -1279,7 +1282,7 @@ mod secret_tests {
 
     #[test]
     fn credential_keys_are_found_as_whole_words() {
-        for k in ["password", "Pass-Word", "smtp_password", "accessToken", "api_key", "apiKey", "imapPin", "PRIVATE_KEY", "credentials", "Authorization", "cookie", "pwd"] {
+        for k in ["password", "Pass-Word", "smtp_password", "accessToken", "api_key", "apiKey", "imapPin", "PRIVATE_KEY", "credentials", "Authorization", "cookie", "pwd", "dbpassword", "clientsecret", "jwtsecret", "password1", "auth_tokens"] {
             assert!(secret_key(k), "{k}");
         }
         for k in ["tokenizer", "cookies_allowed", "spinner", "passive", "compass", "pinned", "batch", "secretary_name"] {

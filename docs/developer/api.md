@@ -237,11 +237,12 @@ works on (`ns:name`, see `GET /v1/filters`); free settings go into the text `bas
 object written as a text: `{"op": "text", "id": "<drone>", "textType": "base:settings", "content":
 "{\"batch\": 10}"}` (an `update` names values by type and does not take `values`). Credentials never
 go there: a key that names one is refused. A key is split into words (at separators and where a
-lower-case letter is followed by an upper-case one); one word, or two neighbours joined, that is
-`password`, `passwort`, `passwd`, `pass`, `passphrase`, `pwd`, `pin`, `secret`, `token`, `apikey`,
-`credential`, `privatekey`, `authorization`, `bearer` or `cookie` (or their plural) marks it, at any
-depth: `smtp_password`, `Pass-Word`, `accessToken` and `api_key` are refused, `tokenizer` and
-`cookies_allowed` pass. A value that carries one (a URL with user and password, a value starting
+lower-case letter is followed by an upper-case one; trailing digits dropped). `password`,
+`passwort`, `passwd`, `passphrase`, `credential`, `apikey`, `privatekey`, `authorization` and
+`bearer` count anywhere in a word, `secret` and `token` at its end, `pass`, `pwd`, `pin` and
+`cookie` only as a whole word; two neighbouring words also count joined. So `smtp_password`,
+`dbpassword`, `Pass-Word`, `accessToken`, `jwtsecret` and `api_key` are refused, `tokenizer`,
+`secretary` and `cookies_allowed` pass. A value that carries one (a URL with user and password, a value starting
 with `Bearer ` or `Basic `, a private key block) is refused with `droneconfig.secret` (`key` names
 where), anything but a JSON object with `droneconfig.bad_settings`. Credentials stay in the
 environment of the drone. A drone reads its own entry (configuration, state, errors, queue) with
