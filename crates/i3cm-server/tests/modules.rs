@@ -3159,7 +3159,15 @@ fn filter_events_long_run_with_gone_loses_nothing() {
                     }
                     let resume = last_id.unwrap();
                     let resp = e.http.get(format!("{}/v1/filters/example:open/events", e.base)).bearer_auth(&e.token).header("Accept", "text/event-stream").header("Last-Event-ID", resume.to_string()).send().await.unwrap();
-                    assert_eq!(resp.status().as_u16(), 200);
+                    // a resume behind a prune is refused before the stream starts: set up again
+                    if resp.status().as_u16() != 200 {
+                        let code = resp.status().as_u16();
+                        let v: Value = resp.json().await.unwrap_or_default();
+                        assert!(code == 400 && v["error_id"] == "events.gone", "stream refused: {code} {v}");
+                        me.gones += 1;
+                        last_id = None;
+                        continue;
+                    }
                     let mut body = resp.bytes_stream();
                     let until = Instant::now() + Duration::from_millis(3000 + (rand_u128() % 4000) as u64);
                     let (mut buf, mut id, mut kind, mut data) = (String::new(), None::<i64>, String::new(), String::new());
