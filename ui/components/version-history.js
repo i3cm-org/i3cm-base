@@ -2,6 +2,7 @@ import { el } from "../lib/dom.js";
 import { versionList, diffStates, changeCount, showValue } from "../lib/versions.js";
 
 const T0 = (s) => s;
+let instances = 0;
 const T_VALUE = new Set(["own", "implied"]);
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
 const errLine = (e) => el("div", { class: "error" }, e?.message ?? String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
@@ -25,34 +26,50 @@ export class BaseVersionHistory extends HTMLElement {
   #a = null; #b = null;
   #onlyChanges = true;
   #states = new Map();
+  #seq = 0;               // a newer load, open or compare makes older answers void
+  #uid = ++instances;     // radio groups per instance
+  #current = null;        // _version of the current state
 
-  set objectId(id) { this.#id = id; this.#versions = null; this.#view = null; this.#a = this.#b = null; this.#states.clear(); this.load(); }
+  set objectId(id) { this.#id = id; this.#versions = null; this.#view = null; this.#a = this.#b = null; this.#current = null; this.#states.clear(); this.load(); }
   get objectId() { return this.#id; }
   get view() { return this.#view; }
 
   async load() {
-    const id = this.#id;
+    const seq = ++this.#seq, id = this.#id;
     this.#error = null; this.render();
     try {
-      const list = await (await this.api(`/v1/objects/${encodeURIComponent(id)}/versions`)).json();
-      if (id !== this.#id) return;
-      this.#versions = versionList(list);
+      const [list, cur] = await Promise.all([
+        this.api(`/v1/objects/${encodeURIComponent(id)}/versions`).then((r) => r.json()),
+        this.api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()),
+      ]);
+      const vs = versionList(list);
+      // the list names versions in which the object's own data changed; a newer version of the
+      // object (e.g. a changed reference) is shown on top as the current state
+      if (cur?._version != null && !vs.some((v) => v.version === cur._version))
+        vs.unshift({ version: cur._version, at: null, account: null, previous: vs[0]?.version ?? null, unlisted: true });
+      await this.#loadNames(vs.slice(0, this.pageSize));
+      if (seq !== this.#seq) return;
+      this.#current = cur?._version ?? null;
+      this.#versions = vs;
       this.#shown = this.pageSize;
-      await this.#loadNames(this.#versions.slice(0, this.#shown));
-      // by default: the newest change against the one before it
-      if (this.#versions.length > 1) { this.#a = this.#versions[1].version; this.#b = this.#versions[0].version; }
-      else if (this.#versions.length) this.#b = this.#versions[0].version;
-    } catch (e) { this.#error = e; this.#versions ??= []; }
+      // marked in advance: the newest version (B) and the one before it (A); compared on request
+      if (vs.length > 1) { this.#a = vs[1].version; this.#b = vs[0].version; }
+      else if (vs.length) this.#b = vs[0].version;
+    } catch (e) { if (seq !== this.#seq) return; this.#error = e; this.#versions ??= []; }
     this.render();
   }
 
   async #loadNames(vs) {
     const ids = [...new Set(vs.map((v) => v.account).filter((a) => a && !this.#names.has(a)))];
-    if (!ids.length) return;
-    try {
-      const r = await (await this.api("/v1/objects/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: ids.slice(0, 200) }) })).json();
-      for (const o of r.objects ?? []) this.#names.set(o.id, o.types?.[0]?.displayName || o.id);
-    } catch { /* names are a courtesy: ids stay */ }
+    // at most 200 ids per request; accounts that cannot be read keep their id (and are not asked again)
+    for (let i = 0; i < ids.length; i += 200) {
+      const chunk = ids.slice(i, i + 200);
+      try {
+        const r = await (await this.api("/v1/objects/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: chunk }) })).json();
+        for (const o of r.objects ?? []) this.#names.set(o.id, o.types?.[0]?.displayName || o.id);
+      } catch { /* names are a courtesy */ }
+      for (const a of chunk) if (!this.#names.has(a)) this.#names.set(a, a);
+    }
   }
 
   async #state(v) {
@@ -62,8 +79,10 @@ export class BaseVersionHistory extends HTMLElement {
 
   /** Show the object as it was at version `v`. */
   async open(v) {
+    const seq = ++this.#seq;
     this.#error = null;
-    try { this.#view = { version: v, state: await this.#state(v) }; } catch (e) { this.#error = e; }
+    try { const state = await this.#state(v); if (seq !== this.#seq) return null; this.#view = { version: v, state }; }
+    catch (e) { if (seq !== this.#seq) return null; this.#error = e; }
     this.render();
     return this.#view;
   }
@@ -75,11 +94,13 @@ export class BaseVersionHistory extends HTMLElement {
   async compare(a = this.#a, b = this.#b) {
     if (a == null || b == null) return null;
     const [x, y] = a <= b ? [a, b] : [b, a];
+    const seq = ++this.#seq;
     this.#a = x; this.#b = y; this.#error = null;
     try {
       const [sa, sb] = await Promise.all([this.#state(x), this.#state(y)]);
+      if (seq !== this.#seq) return null;
       this.#view = { a: x, b: y, diff: diffStates(sa, sb) };
-    } catch (e) { this.#error = e; }
+    } catch (e) { if (seq !== this.#seq) return null; this.#error = e; }
     this.render();
     return this.#view;
   }
@@ -87,16 +108,24 @@ export class BaseVersionHistory extends HTMLElement {
   async more() { this.#shown += this.pageSize; await this.#loadNames(this.#versions.slice(0, this.#shown)); this.render(); }
 
   render() {
+    const active = globalThis.document?.activeElement;
+    const focus = active && this.contains?.(active) ? active.getAttribute?.("data-focus") : null;
+    this.#render();
+    if (focus) this.querySelector?.(`[data-focus="${CSS.escape(focus)}"]`)?.focus();
+  }
+
+  #render() {
     const t = this.t;
     if (this.#versions == null) return this.replaceChildren(this.#error ? errLine(this.#error) : el("fluent-spinner", { size: "tiny" }));
     const vs = this.#versions;
-    const when = (s) => (s ? new Date(s).toLocaleString(this.lang || undefined) : "");
+    const when = (s) => { if (!s) return ""; try { return new Date(s).toLocaleString(this.lang || undefined); } catch { return new Date(s).toLocaleString(); } };
     const who = (a) => (a ? this.#names.get(a) ?? a : "—");
-    const radio = (side, v) => el("input", { type: "radio", name: `vh-${side}`, "aria-label": `${side.toUpperCase()} ${v.version}`, checked: (side === "a" ? this.#a : this.#b) === v.version, onchange: () => this.mark(side, v.version) });
+    const radio = (side, v) => el("input", { type: "radio", name: `vh-${this.#uid}-${side}`, "data-focus": `${side}-${v.version}`, "aria-label": fill(t(side === "a" ? "Side A, version {v}" : "Side B, version {v}"), { v: v.version }), checked: (side === "a" ? this.#a : this.#b) === v.version, onchange: () => this.mark(side, v.version) });
     const list = el("table", { class: "vh-list" },
       el("thead", {}, el("tr", {}, ...[t("Version"), t("Time"), t("Account"), "A", "B", ""].map((h) => el("th", {}, h)))),
       el("tbody", {}, vs.slice(0, this.#shown).map((v, i) => el("tr", { "data-version": v.version, class: this.#view?.version === v.version ? "vh-open" : "" },
-        el("td", {}, String(v.version), i === 0 ? ` (${t("current")})` : ""), el("td", {}, when(v.at)), el("td", {}, who(v.account)),
+        el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : "", v.unlisted ? el("div", { class: "gv-info" }, t("references or other links changed")) : null),
+        el("td", {}, when(v.at)), el("td", {}, v.unlisted ? "" : who(v.account)),
         el("td", {}, radio("a", v)), el("td", {}, radio("b", v)),
         el("td", {}, el("fluent-button", { size: "small", onclick: () => this.open(v.version) }, t("Show")), " ",
           v.previous != null ? el("fluent-button", { size: "small", onclick: () => this.compare(v.previous, v.version) }, t("Changes")) : null)))));
@@ -104,7 +133,7 @@ export class BaseVersionHistory extends HTMLElement {
       vs.length ? el("div", { class: "vh-bar" },
         el("span", { class: "gv-info" }, fill(t("{n} versions"), { n: vs.length })),
         el("fluent-button", { size: "small", appearance: "primary", disabled: this.#a == null || this.#b == null || this.#a === this.#b, onclick: () => this.compare() }, t("Compare A with B")),
-        el("label", {}, el("input", { type: "checkbox", checked: this.#onlyChanges, onchange: (ev) => { this.#onlyChanges = !!ev.target.checked; this.render(); } }), " ", t("only changes"))) : el("p", { class: "empty" }, t("No versions.")),
+        el("label", {}, el("input", { type: "checkbox", "data-focus": "only", checked: this.#onlyChanges, onchange: (ev) => { this.#onlyChanges = !!ev.target.checked; this.render(); } }), " ", t("only changes"))) : this.#error ? null : el("p", { class: "empty" }, t("No versions.")),
       this.#error ? errLine(this.#error) : null,
       vs.length ? list : null,
       vs.length > this.#shown ? el("fluent-button", { size: "small", onclick: () => this.more() }, t("Load more")) : null,
@@ -112,11 +141,16 @@ export class BaseVersionHistory extends HTMLElement {
   }
 
   /** A value as shown: the kind of a type row ("own", "implied") in the frame's language. */
-  #value(row, v) { return row.group === "type" && T_VALUE.has(v) ? this.t(v) : showValue(v); }
+  #value(row, v) {
+    if (row.group === "type" && T_VALUE.has(v)) return this.t(v);
+    if (typeof v === "boolean") return this.t(v ? "yes" : "no");
+    return showValue(v);
+  }
 
   #renderState() {
     const t = this.t, { version, state } = this.#view;
-    const rs = diffStates(null, state).filter((r) => r.group !== "system" || r.after != null);
+    // system rows only where they say something: no empty text list, "deleted" only when deleted
+    const rs = diffStates(null, state).filter((r) => r.group !== "system" || (r.after != null && r.after !== false && !(Array.isArray(r.after) && !r.after.length)));
     return el("section", { class: "panel vh-state", "data-at": version },
       el("h3", {}, fill(t("State at version {v}"), { v: version }), state.deleted ? ` — ${t("deleted")}` : ""),
       el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, t("Type")), el("th", {}, t("Attribute")), el("th", {}, t("Value")))),

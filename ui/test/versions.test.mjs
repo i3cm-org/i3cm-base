@@ -58,6 +58,7 @@ function history(extra = {}) {
     "POST /v1/objects/batch": { body: { objects: [{ id: "acc", types: [{ displayName: "Admin" }] }], missing: [] } },
     "GET /v1/objects/o1?at=18": { body: v18 },
     "GET /v1/objects/o1?at=21": { body: v21 },
+    "GET /v1/objects/o1": { body: v21 },
     ...extra,
   });
   document.connect(h);
@@ -88,4 +89,27 @@ test("an old state opens as it was; an error answer is shown with its hint", asy
   assert.ok(h.textContent.includes("ACME"));
   await h.open(21);
   assert.ok(h.textContent.includes("ask for read"));
+});
+
+test("a newer current version than the list knows is shown on top; a stale answer does not overwrite", async () => {
+  const h = history({ "GET /v1/objects/o1": { body: { ...v21, _version: 30 } }, "GET /v1/objects/o1?at=30": { body: { ...v21, _version: 30 } } });
+  await settle(); await settle();
+  assert.ok(h.textContent.includes("30 (current)"));
+  assert.ok(h.textContent.includes("references or other links changed"));
+  assert.ok(!h.textContent.includes("21 (current)"));
+  // a slow open of another object's version must not replace the newer view
+  let release;
+  h.api = fakeApi({ "GET /v1/objects/o1?at=18": () => new Promise((r) => (release = () => r({ body: v18 }))), "GET /v1/objects/o1?at=21": { body: v21 } });
+  const slow = h.open(18);
+  await h.open(21);
+  release();
+  assert.equal(await slow, null);
+  assert.equal(h.view.version, 21);
+});
+
+test("an error while loading is not shown as an empty history", async () => {
+  const h = history({ "GET /v1/objects/o1/versions": { status: 404, body: { error_id: "rights.denied", description: "not allowed or not found" } } });
+  await settle(); await settle();
+  assert.ok(h.textContent.includes("not allowed or not found"));
+  assert.ok(!h.textContent.includes("No versions."));
 });
