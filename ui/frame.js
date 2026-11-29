@@ -42,7 +42,7 @@ const UI_DE = {
   "Compare A with B": "A mit B vergleichen", "only changes": "nur Änderungen", "No versions.": "Keine Versionen.", "State at version {v}": "Stand zu Version {v}",
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
   "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
-  "references or other links changed": "Referenzen oder andere Verknüpfungen geändert", "No differences.": "Keine Unterschiede.",
+  "changes the list does not name": "Änderungen, die die Liste nicht nennt", "No differences.": "Keine Unterschiede.",
   "Name": "Name", "Signed in": "Angemeldet", "Last used": "Zuletzt genutzt", "Expires": "Läuft ab", "Revoke": "Widerrufen",
   "Add a device": "Gerät hinzufügen", "Open the link once on the other device. It is valid for 72 hours.": "Öffne den Link einmal auf dem anderen Gerät. Er gilt 72 Stunden.",
   "Create a sign-in link": "Anmeldelink erstellen", "Open invitations": "Offene Einladungen", "until": "bis", "device": "Gerät",

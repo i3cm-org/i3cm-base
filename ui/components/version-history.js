@@ -105,7 +105,13 @@ export class BaseVersionHistory extends HTMLElement {
     return this.#view;
   }
 
-  async more() { this.#shown += this.pageSize; await this.#loadNames(this.#versions.slice(0, this.#shown)); this.render(); }
+  async more() {
+    const seq = this.#seq, id = this.#id;
+    this.#shown += this.pageSize;
+    await this.#loadNames(this.#versions.slice(0, this.#shown));
+    if (seq !== this.#seq || id !== this.#id) return;
+    this.render();
+  }
 
   render() {
     const active = globalThis.document?.activeElement;
@@ -122,23 +128,26 @@ export class BaseVersionHistory extends HTMLElement {
     const who = (a) => (a ? this.#names.get(a) ?? a : "—");
     const radio = (side, v) => el("input", { type: "radio", name: `vh-${this.#uid}-${side}`, "data-focus": `${side}-${v.version}`, "aria-label": fill(t(side === "a" ? "Side A, version {v}" : "Side B, version {v}"), { v: v.version }), checked: (side === "a" ? this.#a : this.#b) === v.version, onchange: () => this.mark(side, v.version) });
     const list = el("table", { class: "vh-list" },
-      el("thead", {}, el("tr", {}, ...[t("Version"), t("Time"), t("Account"), "A", "B", ""].map((h) => el("th", {}, h)))),
+      el("thead", {}, el("tr", {}, ...[t("Version"), t("Time"), t("Account"), "A", "B", t("Action")].map((h) => el("th", { scope: "col" }, h)))),
       el("tbody", {}, vs.slice(0, this.#shown).map((v, i) => el("tr", { "data-version": v.version, class: this.#view?.version === v.version ? "vh-open" : "" },
-        el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : "", v.unlisted ? el("div", { class: "gv-info" }, t("references or other links changed")) : null),
+        el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : "", v.unlisted ? el("div", { class: "gv-info" }, t("changes the list does not name")) : null),
         el("td", {}, when(v.at)), el("td", {}, v.unlisted ? "" : who(v.account)),
         el("td", {}, radio("a", v)), el("td", {}, radio("b", v)),
-        el("td", {}, el("fluent-button", { size: "small", onclick: () => this.open(v.version) }, t("Show")), " ",
-          v.previous != null ? el("fluent-button", { size: "small", onclick: () => this.compare(v.previous, v.version) }, t("Changes")) : null)))));
+        el("td", {}, el("fluent-button", { size: "small", "data-focus": `show-${v.version}`, onclick: () => this.#reveal(this.open(v.version)) }, t("Show")), " ",
+          v.previous != null ? el("fluent-button", { size: "small", "data-focus": `changes-${v.version}`, onclick: () => this.#reveal(this.compare(v.previous, v.version)) }, t("Changes")) : null)))));
     this.replaceChildren(el("div", { class: "vh" },
       vs.length ? el("div", { class: "vh-bar" },
         el("span", { class: "gv-info" }, fill(t("{n} versions"), { n: vs.length })),
-        el("fluent-button", { size: "small", appearance: "primary", disabled: this.#a == null || this.#b == null || this.#a === this.#b, onclick: () => this.compare() }, t("Compare A with B")),
+        el("fluent-button", { size: "small", appearance: "primary", "data-focus": "compare", disabled: this.#a == null || this.#b == null || this.#a === this.#b, onclick: () => this.#reveal(this.compare()) }, t("Compare A with B")),
         el("label", {}, el("input", { type: "checkbox", "data-focus": "only", checked: this.#onlyChanges, onchange: (ev) => { this.#onlyChanges = !!ev.target.checked; this.render(); } }), " ", t("only changes"))) : this.#error ? null : el("p", { class: "empty" }, t("No versions.")),
       this.#error ? errLine(this.#error) : null,
       vs.length ? list : null,
-      vs.length > this.#shown ? el("fluent-button", { size: "small", onclick: () => this.more() }, t("Load more")) : null,
+      vs.length > this.#shown ? el("fluent-button", { size: "small", "data-focus": "more", onclick: () => this.more() }, t("Load more")) : null,
       this.#view ? (this.#view.diff ? this.#renderDiff() : this.#renderState()) : null));
   }
+
+  /** After a click: the focus goes to what was opened, so it is read out. */
+  async #reveal(p) { if (await p) this.querySelector?.(".vh-view")?.focus?.(); }
 
   /** A value as shown: the kind of a type row ("own", "implied") in the frame's language. */
   #value(row, v) {
@@ -151,9 +160,9 @@ export class BaseVersionHistory extends HTMLElement {
     const t = this.t, { version, state } = this.#view;
     // system rows only where they say something: no empty text list, "deleted" only when deleted
     const rs = diffStates(null, state).filter((r) => r.group !== "system" || (r.after != null && r.after !== false && !(Array.isArray(r.after) && !r.after.length)));
-    return el("section", { class: "panel vh-state", "data-at": version },
+    return el("section", { class: "panel vh-state vh-view", tabindex: "-1", "data-at": version },
       el("h3", {}, fill(t("State at version {v}"), { v: version }), state.deleted ? ` — ${t("deleted")}` : ""),
-      el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, t("Type")), el("th", {}, t("Attribute")), el("th", {}, t("Value")))),
+      el("table", {}, el("thead", {}, el("tr", {}, el("th", { scope: "col" }, t("Type")), el("th", { scope: "col" }, t("Attribute")), el("th", { scope: "col" }, t("Value")))),
         el("tbody", {}, rs.map((r) => el("tr", {}, el("td", {}, r.group === "system" ? "" : r.type ?? ""), el("td", {}, r.group === "type" ? t("type") : r.label), el("td", {}, this.#value(r, r.after)))))));
   }
 
@@ -162,10 +171,10 @@ export class BaseVersionHistory extends HTMLElement {
     const c = changeCount(diff);
     const shown = this.#onlyChanges ? diff.filter((d) => d.kind !== "same") : diff;
     const mark = { added: "+", removed: "−", changed: "~", same: "" };
-    return el("section", { class: "panel vh-diff", "data-a": a, "data-b": b },
+    return el("section", { class: "panel vh-diff vh-view", tabindex: "-1", "data-a": a, "data-b": b },
       el("h3", {}, fill(t("Version {a} → {b}"), { a, b })),
       el("p", { class: "gv-info" }, fill(t("{added} added, {removed} removed, {changed} changed"), c)),
-      shown.length ? el("table", {}, el("thead", {}, el("tr", {}, ...["", t("Type"), t("Attribute"), fill(t("Version {v}"), { v: a }), fill(t("Version {v}"), { v: b })].map((h) => el("th", {}, h)))),
+      shown.length ? el("table", {}, el("thead", {}, el("tr", {}, ...["", t("Type"), t("Attribute"), fill(t("Version {v}"), { v: a }), fill(t("Version {v}"), { v: b })].map((h) => el("th", { scope: "col" }, h)))),
         el("tbody", {}, shown.map((d) => el("tr", { class: `vh-${d.kind}`, "data-kind": d.kind, "data-key": d.key },
           el("td", { class: "vh-mark", "aria-label": t(d.kind) }, mark[d.kind]), el("td", {}, d.group === "system" ? "" : d.type ?? ""),
           el("td", {}, d.group === "type" ? t("type") : d.label), el("td", { class: "vh-before" }, this.#value(d, d.before)), el("td", { class: "vh-after" }, this.#value(d, d.after))))))

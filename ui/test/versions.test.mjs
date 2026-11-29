@@ -95,7 +95,7 @@ test("a newer current version than the list knows is shown on top; a stale answe
   const h = history({ "GET /v1/objects/o1": { body: { ...v21, _version: 30 } }, "GET /v1/objects/o1?at=30": { body: { ...v21, _version: 30 } } });
   await settle(); await settle();
   assert.ok(h.textContent.includes("30 (current)"));
-  assert.ok(h.textContent.includes("references or other links changed"));
+  assert.ok(h.textContent.includes("changes the list does not name"));
   assert.ok(!h.textContent.includes("21 (current)"));
   // a slow open of another object's version must not replace the newer view
   let release;
