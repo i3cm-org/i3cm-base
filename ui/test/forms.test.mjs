@@ -276,3 +276,37 @@ test("a new edit while a save is under way frees the form again", async () => {
   await f.check();
   assert.equal(f.api.calls.filter((c) => c.path === "/v1/orders").length, 2, "the second order is sent: the form is not stuck");
 });
+
+test("after a conflict the text format follows theirs unless my text stays; an unreadable input stops the merge", async () => {
+  const def = { type: { name: "a:A", attributes: [
+    { name: "body", required: false, list: false, vt: { kind: "text", formats: ["MD", "HTML"] } },
+    { name: "n", required: false, list: false, vt: { kind: "int" } },
+    { name: "title", required: false, list: false, vt: { kind: "string" } },
+  ] }, references: [] };
+  const mk = (v, body, title) => ({ id: "o", _version: v, room: "r", types: [{ type: "a:A" }], parts: [{ type: "a:A", attributes: { body, title } }] });
+  const theirs = mk(5, { format: "HTML", content: "<b>theirs</b>" }, "T");
+  const base = { "GET /v1/objects/o": { body: mk(4, { format: "MD", content: "mine" }, "T") }, "GET /v1/types/a%3AA": { body: def }, "GET /v1/objects/o/locks": { body: { locks: [] } },
+    "POST /v1/orders": { status: 409, body: { error_id: "version.changed", params: { objects: [{ id: "o", expected: 4, current: 5, object: theirs }] } } } };
+  const f = document.createElement("base-object-form");
+  f.api = fakeApi(base);
+  document.connect(f);
+  await f.edit("o");
+  f.setValue("a:A.title", "Mine");
+  await f.save();
+  assert.equal(f.note.kind, "conflict");
+  f.api = fakeApi({ ...base, "POST /v1/orders": ({ body }) => ({ body: { txn: 6, echo: body } }) });
+  await f.check();
+  const sent = f.api.calls.find((c) => c.path === "/v1/orders").body;
+  assert.deepEqual(sent.ops[0].types, { "a:A": { title: "Mine" } }, "their HTML text is not resent with the old format");
+  // an input that cannot be read stops the merge instead of being overwritten
+  const g = document.createElement("base-object-form");
+  g.api = fakeApi(base);
+  document.connect(g);
+  await g.edit("o");
+  g.setValue("a:A.title", "Mine");
+  await g.save();
+  g.setValue("a:A.n", "x");
+  g.api = fakeApi({ ...base, "POST /v1/orders": { status: 409, body: { error_id: "version.changed", params: { objects: [{ id: "o", expected: 5, current: 6, object: mk(6, { format: "MD", content: "z" }, "Z") }] } } } });
+  await g.save();
+  assert.ok(g.errors.fields["a:A.n"], "the field that cannot be read is marked");
+});
