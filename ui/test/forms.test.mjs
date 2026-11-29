@@ -341,6 +341,7 @@ test("after a check the focus returns to the control that sent it, unless it mov
   const f = form({ "GET /v1/objects/o": { body: obj(7) }, "POST /v1/orders": () => { document.activeElement = moveTo(); return { body: { txn: 8, dry_run: true } }; } });
   f.contains = (e) => all(f).includes(e);
   f.querySelector = (sel) => { const m = /^\[data-focus="(.*)"\]$/.exec(sel); return m ? all(f).find((e) => e.getAttribute("data-focus") === m[1]) ?? null : HTMLElement.prototype.querySelector.call(f, sel); };
+  const hadCss = "CSS" in globalThis;
   globalThis.CSS ??= { escape: (s) => s };
   const prior = HTMLElement.prototype.focus;
   HTMLElement.prototype.focus = function () { document.activeElement = this; };
@@ -361,5 +362,17 @@ test("after a check the focus returns to the control that sent it, unless it mov
     moveTo = () => elsewhere;
     await f.check();
     assert.equal(document.activeElement, elsewhere);
-  } finally { HTMLElement.prototype.focus = prior; delete document.activeElement; delete document.body; }
+    // nor when it went to another field of the same form
+    const field = () => all(f).find((e) => { const k = e.getAttribute("data-focus"); return k && k !== "check" && k !== "save"; });
+    assert.ok(field(), "the form has a field with data-focus");
+    document.activeElement = control();
+    moveTo = () => field();
+    await f.check();
+    assert.equal(document.activeElement.getAttribute("data-focus"), field().getAttribute("data-focus"));
+    // the focus on nothing at all: back to the button
+    document.activeElement = control();
+    moveTo = () => null;
+    await f.check();
+    assert.equal(document.activeElement, control());
+  } finally { HTMLElement.prototype.focus = prior; delete document.activeElement; delete document.body; if (hadCss === false) delete globalThis.CSS; }
 });

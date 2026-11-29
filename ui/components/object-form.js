@@ -249,15 +249,15 @@ export class BaseObjectForm extends HTMLElement {
       if (gen === this.#gen && this.#busy) { this.#busy = false; this.render(); }
       if (gen === this.#gen && Object.keys(this.#errors.fields).length) this.focusFirst();
       // only when the order came from a control of the form (not from a call while the focus was elsewhere),
-      // and only when the focus was not moved elsewhere meanwhile (it is on nothing, the body or the form)
-      else if (gen === this.#gen && this.isConnected && focusKey != null && this.#focusFree()) (this.querySelector?.(`[data-focus="${CSS.escape(focusKey)}"]`) ?? this.querySelector?.('[data-focus="save"]'))?.focus?.();
+      // and only when the focus was not moved meanwhile (it is on nothing, the body or still that control)
+      else if (gen === this.#gen && this.isConnected && focusKey != null && this.#focusFree(focusKey)) (this.querySelector?.(`[data-focus="${CSS.escape(focusKey)}"]`) ?? this.querySelector?.('[data-focus="save"]'))?.focus?.();
     }
   }
 
-  /** The focus is on nothing, on the body or inside the form: giving it back takes it from no one. */
-  #focusFree() {
+  /** The focus is on nothing, on the body or still on the control `key` (render keeps it there): giving it back takes it from no one. */
+  #focusFree(key) {
     const now = globalThis.document?.activeElement;
-    return !now || now === globalThis.document?.body || !!this.contains?.(now);
+    return !now || now === globalThis.document?.body || (!!this.contains?.(now) && now.getAttribute?.("data-focus") === key);
   }
 
   async #sendIn(dry, o, gen, mode, savedId) {
