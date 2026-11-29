@@ -181,7 +181,17 @@ secret is valid for the whole instance and also opens the other operator endpoin
 
 * **What it shows:** `<base-module-console mode="operator">`, which renders only the registry
   part and talks to the operator surface (`GET /v1/operator/registry`,
-  `POST /v1/operator/modules/install`).
+  `POST /v1/operator/modules/install`). The console is not declared in `operator.html`:
+  `operator.js` mounts it after `config.json` is read, with its texts and fetch in place.
+* **No frame, no opener:** code of the frame shares the origin and could script an operator page
+  it embeds or opens. `operator.js` therefore refuses to mount the console when the page runs
+  inside a frame (`window.top !== window`) or was opened by another window (`window.opener`), and
+  shows a note to open the page directly in its own tab. `deploy/ui/nginx.conf` sends
+  `frame-ancestors 'none'` for `/operator.html` (a policy of its own, otherwise like the
+  frame's). The link in the console opens the page in a new tab with `rel="noopener"`, so it has
+  no opener.
+* **What this does not cover:** the page guards against code of the frame scripting it, not
+  against a browser extension or other code that runs in every page of the origin.
 * **`operatorApi`:** `(path, init) => Response`, set by `operator.js`: a fetch to
   `config.apiBase` plus the path with `credentials: "omit"`, no tenant token and only
   `Accept-Language` plus the caller's headers. The page runs under the same content security
@@ -212,7 +222,8 @@ colour and reasons, the entries beyond the rights marked `extra`), `activationPl
 `registryView(registry, installed)` and `compareVersions(a, b)` (SemVer: a release sorts above
 its prerelease, build metadata does not count). `ui/test/modules.test.mjs` tests these and the
 component itself with `fakeApi`; `ui/test/operator-page.test.mjs` checks that `operator.html` has
-no inline script and that `operator.js` imports no module code.
+no inline script, that `operator.js` imports no module code and refuses frames and openers, and
+that `deploy/ui/nginx.conf` has the policy for `/operator.html` with `frame-ancestors 'none'`.
 
 Known limits: the server has no dry run of an activation, so the preview is the client's reading
 of the catalog and not a promise; what counts is the answer of the activation, which is why the
