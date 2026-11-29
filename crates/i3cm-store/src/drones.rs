@@ -397,7 +397,7 @@ impl Store {
     /// looked at (so a cursor moves on past suppressed events). An enter is shown when the caller
     /// may read the object now; a leave when it may read it now or, for an object deleted
     /// since, holds an unconditional read right on its type in its last room.
-    pub async fn filter_events(&self, ctx: &Ctx, filter: &str, after: i64) -> Result<EventPage> {
+    pub async fn filter_events(&self, ctx: &mut Ctx, filter: &str, after: i64) -> Result<EventPage> {
         let c = self.client().await?;
         // also for `after = 0`: a subscriber who started on an empty filter missed what was pruned
         let upto: Option<i64> = c
@@ -422,7 +422,8 @@ impl Store {
         let mut last = after;
         // the cursor moves past every event read here, so a room created after the caller's
         // context was loaded must not hide its events for good: the room tree is read again once
-        let mut ctx = std::borrow::Cow::Borrowed(ctx);
+        // a room the context does not know yet makes the room tree load again; the caller keeps
+        // the fresh tree for the next page
         let mut reloaded = false;
         for r in rows {
             let (seq, id, kind, t, room): (i64, Uuid, String, String, Option<Uuid>) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
@@ -435,10 +436,8 @@ impl Store {
                 };
                 if unknown {
                     reloaded = true;
-                    let mut fresh = ctx.into_owned();
-                    fresh.rooms = self.load_rooms(&**c, fresh.tenant).await?;
-                    ctx = std::borrow::Cow::Owned(fresh);
-                    show = self.readable_on(&**c, &ctx, id).await?;
+                    ctx.rooms = self.load_rooms(&**c, ctx.tenant).await?;
+                    show = self.readable_on(&**c, ctx, id).await?;
                 }
             }
             if !show && kind == "leave" && state_of(&**c, ctx.tenant, id, None).await?.is_none_or(|(_, d)| d.is_some()) {

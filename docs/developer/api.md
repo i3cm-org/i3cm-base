@@ -90,7 +90,8 @@ single-object shortcuts (`PATCH`, `DELETE`, types, `move`, `PUT …/content`, `P
 `precondition.bad_if_match`). If the object changed meanwhile, the
 whole order is refused with 409 `version.changed` (`params.id`, `expected`, `current`, and
 `params.objects`: per changed object `{id, expected, current, object}` with the current state as
-`GET /v1/objects/{id}` shows it; `object` is `null` for an object you cannot read). Like all error
+`GET /v1/objects/{id}` shows it; a caller who may not read one of the changed objects gets 404
+`rights.denied` instead, see *Locks*). Like all error
 params, `params.id`, `expected` and `current` are strings; the entries of `params.objects` carry
 numbers. Decide on that state and repeat with its version. Ids in
 `expectVersions` that are not object ids are refused (`order.bad_expect`). The index file of an

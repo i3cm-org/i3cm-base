@@ -1157,6 +1157,7 @@ async fn refused_requests_are_json_and_types_are_listed() {
     }
     let r = http.delete(format!("{base}/v1/rooms")).bearer_auth(&env.init.token).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 405);
+    assert!(r.headers().get("allow").is_some_and(|a| a.to_str().unwrap().contains("GET")), "405 keeps its Allow header: {:?}", r.headers());
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], json!("request.method_not_allowed"));
     // a body that is not the expected JSON
     let r = http.post(format!("{base}/v1/objects")).bearer_auth(&env.init.token).header("Content-Type", "application/json").body("{\"types\": 3}").send().await.unwrap();
@@ -1167,6 +1168,15 @@ async fn refused_requests_are_json_and_types_are_listed() {
     assert!(person["attributes"].is_object());
     let one: Value = http.get(format!("{base}/v1/types/base:Person")).bearer_auth(&env.init.token).send().await.unwrap().json().await.unwrap();
     assert_eq!(one["type"]["name"], json!("base:Person"));
+    // references only of active modules, ending at types of active modules
+    let listed: std::collections::BTreeSet<&str> = types.as_array().unwrap().iter().filter_map(|t| t["type"].as_str()).collect();
+    let ns = |n: &str| n.split(':').next().unwrap().to_string();
+    let active: std::collections::BTreeSet<String> = listed.iter().map(|t| ns(t)).collect();
+    for r in one["references"].as_array().unwrap() {
+        for end in [r["name"].as_str().unwrap(), r["holder"]["type"].as_str().unwrap(), r["target"]["type"].as_str().unwrap()] {
+            assert!(end == "*" || active.contains(&ns(end)), "reference of an inactive module listed: {r}");
+        }
+    }
     let r = http.get(format!("{base}/v1/types/x:Nothing")).bearer_auth(&env.init.token).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 404);
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], json!("type.unknown"));

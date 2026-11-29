@@ -227,7 +227,7 @@ test("code inside UI template snippets is a warning, not an error", () => {
   fs.writeFileSync(f, fs.readFileSync(f, "utf8") + '\n<template data-page="demo"><button onclick="x()">x</button><script>y()</script></template>\n');
   const issues = checkUi(buildCatalog(typesDir, { modules: [repo] }));
   assert.equal(issues.length, 2);
-  assert.ok(issues.every((i) => i.severity === "warning" && i.error_id === "ui.inline_code" && i.file === "i3cm/ui/demo.html" && i.line > 0));
+  assert.ok(issues.every((i) => i.severity === "warning" && i.error_id === "ui.inline_code" && i.file === f && path.isAbsolute(i.file) && i.line > 0), "absolute path, as the studio reads it");
   assert.deepEqual(checkUi(buildCatalog(typesDir, { modules: [demoRepo] })), [], "clean fixture has no warnings");
 });
 

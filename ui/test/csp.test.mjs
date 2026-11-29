@@ -19,7 +19,8 @@ test("the import map is the only inline script and nginx allows exactly its hash
     assert.match(p, /script-src 'self' 'sha256-[^']+'/);
     assert.ok(p.includes(`'sha256-${hash}'`), `policy names the hash of the import map (${hash})`);
     // where code in the page may send data: only back to the same origin
-    for (const d of ["default-src 'self'", "connect-src 'self'", "form-action 'self'"]) assert.ok(p.includes(d), `policy has ${d}`);
+    // the PDF preview shows a blob: URL in an iframe, which default-src 'self' alone would block
+    for (const d of ["default-src 'self'", "connect-src 'self'", "frame-src 'self' blob:", "form-action 'self'"]) assert.ok(p.includes(d), `policy has ${d}`);
   }
   assert.equal(JSON.parse(inline[0][2]).imports["@i3cm/ui"], "./lib/i3cm-ui.js");
 });

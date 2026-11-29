@@ -3,7 +3,7 @@
 //! record who removed what and when, never the content.
 
 use crate::context::db;
-use crate::schema::ref_table;
+use crate::schema::{ref_table, type_table};
 use crate::Store;
 use i3cm_core::{BaseError, Result};
 use serde_json::{json, Value};
@@ -58,15 +58,16 @@ impl Store {
         let uploads: Vec<String> = tx.query("SELECT id FROM upload WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         tx.execute("DELETE FROM upload_part WHERE upload_id = ANY($1)", &[&uploads]).await.map_err(db)?;
         let mut counts = BTreeMap::new();
-        // the global lock order: objects, then leases, then the tenant clock; the tenant's object
+        // the global lock order: objects, then admins, then leases, then the tenant clock; the tenant's object
         // rows are locked first so running orders of the tenant finish or wait
         tx.query("SELECT id FROM object WHERE tenant_id=$1 ORDER BY id FOR UPDATE", &[&tenant]).await.map_err(db)?;
         let mut tables = tables_with(&*tx, &["tenant_id"]).await?;
+        // objects, then everything else (admins among it), then leases, then the clock
         let rank = |t: &str| match t {
             "object" => 0,
-            "lease" => 1,
+            "lease" => 2,
             "tenant_clock" => 3,
-            _ => 2,
+            _ => 1,
         };
         tables.sort_by_key(|t| (rank(t), t.clone()));
         for t in tables {
@@ -157,6 +158,26 @@ impl Store {
             return Err(BaseError::invalid("purge.room_in_use", "the room still holds objects")
                 .with("objects", inside.to_string())
                 .hint("move or purge the objects inside the room first"));
+        }
+        // a room with child rooms stays: the children would lose their parent and become
+        // unreachable (a child room is never a part, so it is not in the purged set)
+        let room_t = type_table(self.model.require_type("base:Room")?);
+        let parent_t = ref_table(self.model.ref_def("base:Room.parent").ok_or_else(|| BaseError::internal("catalog lacks base:Room.parent"))?);
+        let children: i64 = tx
+            .query_one(
+                &format!(
+                    "SELECT count(*) FROM {parent_t} p JOIN {room_t} r ON r.tenant_id=p.tenant_id AND r.object_id=p.a_id AND r.valid_to IS NULL AND r.deleted_at IS NULL \
+                     WHERE p.tenant_id=$1 AND p.b_id = ANY($2) AND NOT (p.a_id = ANY($2)) AND p.valid_to IS NULL"
+                ),
+                &[&tenant, &ids],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if children > 0 {
+            return Err(BaseError::invalid("purge.room_in_use", "the room still holds rooms")
+                .with("rooms", children.to_string())
+                .hint("move or purge the rooms inside the room first"));
         }
         let carriers: i64 = tx.query_one("SELECT count(*) FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?.get(0);
         if carriers > 0 {

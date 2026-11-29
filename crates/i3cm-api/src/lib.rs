@@ -204,6 +204,8 @@ async fn json_errors(req: axum::extract::Request, next: axum::middleware::Next) 
     if ct.starts_with("application/json") || ct.starts_with("text/event-stream") || !(ct.is_empty() || ct.starts_with("text/plain")) {
         return res;
     }
+    // 405 keeps its Allow header (the methods the path takes)
+    let allow = res.headers().get(header::ALLOW).cloned();
     let body = axum::body::to_bytes(res.into_body(), 64 << 10).await.unwrap_or_default();
     let text = String::from_utf8_lossy(&body).trim().to_string();
     let description = if text.is_empty() { status.canonical_reason().unwrap_or("request refused").to_lowercase() } else { text };
@@ -213,7 +215,11 @@ async fn json_errors(req: axum::extract::Request, next: axum::middleware::Next) 
     if let Some(o) = v.as_object_mut() {
         o.insert("hint".into(), json!(i3cm_core::hints::hint_for(id).unwrap_or("")));
     }
-    (code, Json(v)).into_response()
+    let mut out = (code, Json(v)).into_response();
+    if let Some(a) = allow {
+        out.headers_mut().insert(header::ALLOW, a);
+    }
+    out
 }
 
 fn base_router(store: Store) -> Router {
@@ -779,7 +785,7 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
                 s.event_filter_for(&fresh.ctx, &filter)?;
                 ctx = fresh.ctx;
             }
-            let page = match s.filter_events(&ctx, &filter, cursor).await {
+            let page = match s.filter_events(&mut ctx, &filter, cursor).await {
                 Ok(p) => p,
                 Err(e) => {
                     s.note_drone_error(&ctx, &e).await;
@@ -797,10 +803,11 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
         }
     }
     // resumable? the first page is the start of the stream
-    let first = match s.filter_events(&r.ctx, &filter, start).await {
+    let mut ctx = r.ctx.clone();
+    let first = match s.filter_events(&mut ctx, &filter, start).await {
         Ok(p) => p,
         Err(e) => {
-            s.note_drone_error(&r.ctx, &e).await;
+            s.note_drone_error(&ctx, &e).await;
             return Err(e.into());
         }
     };
@@ -816,7 +823,7 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
         done: bool,
         _slot: i3cm_store::drones::StreamSlot,
     }
-    let st = St { s, h, ctx: r.ctx.clone(), filter, cursor: first.next, more: first.more, queue: first.events.into(), checked: std::time::Instant::now(), done: false, _slot: slot };
+    let st = St { s, h, ctx, filter, cursor: first.next, more: first.more, queue: first.events.into(), checked: std::time::Instant::now(), done: false, _slot: slot };
     let stream = futures_util::stream::unfold(st, |mut st| async move {
         if st.done {
             // the slot is released with the state
@@ -854,7 +861,7 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
             if !st.more {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
-            match st.s.filter_events(&st.ctx, &st.filter, st.cursor).await {
+            match st.s.filter_events(&mut st.ctx, &st.filter, st.cursor).await {
                 Ok(p) => {
                     st.cursor = p.next;
                     st.more = p.more;
@@ -977,7 +984,14 @@ async fn type_info(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>) 
     let Some(def) = cat.types.iter().find(|d| d.name == t && !r.ctx.inactive.contains(&d.ns)) else {
         return Err(BaseError::not_found("type.unknown", "no such type in an active module").with("type", t).hint("GET /v1/types lists the types of the active modules").into());
     };
-    let refs: Vec<&i3cm_core::catalog::RefDef> = cat.references.iter().filter(|x| x.holder.type_name == t || x.target.type_name == t).collect();
+    // only references of active modules whose other end is a type of an active module
+    let active = |name: &str| !r.ctx.inactive.contains(name.split(':').next().unwrap_or(name));
+    let refs: Vec<&i3cm_core::catalog::RefDef> = cat
+        .references
+        .iter()
+        .filter(|x| x.holder.type_name == t || x.target.type_name == t)
+        .filter(|x| active(&x.name) && active(&x.holder.type_name) && active(&x.target.type_name))
+        .collect();
     Ok(Json(json!({"type": def, "references": refs})))
 }
 

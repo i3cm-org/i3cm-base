@@ -27,6 +27,17 @@ export function svg(tag, attrs = {}, ...kids) {
 
 export { ApiError } from "./api-error.js";
 
+/**
+ * A path of the API, or a TypeError. Only a path with one leading slash passes: no scheme, no
+ * `//host`, no `/\host` and no tab or line break (URL parsing drops those and turns `/\t/host`
+ * into `//host`), so a token sent along never reaches another host.
+ */
+export function apiPath(path) {
+  if (typeof path !== "string" || !path.startsWith("/") || /^\/[\/\\]/.test(path) || /[\t\n\r]/.test(path))
+    throw new TypeError("api(path): the path must start with a single / and name a path of the API");
+  return path;
+}
+
 /** Messages of a Fluent (.ftl) file: simple `key = value` entries, continuation lines indented. */
 export function parseFtl(text) {
   const out = {};

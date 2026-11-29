@@ -700,7 +700,13 @@ impl Store {
             t = n;
         }
         let c = self.client().await?;
-        let runs: i64 = c.query_one("SELECT runs FROM generator WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.get(0);
+        // removed meanwhile: the same answer as for a generator that never existed
+        let runs: i64 = c
+            .query_opt("SELECT runs FROM generator WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id])
+            .await
+            .map_err(db)?
+            .ok_or_else(|| BaseError::not_found("generator.not_found", "no such generator").with("id", id.to_string()))?
+            .get(0);
         let ops = match (g.target.get("clone").and_then(Value::as_bool), next.first()) {
             (Some(true), Some(due)) => match self.clone_ops(&**c, ctx, &g, *due, runs + 1).await {
                 Ok(ops) => json!(ops),

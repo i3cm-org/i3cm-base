@@ -11,7 +11,7 @@ import "./components/diagram.js";
 import "./components/issue-list.js";
 import "./components/source-workbench.js";
 import { splitOp, fillParams } from "./lib/actions.js";
-import { el, ApiError, wire, translator } from "./lib/i3cm-ui.js";
+import { el, ApiError, wire, translator, apiPath } from "./lib/i3cm-ui.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -52,8 +52,7 @@ document.title = config.appName;
 let token = load("token");
 async function api(path, opts = {}) {
   // only paths of the API: the token never goes to another host
-  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) throw new TypeError("api(path): the path must start with a single /");
-  const r = await fetch(config.apiBase + path, { ...opts, headers: { Authorization: `Bearer ${token}`, "Accept-Language": navigator.language, ...(opts.headers || {}) } });
+  const r = await fetch(config.apiBase + apiPath(path), { ...opts, headers: { Authorization: `Bearer ${token}`, "Accept-Language": navigator.language, ...(opts.headers || {}) } });
   if (r.status === 401) { signOut(); throw new ApiError(401, { error_id: "auth.not_signed_in", description: "not signed in" }); }
   // errors carry status, error_id, description, hint and params (module code: instanceof ApiError)
   if (!r.ok) throw await ApiError.from(r);
@@ -72,6 +71,8 @@ function signOut() {
   // nothing of the previous session stays: catalog, module code state, templates, load errors
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map();
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
+  // nor the open node, the tool page buttons and the open page
+  current = null; $("#pages").replaceChildren(); $("#page").replaceChildren();
   show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {

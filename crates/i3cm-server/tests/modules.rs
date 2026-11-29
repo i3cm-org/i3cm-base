@@ -2132,7 +2132,7 @@ fn review_fixes_events_in_new_rooms_purge_guards_filters_list_preview_and_lock_h
         let (_, me) = e.get("/v1/me").await;
         let admin = uuid::Uuid::parse_str(me["id"].as_str().or(me["account"].as_str()).unwrap()).unwrap();
         // a subscriber's context loaded before a room exists still sees events from inside it
-        let old = e.store.ctx(e.tenant, admin).await.unwrap();
+        let mut old = e.store.ctx(e.tenant, admin).await.unwrap();
         let head = e.store.filter_event_head(&old, "example:open").await.unwrap();
         let (_, rooms) = e.get("/v1/rooms").await;
         let (code, v) = e.post("/v1/orders", json!({"ops": [
@@ -2142,13 +2142,28 @@ fn review_fixes_events_in_new_rooms_purge_guards_filters_list_preview_and_lock_h
         ]})).await;
         assert_eq!(code, 200, "{v}");
         let (room, note) = (v["created"]["r"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
-        let page = e.store.filter_events(&old, "example:open", head).await.unwrap();
+        let page = e.store.filter_events(&mut old, "example:open", head).await.unwrap();
         assert!(page.events.iter().any(|x| x.id.to_string() == note), "event from the new room reaches the old context: {:?}", page.events);
+        // the caller keeps the reloaded room tree
+        assert!(old.rooms.path(uuid::Uuid::parse_str(&room).unwrap()).is_ok(), "the reloaded room tree stays in the caller's context");
 
         // purge: a room that holds objects stays, a module carrier stays
         let tname: String = e.store.client().await.unwrap().query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
         let err = e.store.purge_object(&tname, uuid::Uuid::parse_str(&room).unwrap(), Some(&tname), "test").await.unwrap_err();
         assert_eq!(err.error_id, "purge.room_in_use", "{err:?}");
+        // a room that holds only a child room stays too, the child would lose its parent
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "p", "types": {"base:Room": {"name": "outer"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "p", "to": rooms["example"]},
+            {"op": "create", "ref": "c", "types": {"base:Room": {"name": "inner"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "c", "to": "p"}
+        ]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (outer, inner) = (uuid::Uuid::parse_str(v["created"]["p"].as_str().unwrap()).unwrap(), uuid::Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap());
+        let err = e.store.purge_object(&tname, outer, Some(&tname), "test").await.unwrap_err();
+        assert_eq!(err.error_id, "purge.room_in_use", "{err:?}");
+        e.store.purge_object(&tname, inner, Some(&tname), "test").await.unwrap();
+        e.store.purge_object(&tname, outer, Some(&tname), "test").await.unwrap();
         let carrier: uuid::Uuid = e.store.client().await.unwrap().query_one("SELECT account FROM module_carrier WHERE tenant_id=$1 LIMIT 1", &[&e.tenant]).await.unwrap().get(0);
         let err = e.store.purge_object(&tname, carrier, Some(&tname), "test").await.unwrap_err();
         assert_eq!(err.error_id, "purge.carrier_in_use", "{err:?}");

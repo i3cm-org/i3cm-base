@@ -534,7 +534,7 @@ export function checkUi(catalog) {
           const line = text.slice(0, m.index).split("\n").length;
           issues.push({ severity: "warning", source: "typecat", error_id: "ui.inline_code",
             description: `${what} in a UI template snippet; put code into a component (ui/*.js)`,
-            params: { module, what }, file: `i3cm/ui/${f}`, line });
+            params: { module, what }, file: path.join(dir, f), line });
         }
       }
     }
