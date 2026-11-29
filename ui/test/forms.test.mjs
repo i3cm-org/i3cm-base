@@ -338,7 +338,8 @@ test("after a check the focus returns to the control that sent it, unless it mov
   // the test DOM has no focus: the browser's part is played here (activeElement, contains, [data-focus])
   const all = (e) => (e?.children ?? []).flatMap((c) => (c instanceof HTMLElement ? [c, ...all(c)] : []));
   let moveTo = null;
-  const f = form({ "GET /v1/objects/o": { body: obj(7) }, "POST /v1/orders": () => { document.activeElement = moveTo(); return { body: { txn: 8, dry_run: true } }; } });
+  const f = form({ "GET /v1/objects/o": { body: obj(7) }, "POST /v1/orders": ({ body }) => { document.activeElement = moveTo();
+    return body.dry_run ? { body: { txn: 8, dry_run: true } } : { status: 500, body: { error_id: "internal", description: "refused" } }; } });
   f.contains = (e) => all(f).includes(e);
   f.querySelector = (sel) => { const m = /^\[data-focus="(.*)"\]$/.exec(sel); return m ? all(f).find((e) => e.getAttribute("data-focus") === m[1]) ?? null : HTMLElement.prototype.querySelector.call(f, sel); };
   const hadCss = "CSS" in globalThis;
@@ -374,5 +375,16 @@ test("after a check the focus returns to the control that sent it, unless it mov
     moveTo = () => null;
     await f.check();
     assert.equal(document.activeElement, control());
+    // a refused save without a field error: back to "Save", unless the focus moved
+    const save = () => all(f).find((e) => e.getAttribute("data-focus") === "save");
+    document.activeElement = save();
+    moveTo = () => document.body;
+    await f.save();
+    assert.ok(f.errors.general.length, "the save was refused");
+    assert.equal(document.activeElement, save());
+    document.activeElement = save();
+    moveTo = () => elsewhere;
+    await f.save();
+    assert.equal(document.activeElement, elsewhere);
   } finally { HTMLElement.prototype.focus = prior; delete document.activeElement; delete document.body; if (hadCss === false) delete globalThis.CSS; }
 });
