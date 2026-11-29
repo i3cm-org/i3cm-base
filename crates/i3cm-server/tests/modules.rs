@@ -1674,7 +1674,7 @@ fn g_catalog() -> PathBuf {
             {"sign": "+", "art": ["read", "write"], "types": ["example:Note"], "room": "root", "when": "_createdBy = %me"},
             {"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root", "when": "_id = %me"}]}));
         profiles.push(json!({"name": "example:stepAuthor", "includes": [], "guardian": false, "rights": [
-            {"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "root"},
+            {"sign": "+", "art": ["read", "delete"], "types": ["example:Note"], "room": "root"},
             {"sign": "+", "art": ["create"], "types": ["example:Note"], "room": "root", "when": "parent.assignee = %me"}]}));
         mods.push(json!({"name": "second", "requires": ["base", "example"], "rooms": [], "i18n": {}, "aspects": [], "operations": [], "hooks": [],
             "schedules": [], "carriers": [], "filters": [], "mandatory": false, "developmentOnly": false,
@@ -1781,6 +1781,11 @@ fn a_conditional_create_is_decided_on_the_end_state() {
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "below another's step: {v}");
         let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(doc("doc no step", None))).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "without a link in the order: {v}");
+        // created under the condition and deleted again in the same order: nothing shows it held
+        let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(json!({"ops": [
+            {"op": "create", "ref": "d", "types": {"example:Note": {"title": "doc gone again"}}},
+            {"op": "delete", "id": "d"}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "created and deleted: {v}");
         let names = e.notes().await;
         assert!(names.contains(&"doc own step".to_string()) && !names.contains(&"doc foreign step".to_string()) && !names.contains(&"doc no step".to_string()), "{names:?}");
     });

@@ -32,7 +32,7 @@ struct State {
     /// Existing objects this order has locked (row lock until commit).
     locked: BTreeSet<Uuid>,
     /// Conditional rights to decide on the end state.
-    deferred: Vec<(Uuid, i3cm_core::catalog::Art, String)>,
+    deferred: Vec<crate::order::Deferred>,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.

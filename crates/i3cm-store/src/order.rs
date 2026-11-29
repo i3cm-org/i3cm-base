@@ -160,9 +160,12 @@ pub(crate) struct Exec<'a> {
     /// Existing objects locked by this order (row lock on `object` until commit).
     pub(crate) locked: BTreeSet<Uuid>,
     /// Rights granted only under a condition (`create`/`place` with `when`): checked on the end
-    /// state of the order, per (object, art, type).
-    pub(crate) deferred: Vec<(Uuid, Art, String)>,
+    /// state of the order, per object, art, type and the room path the right was asked for.
+    pub(crate) deferred: Vec<Deferred>,
 }
+
+/// A conditional right to decide on the end state: object, art, type, room path asked for.
+pub(crate) type Deferred = (Uuid, Art, String, Vec<Uuid>);
 
 /// One end of a reference in a rights check: object, its room path, its types.
 type End3<'a> = (Uuid, &'a [Uuid], &'a BTreeMap<String, bool>);
@@ -249,7 +252,7 @@ impl Exec<'_> {
     async fn check_relocate(&mut self, id: Uuid, from: &[Uuid], to: &[Uuid]) -> Result<()> {
         let mut todo = vec![id];
         let mut seen = BTreeSet::new();
-        let mut deferred: Vec<(Uuid, Art, String)> = vec![];
+        let mut deferred: Vec<Deferred> = vec![];
         while let Some(x) = todo.pop() {
             if !seen.insert(x) {
                 continue;
@@ -281,7 +284,7 @@ impl Exec<'_> {
                     // a conditional place (or create, for a new object) decides on the end state
                     let cond = !self.ctx.subject.conds(Art::Place, t, to).is_empty() || (new && t != ANY && !self.ctx.subject.conds(Art::Create, t, to).is_empty());
                     if cond && t != ANY {
-                        deferred.push((x, if new && self.ctx.subject.conds(Art::Place, t, to).is_empty() { Art::Create } else { Art::Place }, t.to_string()));
+                        deferred.push((x, if new && self.ctx.subject.conds(Art::Place, t, to).is_empty() { Art::Create } else { Art::Place }, t.to_string(), to.to_vec()));
                         continue;
                     }
                     return Err(denied(Art::Place, t));
@@ -320,9 +323,10 @@ impl Exec<'_> {
                         .query_opt(
                             &format!(
                                 "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3 AND x.{c}::text=$4 LIMIT 1"
+                                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3 \
+                                 AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL) LIMIT 1"
                             ),
-                            &[&tenant, id, &room, &v],
+                            &[&tenant, id, &room],
                         )
                         .await
                         .map_err(db)?
@@ -348,10 +352,11 @@ impl Exec<'_> {
     /// Conditional rights noted during the order (`create`/`place` with `when`), decided on the
     /// end state: the condition holds for the object as it is now, after all operations.
     async fn check_deferred(&self) -> Result<()> {
-        for (id, art, t) in &self.deferred {
-            let Some((room, None)) = state_of(self.tx, self.tenant(), *id, None).await? else { continue };
-            let path = self.ctx.rooms.path(room)?;
-            if !self.ctx.subject.may(*art, t, &path) && !self.store.may_obj(self.tx, self.ctx, *art, t, &path, *id).await? {
+        for (id, art, t, path) in &self.deferred {
+            // the condition is evaluated for the room it was asked for, on the object as it is at
+            // the end; an object deleted again in the order cannot show that the condition held
+            let live = matches!(state_of(self.tx, self.tenant(), *id, None).await?, Some((_, None)));
+            if !live || (!self.ctx.subject.may(*art, t, path) && !self.store.may_obj(self.tx, self.ctx, *art, t, path, *id).await?) {
                 return Err(denied(*art, t).with("id", id.to_string()).hint("the right holds only under its condition, checked on the end state of the order"));
             }
         }
@@ -768,7 +773,7 @@ impl Exec<'_> {
                     if let Err(e) = self.check(create_art(t), t, &path) {
                         // a conditional right decides on the end state of the order (after its links)
                         if create_art(t) == Art::Create && !self.ctx.subject.conds(Art::Create, t, &path).is_empty() {
-                            self.deferred.push((id, Art::Create, t.clone()));
+                            self.deferred.push((id, Art::Create, t.clone(), path.clone()));
                             continue;
                         }
                         return Err(e);
@@ -1193,7 +1198,7 @@ impl Exec<'_> {
                 // created under a condition: the end state decides (checked before commit)
                 self.ctx.subject.may(Art::Create, &t, path)
                     || self.ctx.subject.may(Art::Write, &t, path)
-                    || self.deferred.iter().any(|(d, a, dt)| *d == id && *a == Art::Create && (dt == &t || self.m.is_a(dt, &t)))
+                    || self.deferred.iter().any(|(d, a, dt, _)| *d == id && *a == Art::Create && (dt == &t || self.m.is_a(dt, &t)))
             } else {
                 self.allowed_on(Art::Write, &t, path, id).await?
             };
