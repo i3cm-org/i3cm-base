@@ -189,6 +189,7 @@ fn base_router(store: Store) -> Router {
         .route("/guide/agents", get(|| async { ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], describe::GUIDE) }))
         .route("/openapi.json", get(|| async { Json(describe::openapi()) }))
         .route("/skill.zip", get(|| async { ([(header::CONTENT_TYPE, "application/zip")], describe::skill_zip()) }))
+        .route("/v1/ui/modules/{*path}", get(module_ui_file))
         .route("/v1/version", get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION"), "revision": env!("I3CM_REV")})) }))
         .route("/v1/catalog", get(catalog))
         .route("/v1/objects", post(create))
@@ -252,6 +253,30 @@ fn base_router(store: Store) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .layer(axum::middleware::from_fn_with_state(metrics, count))
         .with_state(store)
+}
+
+/// A file of the installed modules' UI (`<modules dir>/ui/…`): templates (`<ns>.html`) and browser
+/// code (`<ns>/….js`). Public like the packages they come from; the frame loads them before it has
+/// a token (`import()` sends no Authorization header).
+async fn module_ui_file(Path(path): Path<String>) -> Response {
+    let ok = !path.is_empty()
+        && path.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch)));
+    let ctype = match path.rsplit('.').next() {
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("html") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        _ => "",
+    };
+    let not_found = || (StatusCode::NOT_FOUND, Json(json!({"error_id": "ui.not_found", "description": "no such file in the modules' UI", "hint": "module code is served as modules/<ns>/<file>.js, templates as modules/<ns>.html", "params": {"path": path}}))).into_response();
+    if !ok || ctype.is_empty() {
+        return not_found();
+    }
+    match std::fs::read(dev::modules_dir().join("ui").join(&path)) {
+        Ok(data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
+        Err(_) => not_found(),
+    }
 }
 
 async fn catalog(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
@@ -387,6 +412,9 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 "active": !r.ctx.inactive.contains(&x.name),
                 "operations": x.operations.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
                 "code": m.rt.is_some() && !x.operations.is_empty(),
+                // browser code: the entry under modules/<name>/ and the texts for t(key)
+                "ui": x.ui,
+                "i18n": if x.ui.is_some() { json!(x.i18n) } else { Value::Null },
             })
         })
         .collect();

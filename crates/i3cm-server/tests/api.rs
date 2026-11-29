@@ -2327,3 +2327,23 @@ async fn delete_with_rights_on_each_type() {
     env.admin.assign("t:delete-leave", acc).await.unwrap();
     cl.order(&del).await.unwrap();
 }
+
+#[tokio::test]
+async fn client_save_returns_a_conflict_as_a_result_with_the_current_state() {
+    let env = env().await;
+    let (id, _) = env.person("sara", &[]).await;
+    let read = env.admin.get_versioned(id).await.unwrap();
+    // someone else writes first
+    let mut o = Order::new();
+    o.update(id, json!({"base:Person": {"lastName": "sara-a"}}));
+    env.admin.order(&o).await.unwrap();
+    let r = env.admin.save(&read, json!({"base:Person": {"lastName": "sara-b"}})).await.unwrap();
+    let i3cm_sdk::Saved::Conflict(c) = r else { panic!("expected a conflict, got {r:?}") };
+    let cur = c.current(&id.to_string()).expect("current state");
+    assert!(cur.version > read.version);
+    assert!(cur.value.to_string().contains("sara-a"), "current state: {}", cur.value);
+    // decide on the current state and write again: saved
+    let r = env.admin.save(&cur, json!({"base:Person": {"lastName": "sara-b"}})).await.unwrap();
+    assert!(matches!(r, i3cm_sdk::Saved::Saved(v) if v > cur.version), "{r:?}");
+    assert_eq!(env.admin.get_object(id, None).await.unwrap().attr("lastName"), Some(&json!("sara-b")));
+}

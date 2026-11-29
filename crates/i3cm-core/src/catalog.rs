@@ -44,6 +44,9 @@ pub struct Module {
     /// Only for development tenants: activation elsewhere is refused (studio).
     #[serde(rename = "developmentOnly", default)]
     pub development_only: bool,
+    /// Entry file of the module's browser code (`<name>.js` under `ui/<name>/`), if it has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<String>,
 }
 
 /// An operation exported by a module's WebAssembly component.

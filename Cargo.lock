@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-api"
-version = "0.9.0-g"
+version = "0.9.0-h"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-cli"
-version = "0.9.0-g"
+version = "0.9.0-h"
 dependencies = [
  "base64 0.22.1",
  "fuser",
@@ -1552,9 +1552,10 @@ dependencies = [
 
 [[package]]
 name = "i3cm-client"
-version = "0.9.0-g"
+version = "0.9.0-h"
 dependencies = [
  "base64 0.22.1",
+ "i3cm-sdk",
  "reqwest",
  "serde",
  "serde_json",
@@ -1564,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-core"
-version = "0.9.0-g"
+version = "0.9.0-h"
 dependencies = [
  "chrono",
  "fluent-bundle",
@@ -1578,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-loadtest"
-version = "0.9.0-g"
+version = "0.9.0-h"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1593,8 +1594,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "i3cm-sdk"
+version = "0.9.0-h"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "i3cm-server"
-version = "0.9.0-g"
+version = "0.9.0-h"
 dependencies = [
  "anyhow",
  "axum",
@@ -1608,6 +1616,7 @@ dependencies = [
  "i3cm-api",
  "i3cm-client",
  "i3cm-core",
+ "i3cm-sdk",
  "i3cm-store",
  "i3cm-wasm",
  "postgresql_embedded",
@@ -1625,7 +1634,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-store"
-version = "0.9.0-g"
+version = "0.9.0-h"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1649,7 +1658,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-tools"
-version = "0.9.0-g"
+version = "0.9.0-h"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1662,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-wasm"
-version = "0.9.0-g"
+version = "0.9.0-h"
 dependencies = [
  "chrono",
  "i3cm-core",

@@ -1,0 +1,10 @@
+[package]
+name = "i3cm-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Versioned objects and conflicts as results, for module code (wasm32) and clients"
+
+[dependencies]
+serde_json = "1.0.154"

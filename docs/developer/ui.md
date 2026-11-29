@@ -1,7 +1,7 @@
 # Browser UI (test app)
 
-`ui/` is a static artifact: one HTML document with its own code, the frame components in
-`ui/components/` and their logic in `ui/lib/` (plain ES modules), a public `config.json`, and
+`ui/` is a static artifact: one HTML document (`index.html`), the frame's code in `frame.js`, the
+frame components in `ui/components/` and their logic in `ui/lib/` (plain ES modules), a public `config.json`, and
 vendored libraries under `ui/vendor/` (versions and licences in `ui/vendor/VERSIONS.md`). There
 is no build step and no server-side rendering. Deploying is copying the directory.
 
@@ -20,8 +20,10 @@ is no build step and no server-side rendering. Deploying is copying the director
 
 `index.html` is the **frame** of the base: sign-in, theme, tree, detail pane and the web components
 modules rely on. Each module delivers **one** file `modules/<namespace>.html` with `<template>`
-elements (no data); the frame loads it for every namespace that has an aspect.
-Frame and module files do not overlap.
+elements (no data) and, if it needs them, its own components (below); the frame loads both for every
+active namespace. Frame and module files do not overlap. The server serves the files of the installed
+modules under `/v1/ui/modules/` without a token (they come from the packages); nginx maps
+`/modules/` there.
 
 **Keep code out of the template snippets (strong recommendation).** A `<template>` is cloned for
 every object it shows, so a `<script>`, an `<iframe>`/`<object>`/`<embed>`, an event attribute
@@ -29,8 +31,7 @@ every object it shows, so a `<script>`, an `<iframe>`/`<object>`/`<embed>`, an e
 nor compiled. Put behaviour into a component and use its tag in the snippet. Code in snippets is not
 removed: the frame logs a warning in the browser console, and `typecat check` (also
 `POST /v1/catalog/check` and the studio) reports it as warning `ui.inline_code` with file and line.
-Components shipped by a module itself (`ui/<ns>.js`, JavaScript or TypeScript compiled when packing)
-are planned; until then use the components of the frame.
+Components of the module itself are the place for code (next section).
 
 A module template is chosen by `data-aspect` (the aspect with or without its namespace, `tasks:mine` or
 `mine`) and `data-type` and shown above the tabs of a node.
@@ -38,6 +39,67 @@ The frame fills `data-attr="<key>"` with the values of the aspect attribute `<ke
 `data-label="<key>"` with its display label and `data-field="<field>"` with a field of the node
 (`displayName`, `type`, ...). `modules/base.html` holds the templates of the module `base`
 (mailbox, recipients).
+
+## Code of a module in the browser
+
+A module may bring its own web components and further code for the browser:
+
+* **Sources:** `i3cm/ui/<ns>.ts` is the entry, further files beside it (`i3cm/ui/**/*.ts`, also `.js`).
+  `pack.mjs` translates each file on its own into an ES module (no bundling) under `ui/<ns>/` of the
+  package, listed in `SHA256SUMS`; relative imports of `.ts` files become `.js`. `typecat … --ui-out`
+  and `tools/bundle-modules.sh` do the same into `ui/modules/<ns>/`. The catalog names the entry
+  (`"ui": "<ns>.js"` at the module; `GET /v1/modules` gives `ui` and the module's texts for active
+  modules).
+* **Loading:** after the templates the frame imports `modules/<ns>/<ns>.js` of every active module that
+  has an entry. If that fails, a visible message names the module above the tree (no silent fallback);
+  the rest of the UI keeps working.
+* **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
+  `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl` and `wire`;
+  TypeScript declarations: `tools/typecat/ui-types/i3cm-ui.d.ts`. The frame's components
+  (`<base-action>`, `<base-grid-view>`, Fluent) are used by their tags.
+* **Checks** (`typecat check`, the studio, `POST /v1/catalog/check`; `pack` refuses): `ui.compile_error`
+  (does not parse or type-check against the DOM and `@i3cm/ui`), `ui.tag_name` (a tag outside the
+  namespace: tags start with `<ns>-` and are literal), `ui.import` (any other import).
+* **What a component gets:** every custom element of a snippet or page (except `fluent-*` and `base-*`)
+  gets, once it is in the document and defined, the properties `api` (the frame's authenticated fetch;
+  errors are `ApiError` with `status`, `error_id`, `description`, `hint`, `params`), `context`
+  (`{id, aspect, type, node, attrs}` of the object; `null` on pages), `lang` (the browser's language),
+  `theme` (`"light"`/`"dark"`, set again on every switch; the document also gets the event
+  `i3cm-theme`), `t(key, args)` (texts from the module's `.ftl` files, language with fallback to `en`)
+  and `catalog()` (the catalog, fetched once on request). Extending `I3cmElement` turns these into one
+  `update()` call per change.
+* **After a write** a component dispatches `i3cm-changed` (`this.changed()`); the frame shows the
+  selected node again.
+* **Same API, same rights:** module code talks to the server only through `api`; the server checks
+  every order (DEC-161 point 5 in the product's words: logic in the client never has the last word).
+* **Content Security Policy:** the page runs under `script-src 'self'` plus the hash of its import map
+  (`deploy/ui/nginx.conf`, kept together by `ui/test/csp.test.mjs`): no inline scripts, no `eval`, in
+  the frame and in module code. A module that needs a further library ships it as its own file.
+
+```ts
+// i3cm/ui/test.ts
+import { I3cmElement, el } from "@i3cm/ui";
+class Hello extends I3cmElement {
+  override update(): void {
+    this.replaceChildren(el("span", {}, this.t("test-hello", { name: String(this.context?.attrs?.label ?? "") })));
+  }
+}
+customElements.define("test-hello", Hello);
+```
+
+```html
+<!-- i3cm/ui/test.html -->
+<template data-aspect="greetings" data-type="test:Greeting"><test-hello></test-hello></template>
+```
+
+**Tests** run with `node --test` without a browser: `ui/lib/testing.js` has `installDom()` (just enough
+DOM for `I3cmElement`), `fakeApi(routes)` (answers like the frame's `api`, `ApiError` for errors, records
+`calls`) and `settle()`; `ui/test/component.test.mjs` is the pattern. The fixture module
+`tools/typecat/test/fixtures/test-module` shows sources, template and texts.
+
+**Versioned writes in the browser:** `ui/lib/client.js` (`client.d.ts`) reads objects with their version,
+returns a conflict as a result (`{saved}` or `{conflict}` with the current state), offers
+`throwOnConflict`, `retry` and locks with full or partial release.
 
 ## Components of the frame
 

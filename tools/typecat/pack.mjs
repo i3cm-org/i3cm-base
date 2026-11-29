@@ -4,7 +4,8 @@
 // Usage: pack <typesDir> <moduleRepo> --wasm <component.wasm> --version <x.y.z> --out <dir>
 //             [--module <repo>]... [--key <ed25519 private key PEM file> | I3CM_SIGNING_KEY]
 //   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog), module.wasm,
-//                                   i18n/*.ftl, ui/*.html, src/ (the sources under i3cm/), SHA256SUMS
+//                                   i18n/*.ftl, ui/*.html, ui/<name>/*.js (browser code, translated),
+//                                   src/ (the sources under i3cm/), SHA256SUMS
 //   <out>/<name>-<version>.tar.gz.sig   ed25519 signature over the SHA-256 of the package (hex)
 //   <out>/<name>-<version>.json     registry entry: name, version, requires, sha256, file
 //
@@ -15,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { buildCatalog, moduleRoot } from "./typecat.mjs";
+import { compileUi } from "./ui.mjs";
 
 const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
 
@@ -63,9 +65,15 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
   const part = modulePart(cat, name);
   const entries = [["module.json", Buffer.from(JSON.stringify(part, null, 1))]];
   if (wasm) entries.push(["module.wasm", fs.readFileSync(wasm)]);
-  for (const sub of ["i18n", "ui"]) {
-    const d = path.join(root, sub);
-    if (fs.existsSync(d)) for (const f of fs.readdirSync(d).sort()) entries.push([`${sub}/${f}`, fs.readFileSync(path.join(d, f))]);
+  const i18n = path.join(root, "i18n");
+  if (fs.existsSync(i18n)) for (const f of fs.readdirSync(i18n).sort()) entries.push([`i18n/${f}`, fs.readFileSync(path.join(i18n, f))]);
+  // ui: the template (ui/<name>.html) as it is, browser code translated per file into ui/<name>/
+  const ui = path.join(root, "ui");
+  if (fs.existsSync(ui)) {
+    for (const f of fs.readdirSync(ui).filter((f) => f.endsWith(".html")).sort()) entries.push([`ui/${f}`, fs.readFileSync(path.join(ui, f))]);
+    const { files, issues } = compileUi(name, ui);
+    if (issues.length) throw new Error(`pack: ${issues.map((i) => `${i.file}:${i.line}: ${i.error_id}: ${i.description}`).join("; ")}`);
+    for (const [rel, data] of files) entries.push([`ui/${name}/${rel}`, data]);
   }
   // the module's sources (i3cm/), so that tools can check modules that depend on it (studio)
   const walk = (d, rel) => {

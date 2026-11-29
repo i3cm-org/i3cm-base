@@ -468,6 +468,7 @@ fn module_hash(dir: &Path, name: &str) -> Result<Option<String>> {
         Ok(())
     }
     walk(dir, &format!("src/{name}"), &mut files)?;
+    walk(dir, &format!("ui/{name}"), &mut files)?;
     files.sort();
     let mut h = Sha256::new();
     for (rel, p) in files {
@@ -500,17 +501,21 @@ fn copy_module(from: &Path, to: &Path, name: &str) -> Result<()> {
                 removed.push(dst);
             }
         }
-        let src = from.join("src").join(name);
-        let dst = to.join("src").join(name);
-        if src.exists() {
-            let tmp = to.join("src").join(format!("{name}{tag}"));
-            if tmp.exists() {
-                std::fs::remove_dir_all(&tmp)?;
+        // sources and browser code: whole directories
+        for sub in ["src", "ui"] {
+            let src = from.join(sub).join(name);
+            let dst = to.join(sub).join(name);
+            if src.is_dir() {
+                std::fs::create_dir_all(to.join(sub))?;
+                let tmp = to.join(sub).join(format!("{name}{tag}"));
+                if tmp.exists() {
+                    std::fs::remove_dir_all(&tmp)?;
+                }
+                copy_dir(&src, &tmp)?;
+                staged.push((tmp, dst));
+            } else if dst.is_dir() {
+                removed.push(dst);
             }
-            copy_dir(&src, &tmp)?;
-            staged.push((tmp, dst));
-        } else if dst.exists() {
-            removed.push(dst);
         }
         let tmp = to.join(format!("{name}.json{tag}"));
         std::fs::copy(from.join(format!("{name}.json")), &tmp)?;

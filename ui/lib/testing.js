@@ -1,0 +1,54 @@
+// Test helpers for module components with node --test (no browser):
+//   import { fakeApi, installDom } from "<frame>/ui/lib/testing.js";
+//   installDom();                         // HTMLElement, customElements, document: just enough for I3cmElement
+//   const { HelloElement } = await import("../ui/hello.js");   // import after installDom
+//   const api = fakeApi({ "GET /v1/objects/1": { status: 200, body: { id: "1", _version: 3 } } });
+// fakeApi answers like the frame's api: a Response-like object for 2xx, an ApiError otherwise;
+// unknown routes answer 404 object.not_found. api.calls lists every request.
+import { ApiError } from "./api-error.js";
+
+export function fakeApi(routes = {}) {
+  const calls = [];
+  const api = async (path, init = {}) => {
+    const method = (init.method ?? "GET").toUpperCase();
+    const body = init.body == null ? undefined : typeof init.body === "string" ? JSON.parse(init.body) : init.body;
+    calls.push({ method, path, headers: init.headers ?? {}, body });
+    let r = routes[`${method} ${path}`] ?? routes[path];
+    if (typeof r === "function") r = await r({ method, path, headers: init.headers ?? {}, body });
+    r ??= { status: 404, body: { error_id: "object.not_found", description: "no such object", hint: "check the id" } };
+    const status = r.status ?? 200;
+    if (status >= 400) throw new ApiError(status, r.body ?? {});
+    const text = r.body === undefined ? "" : typeof r.body === "string" ? r.body : JSON.stringify(r.body);
+    return { ok: true, status, headers: new Map(Object.entries(r.headers ?? {})), json: async () => JSON.parse(text), text: async () => text };
+  };
+  api.calls = calls;
+  return api;
+}
+
+/** A minimal DOM for components under node --test: elements with attributes, children, dataset, events. */
+export function installDom() {
+  if (globalThis.document?.__i3cmFake === false) return;
+  class Node_ {}
+  class Element_ extends Node_ {
+    constructor(tag = "div") { super(); this.localName = tag; this.children = []; this.attributes = new Map(); this.dataset = {}; this.listeners = {}; this.isConnected = false; this.textContent = ""; }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    append(...kids) { for (const k of kids) { this.children.push(k); if (k instanceof Element_) k.parentNode = this; } this.textContent = this.children.map((c) => (c instanceof Element_ ? c.textContent : String(c))).join(""); }
+    replaceChildren(...kids) { this.children = []; this.append(...kids); }
+    querySelectorAll(sel) { const out = []; const walk = (e) => { for (const c of e.children ?? []) if (c instanceof Element_) { if (sel === "*" || c.localName === sel || (sel.startsWith(".") && c.getAttribute("class") === sel.slice(1))) out.push(c); walk(c); } }; walk(this); return out; }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
+    addEventListener(t, f) { (this.listeners[t] ??= []).push(f); }
+    dispatchEvent(ev) { for (const f of this.listeners[ev.type] ?? []) f(ev); return true; }
+  }
+  const registry = new Map();
+  globalThis.Node = Node_;
+  globalThis.HTMLElement = Element_;
+  globalThis.customElements = { define: (n, c) => registry.set(n, c), get: (n) => registry.get(n), whenDefined: async (n) => registry.get(n) };
+  globalThis.CustomEvent ??= class CustomEvent extends Event { constructor(t, o = {}) { super(t, o); this.detail = o.detail; } };
+  globalThis.document = { __i3cmFake: true, createElement: (t) => { const C = registry.get(t); const e = C ? new C() : new Element_(t); e.localName = t; return e; }, createElementNS: (_, t) => new Element_(t) };
+  /** Put an element "into the document" (connectedCallback, isConnected). */
+  globalThis.document.connect = (e) => { e.isConnected = true; e.connectedCallback?.(); return e; };
+}
+
+/** Wait until queued updates of components ran. */
+export const settle = () => new Promise((r) => setTimeout(r, 0));

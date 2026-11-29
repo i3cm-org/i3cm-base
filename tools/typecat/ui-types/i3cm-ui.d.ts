@@ -1,0 +1,37 @@
+// Declarations of "@i3cm/ui", the frame's building blocks for module browser code
+// (implementation: ui/lib/i3cm-ui.js of the frame).
+export type Attrs = Record<string, string | number | boolean | null | undefined | ((ev: Event) => void)>;
+export function el(tag: string, attrs?: Attrs | null, ...kids: Array<Node | string | number | null | undefined | Array<Node | string>>): HTMLElement;
+export function svg(tag: string, attrs?: Attrs | null, ...kids: Array<Node | string | number | null | undefined | Array<Node | string>>): SVGElement;
+
+/** An error answer of the API. */
+export class ApiError extends Error {
+  constructor(status: number, body?: { error_id?: string; description?: string; hint?: string; params?: Record<string, unknown> });
+  status: number;
+  error_id: string | null;
+  description: string | null;
+  hint: string | null;
+  params: Record<string, unknown>;
+  static from(response: Response): Promise<ApiError>;
+}
+
+/** Authenticated fetch of the frame: resolves with the Response, rejects with ApiError. */
+export type Api = (path: string, init?: RequestInit) => Promise<Response>;
+/** The object a snippet shows. */
+export interface Context { id: string | null; aspect: string; type: string; node: Record<string, unknown> | null; attrs: Record<string, unknown> }
+
+/** Base class for module components; the frame sets the properties after insertion and calls update(). */
+export class I3cmElement extends HTMLElement {
+  api: Api;
+  context: Context | null;
+  lang: string;
+  theme: "light" | "dark";
+  t: (key: string, args?: Record<string, unknown>) => string;
+  catalog: () => Promise<unknown>;
+  update(): void;
+  changed(detail?: Record<string, unknown>): void;
+}
+
+export function parseFtl(text: string): Record<string, string>;
+export function translator(i18n?: Record<string, string>, lang?: string): (key: string, args?: Record<string, unknown>) => string;
+export function wire(root: ParentNode, props: Record<string, unknown>): number;

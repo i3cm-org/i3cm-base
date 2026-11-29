@@ -468,7 +468,8 @@ account cannot act through module code either (impersonation, schedules). Add an
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations |
+| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts) |
+| `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages); 404 `ui.not_found` otherwise |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root) |
 | `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |

@@ -67,14 +67,15 @@ I3CM_MODULES=/path/to/i3cm-dms:/path/to/i3cm-mail make catalog
 Without `--out` the catalog goes to stdout, which is handy for a quick check. Errors come as JSON on
 stderr (`error_id`, `description`, `params`) with exit code 2; TypeScript errors name the file and line.
 
-The UI templates of all modules are copied into the frame's module directory with `--ui-out`:
+The UI templates of all modules, and their browser code translated per file into `<dir>/<ns>/`, are
+written with `--ui-out` (see [ui.md](ui.md), "Code of a module in the browser"):
 
 ```sh
 node tools/typecat/typecat.mjs types --module /path/to/i3cm-mail --out catalog.json --ui-out ui/modules
 ```
 
-The server reads `catalog.json` as before (`I3CM_CATALOG`); the UI frame loads `modules/<ns>.html` for
-every namespace that has an aspect.
+The server reads `catalog.json` as before (`I3CM_CATALOG`); the UI frame loads `modules/<ns>.html` and,
+if the module has browser code, `modules/<ns>/<ns>.js` for every active module.
 
 ## Editor support
 

@@ -325,3 +325,51 @@ test("check mode runs the server's catalog check and reports its errors", () => 
   const skipped = serverCheck({ modules: [] }, path.join(dir, "no-such-server"));
   assert.deepEqual(skipped.map((i) => [i.severity, i.error_id]), [["warning", "typecat.server_check_skipped"]]);
 });
+
+// ---- browser code of modules (i3cm/ui/**/*.ts) ----
+import { compileUi, checkUiCode } from "../ui.mjs";
+import { pack } from "../pack.mjs";
+import zlib from "node:zlib";
+const uiRepo = path.join(here, "fixtures/test-module");
+
+test("module browser code: translated per file, relative .ts imports become .js, entry in the catalog", () => {
+  const cat = buildCatalog(typesDir, { modules: [uiRepo] });
+  assert.equal(cat.modules.find((m) => m.name === "test").ui, "test.js");
+  assert.equal(cat.modules.find((m) => m.name === "base").ui, undefined);
+  const { files, issues } = compileUi("test", path.join(uiRepo, "i3cm/ui"));
+  assert.deepEqual(issues, []);
+  assert.deepEqual(files.map(([f]) => f), ["hello.js", "test.js"]);
+  const entry = files.find(([f]) => f === "test.js")[1].toString();
+  assert.ok(entry.includes('from "./hello.js"') && !entry.includes(".ts\""));
+  assert.ok(!files.find(([f]) => f === "hello.js")[1].toString().includes(": void"), "types are gone");
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-uicode-"));
+  assert.deepEqual(copyUi(cat, out), ["test.html", "test/hello.js", "test/test.js"]);
+  assert.deepEqual(checkUiCode(cat), []);
+});
+
+test("module browser code: tag outside the namespace, foreign import and syntax error are reported", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-uibad-"));
+  fs.writeFileSync(path.join(dir, "test.ts"), 'import x from "lodash";\nimport { el } from "@i3cm/ui";\nimport "./ok.ts";\ncustomElements.define("hello-world", class extends HTMLElement {});\nwindow.customElements.define("test-fine", class extends HTMLElement {});\n');
+  fs.writeFileSync(path.join(dir, "ok.ts"), "export const a = 1;\n");
+  fs.writeFileSync(path.join(dir, "broken.ts"), "export const = ;\n");
+  const { issues } = compileUi("test", dir);
+  const ids = issues.map((i) => `${i.error_id} ${i.file}:${i.line}`).sort();
+  assert.deepEqual(ids, ["ui.compile_error i3cm/ui/broken.ts:1", "ui.import i3cm/ui/test.ts:1", "ui.tag_name i3cm/ui/test.ts:4"]);
+  assert.equal(issues.find((i) => i.error_id === "ui.tag_name").params.tag, "hello-world");
+});
+
+test("pack puts the translated browser code under ui/<name>/ with SHA256SUMS, never the .ts sources there", () => {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-uipack-"));
+  pack({ typesDir, repo: uiRepo, version: "0.1.0", out });
+  const tgz = zlib.gunzipSync(fs.readFileSync(path.join(out, "test-0.1.0.tar.gz")));
+  const names = [];
+  for (let o = 0; o + 512 <= tgz.length; ) {
+    const name = tgz.subarray(o, o + 100).toString().replace(/\0.*$/s, "");
+    if (!name) break;
+    const size = parseInt(tgz.subarray(o + 124, o + 136).toString().replace(/\0.*$/s, "").trim() || "0", 8);
+    names.push(name);
+    o += 512 + Math.ceil(size / 512) * 512;
+  }
+  for (const n of ["ui/test.html", "ui/test/test.js", "ui/test/hello.js", "i18n/de.ftl", "SHA256SUMS"]) assert.ok(names.includes(n), n);
+  assert.ok(!names.some((n) => n.startsWith("ui/") && n.endsWith(".ts")), "no TypeScript under ui/");
+});

@@ -178,3 +178,37 @@ fn sources_of_installed_modules() {
         assert_eq!((code, v["error_id"].as_str()), (404, Some("module.no_sources")), "{v}");
     })
 }
+
+#[test]
+fn ui_files_of_installed_modules_are_served_without_token_and_only_from_the_ui_directory() {
+    rt().block_on(async {
+        let e = Env::new(false).await;
+        let ui = root().join("deploy/modules/ui");
+        let probe = ui.join("zzprobe");
+        std::fs::create_dir_all(&probe).unwrap();
+        std::fs::write(probe.join("zzprobe.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(probe.join(".hidden.js"), "x").unwrap();
+        // a file outside the ui directory, reachable only by climbing out of it
+        let secret = root().join("deploy/modules/zzsecret.js");
+        std::fs::write(&secret, "secret").unwrap();
+        let http = reqwest::Client::new();
+        let get = |p: &str| http.get(format!("{}{p}", e.base)).send();
+        let r = get("/v1/ui/modules/zzprobe/zzprobe.js").await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        assert_eq!(r.headers()["content-type"], "text/javascript; charset=utf-8");
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(r.text().await.unwrap(), "export const a = 1;\n");
+        assert_eq!(get("/v1/ui/modules/dms.html").await.unwrap().status().as_u16(), 200, "templates too");
+        for bad in ["/v1/ui/modules/zzprobe%2F..%2F..%2Fzzsecret.js", "/v1/ui/modules/..%2Fzzsecret.js", "/v1/ui/modules/zzprobe/.hidden.js", "/v1/ui/modules/zzprobe/zzprobe.wasm", "/v1/ui/modules/nope.js"] {
+            let r = get(bad).await.unwrap();
+            assert_eq!(r.status().as_u16(), 404, "{bad}");
+        }
+        std::fs::remove_dir_all(&probe).unwrap();
+        std::fs::remove_file(&secret).unwrap();
+        // /v1/modules names the entry of a module's browser code (none for dms)
+        let (code, v) = e.get("/v1/modules").await;
+        assert_eq!(code, 200);
+        let dms = v.as_array().unwrap().iter().find(|m| m["name"] == "dms").unwrap();
+        assert!(dms["ui"].is_null() && dms["i18n"].is_null(), "{dms}");
+    })
+}

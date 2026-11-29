@@ -48,6 +48,9 @@ pub type Result<T> = std::result::Result<T, ClientError>;
 pub struct Order {
     pub dry_run: bool,
     pub ops: Vec<Value>,
+    /// Expected version per object: the order is refused with `version.changed` if one differs.
+    #[serde(rename = "expectVersions", skip_serializing_if = "BTreeMap::is_empty")]
+    pub expect_versions: BTreeMap<String, i64>,
 }
 
 /// Turn an object id or local reference into the string form used in orders.
@@ -358,6 +361,27 @@ impl Client {
     pub async fn order_with_key(&self, o: &Order, key: &str) -> Result<OrderResult> {
         let r = self.req(reqwest::Method::POST, "/orders").header("idempotency-key", key).json(&serde_json::to_value(o).unwrap());
         Ok(Self::check(r.send().await?).await?.json().await?)
+    }
+
+    /// Read an object with its version (for [`Client::save`]).
+    pub async fn get_versioned(&self, id: Uuid) -> Result<i3cm_sdk::Versioned> {
+        let v: Value = self.get(&format!("/objects/{id}")).await?;
+        i3cm_sdk::Versioned::from_json(v).ok_or_else(|| ClientError::Api { status: 200, error_id: "client.no_version".into(), description: "object without _id/_version".into(), params: Value::Null })
+    }
+
+    /// Write `types` (as in an `update` operation) against the version that was read: written
+    /// (the new version), or the conflict with the current state. Other errors stay errors.
+    pub async fn save(&self, obj: &i3cm_sdk::Versioned, types: Value) -> Result<i3cm_sdk::Saved<i64>> {
+        let mut o = Order::new();
+        o.update(obj.id.as_str(), types);
+        o.expect_versions.insert(obj.id.clone(), obj.version);
+        match self.order(&o).await {
+            Ok(r) => Ok(i3cm_sdk::Saved::Saved(r.txn)),
+            Err(ClientError::Api { error_id, params, .. }) if error_id == "version.changed" => i3cm_sdk::conflict_of_error(&json!({"error_id": error_id, "params": params}))
+                .map(i3cm_sdk::Saved::Conflict)
+                .ok_or_else(|| ClientError::Api { status: 409, error_id: "version.changed".into(), description: "conflict without versions".into(), params: Value::Null }),
+            Err(e) => Err(e),
+        }
     }
 
     /// Open an upload (`sha256` is checked on completion).

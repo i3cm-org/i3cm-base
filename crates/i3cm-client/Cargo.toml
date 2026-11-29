@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+i3cm-sdk = { path = "../i3cm-sdk" }
 base64 = "0.22.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "query"] }
 serde = { version = "1.0.229", features = ["derive"] }

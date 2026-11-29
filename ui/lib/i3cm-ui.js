@@ -1,0 +1,98 @@
+// @i3cm/ui: the building blocks the frame shares with module code (import map "@i3cm/ui").
+//   import { el, svg, ApiError, I3cmElement } from "@i3cm/ui";
+// Module code imports nothing else but its own files (typecat check: ui.import).
+
+/** Create an element: attributes (on… names add listeners, true sets an empty attribute), children. */
+export function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs ?? {})) {
+    if (k.startsWith("on") && typeof v === "function") e.addEventListener(k.slice(2), v);
+    else if (v === true) e.setAttribute(k, "");
+    else if (v !== false && v != null) e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k != null) e.append(k instanceof Node ? k : String(k));
+  return e;
+}
+
+/** Like el, in the SVG namespace. */
+export function svg(tag, attrs = {}, ...kids) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs ?? {})) {
+    if (k.startsWith("on") && typeof v === "function") e.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k != null) e.append(k instanceof Node ? k : String(k));
+  return e;
+}
+
+export { ApiError } from "./api-error.js";
+
+/** Messages of a Fluent (.ftl) file: simple `key = value` entries, continuation lines indented. */
+export function parseFtl(text) {
+  const out = {};
+  let key = null;
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    if (/^\s*#/.test(line) || !line.trim()) { key = null; continue; }
+    const m = /^([A-Za-z][\w-]*)\s*=\s*(.*)$/.exec(line);
+    if (m) { key = m[1]; out[key] = m[2]; }
+    else if (key && /^\s/.test(line)) out[key] += (out[key] ? " " : "") + line.trim();
+  }
+  return out;
+}
+
+/** t(key, args) over a module's i18n ({lang: ftl}) for a language ("de-DE" falls back to "de", then "en"). */
+export function translator(i18n = {}, lang = "en") {
+  const pick = [lang, lang.split("-")[0], "en", ...Object.keys(i18n)].find((l) => i18n[l] != null);
+  const msgs = pick ? parseFtl(i18n[pick]) : {};
+  return (key, args = {}) => (msgs[key] ?? key).replace(/\{\s*\$(\w+)\s*\}/g, (_, n) => (args[n] ?? `{$${n}}`));
+}
+
+/**
+ * Base class for module components. The frame sets, after the element is in the document:
+ *   api      authenticated fetch of the frame; throws ApiError for answers that are not ok
+ *   context  { id, aspect, type, node, attrs } of the object the snippet shows (null on pages)
+ *   lang     language of the user ("de-DE")
+ *   theme    "light" | "dark" (the frame sets it again on every change)
+ *   t        t(key, args): texts from the module's .ftl files
+ *   catalog  () => Promise of the catalog (fetched once, on request)
+ * Each change calls update(); override it to render. Dispatch `changed()` after a write, so that
+ * the frame reloads what it shows.
+ */
+// outside a browser (tests without installDom) the class still loads
+export class I3cmElement extends (globalThis.HTMLElement ?? class {}) {
+  static get frameProps() { return ["api", "context", "lang", "theme", "t", "catalog"]; }
+  connectedCallback() { this.#schedule(); }
+  /** Render; called (once per microtask) after the frame set or changed one of its properties. */
+  update() {}
+  /** Tell the frame that data changed (event i3cm-changed, bubbles out of shadow roots). */
+  changed(detail = {}) { this.dispatchEvent(new CustomEvent("i3cm-changed", { detail, bubbles: true, composed: true })); }
+  #pending = false;
+  #schedule() {
+    if (this.#pending) return;
+    this.#pending = true;
+    queueMicrotask(() => { this.#pending = false; if (this.isConnected && this.__frame?.api) this.update(); });
+  }
+  static {
+    for (const p of this.frameProps) {
+      Object.defineProperty(this.prototype, p, {
+        // t answers the key until the frame gave the module's texts
+        get() { return this.__frame?.[p] ?? (p === "t" ? (key) => key : undefined); },
+        set(v) { (this.__frame ??= {})[p] = v; this.#schedule(); },
+        configurable: true,
+      });
+    }
+  }
+}
+
+/** The frame properties for module components (an object, or a function of the element), set on every
+ *  custom element of root except the frame's own (fluent-*, base-*). */
+export function wire(root, props) {
+  const els = [...(root.querySelectorAll?.("*") ?? [])].filter((e) => e.localName.includes("-") && !/^(fluent|base)-/.test(e.localName));
+  for (const e of els) {
+    const set = () => { for (const [k, v] of Object.entries(typeof props === "function" ? props(e) : props)) e[k] = v; };
+    // properties set before the element is upgraded would hide the class's setters
+    if (customElements.get(e.localName)) set();
+    else customElements.whenDefined(e.localName).then(set);
+  }
+  return els.length;
+}

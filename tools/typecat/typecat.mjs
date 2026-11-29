@@ -8,6 +8,7 @@
 //   as <repo>/i3cm/module.ts, i3cm/types/, i3cm/aspects/, i3cm/i18n/, i3cm/ui/. Their sources import
 //   the kernel through "@i3cm/lib" and "@i3cm/base".
 import ts from "typescript";
+import { compileUi, checkUiCode, uiEntry } from "./ui.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -132,7 +133,8 @@ export function buildCatalog(typesDir, opts = {}) {
     const index = [path.join(root, "index.ts"), path.join(root, "types/index.ts")].find((f) => fs.existsSync(f));
     if (name && index && !paths[`@i3cm/${name}`]) paths[`@i3cm/${name}`] = [index];
   }
-  const files = [...parsed.fileNames, ...extRoots.flatMap(tsFilesUnder)];
+  // browser code (i3cm/ui/) is checked on its own, against the DOM and @i3cm/ui (ui.mjs)
+  const files = [...parsed.fileNames, ...extRoots.flatMap((r) => tsFilesUnder(r).filter((f) => !f.startsWith(path.join(r, "ui") + path.sep)))];
   const program = ts.createProgram(files, { ...parsed.options, paths });
   const diags = ts.getPreEmitDiagnostics(program);
   const issues = opts.issues;
@@ -333,6 +335,7 @@ export function buildCatalog(typesDir, opts = {}) {
         mod.i18n[path.basename(f, ".ftl")] = fs.readFileSync(path.join(i18nDir, f), "utf8");
     }
     if (fs.existsSync(path.join(dir, "ui"))) uiDirs.set(mod.name, path.join(dir, "ui"));
+    { const e = fs.existsSync(path.join(dir, "ui")) ? uiEntry(mod.name, path.join(dir, "ui")) : null; if (e) mod.ui = e; else delete mod.ui; }
     mod.profiles = mod.profiles.map((r) => ({ ...r, name: `${mod.name}:${r.name}`, includes: r.includes ?? [], guardian: !!r.guardian }));
     mod.aspects = mod.aspects.map((a) => ({ ...a, name: `${mod.name}:${a.name}` }));
     const q = (n) => (n.includes(":") ? n : `${mod.name}:${n}`);
@@ -404,6 +407,18 @@ export function copyUi(catalog, outDir) {
     for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".html")).sort()) {
       fs.copyFileSync(path.join(dir, f), path.join(outDir, f));
       copied.push(f);
+    }
+  }
+  // browser code: translated per file into <outDir>/<ns>/
+  for (const [ns, dir] of catalog.uiDirs ?? []) {
+    const { files, issues } = compileUi(ns, dir);
+    if (issues.length) throw new CatError(issues[0].error_id, issues[0].description, { ...issues[0].params, file: issues[0].file, line: issues[0].line });
+    if (files.length) fs.rmSync(path.join(outDir, ns), { recursive: true, force: true });
+    for (const [rel, data] of files) {
+      const p = path.join(outDir, ns, rel);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, data);
+      copied.push(`${ns}/${rel}`);
     }
   }
   return copied;
@@ -666,7 +681,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   if (checkMode) {
     const issues = [];
     let cat = null;
-    try { cat = buildCatalog(dir, { modules, issues }); issues.push(...checkUi(cat), ...checkSelfService(cat)); if (!issues.some((i) => i.severity === "error")) issues.push(...serverCheck(cat, server)); } catch (e) {
+    try { cat = buildCatalog(dir, { modules, issues }); issues.push(...checkUi(cat), ...checkUiCode(cat), ...checkSelfService(cat)); if (!issues.some((i) => i.severity === "error")) issues.push(...serverCheck(cat, server)); } catch (e) {
       if (e instanceof CatError) issues.push({ severity: "error", source: "typecat", error_id: e.id, description: e.message, params: e.params });
       else issues.push({ severity: "error", source: "typecat", error_id: "typecat.internal", description: String(e?.message ?? e), params: {} });
     }
