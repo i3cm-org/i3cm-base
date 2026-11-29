@@ -17,6 +17,34 @@ test("locating declarations", () => {
   assert.equal(locate(files, "type", "lend:Missing"), null);
 });
 
+test("locating module code in module.ts", () => {
+  const text = [
+    'export const profiles: ProfileDef[] = [ { name: "check", rights: [] } ];',      // 1: same name, other list
+    'export const carriers: CarrierDef[] = [ { name: "system", profiles: [] } ];',   // 2
+    "export const operations: OperationDef[] = [",                                   // 3
+    '  { name: "remind" },',                                                         // 4
+    '  { name: "check" },',                                                          // 5
+    "];",
+    "export const hooks: HookDef[] = [",                                             // 7
+    '  { type: "lend:Loan", on: "create", phase: "before", op: "check" },',          // 8
+    "];",
+    'export const schedules: ScheduleDef[] = [ { op: "remind", rrule: "FREQ=DAILY" } ];', // 10
+    "export const filters: Record<string, FilterDef> = {",                           // 11
+    "  late: { type: \"lend:Loan\", where: \"due < today()\" },",                // 12
+    '  "open": { type: "lend:Loan", where: "returned = false" },',                   // 13
+    "};",
+  ].join("\n");
+  const code = [{ path: "types/loan.ts", text: "export const x = 1;" }, { path: "module.ts", text }];
+  assert.deepEqual(locate(code, "operation", "check"), { file: "module.ts", line: 5, column: 5 });
+  assert.deepEqual(locate(code, "carrier", "lend:system"), { file: "module.ts", line: 2, column: 43 });
+  assert.deepEqual(locate(code, "hook", "check"), { file: "module.ts", line: 8, column: 55 });
+  assert.deepEqual(locate(code, "schedule", "remind"), { file: "module.ts", line: 10, column: 45 });
+  assert.deepEqual(locate(code, "filter", "lend:late"), { file: "module.ts", line: 12, column: 3 });
+  assert.deepEqual(locate(code, "filter", "lend:open"), { file: "module.ts", line: 13, column: 3 });
+  assert.equal(locate(code, "operation", "missing"), null);
+  assert.equal(locate(code, "hook", "remind"), null);
+});
+
 test("offsets, lines and columns", () => {
   const t = "ab\ncde\nf";
   assert.deepEqual(lineColumn(t, 4), { line: 2, column: 2 });

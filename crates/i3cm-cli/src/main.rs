@@ -14,7 +14,8 @@
 //!   development tenant (no merging; refuses to throw away changes of the other side).
 //!   `i3cm studio register --tenant NAME`: server and tenant of this repository in
 //!   `.i3cm/studio.toml`. `i3cm -C <path> studio|scaffold …` starts in `<path>` (as git does).
-//! * `i3cm scaffold ops --lang rust | ui [--force]`: frames for the IDE in the module repository.
+//! * `i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]`: frames for
+//!   the IDE in the module repository.
 
 use i3cm_cli::{api, config, fuse, scaffold, studio};
 use i3cm_tools::{join, parse, render, Call, Tool, TOOLS};
@@ -50,7 +51,7 @@ fn usage() -> i32 {
          i3cm mount <mountpoint> [--ttl SECONDS]\n       \
          i3cm [-C PATH] studio load|save|status [--force]   module repository <-> development tenant\n       \
          i3cm [-C PATH] studio register --tenant NAME [--server URL] [--token-file FILE]\n       \
-         i3cm [-C PATH] scaffold ops --lang rust | ui [--force]\n       \
+         i3cm [-C PATH] scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]\n       \
          i3cm <tool> args…                 tool on tree paths (tools: {})",
         TOOLS.join(" ")
     );
@@ -240,34 +241,56 @@ fn register(args: &[String], here: &Path) -> i32 {
     0
 }
 
-/// `i3cm scaffold ops --lang rust | ui [--force]` in the module repository.
+const SCAFFOLD_USAGE: &str = "usage: i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]";
+
+/// `i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]` in the
+/// module repository.
 fn scaffold_cmd(args: &[String], here: &Path) -> i32 {
+    let kind = args.first().map(|s| s.as_str());
+    let mut names = vec![];
     let mut rest = args.iter().skip(1);
     while let Some(a) = rest.next() {
         match a.as_str() {
             "--force" => {}
+            "--code" if kind == Some("ui") => {}
             "--lang" => {
                 rest.next();
             }
-            bad => return fail("i3cm scaffold", &format!("unknown option {bad} (supported: --lang, --force)")),
+            name if kind == Some("worker") && !name.starts_with('-') => names.push(name.to_string()),
+            bad => return fail("i3cm scaffold", &format!("unknown option {bad}; {SCAFFOLD_USAGE}")),
         }
     }
     let force = args.iter().any(|a| a == "--force");
+    let code = args.iter().any(|a| a == "--code");
     let Some(repo) = studio::find_repo(here) else {
         return fail("i3cm scaffold", "no i3cm/module.ts here or above");
     };
-    let module = std::fs::read_to_string(repo.join("i3cm/module.ts")).ok().and_then(|s| studio::module_name(&s));
-    let Some(module) = module else {
+    let source = std::fs::read_to_string(repo.join("i3cm/module.ts")).unwrap_or_default();
+    let Some(module) = studio::module_name(&source) else {
         return fail("i3cm scaffold", "module.ts names no module");
     };
-    let files = match args.first().map(|s| s.as_str()) {
-        Some("ops") => match flag(args, "--lang") {
-            Some("rust") => scaffold::ops_rust(&module),
-            Some(l) => return fail("i3cm scaffold", &format!("unknown language {l} (known: {})", scaffold::LANGUAGES.join(" "))),
-            None => return fail("i3cm scaffold", &format!("--lang is required (known: {})", scaffold::LANGUAGES.join(" "))),
+    let lang = |what: &str| match flag(args, "--lang") {
+        Some("rust") => Ok(()),
+        Some(l) => Err(format!("unknown language {l} for {what} (known: {})", scaffold::LANGUAGES.join(" "))),
+        None => Err(format!("--lang is required (known: {})", scaffold::LANGUAGES.join(" "))),
+    };
+    let files = match kind {
+        Some("ops") => match lang("ops") {
+            Ok(()) => scaffold::ops_rust(&module, &scaffold::module_code(&source)),
+            Err(e) => return fail("i3cm scaffold", &e),
         },
-        Some("ui") => scaffold::ui(&module, &scaffold::aspects_in(&scaffold::aspect_sources(&repo))),
-        _ => return fail("i3cm scaffold", "usage: i3cm scaffold ops --lang rust | ui [--force]"),
+        Some("ui") => scaffold::ui(&module, &scaffold::aspects_in(&scaffold::aspect_sources(&repo)), code),
+        Some("worker") => {
+            if let Err(e) = lang("worker") {
+                return fail("i3cm scaffold", &e);
+            }
+            let [name] = names.as_slice() else { return fail("i3cm scaffold", SCAFFOLD_USAGE) };
+            if !scaffold::worker_name_ok(name) {
+                return fail("i3cm scaffold", &format!("{name}: a worker name has lower case letters, digits and -, and starts with a letter"));
+            }
+            scaffold::worker_rust(name)
+        }
+        _ => return fail("i3cm scaffold", SCAFFOLD_USAGE),
     };
     match scaffold::write(&repo, &files, force) {
         Ok(written) => {

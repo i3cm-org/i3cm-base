@@ -3,12 +3,15 @@
 /**
  * Position of a catalog element in the files: `{file, line, column}` (1-based) or null.
  * kind: "type" (class), "aspect" (aspect("name", …)), "profile" (name: "…" in module.ts),
- * "room" (string in the rooms list of module.ts). `files` is a list of `{path, text}`.
+ * "room" (string in the rooms list of module.ts); in the lists of module.ts also "operation"
+ * and "carrier" (`name: "…"`), "hook" and "schedule" (`op: "…"`, the first one naming the
+ * operation) and "filter" (key of `filters`). `files` is a list of `{path, text}`.
  * The local part of a qualified name (`ns:Local`) is what the source spells.
  */
 export function locate(files, kind, name) {
   const local = name.includes(":") ? name.slice(name.indexOf(":") + 1) : name;
   const esc = local.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (LISTS[kind]) return locateInList(files, LISTS[kind], esc);
   const patterns = {
     type: [new RegExp(`\\bclass\\s+${esc}\\b`)],
     aspect: [new RegExp(`\\baspect\\(\\s*["'\`]${esc}["'\`]`)],
@@ -24,6 +27,32 @@ export function locate(files, kind, name) {
       if (kind === "room") index = f.text.indexOf(local, m.index);
       return { file: f.path, ...lineColumn(f.text, index) };
     }
+  }
+  return null;
+}
+
+// Declarations inside one export of module.ts: the export, then the item within it.
+const LISTS = {
+  operation: { list: "operations", item: (n) => `\\bname\\s*:\\s*["'\`]${n}["'\`]` },
+  carrier: { list: "carriers", item: (n) => `\\bname\\s*:\\s*["'\`]${n}["'\`]` },
+  hook: { list: "hooks", item: (n) => `\\bop\\s*:\\s*["'\`]${n}["'\`]` },
+  schedule: { list: "schedules", item: (n) => `\\bop\\s*:\\s*["'\`]${n}["'\`]` },
+  filter: { list: "filters", item: (n) => `(?<=^|[\\s{,])["'\`]?${n}["'\`]?\\s*:\\s*\\{|\\bname\\s*:\\s*["'\`]${n}["'\`]` },
+};
+
+function locateInList(files, { list, item }, esc) {
+  const head = new RegExp(`\\bexport\\s+const\\s+${list}\\b`);
+  const next = /\bexport\s+const\s+\w+/g;
+  const order = (f) => (f.path.endsWith("module.ts") ? 0 : 1);
+  for (const f of [...files].sort((a, b) => order(a) - order(b))) {
+    const h = head.exec(f.text);
+    if (!h) continue;
+    next.lastIndex = h.index + h[0].length;
+    const end = next.exec(f.text)?.index ?? f.text.length;
+    const m = new RegExp(item(esc), "m").exec(f.text.slice(h.index, end));
+    if (!m) continue;
+    const at = h.index + m.index;
+    return { file: f.path, ...lineColumn(f.text, at) };
   }
   return null;
 }

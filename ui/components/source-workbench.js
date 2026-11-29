@@ -8,6 +8,9 @@ import "./code-editor.js";
 import "./diagram.js";
 import "./issue-list.js";
 
+/** Page size for lists read from the API (the maximum of `GET /v1/types/{t}/objects`). */
+const PAGE = 500;
+
 /** A random key for `Idempotency-Key` (crypto.randomUUID needs a secure context). */
 function idempotencyKey() {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
@@ -80,13 +83,25 @@ export class BaseSourceWorkbench extends HTMLElement {
   get api() { return this._api; }
 
   async json(path, opts) { return (await this._api(path, opts)).json(); }
+
+  /** All pages of a list: `next(page, items)` gives the query of the next page; pages of `size`. */
+  async all(path, next, size = PAGE) {
+    const out = [];
+    for (let query = `limit=${size}`; ;) {
+      const page = await this.json(`${path}?${query}`);
+      out.push(...page);
+      if (page.length < size) return out;
+      query = `limit=${size}&${next(page, out)}`;
+    }
+  }
   // a fresh Idempotency-Key per save: a retry of the same request does not write twice
   order(ops) { return this.json("/v1/orders", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey() }, body: JSON.stringify({ ops }) }); }
 
   async start() {
     this.started = true;
     try {
-      const list = await this.json(`/v1/types/${encodeURIComponent(this.a("container-type"))}/objects?limit=200`);
+      const list = await this.all(`/v1/types/${encodeURIComponent(this.a("container-type"))}/objects`,
+        (page) => `after=${encodeURIComponent(page[page.length - 1].id)}`);
       this.select.replaceChildren(...list.map((o) => el("option", { value: o.id }, o.displayName)));
       if (list.length) await this.open(list[0].id);
       else { this.state.textContent = "No module yet: create one with New module."; await this.check(); }
@@ -103,7 +118,7 @@ export class BaseSourceWorkbench extends HTMLElement {
     this.container = { id, name: this.attr(obj, this.a("container-type"), this.a("name-attr")), room: obj.room };
     this.diagram.setAttribute("storage-key", `wb:${this.container.name}`);
     this.diagram.restore();
-    const ends = await this.json(`/v1/objects/${id}/ends/${encodeURIComponent(this.a("file-end"))}?limit=1000`);
+    const ends = await this.all(`/v1/objects/${id}/ends/${encodeURIComponent(this.a("file-end"))}`, (_, all) => `offset=${all.length}`);
     this.files = await Promise.all(ends.map(async (s) => {
       const [o, text] = await Promise.all([this.json(`/v1/objects/${s.id}`), this._api(`/v1/objects/${s.id}/content`).then((r) => r.text()).catch(() => "")]);
       return { id: s.id, path: this.attr(o, this.a("file-type"), this.a("path-attr")) || s.displayName, text, saved: text };
@@ -194,23 +209,28 @@ export class BaseSourceWorkbench extends HTMLElement {
   }
 
   renderPackages() {
-    const groups = [["Types", "types", "type"], ["Aspects", "aspects", "aspect"], ["Profiles", "profiles", "profile"], ["Rooms", "rooms", "room"]];
+    const groups = [["Types", "types", "type"], ["Aspects", "aspects", "aspect"], ["Profiles", "profiles", "profile"], ["Rooms", "rooms", "room"],
+      ["Operations", "operations", "operation"], ["Hooks", "hooks", "hook"], ["Schedules", "schedules", "schedule"],
+      ["Filters", "filters", "filter"], ["Carriers", "carriers", "carrier"]];
+    const short = (name) => (name.includes(":") ? name.split(":")[1] : name);
     this.packagesBox.replaceChildren(...packages(this.catalog || {}, this.container?.name).map((p) => {
       const d = el("details", { class: "wb-pkg", open: p.editable });
       d.append(el("summary", {}, p.name, p.editable ? el("span", { class: "count" }, "editing") : el("span", { class: "count", title: "read only" }, "🔒")));
       for (const [label, key, kind] of groups) {
-        if (!p[key].length) continue;
-        d.append(el("div", { class: "wb-group" }, label), el("ul", { class: "wb-items" }, p[key].map((name) =>
-          el("li", {}, el("a", { class: "link", onclick: () => this.goTo(kind, name, p.editable) }, name.includes(":") ? name.split(":")[1] : name)))));
+        if (!p[key]?.length) continue;
+        d.append(el("div", { class: "wb-group" }, label), el("ul", { class: "wb-items" }, p[key].map((item) => {
+          const { name, label: text } = typeof item === "string" ? { name: item, label: short(item) } : item;
+          return el("li", {}, el("a", { class: "link", onclick: () => this.goTo(kind, name, p.editable, p.name) }, text));
+        })));
       }
       return d;
     }));
   }
 
   /** Open the file of a catalog element at its declaration and show a type in the diagram. */
-  async goTo(kind, name, editable = true) {
+  async goTo(kind, name, editable = true, pkg = null) {
     if (kind === "type") this.diagram.show(name);
-    const module = name.includes(":") ? name.split(":")[0] : null;
+    const module = name.includes(":") ? name.split(":")[0] : pkg;
     if (!editable && module && module !== this.container?.name) return this.showInstalled(module, kind, name);
     const pos = positionOf(this.positions, kind, name, this.container?.name) || locate(this.files, kind, name);
     if (!pos) { this.state.textContent = `${name}: not in the sources of this module`; return; }

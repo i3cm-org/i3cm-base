@@ -244,14 +244,28 @@ pub struct Remote {
     pub files: Vec<TenantFile>,
 }
 
+/// Page size when reading the files of a module (reference ends are read by offset).
+const PAGE: usize = 500;
+const PAGE_STR: &str = "500";
+
 fn fetch(api: &Api, name: &str) -> Result<Remote, String> {
     let list = api.get_json(&format!("/types/{CONTAINER_TYPE}/objects"), &[("attr", "name"), ("eq", name), ("limit", "2")])?;
     let Some(id) = list.as_array().and_then(|a| a.first()).and_then(|o| o["id"].as_str()).map(String::from) else {
         return Ok(Remote { container: None, files: vec![] });
     };
-    let ends = api.get_json(&format!("/objects/{id}/ends/{FILE_END}"), &[("limit", "1000")])?;
+    let mut ends = vec![];
+    loop {
+        let offset = ends.len().to_string();
+        let page = api.get_json(&format!("/objects/{id}/ends/{FILE_END}"), &[("limit", PAGE_STR), ("offset", &offset)])?;
+        let page = page.as_array().cloned().unwrap_or_default();
+        let last = page.len() < PAGE;
+        ends.extend(page);
+        if last {
+            break;
+        }
+    }
     let mut files = vec![];
-    for e in ends.as_array().cloned().unwrap_or_default() {
+    for e in ends {
         let fid = e["id"].as_str().unwrap_or_default().to_string();
         let obj = api.get_json(&format!("/objects/{fid}"), &[])?;
         let path = attr(&obj, FILE_TYPE, "path").and_then(|v| v.as_str()).unwrap_or_default().to_string();
