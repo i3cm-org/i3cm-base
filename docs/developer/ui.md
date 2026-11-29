@@ -174,8 +174,9 @@ offered when its module has at least one aspect in the tenant (inactive modules 
   fires `reveal` with the chosen issue.
 * `<base-source-workbench>`: the three components put together for source files stored as
   objects with content: a container type per module, a file type with a path attribute. Left the
-  packages of the catalog (types, aspects, profiles, rooms; the edited module writable, the
-  others read only), in the middle the editor with the modes type (`types/`, `module.ts`),
+  packages of the catalog (types, aspects, profiles and rooms, and the module code: operations,
+  hooks, schedules, named filters and carriers; the edited module writable, the others read
+  only), in the middle the editor with the modes type (`types/`, `module.ts`),
   aspect (`aspects/`) and view (`ui/`), right the issues, above the diagram. Saving writes the
   contents of all changed files in one order (`content` operations, all or nothing); a new file
   is created, linked and filled in one order, a deleted one is an order too. The unsaved state of all files is sent to `check` (`POST /v1/catalog/check`, see
@@ -183,7 +184,10 @@ offered when its module has at least one aspect in the tenant (inactive modules 
   issues and jumps to declarations (while there are errors the last good catalog stays).
   Without `check` (or if the server lacks it) the installed catalog (`GET /v1/catalog`) is shown,
   and declarations are found in the sources by name. Elements of other modules open read only
-  from their sources (`GET /v1/modules/{name}/sources`).
+  from their sources (`GET /v1/modules/{name}/sources`). An operation, hook, schedule, filter or
+  carrier opens `module.ts` at its declaration; a hook is listed as phase, event, watched type or
+  filter and operation, a schedule as operation and rule, and both open at the first entry that
+  runs the operation. Modules and the files of a module are read in pages of 500.
 
 The logic without DOM (catalog index, diagram model, layout, highlighting, issue conversion,
 finding declarations) lives in `ui/lib/` and has unit tests: `node --test ui/test/*.test.mjs` (Node's test runner,
