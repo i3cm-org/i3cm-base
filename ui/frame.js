@@ -13,6 +13,7 @@ import "./components/source-workbench.js";
 // frame components for people: module console
 import "./components/module-console.js";
 import "./components/version-history.js";
+import "./components/object-form.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
@@ -43,6 +44,24 @@ const UI_DE = {
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
   "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
   "references or other links changed": "Referenzen oder andere Verknüpfungen geändert", "No differences.": "Keine Unterschiede.",
+  "Edit": "Bearbeiten", "New object": "Neues Objekt", "New…": "Neu…", "Create an object": "Ein Objekt anlegen", "Open the new object": "Das neue Objekt öffnen", "Start": "Beginnen",
+  "New {types}": "Neu: {types}", "Version {v} as read": "Gelesen in Version {v}", "Create": "Anlegen", "Save": "Speichern", "Check": "Prüfen",
+  "Lock while editing": "Beim Bearbeiten sperren", "Release lock": "Sperre freigeben", "Nothing changed.": "Nichts geändert.",
+  "The check passed: saving would succeed now.": "Die Prüfung ist bestanden: Speichern würde jetzt gelingen.", "Created.": "Angelegt.", "Saved.": "Gespeichert.",
+  "Locked for you until {time}.": "Für dich gesperrt bis {time}.",
+  "Being edited in an online office until {time} (attributes stay writable).": "Wird bis {time} in einem Online-Office bearbeitet (Attribute bleiben schreibbar).",
+  "Locked by someone else until {time}.": "Von jemand anderem gesperrt bis {time}.",
+  "The lock was not presented or has expired. Lock again and save.": "Die Sperre wurde nicht mitgeschickt oder ist abgelaufen. Sperre erneut und speichere.",
+  "Someone else holds a lock on this object until {time}. Saving is possible after that.": "Jemand anderes hält bis {time} eine Sperre auf diesem Objekt. Danach kann gespeichert werden.",
+  "Someone else saved this object meanwhile (now version {v}).": "Jemand anderes hat dieses Objekt inzwischen gespeichert (jetzt Version {v}).",
+  "Their changes are in the form; your changes are kept. Check and save again.": "Deren Änderungen sind im Formular, deine bleiben erhalten. Prüfe und speichere erneut.",
+  "Changed by them": "Von ihnen geändert", "Both changed these fields; decide which value counts:": "Beide haben diese Felder geändert; entscheide, welcher Wert gilt:",
+  "Field": "Feld", "Theirs": "Deren", "Yours": "Deiner", "Take theirs": "Deren übernehmen", "Keep mine": "Meinen behalten", "required": "Pflicht",
+  "one value per line": "ein Wert je Zeile", "currency": "Währung", "object id": "Objekt-Kennung", "filter loaded entries": "geladene Einträge filtern",
+  "Remove {name}": "{name} entfernen", "Add": "Hinzufügen", "Done": "Fertig", "Change…": "Ändern…", "Choose…": "Auswählen…",
+  "Enter an amount like 12.50.": "Gib einen Betrag wie 12.50 ein.", "Enter a currency code like EUR.": "Gib einen Währungscode wie EUR ein.",
+  "Enter a whole number.": "Gib eine ganze Zahl ein.", "Enter a number.": "Gib eine Zahl ein.", "Enter a date and time.": "Gib Datum und Uhrzeit ein.", "Enter valid JSON.": "Gib gültiges JSON ein.", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
+  "references or other links changed": "Referenzen oder andere Verknüpfungen geändert", "No differences.": "Keine Unterschiede.", "Action": "Aktion", "Reach": "Reichweite", "Transaction": "Transaktion",
   "Name": "Name", "Signed in": "Angemeldet", "Last used": "Zuletzt genutzt", "Expires": "Läuft ab", "Revoke": "Widerrufen",
   "Add a device": "Gerät hinzufügen", "Open the link once on the other device. It is valid for 72 hours.": "Öffne den Link einmal auf dem anderen Gerät. Er gilt 72 Stunden.",
   "Create a sign-in link": "Anmeldelink erstellen", "Open invitations": "Offene Einladungen", "until": "bis", "device": "Gerät",
@@ -133,7 +152,7 @@ function resetSession() {
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map();
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
-  current = null; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
+  current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
   show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
@@ -494,7 +513,7 @@ async function select(aspect, entry, parentName) {
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   $("#summary").querySelectorAll("base-action").forEach((b) => b.addEventListener("done", () => { if (current?.entry === entry) select(aspect, entry, parentName); }));
   tabs([
-    ...(isObject ? [[T("Details"), async () => table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : r.values))]] : []),
+    ...(isObject ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),
     ...(detail.tabs || []).map((t) => [t.label, async () => tabView(aspect, entry.node, t)]),
     [T("Contents"), async () => contentsView(aspect, entry)],
     [T("Index"), async () => indexView(aspect, entry, await nodeIndex(aspect, entry.node, entry.name))],
@@ -503,6 +522,51 @@ async function select(aspect, entry, parentName) {
   ]);
   if (isObject) showLocks(detail.node?.id ?? entry.id, entry);
 }
+
+/** The attributes of an object, with "Edit": a form from the type definitions (the server checks the order). */
+function detailsView(detail, id) {
+  const box = el("div");
+  const show = () => box.replaceChildren(
+    el("div", { class: "of-bar" }, el("fluent-button", { size: "small", onclick: edit }, T("Edit"))),
+    table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : r.values)));
+  const edit = () => {
+    const f = el("base-object-form");
+    Object.assign(f, { api, t: T, lang: navigator.language || "en" });
+    f.addEventListener("cancel", show);
+    box.replaceChildren(f);
+    f.edit(id);
+  };
+  show();
+  return box;
+}
+
+/** A page to create an object: types and room, then the form. */
+async function showCreate() {
+  current = null;
+  const page = $("#page");
+  const msg = el("div", { class: "error", role: "status" });
+  document.querySelector("main").hidden = true;
+  page.hidden = false;
+  let types = [], rooms = {};
+  try { [types, rooms] = await Promise.all([api("/v1/types").then((r) => r.json()), api("/v1/rooms").then((r) => r.json())]); }
+  catch (e) { page.replaceChildren(errorView(e)); return; }
+  const typeSel = el("select", { class: "of-input", id: "new-type", "aria-label": T("Type") }, types.filter((x) => !x.abstract).map((x) => el("option", { value: x.type }, x.type)));
+  const roomSel = el("select", { class: "of-input", id: "new-room", "aria-label": T("Room") }, Object.entries(rooms).map(([n, id]) => el("option", { value: id }, n)));
+  const slot = el("div");
+  const start = () => {
+    const f = el("base-object-form");
+    Object.assign(f, { api, t: T, lang: navigator.language || "en" });
+    f.addEventListener("saved", (ev) => { msg.replaceChildren(el("a", { class: "link", href: `#${q({ a: "_id", n: `o:${ev.detail.id}` })}` }, T("Open the new object"))); });
+    f.addEventListener("cancel", () => slot.replaceChildren());
+    slot.replaceChildren(f);
+    f.create({ types: [typeSel.value], room: roomSel.value });
+  };
+  page.replaceChildren(el("h2", {}, T("New object")),
+    el("div", { class: "of-bar" }, el("label", { for: "new-type" }, T("Type")), typeSel, el("label", { for: "new-room" }, T("Room")), roomSel,
+      el("fluent-button", { appearance: "primary", onclick: start }, T("Start"))),
+    msg, slot);
+}
+$("#new").addEventListener("click", () => showCreate());
 
 /** The versions of an object: list, a state of the past, comparison of two versions. */
 function versionsView(id) {
@@ -651,6 +715,7 @@ async function start() {
   // the control panel only for tenant administrators (others get 404 and see no button)
   const admin = await fetch(config.apiBase + "/v1/workers", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false);
   $("#drones").hidden = !admin; $("#modules").hidden = !admin;
+  $("#new").hidden = false;
   show("#app");
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get("p")) showPage(h.get("p"));
