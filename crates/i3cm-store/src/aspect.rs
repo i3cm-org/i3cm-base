@@ -275,15 +275,17 @@ pub fn cell_text(v: &Value) -> String {
     }
 }
 
-/// Sort key of a tab cell, compared like the SQL sort: numbers (and amounts) by value, every
-/// other value as lower-case text (ISO dates and times sort correctly as text).
+/// Sort key of a tab cell, compared like the SQL sort: numbers, integer and decimal attributes and
+/// amounts by value, every other value as lower-case text (ISO dates and times sort correctly as
+/// text). A string is only read as a number when the column is numeric by its catalog type
+/// (decimals arrive as text); a text attribute holding "10" and "9" sorts as text.
 #[derive(Debug, PartialEq, PartialOrd)]
 enum SortKey {
     Num(f64),
     Text(String),
 }
 
-fn sort_key(v: &Value) -> Option<SortKey> {
+fn sort_key(v: &Value, numeric: bool) -> Option<SortKey> {
     let one = match v {
         Value::Array(xs) if xs.is_empty() => return None,
         Value::Array(xs) if xs.len() == 1 => &xs[0],
@@ -306,7 +308,8 @@ fn sort_key(v: &Value) -> Option<SortKey> {
             if t.is_empty() {
                 None
             } else {
-                Some(num(&t).map(SortKey::Num).unwrap_or(SortKey::Text(t)))
+                let n = if numeric { num(&t) } else { None };
+                Some(n.map(SortKey::Num).unwrap_or(SortKey::Text(t)))
             }
         }
     }
@@ -670,6 +673,30 @@ impl Store {
         }
     }
 
+    /// Is a column numeric by its catalog type? Walks a plain dotted path from `start` over
+    /// reference ends; the last step must be an integer or decimal attribute. Computed steps
+    /// (`count()` and the like) and system attributes are not: their JSON type decides.
+    fn column_numeric(&self, start: &str, path: &str) -> bool {
+        let steps: Vec<&str> = path.split('.').collect();
+        if steps.is_empty() || steps.iter().any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')) {
+            return false;
+        }
+        let mut cur = start.to_string();
+        for s in &steps[..steps.len() - 1] {
+            let set: BTreeSet<String> = [cur.clone()].into_iter().collect();
+            match self.model.end_by_name(&set, s) {
+                Some((r, i3cm_core::catalog::Side::Holder)) => cur = r.target.type_name.clone(),
+                Some((r, i3cm_core::catalog::Side::Target)) => cur = r.holder.type_name.clone(),
+                None => return false,
+            }
+        }
+        let last = steps[steps.len() - 1];
+        self.model
+            .path_defining_type(&cur, last)
+            .and_then(|d| d.attributes.iter().find(|x| x.name == last))
+            .is_some_and(|ad| matches!(Col::of(&ad.vt), Col::Int | Col::Num))
+    }
+
     async fn node_def<'b>(&self, nav: &StoreNav<'_>, a: &'b AspectDef, id: Uuid) -> Result<(Arc<ObjectView>, String, Option<&'b NodeDef>)> {
         let v = nav.view(id).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
         let set: BTreeSet<String> = v.types.iter().map(|t| t.type_name.clone()).collect();
@@ -911,7 +938,7 @@ impl Store {
             NodeRef::Group(keys) => return self.group_tab(ctx, &nav, a, &keys, tab, sort, page, lang).await,
             _ => return Err(BaseError::not_found("aspect.no_tab", "no such tab").with("tab", tab)),
         };
-        let (_, _, n) = self.node_def(&nav, a, id).await?;
+        let (_, nt, n) = self.node_def(&nav, a, id).await?;
         let t = n.and_then(|n| n.tabs.iter().find(|t| t.label == tab)).ok_or_else(|| BaseError::not_found("aspect.no_tab", "no such tab").with("tab", tab))?.clone();
         let mut rows = vec![];
         for row in self.objects_of(&nav, id, &t.path).await? {
@@ -927,7 +954,8 @@ impl Store {
             if col >= t.columns.len() {
                 return Err(BaseError::invalid("aspect.bad_sort", "sort names a column index of the tab").with("sort", col.to_string()));
             }
-            let mut keyed: Vec<(Option<SortKey>, TabRow)> = rows.into_iter().map(|r| (sort_key(&r.cells[col]), r)).collect();
+            let numeric = self.column_numeric(&nt, &format!("{}.{}", t.path, t.columns[col].path));
+            let mut keyed: Vec<(Option<SortKey>, TabRow)> = rows.into_iter().map(|r| (sort_key(&r.cells[col], numeric), r)).collect();
             keyed.sort_by(|a, b| cmp_keys(&a.0, &b.0, desc));
             rows = keyed.into_iter().map(|(_, r)| r).collect();
         }
@@ -1053,10 +1081,11 @@ impl Store {
                 // only the sort column for every row, a few objects at a time
                 let e = expr(&t.columns[col].path)?;
                 let e = &e;
+                let numeric = self.column_numeric(&a.entry.type_name, &t.columns[col].path);
                 let mut keyed: Vec<(Option<SortKey>, Uuid)> = stream::iter(all)
                     .map(|id| async move {
                         let vals = eval(nav, e, &[Item::Obj(id)]).await?;
-                        Ok::<_, BaseError>((sort_key(&Value::Array(vals.iter().map(|i| i.to_json()).collect())), id))
+                        Ok::<_, BaseError>((sort_key(&Value::Array(vals.iter().map(|i| i.to_json()).collect()), numeric), id))
                     })
                     .buffered(TAB_READ_PARALLEL)
                     .try_collect()
@@ -1519,7 +1548,11 @@ mod sort_tests {
     use serde_json::json;
 
     fn order(cells: &[Value], desc: bool) -> Vec<String> {
-        let mut k: Vec<(Option<SortKey>, String)> = cells.iter().map(|c| (sort_key(c), cell_text(c))).collect();
+        order_as(cells, desc, true)
+    }
+
+    fn order_as(cells: &[Value], desc: bool, numeric: bool) -> Vec<String> {
+        let mut k: Vec<(Option<SortKey>, String)> = cells.iter().map(|c| (sort_key(c, numeric), cell_text(c))).collect();
         k.sort_by(|a, b| cmp_keys(&a.0, &b.0, desc));
         k.into_iter().map(|(_, t)| t).collect()
     }
@@ -1533,5 +1566,17 @@ mod sort_tests {
         assert_eq!(order(&text, false), vec!["2026-11-24T08:00:00+00:00", "A", "b", ""]);
         let money = [json!([{"amount": "12.50", "currency": "EUR"}]), json!([{"amount": "3", "currency": "EUR"}])];
         assert_eq!(order(&money, false), vec!["3 EUR", "12.50 EUR"]);
+    }
+
+    #[test]
+    fn number_like_text_sorts_as_text_unless_the_column_is_numeric() {
+        let cells = [json!(["9"]), json!(["10"]), json!(["2.5"]), json!([])];
+        // a text attribute: "10" < "2.5" < "9", like lower() in SQL
+        assert_eq!(order_as(&cells, false, false), vec!["10", "2.5", "9", ""]);
+        // a decimal attribute arrives as text and sorts by value
+        assert_eq!(order_as(&cells, false, true), vec!["2.5", "9", "10", ""]);
+        // JSON numbers (integers, counts) sort by value in either case
+        let nums = [json!([9]), json!([10]), json!([2])];
+        assert_eq!(order_as(&nums, false, false), vec!["2", "9", "10"]);
     }
 }

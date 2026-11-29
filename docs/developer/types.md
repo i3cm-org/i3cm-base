@@ -126,8 +126,9 @@ export const folders = aspect("folders", {
 
 A column that is a plain attribute of the entry type itself sorts in the database; any other column
 (a computed path, an attribute of a supertype or host type) sorts in memory, for groups of up to
-5,000 objects (`aspect.sort_too_large` beyond). Both compare numbers and amounts by value and every
-other value as lower-case text, with empty cells last. An export (CSV, XLSX) holds at most 20,000
+5,000 objects (`aspect.sort_too_large` beyond). Both compare numbers, integer and decimal attributes and
+amounts by value and every other value as lower-case text, with empty cells last; a text attribute
+holding "10" and "9" sorts as text. An export (CSV, XLSX) holds at most 20,000
 rows; open a deeper group for more. A group the caller cannot read any object of does not exist for
 them (`aspect.no_group`). Each level of `groupTabs` is a record; tab names must not be empty, and the
 column labels of a tab must be distinct.
