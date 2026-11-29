@@ -42,11 +42,11 @@ const LISTS = {
 
 function locateInList(files, { list, item }, esc) {
   const head = new RegExp(`\\bexport\\s+const\\s+${list}\\b`);
-  const next = /\bexport\s+const\s+\w+/g;
   const order = (f) => (f.path.endsWith("module.ts") ? 0 : 1);
   for (const f of [...files].sort((a, b) => order(a) - order(b))) {
     const h = head.exec(f.text);
     if (!h) continue;
+    const next = /\bexport\s+const\s+\w+/g;
     next.lastIndex = h.index + h[0].length;
     const end = next.exec(f.text)?.index ?? f.text.length;
     const m = new RegExp(item(esc), "m").exec(f.text.slice(h.index, end));

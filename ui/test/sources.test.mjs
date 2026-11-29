@@ -43,6 +43,13 @@ test("locating module code in module.ts", () => {
   assert.deepEqual(locate(code, "filter", "lend:open"), { file: "module.ts", line: 13, column: 3 });
   assert.equal(locate(code, "operation", "missing"), null);
   assert.equal(locate(code, "hook", "remind"), null);
+  // the list may be in several files: each file is searched within its own list
+  const two = [
+    { path: "module.ts", text: 'export const operations = [ { name: "a" } ];\nexport const hooks = [];\n' },
+    { path: "more/module.ts", text: '// other\nexport const operations = [\n  { name: "b" },\n];\n' },
+  ];
+  assert.deepEqual(locate(two, "operation", "b"), { file: "more/module.ts", line: 3, column: 5 });
+  assert.deepEqual(locate(two, "operation", "a"), { file: "module.ts", line: 1, column: 31 });
 });
 
 test("offsets, lines and columns", () => {
