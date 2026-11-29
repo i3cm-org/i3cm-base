@@ -470,7 +470,7 @@ impl Exec<'_> {
                 return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
             }
             let mine = holder == self.ctx.order.holder.unwrap_or(self.ctx.me());
-            return Err(BaseError::conflict("lock.held", if mine { "the object is locked by another lock of yours or a read lock" } else { "the object is locked by someone else" })
+            return Err(BaseError::conflict("lock.held", if mine { "the object is under a lock of yours that this order did not present (or under a read lock)" } else { "the object is locked by someone else" })
                 .with("id", oid.to_string())
                 .with("holder", holder.to_string())
                 .with("expires", until)

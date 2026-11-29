@@ -13,7 +13,9 @@ modules. Tenants and their administrators are described in [../tenant-admin/](..
 ## Install
 
 The image contains the server (`i3cm-server`), the agent program (`i3cm`), the catalog of the
-kernel, Node and `typecat` (for source checks) and the mandatory modules `tasks` and `dms`.
+kernel, Node and `typecat` (for source checks) and the mandatory modules `tasks` and `dms`. Both
+programs are in `/usr/local/bin`, on the `PATH` of the container, so `exec server i3cm-server …`
+works; a setup that mounts the binaries elsewhere calls them by their full path.
 
 ```sh
 docker compose -f deploy/compose.yaml up -d --build
@@ -31,8 +33,13 @@ local `GET /health`); compose restarts the server unless it was stopped.
 lasting tokens (see [tokens-backup-fuse.md](tokens-backup-fuse.md)). The server listens on port 8480.
 TLS belongs to a reverse proxy in front of it.
 
-`deploy/compose.ui.yaml` adds the browser UI: a static file server (nginx) delivers `ui/` and passes
-`/v1`, `/` (self-description) and the guide to the server under the same origin.
+`deploy/compose.ui.yaml` adds the browser UI: a static file server (nginx) delivers `ui/` at `/` and
+passes everything under `/v1`, `/health`, `/guide/agents`, `/openapi.json` and `/skill.zip` to the server under the
+same origin, `http://localhost:8090` by default (`I3CM_UI_PORT`). The server's own entry page `/` is
+not reachable there (it is the UI). In this setup the server port 8480 is not published: call the API
+from the host through the UI port, e.g.
+`curl -H "Authorization: Bearer $TOKEN" http://localhost:8090/v1/me`. `deploy/compose.yaml` publishes
+8480 directly.
 
 Without Docker, build with `cargo build --release -p i3cm-server -p i3cm-cli` and the catalog with
 `make catalog`, then run `i3cm-server serve` with the settings from [configuration.md](configuration.md).

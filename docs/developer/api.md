@@ -8,7 +8,10 @@ self-description: `GET /` (entry page), `/guide/agents` (guide for agents), `/op
 `{"error_id": "...", "description": "...", "params": {...}, "hint": "..."}` with status 400 (invalid),
 401 (no or unknown token), 404 (not found or not allowed: both look the same), 409 (conflict,
 integrity), 422 (refused by a module's domain rules), 500. Every error carries a `hint` with the
-next step; the user interface shows it below the message.
+next step; the user interface shows it below the message. Requests refused before they reach an
+endpoint answer in the same form: an id that is no UUID or a body that is not the expected JSON is
+400 `request.invalid`, an unknown path 404 `request.unknown_path`, a method the path does not take
+405 `request.method_not_allowed`.
 
 ## Limits
 
@@ -73,7 +76,8 @@ number and goes on; one that already wrote something is refused with `order.retr
 written; the server repeats such an order once by itself, clients may repeat it with the
 same `Idempotency-Key`. Versions therefore form a clean chain per object, and each committed
 writing transaction gets the next number of its tenant's sequence, taken right before the commit
-(gap-free, in commit order; read-only orders, refused orders and dry runs take none). Keep orders
+(gap-free, in commit order; read-only orders and refused orders take none). A dry run reports
+the number it would have taken; it is not committed and never becomes a version. Keep orders
 short: an operation holds what it locked until its order ends.
 
 ### Versions and conflicts
@@ -91,7 +95,8 @@ whole order is refused with 409 `version.changed` (`params.id`, `expected`, `cur
 object in an aspect carries `_version` in its front matter; writing the index back with it
 writes only if nobody changed the object since. `GET /v1/objects/{id}?at=<version>` answers with
 the version of the state shown at that point. Without an expected version the last writer wins. The version after a write is
-the order's `txn`.
+the order's `txn`: versions are numbers of the tenant's sequence, not counters per object (an
+object may go from 81858 to 81861).
 
 ### Locks
 
@@ -108,7 +113,11 @@ up to `limit` objects of a named filter that the caller may lock and nobody else
 filter and the right are checked again once the objects are held, so an object another order
 changed meanwhile is left out. Locking needs write on the object, or read on it and create on a
 type that can be attached to it and is not attached yet. The answer
-names the lock (`lock`), the objects and when it expires. Orders present the locks they hold with
+names the lock (`lock`), the objects and when it expires:
+`{"lock": "lk_…", "mode": "write", "objects": ["<id>"], "expires": "2026-11-29T10:00:00Z"}`. A lock by
+filter that finds nothing to lock creates no lock and answers `{"lock": null, "objects": [],
+"expires": null}`. `GET /v1/locks` lists the caller's locks that have not expired
+(`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts). Orders present the locks they hold with
 `"locks": ["lk_…"]` (or the header `I3cm-Lock: lk_…`, on every writing request including files of
 aspects); `"release": true` (header `I3cm-Lock-Release: true`) releases, when the order commits,
 the objects of those locks that the order wrote; the other objects stay locked.
@@ -116,9 +125,10 @@ the objects of those locks that the order wrote; the other objects stay locked.
 (`lock.not_in_lock` for one it does not hold; the answer names `remaining`). Writes that meet an
 order holding the same object are repeated once by the server. Every writer that does not
 present the lock, its holder included, is refused with 409 `lock.held` (`params.holder`,
-`expires`). A presented lock counts only for its holder and only as a write lock: someone else's
+`expires`): when `holder` is the caller, the order simply did not present the caller's own lock. A presented lock counts only for its holder and only as a write lock: someone else's
 lock id, or an own read lock, does not open an object. A caller who may not read an object gets
-404 `rights.denied` instead of `lock.held` or `version.changed`. `POST /v1/locks/{id}/refresh {"ttl": …}` extends a lock, `DELETE /v1/locks/{id}`
+404 `rights.denied` instead of `lock.held` or `version.changed`. `POST /v1/locks/{id}/refresh {"ttl": …}` sets the lock to expire `ttl` seconds from now (default
+10 minutes; this may also shorten it), `DELETE /v1/locks/{id}`
 releases it; whoever may grant rights in the rooms of the objects can break someone else's lock
 with `DELETE /v1/locks/{id}?break=true` (recorded). There are no transactions across orders: what
 belongs together goes into one order.
@@ -156,8 +166,8 @@ back as `integrity.violated` with a list of violations.
 
 `GET /v1/filters/{ns:name}/events` reports objects that entered or left a named filter (the same
 detection as filter hooks of modules: only filters without `%me`, time or reference paths). Each
-event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers count per tenant and
-follow the order in which orders committed. A filter whose type the caller cannot read anywhere, or
+event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers grow per tenant in the
+order in which orders committed; they are not contiguous and need not start small. A filter whose type the caller cannot read anywhere, or
 whose module is not active, is `404 filter.unknown`; a subscriber gets only events of
 objects it may read (a leave of a deleted object: if it could read objects of the type in that
 room). Two ways to receive them:
@@ -232,6 +242,36 @@ templates, in the identity it was made for, with that identity's rights at the t
   first carrier); they follow the module's catalog on every scheduler pass (new ones created,
   removed ones deleted, changed rules taken over, a resting state kept).
 
+## Objects: bodies and answers
+
+The single-operation shortcuts take the same fields as the operations of an order:
+
+* `POST /v1/objects` `{"room": "<room id>", "types": {"ns:Type": {attributes}, …}}` creates an
+  object in that room; the answer is that of an order (see [Orders](#orders)), the new id under
+  `created.new`.
+* `PATCH /v1/objects/{id}` `{"types": {"ns:Type": {attributes to change}}}` changes attributes of
+  parts the object has; attributes not named stay as they are. `If-Match: "<version>"` makes it
+  conditional.
+* `DELETE /v1/objects/{id}`, `POST`/`DELETE /v1/objects/{id}/types/{type}` (body: the attributes),
+  `POST /v1/objects/{id}/move {"room": "<id>"}`, `POST /v1/references {"reference", "from", "to"}`.
+
+`GET /v1/objects/{id}` answers the current state with the readable parts only:
+
+```json
+{"id": "<id>", "room": "<room id>", "deleted": false, "created_by": "<account>", "created_at": "2026-11-29T09:00:00Z",
+ "types": [{"type": "tasks:Task", "implied": false, "displayName": "First task", "displayDescription": ""}],
+ "parts": [{"type": "tasks:Task", "attributes": {"subject": "First task", "status": "open"}}],
+ "content": null, "texts": [], "_version": 17}
+```
+
+`content` is `{"sha256", "size", "mediaType", "filename"}` when the object has content; `texts`
+names the text types it has. Lists (`GET /v1/types/{type}/objects`, `…/ends/{end}`,
+`GET /v1/rooms/{id}/objects`) answer an array of summaries
+`[{"id", "displayName", "types": ["ns:Type"]}]`, with `value` when listed by `attr`; read an object
+for its attributes, or several at once with `POST /v1/objects/batch`. `GET /v1/types` names the
+types of the active modules with their required attributes; `GET /v1/types/{type}` gives one type
+in full (value types, enum values, content, texts, the references that end at it).
+
 ## Uploads
 
 A file is uploaded first and assigned afterwards: the upload takes one file and returns one handle
@@ -249,7 +289,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"parts": 2}' $SERVER/v1/uplo
 
 * `mediaType`, `filename` and `sha256` are optional when opening (body, or query with `?single=1`).
   A `content` operation that names no `mediaType` or `filename` takes them from the upload
-  (`content.media_type_missing` if neither has one). A wrong `sha256` is `upload.checksum_mismatch`.
+  (`content.media_type_missing` if neither has one). A `sha256` that is not 64 hexadecimal
+characters is `upload.bad_checksum`; one that does not match the bytes is `upload.checksum_mismatch`.
 * Completing assembles the parts (the upload shows `completing` meanwhile); a second `complete`
   while it runs is `upload.completing`, after it the same answer again.
 * Parts are numbered from 1 without gaps and may have any size up to the part limit (there is no
@@ -259,8 +300,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"parts": 2}' $SERVER/v1/uplo
   number already sent are `upload.part_conflict`.
 * Downloads (`GET /v1/objects/{id}/content` and files of aspects backed by content) answer one range per request; a `Range` header that is not a single `bytes=` range is
   ignored and the whole content is sent (as HTTP allows), an unsatisfiable one gives 416.
-* `GET /v1/uploads/{id}` shows state (`open`, `complete`, `consumed`, `expired`) and the parts
-  received, so an interrupted transfer can resume with the missing parts.
+* `GET /v1/uploads/{id}` shows state (`open`, `complete`, `consumed`, `expired`) and, while it is
+  open, the parts received, so an interrupted transfer can resume with the missing parts (after
+  `complete` the list is empty).
 * A handle belongs to the account that opened it; others get `upload.not_found`. It is used up by its
   first assignment (`upload.consumed`) and expires unassigned after the time in [Limits](#limits)
   (`upload.expired`).
@@ -297,6 +339,9 @@ fresh key with every order.
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by name and `root` |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree |
+| `GET /v1/types` | types of the active modules: `[{"type", "abstract", "extends", "required": [...], "attributes": {"name": "kind"}}]` |
+| `GET /v1/types/{type}` | one type in full and the references that end at it (`type.unknown` for a type of no active module) |
+| `GET /v1/locks` | the caller's locks (see [Locks](#locks)) |
 | `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), not combinable with `attr`/`desc`/`offset` (`list.where_combined`) |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
 | `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles |
@@ -480,8 +525,9 @@ operation: `POST /v1/orders`, the single-operation shortcuts (`POST`/`PATCH`/`DE
 `/v1/references…`), writes to files of aspects (FUSE, `PUT /v1/aspects/{a}/file`, drops) and the tools.
 Writes of content and texts (`content`, `text`, `PUT …/content`, `PUT …/texts/…`, files written
 through views) run the hooks `on: "content"` and `on: "text"`; filter hooks run at the end of every
-order (see [modules](modules.md)). Errors from module code come back with status 400 and the
-module's error id.
+order (see [modules](modules.md)). Errors from module code come back with the module's error id and
+the status it set (400, 404, 409 or 422; 400 otherwise); kernel errors module code passes on keep
+their status.
 
 ## Development tenants and source checks (studio)
 

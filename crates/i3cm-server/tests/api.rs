@@ -1141,6 +1141,39 @@ async fn self_description_version_and_paths() {
     assert_eq!(nodes, vec!["g:2026-11-24".to_string(), format!("o:{m}")]);
 }
 
+/// Requests refused before an endpoint answer in the error format with an id and a hint; the
+/// type listing names the types of the active modules.
+#[tokio::test]
+async fn refused_requests_are_json_and_types_are_listed() {
+    let env = env().await;
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    for (path, status, id) in [("/v1/objects/xyz", 400, "request.invalid"), ("/v1/nothing-here", 404, "request.unknown_path")] {
+        let r = http.get(format!("{base}{path}")).bearer_auth(&env.init.token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), status, "{path}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error_id"], json!(id), "{path}: {v}");
+        assert!(v["hint"].as_str().is_some_and(|h| !h.is_empty()), "{path}: {v}");
+    }
+    let r = http.delete(format!("{base}/v1/rooms")).bearer_auth(&env.init.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 405);
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], json!("request.method_not_allowed"));
+    // a body that is not the expected JSON
+    let r = http.post(format!("{base}/v1/objects")).bearer_auth(&env.init.token).header("Content-Type", "application/json").body("{\"types\": 3}").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], json!("request.invalid"));
+    let types: Value = http.get(format!("{base}/v1/types")).bearer_auth(&env.init.token).send().await.unwrap().json().await.unwrap();
+    let person = types.as_array().unwrap().iter().find(|t| t["type"] == json!("base:Person")).expect("base:Person listed");
+    assert!(person["attributes"].is_object());
+    let one: Value = http.get(format!("{base}/v1/types/base:Person")).bearer_auth(&env.init.token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(one["type"]["name"], json!("base:Person"));
+    let r = http.get(format!("{base}/v1/types/x:Nothing")).bearer_auth(&env.init.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], json!("type.unknown"));
+    let locks: Value = http.get(format!("{base}/v1/locks")).bearer_auth(&env.init.token).send().await.unwrap().json().await.unwrap();
+    assert!(locks["locks"].is_array(), "{locks}");
+}
+
 #[tokio::test]
 async fn unused_tokens_lapse() {
     let env = env().await;
@@ -2187,7 +2220,7 @@ async fn locks_hold_objects() {
     let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
     let req = |v: Value| -> i3cm_store::leases::LockRequest { serde_json::from_value(v).unwrap() };
     let g = env.store.lock_objects(&ctx, &req(json!({"objects": [x], "ttl": 60}))).await.unwrap();
-    assert!(g.lock.starts_with("lk_"));
+    assert!(g.lock.clone().unwrap().starts_with("lk_"));
     let upd = |locks: Vec<String>, release: bool| -> i3cm_store::Order {
         serde_json::from_value(json!({"ops": [{"op": "update", "id": x.to_string(), "types": {"base:Person": {"lastName": "l"}}}], "locks": locks, "release": release})).unwrap()
     };
@@ -2196,7 +2229,7 @@ async fn locks_hold_objects() {
     // a second write lock or a read lock on the same object is refused
     assert_eq!(env.store.lock_objects(&ctx, &req(json!({"objects": [x], "mode": "read"}))).await.unwrap_err().error_id, "lock.held");
     let mut c = ctx.clone();
-    env.store.execute(&mut c, &upd(vec![g.lock.clone()], true)).await.unwrap();
+    env.store.execute(&mut c, &upd(vec![g.lock.clone().unwrap()], true)).await.unwrap();
     // released with the commit
     let mut c = ctx.clone();
     env.store.execute(&mut c, &upd(vec![], false)).await.unwrap();
@@ -2205,14 +2238,14 @@ async fn locks_hold_objects() {
     let r2 = env.store.lock_objects(&ctx, &req(json!({"objects": [x], "mode": "read"}))).await.unwrap();
     let mut c = ctx.clone();
     assert_eq!(env.store.execute(&mut c, &upd(vec![], false)).await.unwrap_err().error_id, "lock.held");
-    env.store.release_lock(&ctx, &r1.lock, false).await.unwrap();
-    env.store.release_lock(&ctx, &r2.lock, false).await.unwrap();
+    env.store.release_lock(&ctx, &r1.lock.clone().unwrap(), false).await.unwrap();
+    env.store.release_lock(&ctx, &r2.lock.clone().unwrap(), false).await.unwrap();
     // refresh and expiry
     let g2 = env.store.lock_objects(&ctx, &req(json!({"objects": [x]}))).await.unwrap();
-    env.store.refresh_lock(&ctx, &g2.lock, Some(120)).await.unwrap();
-    assert_eq!(env.store.refresh_lock(&ctx, &g2.lock, Some(5)).await.unwrap_err().error_id, "lock.bad_ttl");
+    env.store.refresh_lock(&ctx, &g2.lock.clone().unwrap(), Some(120)).await.unwrap();
+    assert_eq!(env.store.refresh_lock(&ctx, &g2.lock.clone().unwrap(), Some(5)).await.unwrap_err().error_id, "lock.bad_ttl");
     let c0 = env.store.client().await.unwrap();
-    c0.execute("UPDATE lease SET expires_at = now() - interval '1 second' WHERE id=$1", &[&g2.lock]).await.unwrap();
+    c0.execute("UPDATE lease SET expires_at = now() - interval '1 second' WHERE id=$1", &[&g2.lock.clone().unwrap()]).await.unwrap();
     let mut c = ctx.clone();
     env.store.execute(&mut c, &upd(vec![], false)).await.unwrap();
     // a named filter: only matching objects, each at most once
@@ -2226,17 +2259,23 @@ async fn locks_hold_objects() {
     assert_eq!(f1.objects.len(), 1);
     assert!(!f2.objects.contains(&f1.objects[0]), "a locked object is not handed out again");
     assert!(!f1.objects.contains(&r.created["s"]) && !f2.objects.contains(&r.created["s"]));
+    // nothing left to lock: no lock comes into being, and the answer says so
+    let f3 = env.store.lock_objects(&ctx, &req(json!({"filter": "@t:big", "limit": 5}))).await.unwrap();
+    assert!(f3.lock.is_none() && f3.expires.is_none() && f3.objects.is_empty(), "{f3:?}");
+    // the caller's locks are listed
+    let held: Vec<String> = env.store.held_locks(&ctx).await.unwrap().into_iter().map(|h| h.lock).collect();
+    assert!(held.contains(&f1.lock.clone().unwrap()) && held.contains(&f2.lock.clone().unwrap()), "{held:?}");
     // breaking someone else's lock: a person without grant may not
     let (p, pc) = env.person("pia", &[]).await;
     let _ = (p, pc);
     let pctx = env.store.ctx(env.init.tenant, p).await.unwrap();
-    assert!(env.store.release_lock(&pctx, &f1.lock, true).await.is_err());
-    env.store.release_lock(&ctx, &f2.lock, false).await.unwrap();
+    assert!(env.store.release_lock(&pctx, &f1.lock.clone().unwrap(), true).await.is_err());
+    env.store.release_lock(&ctx, &f2.lock.clone().unwrap(), false).await.unwrap();
     let pg = env.store.lock_objects(&ctx, &req(json!({"objects": [x]}))).await.unwrap();
     // the admin breaks a lock held under another name: recorded
-    c0.execute("UPDATE lease SET holder=$2 WHERE id=$1", &[&pg.lock, &p]).await.unwrap();
-    env.store.release_lock(&ctx, &pg.lock, true).await.unwrap();
-    let n: i64 = c0.query_one("SELECT count(*) FROM lease_break WHERE lease=$1", &[&pg.lock]).await.unwrap().get(0);
+    c0.execute("UPDATE lease SET holder=$2 WHERE id=$1", &[&pg.lock.clone().unwrap(), &p]).await.unwrap();
+    env.store.release_lock(&ctx, &pg.lock.clone().unwrap(), true).await.unwrap();
+    let n: i64 = c0.query_one("SELECT count(*) FROM lease_break WHERE lease=$1", &[&pg.lock.clone().unwrap()]).await.unwrap().get(0);
     assert_eq!(n, 1);
 }
 
@@ -2264,19 +2303,19 @@ async fn presented_locks_belong_to_their_holder() {
     let g = env.store.lock_objects(&ctx, &req(json!({"objects": [x], "ttl": 60}))).await.unwrap();
     // someone else's lock id does not open the object
     let mut c = wctx.clone();
-    assert_eq!(env.store.execute(&mut c, &upd(vec![g.lock.clone()], None)).await.unwrap_err().error_id, "lock.held");
+    assert_eq!(env.store.execute(&mut c, &upd(vec![g.lock.clone().unwrap()], None)).await.unwrap_err().error_id, "lock.held");
     // a caller without read learns neither lock nor version
     let mut c = nctx.clone();
     assert_eq!(env.store.execute(&mut c, &upd(vec![], None)).await.unwrap_err().error_id, "rights.denied");
     let mut c = nctx.clone();
     assert_eq!(env.store.execute(&mut c, &upd(vec![], Some(1))).await.unwrap_err().error_id, "rights.denied");
     assert_eq!(env.store.lock_objects(&nctx, &req(json!({"objects": [x]}))).await.unwrap_err().error_id, "rights.denied");
-    env.store.release_lock(&ctx, &g.lock, false).await.unwrap();
+    env.store.release_lock(&ctx, &g.lock.clone().unwrap(), false).await.unwrap();
     // an own read lock does not allow writing
     let r = env.store.lock_objects(&ctx, &req(json!({"objects": [x], "mode": "read"}))).await.unwrap();
     let mut c = ctx.clone();
-    assert_eq!(env.store.execute(&mut c, &upd(vec![r.lock.clone()], None)).await.unwrap_err().error_id, "lock.held");
-    env.store.release_lock(&ctx, &r.lock, false).await.unwrap();
+    assert_eq!(env.store.execute(&mut c, &upd(vec![r.lock.clone().unwrap()], None)).await.unwrap_err().error_id, "lock.held");
+    env.store.release_lock(&ctx, &r.lock.clone().unwrap(), false).await.unwrap();
     let mut c = ctx.clone();
     env.store.execute(&mut c, &upd(vec![], None)).await.unwrap();
 }

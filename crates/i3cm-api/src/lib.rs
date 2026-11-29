@@ -183,7 +183,37 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .route("/v1/catalog/check", post(catalog_check))
         .with_state(Mods { store: store.clone(), rt })
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20));
-    base_router(store).merge(mods)
+    base_router(store).merge(mods).layer(axum::middleware::from_fn(json_errors))
+}
+
+/// Requests the framework refuses before a handler runs (an id that is no UUID, a body that is not
+/// the expected JSON, an unknown path or method) answer in the same error format as everything
+/// else, with an error id and a hint.
+async fn json_errors(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let res = next.run(req).await;
+    let status = res.status();
+    let id = match status.as_u16() {
+        400 | 422 => "request.invalid",
+        404 => "request.unknown_path",
+        405 => "request.method_not_allowed",
+        413 => "request.too_large",
+        415 => "request.unsupported_media_type",
+        _ => return res,
+    };
+    let ct = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if ct.starts_with("application/json") || ct.starts_with("text/event-stream") || !(ct.is_empty() || ct.starts_with("text/plain")) {
+        return res;
+    }
+    let body = axum::body::to_bytes(res.into_body(), 64 << 10).await.unwrap_or_default();
+    let text = String::from_utf8_lossy(&body).trim().to_string();
+    let description = if text.is_empty() { status.canonical_reason().unwrap_or("request refused").to_lowercase() } else { text };
+    let code = if status.as_u16() == 422 { StatusCode::BAD_REQUEST } else { status };
+    let e = BaseError::invalid(id, description);
+    let mut v = serde_json::to_value(&e).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("hint".into(), json!(i3cm_core::hints::hint_for(id).unwrap_or("")));
+    }
+    (code, Json(v)).into_response()
 }
 
 fn base_router(store: Store) -> Router {
@@ -211,7 +241,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/uploads/{id}/parts/{n}", axum::routing::put(files::put_part))
         .route("/v1/uploads/{id}/complete", post(files::complete))
         .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text).delete(delete_text))
-        .route("/v1/locks", post(take_lock))
+        .route("/v1/locks", post(take_lock).get(held_locks))
         .route("/v1/drones", post(create_drone).get(drones))
         .route("/v1/generators", post(create_generator).get(generators))
         .route("/v1/generators/notices", get(generator_notices))
@@ -232,6 +262,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/rooms/{id}/children", get(room_children))
         .route("/v1/rooms/{id}/objects", get(room_objects))
         .route("/v1/rooms/{id}/path", get(room_path))
+        .route("/v1/types", get(types))
+        .route("/v1/types/{t}", get(type_info))
         .route("/v1/types/{t}/objects", get(list))
         .route("/v1/types/{t}/groups", get(groups))
         .route("/v1/profiles", get(profiles))
@@ -810,6 +842,12 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
 /// How often an open event stream checks the caller's token, account and rights again.
 const EVENT_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The locks the caller holds.
+async fn held_locks(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(json!({"locks": s.held_locks(&r.ctx).await?})))
+}
+
 async fn refresh_lock(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, body: Option<Json<RefreshBody>>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     let ttl = body.map(|b| b.0.ttl).unwrap_or_default();
@@ -873,6 +911,41 @@ async fn room_objects(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>
 async fn room_path(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(serde_json::to_value(s.room_path(&r.ctx, id, &r.lang).await?).unwrap_or_default()))
+}
+
+/// The types of the modules active in the tenant, in short: what a newcomer needs to write a first
+/// object (required attributes, value kinds). `GET /v1/types/{t}` gives one type in full.
+async fn types(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let out: Vec<Value> = s
+        .model
+        .catalog
+        .types
+        .iter()
+        .filter(|t| !r.ctx.inactive.contains(&t.ns))
+        .map(|t| {
+            let attrs: Map<String, Value> = t.attributes.iter().map(|a| (a.name.clone(), json!(attr_kind(&a.vt)))).collect();
+            let required: Vec<&str> = t.attributes.iter().filter(|a| a.required).map(|a| a.name.as_str()).collect();
+            json!({"type": t.name, "abstract": t.is_abstract, "extends": t.extends, "required": required, "attributes": attrs})
+        })
+        .collect();
+    Ok(Json(Value::Array(out)))
+}
+
+fn attr_kind(vt: &i3cm_core::catalog::ValueType) -> String {
+    serde_json::to_value(vt).ok().and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_string)).unwrap_or_default()
+}
+
+/// One type of an active module in full (attributes with their value types, requires, content,
+/// texts) and the references that end at it.
+async fn type_info(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let cat = &s.model.catalog;
+    let Some(def) = cat.types.iter().find(|d| d.name == t && !r.ctx.inactive.contains(&d.ns)) else {
+        return Err(BaseError::not_found("type.unknown", "no such type in an active module").with("type", t).hint("GET /v1/types lists the types of the active modules").into());
+    };
+    let refs: Vec<&i3cm_core::catalog::RefDef> = cat.references.iter().filter(|x| x.holder.type_name == t || x.target.type_name == t).collect();
+    Ok(Json(json!({"type": def, "references": refs})))
 }
 
 async fn list(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>, Query(q): Query<ListQuery>) -> R<Json<Value>> {

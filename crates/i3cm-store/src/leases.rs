@@ -43,10 +43,21 @@ pub struct LockRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LockGrant {
-    /// Present it with orders (`locks`, header `I3cm-Lock`) and to refresh or release it.
-    pub lock: String,
+    /// Present it with orders (`locks`, header `I3cm-Lock`) and to refresh or release it. `None`
+    /// when a lock by filter found nothing to lock: then no lock exists.
+    pub lock: Option<String>,
     pub mode: String,
     /// The objects asked for (parts are locked as well).
+    pub objects: Vec<Uuid>,
+    pub expires: Option<String>,
+}
+
+/// One lock the caller holds, as `GET /v1/locks` lists it.
+#[derive(Debug, Clone, Serialize)]
+pub struct HeldLock {
+    pub lock: String,
+    pub mode: String,
+    /// Every locked object, parts included.
     pub objects: Vec<Uuid>,
     pub expires: String,
 }
@@ -295,15 +306,29 @@ impl Store {
             .await
             .map_err(db)?;
         }
-        let expires: String = if all.is_empty() {
-            String::new()
-        } else {
-            tx.query_one(&format!("SELECT {UTC} FROM lease WHERE tenant_id=$1 AND id=$2 LIMIT 1"), &[&ctx.tenant, &id]).await.map_err(db)?.get(0)
-        };
-        Ok(LockGrant { lock: if chosen.is_empty() { String::new() } else { id }, mode, objects: chosen, expires })
+        if chosen.is_empty() || all.is_empty() {
+            // a lock by filter that found nothing: no lock exists, and the answer says so
+            return Ok(LockGrant { lock: None, mode, objects: vec![], expires: None });
+        }
+        let expires: String = tx.query_one(&format!("SELECT {UTC} FROM lease WHERE tenant_id=$1 AND id=$2 LIMIT 1"), &[&ctx.tenant, &id]).await.map_err(db)?.get(0);
+        Ok(LockGrant { lock: Some(id), mode, objects: chosen, expires: Some(expires) })
     }
 
-    /// Extend a lock the caller holds.
+    /// The locks the caller holds that have not expired, oldest expiry first.
+    pub async fn held_locks(&self, ctx: &Ctx) -> Result<Vec<HeldLock>> {
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                &format!("SELECT id, mode, array_agg(object_id ORDER BY object_id), min({UTC}) FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now() GROUP BY id, mode ORDER BY min(expires_at), id"),
+                &[&ctx.tenant, &ctx.me()],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows.iter().map(|r| HeldLock { lock: r.get(0), mode: r.get(1), objects: r.get(2), expires: r.get(3) }).collect())
+    }
+
+    /// Set a lock the caller holds to expire `ttl` seconds from now (shorter or longer than
+    /// before).
     pub async fn refresh_lock(&self, ctx: &Ctx, lock: &str, ttl: Option<u64>) -> Result<String> {
         let ttl = ttl_of(ttl)?;
         let c = self.client().await?;

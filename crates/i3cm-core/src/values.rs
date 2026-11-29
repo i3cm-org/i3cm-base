@@ -130,7 +130,7 @@ pub fn normalize(vt: &ValueType, attr: &str, v: &Value) -> Result<Value> {
         ValueType::Enum { values } => {
             let x = s()?;
             if !values.iter().any(|e| e == x) {
-                return Err(bad(attr, "value not in enum"));
+                return Err(bad(attr, "value not in enum").with("allowed", values.join(", ")).hint(format!("send one of: {}", values.join(", "))));
             }
             Value::String(x.to_string())
         }
@@ -306,7 +306,8 @@ mod tests {
         assert!(normalize(&ValueType::Money, "a", &json!({"amount": "1", "currency": "eur"})).is_err());
         let e = ValueType::Enum { values: vec!["open".into(), "done".into()] };
         assert!(normalize(&e, "a", &json!("open")).is_ok());
-        assert!(normalize(&e, "a", &json!("x")).is_err());
+        let bad = normalize(&e, "a", &json!("x")).unwrap_err();
+        assert_eq!(bad.params.get("allowed").and_then(|v| v.as_str()), Some("open, done"), "an enum error names the allowed values");
         let f = |k: &str| ValueType::Formatted { format: k.into() };
         assert!(normalize(&f("email"), "a", &json!("a@b.de")).is_ok());
         assert!(normalize(&f("email"), "a", &json!("a@b")).is_err());

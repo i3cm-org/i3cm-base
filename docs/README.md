@@ -1,7 +1,8 @@
 # Documentation
 
-Where to start, by what you want to do. A running server also describes itself at `/`,
-`/guide/agents` and `/openapi.json`.
+Where to start, by what you want to do. A running server also describes itself at
+`/guide/agents` and `/openapi.json` (and at `/` when you reach the server directly; behind the UI
+proxy `/` is the UI, see [operator/README.md](operator/README.md)).
 
 | You want to | Read |
 |---|---|
@@ -10,6 +11,49 @@ Where to start, by what you want to do. A running server also describes itself a
 | Set up a tenant, groups and rights | [tenant-admin/README.md](tenant-admin/README.md), [tenant-admin/profiles-and-rights.md](tenant-admin/profiles-and-rights.md) |
 | Write a module | [developer/types.md](developer/types.md), [developer/modules.md](developer/modules.md), [developer/ui.md](developer/ui.md) |
 | Call the API from a program or an agent | [developer/api.md](developer/api.md), [developer/tools.md](developer/tools.md) |
+
+## Quickstart: from a new tenant to a first object
+
+With `deploy/compose.ui.yaml` the API is at `http://localhost:8090` (with `deploy/compose.yaml` at
+`http://localhost:8480`). Create a tenant and keep the start token it prints (valid one day):
+
+```sh
+docker compose -f deploy/compose.ui.yaml -p i3cm-ui exec server i3cm-server init-tenant acme
+export SERVER=http://localhost:8090 TOKEN=<start token>
+H="Authorization: Bearer $TOKEN"
+curl -H "$H" $SERVER/v1/me                      # who am I; _tenant names the tenant
+curl -H "$H" $SERVER/v1/rooms                   # {"root": "<id>", "tasks": "<id>", "dms": "<id>"}
+curl -H "$H" $SERVER/v1/types                   # types of the active modules, required attributes
+curl -H "$H" $SERVER/v1/types/tasks:Task        # one type in full (value types, enum values)
+```
+
+A new tenant has the modules `base`, `tasks` and `dms` active; others are installed but must be
+activated (`POST /v1/modules/{name}/activate`). Create a task in the room `tasks`, read it, change it
+with the version you read:
+
+```sh
+ROOM=$(curl -s -H "$H" $SERVER/v1/rooms | python3 -c 'import json,sys; print(json.load(sys.stdin)["tasks"])')
+curl -s -H "$H" -H 'Content-Type: application/json' -X POST $SERVER/v1/objects \
+  -d '{"room": "'$ROOM'", "types": {"tasks:Task": {"subject": "First task", "status": "open"}}}'
+# {"txn": 17, "dry_run": false, "created": {"new": "<id>"}, "links": []}
+curl -s -H "$H" $SERVER/v1/objects/<id>         # "_version": 17, also in the ETag header
+curl -s -H "$H" -H 'Content-Type: application/json' -H 'If-Match: "17"' -X PATCH $SERVER/v1/objects/<id> \
+  -d '{"types": {"tasks:Task": {"status": "done"}}}'
+```
+
+A file goes through an upload, then one order creates the document and assigns the file:
+
+```sh
+UPL=$(curl -s -H "$H" -X POST --data-binary @letter.pdf \
+  "$SERVER/v1/uploads?single=1&mediaType=application/pdf&filename=letter.pdf" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+DMS=$(curl -s -H "$H" $SERVER/v1/rooms | python3 -c 'import json,sys; print(json.load(sys.stdin)["dms"])')
+curl -s -H "$H" -H 'Content-Type: application/json' -X POST $SERVER/v1/orders -d '{"ops": [
+  {"op": "create", "ref": "d", "room": "'$DMS'", "types": {"dms:Document": {"title": "Letter"}}},
+  {"op": "content", "id": "d", "upload": "'$UPL'"}]}'
+```
+
+Request bodies and answers of these calls are in [developer/api.md](developer/api.md) (*Objects:
+bodies and answers*).
 
 ## First tasks with the API
 
