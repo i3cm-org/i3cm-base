@@ -275,6 +275,57 @@ pub fn cell_text(v: &Value) -> String {
     }
 }
 
+/// Sort key of a tab cell, compared like the SQL sort: numbers (and amounts) by value, every
+/// other value as lower-case text (ISO dates and times sort correctly as text).
+#[derive(Debug, PartialEq, PartialOrd)]
+enum SortKey {
+    Num(f64),
+    Text(String),
+}
+
+fn sort_key(v: &Value) -> Option<SortKey> {
+    let one = match v {
+        Value::Array(xs) if xs.is_empty() => return None,
+        Value::Array(xs) if xs.len() == 1 => &xs[0],
+        x => x,
+    };
+    let num = |t: &str| {
+        let t = t.trim();
+        let plain = !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-') && t.bytes().any(|b| b.is_ascii_digit());
+        if plain { t.parse::<f64>().ok() } else { None }
+    };
+    match one {
+        Value::Null => None,
+        Value::Number(n) => n.as_f64().map(SortKey::Num),
+        Value::Object(o) if o.contains_key("amount") => match &o["amount"] {
+            Value::Number(n) => n.as_f64().map(SortKey::Num),
+            a => num(&cell_text(a)).map(SortKey::Num),
+        },
+        _ => {
+            let t = cell_text(v).to_lowercase();
+            if t.is_empty() {
+                None
+            } else {
+                Some(num(&t).map(SortKey::Num).unwrap_or(SortKey::Text(t)))
+            }
+        }
+    }
+}
+
+/// Order of two sort keys; empty cells come last in both directions (like `NULLS LAST`).
+fn cmp_keys(a: &Option<SortKey>, b: &Option<SortKey>, desc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (a, b) {
+        (None, None) => Equal,
+        (None, _) => Greater,
+        (_, None) => Less,
+        (Some(x), Some(y)) => {
+            let o = x.partial_cmp(y).unwrap_or(Equal);
+            if desc { o.reverse() } else { o }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeDetail {
     pub node: NodeOut,
@@ -450,7 +501,13 @@ impl Store {
     pub async fn aspect_path(&self, ctx: &Ctx, aspect: &str, node: &str, lang: &str) -> Result<Vec<NodeOut>> {
         let nav = StoreNav::new(self, ctx);
         let grp = |keys: &[String]| -> Vec<NodeOut> {
-            (1..=keys.len()).map(|i| Self::group_out(format!("g:{}", keys[..i].iter().map(|k| esc(k)).collect::<Vec<_>>().join("/")), keys[i - 1].clone(), None)).collect()
+            (1..=keys.len())
+                .map(|i| {
+                    let k = &keys[i - 1];
+                    let shown = if k.is_empty() && !is_builtin(aspect) { self.none_label(aspect, lang) } else { k.clone() };
+                    Self::group_out(format!("g:{}", keys[..i].iter().map(|k| esc(k)).collect::<Vec<_>>().join("/")), shown, None)
+                })
+                .collect()
         };
         let obj_chain = |id: Uuid| async move {
             let mut out: Vec<NodeOut> = vec![];
@@ -769,6 +826,10 @@ impl Store {
         let id = match parse_node(node)? {
             NodeRef::Object(id) => id,
             NodeRef::Group(keys) => {
+                // a group exists for the caller only with at least one readable object below it
+                if !self.group_readable(ctx, a, &keys).await? {
+                    return Err(Self::no_group(&keys));
+                }
                 let k = keys.last().cloned().unwrap_or_default();
                 let shown = if k.is_empty() { self.none_label(&a.name, lang) } else { k };
                 // the tabs of this grouping level; their rows come page by page from `aspect_tab`
@@ -838,7 +899,8 @@ impl Store {
     }
 
     /// One tab of an object node, sorted and paged by the server. `sort` is a column index
-    /// (values compared as text), `limit: None` returns all rows (export). Every row carries
+    /// (numbers by value, other values as text, empty cells last), `limit: None` returns all
+    /// rows (export). Every row carries
     /// the object's display name and type, so a tab without columns can be shown as a list.
     pub async fn aspect_tab(&self, ctx: &Ctx, aspect: &str, node: &str, tab: &str, sort: Option<(usize, bool)>, page: Page, lang: &str) -> Result<TabPage> {
         Self::visible(ctx, aspect)?;
@@ -865,10 +927,9 @@ impl Store {
             if col >= t.columns.len() {
                 return Err(BaseError::invalid("aspect.bad_sort", "sort names a column index of the tab").with("sort", col.to_string()));
             }
-            rows.sort_by_cached_key(|r| cell_text(&r.cells[col]).to_lowercase());
-            if desc {
-                rows.reverse();
-            }
+            let mut keyed: Vec<(Option<SortKey>, TabRow)> = rows.into_iter().map(|r| (sort_key(&r.cells[col]), r)).collect();
+            keyed.sort_by(|a, b| cmp_keys(&a.0, &b.0, desc));
+            rows = keyed.into_iter().map(|(_, r)| r).collect();
         }
         let total = rows.len();
         let rows = match page.limit {
@@ -884,33 +945,21 @@ impl Store {
         })
     }
 
-    /// One tab of a group node: the entry objects below the group (all deeper levels), with the
-    /// rights and the view filter of the group listing. Ids, count and order come from SQL; a
-    /// column that is a plain attribute of the entry type sorts in SQL, any other column sorts
-    /// in memory up to [`MAX_GROUP_TAB_SORT`] rows. Only the rows of the page are read.
-    #[allow(clippy::too_many_arguments)]
-    async fn group_tab(&self, ctx: &Ctx, nav: &StoreNav<'_>, a: &AspectDef, keys: &[String], tab: &str, sort: Option<(usize, bool)>, page: Page, lang: &str) -> Result<TabPage> {
-        let no_tab = || BaseError::not_found("aspect.no_tab", "no such tab").with("tab", tab);
+    /// The error for a group the caller cannot see: no readable object below it, or no such key.
+    fn no_group(keys: &[String]) -> BaseError {
+        BaseError::not_found("aspect.no_group", "no such group").with("node", format!("g:{}", keys.iter().map(|k| esc(k)).collect::<Vec<_>>().join("/")))
+    }
+
+    /// The readable entry objects below the group `keys` as SQL (`SELECT x.object_id …`, one
+    /// UNION branch per part of the access), with its parameters; `None` without read access.
+    fn group_ids_sql(&self, ctx: &Ctx, a: &AspectDef, keys: &[String]) -> Result<Option<(String, Vec<Param>)>> {
         let cols = self.group_cols(a)?;
         if keys.is_empty() || keys.len() > cols.len() {
-            return Err(no_tab());
-        }
-        let t = a.entry.group_tabs.get(keys.len() - 1).and_then(|l| l.iter().find(|t| t.label == tab)).ok_or_else(no_tab)?.clone();
-        let mut out = TabPage {
-            key: t.label.clone(),
-            label: self.i18n.label(&a.name, lang, &t.label),
-            columns: t.columns.iter().map(|c| self.i18n.label(&a.name, lang, &c.label)).collect(),
-            total: 0,
-            rows: vec![],
-        };
-        if let Some((col, _)) = sort {
-            if col >= t.columns.len() {
-                return Err(BaseError::invalid("aspect.bad_sort", "sort names a column index of the tab").with("sort", col.to_string()));
-            }
+            return Ok(None);
         }
         let access = self.access(ctx, i3cm_core::Art::Read, &a.entry.type_name)?;
         if access.is_empty() {
-            return Ok(out);
+            return Ok(None);
         }
         let def = self.model.require_type(&a.entry.type_name)?;
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
@@ -918,10 +967,44 @@ impl Store {
         let from = Self::entry_from(def);
         let branches = self.rights_branches(&access, ctx, &mut params)?;
         let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{conds}");
-        let ids_sql = branches.iter().map(|b| format!("SELECT x.object_id {from} {wh} AND {b}")).collect::<Vec<_>>().join(" UNION ");
+        let sql = branches.iter().map(|b| format!("SELECT x.object_id {from} {wh} AND {b}")).collect::<Vec<_>>().join(" UNION ");
+        Ok(Some((sql, params)))
+    }
+
+    /// Whether the caller can read at least one entry object below the group `keys`.
+    async fn group_readable(&self, ctx: &Ctx, a: &AspectDef, keys: &[String]) -> Result<bool> {
+        let Some((ids_sql, params)) = self.group_ids_sql(ctx, a, keys)? else { return Ok(false) };
+        let c = self.client().await?;
+        Ok(c.query_one(&format!("SELECT EXISTS ({ids_sql})"), &refs(&params)).await.map_err(db)?.get(0))
+    }
+
+    /// One tab of a group node: the entry objects below the group (all deeper levels), with the
+    /// rights and the view filter of the group listing. Ids, count and order come from SQL; a
+    /// column that is a plain attribute of the entry type sorts in SQL, any other column sorts
+    /// in memory up to [`MAX_GROUP_TAB_SORT`] rows: only that column is computed for every row,
+    /// the other columns only for the rows of the page. A group without a readable object is
+    /// not found, like a group that does not exist.
+    #[allow(clippy::too_many_arguments)]
+    async fn group_tab(&self, ctx: &Ctx, nav: &StoreNav<'_>, a: &AspectDef, keys: &[String], tab: &str, sort: Option<(usize, bool)>, page: Page, lang: &str) -> Result<TabPage> {
+        use futures_util::stream::{self, StreamExt, TryStreamExt};
+        let no_tab = || BaseError::not_found("aspect.no_tab", "no such tab").with("tab", tab);
+        let levels = a.entry.group_by.len();
+        if keys.is_empty() || keys.len() > levels {
+            return Err(no_tab());
+        }
+        let t = a.entry.group_tabs.get(keys.len() - 1).and_then(|l| l.iter().find(|t| t.label == tab)).ok_or_else(no_tab)?.clone();
+        if let Some((col, _)) = sort {
+            if col >= t.columns.len() {
+                return Err(BaseError::invalid("aspect.bad_sort", "sort names a column index of the tab").with("sort", col.to_string()));
+            }
+        }
+        let Some((ids_sql, params)) = self.group_ids_sql(ctx, a, keys)? else { return Err(Self::no_group(keys)) };
+        let def = self.model.require_type(&a.entry.type_name)?;
         let c = self.client().await?;
         let total: i64 = c.query_one(&format!("SELECT count(*) FROM ({ids_sql}) u"), &refs(&params)).await.map_err(db)?.get(0);
-        out.total = total as usize;
+        if total == 0 {
+            return Err(Self::no_group(keys));
+        }
         if total > MAX_GROUP_TAB_ROWS && page.limit.is_none() {
             return Err(BaseError::invalid("aspect.tab_too_large", "too many rows to export the tab at once")
                 .with("rows", total.to_string())
@@ -942,34 +1025,54 @@ impl Store {
                 format!("{v} {} NULLS LAST, u.object_id", if desc { "DESC" } else { "ASC" })
             })
         });
-        let in_memory = sort.is_some() && sql_sort.is_none();
-        let ids: Vec<Uuid> = if !in_memory {
-            let order = sql_sort.unwrap_or_else(|| "u.object_id".into());
-            let sql = format!(
-                "SELECT u.object_id FROM ({ids_sql}) u JOIN {} y ON y.tenant_id=$1 AND y.object_id=u.object_id AND y.valid_to IS NULL AND y.deleted_at IS NULL ORDER BY {order} LIMIT {limit} OFFSET {offset}",
-                type_table(def)
-            );
-            c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
-        } else {
-            if total > MAX_GROUP_TAB_SORT {
-                return Err(BaseError::invalid("aspect.bad_sort", "this column cannot be sorted for so many rows")
-                    .with("rows", total.to_string())
-                    .with("limit", MAX_GROUP_TAB_SORT.to_string())
-                    .hint("sort by a column that is an attribute of the entry type, or open a deeper group"));
+        let ids: Vec<Uuid> = match (sort, sql_sort) {
+            (_, Some(order)) => {
+                let sql = format!(
+                    "SELECT u.object_id FROM ({ids_sql}) u JOIN {} y ON y.tenant_id=$1 AND y.object_id=u.object_id AND y.valid_to IS NULL AND y.deleted_at IS NULL ORDER BY {order} LIMIT {limit} OFFSET {offset}",
+                    type_table(def)
+                );
+                let ids = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                drop(c);
+                ids
             }
-            c.query(&format!("SELECT object_id FROM ({ids_sql}) u ORDER BY object_id"), &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+            (None, None) => {
+                // no sort: the id order needs no join on the entry table
+                let sql = format!("SELECT object_id FROM ({ids_sql}) u ORDER BY object_id LIMIT {limit} OFFSET {offset}");
+                let ids = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                drop(c);
+                ids
+            }
+            (Some((col, desc)), None) => {
+                if total > MAX_GROUP_TAB_SORT {
+                    return Err(BaseError::invalid("aspect.sort_too_large", "this column cannot be sorted for so many rows")
+                        .with("rows", total.to_string())
+                        .with("limit", MAX_GROUP_TAB_SORT.to_string()));
+                }
+                let all: Vec<Uuid> = c.query(&format!("SELECT object_id FROM ({ids_sql}) u ORDER BY object_id"), &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                drop(c);
+                // only the sort column for every row, a few objects at a time
+                let e = expr(&t.columns[col].path)?;
+                let e = &e;
+                let mut keyed: Vec<(Option<SortKey>, Uuid)> = stream::iter(all)
+                    .map(|id| async move {
+                        let vals = eval(nav, e, &[Item::Obj(id)]).await?;
+                        Ok::<_, BaseError>((sort_key(&Value::Array(vals.iter().map(|i| i.to_json()).collect())), id))
+                    })
+                    .buffered(TAB_READ_PARALLEL)
+                    .try_collect()
+                    .await?;
+                keyed.sort_by(|a, b| cmp_keys(&a.0, &b.0, desc));
+                keyed.into_iter().skip(offset as usize).take(limit as usize).map(|(_, id)| id).collect()
+            }
         };
-        drop(c);
-        let mut rows = self.tab_rows(nav, &t.columns, &ids, lang).await?;
-        if let (true, Some((col, desc))) = (in_memory, sort) {
-            rows.sort_by_cached_key(|r| cell_text(&r.cells[col]).to_lowercase());
-            if desc {
-                rows.reverse();
-            }
-            rows = rows.into_iter().skip(offset as usize).take(limit as usize).collect();
-        }
-        out.rows = rows;
-        Ok(out)
+        let rows = self.tab_rows(nav, &t.columns, &ids, lang).await?;
+        Ok(TabPage {
+            key: t.label.clone(),
+            label: self.i18n.label(&a.name, lang, &t.label),
+            columns: t.columns.iter().map(|c| self.i18n.label(&a.name, lang, &c.label)).collect(),
+            total: total as usize,
+            rows,
+        })
     }
 
     /// Rows of a tab for the given objects, in their order; a few objects are read at a time.
@@ -1295,7 +1398,7 @@ impl Store {
         }
         let link = |target: String, label: &str| format!("- [[{target}|{}]]\n", label.replace('|', "-"));
         let ends = self.filled_ends(ctx, &v).await?;
-        // links name exactly the entry a listing shows (DEC: unique names by fallback and key)
+        // links name exactly the entry a listing shows (unique names by fallback rule and key)
         let here = self.dir_names_below(ctx, nav, aspect, &n.node, lang).await?;
         let name_in = |m: &HashMap<String, String>, node: &str, display: &str| m.get(node).cloned().unwrap_or_else(|| fs_name(display));
         if is_builtin(aspect) {
@@ -1408,4 +1511,27 @@ impl Store {
 /// translated label is only their display name, so links stay valid in every language.
 fn fixed_name(node: &str) -> Option<String> {
     node.strip_prefix("f:").and_then(|r| r.split_once(':')).map(|(_, label)| fs_name(label))
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn order(cells: &[Value], desc: bool) -> Vec<String> {
+        let mut k: Vec<(Option<SortKey>, String)> = cells.iter().map(|c| (sort_key(c), cell_text(c))).collect();
+        k.sort_by(|a, b| cmp_keys(&a.0, &b.0, desc));
+        k.into_iter().map(|(_, t)| t).collect()
+    }
+
+    #[test]
+    fn numbers_by_value_text_without_case_empty_last() {
+        let cells = [json!([9]), json!([]), json!([10]), json!(["2.5"]), json!([null])];
+        assert_eq!(order(&cells, false), vec!["2.5", "9", "10", "", ""]);
+        assert_eq!(order(&cells, true), vec!["10", "9", "2.5", "", ""]);
+        let text = [json!(["b"]), json!(["A"]), json!([""]), json!(["2026-11-24T08:00:00+00:00"])];
+        assert_eq!(order(&text, false), vec!["2026-11-24T08:00:00+00:00", "A", "b", ""]);
+        let money = [json!([{"amount": "12.50", "currency": "EUR"}]), json!([{"amount": "3", "currency": "EUR"}])];
+        assert_eq!(order(&money, false), vec!["3 EUR", "12.50 EUR"]);
+    }
 }

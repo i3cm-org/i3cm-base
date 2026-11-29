@@ -610,7 +610,17 @@ function aspectOf(name, def) {
   const levels = def.entry.groupTabs ?? [];
   if (!Array.isArray(levels) || levels.length > groupBy.length)
     throw new CatError("aspect.bad_group_tabs", "groupTabs is a list with at most one entry per groupBy level", { aspect: name, levels: String(groupBy.length) });
-  const groupTabs = levels.map((level) => pairs(level).map(([label, v]) => ({ label, columns: pairs(v?.columns).map(([l, p]) => ({ label: l, path: p })) })));
+  const isRecord = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+  const groupTabs = levels.map((level, i) => {
+    if (!isRecord(level))
+      throw new CatError("aspect.bad_group_tabs", "each groupTabs level is a record of tabs ({} for a level without tabs)", { aspect: name, level: String(i + 1) });
+    return pairs(level).map(([label, v]) => {
+      if (!label.trim()) throw new CatError("aspect.bad_group_tabs", "a tab name must not be empty", { aspect: name });
+      if (v !== undefined && !isRecord(v))
+        throw new CatError("aspect.bad_group_tabs", "a tab is a record, optionally with columns", { aspect: name, tab: label });
+      return { label, columns: pairs(v?.columns).map(([l, p]) => ({ label: l, path: p })) };
+    });
+  });
   return { name, entry: { type: def.entry.type, groupBy, ...(def.entry.where ? { where: def.entry.where } : {}), ...(groupTabs.some((l) => l.length) ? { groupTabs } : {}) }, nodes };
 }
 

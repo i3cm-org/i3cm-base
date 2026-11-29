@@ -335,6 +335,20 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
 /// Names that every object has in paths (DEC: reserved names with underscore).
 pub const PATH_RESERVED: &[&str] = &["_content", "_texts", "_id", "_room", "_createdBy", "_createdAt", "_changedBy", "_changedAt", "_version"];
 
+/// The column labels of a tab are distinct and not empty (they are the keys of the cells).
+fn tab_columns_distinct(aspect: &str, tab: &str, columns: &[crate::catalog::Labeled]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for c in columns {
+        if c.label.trim().is_empty() || !seen.insert(c.label.as_str()) {
+            return Err(err("aspect.bad_tab", "the column labels of a tab must be distinct and not empty")
+                .with("aspect", aspect.to_string())
+                .with("tab", tab.to_string())
+                .with("column", c.label.clone()));
+        }
+    }
+    Ok(())
+}
+
 fn check_path(m: &Model, aspect: &str, focus: Option<&str>, path: &str) -> Result<crate::fhirpath::Expr> {
     use crate::fhirpath::{check_profile, first_name, parse, VIEW_FUNCTIONS};
     let e = parse(path).map_err(|e| e.with("aspect", aspect))?;
@@ -386,9 +400,13 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
     for level in &a.entry.group_tabs {
         let mut seen = BTreeSet::new();
         for t in level {
+            if t.label.trim().is_empty() {
+                return Err(err("aspect.bad_group_tabs", "a tab name must not be empty").with("aspect", a.name.clone()));
+            }
             if !seen.insert(t.label.as_str()) {
                 return Err(err("aspect.bad_group_tabs", "a tab name is used twice on one grouping level").with("aspect", a.name.clone()).with("tab", t.label.clone()));
             }
+            tab_columns_distinct(&a.name, &t.label, &t.columns)?;
             for c in &t.columns {
                 check_path(m, &a.name, Some(entry), &c.path)?;
             }
@@ -410,6 +428,10 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
             }
         }
         for x in &n.tabs {
+            if x.label.trim().is_empty() {
+                return Err(err("aspect.bad_tab", "a tab name must not be empty").with("aspect", a.name.clone()).with("type", t.clone()));
+            }
+            tab_columns_distinct(&a.name, &x.label, &x.columns)?;
             check_path(m, &a.name, Some(t), &x.path)?;
             for c in &x.columns {
                 check_path(m, &a.name, None, &c.path)?;

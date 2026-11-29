@@ -207,6 +207,15 @@ test("reads tabs of group nodes, one record per grouping level", () => {
     "modules/m/aspects.ts": `import { aspect } from "../../lib";\nexport const v = aspect("v", { entry: { type: "m:A", groupBy: ["x"], groupTabs: [{}, {}] }, nodes: {} });\n`,
   });
   assert.throws(() => buildCatalog(bad), (e) => e.id === "aspect.bad_group_tabs");
+  // a level that is not a record, and an empty tab name
+  for (const tabs of [`["all"]`, `[{ "": {} }]`, `[{ all: "y" }]`]) {
+    const wrong = tmpTypes({
+      "modules/m/module.ts": mod("m"),
+      "modules/m/types.ts": `import { ns } from "../../lib";\n@ns("m") export class A {\n  x!: string;\n}\n`,
+      "modules/m/aspects.ts": `import { aspect } from "../../lib";\nexport const v = aspect("v", { entry: { type: "m:A", groupBy: ["x"], groupTabs: ${tabs} as any }, nodes: {} });\n`,
+    });
+    assert.throws(() => buildCatalog(wrong), (e) => e.id === "aspect.bad_group_tabs", tabs);
+  }
 });
 
 test("check mode collects all issues with positions instead of stopping at the first", () => {
