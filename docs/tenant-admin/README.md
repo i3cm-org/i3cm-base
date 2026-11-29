@@ -145,7 +145,7 @@ API reference, section "Drone accounts", for the requests.
 
 Running drones day to day:
 
-* A queue that grows while the drone is **idle** (no contact for five poll intervals) means the drone
+* A queue that grows while the drone is **idle** (no contact for three poll intervals, at least 5 minutes) means the drone
   or its tool is down: look at its last errors, then at the tool's container (`docs/operator/configuration.md`,
   Tools for drones). Infrastructure failures (tool or runner unreachable) release the lock and write
   nothing, so the object comes back into the queue by itself.

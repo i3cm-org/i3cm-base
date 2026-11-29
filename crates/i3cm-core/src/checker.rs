@@ -47,6 +47,15 @@ pub fn check(m: &Model) -> Result<()> {
 
     // inheritance cycles
     for t in &c.types {
+        // uniqueness per room for the carriers of a type: an own or inherited single value
+        for a in &t.unique_in_room {
+            let def = m.defining_type(&t.name, a).and_then(|d| d.attributes.iter().find(|x| &x.name == a));
+            match def {
+                None => return Err(err("type.unknown_unique_attribute", "@uniqueIn names an attribute the type does not have").with("type", t.name.clone()).with("attribute", a.clone())),
+                Some(x) if x.list => return Err(err("type.bad_unique_in", "@uniqueIn applies to single values").with("type", t.name.clone()).with("attribute", a.clone())),
+                _ => {}
+            }
+        }
         let mut cur = t.extends.clone();
         let mut steps = 0;
         while let Some(p) = cur {

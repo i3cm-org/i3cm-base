@@ -66,7 +66,11 @@ interface host {
     /// `id` now, in the open order? `read`: on at least one type of the object; `write`: on
     /// each explicit type (0.6.5; `write@ns:Type` asks for one type the object carries);
     /// `remove`: as a move checks it, for the object and its parts; `delete`: as a delete needs
-    /// it. Unknown objects and objects the identity cannot see give `false` (nothing is revealed).
+    /// it. `create@ns:Type`: on a room, may an object of the type be created in it; on an object
+    /// the type can be attached to (the type requires one of the object's types), may it be
+    /// attached (as an order's attach checks it); on any other object, may an object of the type
+    /// be created in that object's room. A create right that holds only under a condition counts
+    /// as `false` (the order decides on the object it writes). Unknown objects and objects the identity cannot see give `false` (nothing is revealed).
     may: func(id: string, art: string) -> result<bool, string>;
     /// What lies directly in room `room` (0.6.6): `{"objects": [{"id", "types"}], "rooms":
     /// [{"id"}], "roomsMore", "next"}`, only what the identity may read (`types`: the types it may read,

@@ -2,7 +2,7 @@
 # (`soffice --headless --convert-to …` inside the image), driven by i3cm-runner.
 # This is not the online office: its own container and its own network, nothing shared with an
 # office from offers/office/ (there the image runs its own server; here the runner replaces it).
-# Written by `i3cm-server offers tool converter --runner <file>`; start with
+# Written by `i3cm-server offers tool converter --runner <file> --runner-sha256 <checksum>`; start with
 #   docker compose -f compose.ui.yaml -f offers/tools/converter.yaml up -d
 # The runner is mounted read-only and set as the entrypoint; it has no authentication, so the tool
 # sits alone on an internal network without a published port. A drone joins that network
@@ -15,7 +15,8 @@ services:
     volumes:
       - ./offers/tools/bin/i3cm-runner:/i3cm/i3cm-runner:ro
     tmpfs:
-      - /work:size=${I3CM_TOOL_WORK:-3g},uid=1001,gid=1001
+      # /work is also the office profile (HOME): executable, but no setuid and no devices
+      - /work:size=${I3CM_TOOL_WORK:-3g},uid=1001,gid=1001,nosuid,nodev
     environment:
       I3CM_RUNNER_SPOOL: /work/spool
       HOME: /work

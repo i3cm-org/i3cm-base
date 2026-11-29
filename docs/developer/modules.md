@@ -157,7 +157,12 @@ clears and deletes rooms it no longer needs). Since 0.6.5 `may(id, "write")` ask
 every explicit type of the object (`"write@ns:Type"` for one of them) and `may(id, "remove")`
 checks what a move checks, the object's parts included.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
-schedule) with its code in Rust (`wit-bindgen`).
+schedule) with its code in Rust (`wit-bindgen`). `may(id, "create@ns:Type")` asks, on a room, whether an object of the type may be created
+in it; on an object the type can be attached to (the type requires one of the object's types),
+whether it may be attached (the check an order's `attach` makes); on any other object, whether an
+object of the type may be created in that object's room (e.g. the next task beside a completed
+one); a create right that holds only under a condition answers `false`, because it
+depends on the object the order would write.
 
 `module.ts` declares the code:
 

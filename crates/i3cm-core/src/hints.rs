@@ -112,7 +112,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("lock.too_many", "release locks you no longer need"),
     ("lock.unknown", "the lock expired or was released; lock the objects again"),
     ("module.active", "deactivate the module in every tenant first"),
-    ("module.bad_art", "ask with read, write, remove or delete (write@ns:Type asks for one type)"),
+    ("module.bad_art", "ask with read, write, remove, delete or create@ns:Type (write@ns:Type asks for one type)"),
     ("module.bad_op", "call an operation the module declares"),
     ("module.catch_up_value", "give the new required attribute a value for existing objects"),
     ("module.content_too_large", "send large originals as uploads in parts"),

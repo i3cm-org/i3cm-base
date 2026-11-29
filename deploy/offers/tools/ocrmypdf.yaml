@@ -1,5 +1,5 @@
 # Offer: OCRmyPDF (the official image unchanged) as a tool for drones, driven by i3cm-runner.
-# Written by `i3cm-server offers tool ocrmypdf --runner <file>`; start with
+# Written by `i3cm-server offers tool ocrmypdf --runner <file> --runner-sha256 <checksum>`; start with
 #   docker compose -f compose.ui.yaml -f offers/tools/ocrmypdf.yaml up -d
 # The runner is mounted read-only and set as the entrypoint; it has no authentication, so the tool
 # sits alone on an internal network without a published port. A drone joins that network
@@ -12,7 +12,7 @@ services:
     volumes:
       - ./offers/tools/bin/i3cm-runner:/i3cm/i3cm-runner:ro
     tmpfs:
-      - /work:size=${I3CM_TOOL_WORK:-3g},uid=1000,gid=1000
+      - /work:size=${I3CM_TOOL_WORK:-3g},uid=1000,gid=1000,noexec,nosuid,nodev
     environment:
       I3CM_RUNNER_SPOOL: /work/spool
     security_opt: ["no-new-privileges:true"]

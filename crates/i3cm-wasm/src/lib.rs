@@ -1134,9 +1134,14 @@ impl HostConnection for HostState {
             Some((a, t)) => (a.to_string(), Some(t.to_string())),
             None => (art, None),
         };
-        let Some(art) = i3cm_core::catalog::Art::parse(&art).filter(|a| matches!(a, i3cm_core::catalog::Art::Read | i3cm_core::catalog::Art::Write | i3cm_core::catalog::Art::Remove | i3cm_core::catalog::Art::Delete)) else {
-            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove or delete").with("art", art))));
+        use i3cm_core::catalog::Art;
+        let Some(art) = Art::parse(&art).filter(|a| matches!(a, Art::Read | Art::Write | Art::Remove | Art::Delete | Art::Create)) else {
+            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove, delete or create@ns:Type").with("art", art))));
         };
+        // create names the type: create@ns:Type
+        if art == Art::Create && only.is_none() {
+            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for create with a type: create@ns:Type").with("art", "create"))));
+        }
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Ok(false)) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };

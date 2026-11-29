@@ -312,6 +312,18 @@ test("hooks on links (with end) and in phase commit; @uniqueIn(\"room\")", () =>
   assert.throws(() => buildCatalog(base(`[{ type: "m:A", on: "update", end: "up", op: "h" }]`)), (e) => e.id === "typecat.bad_hook", "end only on link hooks");
 });
 
+test("@uniqueIn(\"room\", attr) on a class: unique among the carriers of the type", () => {
+  const types = (deco) => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`,
+    "modules/m/t.ts": `import { ns, uniqueIn } from "../../lib";\n@ns("m") export class A { h?: string; }\n@ns("m") ${deco} export class B extends A { }\n`,
+  });
+  const cat = buildCatalog(types(`@uniqueIn("room", "h")`));
+  assert.deepEqual(cat.types.find((t) => t.name === "m:B").uniqueInRoom, ["h"]);
+  assert.equal(cat.types.find((t) => t.name === "m:A").uniqueInRoom, undefined);
+  // a scope other than "room": the types refuse it already, typecat as well
+  assert.throws(() => buildCatalog(types(`@uniqueIn("tenant" as "room", "h")`)), (e) => e.id === "typecat.bad_unique_in");
+});
+
 test("check mode runs the server's catalog check and reports its errors", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-srv-"));
   const fake = (out, code) => {

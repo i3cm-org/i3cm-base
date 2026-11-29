@@ -69,7 +69,11 @@ export const indexed: FieldDeco = noopF;
 export const unique: FieldDeco = noopF;
 /** Attribute value is unique within a scope: `"room"` (among current objects of the type in the
  *  same room); a second one gives `integrity.not_unique`. */
-export function uniqueIn(_scope: "room"): FieldDeco { return noopF; }
+export function uniqueIn(_scope: "room"): FieldDeco;
+/** On a class: attribute `attr` (own or inherited) is unique within the room among the objects
+ *  that carry this type, e.g. `@uniqueIn("room", "contentHash")` on a subtype of a document. */
+export function uniqueIn(_scope: "room", _attr: string): ClassDeco;
+export function uniqueIn(_scope: "room", _attr?: string): any { return _attr === undefined ? noopF : noopC; }
 
 /* ---------- rooms and profiles ---------- */
 export type Sign = "+" | "-" | "block";

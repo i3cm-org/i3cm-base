@@ -156,8 +156,14 @@ pub fn tool(dir: &Path, name: &str, runner: &Path, expect_sha256: &str) -> Resul
     if want.len() != 64 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
         bail!("--runner-sha256 needs the 64 hex digits the runner's release names");
     }
-    // a 64-bit little-endian ELF executable for amd64 (62) or arm64 (183), not a script or archive
-    let elf_ok = bytes.len() >= 20 && &bytes[..4] == b"\x7fELF" && bytes[4] == 2 && bytes[5] == 1 && matches!(u16::from_le_bytes([bytes[18], bytes[19]]), 62 | 183);
+    // a 64-bit little-endian ELF executable (ET_EXEC or ET_DYN) for amd64 (62) or arm64 (183) with a
+    // whole ELF64 header: not a script, an object file, a core dump or an archive
+    let elf_ok = bytes.len() >= 64
+        && &bytes[..4] == b"\x7fELF"
+        && bytes[4] == 2
+        && bytes[5] == 1
+        && matches!(u16::from_le_bytes([bytes[16], bytes[17]]), 2 | 3)
+        && matches!(u16::from_le_bytes([bytes[18], bytes[19]]), 62 | 183);
     if !elf_ok {
         bail!("{} is not a 64-bit Linux executable for amd64 or arm64; take i3cm-runner from its release", runner.display());
     }
@@ -171,14 +177,21 @@ pub fn tool(dir: &Path, name: &str, runner: &Path, expect_sha256: &str) -> Resul
     let bin = dir.join("offers/tools/bin");
     std::fs::create_dir_all(&bin).with_context(|| format!("cannot create {}", bin.display()))?;
     let target = bin.join("i3cm-runner");
-    std::fs::write(&target, &bytes).with_context(|| format!("cannot write {}", target.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+    // a running tool container executes this file: replace it atomically (a new file renamed over
+    // the old one) instead of writing into it, which Linux refuses while it runs (ETXTBSY)
+    let same = std::fs::read(&target).map(|b| sha256_hex(&b) == sum).unwrap_or(false);
+    if !same {
+        let tmp = bin.join(format!(".i3cm-runner.{}", std::process::id()));
+        std::fs::write(&tmp, &bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&tmp, &target).with_context(|| format!("cannot replace {}", target.display()))?;
     }
     println!("wrote {} (sha256 {sum})", target.display());
-    write(dir, "tools/runner.sha256", &format!("{sum}  i3cm-runner\n"))?;
+    write(dir, "tools/runner.sha256", &format!("{sum}  bin/i3cm-runner\n"))?;
     println!("start: docker compose -f compose.ui.yaml -f offers/tools/{name}.yaml up -d");
     println!("a drone joins the network i3cm-tool-{name} and reaches the runner at tool-{name}:8700 (files: :8701)");
     Ok(())
@@ -307,13 +320,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let runner = dir.join("runner");
         // an ELF header: 64 bit, little endian, machine at offset 18
-        let elf = |machine: u16| {
+        let elf_t = |e_type: u16, machine: u16| {
             let mut b = b"\x7fELF\x02\x01\x01".to_vec();
-            b.resize(18, 0);
+            b.resize(16, 0);
+            b.extend_from_slice(&e_type.to_le_bytes());
             b.extend_from_slice(&machine.to_le_bytes());
+            b.resize(64, 0);
             b.extend_from_slice(b"rest of a runner");
             b
         };
+        let elf = |machine: u16| elf_t(2, machine);
         std::fs::write(&runner, b"#!/bin/sh\necho\n").unwrap();
         assert!(tool(&dir, "ocrmypdf", &runner, &sha256_hex(b"#!/bin/sh\necho\n")).is_err(), "a script is no runner");
         std::fs::write(&runner, elf(3)).unwrap();
@@ -323,8 +339,31 @@ mod tests {
         assert!(tool(&dir, "ocrmypdf", &runner, &"0".repeat(64)).is_err(), "another checksum is refused");
         assert!(tool(&dir, "ocrmypdf", &runner, "").is_err() && tool(&dir, "ocrmypdf", &runner, "abc").is_err(), "a checksum is required");
         assert!(!dir.join("offers/tools/ocrmypdf.yaml").exists(), "nothing written when refused");
+        // an object file (ET_REL) or a header cut short is no runner either
+        std::fs::write(&runner, elf_t(1, 62)).unwrap();
+        assert!(tool(&dir, "ocrmypdf", &runner, &sha256_hex(&elf_t(1, 62))).is_err(), "an object file is no runner");
+        let short = elf(62)[..40].to_vec();
+        std::fs::write(&runner, &short).unwrap();
+        assert!(tool(&dir, "ocrmypdf", &runner, &sha256_hex(&short)).is_err(), "a cut header is no runner");
+        std::fs::write(&runner, elf(62)).unwrap();
         tool(&dir, "ocrmypdf", &runner, &sum.to_uppercase()).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("offers/tools/runner.sha256")).unwrap(), format!("{sum}  i3cm-runner\n"));
+        assert_eq!(std::fs::read_to_string(dir.join("offers/tools/runner.sha256")).unwrap(), format!("{sum}  bin/i3cm-runner\n"));
+        // a running tool keeps executing the old file: the new runner replaces it by rename, so a
+        // file held open for reading (as an executing one is) keeps its old content
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = std::fs::File::open(dir.join("offers/tools/bin/i3cm-runner")).unwrap();
+            let ino = held.metadata().unwrap().ino();
+            let mut newer = elf(183);
+            newer.extend_from_slice(b"v2");
+            std::fs::write(&runner, &newer).unwrap();
+            tool(&dir, "docling", &runner, &sha256_hex(&newer)).unwrap();
+            let now = std::fs::metadata(dir.join("offers/tools/bin/i3cm-runner")).unwrap();
+            assert_ne!(now.ino(), ino, "replaced by a new file, not written into the running one");
+            assert_eq!(std::fs::read(dir.join("offers/tools/bin/i3cm-runner")).unwrap(), newer);
+            std::fs::write(&runner, elf(62)).unwrap();
+        }
         assert!(dir.join("offers/tools/bin/i3cm-runner").is_file() && dir.join("offers/tools/ocrmypdf.yaml").is_file());
         assert!(tool(&dir, "nmap", &runner, &sum).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

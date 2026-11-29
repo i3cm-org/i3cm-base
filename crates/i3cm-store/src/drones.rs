@@ -286,6 +286,41 @@ impl Store {
         if types.is_empty() {
             return Ok(false);
         }
+        // create@ns:Type: on a room, whether an object of the type may be created in it; on an
+        // object the type can be attached to (it requires one of the object's types), whether it
+        // may be attached (as an order's attach checks it); on any other object, whether an object
+        // of the type may be created in that object's room. A create right that holds only under a
+        // condition depends on the object an order would write, so it is not counted here
+        // (conservative): the order decides.
+        if art == Art::Create {
+            let Some(t) = only else { return Ok(false) };
+            let Some(def) = self.model.type_def(t) else { return Ok(false) };
+            if def.is_abstract || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+                return Ok(false);
+            }
+            let ca = if t == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
+            // an object (or room) the identity cannot see gives false: nothing is revealed
+            let mut visible = false;
+            for x in self.model.table_types(&types.keys().cloned().collect()) {
+                if !ctx.inactive.contains(i3cm_core::Model::module_of(&x)) && self.may_obj(c, ctx, Art::Read, &x, &path, id).await? {
+                    visible = true;
+                    break;
+                }
+            }
+            if !visible {
+                return Ok(false);
+            }
+            if types.contains_key("base:Room") {
+                let Ok(inside) = ctx.rooms.path(id) else { return Ok(false) };
+                return Ok(ctx.subject.may(ca, t, &inside));
+            }
+            let tables = self.model.table_types(&types.keys().cloned().collect());
+            let attachable = def.requires.types.iter().any(|r| tables.contains(r));
+            if attachable && types.get(t) == Some(&false) {
+                return Ok(false);
+            }
+            return Ok(ctx.subject.may(ca, t, &path));
+        }
         // one type asked for: the object must carry it
         if let Some(t) = only {
             if !types.contains_key(t) || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
@@ -484,7 +519,8 @@ impl Store {
         if deleted.is_some() || ctx.inactive.contains(i3cm_core::Model::module_of(&def.owner)) {
             return Err(denied());
         }
-        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        // a room the context does not know is not read: its parents and their blocks would be lost
+        let Ok(path) = ctx.rooms.path(room) else { return Err(denied()) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         let tables = self.model.table_types(&types.keys().cloned().collect());
         if !tables.iter().any(|t| *t == def.owner) || !self.may_obj(c, ctx, Art::Read, &def.owner, &path, id).await? {
@@ -511,22 +547,23 @@ impl Store {
         if deleted.is_some() {
             return Err(denied());
         }
-        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        let Ok(path) = ctx.rooms.path(room) else { return Err(denied()) };
         let types = types_of(&**c, ctx.tenant, id, None).await?;
         let set: std::collections::BTreeSet<String> = types.keys().filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))).cloned().collect();
-        let mut readable = false;
+        // only the types the caller may read take part in the search: an unreadable type neither
+        // tells that it is attached nor hides a readable text of the same short name
+        let mut readable = std::collections::BTreeSet::new();
         for t in self.model.table_types(&set) {
             if self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? {
-                readable = true;
-                break;
+                readable.insert(t);
             }
         }
-        if !readable {
+        if readable.is_empty() {
             return Err(denied());
         }
         let tt = self
             .model
-            .text_type_for(&set, name)
+            .text_type_in(&readable, name)
             .ok_or_else(|| BaseError::not_found("text.none", "the object has no such text").with("text", name.to_string()))?
             .name
             .clone();

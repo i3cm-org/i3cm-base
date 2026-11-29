@@ -2137,6 +2137,22 @@ fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_
         assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
         let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "remove"}))).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
+        // create@ns:Type: on a room, create the type in it; on another object, attach the type
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let root = rooms["root"].as_str().unwrap().to_string();
+        let (code, v) = e.op("may", json!({"id": root, "art": "create@example:Note"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
+        let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": root, "art": "create@example:Note"}))).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
+        // a type that does not require the note's types: create it in the note's room
+        let (code, v) = e.op("may", json!({"id": a, "art": "create@example:Note"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "the next note beside this one: {v}");
+        let (code, v) = e.op("may", json!({"id": a, "art": "create@example:Doc"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
+        let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "create@example:Doc"}))).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
+        let (code, v) = e.op("may", json!({"id": a, "art": "create"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_art")), "create names its type: {v}");
         let (code, v) = e.op("may", json!({"id": a, "art": "fly"})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_art")), "{v}");
         assert!(v["hint"].as_str().is_some_and(|h| h.contains("remove") && !h.contains("grant")), "the hint names the arts may takes: {v}");
@@ -2728,6 +2744,135 @@ mod plain;
 /// Workers (0.11.b): installed only signed (unsigned only on development instances), previewed
 /// in the kernel without tools on inputs the caller may read, never on checksums; a worker that
 /// runs tools is refused in the preview; drones fetch the package with its signature.
+/// `may(id, "create@T")` on an object T can be attached to (T requires one of its types): may T be
+/// attached; once attached, no.
+#[test]
+fn may_create_attaches_a_type_that_requires_the_object() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("mc", |cat| {
+            let doc = cat["types"].as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "example:Doc").unwrap();
+            doc["requires"] = json!({"mode": "any", "types": ["example:Note"]});
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:creator", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["create"], "types": ["example:Note"], "room": "root"}]}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("mc_test")).await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "a"}}},
+            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b"}, "example:Doc": {"name": "d"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (a, b) = (v["created"]["a"].as_str().unwrap().to_string(), v["created"]["b"].as_str().unwrap().to_string());
+        let (code, v) = e.op("may", json!({"id": a, "art": "create@example:Doc"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "attach the doc to the note: {v}");
+        let (code, v) = e.op("may", json!({"id": b, "art": "create@example:Doc"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "the note carries it already: {v}");
+        let (_, ut) = person(&e, &format!("mc{}", rand_u128() % 100000), &[]).await;
+        let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "create@example:Doc"}))).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
+        // who may create notes but not read this one learns nothing about it
+        let (_, ct) = person(&e, &format!("mk{}", rand_u128() % 100000), &["example:creator"]).await;
+        let (code, v) = call(&e, Method::POST, &ct, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "create@example:Note"}))).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "an unreadable object answers false: {v}");
+    });
+}
+
+/// `@uniqueIn("room", attr)` on a class: the value is unique per room among the objects that
+/// carry the class, not among all objects of the type that declares the attribute.
+#[test]
+fn unique_in_room_for_the_carriers_of_a_subtype() {
+    rt().block_on(async {
+        let cat = catalog_variant("u", |cat| {
+            let note = cat["types"].as_array().unwrap().iter().find(|t| t["name"] == "example:Note").unwrap().clone();
+            let mut memo = note.clone();
+            memo["name"] = json!("example:Memo");
+            memo["local"] = json!("Memo");
+            memo["extends"] = json!("example:Note");
+            memo["attributes"] = json!([]);
+            memo["textTypes"] = json!([]);
+            memo["uniqueInRoom"] = json!(["title"]);
+            cat["types"].as_array_mut().unwrap().push(memo);
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            for p in ex["profiles"].as_array_mut().unwrap() {
+                if p["name"] == "example:writer" {
+                    p["rights"][0]["types"].as_array_mut().unwrap().push(json!("example:Memo"));
+                }
+            }
+        });
+        let e = Env::with_catalog(&cat, &db_named("u_test")).await;
+        e.activate().await;
+        let make = |t: &str, title: &str| json!({"ops": [{"op": "create", "types": {t: {"title": title}}}]});
+        // notes keep sharing titles
+        for _ in 0..2 {
+            let (code, v) = e.post("/v1/orders", make("example:Note", "x")).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        // a note and a memo with the same title: only memos count for the memo's rule
+        let (code, v) = e.post("/v1/orders", make("example:Note", "z")).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", make("example:Memo", "z")).await;
+        assert_eq!(code, 200, "a note does not count against a memo: {v}");
+        // two memos with one title in a room: the second is refused
+        let (code, v) = e.post("/v1/orders", make("example:Memo", "y")).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", make("example:Memo", "y")).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["type"].as_str()), (409, Some("integrity.not_unique"), Some("example:Memo")), "{v}");
+        // the catalog check names an attribute the type does not have
+        let bad = catalog_variant("u-bad", |cat| {
+            let t = cat["types"].as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "example:Note").unwrap();
+            t["uniqueInRoom"] = json!(["nosuch"]);
+        });
+        let m = i3cm_server::load_catalog(&bad);
+        assert!(m.is_err_and(|e| format!("{e:#}").contains("type.unknown_unique_attribute")), "the catalog check refuses an unknown attribute");
+    });
+}
+
+/// A text by name reads only among the types the caller may read: an unreadable type attached to
+/// a readable object neither answers differently (no oracle) nor takes the name.
+#[test]
+fn text_by_name_searches_only_readable_types() {
+    use i3cm_server::install::{install_worker, Trust};
+    rt().block_on(async {
+        let (work, key, signed, _) = worker_packages().clone();
+        let cat = catalog_variant("t", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:docBlind", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read", "grant"], "types": ["*"], "room": "root"},
+                {"sign": "block", "art": ["read"], "types": ["example:Doc"], "room": "root"}]}));
+        });
+        let (_, ex) = example().clone();
+        let mods = work.join(format!("modules-t-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&mods).unwrap();
+        for f in std::fs::read_dir(&ex).unwrap().flatten().filter(|f| f.path().is_file()) {
+            std::fs::copy(f.path(), mods.join(f.file_name())).unwrap();
+        }
+        install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
+        let e = Env::with_dir(&cat, &db_named("t_test"), &mods).await;
+        e.activate().await;
+        // a note with a doc (and its text md) attached, and a note alone
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "both", "types": {"example:Note": {"title": "both"}, "example:Doc": {"name": "d"}}},
+            {"op": "text", "id": "both", "textType": "example:md", "content": "# secret"},
+            {"op": "create", "ref": "alone", "types": {"example:Note": {"title": "alone"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (both, alone) = (v["created"]["both"].as_str().unwrap().to_string(), v["created"]["alone"].as_str().unwrap().to_string());
+        let (_, tok) = person(&e, &format!("t{}", rand_u128() % 100000), &["example:docBlind"]).await;
+        let ask = |id: String| {
+            let (http, url, tok) = (e.http.clone(), format!("{}/v1/workers/mdplain/preview", e.base), tok.clone());
+            async move {
+                let r = http.post(url).bearer_auth(tok).json(&json!({"inputs": [{"name": "md", "object": id}]})).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap())
+            }
+        };
+        let (c1, p1) = ask(both).await;
+        let (c2, p2) = ask(alone).await;
+        // the same answer whether the unreadable doc is attached or not
+        assert_eq!((c1, p1["error_id"].as_str()), (c2, p2["error_id"].as_str()), "{p1} / {p2}");
+        assert_eq!((c1, p1["error_id"].as_str()), (404, Some("text.none")), "{p1}");
+    });
+}
+
 #[test]
 fn workers_install_signed_and_preview_without_tools() {
     use i3cm_server::install::{install_worker, Trust};
@@ -2879,27 +3024,68 @@ fn workers_install_signed_and_preview_without_tools() {
 }
 
 /// Long run of filter events (operation check, not part of the normal suite): writers open and
-/// close notes without pause and keep a ledger of every transition; a subscriber follows
-/// `@example:open` by long poll. Every round the subscriber is away while the writers go on, the
-/// events it missed are pruned, it gets `events.gone` and sets up again the documented way (head,
-/// then state, then events after the head). Checks: every transition written while the subscriber
-/// was following arrives exactly once and in the order of the ledger; at the end its view equals
-/// the state.
+/// close notes without pause and keep a ledger of every transition; two subscribers follow
+/// `@example:open`, one by long poll, one by Server-Sent Events that drops its connection every
+/// few seconds and resumes with `Last-Event-ID`. Every round the long-poll subscriber is away
+/// while the writers go on, the events it missed are pruned, it gets `events.gone` and sets up
+/// again the documented way (head, then state, then events after the head); the stream gets
+/// `events.gone` the same way when it lags behind a prune. Checks, for both: sequence numbers
+/// rise strictly; every transition written while the subscriber was following arrives exactly
+/// once and an object's enter before its leave; at the end its view equals the state.
+/// A following segment starts when the head is taken and ends with the last event received
+/// before `events.gone`: a transition answered before that event's order was sent committed
+/// before it and has the smaller sequence number, so it must have arrived.
 /// `I3CM_SOAK_SECS` sets the length (default 120 s; the acceptance run takes 1800).
 /// `I3CM_SOAK_RED=state` skips reading the state after `events.gone`, `I3CM_SOAK_RED=drop` drops
-/// every 97th event the subscriber receives (either way the check must fail).
+/// every 97th event a subscriber receives, `I3CM_SOAK_RED=resume` loses the first event after
+/// each reconnect of the stream, as a resume one event too late would (each must fail the check).
 #[test]
 #[ignore]
 fn filter_events_long_run_with_gone_loses_nothing() {
+    use futures_util::StreamExt;
     use std::collections::{BTreeSet, HashMap};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     let secs: u64 = std::env::var("I3CM_SOAK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
     let red_mode = std::env::var("I3CM_SOAK_RED").unwrap_or_default();
-    let (red, drop) = (red_mode == "state", red_mode == "drop");
+    let (red, drop, late) = (red_mode == "state", red_mode == "drop", red_mode == "resume");
     // (sent, answered, object, kind)
     type Ledger = Arc<Mutex<Vec<(Instant, Instant, String, &'static str)>>>;
+    /// What one subscriber saw: events in order, and its following segments
+    /// (start, last event received before it went away or got `events.gone`).
+    #[derive(Default)]
+    struct Seen {
+        got: Vec<(String, String)>,
+        seqs: Vec<i64>,
+        segments: Vec<(Instant, Option<(String, String)>)>,
+        view: BTreeSet<String>,
+        gones: u64,
+        received: usize,
+    }
+    impl Seen {
+        fn take(&mut self, seq: i64, id: String, kind: &str, drop: bool) {
+            self.received += 1;
+            // the segment ends with the last event delivered, whether the view takes it or not
+            if let Some(s) = self.segments.last_mut() {
+                s.1 = Some((id.clone(), kind.to_string()));
+            }
+            if drop && self.received % 97 == 0 {
+                return;
+            }
+            match kind {
+                "enter" => {
+                    self.view.insert(id.clone());
+                }
+                "leave" => {
+                    self.view.remove(&id);
+                }
+                k => panic!("unknown event kind {k}"),
+            }
+            self.seqs.push(seq);
+            self.got.push((id, kind.to_string()));
+        }
+    }
     rt().block_on(async move {
         let e = Arc::new(Env::new().await);
         e.activate().await;
@@ -2932,12 +3118,12 @@ fn filter_events_long_run_with_gone_loses_nothing() {
                 n
             }));
         }
-        let head = |e: Arc<Env>| async move {
+        async fn head(e: &Env) -> i64 {
             let (code, v) = e.get("/v1/filters/example:open/events").await;
             assert_eq!(code, 200, "{v}");
             v["next"].as_i64().unwrap()
-        };
-        let state = |e: Arc<Env>| async move {
+        }
+        async fn state(e: &Env) -> BTreeSet<String> {
             let mut ids = BTreeSet::new();
             let mut after = String::new();
             loop {
@@ -2952,42 +3138,102 @@ fn filter_events_long_run_with_gone_loses_nothing() {
                 }
                 after = format!("&after={}", page.last().unwrap()["id"].as_str().unwrap());
             }
+        }
+
+        // the stream subscriber: Server-Sent Events, reconnecting every few seconds with
+        // Last-Event-ID, setting up again after events.gone
+        let sse = {
+            let (e, stop) = (e.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut me = Seen::default();
+                let mut last_id: Option<i64> = None;
+                let mut quiet_since: Option<Instant> = None;
+                loop {
+                    if last_id.is_none() {
+                        let h = head(&e).await;
+                        me.segments.push((Instant::now(), None));
+                        if !red {
+                            me.view = state(&e).await;
+                        }
+                        last_id = Some(h);
+                    }
+                    let resume = last_id.unwrap();
+                    let resp = e.http.get(format!("{}/v1/filters/example:open/events", e.base)).bearer_auth(&e.token).header("Accept", "text/event-stream").header("Last-Event-ID", resume.to_string()).send().await.unwrap();
+                    assert_eq!(resp.status().as_u16(), 200);
+                    let mut body = resp.bytes_stream();
+                    let until = Instant::now() + Duration::from_millis(3000 + (rand_u128() % 4000) as u64);
+                    let (mut buf, mut id, mut kind, mut data) = (String::new(), None::<i64>, String::new(), String::new());
+                    let mut gone = false;
+                    // red: resume one event too late (the first event of each connection is lost)
+                    let mut skip_first = late;
+                    'conn: loop {
+                        let left = until.saturating_duration_since(Instant::now());
+                        let chunk = match tokio::time::timeout(left.max(Duration::from_millis(1)), body.next()).await {
+                            Ok(Some(Ok(c))) => c,
+                            _ => break 'conn,
+                        };
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        while let Some(nl) = buf.find('\n') {
+                            let line = buf[..nl].trim_end_matches('\r').to_string();
+                            buf.drain(..=nl);
+                            if line.is_empty() {
+                                if kind == "error" {
+                                    let v: Value = serde_json::from_str(&data).unwrap_or_default();
+                                    assert_eq!(v["error_id"], "events.gone", "stream error {data}");
+                                    gone = true;
+                                    break 'conn;
+                                }
+                                if !kind.is_empty() {
+                                    let v: Value = serde_json::from_str(&data).unwrap();
+                                    let seq = id.expect("every event carries its id");
+                                    if skip_first {
+                                        skip_first = false;
+                                    } else {
+                                        me.take(seq, v["id"].as_str().unwrap().to_string(), &kind, drop);
+                                    }
+                                    last_id = Some(seq);
+                                    quiet_since = None;
+                                }
+                                (id, kind, data) = (None, String::new(), String::new());
+                            } else if let Some(v) = line.strip_prefix("id:") {
+                                id = v.trim().parse().ok();
+                            } else if let Some(v) = line.strip_prefix("event:") {
+                                kind = v.trim().to_string();
+                            } else if let Some(v) = line.strip_prefix("data:") {
+                                data.push_str(v.trim_start());
+                            }
+                        }
+                    }
+                    if gone {
+                        me.gones += 1;
+                        last_id = None;
+                        continue;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        // writers stopped: end after a quiet connection
+                        let q = *quiet_since.get_or_insert_with(Instant::now);
+                        if q.elapsed() > Duration::from_secs(4) {
+                            return me;
+                        }
+                    }
+                }
+            })
         };
-        // windows in which the subscriber follows: from taking the head to the last poll sent
-        // before it goes away; every transition sent and answered inside one must arrive
-        let mut windows: Vec<(Instant, Instant)> = Vec::new();
-        let mut win_start = Instant::now();
-        let mut cursor = head(e.clone()).await;
-        let mut seen = state(e.clone()).await;
-        // (object, kind) as received, in order
-        let mut got: Vec<(String, String)> = Vec::new();
-        let mut gones = 0u64;
+
+        // the long-poll subscriber
+        let mut me = Seen::default();
+        let mut cursor = head(&e).await;
+        me.segments.push((Instant::now(), None));
+        me.view = state(&e).await;
         let t0 = Instant::now();
-        let mut last_poll_sent = Instant::now();
         let mut next_gone = Instant::now() + Duration::from_secs(20);
-        let mut received = 0usize;
-        let mut take = |v: &Value, seen: &mut BTreeSet<String>, got: &mut Vec<(String, String)>| {
+        let take_page = |me: &mut Seen, v: &Value| {
             for ev in v["events"].as_array().unwrap() {
-                received += 1;
-                if drop && received % 97 == 0 {
-                    continue;
-                }
-                let id = ev["id"].as_str().unwrap().to_string();
-                match ev["kind"].as_str() {
-                    Some("enter") => {
-                        seen.insert(id.clone());
-                    }
-                    Some("leave") => {
-                        seen.remove(&id);
-                    }
-                    k => panic!("unknown event kind {k:?}: {ev}"),
-                }
-                got.push((id, ev["kind"].as_str().unwrap().to_string()));
+                me.take(ev["seq"].as_i64().expect("events carry their sequence number"), ev["id"].as_str().unwrap().to_string(), ev["kind"].as_str().unwrap(), drop);
             }
         };
         while t0.elapsed() < Duration::from_secs(secs) {
             if Instant::now() >= next_gone {
-                windows.push((win_start, last_poll_sent));
                 // away: the writers go on, what happened meanwhile is pruned
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let c = e.store.client().await.unwrap();
@@ -2995,19 +3241,19 @@ fn filter_events_long_run_with_gone_loses_nothing() {
                 e.store.prune_events().await.unwrap();
                 next_gone = Instant::now() + Duration::from_secs(20);
             }
-            last_poll_sent = Instant::now();
             let (code, v) = e.get(&format!("/v1/filters/example:open/events?after={cursor}&wait=2")).await;
             if code == 400 && v["error_id"] == "events.gone" {
-                gones += 1;
-                win_start = Instant::now();
-                cursor = head(e.clone()).await;
+                me.gones += 1;
+                cursor = head(&e).await;
+                // the segment starts once the head is taken: what is sent later is after it
+                me.segments.push((Instant::now(), None));
                 if !red {
-                    seen = state(e.clone()).await;
+                    me.view = state(&e).await;
                 }
                 continue;
             }
             assert_eq!(code, 200, "{v}");
-            take(&v, &mut seen, &mut got);
+            take_page(&mut me, &v);
             cursor = v["next"].as_i64().unwrap();
         }
         stop.store(true, Ordering::Relaxed);
@@ -3015,51 +3261,71 @@ fn filter_events_long_run_with_gone_loses_nothing() {
         for w in writers {
             writes += w.await.unwrap();
         }
-        // drain what the writers did last, then compare
+        // drain what the writers did last
         loop {
-            last_poll_sent = Instant::now();
             let (code, v) = e.get(&format!("/v1/filters/example:open/events?after={cursor}&wait=1")).await;
             assert_eq!(code, 200, "{v}");
             let empty = v["events"].as_array().unwrap().is_empty();
-            take(&v, &mut seen, &mut got);
+            take_page(&mut me, &v);
             cursor = v["next"].as_i64().unwrap();
             if empty {
                 break;
             }
         }
-        windows.push((win_start, last_poll_sent));
-        // every transition inside a window arrives exactly once, in the ledger's order per object
+        let streamed = sse.await.unwrap();
         let ledger = ledger.lock().unwrap().clone();
-        let mut pos: HashMap<(String, String), Vec<usize>> = HashMap::new();
-        for (i, k) in got.iter().enumerate() {
-            pos.entry(k.clone()).or_default().push(i);
-        }
-        let (mut expected, mut missing, mut twice) = (0usize, Vec::new(), Vec::new());
-        for (sent, answered, id, kind) in &ledger {
-            if !windows.iter().any(|(a, b)| sent > a && answered < b) {
-                continue;
+        let sent_of: HashMap<(String, String), Instant> = ledger.iter().map(|(s, _, id, k)| ((id.clone(), k.to_string()), *s)).collect();
+        let truth = state(&e).await;
+        let check = |name: &str, me: &Seen| -> usize {
+            assert!(me.seqs.windows(2).all(|w| w[0] < w[1]), "{name}: sequence numbers do not rise strictly");
+            // the last segment lasts to the end (everything drained); earlier ones to their last event
+            let last = me.segments.len() - 1;
+            let windows: Vec<(Instant, Instant)> = me
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(i, (start, ev))| {
+                    let end = if i == last { Instant::now() } else { ev.as_ref().and_then(|k| sent_of.get(k).copied()).unwrap_or(*start) };
+                    (*start, end)
+                })
+                .collect();
+            let mut pos: HashMap<(String, String), Vec<usize>> = HashMap::new();
+            for (i, k) in me.got.iter().enumerate() {
+                pos.entry(k.clone()).or_default().push(i);
             }
-            expected += 1;
-            match pos.get(&(id.clone(), kind.to_string())).map(Vec::len) {
-                None => missing.push(format!("{kind} {id}")),
-                Some(1) => {}
-                Some(_) => twice.push(format!("{kind} {id}")),
+            let (mut expected, mut missing, mut twice) = (0usize, Vec::new(), Vec::new());
+            for (sent, answered, id, kind) in &ledger {
+                if !windows.iter().any(|(a, b)| sent > a && answered < b) {
+                    continue;
+                }
+                expected += 1;
+                match pos.get(&(id.clone(), kind.to_string())).map(Vec::len) {
+                    None => missing.push(format!("{kind} {id}")),
+                    Some(1) => {}
+                    Some(_) => twice.push(format!("{kind} {id}")),
+                }
             }
-        }
-        for (_, _, id, kind) in ledger.iter().filter(|l| l.3 == "leave") {
-            if let (Some(en), Some(le)) = (pos.get(&(id.clone(), "enter".into())), pos.get(&(id.clone(), kind.to_string()))) {
-                assert!(en[0] < le[0], "the leave of {id} came before its enter");
+            for (_, _, id, _) in ledger.iter().filter(|l| l.3 == "leave") {
+                if let (Some(en), Some(le)) = (pos.get(&(id.clone(), "enter".into())), pos.get(&(id.clone(), "leave".into()))) {
+                    assert!(en[0] < le[0], "{name}: the leave of {id} came before its enter");
+                }
             }
-        }
-        let truth = state(e.clone()).await;
+            assert!(missing.is_empty() && twice.is_empty(), "{name}: transitions lost: {} {:?}, twice: {} {:?}", missing.len(), missing.iter().take(5).collect::<Vec<_>>(), twice.len(), twice.iter().take(5).collect::<Vec<_>>());
+            let lost: Vec<_> = truth.symmetric_difference(&me.view).collect();
+            assert!(lost.is_empty(), "{name}: the view differs from the state in {} objects: {lost:?}", lost.len());
+            expected
+        };
+        let polled = check("long poll", &me);
+        let sse_checked = check("stream", &streamed);
         eprintln!(
-            "long run: {secs} s, {writes} notes created, {} events read, {expected} transitions checked, {gones} times events.gone, {} open",
-            got.len(),
+            "long run: {secs} s, {writes} notes created; long poll: {} events, {polled} transitions checked, {} times events.gone; stream: {} events, {sse_checked} transitions checked, {} times events.gone, {} segments; {} open",
+            me.got.len(),
+            me.gones,
+            streamed.got.len(),
+            streamed.gones,
+            streamed.segments.len(),
             truth.len()
         );
-        assert!(gones >= 1 || secs < 25, "events.gone was provoked");
-        assert!(missing.is_empty() && twice.is_empty(), "transitions lost: {} {:?}, twice: {} {:?}", missing.len(), missing.iter().take(5).collect::<Vec<_>>(), twice.len(), twice.iter().take(5).collect::<Vec<_>>());
-        let lost: Vec<_> = truth.symmetric_difference(&seen).collect();
-        assert!(lost.is_empty(), "the subscriber's view differs from the state in {} objects: {lost:?}", lost.len());
+        assert!(me.gones >= 1 || secs < 25, "events.gone was provoked");
     });
 }

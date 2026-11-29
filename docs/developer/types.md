@@ -29,7 +29,10 @@ export class JournalLine {
 * Class decorators: `@ns`, `@abstractType`, `@requires(A, B)` (one of), `@requiresAll(A, B)`,
   `@brings(B)` (every object of this type is also a B), `@imprintsOn(A)` (every A is also of
   this type), `@hasContent(mediaType?)`, `@texts("name:mediaType", ...)`, `@noGrep("name", ...)` (text
-  types not searched by `grep`, e.g. the OCR layer of a scan).
+  types not searched by `grep`, e.g. the OCR layer of a scan), `@uniqueIn("room", "attr")`
+  (attribute `attr`, own or inherited, unique per room among the objects that carry this type:
+  `@uniqueIn("room", "contentHash")` on a subtype of a document makes only objects of the subtype
+  count, not every document in the room; a second one gives `409 integrity.not_unique`).
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
   on the end state of an order); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`),
   `@ordered`, `@min`.

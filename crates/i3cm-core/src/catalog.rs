@@ -275,6 +275,9 @@ pub struct TypeDef {
     pub content: Option<ContentDef>,
     #[serde(rename = "textTypes")]
     pub text_types: Vec<String>,
+    /// Attributes (own or inherited) unique per room among the objects carrying this type.
+    #[serde(rename = "uniqueInRoom", default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_in_room: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -690,6 +693,11 @@ impl Model {
     /// Text type by full or local name, owned by one of the given types.
     pub fn text_type_for(&self, set: &BTreeSet<String>, name: &str) -> Option<&TextTypeDef> {
         let tables = self.table_types(set);
+        self.catalog.text_types.iter().find(|t| tables.contains(&t.owner) && (t.name == name || t.name.split_once(':').map(|x| x.1) == Some(name)))
+    }
+
+    /// A text type by its name (`md` or `dms:md`) whose owner is one of the given table types.
+    pub fn text_type_in(&self, tables: &BTreeSet<String>, name: &str) -> Option<&TextTypeDef> {
         self.catalog.text_types.iter().find(|t| tables.contains(&t.owner) && (t.name == name || t.name.split_once(':').map(|x| x.1) == Some(name)))
     }
 

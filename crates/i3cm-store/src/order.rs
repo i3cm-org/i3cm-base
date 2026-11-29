@@ -314,34 +314,47 @@ impl Exec<'_> {
         // first everything to check; then one lock per (type, attribute, room) in key order, so
         // orders checking several objects never wait for each other crosswise, and values that
         // are equal in SQL but differ in text (1.0 and 1.00) meet at the same lock
-        let mut checks: Vec<(String, Uuid, String, String, Uuid)> = vec![];
+        let mut checks: Vec<(String, Uuid, String, String, Uuid, Option<String>)> = vec![];
         for id in &self.touched {
             let Some((room, None)) = state_of(self.tx, tenant, *id, None).await? else { continue };
             let set: BTreeSet<String> = types_of(self.tx, tenant, *id, None).await?.into_keys().collect();
             for t in self.m.table_types(&set) {
                 let def = self.m.require_type(&t)?;
                 for a in def.attributes.iter().filter(|a| a.unique_in.as_deref() == Some("room") && !a.list) {
-                    checks.push((format!("{tenant}|{t}|{}|{room}", a.name), *id, t.clone(), a.name.clone(), room));
+                    checks.push((format!("{tenant}|{t}|{}|{room}", a.name), *id, t.clone(), a.name.clone(), room, None));
+                }
+                // declared on the class: among the objects carrying this type only
+                for a in &def.unique_in_room {
+                    let Some(owner) = self.m.defining_type(&t, a) else { continue };
+                    checks.push((format!("{tenant}|{t}|{a}|{room}"), *id, owner.name.clone(), a.clone(), room, Some(t.clone())));
                 }
             }
         }
         checks.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)));
         let mut held = BTreeSet::new();
-        for (key, _, _, _, _) in &checks {
+        for (key, ..) in &checks {
             if held.insert(key.clone()) {
                 self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[key]).await.map_err(db)?;
             }
         }
-        for (_, id, t, attr, room) in &checks {
+        for (_, id, t, attr, room, carrier) in &checks {
             let def = self.m.require_type(t)?;
             let tb = type_table(def);
             let c = crate::schema::col(attr);
+            // with a carrier type: only the other objects that carry it count
+            let only = match carrier {
+                Some(ct) => {
+                    let ctb = type_table(self.m.require_type(ct)?);
+                    format!(" AND EXISTS (SELECT 1 FROM {ctb} z WHERE z.tenant_id=x.tenant_id AND z.object_id=x.object_id AND z.valid_to IS NULL AND z.deleted_at IS NULL)")
+                }
+                None => String::new(),
+            };
             let other: Option<Uuid> = self
                 .tx
                 .query_opt(
                     &format!(
                         "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                         WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3 \
+                         WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3{only} \
                          AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) LIMIT 1"
                     ),
                     &[&tenant, id, room],
@@ -351,7 +364,7 @@ impl Exec<'_> {
                 .map(|r| r.get(0));
             if let Some(o) = other {
                 let mut e = BaseError::conflict("integrity.not_unique", "another object in this room has the value")
-                    .with("type", t.clone())
+                    .with("type", carrier.clone().unwrap_or_else(|| t.clone()))
                     .with("attribute", attr.clone())
                     .with("id", id.to_string())
                     .hint("choose another value, or use the existing object");
