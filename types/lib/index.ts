@@ -64,6 +64,9 @@ export const ordered: FieldDeco = noopF;
 export const indexed: FieldDeco = noopF;
 /** Attribute value is unique per tenant among current objects. */
 export const unique: FieldDeco = noopF;
+/** Attribute value is unique within a scope: `"room"` (among current objects of the type in the
+ *  same room); a second one gives `integrity.not_unique`. */
+export function uniqueIn(_scope: "room"): FieldDeco { return noopF; }
 
 /* ---------- rooms and profiles ---------- */
 export type Sign = "+" | "-" | "block";
@@ -83,10 +86,13 @@ export interface OperationDef { name: string; impersonates?: string[] }
  *  `delete` of objects carrying `type`, or a write of their `content` or a `text` (only `textType`
  *  if given). A `before` hook may reject the order. A filter hook runs `op` after an order in which
  *  a written object entered (`enter`) or left (`leave`) the named `filter`; such a filter may not
- *  use `%me`, `now()`, `today()` or paths over references. */
+ *  use `%me`, `now()`, `today()` or paths over references. Phase `commit` runs once per hook and
+ *  object at the end of the order, read-only on the end state, and may still refuse it. */
 export type HookDef =
-  | { type: string; on: "create" | "update" | "delete" | "content"; phase?: "before" | "after"; op: string }
-  | { type: string; on: "text"; textType?: string; phase?: "before" | "after"; op: string }
+  | { type: string; on: "create" | "update" | "delete" | "content"; phase?: "before" | "after" | "commit"; op: string }
+  | { type: string; on: "text"; textType?: string; phase?: "before" | "after" | "commit"; op: string }
+  /** A link at end `end` of an object of `type` is made or ended. */
+  | { type: string; on: "link" | "unlink"; end: string; phase?: "before" | "after" | "commit"; op: string }
   | { filter: string; on: "enter" | "leave"; phase?: "after"; op: string };
 /** A scheduled run of operation `op` per tenant, RRULE (RFC 5545), in the module's own identity. */
 export interface ScheduleDef { op: string; rrule: string }

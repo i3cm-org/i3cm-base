@@ -30,7 +30,8 @@ export class JournalLine {
   `@brings(B)` (every object of this type is also a B), `@imprintsOn(A)` (every A is also of
   this type), `@hasContent(mediaType?)`, `@texts("name:mediaType", ...)`, `@noGrep("name", ...)` (text
   types not searched by `grep`, e.g. the OCR layer of a scan).
-* Attribute decorators: `@indexed`, `@unique`; reference decorators: `@partOf`, `@ordered`, `@min`.
+* Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
+  on the end state of an order); reference decorators: `@partOf`, `@ordered`, `@min`.
   `@rightsRelevant` is no longer needed and ignored (`typecat check` warns): a reference is
   rights-relevant when a rights path of some profile runs over it.
 * References have no direction: both ends are named, and rights and deletion treat both ends alike
@@ -77,7 +78,8 @@ and per type the attributes, sub nodes (direct or in folders), files, tabs and f
 are FHIRPath expressions (strict standard; profile "views": `where`, `ofType`, `first`, `last`,
 `count`, `exists`, `empty`, `not`, `toString`, `substring`, `upper`, `lower`). Names starting with
 `_` are reserved: `_content`, `_texts` (with one entry per text type), `_id`, `_room`,
-`_createdBy`, `_createdAt`, `_changedBy`, `_changedAt` (last change of any readable part). The
+`_createdBy`, `_createdAt`, `_changedBy`, `_changedAt` (last change of any readable part),
+`_version` (the version to send back as `expectVersions`, e.g. as a column of a tab). The
 order of keys is the display order, also between the `subNodes` and `files` blocks.
 
 ```ts

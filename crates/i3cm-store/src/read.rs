@@ -63,6 +63,12 @@ pub struct Shown {
     pub display_description: String,
 }
 
+/// Attribute values per object (one type part).
+type AttrsById = std::collections::HashMap<Uuid, Map<String, Value>>;
+
+/// Most objects one `POST /v1/objects/batch` reads.
+pub const MAX_BATCH_READ: usize = 200;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectView {
     pub id: Uuid,
@@ -214,6 +220,15 @@ impl Store {
                     merged.extend(x.clone());
                 }
             }
+            // name rules may use attributes of guaranteed hosts (`@requires`, `@imprintsOn`):
+            // `$name` of the person an attached type requires, where that part is readable
+            for h in self.model.path_types(t) {
+                if let Some(x) = readable.get(&h.name) {
+                    for (k, v) in x {
+                        merged.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
             self.fill_missing(t, &mut merged);
             let (n, d) = self.i18n.names(lang, t, &merged);
             types.push(Shown { type_name: t.clone(), implied: *implied, display_name: n, display_description: d });
@@ -301,6 +316,34 @@ impl Store {
     }
 
     /// Read an object inside an open order (module code sees its own uncommitted writes).
+    /// May `ctx` read type part `t` of object `id`?
+    async fn readable_part_of<C: GenericClient>(&self, c: &C, ctx: &Ctx, t: &str, id: Uuid) -> Result<bool> {
+        let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
+        let Ok(path) = ctx.rooms.path(room) else { return Ok(false) };
+        self.may_obj(c, ctx, Art::Read, t, &path, id).await
+    }
+
+    /// The two objects of a live link (holder, target), for hooks on unlink.
+    pub async fn link_ends(&self, c: &tokio_postgres::Client, tenant: Uuid, reference: &str, link: Uuid) -> Result<Option<(Uuid, Uuid)>> {
+        let Some(def) = self.model.ref_def(reference) else { return Ok(None) };
+        let sql = format!("SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL", crate::schema::ref_table(def));
+        Ok(c.query_opt(&sql, &[&tenant, &link]).await.map_err(db)?.map(|r| (r.get(0), r.get(1))))
+    }
+
+    /// Live links at end `end` of object `id` (optionally only to `target`): (reference, holder,
+    /// target) each, for hooks on unlink by end.
+    pub async fn links_at_end(&self, c: &tokio_postgres::Client, tenant: Uuid, id: Uuid, end: &str, target: Option<Uuid>) -> Result<Vec<(String, Uuid, Uuid)>> {
+        let types = types_of(c, tenant, id, None).await?;
+        let Some(st) = types.keys().find_map(|t| i3cm_core::paths::step(&self.model, t, end).ok()) else { return Ok(vec![]) };
+        let Some(def) = self.model.ref_def(&st.reference) else { return Ok(vec![]) };
+        let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
+        let sql = format!(
+            "SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL ORDER BY id",
+            crate::schema::ref_table(def)
+        );
+        Ok(c.query(&sql, &[&tenant, &id, &target]).await.map_err(db)?.iter().map(|r| (def.name.clone(), r.get(0), r.get(1))).collect())
+    }
+
     pub async fn view_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, id: Uuid, lang: &str) -> Result<ObjectView> {
         self.view(c, ctx, id, None, lang).await
     }
@@ -478,6 +521,32 @@ impl Store {
         self.view(&**c, ctx, id, at, lang).await
     }
 
+    /// Several objects with their versions in one read (at most [`MAX_BATCH_READ`]), in the
+    /// order asked; ids that do not exist or that the caller cannot read are listed in `missing`
+    /// (without saying which).
+    pub async fn get_objects(&self, ctx: &Ctx, ids: &[Uuid], lang: &str) -> Result<(Vec<ObjectView>, Vec<Uuid>)> {
+        if ids.len() > MAX_BATCH_READ {
+            return Err(BaseError::invalid("objects.too_many", "too many objects in one batch read")
+                .with("limit", MAX_BATCH_READ.to_string())
+                .with("count", ids.len().to_string())
+                .hint("split the ids into batches of at most 200"));
+        }
+        let c = self.client().await?;
+        let (mut found, mut missing) = (vec![], vec![]);
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            if !seen.insert(*id) {
+                continue;
+            }
+            match self.view(&**c, ctx, *id, None, lang).await {
+                Ok(v) => found.push(v),
+                Err(e) if e.error_id == "object.not_found" || e.error_id == "rights.denied" => missing.push(*id),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((found, missing))
+    }
+
     async fn summary<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, lang: &str) -> Result<Option<Summary>> {
         match self.view(c, ctx, id, None, lang).await {
             Ok(v) if !v.deleted => Ok(Some(Summary {
@@ -651,11 +720,27 @@ impl Store {
         let ids: Vec<Uuid> = rows.iter().map(|r| r.get(0)).collect();
         // the attributes of the whole page in one query (display names)
         let mut attrs_of = self.rows_json(&**c, ctx.tenant, &ids, t).await?;
+        // attributes of guaranteed hosts (`@requires`, `@imprintsOn`) for name rules, where the
+        // caller may read that part of the object
+        let hosts: Vec<String> = self.model.path_types(t).into_iter().map(|d| d.name.clone()).filter(|h| h != t && !self.model.is_a(t, h)).collect();
+        let mut host_attrs: Vec<(String, AttrsById)> = vec![];
+        for h in &hosts {
+            host_attrs.push((h.clone(), self.rows_json(&**c, ctx.tenant, &ids, h).await?));
+        }
         let mut out = vec![];
         for r in rows {
             let id: Uuid = r.get(0);
             let value: Option<Value> = r.get(1);
             let mut attrs = attrs_of.remove(&id).unwrap_or_default();
+            for (h, m) in &mut host_attrs {
+                if let Some(x) = m.remove(&id)
+                    && self.readable_part_of(&**c, ctx, h, id).await?
+                {
+                    for (k, v) in x {
+                        attrs.entry(k).or_insert(v);
+                    }
+                }
+            }
             self.fill_missing(t, &mut attrs);
             let (n, _) = self.i18n.names(lang, t, &attrs);
             out.push(Summary { id, display_name: n, types: vec![t.to_string()], link: None, value });

@@ -79,6 +79,9 @@ pub struct HookDef {
     /// Only for `on: "text"`: the (qualified) text type.
     #[serde(rename = "textType", default, skip_serializing_if = "Option::is_none")]
     pub text_type: Option<String>,
+    /// Only for `on: "link"` / `"unlink"`: the reference end, seen from an object of `type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
     pub on: String,
     #[serde(default = "after_phase")]
     pub phase: String,
@@ -298,6 +301,10 @@ pub struct AttrDef {
     pub list: bool,
     pub indexed: bool,
     pub unique: bool,
+    /// Unique within a scope instead of the tenant: `"room"` (among current objects of the
+    /// type in the same room).
+    #[serde(rename = "uniqueIn", default, skip_serializing_if = "Option::is_none")]
+    pub unique_in: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -466,14 +473,24 @@ impl Model {
     }
 
     /// Types whose attributes are readable in paths at `t`: `t`, its supertypes, and the host types
-    /// it requires where carrying them is guaranteed (`@requires` with one type, or `@requiresAll`).
+    /// it requires where carrying them is guaranteed (`@requires` with one type, `@requiresAll`,
+    /// or `@imprintsOn` with one type).
     pub fn path_types(&self, t: &str) -> Vec<&TypeDef> {
         let mut out: Vec<&TypeDef> = self.ancestors(t);
         let mut i = 0;
         while i < out.len() {
             let d = out[i];
+            // hosts an object of `d` is guaranteed to carry: required (one type, or all), or the
+            // single type it imprints on (it is only ever attached to such objects)
+            let mut hosts: Vec<&String> = vec![];
             if d.requires.mode == RequireMode::All || d.requires.types.len() == 1 {
-                for h in &d.requires.types {
+                hosts.extend(&d.requires.types);
+            }
+            if d.imprints_on.len() == 1 {
+                hosts.extend(&d.imprints_on);
+            }
+            {
+                for h in hosts {
                     for a in self.ancestors(h) {
                         if !out.iter().any(|x| x.name == a.name) {
                             out.push(a);

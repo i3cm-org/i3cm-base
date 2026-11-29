@@ -17,6 +17,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/catalog", "Types, references, aspects, profiles"),
     ("post", "/v1/orders", "Run an order (all operations or none)"),
     ("post", "/v1/objects", "Create an object"),
+    ("post", "/v1/objects/batch", "Read several objects with their versions (at most 200)"),
     ("get", "/v1/objects/{id}", "Read an object (readable type parts)"),
     ("patch", "/v1/objects/{id}", "Change attributes"),
     ("delete", "/v1/objects/{id}", "Delete an object"),

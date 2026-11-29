@@ -33,6 +33,9 @@ export const operations: OperationDef[] = [
   { name: "tooBig" },
   { name: "putFail" },
   { name: "gen" },
+  { name: "onLink" },
+  { name: "checkAtEnd" },
+  { name: "may" },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {
@@ -47,5 +50,9 @@ export const hooks: HookDef[] = [
   { filter: "@done", on: "leave", op: "onLeave" },
   { type: "example:Doc", on: "content", op: "onContent" },
   { type: "example:Doc", on: "text", textType: "example:summary", op: "onSummary" },
+  { type: "example:Note", on: "link", end: "parent", op: "onLink" },
+  { type: "example:Note", on: "unlink", end: "children", op: "onLink" },
+  { type: "example:Note", on: "create", phase: "commit", op: "checkAtEnd" },
+  { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },
 ];
 export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];

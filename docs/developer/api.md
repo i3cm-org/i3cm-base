@@ -37,6 +37,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | events per answer (`EVENT_BATCH`) | 500 | | — (`next` continues) |
 | content module code reads or hands over (`content`, `text`, `upload`, `put-upload`) (`MAX_MODULE_CONTENT`) | 16 MiB | memory of an order in module code; larger files go through uploads of a client | `module.content_too_large` |
 | uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (not counted against `MAX_OPEN_UPLOADS`) | | `module.too_many_uploads` |
+| objects per batch read (`MAX_BATCH_READ`) | 200 | size of the answer | `objects.too_many` |
+| hooks in phase `commit` | like other hooks: depth 16, within the time of the order | stops loops | `module.depth`, `module.timeout` |
 | errors kept per drone account (`DRONE_ERRORS_KEPT`) | the last 20, at most 7 days | control panel | — |
 | wait for a database connection (`POOL_WAIT_SECS`) | 30 s | a request fails instead of waiting forever | 500 `pool` error |
 | chain of hooks and calls | depth 16 | stops loops between hooks | `module.depth` |
@@ -282,6 +284,7 @@ fresh key with every order.
 | `POST`/`DELETE /v1/objects/{id}/types/{type}` | attach / detach a type |
 | `POST /v1/objects/{id}/move` | move to a room |
 | `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for history |
+| `POST /v1/objects/batch` | `{"ids": [...]}` (at most 200, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing` |
 | `GET /v1/objects/{id}/versions` | versions with time and account |
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`) |
 | `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256 |
@@ -374,8 +377,13 @@ and queries. It translates into SQL; what does not translate is refused when the
   `_content.mediaType in (…)`, `_content.size > n`, `_content.sha256 = '…'`; media types are stored
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so
   compare with that form;
+* the object itself: `_id = %me` (the object is the caller's account or one of its groups),
+  `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
+  (`_createdAt > today() - 30 days`);
 * attributes of attachable types (`@requires` on the entry type) by their name; when the type is not
-  attached the attribute is absent (`empty()` is true, comparisons are false);
+  attached the attribute is absent (`empty()` is true, comparisons are false); attributes of hosts an
+  object is guaranteed to carry (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one
+  type) are names of the type itself, in filters as in name rules (display names);
 * named filters: `@name` (a filter of the module that writes the condition, view or filter) or
   `@ns:name`, defined in the module's catalog (see [modules](modules.md)); a named filter on a type
   applies to its subtypes as well. Named filters and attachable types of modules not active in the
@@ -383,7 +391,10 @@ and queries. It translates into SQL; what does not translate is refused when the
 
 `%me` is the account or any of its groups. A **right with a condition** applies only to objects for
 which it holds; conditions are plus rights on named types and grant read, write and delete on existing
-objects (create, place and remove need unconditional rights). A right on a type applies to that
+objects, and create and place on the **end state of the order**: a conditional `create` (or `place`)
+is decided after all operations of the order, on the object as it then is (with its links), so
+"create documents below a step whose lead I am" is one order of `create` and `link`; a refused one
+answers `rights.denied` with the object's `id`. Remove and grant need unconditional rights. A right on a type applies to that
 type's part of every object carrying it, also of objects of a subtype; the subtype's own part needs a
 right on the subtype. A **query** over the API or from module code (`where` of `query`) may follow one
 reference to `%me` but no longer paths (`query.path_not_allowed`), also not inside a named filter it
@@ -402,7 +413,14 @@ when nothing matches).
 References have no direction; the end that declares a reference in TypeScript only names it.
 
 * **Linking or unlinking** a reference needs write on one of the two objects (create for an object of
-  the same order; rights paths count) and read on the other, from either side.
+  the same order; rights paths count) and read on the other, from either side. An end at the caller's
+  own account (or one of its groups) needs no read right.
+* **Unlinking without link ids:** `{"op": "unlink", "id": "<object>", "end": "duplicateOf"}` ends
+  every link at that end of the object (seen from it), `"target": "<object>"` only the one to that
+  object (`reference.not_found` if there is none). The form with `reference` and the link `id` stays.
+* **Unique per room:** an attribute with `@uniqueIn("room")` is unique among the current objects of
+  the type in the same room, checked on the end state of the order (`integrity.not_unique` with
+  `existing`, the id of the other object, if the caller may read it).
 * A reference is **rights-relevant** when a condition of some profile runs over it. Linking or
   unlinking it needs nothing more than any other reference: writing data never grants rights. The
   profiles decide who may write which object (who may set `Team.leader` is whoever may write the
@@ -413,6 +431,9 @@ References have no direction; the end that declares a reference in TypeScript on
 * **Deleting** an object ends all its references at both ends. It is refused only if an object at the
   other end would fall below the minimum of its end (`integrity.violated`, `cardinality.violated`).
   Parts (`@partOf`) are deleted with their whole; the right to delete the whole suffices.
+* A **room** is deleted only when it is empty: no live object in it and no child room
+  (`room.not_empty` with the counts); objects deleted or moved earlier in the same order no longer
+  count.
 
 ## Writing through views
 

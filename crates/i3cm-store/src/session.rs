@@ -31,6 +31,8 @@ struct State {
     promote: Vec<(String, String)>,
     /// Existing objects this order has locked (row lock until commit).
     locked: BTreeSet<Uuid>,
+    /// Conditional rights to decide on the end state.
+    deferred: Vec<(Uuid, i3cm_core::catalog::Art, String)>,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.
@@ -199,12 +201,13 @@ impl Session {
             warnings: st.warnings,
             promote: st.promote,
             locked: st.locked,
+            deferred: st.deferred,
         };
         let res = ex.apply(op).await;
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, deferred: ex.deferred };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -239,7 +242,9 @@ impl Session {
     /// can carry `-` or `block` rights).
     async fn may_remove_admin(&self, store: &Store, ctx: &Ctx, op: &Op) -> Result<bool> {
         let id = match op {
-            Op::Link { reference, .. } | Op::Unlink { reference, .. } => return Ok(reference.starts_with("base:GroupMembership.")),
+            Op::Link { reference, .. } => return Ok(reference.starts_with("base:GroupMembership.")),
+            // by end, the reference is found from the object: a membership is possible
+            Op::Unlink { reference, end, .. } => return Ok(end.is_some() || reference.as_deref().is_some_and(|r| r.starts_with("base:GroupMembership."))),
             Op::Delete { id } => return Ok(Uuid::parse_str(id).is_ok()),
             Op::Update { id, .. } | Op::Attach { id, .. } | Op::Detach { id, .. } => id,
             _ => return Ok(false),
@@ -299,6 +304,7 @@ impl Session {
                 warnings: vec![],
                 promote: vec![],
                 locked: st.locked,
+                deferred: st.deferred,
             };
             let res = match admin {
                 Ok(()) => ex.check_end_state().await,

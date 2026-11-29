@@ -120,6 +120,8 @@ impl Nav for StoreNav<'_> {
                         "_room" => out.push(Item::Obj(v.room)),
                         "_createdBy" => out.extend(v.created_by.map(Item::Obj)),
                         "_createdAt" => out.push(Item::Val(Value::String(v.created_at.to_rfc3339()))),
+                        // the version to send back as `expectVersions` (columns of tabs)
+                        "_version" => out.push(Item::Val(Value::from(v.version))),
                         "_changedBy" => out.extend(self.changed(*id).await?.and_then(|(_, by)| by).map(Item::Obj)),
                         "_changedAt" => out.extend(self.changed(*id).await?.map(|(at, _)| Item::Val(Value::String(at.to_rfc3339())))),
                         "_content" => {

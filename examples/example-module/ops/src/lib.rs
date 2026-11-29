@@ -118,9 +118,54 @@ impl Guest for Example {
                 let what = match op.as_str() { "onEnter" => "enter", "onLeave" => "leave", "onContent" => "content", _ => "summary" };
                 // hooks write into the order of their trigger: local names must be unique there
                 let id = args["id"].as_str().unwrap_or_default();
-                let ops = json!([{ "op": "create", "ref": format!("{what}-{id}"), "types": { "example:Note": { "title": format!("{what} {id}"), "author": conn.me() } } }]);
-                conn.order(&ops.to_string())?;
+                let mut ops = vec![json!({ "op": "create", "ref": format!("{what}-{id}"), "types": { "example:Note": { "title": format!("{what} {id}"), "author": conn.me() } } })];
+                // a leave caused by a delete carries the state before it
+                if args["deleted"] == true {
+                    let old = args["old"]["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).map(|p| p["attributes"]["title"].clone()).unwrap_or(Value::Null);
+                    ops.push(json!({ "op": "create", "ref": format!("old-{id}"), "types": { "example:Note": { "title": format!("old {id} {}", old.as_str().unwrap_or("?")), "author": conn.me() } } }));
+                }
+                conn.order(&Value::Array(ops).to_string())?;
                 Ok("{}".into())
+            }
+            // hooks on references: a link at `parent` (or an unlink at `children`) of a note whose
+            // title contains "linkhook" writes a log note naming end and other object
+            "onLink" => {
+                let id = args["id"].as_str().unwrap_or_default();
+                let v: Value = serde_json::from_str(&conn.get(id)?).map_err(|e| e.to_string())?;
+                let title = v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or("").to_string();
+                if title.contains("linkhook") {
+                    let t = format!("{} {} {} {}", args["on"].as_str().unwrap_or(""), args["end"].as_str().unwrap_or(""), id, args["other"].as_str().unwrap_or(""));
+                    let ops = json!([{ "op": "create", "types": { "example:Note": { "title": t, "author": conn.me() } } }]);
+                    conn.order(&ops.to_string())?;
+                }
+                Ok("{}".into())
+            }
+            // phase commit: sees the end state of the order; a note titled "needsparent" must have a
+            // parent by then, a note titled "veto" refuses the order
+            "checkAtEnd" => {
+                let id = args["id"].as_str().unwrap_or_default();
+                let Ok(raw) = conn.get(id) else { return Ok("{}".into()) };
+                let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                let title = v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or("").to_string();
+                if title.contains("veto") {
+                    return Err(json!({ "error_id": "example.veto", "description": "the note vetoes the order", "params": {} }).to_string());
+                }
+                if title.contains("needsparent") && v["references"]["parent"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+                    return Err(json!({ "error_id": "example.no_parent", "description": "the note needs a parent at the end of the order", "params": {} }).to_string());
+                }
+                // read-only: writing must fail
+                if title.contains("commitwrite") {
+                    return match conn.order("[]") {
+                        Ok(_) => Err("commit hook could write".into()),
+                        Err(e) => Err(e),
+                    };
+                }
+                Ok("{}".into())
+            }
+            // may this identity do `art` on object `id`?
+            "may" => {
+                let ok = conn.may(args["id"].as_str().unwrap_or_default(), args["art"].as_str().unwrap_or("read"))?;
+                Ok(json!({ "may": ok }).to_string())
             }
             // reading and writing bytes from module code: content, text, upload by handle, a new
             // upload assigned in the same order, a room named by its module name

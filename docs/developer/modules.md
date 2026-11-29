@@ -135,9 +135,10 @@ rooms (`"room": "example"`). Errors of kernel functions come back as the JSON er
 HTTP status (`lock.held` stays 409, `rights.denied` 404). A handle of a carrier writes with the locks
 and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.6.3`, a compatible extension of the earlier 0.6 versions:
+The WIT package is `i3cm:module@0.6.4`, a compatible extension of the earlier 0.6 versions:
 components built against those keep running; use `0.6.2` or later for `rooms`, `content`, `text`,
-`upload` and `put-upload`, `0.6.3` for `generator`.
+`upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
+identity read, write, remove or delete the object now; `false` for objects it cannot see).
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
 schedule) with its code in Rust (`wit-bindgen`).
 
@@ -154,6 +155,8 @@ export const hooks: HookDef[] = [
   { filter: "@done", on: "enter", op: "onEnter" },               // a note became done
   { type: "example:Doc", on: "content", op: "onContent" },       // new content (phase after by default)
   { type: "example:Doc", on: "text", textType: "example:summary", op: "onSummary" },
+  { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
+  { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
 ];
 export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];
 export const filters: Record<string, FilterDef> = {
@@ -190,6 +193,16 @@ export const filters: Record<string, FilterDef> = {
   reaches over a path does not count, so a bound filter may not use `%me`, `now()`, `today()` or
   paths over references (`filter.not_bindable` when the catalog is loaded; time-driven work belongs
   to a schedule). What filter hooks write is tested again, up to depth 16 (`module.depth`).
+  A `leave` caused by deleting the object adds `"deleted": true` and `"old"`, the object as the
+  order's identity could read it before the delete.
+* Hooks on references (`on: "link" | "unlink"`, `type`, `end`) run when a link at end `end` of an
+  object of the type is made or ended (by link id or by end), in phase `before` or `after`, with
+  `{"phase", "on", "type", "id", "end", "other", "reference", "op"}` (`id` the object at the end,
+  `other` the object at the other end). `end` must be an end of the type (`path.unknown_step`).
+* Phase `commit` (any hook on a type or on references) runs once per hook and object at the end of
+  the order, after all operations and filter hooks, with a read-only handle on the end state
+  (references included): checks across several operations (schedules, fixing a record) return an
+  error to refuse the whole order. Parameters `{"phase": "commit", "on", "type", "id", …}`.
 * Schedules are module generators: they run per tenant in the identity of the module's first
   carrier, exactly once per occurrence even with several main containers (rules as for
   [generators](api.md#generators); module generators may run more often than hourly).

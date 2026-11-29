@@ -140,14 +140,28 @@ pub fn check(m: &Model) -> Result<()> {
                 if !rooms.contains(&right.room) {
                     return Err(err("profile.unknown_room", "profile right names an unknown room").with("profile", r.name.clone()).with("room", right.room.clone()));
                 }
+                // a room of another module only if this module requires that module (it is then
+                // active, and its rooms exist, before this one)
+                let owner = c.modules.iter().find(|x| x.rooms.contains(&right.room)).map(|x| x.name.as_str());
+                if let Some(o) = owner
+                    && o != module.name
+                    && !module.requires.iter().any(|q| q == o)
+                {
+                    return Err(err("profile.foreign_room", "profile right names a room of a module this module does not require")
+                        .hint("add the module to `requires`, or use a room of this module")
+                        .with("profile", r.name.clone())
+                        .with("room", right.room.clone())
+                        .with("module", o));
+                }
                 if let Some(w) = &right.when {
                     if right.sign != crate::catalog::Sign::Plus {
                         return Err(err("profile.conditional_sign", "only plus rights may carry a rights path").with("profile", r.name.clone()));
                     }
-                    // conditions limit reading and changing an object; creating, placing, removing
-                    // and granting have no object to test them on
-                    if let Some(a) = right.art.iter().find(|a| !matches!(a, crate::catalog::Art::Read | crate::catalog::Art::Write | crate::catalog::Art::Delete)) {
-                        return Err(err("profile.conditional_art", "a condition applies to read, write and delete only")
+                    // conditions limit reading and changing an object; creating and placing test
+                    // the object on the end state of the order; removing and granting have no
+                    // state to test them on
+                    if let Some(a) = right.art.iter().find(|a| !matches!(a, crate::catalog::Art::Read | crate::catalog::Art::Write | crate::catalog::Art::Delete | crate::catalog::Art::Create | crate::catalog::Art::Place)) {
+                        return Err(err("profile.conditional_art", "a condition applies to read, write, delete, create and place only")
                             .with("profile", r.name.clone())
                             .with("art", a.as_str()));
                     }
@@ -218,10 +232,23 @@ pub fn check(m: &Model) -> Result<()> {
 
 fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()> {
     let bad = |d: &str| err("hook.invalid", d).with("module", module).with("op", h.op.clone());
-    if !["before", "after"].contains(&h.phase.as_str()) {
-        return Err(bad("a hook runs in phase before or after"));
+    if !["before", "after", "commit"].contains(&h.phase.as_str()) {
+        return Err(bad("a hook runs in phase before, after or commit"));
+    }
+    if h.end.is_some() && !matches!(h.on.as_str(), "link" | "unlink") {
+        return Err(bad("`end` belongs to hooks on link and unlink"));
     }
     match (h.on.as_str(), &h.filter) {
+        ("link" | "unlink", None) => {
+            if m.type_def(&h.type_name).is_none() {
+                return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
+            }
+            let Some(end) = &h.end else { return Err(bad("a hook on link or unlink names the reference end (`end`)")) };
+            crate::paths::step(m, &h.type_name, end).map_err(|e| e.with("module", module).with("op", h.op.clone()))?;
+            if h.text_type.is_some() {
+                return Err(bad("textType belongs to hooks on text"));
+            }
+        }
         ("enter" | "leave", Some(name)) => {
             if !h.type_name.is_empty() || h.text_type.is_some() {
                 return Err(bad("a filter hook names a filter, not a type or text type"));
@@ -271,13 +298,13 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 _ => {}
             }
         }
-        _ => return Err(bad("a hook has on: create, update, delete, content or text with a type, or on: enter or leave with a filter")),
+        _ => return Err(bad("a hook has on: create, update, delete, content, text or link/unlink (with `end`) with a type, or on: enter or leave with a filter")),
     }
     Ok(())
 }
 
 /// Names that every object has in paths (DEC: reserved names with underscore).
-pub const PATH_RESERVED: &[&str] = &["_content", "_texts", "_id", "_room", "_createdBy", "_createdAt", "_changedBy", "_changedAt"];
+pub const PATH_RESERVED: &[&str] = &["_content", "_texts", "_id", "_room", "_createdBy", "_createdAt", "_changedBy", "_changedAt", "_version"];
 
 fn check_path(m: &Model, aspect: &str, focus: Option<&str>, path: &str) -> Result<crate::fhirpath::Expr> {
     use crate::fhirpath::{check_profile, first_name, parse, VIEW_FUNCTIONS};

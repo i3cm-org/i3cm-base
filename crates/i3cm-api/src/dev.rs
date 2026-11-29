@@ -153,7 +153,8 @@ async fn check_in(work: &Path, body: CheckBody, installed: &[(String, Vec<String
         }
     }
     let mut cmd = tokio::process::Command::new(std::env::var("I3CM_NODE").unwrap_or_else(|_| "node".into()));
-    cmd.arg(typecat()).arg("check").arg(types_dir());
+    // the server checks the result itself below: typecat need not call a server binary
+    cmd.arg(typecat()).arg("check").arg(types_dir()).arg("--server").arg("none");
     for a in &args {
         cmd.arg("--module").arg(a);
     }

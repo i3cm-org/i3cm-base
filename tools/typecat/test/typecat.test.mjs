@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildCatalog, copyUi, checkUi, checkSelfService } from "../typecat.mjs";
+import { buildCatalog, copyUi, checkUi, checkSelfService, serverCheck } from "../typecat.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const typesDir = path.resolve(here, "../../../types");
@@ -297,4 +297,31 @@ test("hooks on filters, contents and texts are accepted, malformed hooks refused
   assert.throws(() => buildCatalog(base(`[{ filter: "@done", on: "enter", phase: "before", op: "h" }]`)), (e) => e.id === "typecat.bad_hook");
   assert.throws(() => buildCatalog(base(`[{ type: "m:A", on: "enter", op: "h" }]`)), (e) => e.id === "typecat.bad_hook");
   assert.throws(() => buildCatalog(base(`[{ type: "m:A", on: "update", textType: "m:sum", op: "h" }]`)), (e) => e.id === "typecat.bad_hook");
+});
+
+test("hooks on links (with end) and in phase commit; @uniqueIn(\"room\")", () => {
+  const base = (hooks, attr = "@uniqueIn(\"room\") s?: string;") => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = [{ name: "h" }];\nexport const hooks = ${hooks};\n`,
+    "modules/m/t.ts": `import { ns, Ref, uniqueIn } from "../../lib";\n@ns("m") export class A { ${attr} up?: Ref<A, "down">; }\n`,
+  });
+  const cat = buildCatalog(base(`[{ type: "m:A", on: "link", end: "up", op: "h" }, { type: "m:A", on: "update", phase: "commit", op: "h" }]`));
+  assert.deepEqual(cat.modules.find((m) => m.name === "m").hooks.map((h) => [h.on, h.phase, h.end]), [["link", "after", "up"], ["update", "commit", undefined]]);
+  const s = cat.types.find((t) => t.name === "m:A").attributes.find((a) => a.name === "s");
+  assert.deepEqual([s.uniqueIn, s.indexed, s.unique], ["room", true, false]);
+  assert.throws(() => buildCatalog(base(`[{ type: "m:A", on: "link", op: "h" }]`)), (e) => e.id === "typecat.bad_hook", "a link hook needs an end");
+  assert.throws(() => buildCatalog(base(`[{ type: "m:A", on: "update", end: "up", op: "h" }]`)), (e) => e.id === "typecat.bad_hook", "end only on link hooks");
+});
+
+test("check mode runs the server's catalog check and reports its errors", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-srv-"));
+  const fake = (out, code) => {
+    const p = path.join(dir, `srv-${code}.sh`);
+    fs.writeFileSync(p, `#!/bin/sh\necho '${out}'\nexit ${code}\n`, { mode: 0o755 });
+    return p;
+  };
+  assert.deepEqual(serverCheck({ modules: [] }, fake('{"ok": true}', 0)), []);
+  const issues = serverCheck({ modules: [] }, fake('{"ok": false, "error_id": "profile.foreign_room", "description": "x", "params": {"room": "r"}}', 1));
+  assert.deepEqual(issues.map((i) => [i.severity, i.source, i.error_id]), [["error", "server", "profile.foreign_room"]]);
+  const skipped = serverCheck({ modules: [] }, path.join(dir, "no-such-server"));
+  assert.deepEqual(skipped.map((i) => [i.severity, i.error_id]), [["warning", "typecat.server_check_skipped"]]);
 });

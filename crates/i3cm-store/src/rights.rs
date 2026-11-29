@@ -56,6 +56,9 @@ pub fn path_ids_sql(rp: &RightsPath, m: &i3cm_core::Model, me: usize) -> String 
     sql
 }
 
+/// Creation time of the entry object `x`.
+const CREATED_AT: &str = "(SELECT ob.created_at FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id=x.object_id)";
+
 impl Store {
     /// Rooms and rights paths under which `me` may perform `art` on type `t`.
     pub fn access(&self, ctx: &Ctx, art: Art, t: &str) -> Result<Access> {
@@ -212,7 +215,7 @@ impl Store {
 
 use crate::schema::{col, type_table};
 use crate::sql::param;
-use i3cm_core::paths::{AttrRef, Filter, Operand, Step};
+use i3cm_core::paths::{AttrRef, Filter, MeField, Operand, Step};
 use i3cm_core::values::{to_val, Col};
 use i3cm_core::BaseError;
 
@@ -274,7 +277,7 @@ impl Store {
     fn lit_param(&self, other: Option<&Operand>, v: &serde_json::Value, params: &mut Vec<Param>) -> Result<String> {
         match other {
             // a date compared with a shifted operand: as a point in time
-            Some(Operand::Now | Operand::Today | Operand::Shifted(..)) => {
+            Some(Operand::Now | Operand::Today | Operand::CreatedAt | Operand::Shifted(..)) => {
                 let s = i3cm_core::paths::point_in_time(v)
                     .ok_or_else(|| BaseError::invalid("path.bad_filter", "a point in time is compared with a date (YYYY-MM-DD) or a date-time with offset (RFC 3339)").with("value", v.to_string()))?;
                 let t = chrono::DateTime::parse_from_rfc3339(&s).map_err(|_| BaseError::invalid("path.bad_filter", "not a point in time"))?.with_timezone(&chrono::Utc);
@@ -310,9 +313,11 @@ impl Store {
             },
             Operand::Now => "now()".into(),
             Operand::Today => "current_date".into(),
+            Operand::CreatedAt => CREATED_AT.into(),
             Operand::Shifted(base, op, n, unit) => {
                 let b = match base.as_ref() {
                     Operand::Now => "now()".to_string(),
+                    Operand::CreatedAt => CREATED_AT.to_string(),
                     Operand::Today => "current_date".to_string(),
                     Operand::Attr(a) if a.steps.is_empty() => self.entry_attr(q, a, params)?,
                     Operand::Attr(a) => format!("o.{}", col(&a.name)),
@@ -417,6 +422,16 @@ impl Store {
                 let me = params.len();
                 let (from, last) = self.path_sql(steps);
                 format!("({guard}EXISTS (SELECT 1 {from} AND {last} = ANY(${me})))")
+            }
+            Filter::Me(field) => {
+                params.push(Box::new(q.ctx.subject.carriers.clone()));
+                let me = params.len();
+                match field {
+                    MeField::Id => format!("(x.object_id = ANY(${me}))"),
+                    MeField::CreatedBy => format!(
+                        "EXISTS (SELECT 1 FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id=x.object_id AND ob.created_by = ANY(${me}))"
+                    ),
+                }
             }
             Filter::RefExists(steps, yes) => {
                 let (from, _) = self.path_sql(steps);

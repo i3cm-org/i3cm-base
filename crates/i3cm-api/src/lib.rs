@@ -192,6 +192,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/version", get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION"), "revision": env!("I3CM_REV")})) }))
         .route("/v1/catalog", get(catalog))
         .route("/v1/objects", post(create))
+        .route("/v1/objects/batch", post(objects_batch))
         .route("/v1/objects/{id}", get(object).patch(update).delete(remove))
         .route("/v1/objects/{id}/types/{t}", post(attach).delete(detach))
         .route("/v1/objects/{id}/move", post(move_object))
@@ -463,6 +464,17 @@ async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Quer
     Ok(([(header::ETAG, etag)], Json(serde_json::to_value(v).unwrap_or_default())).into_response())
 }
 
+#[derive(serde::Deserialize)]
+struct BatchBody {
+    ids: Vec<Uuid>,
+}
+
+async fn objects_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<BatchBody>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let (objects, missing) = s.get_objects(&r.ctx, &b.ids, &r.lang).await?;
+    Ok(Json(json!({ "objects": objects, "missing": missing })))
+}
+
 async fn update(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<UpdateBody>) -> R<Json<Value>> {
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Update { id: id.to_string(), types: b.types }], ..Default::default() }).await
 }
@@ -489,7 +501,7 @@ async fn link(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Jso
 }
 
 async fn unlink(State(s): State<Store>, h: HeaderMap, Path((reference, id)): Path<(String, Uuid)>, Query(d): Query<DryRun>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Unlink { reference, id }], ..Default::default() }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Unlink { reference: Some(reference), id: id.to_string(), end: None, target: None }], ..Default::default() }).await
 }
 
 async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {

@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 // typecat: reads i3cm type definitions (TypeScript) and writes catalog.json.
 // Usage: typecat <typesDir> [--module <repo>]... [--out catalog.json] [--ui-out <dir>]
-//        typecat check <typesDir> [--module <repo>]...   all issues with positions as JSON (exit 1 on an error)
+//        typecat check <typesDir> [--module <repo>]... [--server <i3cm-server>]   all issues with positions as JSON (exit 1 on an error);
+//          also runs the server's own catalog check (`i3cm-server catalog check`, binary from --server, I3CM_SERVER or PATH;
+//          `--server none` leaves it out)
 //   --module (repeatable) or I3CM_MODULES (colon-separated): module repos outside the kernel, laid out
 //   as <repo>/i3cm/module.ts, i3cm/types/, i3cm/aspects/, i3cm/i18n/, i3cm/ui/. Their sources import
 //   the kernel through "@i3cm/lib" and "@i3cm/base".
 import ts from "typescript";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+import { spawnSync } from "node:child_process";
 
 export const FORMAT = 1;
 
@@ -300,11 +304,17 @@ export function buildCatalog(typesDir, opts = {}) {
             }
             const vt = valueType(tn, full, name);
             for (const d of decos) {
-              if (!["indexed", "unique"].includes(d.name))
+              if (!["indexed", "unique", "uniqueIn"].includes(d.name))
                 throw new CatError("typecat.unknown_decorator", "decorator not allowed on attribute", { type: full, attribute: name, decorator: d.name });
             }
             if (name.startsWith("_")) throw new CatError("typecat.reserved_name", "names starting with _ are reserved", { type: full, attribute: name });
-            t.attributes.push({ name, vt, required: !optional, list, indexed: has("indexed") || has("unique"), unique: has("unique") });
+            const uIn = decos.find((d) => d.name === "uniqueIn");
+            const scope = uIn && uIn.args[0] && ts.isStringLiteral(uIn.args[0]) ? uIn.args[0].text : undefined;
+            if (uIn && scope !== "room")
+              throw new CatError("typecat.bad_unique_in", "@uniqueIn takes the scope \"room\"", { type: full, attribute: name });
+            if (uIn && list)
+              throw new CatError("typecat.bad_unique_in", "@uniqueIn applies to single values", { type: full, attribute: name });
+            t.attributes.push({ name, vt, required: !optional, list, indexed: has("indexed") || has("unique") || !!uIn, unique: has("unique"), ...(scope ? { uniqueIn: scope } : {}) });
             });
           }
           ownTypes.push(t);
@@ -348,11 +358,12 @@ export function buildCatalog(typesDir, opts = {}) {
       mod.hooks = mod.hooks.map((h) => ({ ...h, phase: h.phase ?? "after" }));
       for (const h of mod.hooks) {
         if (!opNames.has(h.op)) throw new CatError("typecat.unknown_operation", "hook names an operation the module does not declare", { module: mod.name, op: h.op });
-        const onType = ["create", "update", "delete", "content", "text"].includes(h.on) && h.type && !h.filter;
+        const onType = ["create", "update", "delete", "content", "text"].includes(h.on) && h.type && !h.filter && !h.end;
+        const onLink = ["link", "unlink"].includes(h.on) && h.type && h.end && !h.filter;
         const onFilter = ["enter", "leave"].includes(h.on) && h.filter && !h.type && h.phase === "after";
-        if (!(onType || onFilter) || !["before", "after"].includes(h.phase) || (h.textType && h.on !== "text"))
+        if (!(onType || onLink || onFilter) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
           throw new CatError("typecat.bad_hook",
-            "a hook needs type with on: create|update|delete|content|text (textType only with text) and phase: before|after, or filter with on: enter|leave in phase after",
+            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or filter with on: enter|leave in phase after",
             { module: mod.name, op: h.op });
       }
       for (const sc of mod.schedules) {
@@ -606,6 +617,33 @@ function valueType(tn, type, attr) {
   throw new CatError("typecat.unknown_value_type", "unknown value type", { type, attribute: attr, text: tn.getText() });
 }
 
+/** Check a catalog with the server's own checker (`i3cm-server catalog check`), so typecat and
+ *  the server agree: `server` is the binary (`--server`, `I3CM_SERVER`, else `i3cm-server` on the
+ *  PATH). Without a server binary the check is skipped with a warning. */
+export function serverCheck(catalog, server) {
+  // `none`: the caller checks with the server's checker itself (the server's studio)
+  if (server === "none") return [];
+  const bin = server ?? "i3cm-server";
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-"));
+  const file = path.join(tmp, "catalog.json");
+  try {
+    fs.writeFileSync(file, JSON.stringify(catalog));
+    const r = spawnSync(bin, ["catalog", "check", file], { encoding: "utf8", timeout: 60000 });
+    if (r.error) {
+      return [{ severity: "warning", source: "typecat", error_id: "typecat.server_check_skipped",
+        description: "the server's catalog check did not run (set --server or I3CM_SERVER to the i3cm-server binary)", params: { server: bin } }];
+    }
+    let res = null;
+    try { res = JSON.parse((r.stdout ?? "").trim().split("\n").pop()); } catch { res = null; }
+    if (res?.ok) return [];
+    if (res && res.ok === false)
+      return [{ severity: "error", source: "server", error_id: res.error_id, description: res.description, params: res.params ?? {} }];
+    return [{ severity: "error", source: "server", error_id: "typecat.server_check_failed", description: "the server's catalog check gave no result", params: { status: String(r.status), stderr: (r.stderr ?? "").slice(0, 500) } }];
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 // CLI
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("typecat.mjs")) {
   const args = process.argv.slice(2);
@@ -613,13 +651,14 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   // first; prints {catalog, issues, positions} as JSON, exit 1 if there is an error.
   const checkMode = args[0] === "check";
   if (checkMode) args.shift();
-  let out = null, uiOut = null, dir = null;
+  let out = null, uiOut = null, dir = null, server = process.env.I3CM_SERVER ?? null;
   const modules = modulesFromEnv();
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--out") out = args[++i];
     else if (a === "--ui-out") uiOut = args[++i];
     else if (a === "--module") modules.push(args[++i]);
+    else if (a === "--server") server = args[++i];
     else if (a.startsWith("--")) { console.error(`typecat: unknown option ${a}`); process.exit(2); }
     else dir = a;
   }
@@ -627,7 +666,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   if (checkMode) {
     const issues = [];
     let cat = null;
-    try { cat = buildCatalog(dir, { modules, issues }); issues.push(...checkUi(cat), ...checkSelfService(cat)); } catch (e) {
+    try { cat = buildCatalog(dir, { modules, issues }); issues.push(...checkUi(cat), ...checkSelfService(cat)); if (!issues.some((i) => i.severity === "error")) issues.push(...serverCheck(cat, server)); } catch (e) {
       if (e instanceof CatError) issues.push({ severity: "error", source: "typecat", error_id: e.id, description: e.message, params: e.params });
       else issues.push({ severity: "error", source: "typecat", error_id: "typecat.internal", description: String(e?.message ?? e), params: {} });
     }

@@ -71,6 +71,24 @@ struct Shared {
     trans: std::sync::Mutex<BTreeMap<Uuid, BTreeSet<usize>>>,
     /// Uploads module code created in this order with `put-upload`.
     puts: std::sync::atomic::AtomicU32,
+    /// Hooks in phase `commit` that the order's operations called for: (module, operation,
+    /// object, parameters), each (module, operation, object) once, run at the end of the order.
+    commit: std::sync::Mutex<Vec<CommitHook>>,
+    /// State of objects before the order deleted them (for `leave` hooks fired by the delete).
+    old: std::sync::Mutex<BTreeMap<Uuid, Value>>,
+}
+
+/// A hook in phase `commit` to run: module, operation, object, parameters.
+type CommitHook = (String, String, Option<Uuid>, Value);
+
+impl Shared {
+    /// Note a hook in phase `commit` for the end of the order (once per module, op and object).
+    fn note_commit(&self, module: &str, op: &str, id: Option<Uuid>, params: Value) {
+        let mut g = self.commit.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.iter().any(|(m, o, i, _)| m == module && o == op && *i == id) {
+            g.push((module.to_string(), op.to_string(), id, params));
+        }
+    }
 }
 
 impl Shared {
@@ -230,7 +248,11 @@ impl Runtime {
         let mut res = run_frame(self.inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, params.to_string()).await;
         if let Ok(Ok(_)) = &res {
             let mut c = ctx.clone();
-            if let Err(e) = settle(&self.inner, &order, &mut c).await {
+            let end = async {
+                settle(&self.inner, &order, &mut c).await?;
+                run_commit_hooks(&self.inner, &order, &mut c).await
+            };
+            if let Err(e) = end.await {
                 res = Ok(Err(err(e)));
             }
         }
@@ -288,6 +310,8 @@ fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
         rooms: std::sync::Mutex::new(None),
         trans: std::sync::Mutex::new(BTreeMap::new()),
         puts: std::sync::atomic::AtomicU32::new(0),
+        commit: std::sync::Mutex::new(vec![]),
+        old: std::sync::Mutex::new(BTreeMap::new()),
     })
 }
 
@@ -307,7 +331,8 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
         for (i, op) in order.ops.iter().enumerate() {
             apply_with_hooks(inner, &shared, ctx, op, 0).await.map_err(|e| e.with("op_index", i))?;
         }
-        settle(inner, &shared, ctx).await
+        settle(inner, &shared, ctx).await?;
+        run_commit_hooks(inner, &shared, ctx).await
     }
     .await;
     let session = shared.session.lock().await.take().ok_or_else(|| BaseError::internal("order lost its session"))?;
@@ -391,6 +416,68 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
     })
 }
 
+/// A link or unlink as hooks see it: event, types of the object at the end, that object, the
+/// end's name, the object at the other end, the reference.
+type LinkEvent = (&'static str, Vec<String>, Uuid, String, Uuid, String);
+
+/// The link events of an operation (both ends of every link it makes or ends), read before it
+/// runs.
+async fn link_events(shared: &Shared, ctx: &Ctx, model: &Model, op: &Op) -> IResult<Vec<LinkEvent>> {
+    let g = shared.session.lock().await;
+    let Some(s) = g.as_ref() else { return Ok(vec![]) };
+    let c = s.client();
+    let (on, links): (&'static str, Vec<(String, Uuid, Uuid)>) = match op {
+        Op::Link { reference, from, to, .. } => {
+            let (Some(a), Some(b)) = (s.resolve_id(from), s.resolve_id(to)) else { return Ok(vec![]) };
+            ("link", vec![(reference.clone(), a, b)])
+        }
+        Op::Unlink { reference: Some(r), id, end: None, .. } => {
+            let Ok(lid) = Uuid::parse_str(id) else { return Ok(vec![]) };
+            ("unlink", shared.store.link_ends(c, ctx.tenant, r, lid).await?.map(|(a, b)| vec![(r.clone(), a, b)]).unwrap_or_default())
+        }
+        Op::Unlink { id, end: Some(end), target, .. } => {
+            let Some(obj) = s.resolve_id(id) else { return Ok(vec![]) };
+            let tgt = target.as_deref().and_then(|t| s.resolve_id(t));
+            ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, tgt).await?)
+        }
+        _ => return Ok(vec![]),
+    };
+    let mut out = vec![];
+    for (r, a, b) in links {
+        let Some(def) = model.ref_def(&r) else { continue };
+        out.push((on, shared.store.types_in(c, ctx.tenant, a).await?, a, def.holder.end.clone(), b, r.clone()));
+        out.push((on, shared.store.types_in(c, ctx.tenant, b).await?, b, def.target.end.clone(), a, r.clone()));
+    }
+    Ok(out)
+}
+
+/// Hooks on link or unlink at end `end` of objects of these types, in this phase.
+fn hooks_for_link<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, phase: &str, types: &[String], end: &str) -> Vec<(&'a str, &'a HookDef)> {
+    let mut out = vec![];
+    for m in model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)) {
+        for h in &m.hooks {
+            if h.filter.is_some() || h.on != on || h.phase != phase || h.end.as_deref() != Some(end) {
+                continue;
+            }
+            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) {
+                out.push((m.name.as_str(), h));
+            }
+        }
+    }
+    out
+}
+
+/// Run the hooks in phase `commit` the order called for: read-only, on the end state of the
+/// order (all operations and filter hooks done); any of them may still refuse the order.
+async fn run_commit_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
+    let todo: Vec<CommitHook> = shared.commit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (module, op, _, params) in todo {
+        shared.rooms_in(ctx);
+        hook_frame(rt, shared, ctx, &module, &op, 0, false, params).await?;
+    }
+    Ok(())
+}
+
 fn hooks_for<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, phase: &str, types: &[String], text_type: Option<&str>) -> Vec<(&'a str, &'a HookDef)> {
     let mut out = vec![];
     // modules not active in the tenant run no hooks there
@@ -467,6 +554,17 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
         let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
         ids.extend(shared.store.parts_deep(s.client(), ctx.tenant, uid).await?);
     }
+    if matches!(op, Op::Delete { .. }) {
+        // `leave` hooks fired by the delete learn the state before it (what the caller may read)
+        let g = shared.session.lock().await;
+        if let Some(s) = g.as_ref() {
+            for id in &ids {
+                if let Ok(v) = shared.store.view_in(s.client(), ctx, *id, "en").await {
+                    shared.old.lock().unwrap_or_else(|e| e.into_inner()).entry(*id).or_insert(serde_json::to_value(&v).unwrap_or(Value::Null));
+                }
+            }
+        }
+    }
     for id in ids {
         if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id) {
             continue;
@@ -523,7 +621,13 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                 for (module, h) in run {
                     fired = true;
                     ran = true;
-                    let params = json!({ "phase": "after", "on": on, "filter": b.name, "type": b.type_name, "id": id });
+                    let mut params = json!({ "phase": "after", "on": on, "filter": b.name, "type": b.type_name, "id": id });
+                    if on == "leave"
+                        && let Some(old) = shared.old.lock().unwrap_or_else(|e| e.into_inner()).get(&id)
+                    {
+                        params["deleted"] = json!(true);
+                        params["old"] = old.clone();
+                    }
                     hook_frame(rt, shared, ctx, module, &h.op, round, true, params).await?;
                     shared.rooms_in(ctx);
                 }
@@ -542,11 +646,20 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
 async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: &Op, depth: u32) -> IResult<Option<Uuid>> {
     shared.rooms_in(ctx);
     let ev = hook_event(shared, ctx, op).await?;
+    let links = link_events(shared, ctx, &rt.model, op).await?;
     let op_json = serde_json::to_value(op).unwrap_or(Value::Null);
     if let Some((on, types, id, tt)) = &ev {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
             let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
             hook_frame(rt, shared, ctx, module, &h.op, depth, false, params).await?;
+        }
+    }
+    let link_params = |phase: &str, h: &HookDef, (on, _, id, end, other, reference): &LinkEvent| {
+        json!({ "phase": phase, "on": on, "type": h.type_name, "id": id, "end": end, "other": other, "reference": reference, "op": op_json })
+    };
+    for le in &links {
+        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "before", &le.1, &le.3) {
+            hook_frame(rt, shared, ctx, module, &h.op, depth, false, link_params("before", h, le)).await?;
         }
     }
     note_before(rt, shared, ctx, op).await?;
@@ -567,6 +680,20 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
             let params = json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
             hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
             shared.rooms_in(ctx);
+        }
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "commit", types, tt.as_deref()) {
+            shared.note_commit(module, &h.op, id, json!({ "phase": "commit", "on": on, "type": h.type_name, "id": id, "textType": tt }));
+        }
+    }
+    for le in &links {
+        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "after", &le.1, &le.3) {
+            hook_frame(rt, shared, ctx, module, &h.op, depth, true, link_params("after", h, le)).await?;
+            shared.rooms_in(ctx);
+        }
+        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "commit", &le.1, &le.3) {
+            let mut p = link_params("commit", h, le);
+            p.as_object_mut().map(|o| o.remove("op"));
+            shared.note_commit(module, &h.op, Some(le.2), p);
         }
     }
     Ok(created)
@@ -889,6 +1016,17 @@ impl HostConnection for HostState {
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
         Ok(self.order.store.module_generator(sess.client(), &c.ctx, &c.module, &req).await.map(|v| v.to_string()).map_err(err))
+    }
+
+    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
+        let c = self.conn(&s)?;
+        let Some(art) = i3cm_core::catalog::Art::parse(&art).filter(|a| matches!(a, i3cm_core::catalog::Art::Read | i3cm_core::catalog::Art::Write | i3cm_core::catalog::Art::Remove | i3cm_core::catalog::Art::Delete)) else {
+            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove or delete").with("art", art))));
+        };
+        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Ok(false)) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.may_on(sess.client(), &c.ctx, uid, art).await.map_err(err))
     }
 
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {

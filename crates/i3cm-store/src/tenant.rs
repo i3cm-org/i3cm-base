@@ -382,8 +382,22 @@ impl Store {
                 sess.apply(self, &mut gctx, &Op::Link { reference: "base:Room.parent".into(), from: local, to: root.to_string(), rank: None }).await?;
                 created.insert(r.clone(), id.ok_or_else(|| BaseError::internal("room not created"))?);
             }
-            let room_of = |n: &str| -> Uuid { if n == "root" { root } else { created.get(n).copied().unwrap_or(root) } };
+            // rooms of required modules (active before this one) by name; a room that is found
+            // nowhere refuses the activation instead of landing on root
             let c = sess.client();
+            let others: HashMap<String, Uuid> =
+                c.query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+            for p in &m.profiles {
+                for r in &p.rights {
+                    if r.room != "root" && !created.contains_key(&r.room) && !others.contains_key(&r.room) {
+                        return Err(BaseError::invalid("profile.foreign_room", "a profile names a room that does not exist in the tenant")
+                            .hint("activate the module the room belongs to first (it must be in `requires`)")
+                            .with("profile", p.name.clone())
+                            .with("room", r.room.clone()));
+                    }
+                }
+            }
+            let room_of = |n: &str| -> Uuid { if n == "root" { root } else { created.get(n).or_else(|| others.get(n)).copied().unwrap_or(root) } };
             for r in &m.rooms {
                 c.execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, r, &room_of(r)]).await.map_err(db)?;
             }

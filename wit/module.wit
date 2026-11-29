@@ -1,10 +1,10 @@
-package i3cm:module@0.6.3;
+package i3cm:module@0.6.4;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
 ///
 /// 0.6.1 (kernel 0.8) is a compatible extension of 0.6.0: `get` also reports reference ends,
 /// `query` takes a filter expression with paging, `ends` is new. 0.6.2 (kernel 0.9) adds
-/// `rooms`, `content`, `text`, `upload` and `put-upload`; 0.6.3 adds `generator`. Components built
+/// `rooms`, `content`, `text`, `upload` and `put-upload`; 0.6.3 adds `generator`, 0.6.4 adds `may`. Components built
 /// against earlier 0.6 versions keep running unchanged.
 ///
 /// Errors are JSON objects `{"error_id", "description", "params", "hint"?}`; `hint`, when
@@ -58,6 +58,11 @@ interface host {
     /// - `{"action": "remove", "id"}`; `{"action": "list"}` (JSON array).
     /// Only this module changes its generators; tenant administrators may resume resting ones.
     generator: func(request: string) -> result<string, string>;
+    /// May this handle's identity do `art` (`read`, `write`, `remove` or `delete`) on object
+    /// `id` now, in the open order? `read`/`write`/`remove`: on at least one type part of the
+    /// object; `delete`: as a delete needs it. Unknown objects and objects the identity cannot
+    /// see give `false` (nothing is revealed).
+    may: func(id: string, art: string) -> result<bool, string>;
   }
 }
 

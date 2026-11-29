@@ -145,6 +145,8 @@ pub enum Operand {
     /// Field of the object's content: `mediaType`, `size` or `sha256`.
     Content(&'static str),
     Lit(serde_json::Value),
+    /// Creation time of the object (`_createdAt`).
+    CreatedAt,
     Now,
     Today,
     /// A date/time operand shifted by a quantity: `today() + 7 days` (op `+` or `-`, amount, unit).
@@ -166,6 +168,15 @@ impl Operand {
     }
 }
 
+/// What `%me` is compared with besides a reference path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeField {
+    /// `_id = %me`
+    Id,
+    /// `_createdBy = %me`
+    CreatedBy,
+}
+
 /// A condition in the filter language (rights `when`, aspect `where`, named filters, queries);
 /// only what translates into SQL.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,6 +186,9 @@ pub enum Filter {
     In(Operand, Vec<serde_json::Value>),
     /// The path over reference ends reaches `me` (the account or one of its groups).
     RefMe(Vec<Step>),
+    /// The object itself is `me` (`_id = %me`: the caller's account or one of its groups), or
+    /// was created by the caller (`_createdBy = %me`).
+    Me(MeField),
     /// Attribute is set (`exists()`) or not (`empty()`); over a path: some object has it set.
     AttrExists(AttrRef, bool),
     /// The path over reference ends reaches some object (`exists()`) or none (`empty()`).
@@ -239,7 +253,7 @@ impl Filter {
         match self {
             Filter::And(a, b) | Filter::Or(a, b) => a.not_bindable().or_else(|| b.not_bindable()),
             Filter::Not(a) => a.not_bindable(),
-            Filter::RefMe(_) => Some("%me"),
+            Filter::RefMe(_) | Filter::Me(_) => Some("%me"),
             Filter::RefExists(..) => Some("path"),
             Filter::Cmp(a, _, b) if timed(a) || timed(b) => Some("time"),
             _ if self.joins() > 0 => Some("path"),
@@ -252,7 +266,7 @@ impl Filter {
         match self {
             Filter::And(a, b) | Filter::Or(a, b) => a.uses_me() || b.uses_me(),
             Filter::Not(a) => a.uses_me(),
-            Filter::RefMe(_) => true,
+            Filter::RefMe(_) | Filter::Me(_) => true,
             _ => false,
         }
     }
@@ -433,7 +447,7 @@ impl Lower<'_> {
             Operand::Attr(a) => self.col_of(a),
             Operand::Content("size") => Some(Col::Int),
             Operand::Content(_) => Some(Col::Text),
-            Operand::Now => Some(Col::Ts),
+            Operand::Now | Operand::CreatedAt => Some(Col::Ts),
             Operand::Today => Some(Col::Date),
             Operand::Shifted(b, ..) => match self.kind(b) {
                 Some(Col::Date) | Some(Col::Ts) => Some(Col::Ts),
@@ -460,7 +474,7 @@ impl Lower<'_> {
             None => match o {
                 Operand::Content("size") => v.is_i64(),
                 Operand::Content(_) => v.is_string(),
-                Operand::Now | Operand::Today => point_in_time(v).is_some(),
+                Operand::Now | Operand::Today | Operand::CreatedAt => point_in_time(v).is_some(),
                 _ => false,
             },
         };
@@ -487,7 +501,7 @@ impl Lower<'_> {
                 Expr::Lit(q) if q.get("quantity").is_some() => {
                     let base = self.operand(t, a)?;
                     let date_attr = matches!(&base, Operand::Attr(x) if matches!(self.col_of(x), Some(crate::values::Col::Date | crate::values::Col::Ts)));
-                    if !(date_attr || matches!(base, Operand::Now | Operand::Today)) {
+                    if !(date_attr || matches!(base, Operand::Now | Operand::Today | Operand::CreatedAt)) {
                         return Err(self.bad("path.bad_filter", "a quantity is added to now(), today() or a date attribute (once)"));
                     }
                     let n = q["quantity"].as_f64().unwrap_or(0.0);
@@ -497,6 +511,12 @@ impl Lower<'_> {
             },
             _ => {
                 let names = chain(e).ok_or_else(|| self.bad("path.bad_filter", "a filter compares attributes with literals, now(), today() or %me"))?;
+                if names.len() == 1 && names[0] == "_createdAt" {
+                    return Ok(Operand::CreatedAt);
+                }
+                if names.len() == 1 && (names[0] == "_createdBy" || names[0] == "_id") {
+                    return Err(self.bad("path.bad_filter", "`_id` and `_createdBy` are compared with `= %me`"));
+                }
                 if names[0] == "_content" {
                     return match names.get(1).map(String::as_str) {
                         Some(f) if names.len() == 2 && CONTENT_FIELDS.contains(&f) => Ok(Operand::Content(CONTENT_FIELDS.iter().find(|x| **x == f).unwrap())),
@@ -557,7 +577,12 @@ impl Lower<'_> {
                 if *op != "=" {
                     return Err(self.bad("path.bad_filter", "%me is compared with `=` to a reference path"));
                 }
-                let names = chain(other).ok_or_else(|| self.bad("path.bad_filter", "%me is compared with a reference path"))?;
+                match other.as_ref() {
+                    Expr::Member(None, n) if n == "_id" => return Ok(Filter::Me(MeField::Id)),
+                    Expr::Member(None, n) if n == "_createdBy" => return Ok(Filter::Me(MeField::CreatedBy)),
+                    _ => {}
+                }
+                let names = chain(other).ok_or_else(|| self.bad("path.bad_filter", "%me is compared with a reference path, `_id` or `_createdBy`"))?;
                 if names.len() > MAX_RIGHTS_STEPS {
                     return Err(self.bad("path.too_long", "a path takes at most 3 steps").with("steps", names.len().to_string()));
                 }
@@ -605,7 +630,7 @@ impl Lower<'_> {
                 if paths > 1 {
                     return Err(self.bad("path.bad_filter", "only one side of a comparison may follow references"));
                 }
-                let reads = |o: &Operand| o.attr_ref().is_some() || matches!(o, Operand::Content(_));
+                let reads = |o: &Operand| o.attr_ref().is_some() || matches!(o, Operand::Content(_) | Operand::CreatedAt);
                 if !reads(&l) && !reads(&r) {
                     return Err(self.bad("path.bad_filter", "a comparison needs an attribute or a content field"));
                 }
@@ -688,6 +713,36 @@ mod host_type_tests {
         assert_eq!(f.not_bindable(), None);
         let f = super::view_filter(&m, "m:Task", "not(status = 'done' or due < now())").unwrap();
         assert_eq!(f.not_bindable(), Some("time"));
+    }
+
+    #[test]
+    fn own_id_creator_and_creation_time_are_terms() {
+        let m = model();
+        let f = super::view_filter(&m, "m:Task", "_id = %me").unwrap();
+        assert_eq!(f, super::Filter::Me(super::MeField::Id));
+        assert_eq!(f.not_bindable(), Some("%me"));
+        let f = super::view_filter(&m, "m:Task", "%me = _createdBy and status = 'x'").unwrap();
+        assert!(f.uses_me());
+        assert!(super::view_filter(&m, "m:Task", "_createdAt < today() - 30 days").is_ok());
+        assert!(super::view_filter(&m, "m:Task", "_createdAt >= '2026-01-01'").is_ok());
+        let bad = |src: &str| super::view_filter(&m, "m:Task", src).unwrap_err().error_id;
+        assert_eq!(bad("_createdBy = 'x'"), "path.bad_filter", "the creator is compared with %me");
+        assert_eq!(bad("_createdAt = 'yesterday'"), "path.bad_filter");
+        assert_eq!(bad("_id != %me"), "path.bad_filter");
+    }
+
+    #[test]
+    fn a_type_imprinted_on_one_host_sees_its_names() {
+        let mut cat: serde_json::Value = serde_json::from_str(&serde_json::to_string(&model().catalog).unwrap()).unwrap();
+        for t in cat["types"].as_array_mut().unwrap() {
+            if t["name"] == "m:Deadline" {
+                t["requires"] = json!({"mode": "any", "types": []});
+                t["imprintsOn"] = json!(["m:Task"]);
+            }
+        }
+        let m = Model::from_json(&cat.to_string()).unwrap();
+        assert!(super::view_filter(&m, "m:Deadline", "status != 'done'").is_ok(), "names of the host it imprints on");
+        assert_eq!(m.path_defining_type("m:Deadline", "status").map(|d| d.name.as_str()), Some("m:Task"));
     }
 
     #[test]

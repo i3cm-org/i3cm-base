@@ -94,6 +94,35 @@ impl Store {
         Ok(false)
     }
 
+    /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`, `write`
+    /// and `remove`: on at least one type part of the object; `delete`: on all types (`*`) or
+    /// on each explicit type, as a delete needs. Unknown or unreadable objects give false.
+    pub async fn may_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art) -> Result<bool> {
+        let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
+        let Ok(path) = ctx.rooms.path(room) else { return Ok(false) };
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        if art == Art::Delete {
+            if ctx.subject.may(Art::Delete, i3cm_core::catalog::ANY, &path) {
+                return Ok(true);
+            }
+            for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
+                if !self.may_obj(c, ctx, Art::Delete, t, &path, id).await? {
+                    return Ok(false);
+                }
+            }
+            return Ok(!types.is_empty());
+        }
+        for t in self.model.table_types(&types.keys().cloned().collect()) {
+            if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
+                continue;
+            }
+            if self.may_obj(c, ctx, art, &t, &path, id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     // ---------------------------------------------------------------- module code
 
     /// The rooms of a module as `{name: id}` (the names its catalog declares).
