@@ -433,6 +433,16 @@ impl Store {
                     return Ok(PutResult::Conflict(cur));
                 }
             }
+            if lease.is_none()
+                && tx
+                    .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id])
+                    .await
+                    .map_err(db)?
+                    .is_some()
+            {
+                // an empty file guarded by an API lock or by the office lock of its whole
+                return Ok(PutResult::Conflict(String::new()));
+            }
             if expect.is_some_and(|v| v != now) {
                 return Ok(PutResult::Stale);
             }

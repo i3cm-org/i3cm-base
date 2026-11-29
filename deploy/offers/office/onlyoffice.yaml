@@ -27,6 +27,9 @@ services:
       I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}
       # only the WOPI host may frame the office (filled into the proxy template)
       I3CM_PUBLIC_URL: ${I3CM_PUBLIC_URL}
+      # only files of this instance (WOPISrc), plain and URL-encoded (written by offers enable)
+      I3CM_WOPI_SRC_RX: ${I3CM_WOPI_SRC_RX:?set I3CM_WOPI_SRC_RX (written by i3cm-server offers enable onlyoffice)}
+      I3CM_WOPI_SRC_RX_ENC: ${I3CM_WOPI_SRC_RX_ENC:?set I3CM_WOPI_SRC_RX_ENC}
     # plain HTTP: TLS ends at a proxy in front (then bound to the loopback address)
     ports: ["${I3CM_OFFICE_BIND:-127.0.0.1:9980}:9980"]
     volumes:

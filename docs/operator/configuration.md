@@ -104,5 +104,7 @@ command starts nothing; the operator runs
 * ONLYOFFICE: `offers enable onlyoffice` writes a random secret (`I3CM_OFFICE_JWT`) into
   `offers/office.env` (mode 0600); the editor's own conversion and command interfaces answer only
   signed requests and are closed at the proxy. The proxy keeps the scheme a TLS proxy in front
-  forwards (`X-Forwarded-Proto`) and lets only `I3CM_PUBLIC_URL` frame the office.
+  forwards (`X-Forwarded-Proto`) and lets only `I3CM_PUBLIC_URL` frame the office. ONLYOFFICE has no
+  list of WOPI hosts of its own: the proxy refuses (403) every request whose `WOPISrc` does not name a
+  file of this instance (`I3CM_WOPI_SRC_RX`, `I3CM_WOPI_SRC_RX_ENC`, written by `offers enable`).
 * `offers enable collabora` needs `openssl` (installed in the server image).

@@ -495,7 +495,7 @@ pub(crate) async fn put_file(State(s): State<Store>, h: HeaderMap, uri: axum::ht
         Err(_) => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error_id": "wopi.busy", "description": "too many saves at the same time", "hint": i3cm_core::hints::hint_for("wopi.busy")})),
+                Json(json!({"error_id": "wopi.busy", "description": "too many saves at the same time", "params": {}, "hint": i3cm_core::hints::hint_for("wopi.busy")})),
             )
                 .into_response()
         }
@@ -545,6 +545,9 @@ pub(crate) struct SessionBody {
 /// `POST /v1/objects/{id}/wopi-session`: a pass for the office.
 pub(crate) async fn open_session(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<SessionBody>) -> R<Json<serde_json::Value>> {
     let r = auth(&s, &h).await?;
+    if b.mode != "view" && b.mode != "edit" {
+        return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`").into());
+    }
     let cfg = config()?;
     let wopi_src = format!("{}/wopi/files/{id}", cfg.public_url);
     // the office page for the file's extension and the mode, chosen before a pass exists: edit

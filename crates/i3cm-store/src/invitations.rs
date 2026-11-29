@@ -110,6 +110,22 @@ fn state_of(used: bool, revoked: bool, expired: bool) -> &'static str {
 }
 
 impl Store {
+    /// Whether an account may be invited: it exists (`object.not_found`), is a person account
+    /// (`invitation.not_human`) and is active (`invitation.inactive`).
+    async fn invitable<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<()> {
+        let set = crate::read::types_of(c, tenant, account, None).await?;
+        if set.is_empty() {
+            return Err(BaseError::not_found("object.not_found", "no such object").with("id", account.to_string()));
+        }
+        if !self.model.set_is_a(set.keys(), "base:PersonAccount") || self.model.set_is_a(set.keys(), "base:AgentAccount") {
+            return Err(not_human());
+        }
+        if !self.account_active(c, tenant, account).await? {
+            return Err(BaseError::invalid("invitation.inactive", "the account is deactivated or deleted; an invitation would not let it in").with("account", account.to_string()));
+        }
+        Ok(())
+    }
+
     /// Whether an account is an active person account (not an agent or drone account).
     pub(crate) async fn is_human<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<bool> {
         if !self.account_active(c, tenant, account).await? {
@@ -130,12 +146,7 @@ impl Store {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let c = self.client().await?;
-        if !self.account_active(&**c, ctx.tenant, target).await? {
-            return Err(BaseError::invalid("invitation.inactive", "the account is deactivated or deleted; an invitation would not let it in").with("account", target.to_string()));
-        }
-        if !self.is_human(&**c, ctx.tenant, target).await? {
-            return Err(not_human());
-        }
+        self.invitable(&**c, ctx.tenant, target).await?;
         let cap = if target == ctx.me() { caller_expires } else { None };
         self.insert_invitation(&**c, ctx.tenant, target, ctx.me(), hours, cap).await
     }
@@ -145,9 +156,7 @@ impl Store {
     pub async fn create_invitation_unchecked(&self, tenant: Uuid, account: Uuid, ttl_hours: Option<i64>) -> Result<InvitationIssued> {
         let hours = check_invite_ttl(ttl_hours)?;
         let c = self.client().await?;
-        if !self.is_human(&**c, tenant, account).await? {
-            return Err(not_human());
-        }
+        self.invitable(&**c, tenant, account).await?;
         self.insert_invitation(&**c, tenant, account, account, hours, None).await
     }
 
@@ -342,13 +351,7 @@ impl Store {
         let account: Uuid = row.get(0);
         // a way in counts for a person who can administer everything: grant on all types at the
         // root room (not only memberships), a person account (no agent, drone or carrier)
-        let mut admins = Vec::new();
-        for a in self.admins_of(c, tenant, false).await? {
-            let actx = self.load_ctx(c, tenant, a).await?;
-            if actx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[actx.rooms.root]) && self.is_human(c, tenant, a).await? {
-                admins.push(a);
-            }
-        }
+        let admins = self.human_root_admins(c, tenant).await?;
         if !admins.contains(&account) {
             return Ok(true);
         }

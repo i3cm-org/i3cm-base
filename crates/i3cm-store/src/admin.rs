@@ -37,21 +37,50 @@ impl Store {
     /// days). The same measure as for revoking a token or device, so deactivating or demoting an
     /// administrator is refused when the remaining ones have no way in.
     pub(crate) async fn has_admin<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<bool> {
-        for a in self.admins_of(c, tenant, false).await? {
-            let actx = self.load_ctx(c, tenant, a).await?;
-            if !actx.subject.may(Art::Grant, ANY, &[actx.rooms.root]) || !self.is_human(c, tenant, a).await? {
+        let admins = self.human_root_admins(c, tenant).await?;
+        if admins.is_empty() {
+            return Ok(false);
+        }
+        Ok(c.query_opt(&format!("SELECT 1 FROM token WHERE tenant_id=$1 AND account = ANY($2) AND {VALID_TOKEN} LIMIT 1"), &[&tenant, &admins]).await.map_err(db)?.is_some())
+    }
+
+    /// The active person accounts (no agent or drone) that may grant rights on all types at the
+    /// root room: the administrators the last-administrator rule counts. One context per candidate.
+    pub(crate) async fn human_root_admins<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Vec<Uuid>> {
+        let mut out = Vec::new();
+        for account in self.admin_candidates(c, tenant).await? {
+            let ctx = self.load_ctx(c, tenant, account).await?;
+            if !ctx.subject.may(Art::Grant, ANY, &[ctx.rooms.root]) {
                 continue;
             }
-            if c.query_opt(&format!("SELECT 1 FROM token WHERE tenant_id=$1 AND account=$2 AND {VALID_TOKEN} LIMIT 1"), &[&tenant, &a]).await.map_err(db)?.is_some() {
-                return Ok(true);
+            let set = crate::read::types_of(c, tenant, account, None).await?;
+            if self.model.set_is_a(set.keys(), "base:PersonAccount") && !self.model.set_is_a(set.keys(), "base:AgentAccount") {
+                out.push(account);
             }
         }
-        Ok(false)
+        Ok(out)
     }
 
     /// The active accounts that may grant rights at the root room (all of them, or only the
     /// first one found with `first`).
     pub(crate) async fn admins_of<C: GenericClient>(&self, c: &C, tenant: Uuid, first: bool) -> Result<Vec<Uuid>> {
+        let mut out = Vec::new();
+        for account in self.admin_candidates(c, tenant).await? {
+            let ctx = self.load_ctx(c, tenant, account).await?;
+            let root = [ctx.rooms.root];
+            if ctx.subject.may(Art::Grant, ANY, &root) || ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &root) {
+                out.push(account);
+                if first {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Active accounts holding, directly or through groups, a profile that is a guardian or grants
+    /// (itself or through includes); their effective rights decide.
+    async fn admin_candidates<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Vec<Uuid>> {
         let m = &self.model;
         let acc = type_table(m.require_type("base:Account")?);
         let member = ref_table(m.ref_def("base:GroupMembership.member").ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?);
@@ -70,18 +99,6 @@ impl Store {
              AND coalesce(a.\"deactivated\", false) = false \
              JOIN object_state s ON s.tenant_id=$1 AND s.object_id=a.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL"
         );
-        let candidates: Vec<Uuid> = c.query(&sql, &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
-        let mut out = Vec::new();
-        for account in candidates {
-            let ctx = self.load_ctx(c, tenant, account).await?;
-            let root = [ctx.rooms.root];
-            if ctx.subject.may(Art::Grant, ANY, &root) || ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &root) {
-                out.push(account);
-                if first {
-                    break;
-                }
-            }
-        }
-        Ok(out)
+        Ok(c.query(&sql, &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
     }
 }

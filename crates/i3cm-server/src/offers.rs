@@ -63,6 +63,11 @@ fn check_url(what: &str, u: &str) -> Result<(String, String, Option<u16>)> {
 fn env_file(public_url: &str, office_url: &str) -> Result<String> {
     let (_, _, _) = check_url("--public-url", public_url)?;
     let (scheme, host, port) = check_url("office URL", office_url)?;
+    // the files of this instance as the office's WOPISrc names them, plain and URL-encoded, as
+    // regular expressions for the proxy (ONLYOFFICE has no host list of its own)
+    let wopi = format!("{}/wopi/files/", public_url.trim().trim_end_matches('/'));
+    let enc: String = wopi.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let rx = |s: &str| s.chars().map(|c| if ".+*?()[]{}|^$\\".contains(c) { format!("\\{c}") } else { c.to_string() }).collect::<String>();
     let bind = match port {
         Some(p) if scheme == "http" && p != 80 => p.to_string(),
         _ => "127.0.0.1:9980".to_string(),
@@ -73,10 +78,14 @@ fn env_file(public_url: &str, office_url: &str) -> Result<String> {
          I3CM_OFFICE_URL={}\n\
          I3CM_OFFICE_HOST={host}\n\
          I3CM_OFFICE_BIND={bind}\n\
-         I3CM_OFFICE_TLS={}\n",
+         I3CM_OFFICE_TLS={}\n\
+         I3CM_WOPI_SRC_RX={}\n\
+         I3CM_WOPI_SRC_RX_ENC={}\n",
         public_url.trim().trim_end_matches('/'),
         office_url.trim().trim_end_matches('/'),
-        scheme == "https"
+        scheme == "https",
+        rx(&wopi),
+        rx(&enc)
     ))
 }
 
@@ -185,6 +194,8 @@ mod tests {
         // TLS ends in front: the plain office port only on the loopback address, never on 443
         assert!(e.contains("I3CM_OFFICE_HOST=office.example.com\n") && e.contains("I3CM_OFFICE_BIND=127.0.0.1:9980\n") && e.contains("I3CM_OFFICE_TLS=true\n"), "{e}");
         assert!(!e.contains("443"), "{e}");
+        assert!(e.contains("I3CM_WOPI_SRC_RX=https://erp\\.example\\.com/wopi/files/\n"), "{e}");
+        assert!(e.contains("I3CM_WOPI_SRC_RX_ENC=https%3A%2F%2Ferp\\.example\\.com%2Fwopi%2Ffiles%2F\n"), "{e}");
         let e = env_file("http://10.0.0.5:8090", "http://10.0.0.5:9980").unwrap();
         assert!(e.contains("I3CM_OFFICE_HOST=10.0.0.5:9980\n") && e.contains("I3CM_OFFICE_BIND=9980\n"), "{e}");
         assert!(env_file("https://erp", "https://o;rm -rf").is_err());
@@ -214,5 +225,7 @@ mod tests {
         assert!(conf.contains("ConvertService") && conf.contains("return 403"), "native API closed at the proxy");
         assert!(!conf.contains("X-Forwarded-Proto $scheme"), "the forwarded scheme of a TLS proxy is kept");
         assert!(conf.contains("frame-ancestors ${I3CM_PUBLIC_URL}"), "only the WOPI host frames the office");
+        assert!(conf.contains("${I3CM_WOPI_SRC_RX}") && conf.contains("${I3CM_WOPI_SRC_RX_ENC}") && conf.contains("$arg_wopisrc"), "only this instance's files are opened");
+        assert!(yaml.contains("I3CM_WOPI_SRC_RX: ${I3CM_WOPI_SRC_RX:?"), "the proxy gets the allowed WOPI host");
     }
 }

@@ -68,7 +68,7 @@ let dark = load("dark") ? load("dark") === "1" : matchMedia("(prefers-color-sche
 function applyTheme() {
   setTheme(dark ? createDarkTheme(brand) : createLightTheme(brand));
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
-  $("#theme-toggle").textContent = dark ? "Light" : T("Dark");
+  $("#theme-toggle").textContent = dark ? T("Light") : T("Dark");
   // module components follow the theme
   for (const e of wired) e.theme = dark ? "dark" : "light";
   document.dispatchEvent(new CustomEvent("i3cm-theme", { detail: { theme: dark ? "dark" : "light" } }));
@@ -124,7 +124,7 @@ $("#login form").addEventListener("submit", async (ev) => {
   token = $("#token").value.trim();
   $("#login-error").textContent = "";
   try { await start(); }
-  catch (e) { $("#login-error").textContent = e.error_id === "auth.not_signed_in" ? "The token was not accepted." : e.message; }
+  catch (e) { $("#login-error").textContent = e.error_id === "auth.not_signed_in" ? T("The token was not accepted.") : e.message; }
 });
 $("#logout").addEventListener("click", () => signOut());
 $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); });
@@ -674,7 +674,7 @@ async function showDevices() {
       el("h2", {}, T("Devices")),
       el("table", {}, el("tr", {}, ...["Name", T("Signed in"), T("Last used"), T("Expires"), ""].map((h) => el("th", {}, h))),
         ...devices.filter((d) => !d.revokedAt).map((d) => el("tr", {},
-          el("td", {}, d.name || T("device"), d.current ? " (this browser)" : ""), el("td", {}, fmtTime(d.createdAt)), el("td", {}, fmtTime(d.lastUsed)), el("td", {}, fmtTime(d.expiresAt)),
+          el("td", {}, d.name || T("device"), d.current ? T(" (this browser)") : ""), el("td", {}, fmtTime(d.createdAt)), el("td", {}, fmtTime(d.lastUsed)), el("td", {}, fmtTime(d.expiresAt)),
           el("td", {}, el("fluent-button", { size: "small", onclick: revoke(`/v1/devices/${d.id}`) }, T("Revoke")))))),
       el("h2", {}, T("Add a device")),
       el("p", {}, T("Open the link once on the other device. It is valid for 72 hours.")),

@@ -3341,6 +3341,11 @@ async fn the_last_admin_needs_a_way_in_and_inactive_accounts_are_not_invited() {
     let (st, v) = invite(&env, &env.init.token, Some(off)).await;
     assert_eq!((st, v["error_id"].as_str()), (400, Some("invitation.inactive")), "{v}");
     assert!(v["hint"].as_str().is_some_and(|h| h.contains("deactivated")), "{v}");
+    // a group is no person account, an unknown id no object
+    let (st, v) = invite(&env, &env.init.token, Some(admins)).await;
+    assert_eq!((st, v["error_id"].as_str()), (400, Some("invitation.not_human")), "{v}");
+    let (st, v) = invite(&env, &env.init.token, Some(Uuid::new_v4())).await;
+    assert_eq!((st, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
     // once the second administrator holds a valid token, the first may step down
     let t = env.admin.create_token(second).await.unwrap();
     let kinds: Vec<String> = env.admin.tokens().await.unwrap().into_iter().map(|t| t.kind).collect();
