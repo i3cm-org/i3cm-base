@@ -180,6 +180,9 @@ fn check_proof(c: &WopiConfig, h: &HeaderMap, token: &str, path_and_query: &str)
     if now - at > PROOF_MAX_AGE_SECS {
         return Err("X-WOPI-TimeStamp older than 20 minutes".into());
     }
+    if at - now > PROOF_MAX_AGE_SECS {
+        return Err("X-WOPI-TimeStamp more than 20 minutes in the future".into());
+    }
     let url = format!("{}{}", c.public_url, path_and_query);
     let msg = proof_input(token, &url, ticks);
     let proof = get("x-wopi-proof").unwrap_or_default();
@@ -354,15 +357,30 @@ pub(crate) async fn refuse_too_large(req: axum::extract::Request, next: axum::mi
     next.run(req).await
 }
 
-/// PutFile.
-pub(crate) async fn put_file(State(s): State<Store>, h: HeaderMap, uri: axum::http::Uri, Path(id): Path<Uuid>, Query(q): Query<TokenQ>, body: Bytes) -> Response {
+/// Bytes of saves being read at the same time (1 GiB, counted in MiB): many parallel large
+/// saves wait instead of filling the memory.
+static IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1024);
+
+/// PutFile. The body is read only after pass, proof and the right to write are checked, and
+/// within the shared byte budget.
+pub(crate) async fn put_file(State(s): State<Store>, h: HeaderMap, uri: axum::http::Uri, Path(id): Path<Uuid>, Query(q): Query<TokenQ>, body: axum::body::Body) -> Response {
     let (pass, ctx) = match open(&s, &h, &uri, id, &q).await {
         Ok(x) => x,
         Err(r) => return r,
     };
-    if body.len() as u64 > MAX_FILE_BYTES {
-        return wopi_error(i3cm_store::wopi::file_too_large());
+    if let Err(e) = s.wopi_check_write(&ctx, &pass).await {
+        return wopi_error(e);
     }
+    let announced = h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(MAX_FILE_BYTES);
+    let mib = announced.min(MAX_FILE_BYTES).div_ceil(1 << 20).max(1) as u32;
+    let _budget = match IN_FLIGHT.acquire_many(mib).await {
+        Ok(p) => p,
+        Err(_) => return wopi_error(BaseError::internal("save budget closed")),
+    };
+    let body: Bytes = match axum::body::to_bytes(body, MAX_FILE_BYTES as usize + 1).await {
+        Ok(b) if b.len() as u64 <= MAX_FILE_BYTES => b,
+        _ => return wopi_error(i3cm_store::wopi::file_too_large()),
+    };
     let truthy = |k: &str| header(&h, k).is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let autosave = truthy("x-cool-wopi-isautosave") || truthy("x-lool-wopi-isautosave");
     let exit = truthy("x-cool-wopi-isexitsave") || truthy("x-lool-wopi-isexitsave");

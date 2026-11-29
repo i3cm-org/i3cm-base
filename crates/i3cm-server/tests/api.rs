@@ -3146,6 +3146,10 @@ async fn wopi_proof_keys() {
     let then = ticks_now(-21 * 60);
     let late = office.sign_with(&cur, &t, &url, then);
     assert_eq!(get(Some((late, then))).await.status().as_u16(), 500);
+    // and not from the future either
+    let ahead = ticks_now(21 * 60);
+    let early = office.sign_with(&cur, &t, &url, ahead);
+    assert_eq!(get(Some((early, ahead))).await.status().as_u16(), 500);
     // `log` lets bad proofs through only in development tenants (this tenant is not one)
     i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig {
         public_url: PUBLIC.to_string(),

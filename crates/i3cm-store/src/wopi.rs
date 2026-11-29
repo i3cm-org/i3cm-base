@@ -197,6 +197,12 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the pass may write now (before the body of a save is read).
+    pub async fn wopi_check_write(&self, ctx: &Ctx, pass: &Pass) -> Result<()> {
+        let c = self.client().await?;
+        self.wopi_may_write(&**c, ctx, pass).await
+    }
+
     /// GetLock: the current lock id ("" when not locked by WOPI).
     pub async fn wopi_get_lock(&self, ctx: &Ctx, pass: &Pass) -> Result<String> {
         let c = self.client().await?;
