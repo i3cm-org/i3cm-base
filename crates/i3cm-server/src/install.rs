@@ -191,6 +191,66 @@ pub fn verify_with(pkg: &[u8], sig_hex: Option<&str>, trust: &Trust) -> Result<(
     Ok((files, warnings))
 }
 
+/// The trusted key that signed the package, if any.
+fn signing_key(pkg: &[u8], sig_hex: Option<&str>, keys: &[String]) -> Option<String> {
+    let s = sig_hex?;
+    keys.iter().find(|k| signed_by(pkg, s, std::slice::from_ref(k))).cloned()
+}
+
+/// What installing a worker did.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledWorker {
+    pub worker: String,
+    pub version: String,
+    pub sha256: String,
+    pub signed: bool,
+    pub tools: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Install a worker package (signature in `<file>.sig`) into `<modules dir>/workers/<name>/`:
+/// verify signature and checksums, check manifest and component, then swap the directory in
+/// whole. In force after the next start.
+pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Result<InstalledWorker> {
+    use i3cm_wasm::worker::{check_component, InstallRecord, Manifest, MAX_PACKAGE_BYTES};
+    let meta = std::fs::metadata(pkg_path).with_context(|| format!("cannot read {}", pkg_path.display()))?;
+    if meta.len() as usize > MAX_PACKAGE_BYTES {
+        bail!("worker package is larger than {} MiB", MAX_PACKAGE_BYTES >> 20);
+    }
+    let pkg = std::fs::read(pkg_path)?;
+    let sig_path = PathBuf::from(format!("{}.sig", pkg_path.display()));
+    let sig = std::fs::read_to_string(&sig_path).ok();
+    let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
+    let key = signing_key(&pkg, sig.as_deref(), &trust.keys);
+    let manifest = Manifest::parse(files.get("worker.json").context("package without worker.json")?).map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
+    let wasm = files.get("worker.wasm").context("package without worker.wasm")?;
+    check_component(wasm).map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params.clone())))?;
+    let root = modules_dir.join("workers");
+    std::fs::create_dir_all(&root)?;
+    let tmp = root.join(format!(".{}.install-{}", manifest.name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let record = InstallRecord { signed: key.is_some(), key, sha256: hex_sha(&pkg), installed_at: chrono::Utc::now().to_rfc3339() };
+    std::fs::write(tmp.join("worker.json"), files.get("worker.json").expect("checked"))?;
+    std::fs::write(tmp.join("worker.wasm"), wasm)?;
+    std::fs::write(tmp.join("installed.json"), serde_json::to_vec_pretty(&record)?)?;
+    std::fs::write(tmp.join("package.tar.gz"), &pkg)?;
+    if let Some(s) = &sig {
+        std::fs::write(tmp.join("package.tar.gz.sig"), s)?;
+    }
+    // swap in whole: the old version moves aside and goes, the new one takes its place
+    let dest = root.join(&manifest.name);
+    let old = root.join(format!(".{}.old-{}", manifest.name, std::process::id()));
+    if dest.exists() {
+        std::fs::rename(&dest, &old)?;
+    }
+    std::fs::rename(&tmp, &dest)?;
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(InstalledWorker { worker: manifest.name, version: manifest.version, sha256: record.sha256, signed: record.signed, tools: manifest.tools, warnings })
+}
+
 /// Install a package (signature in `<file>.sig`) with exactly these keys.
 pub async fn install(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, keys: &[String]) -> Result<Installed> {
     install_with(db_url, base, dir, pkg_path, &Trust::keys(keys)).await

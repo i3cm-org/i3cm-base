@@ -4,3 +4,4 @@ node_modules/
 *.log
 /.pgdata
 examples/*/ops/target/
+examples/*/target/

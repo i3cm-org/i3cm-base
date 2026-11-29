@@ -37,6 +37,7 @@ wasmtime::component::bindgen!({
 use i3cm::module::host::{Host, HostConnection};
 
 pub mod schedule;
+pub mod worker;
 
 /// Milliseconds per epoch tick; the order deadline is counted in ticks.
 const TICK_MS: u64 = 10;
@@ -187,6 +188,7 @@ fn bound_filters(model: &Model) -> IResult<Vec<Bound>> {
 pub struct Runtime {
     inner: Arc<Inner>,
     store: Store,
+    workers: Arc<worker::Workers>,
 }
 
 /// A kernel error handed to module code, with the status it answers with (so it keeps it when
@@ -243,11 +245,19 @@ impl Runtime {
         let inner = Arc::new(Inner { engine, pres, model: store.model.clone(), ticks, bound });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
         store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
-        Ok(Runtime { inner, store })
+        // workers installed next to the modules (`<dir>/workers/<name>/`)
+        let workers = Arc::new(worker::Workers::load(&dir.join("workers"))?);
+        store.set_workers_info(workers.list());
+        Ok(Runtime { inner, store, workers })
     }
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// The installed workers.
+    pub fn workers(&self) -> &worker::Workers {
+        &self.workers
     }
 
     fn shared(&self, session: Session) -> Arc<Shared> {

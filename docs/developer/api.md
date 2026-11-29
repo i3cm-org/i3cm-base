@@ -37,6 +37,16 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | wait for tenant-wide setup (module sync, tenant creation, profile assignment) held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
 | objects per lock request (`MAX_LOCK_OBJECTS`) | 100 (parts not counted) | | `lock.objects` |
+| configured filters counted per drone in the control panel (`MAX_QUEUE_FILTERS`) | 10 | bounds the cost of the control panel | further filters are not counted |
+| inputs of a worker preview (`MAX_INPUTS`) | 16 | protects the kernel | `worker.too_large` |
+| bytes of all inputs of a worker preview (`MAX_INPUT_BYTES`) | 64 MiB | protects the kernel | `worker.too_large` |
+| bytes of all outputs of a worker preview (`MAX_OUTPUT_BYTES`) | 64 MiB | protects the kernel | `worker.too_large` |
+| output files of a worker preview (`MAX_OUTPUT_FILES`) | 32 | | `worker.too_large` |
+| log of a worker preview (`MAX_LOG_BYTES`) | 1 MiB | | cut, `logTruncated: true` |
+| bytes per `read-input` call of a worker (`MAX_READ_BYTES`) | 4 MiB | the worker reads large inputs in pieces | fewer bytes returned |
+| worker package (`MAX_PACKAGE_BYTES`) | 32 MiB | | install refused |
+| memory of a worker instance (`MAX_MEMORY_BYTES`) | 256 MiB | protects the kernel | `worker.trap` |
+| time of a worker preview (`PREVIEW_TIMEOUT`) | 10 s (as module code) | long runs belong in a drone | `worker.timeout` |
 | locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 | protects from forgotten locks | `lock.too_many` |
 | WOPI session pass (`PASS_TTL_SECS`) | 10 hours | WOPI practice | 401 `wopi.session_expired` |
 | file an online office saves, and its autosave buffer (`MAX_FILE_BYTES`) | 256 MiB; one buffer per object, kept 7 days after its lock ended | storage | 413 `wopi.file_too_large` |
@@ -222,10 +232,14 @@ or deleting it releases its locks at once.
 "<drone>", "type": "base:DroneConfig", "values": {"filters": ["dms:needsMdOcr"], "worker":
 "ocrmypdf", "concurrency": 2, "pollSeconds": 60}}`). `filters` names the named filters the drone
 works on (`ns:name`, see `GET /v1/filters`); free settings go into the text `base:settings`, a JSON
-object. Credentials never go there: a key that looks like one (`password`, `secret`, `token`,
-`apikey`, `credential`, `privatekey`, compared without case, `_` and `-`, at any depth) is refused
-with `droneconfig.secret`, anything but a JSON object with `droneconfig.bad_settings`. Credentials
-stay in the environment of the drone.
+object. Credentials never go there: a key that looks like one (`password`, `passwort`,
+`passphrase`, `pwd`, `pin`, `secret`, `token`, `apikey`, `credential`, `privatekey`,
+`authorization`, `bearer`, `cookie`; compared in lower case with everything but letters and digits
+removed, at any depth) or a value that carries one (a URL with user and password, a value starting
+with `Bearer ` or `Basic `, a private key block) is refused with `droneconfig.secret` (`key` names
+where), anything but a JSON object with `droneconfig.bad_settings`. Credentials stay in the
+environment of the drone. A drone reads its own entry (configuration, state, errors, queue) with
+`GET /v1/drones/me`; other accounts get `404 drone.not_a_drone` there.
 
 **Control panel** (tenant administrators: the right to grant at the root room; everyone else gets
 `404`):
@@ -235,12 +249,32 @@ stay in the environment of the drone.
 | `GET /v1/drones` | all drone accounts, each as below |
 | `GET /v1/drones/{id}` | `id`, `name`, `profiles`, `state` (`active`: contact within `idleAfterSeconds`; `idle`; `deactivated`), `idleAfterSeconds` (300, or `pollSeconds × 3` when longer), `lastContact`, `openLocks`, `validTokens`, `errors` (last 20 failed requests: `at`, `errorId`, `description`, `hint` in the language of `Accept-Language`), `config` (as attached, with `settings`), `queue` (per configured filter: `filter`, `open` = objects matching it as the drone may read them, counted up to 10 000 with `more: true` above, kept 30 s; an unusable filter gives `open: null` with `errorId`) |
 | `POST /v1/drones/{id}/deactivate` | switches the drone off: its tokens stop working at once, open event streams end within 30 s, locks are released |
-| `POST /v1/drones/{id}/activate` | switches it on again (its tokens work again unless revoked or expired) |
+| `POST /v1/drones/{id}/activate` | switches it on again (its tokens work again unless revoked or expired); answers `deactivated: false` and the `state` it is in now (`idle` until it is in contact again) |
 | `POST /v1/drones/{id}/rotate-token` | body `{"ttl": 90}` optional; answers a new token once (`token.token`) and revokes every other token of the drone at once (`revoked`: how many) |
-| `GET /v1/workers` | workers named in drone configurations: `name`, `drones` (ids), `installed`, `version`, `signature`, `previewErrors` (filled once workers can be installed) |
+| `GET /v1/workers` | installed workers and workers named in drone configurations: `name`, `version`, `description`, `tools`, `previewable`, `installed`, `signature` (`signed`, `key`), `sha256`, `loadError` (why an installed worker did not load), `drones` (ids) |
 
 The queue counts what a listing of the filter would show the drone (its rights, blocks with a
-condition included), at most for the first 10 configured filters of a drone.
+condition included), at most for the first 10 configured filters of a drone. It takes any named
+filter a drone can poll with `POST /v1/locks {"filter": …}`, also one with paths, `now()` or
+`today()` (those serve no events, but polling works). Unusable filters are reported and kept 30 s
+as well.
+
+### Workers
+
+A worker is a WebAssembly component of the world `i3cm:worker` (`wit/worker/worker.wit`, see
+`docs/developer/workers.md`). Drones run it with tools; the kernel runs it only as a preview.
+
+| Request | Who | Answer |
+|---|---|---|
+| `POST /v1/workers/{name}/preview` | tenant administrators | body `{"task": {…}, "inputs": [{"name": "md", "object": "<id>"}, {"name": "scan", "upload": "<handle>", "mediaType": "application/pdf"}]}`; runs the worker without tools and stores nothing: `verdict`, `texts` (by text type), `blobs` (`name`, `mediaType`, `size`, `sha256`, `base64`), `metrics`, `note`, `toolVersion`, `log`, `durationMs` |
+| `GET /v1/workers/{name}/package` | drones of the tenant, tenant administrators | the installed package (`application/gzip`) with `I3cm-Signature` (hex ed25519 signature, when signed) and `I3cm-Worker-Version`; the drone verifies it itself |
+
+Inputs are object ids (the content is read with the caller's rights: `404` otherwise) or the
+caller's own completed uploads, never checksums or bytes (`worker.bad_input`). Limits: 16 inputs,
+64 MiB of inputs, 32 output files and 64 MiB of outputs, 1 MiB of log, 256 MiB of memory, 10 s.
+Errors: `worker.unknown`, `worker.needs_tools` (the worker runs tools, see its `tools`),
+`worker.failed` (422, the worker's own error in `workerErrorId`, `workerDescription`,
+`workerHint`), `worker.timeout`, `worker.trap`, `worker.too_large`.
 
 ### Generators
 

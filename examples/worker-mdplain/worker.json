@@ -1,0 +1,7 @@
+{
+  "name": "mdplain",
+  "version": "0.1.0",
+  "world": "i3cm:worker@0.1.0",
+  "description": "Cuts mdplain out of md and judges the result",
+  "tools": []
+}

@@ -183,6 +183,8 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .route("/v1/modules/{m}/ops/{op}", post(module_op))
         .route("/v1/modules/{m}/sources", get(module_sources))
         .route("/v1/catalog/check", post(catalog_check))
+        .route("/v1/workers/{name}/preview", post(worker_preview))
+        .route("/v1/workers/{name}/package", get(worker_package))
         .with_state(Mods { store: store.clone(), rt })
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20));
     // files from the office may be larger than other requests; the size is refused before the body is read
@@ -323,6 +325,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text).delete(delete_text))
         .route("/v1/locks", post(take_lock).get(held_locks))
         .route("/v1/drones", post(create_drone).get(drones))
+        .route("/v1/drones/me", get(drone_me))
         .route("/v1/drones/{id}", get(drone))
         .route("/v1/drones/{id}/deactivate", post(drone_deactivate))
         .route("/v1/drones/{id}/activate", post(drone_activate))
@@ -781,7 +784,107 @@ async fn drone_deactivate(State(s): State<Store>, h: HeaderMap, Path(id): Path<U
 async fn drone_activate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     s.set_drone_active(&r.ctx, id, true).await?;
-    Ok(Json(json!({"id": id, "state": "active"})))
+    // switched on, but active only once it is in contact again
+    let state = s.drone(&r.ctx, id, lang_of(&h)).await.ok().and_then(|d| d["state"].as_str().map(str::to_string)).unwrap_or_else(|| "idle".into());
+    Ok(Json(json!({"id": id, "deactivated": false, "state": state})))
+}
+
+async fn drone_me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.drone_self(&r.ctx, lang_of(&h)).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewInput {
+    name: String,
+    #[serde(default)]
+    object: Option<Uuid>,
+    #[serde(default)]
+    upload: Option<String>,
+    #[serde(default, rename = "mediaType")]
+    media_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PreviewBody {
+    #[serde(default)]
+    task: Value,
+    #[serde(default)]
+    inputs: Vec<Value>,
+}
+
+/// Run an installed worker on inputs the caller may read (tenant administrators); nothing is
+/// stored. Inputs are object ids (content read with the caller's rights) or the caller's own
+/// completed uploads, never checksums.
+async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>, Json(b): Json<PreviewBody>) -> R<Json<Value>> {
+    use i3cm_wasm::worker::{Input, MAX_INPUTS, MAX_INPUT_BYTES};
+    let r = auth(&m.store, &h).await?;
+    if !Store::may_preview_workers(&r.ctx) {
+        return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant").into());
+    }
+    let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.clone()))?;
+    if b.inputs.len() > MAX_INPUTS {
+        return Err(BaseError::invalid("worker.too_large", "too many inputs").with("what", "inputs").with("max", MAX_INPUTS).into());
+    }
+    let bad = |d: &str| BaseError::invalid("worker.bad_input", d.to_string()).hint("give each input as {\"name\", \"object\": <object id>} or {\"name\", \"upload\": <your upload handle>}");
+    let mut inputs = vec![];
+    let mut total: u64 = 0;
+    for v in &b.inputs {
+        if v.get("sha256").is_some() || v.get("content").is_some() || v.get("bytes").is_some() || v.get("base64").is_some() {
+            return Err(bad("inputs are object ids or your own uploads, never checksums or bytes").into());
+        }
+        let i: PreviewInput = serde_json::from_value(v.clone()).map_err(|e| bad(&format!("not an input: {e}")))?;
+        let (bytes, media) = match (i.object, i.upload) {
+            (Some(id), None) => {
+                let info = m.store.content_info(&r.ctx, id).await?;
+                total += info.size;
+                if total > MAX_INPUT_BYTES as u64 {
+                    return Err(BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES).into());
+                }
+                let data = match info.body {
+                    i3cm_store::uploads::ContentBody::Bytes(b) => b,
+                    i3cm_store::uploads::ContentBody::File { path, .. } => tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}")))?,
+                };
+                (data, info.media_type)
+            }
+            (None, Some(handle)) => {
+                let c = m.store.client().await?;
+                let data = m.store.upload_bytes_on(&**c, &r.ctx, &handle).await?;
+                total += data.len() as u64;
+                if total > MAX_INPUT_BYTES as u64 {
+                    return Err(BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES).into());
+                }
+                (data, i.media_type.clone().unwrap_or_else(|| "application/octet-stream".into()))
+            }
+            _ => return Err(bad("an input names exactly one of `object` and `upload`").into()),
+        };
+        inputs.push(Input { name: i.name, media_type: media, bytes });
+    }
+    let task = match &b.task {
+        Value::Null => "{}".to_string(),
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    };
+    Ok(Json(rt.workers().preview(&name, &task, inputs).await?))
+}
+
+/// The installed package of a worker with its signature, for drones to verify and run (drones
+/// of the tenant and tenant administrators).
+async fn worker_package(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>) -> R<Response> {
+    let r = auth(&m.store, &h).await?;
+    if !Store::may_fetch_workers(&r.ctx) {
+        return Err(BaseError::not_found("rights.denied", "not allowed or not found").into());
+    }
+    let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.clone()))?;
+    let (pkg, sig, version) = rt.workers().package(&name)?;
+    let mut hm = HeaderMap::new();
+    hm.insert(header::CONTENT_TYPE, "application/gzip".parse().unwrap());
+    hm.insert("I3cm-Worker-Version", version.parse().map_err(|_| BaseError::internal("worker version"))?);
+    if let Some(s) = sig {
+        hm.insert("I3cm-Signature", s.parse().map_err(|_| BaseError::internal("worker signature"))?);
+    }
+    Ok((hm, pkg).into_response())
 }
 
 #[derive(Deserialize, Default)]

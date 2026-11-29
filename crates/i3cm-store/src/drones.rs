@@ -35,11 +35,41 @@ pub const MAX_QUEUE_FILTERS: usize = 10;
 /// Queue counts are kept this long.
 pub const QUEUE_CACHE_SECS: u64 = 30;
 
-/// Words that mark a credential in the free settings of a drone (compared without case, `_` and
-/// `-`); such keys are refused: credentials stay in the environment of the drone.
-const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "credential", "privatekey"];
+/// Words that mark a credential in the free settings of a drone (keys compared in lower case
+/// with everything but letters and digits removed); such keys are refused: credentials stay in
+/// the environment of the drone.
+const SECRET_WORDS: &[&str] = &[
+    "password", "passwort", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "credential", "privatekey", "authorization", "bearer", "cookie", "pin",
+];
 
-/// The settings of a drone configuration: a JSON object without keys that look like credentials.
+/// Whether a key names a credential: one of the words, in any case, with any separators.
+fn secret_key(k: &str) -> bool {
+    let n: String = k.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    // `pin` and `pwd` only as the whole key or its end (`imapPin`), not inside other words (`spinner`)
+    SECRET_WORDS.iter().any(|w| if *w == "pin" || *w == "pwd" { n == *w || n.ends_with(w) } else { n.contains(w) })
+}
+
+/// Whether a value carries a credential in clear: a URL with user and password, an
+/// authorization header value, a private key.
+fn secret_value(v: &str) -> bool {
+    let t = v.trim();
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("bearer ") || lower.starts_with("basic ") || lower.contains("-----begin") && lower.contains("private key") {
+        return true;
+    }
+    // scheme://user:password@host
+    if let Some(i) = t.find("://") {
+        let rest = &t[i + 3..];
+        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((user, _)) = auth.rsplit_once('@') {
+            return user.contains(':');
+        }
+    }
+    false
+}
+
+/// The settings of a drone configuration: a JSON object without keys or values that look like
+/// credentials.
 pub(crate) fn check_drone_settings(content: &str) -> Result<()> {
     let v: Value = serde_json::from_str(content).map_err(|e| {
         BaseError::invalid("droneconfig.bad_settings", "the settings of a drone are a JSON object").with("reason", e.to_string())
@@ -47,24 +77,28 @@ pub(crate) fn check_drone_settings(content: &str) -> Result<()> {
     if !v.is_object() {
         return Err(BaseError::invalid("droneconfig.bad_settings", "the settings of a drone are a JSON object").with("reason", "not an object"));
     }
-    fn walk(v: &Value) -> Option<String> {
+    fn walk(v: &Value, at: &str) -> Option<String> {
         match v {
             Value::Object(m) => m.iter().find_map(|(k, x)| {
-                let n: String = k.chars().filter(|c| *c != '_' && *c != '-').collect::<String>().to_lowercase();
-                if SECRET_WORDS.iter().any(|w| n.contains(w)) { Some(k.clone()) } else { walk(x) }
+                let here = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+                if secret_key(k) { Some(here) } else { walk(x, &here) }
             }),
-            Value::Array(a) => a.iter().find_map(walk),
+            Value::Array(a) => a.iter().enumerate().find_map(|(i, x)| walk(x, &format!("{at}[{i}]"))),
+            Value::String(s) if secret_value(s) => Some(at.to_string()),
             _ => None,
         }
     }
-    if let Some(k) = walk(&v) {
+    if let Some(k) = walk(&v, "") {
         return Err(BaseError::invalid("droneconfig.secret", "credentials do not belong into the configuration of a drone").with("key", k));
     }
     Ok(())
 }
 
-fn queue_value(filter: &str, n: i64) -> Value {
-    json!({"filter": filter, "open": n.min(QUEUE_CAP), "more": n > QUEUE_CAP})
+fn queue_value(filter: &str, n: &std::result::Result<i64, (String, String)>) -> Value {
+    match n {
+        Ok(n) => json!({"filter": filter, "open": (*n).min(QUEUE_CAP), "more": *n > QUEUE_CAP}),
+        Err((id, d)) => json!({"filter": filter, "open": null, "errorId": id, "description": d}),
+    }
 }
 
 /// One page of events: what the caller may see, the cursor past everything looked at, and
@@ -819,7 +853,8 @@ impl Store {
                     "SELECT a.\"login\", coalesce(a.\"deactivated\", false), \
                      (SELECT max(last_used) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id), \
                      (SELECT count(*) FROM lease l WHERE l.tenant_id=a.tenant_id AND l.holder=a.object_id AND l.expires_at > now()), \
-                     (SELECT count(*) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())) \
+                     (SELECT count(*) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now()) \
+                     AND coalesce(t.last_used, t.created_at) >= now() - interval '90 days') \
                      FROM {acc} a WHERE a.tenant_id=$1 AND a.object_id=$2 AND a.valid_to IS NULL"
                 ),
                 &[&ctx.tenant, &id],
@@ -846,8 +881,12 @@ impl Store {
             .map(|rows| rows.iter().map(|r| r.get(0)).collect())
             .unwrap_or_default();
         let config = self.drone_config(&**c, ctx.tenant, id).await?;
+        let open_locks: i64 = r.get(3);
+        let valid_tokens: i64 = r.get(4);
+        // the counting below takes a connection of its own: never hold one while waiting for another
+        drop(c);
         let poll = config.as_ref().and_then(|v| v["pollSeconds"].as_i64()).filter(|p| *p > 0);
-        let idle_after = poll.map(|p| (p * 3).max(DRONE_IDLE_SECS)).unwrap_or(DRONE_IDLE_SECS);
+        let idle_after = poll.map(|p| p.saturating_mul(3).max(DRONE_IDLE_SECS)).unwrap_or(DRONE_IDLE_SECS);
         let state = if deactivated {
             "deactivated"
         } else {
@@ -856,12 +895,9 @@ impl Store {
                 _ => "idle",
             }
         };
-        let mut queue = vec![];
-        if let Some(fs) = config.as_ref().and_then(|v| v["filters"].as_array()) {
-            for f in fs.iter().filter_map(|f| f.as_str()).take(MAX_QUEUE_FILTERS) {
-                queue.push(self.drone_queue(ctx.tenant, id, f).await);
-            }
-        }
+        let filters: Vec<String> =
+            config.as_ref().and_then(|v| v["filters"].as_array()).map(|fs| fs.iter().filter_map(|f| f.as_str().map(str::to_string)).take(MAX_QUEUE_FILTERS).collect()).unwrap_or_default();
+        let queue = self.drone_queues(ctx.tenant, id, &filters).await;
         Ok(json!({
             "id": id,
             "name": login.strip_prefix("drone:").unwrap_or(&login),
@@ -870,44 +906,64 @@ impl Store {
             "idleAfterSeconds": idle_after,
             "deactivated": deactivated,
             "lastContact": last,
-            "openLocks": r.get::<_, i64>(3),
-            "validTokens": r.get::<_, i64>(4),
+            "openLocks": open_locks,
+            "validTokens": valid_tokens,
             "errors": errors,
             "config": config,
             "queue": queue,
         }))
     }
 
-    /// Open matches of one configured filter as the drone sees them (its own rights), counted up
-    /// to `QUEUE_CAP` and kept `QUEUE_CACHE_SECS`; an unusable filter is reported, not raised.
-    async fn drone_queue(&self, tenant: Uuid, drone: Uuid, filter: &str) -> Value {
-        let key = (tenant, drone, filter.to_string());
-        if let Some((at, n)) = self.queue_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
-            if at.elapsed().as_secs() < QUEUE_CACHE_SECS {
-                return queue_value(filter, n);
+    /// Open matches of the configured filters as the drone sees them (its own rights), counted
+    /// up to `QUEUE_CAP` and kept `QUEUE_CACHE_SECS`, unusable filters as well; an unusable filter
+    /// is reported, not raised. The drone's view is loaded once, and only on a cache miss.
+    async fn drone_queues(&self, tenant: Uuid, drone: Uuid, filters: &[String]) -> Vec<Value> {
+        let cached = |f: &str| {
+            let m = self.queue_cache.lock().unwrap_or_else(|e| e.into_inner());
+            m.get(&(tenant, drone, f.to_string())).filter(|(at, _)| at.elapsed().as_secs() < QUEUE_CACHE_SECS).map(|(_, n)| n.clone())
+        };
+        let mut out = vec![];
+        let mut view: Option<std::result::Result<(deadpool_postgres::Object, Ctx), (String, String)>> = None;
+        for f in filters {
+            if let Some(n) = cached(f) {
+                out.push(queue_value(f, &n));
+                continue;
             }
-        }
-        let counted: Result<i64> = async {
-            let c = self.client().await?;
-            // the drone's own view, also while it is deactivated (what would wait for it)
-            let dctx = self.load_ctx(&**c, tenant, drone).await?;
-            let (name, t) = self.event_filter_for(&dctx, filter)?;
-            let def = self.model.named_filter(&name, "").ok_or_else(|| BaseError::not_found("filter.unknown", "no such named filter"))?;
-            let expr = format!("@{}", def.name);
-            self.count_filter(&c, &dctx, &t, &expr, QUEUE_CAP).await
-        }
-        .await;
-        match counted {
-            Ok(n) => {
-                let mut m = self.queue_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if m.len() > 10_000 {
-                    m.retain(|_, (at, _)| at.elapsed().as_secs() < QUEUE_CACHE_SECS);
+            if view.is_none() {
+                let v: Result<_> = async {
+                    let c = self.client().await?;
+                    // the drone's own view, also while it is deactivated (what would wait for it)
+                    let dctx = self.load_ctx(&**c, tenant, drone).await?;
+                    Ok((c, dctx))
                 }
-                m.insert(key, (std::time::Instant::now(), n));
-                queue_value(filter, n)
+                .await;
+                view = Some(v.map_err(|e| (e.error_id, e.description)));
             }
-            Err(e) => json!({"filter": filter, "open": null, "errorId": e.error_id, "description": e.description}),
+            let n = match view.as_ref().expect("set above") {
+                Err(e) => Err(e.clone()),
+                Ok((c, dctx)) => self.queue_count(&**c, dctx, f).await.map_err(|e| (e.error_id, e.description)),
+            };
+            let mut m = self.queue_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if m.len() > 10_000 {
+                m.retain(|_, (at, _)| at.elapsed().as_secs() < QUEUE_CACHE_SECS);
+            }
+            m.insert((tenant, drone, f.clone()), (std::time::Instant::now(), n.clone()));
+            out.push(queue_value(f, &n));
         }
+        out
+    }
+
+    /// Count one filter the way a drone polls it (`POST /v1/locks {"filter": …}`): any named
+    /// filter of an active module whose type the drone may read, also one with paths, `now()` or
+    /// `today()`.
+    async fn queue_count(&self, c: &tokio_postgres::Client, dctx: &Ctx, filter: &str) -> Result<i64> {
+        let name = filter.trim_start_matches('@');
+        let unknown = || BaseError::not_found("filter.unknown", "no such named filter").with("filter", filter.to_string());
+        let def = self.model.named_filter(name, "").filter(|d| !dctx.inactive.contains(i3cm_core::Model::module_of(&d.name))).ok_or_else(unknown)?.clone();
+        if dctx.inactive.contains(i3cm_core::Model::module_of(&def.type_name)) || self.access(dctx, Art::Read, &def.type_name)?.is_empty() {
+            return Err(unknown());
+        }
+        self.count_filter(c, dctx, &def.type_name, &format!("@{}", def.name), QUEUE_CAP).await
     }
 
     /// Switch a drone off or on (tenant administrators). Off: its tokens stop working at once,
@@ -954,23 +1010,52 @@ impl Store {
         Ok(json!({"token": serde_json::to_value(issued).unwrap_or_default(), "revoked": revoked}))
     }
 
-    /// Workers named in drone configurations, with the drones that use them. Installed WASM
-    /// workers (version, signature, preview errors) join this view once workers can be installed.
+    /// The workers: installed ones (version, signature, tools, load errors) and the ones named
+    /// in drone configurations, each with the drones that use it.
     pub async fn workers(&self, ctx: &Ctx) -> Result<Vec<Value>> {
         if !Self::may_grant_root(ctx) {
             return Err(denied().with("art", "grant"));
         }
         let mut by: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        // the ids first: never hold one connection while waiting for another
+        let ids = self.drone_ids(ctx, None).await?;
         let c = self.client().await?;
-        for id in self.drone_ids(ctx, None).await? {
+        for id in ids {
             if let Some(w) = self.drone_config(&**c, ctx.tenant, id).await?.and_then(|v| v["worker"].as_str().map(str::to_string)) {
                 by.entry(w).or_default().push(json!(id));
             }
         }
-        Ok(by
-            .into_iter()
-            .map(|(name, drones)| json!({"name": name, "installed": false, "version": null, "signature": null, "drones": drones, "previewErrors": []}))
-            .collect())
+        drop(c);
+        let installed = self.workers_info.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut out = vec![];
+        for w in &installed {
+            let name = w["name"].as_str().unwrap_or_default().to_string();
+            let mut v = w.clone();
+            v["installed"] = json!(w["loadError"].is_null());
+            v["drones"] = json!(by.remove(&name).unwrap_or_default());
+            out.push(v);
+        }
+        out.extend(by.into_iter().map(|(name, drones)| json!({"name": name, "installed": false, "version": null, "signature": null, "drones": drones, "loadError": null})));
+        Ok(out)
+    }
+
+    /// A drone's own entry (configuration, state, errors, queue) for its own token.
+    pub async fn drone_self(&self, ctx: &Ctx, lang: &str) -> Result<Value> {
+        if !ctx.subject.drone {
+            return Err(BaseError::not_found("drone.not_a_drone", "this token does not belong to a drone").hint("call GET /v1/drones/me with the token of a drone account"));
+        }
+        self.drone_entry(ctx, ctx.me(), lang).await
+    }
+
+    /// Whether the caller may fetch worker packages: a drone of the tenant or a tenant
+    /// administrator.
+    pub fn may_fetch_workers(ctx: &Ctx) -> bool {
+        ctx.subject.drone || Self::may_grant_root(ctx)
+    }
+
+    /// Whether the caller may preview workers (tenant administrators).
+    pub fn may_preview_workers(ctx: &Ctx) -> bool {
+        Self::may_grant_root(ctx)
     }
 
     /// Note a failed request of a drone account for the control panel (outside the failed
@@ -991,5 +1076,37 @@ impl Store {
         let Some(d) = self.model.type_def("base:DroneAccount") else { return Ok(false) };
         let t = type_table(d);
         Ok(c.query_opt(&format!("SELECT 1 FROM {t} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL"), &[&tenant, &account]).await.map_err(db)?.is_some())
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::check_drone_settings;
+
+    fn refused(s: &str) -> Option<String> {
+        check_drone_settings(s).err().filter(|e| e.error_id == "droneconfig.secret").map(|e| e.params["key"].as_str().unwrap_or_default().to_string())
+    }
+
+    #[test]
+    fn credentials_are_found_in_keys_and_values() {
+        assert_eq!(refused(r#"{"batch": 10, "host": "imap.example.org", "spinner": true}"#), None);
+        for (s, key) in [
+            (r#"{"api key": "x"}"#, "api key"),
+            (r#"{"api.key": "x"}"#, "api.key"),
+            (r#"{"Pass Word": "x"}"#, "Pass Word"),
+            (r#"{"imap": {"passwort": "x"}}"#, "imap.passwort"),
+            (r#"{"passphrase": "x"}"#, "passphrase"),
+            (r#"{"imapPwd": "x"}"#, "imapPwd"),
+            (r#"{"Authorization": "x"}"#, "Authorization"),
+            (r#"{"cookie": "x"}"#, "cookie"),
+            (r#"{"hbciPin": "1234"}"#, "hbciPin"),
+            (r#"{"imap": {"url": "imaps://user:geheim@mail.example.org"}}"#, "imap.url"),
+            (r#"{"header": "Bearer eyJabc"}"#, "header"),
+            (r#"{"k": ["-----BEGIN PRIVATE KEY-----\nabc"]}"#, "k[0]"),
+        ] {
+            assert_eq!(refused(s).as_deref(), Some(key), "{s}");
+        }
+        // a URL with a user but no password is fine
+        assert_eq!(refused(r#"{"url": "imaps://user@mail.example.org"}"#), None);
     }
 }

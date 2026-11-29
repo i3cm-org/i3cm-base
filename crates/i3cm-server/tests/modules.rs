@@ -110,6 +110,11 @@ impl Env {
 
     async fn with_catalog(model: &Path, url: &str) -> Env {
         let (_, dir) = example();
+        Env::with_dir(model, url, dir).await
+    }
+
+    /// Like `with_catalog`, with module code (and workers) from `dir`.
+    async fn with_dir(model: &Path, url: &str, dir: &Path) -> Env {
         let data = std::env::temp_dir().join(format!("i3cm-mod-data-{}", uuid::Uuid::new_v4()));
         let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
         let rt = i3cm_server::runtime(&store, dir).unwrap();
@@ -1133,7 +1138,11 @@ fn control_panel_counts_queues_switches_and_rotates() {
         let e = Env::new().await;
         e.activate().await;
         for i in 0..3 {
-            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": format!("q{i}"), "status": "open"}}}]})).await;
+            let mut n = json!({"title": format!("q{i}"), "status": "open"});
+            if i == 0 {
+                n["due"] = json!("2020-01-01T00:00:00Z");
+            }
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": n}}]})).await;
             assert_eq!(code, 200, "{v}");
         }
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "fertig", "status": "done"}}}]})).await;
@@ -1146,13 +1155,13 @@ fn control_panel_counts_queues_switches_and_rotates() {
             {"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open", "example:nope"], "worker": "mdplain", "pollSeconds": 600}},
             {"op": "text", "id": did, "textType": "base:settings", "content": "{\"imap\": {\"host\": \"x\", \"Pass-Word\": \"geheim\"}}"}]})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("droneconfig.secret")), "{v}");
-        assert_eq!(v["params"]["key"], "Pass-Word", "{v}");
+        assert_eq!(v["params"]["key"], "imap.Pass-Word", "{v}");
         let (code, v) = e.post("/v1/orders", json!({"ops": [
             {"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open", "example:nope"], "worker": "mdplain", "pollSeconds": 600}},
             {"op": "text", "id": did, "textType": "base:settings", "content": "[1]"}]})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("droneconfig.bad_settings")), "{v}");
         let (code, v) = e.post("/v1/orders", json!({"ops": [
-            {"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open", "example:nope"], "worker": "mdplain", "pollSeconds": 600}},
+            {"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open", "example:nope", "example:late"], "worker": "mdplain", "pollSeconds": 600}},
             {"op": "text", "id": did, "textType": "base:settings", "content": "{\"batch\": 10}"}]})).await;
         assert_eq!(code, 200, "{v}");
         // detail: queue per filter, unknown filter reported, idle before the first contact
@@ -1161,12 +1170,21 @@ fn control_panel_counts_queues_switches_and_rotates() {
         assert_eq!(me["queue"][0]["filter"], "example:open", "{me}");
         assert_eq!(me["queue"][0]["open"].as_i64(), Some(3), "only open notes count: {me}");
         assert_eq!(me["queue"][1]["errorId"], "filter.unknown", "{me}");
+        // a filter with time works for polling drones, so it is counted too
+        assert_eq!(me["queue"][2]["open"].as_i64(), Some(1), "late notes are counted: {me}");
         assert_eq!((me["state"].as_str(), me["idleAfterSeconds"].as_i64()), (Some("idle"), Some(1800)), "{me}");
         assert_eq!(me["config"]["settings"]["batch"], 10, "{me}");
         assert_eq!(me["profiles"], json!(["example:writer"]), "{me}");
         let dget = |tok: &str, path: &str| e.http.get(format!("{}{path}", e.base)).bearer_auth(tok.to_string()).send();
         let r = dget(&old, "/v1/me").await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
+        // a drone reads its own configuration; others than drones are told so
+        let r = dget(&old, "/v1/drones/me").await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let own: Value = r.json().await.unwrap();
+        assert_eq!((own["id"].as_str(), own["config"]["worker"].as_str()), (Some(did.as_str()), Some("mdplain")), "{own}");
+        let (code, v) = e.get("/v1/drones/me").await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("drone.not_a_drone")), "{v}");
         // a failed request shows up with its hint in the asked language
         let r = e.http.post(format!("{}/v1/locks", e.base)).bearer_auth(&old).json(&json!({"filter": "@example:nope"})).send().await.unwrap();
         assert!(r.status().is_client_error());
@@ -1213,8 +1231,10 @@ fn control_panel_counts_queues_switches_and_rotates() {
         let (_, me) = e.get(&format!("/v1/drones/{did}")).await;
         assert_eq!(me["state"], "deactivated", "{me}");
         assert_eq!(dget(&new, "/v1/me").await.unwrap().status().as_u16(), 401);
-        let (code, _) = e.post(&format!("/v1/drones/{did}/activate"), json!({})).await;
+        let (code, v) = e.post(&format!("/v1/drones/{did}/activate"), json!({})).await;
         assert_eq!(code, 200);
+        assert_eq!(v["deactivated"], false, "{v}");
+        assert!(v["state"] == "idle" || v["state"] == "active", "the real state: {v}");
         assert_eq!(dget(&new, "/v1/me").await.unwrap().status().as_u16(), 200);
     });
 }
@@ -2667,5 +2687,144 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
         assert_eq!(count(&e.notes().await), base, "an autosave runs no hook");
         assert_eq!(call("PUT", b"saved", false).await.unwrap().status().as_u16(), 200);
         assert_eq!(count(&e.notes().await), base + 1, "a save runs the content hook once");
+    });
+}
+
+/// The example worker `mdplain` built as a component, packed signed and unsigned; returns
+/// (work dir, public key, signed package, unsigned package).
+fn worker_packages() -> &'static (PathBuf, String, PathBuf, PathBuf) {
+    static W: OnceLock<(PathBuf, String, PathBuf, PathBuf)> = OnceLock::new();
+    W.get_or_init(|| {
+        let root = root();
+        let wdir = root.join("examples/worker-mdplain");
+        let st = Command::new("cargo").args(["build", "--release", "--target", "wasm32-wasip2", "--manifest-path"]).arg(wdir.join("Cargo.toml")).status().expect("cargo");
+        assert!(st.success(), "building the example worker failed");
+        let wasm = wdir.join("target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm");
+        let work = std::env::temp_dir().join(format!("i3cm-worker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let pack = root.join("tools/typecat/pack.mjs");
+        let out = Command::new("node").arg(&pack).arg("keygen").arg(&work).output().unwrap();
+        assert!(out.status.success());
+        let key = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        let run = |dir: &Path, out: &Path, signed: bool| {
+            let mut c = Command::new("node");
+            c.arg(&pack).arg("worker").arg(dir).arg("--wasm").arg(&wasm).arg("--out").arg(out).env_remove("I3CM_SIGNING_KEY");
+            if signed {
+                c.arg("--key").arg(work.join("signing.pem"));
+            }
+            let o = c.output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        run(&wdir, &work.join("signed"), true);
+        run(&wdir, &work.join("unsigned"), false);
+        (work.clone(), key, work.join("signed/mdplain-0.1.0.tar.gz"), work.join("unsigned/mdplain-0.1.0.tar.gz"))
+    })
+}
+
+#[path = "../../../examples/worker-mdplain/src/plain.rs"]
+mod plain;
+
+/// Workers (0.11.b): installed only signed (unsigned only on development instances), previewed
+/// in the kernel without tools on inputs the caller may read, never on checksums; a worker that
+/// runs tools is refused in the preview; drones fetch the package with its signature.
+#[test]
+fn workers_install_signed_and_preview_without_tools() {
+    use i3cm_server::install::{install_worker, Trust};
+    rt().block_on(async {
+        let (work, key, signed, unsigned) = worker_packages().clone();
+        // a fresh modules directory: the example module plus workers
+        let (cat, ex) = example().clone();
+        let mods = work.join(format!("modules-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&mods).unwrap();
+        for f in std::fs::read_dir(&ex).unwrap().flatten() {
+            if f.path().is_file() {
+                std::fs::copy(f.path(), mods.join(f.file_name())).unwrap();
+            }
+        }
+        // unsigned or signed by another key: refused; unsigned on a development instance: taken
+        let e1 = install_worker(&mods, &unsigned, &Trust::keys(std::slice::from_ref(&key))).unwrap_err();
+        assert!(format!("{e1:#}").contains("no signature"), "{e1:#}");
+        let e2 = install_worker(&mods, &signed, &Trust::keys(&["00".repeat(32)])).unwrap_err();
+        assert!(format!("{e2:#}").contains("signature"), "{e2:#}");
+        assert!(!mods.join("workers/mdplain").exists(), "nothing installed after a refusal");
+        let r = install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
+        assert!(r.signed && r.tools.is_empty(), "{r:?}");
+        // a worker that runs tools (same component, manifest says so), unsigned on development
+        let tooldir = work.join(format!("ocr-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tooldir).unwrap();
+        std::fs::write(tooldir.join("worker.json"), r#"{"name": "ocr-probe", "version": "0.1.0", "world": "i3cm:worker@0.1.0", "tools": ["ocrmypdf"]}"#).unwrap();
+        let o = Command::new("node")
+            .arg(root().join("tools/typecat/pack.mjs"))
+            .arg("worker")
+            .arg(&tooldir)
+            .arg("--wasm")
+            .arg(root().join("examples/worker-mdplain/target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm"))
+            .arg("--out")
+            .arg(&tooldir)
+            .env_remove("I3CM_SIGNING_KEY")
+            .output()
+            .unwrap();
+        assert!(o.status.success());
+        let dev = Trust { keys: vec![key.clone()], allow_unsigned: true };
+        let r2 = install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &dev).unwrap();
+        assert!(!r2.signed && !r2.warnings.is_empty(), "{r2:?}");
+
+        let e = Env::with_dir(&cat, &db_url(), &mods).await;
+        e.activate().await;
+        // the control panel lists both with their signature
+        let (code, w) = e.get("/v1/workers").await;
+        assert_eq!(code, 200, "{w}");
+        let find = |n: &str| w.as_array().unwrap().iter().find(|x| x["name"] == n).cloned().unwrap_or_default();
+        assert_eq!((find("mdplain")["installed"].as_bool(), find("mdplain")["signature"]["signed"].as_bool()), (Some(true), Some(true)), "{w}");
+        assert_eq!((find("ocr-probe")["signature"]["signed"].as_bool(), find("ocr-probe")["previewable"].as_bool()), (Some(false), Some(false)), "{w}");
+
+        // preview on an object's content: the same as the library
+        let md = "# Title\n\n![figure](img/a.png)\n\n<!-- image -->\n\nSee [the docs](https://x.y/z) now. Sehr geehrte Damen und Herren, wir bestaetigen den Eingang.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        use base64::Engine as _;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "src"}}},
+            {"op": "content", "id": "d", "mediaType": "text/markdown", "filename": "a.md", "base64": base64::engine::general_purpose::STANDARD.encode(md)}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let doc = v["created"]["d"].as_str().unwrap().to_string();
+        let (code, p) = e.post("/v1/workers/mdplain/preview", json!({"task": {"pages": 1}, "inputs": [{"name": "md", "object": doc}]})).await;
+        assert_eq!(code, 200, "{p}");
+        let expected = plain::to_mdplain(md);
+        let verdict = plain::verdict(&expected, 1, &plain::Thresholds::default());
+        assert_eq!(p["texts"]["mdplain"].as_str(), Some(expected.as_str()), "{p}");
+        assert_eq!(p["metrics"]["chars"].as_u64(), Some(verdict.chars as u64), "{p}");
+        assert_eq!(p["metrics"]["tables"].as_u64(), Some(verdict.tables as u64), "{p}");
+        assert_eq!(p["verdict"].as_str(), Some(format!("{:?}", verdict.grade).to_lowercase().as_str()), "{p}");
+        assert!(p["log"].as_str().unwrap().contains("mdplain:"), "{p}");
+        // the worker's own refusal comes back as such
+        let (code, p) = e.post("/v1/workers/mdplain/preview", json!({"task": {}, "inputs": []})).await;
+        assert_eq!((code, p["error_id"].as_str(), p["params"]["workerErrorId"].as_str()), (422, Some("worker.failed"), Some("worker.bad_input")), "{p}");
+        // never raw checksums or bytes
+        let (code, p) = e.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "md", "sha256": "ab".repeat(32)}]})).await;
+        assert_eq!((code, p["error_id"].as_str()), (400, Some("worker.bad_input")), "{p}");
+        // an object the caller cannot read: another tenant's administrator
+        let other = Env::with_dir(&cat, &db_url(), &mods).await;
+        let (code, p) = other.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "md", "object": doc}]})).await;
+        assert_eq!(code, 404, "{p}");
+        assert!(p["error_id"] == "object.not_found" || p["error_id"] == "rights.denied", "{p}");
+        // a worker that runs tools has no preview
+        let (code, p) = e.post("/v1/workers/ocr-probe/preview", json!({"inputs": [{"name": "md", "object": doc}]})).await;
+        assert_eq!((code, p["error_id"].as_str()), (400, Some("worker.needs_tools")), "{p}");
+        let (code, p) = e.post("/v1/workers/nope/preview", json!({"inputs": []})).await;
+        assert_eq!((code, p["error_id"].as_str()), (404, Some("worker.unknown")), "{p}");
+
+        // a drone fetches the package with its signature; it may not preview
+        let (code, d) = e.post("/v1/drones", json!({"name": "worker-1", "profiles": []})).await;
+        assert_eq!(code, 200, "{d}");
+        let tok = d["token"]["token"].as_str().unwrap().to_string();
+        let r = e.http.get(format!("{}/v1/workers/mdplain/package", e.base)).bearer_auth(&tok).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let sig = r.headers().get("I3cm-Signature").and_then(|v| v.to_str().ok()).map(str::to_string);
+        assert_eq!(r.headers().get("I3cm-Worker-Version").and_then(|v| v.to_str().ok()), Some("0.1.0"));
+        let body = r.bytes().await.unwrap();
+        assert_eq!(body.as_ref(), std::fs::read(&signed).unwrap().as_slice());
+        assert_eq!(sig.as_deref(), Some(std::fs::read_to_string(format!("{}.sig", signed.display())).unwrap().trim()));
+        let r = e.http.post(format!("{}/v1/workers/mdplain/preview", e.base)).bearer_auth(&tok).json(&json!({"inputs": []})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404);
     });
 }

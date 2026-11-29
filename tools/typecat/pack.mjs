@@ -10,6 +10,10 @@
 //   <out>/<name>-<version>.json     registry entry: name, version, requires, sha256, file
 //
 // `keygen <dir>` writes signing.pem (private, keep secret) and signing.pub (hex public key).
+//
+// Workers: pack worker <workerDir> --wasm <component.wasm> --out <dir> [--key <PEM>]
+//   <out>/<name>-<version>.tar.gz   worker.json (from <workerDir>), worker.wasm, SHA256SUMS
+//   <out>/<name>-<version>.tar.gz.sig   as for modules
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -102,6 +106,33 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
   return entry;
 }
 
+function writePackage(out, file, entries, keyPem) {
+  entries.push(["SHA256SUMS", Buffer.from(entries.map(([n, d]) => `${sha256(d)}  ${n}\n`).join(""))]);
+  const pkg = zlib.gzipSync(tar(entries), { level: 9 });
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(path.join(out, file), pkg);
+  const digest = sha256(pkg);
+  if (keyPem) {
+    const sig = crypto.sign(null, Buffer.from(digest, "hex"), crypto.createPrivateKey(keyPem));
+    fs.writeFileSync(path.join(out, `${file}.sig`), sig.toString("hex") + "\n");
+  }
+  return digest;
+}
+
+/** Pack a worker: its manifest (worker.json) and component. */
+export function packWorker({ dir, wasm, out, keyPem }) {
+  const manifestBytes = fs.readFileSync(path.join(dir, "worker.json"));
+  const m = JSON.parse(manifestBytes.toString("utf8"));
+  for (const k of ["name", "version", "world"]) if (typeof m[k] !== "string" || !m[k]) throw new Error(`pack worker: worker.json needs "${k}"`);
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(m.name)) throw new Error(`pack worker: name ${m.name}: lower-case letters, digits, hyphens`);
+  const extra = Object.keys(m).filter((k) => !["name", "version", "world", "description", "tools"].includes(k));
+  if (extra.length) throw new Error(`pack worker: unknown fields in worker.json: ${extra.join(", ")}`);
+  if (!wasm) throw new Error("pack worker: --wasm <component.wasm> is required");
+  const file = `${m.name}-${m.version}.tar.gz`;
+  const digest = writePackage(out, file, [["worker.json", manifestBytes], ["worker.wasm", fs.readFileSync(wasm)]], keyPem);
+  return { worker: m.name, version: m.version, world: m.world, tools: m.tools ?? [], sha256: digest, file };
+}
+
 export function keygen(dir) {
   const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
   fs.mkdirSync(dir, { recursive: true });
@@ -115,6 +146,15 @@ if (process.argv[1]?.endsWith("pack.mjs")) {
   const a = process.argv.slice(2);
   if (a[0] === "keygen") {
     console.log(keygen(a[1] ?? "."));
+  } else if (a[0] === "worker") {
+    const opt = (k) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : undefined; };
+    const known = new Set(["--wasm", "--out", "--key"]);
+    for (let i = 2; i < a.length; i += 2) if (!known.has(a[i])) { console.error(`pack worker: unknown option ${a[i]}`); process.exit(2); }
+    const keyFile = opt("--key");
+    const keyPem = keyFile ? fs.readFileSync(keyFile, "utf8") : process.env.I3CM_SIGNING_KEY;
+    try {
+      console.log(JSON.stringify(packWorker({ dir: a[1], wasm: opt("--wasm"), out: opt("--out") ?? ".", keyPem })));
+    } catch (e) { console.error(String(e.message ?? e)); process.exit(1); }
   } else {
     const opt = (k) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : undefined; };
     const modules = a.flatMap((x, i) => (x === "--module" ? [a[i + 1]] : []));

@@ -84,6 +84,17 @@ server:
 docker compose -f deploy/compose.yaml run --rm server i3cm-server module install <package>
 ```
 
+Workers (components drones run, `docs/developer/workers.md`) are installed like modules, into
+`<modules dir>/workers/`, and are in force after the next start:
+
+```sh
+docker compose -f deploy/compose.yaml run --rm server i3cm-server worker install <name>-<version>.tar.gz
+```
+
+The signature (`<package>.sig`) is checked against the same trusted keys as for modules; an unsigned
+package is accepted only on a development instance (`I3CM_ALLOW_DEVELOPMENT`). A worker that does
+not load is listed with its reason in `GET /v1/workers` (`loadError`); the server starts anyway.
+
 Upgrading from a version that kept contents in the database (before the file store): add the `data`
 volume, start the new version (it reads old contents from the database), then move them once with
 `docker compose -f deploy/compose.yaml exec server i3cm-server migrate-blobs` (prints `{"moved": n}`;

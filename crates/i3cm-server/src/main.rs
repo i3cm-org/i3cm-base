@@ -119,6 +119,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ModuleCmd,
     },
+    /// Workers: install a signed worker package (operator)
+    Worker {
+        #[command(subcommand)]
+        cmd: WorkerCmd,
+    },
     /// Health check for containers: exit 0 when the local server answers `GET /health`
     Health {
         #[arg(long, env = "I3CM_LISTEN", default_value = "0.0.0.0:8480")]
@@ -154,6 +159,19 @@ enum ModuleCmd {
         registry: Option<String>,
         /// Further trusted ed25519 public keys (hex), comma-separated; added to the built-in key of
         /// i3cm-org, I3CM_TRUSTED_KEYS and I3CM_TRUSTED_KEYS_FILE
+        #[arg(long, value_delimiter = ',')]
+        trusted: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkerCmd {
+    /// Verify and install `<name>-<version>.tar.gz` (signature in `<file>.sig`) into
+    /// `--modules-dir/workers`; in force after the next start
+    Install {
+        /// Package file
+        package: PathBuf,
+        /// Further trusted ed25519 public keys (hex), comma-separated
         #[arg(long, value_delimiter = ',')]
         trusted: Vec<String>,
     },
@@ -360,6 +378,12 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
+        }
+        Cmd::Worker { cmd: WorkerCmd::Install { package, trusted } } => {
+            let dir = cli.modules_dir.clone().ok_or_else(|| anyhow::anyhow!("--modules-dir or I3CM_MODULES_DIR required"))?;
+            let trust = i3cm_server::install::Trust::from_env(&trusted)?;
+            let r = i3cm_server::install::install_worker(&dir, &package, &trust)?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::Module { cmd: ModuleCmd::Install { package, registry, trusted } } => {
             let dir = cli.modules_dir.clone().ok_or_else(|| anyhow::anyhow!("--modules-dir or I3CM_MODULES_DIR required"))?;

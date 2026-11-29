@@ -1,0 +1,453 @@
+//! Workers: WebAssembly components of the world `i3cm:worker` (`wit/worker/worker.wit`).
+//!
+//! A worker turns inputs into outputs (texts, files, a verdict). Drones run workers with tools
+//! through a runner; the kernel runs them only as a preview, without tools, on inputs the caller
+//! may read. Installed workers live in `<modules dir>/workers/<name>/`: `worker.json` (the
+//! manifest), `worker.wasm`, `installed.json` (what the installer checked: signature, key,
+//! checksum) and the package as it was installed (`package.tar.gz`, `package.tar.gz.sig`), which
+//! drones fetch to verify and run themselves.
+
+use i3cm_core::{BaseError, Result as IResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use wasmtime::component::{Component, Linker, ResourceTable};
+use wasmtime::{Config, Engine, StoreLimits, StoreLimitsBuilder};
+use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+
+mod wit {
+    wasmtime::component::bindgen!({
+        path: "../../wit/worker",
+        world: "worker",
+        imports: { default: async | trappable },
+        exports: { default: async },
+    });
+}
+
+use wit::i3cm::worker::types::{Error as WError, InputRef, ToolFile, ToolResult, Verdict};
+
+/// The world version workers are built against (major and minor must match).
+pub const WORLD: &str = "i3cm:worker@0.1.0";
+/// Inputs of one preview.
+pub const MAX_INPUTS: usize = 16;
+/// Bytes of all inputs of one preview.
+pub const MAX_INPUT_BYTES: usize = 64 << 20;
+/// Bytes of all outputs (texts and files) of one preview.
+pub const MAX_OUTPUT_BYTES: usize = 64 << 20;
+/// Output files of one preview.
+pub const MAX_OUTPUT_FILES: usize = 32;
+/// Bytes of the log of one preview.
+pub const MAX_LOG_BYTES: usize = 1 << 20;
+/// Bytes one `read-input` call returns at most.
+pub const MAX_READ_BYTES: u32 = 4 << 20;
+/// Bytes of a worker package.
+pub const MAX_PACKAGE_BYTES: usize = 32 << 20;
+/// Memory of a worker instance.
+pub const MAX_MEMORY_BYTES: usize = 256 << 20;
+/// Wall time of one preview (the limit of module code).
+pub const PREVIEW_TIMEOUT: Duration = crate::ORDER_TIMEOUT;
+const TICK_MS: u64 = 10;
+
+/// The manifest of a worker (`worker.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Manifest {
+    pub name: String,
+    pub version: String,
+    /// The world the component is built against, e.g. `i3cm:worker@0.1.0`.
+    pub world: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Logical names of the tools it runs (`run-tool`); empty: no tools, previewable.
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
+impl Manifest {
+    /// Parse and check a manifest: name, version, world.
+    pub fn parse(bytes: &[u8]) -> IResult<Manifest> {
+        let m: Manifest = serde_json::from_slice(bytes).map_err(|e| {
+            BaseError::invalid("worker.bad_manifest", "worker.json is not a valid manifest").with("reason", e.to_string()).hint("give name, version, world and tools, see docs/developer/workers.md")
+        })?;
+        let name_ok = !m.name.is_empty() && m.name.len() <= 64 && m.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !m.name.starts_with('-');
+        if !name_ok {
+            return Err(BaseError::invalid("worker.bad_manifest", "a worker name has lower-case letters, digits and hyphens").with("name", m.name.clone()));
+        }
+        if m.version.is_empty() || m.version.len() > 64 || !m.version.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c)) {
+            return Err(BaseError::invalid("worker.bad_manifest", "the version of a worker is like 1.2.3").with("version", m.version.clone()));
+        }
+        if !same_minor(&m.world, WORLD) {
+            return Err(BaseError::invalid("worker.bad_world", "the worker is built against another world").with("world", m.world.clone()).with("expected", WORLD).hint("build the worker against wit/worker/worker.wit of this kernel"));
+        }
+        for t in &m.tools {
+            if t.is_empty() || t.len() > 64 || !t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+                return Err(BaseError::invalid("worker.bad_manifest", "a tool is named with letters, digits, `-`, `_` and `.`").with("tool", t.clone()));
+            }
+        }
+        Ok(m)
+    }
+}
+
+/// `pkg:name@major.minor.patch`: same package, same major and minor.
+fn same_minor(a: &str, b: &str) -> bool {
+    let split = |s: &str| s.split_once('@').map(|(p, v)| (p.to_string(), v.split('.').take(2).collect::<Vec<_>>().join(".")));
+    matches!((split(a), split(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// What the installer checked, kept next to the worker (`installed.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallRecord {
+    /// Signed by a trusted key (false: accepted unsigned on a development instance).
+    pub signed: bool,
+    /// The trusted key that signed it (hex).
+    pub key: Option<String>,
+    /// SHA-256 of the package.
+    pub sha256: String,
+    pub installed_at: String,
+}
+
+/// One input of a preview: name, media type, the bytes.
+pub struct Input {
+    pub name: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
+struct Loaded {
+    manifest: Manifest,
+    record: InstallRecord,
+    pre: wit::WorkerPre<State>,
+    dir: PathBuf,
+}
+
+/// The installed workers of an instance.
+pub struct Workers {
+    engine: Engine,
+    ticks: Arc<AtomicU64>,
+    loaded: BTreeMap<String, Loaded>,
+    /// Workers that could not be loaded, with the reason.
+    broken: BTreeMap<String, String>,
+}
+
+struct State {
+    table: ResourceTable,
+    wasi: WasiCtx,
+    limits: StoreLimits,
+    inputs: Vec<Input>,
+    outputs: Vec<(String, String, Vec<u8>)>,
+    out_bytes: usize,
+    log: String,
+    log_cut: bool,
+    /// The worker asked for a tool (not offered in the preview).
+    wanted_tool: Option<String>,
+    too_large: Option<&'static str>,
+}
+
+impl WasiView for State {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+    }
+}
+
+fn werr(id: &str, d: &str, hint: Option<&str>) -> WError {
+    WError { error_id: id.into(), description: d.into(), hint: hint.map(str::to_string) }
+}
+
+impl wit::i3cm::worker::types::Host for State {}
+
+impl wit::i3cm::worker::host::Host for State {
+    async fn read_input(&mut self, name: String, offset: u64, len: u32) -> wasmtime::Result<Result<Vec<u8>, WError>> {
+        let Some(i) = self.inputs.iter().find(|i| i.name == name) else {
+            return Ok(Err(werr("worker.unknown_input", "no input of that name", Some("read the inputs named in `inputs`"))));
+        };
+        let start = (offset.min(i.bytes.len() as u64)) as usize;
+        let end = start.saturating_add(len.min(MAX_READ_BYTES) as usize).min(i.bytes.len());
+        Ok(Ok(i.bytes[start..end].to_vec()))
+    }
+
+    async fn write_output(&mut self, name: String, media_type: String, bytes: Vec<u8>) -> wasmtime::Result<Result<(), WError>> {
+        if name.is_empty() || name.len() > 200 || name.contains('/') || name.contains('\\') {
+            return Ok(Err(werr("worker.bad_output", "an output name is a plain file name", None)));
+        }
+        let replaced = self.outputs.iter().position(|(n, _, _)| *n == name);
+        let count = self.outputs.len() + usize::from(replaced.is_none());
+        let bytes_after = self.out_bytes + bytes.len() - replaced.map(|i| self.outputs[i].2.len()).unwrap_or(0);
+        if count > MAX_OUTPUT_FILES || bytes_after > MAX_OUTPUT_BYTES {
+            self.too_large = Some("output");
+            return Ok(Err(werr("worker.too_large", "the outputs exceed the limits of the preview", None)));
+        }
+        self.out_bytes = bytes_after;
+        match replaced {
+            Some(i) => self.outputs[i] = (name, media_type, bytes),
+            None => self.outputs.push((name, media_type, bytes)),
+        }
+        Ok(Ok(()))
+    }
+
+    async fn log(&mut self, line: String) -> wasmtime::Result<()> {
+        if self.log.len() + line.len() + 1 > MAX_LOG_BYTES {
+            self.log_cut = true;
+            return Ok(());
+        }
+        self.log.push_str(&line);
+        self.log.push('\n');
+        Ok(())
+    }
+
+    async fn run_tool(&mut self, tool: String, _cmd: String, _args: Vec<String>, _env: Vec<(String, String)>, _files: Vec<ToolFile>, _timeout_s: u32) -> wasmtime::Result<Result<ToolResult, WError>> {
+        self.wanted_tool = Some(tool);
+        Ok(Err(werr("worker.needs_tools", "the preview offers no tools", Some("run this worker in a drone with a runner for the tool"))))
+    }
+
+    async fn fetch_tool_file(&mut self, tool: String, _path: String) -> wasmtime::Result<Result<Vec<u8>, WError>> {
+        self.wanted_tool = Some(tool);
+        Ok(Err(werr("worker.needs_tools", "the preview offers no tools", Some("run this worker in a drone with a runner for the tool"))))
+    }
+}
+
+fn engine() -> IResult<Engine> {
+    let mut cfg = Config::new();
+    cfg.epoch_interruption(true);
+    Engine::new(&cfg).map_err(|e| BaseError::internal(format!("wasm engine: {e}")))
+}
+
+fn linker(engine: &Engine) -> IResult<Linker<State>> {
+    let mut l: Linker<State> = Linker::new(engine);
+    wasmtime_wasi::p2::add_to_linker_async(&mut l).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
+    wit::Worker::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut l, |s| s).map_err(|e| BaseError::internal(format!("linker: {e}")))?;
+    Ok(l)
+}
+
+/// Check that `wasm` is a component of the worker world this kernel offers.
+pub fn check_component(wasm: &[u8]) -> IResult<()> {
+    let engine = engine()?;
+    let comp = Component::new(&engine, wasm).map_err(|e| BaseError::invalid("worker.bad_component", "worker.wasm is not a WebAssembly component").with("reason", format!("{e:#}")))?;
+    linker(&engine)?
+        .instantiate_pre(&comp)
+        .and_then(wit::WorkerPre::new)
+        .map_err(|e| BaseError::invalid("worker.bad_component", "the component does not fit the worker world of this kernel").with("reason", format!("{e:#}")).hint("build against wit/worker/worker.wit"))?;
+    Ok(())
+}
+
+impl Workers {
+    /// No workers.
+    pub fn none() -> Workers {
+        Workers { engine: engine().expect("wasm engine"), ticks: Arc::new(AtomicU64::new(0)), loaded: BTreeMap::new(), broken: BTreeMap::new() }
+    }
+
+    /// Load the workers installed in `dir` (`<modules dir>/workers`). A worker that does not
+    /// load is listed with its reason; the others still run.
+    pub fn load(dir: &Path) -> IResult<Workers> {
+        let engine = engine()?;
+        let linker = linker(&engine)?;
+        let mut loaded = BTreeMap::new();
+        let mut broken = BTreeMap::new();
+        let mut names: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+        names.sort();
+        for d in names {
+            let Some(name) = d.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+            if name.starts_with('.') {
+                continue;
+            }
+            let one = || -> std::result::Result<Loaded, String> {
+                let manifest = Manifest::parse(&std::fs::read(d.join("worker.json")).map_err(|e| format!("worker.json: {e}"))?).map_err(|e| e.description.to_string())?;
+                if manifest.name != name {
+                    return Err(format!("worker.json names {}", manifest.name));
+                }
+                let record: InstallRecord = serde_json::from_slice(&std::fs::read(d.join("installed.json")).map_err(|e| format!("installed.json: {e}"))?).map_err(|e| format!("installed.json: {e}"))?;
+                let wasm = std::fs::read(d.join("worker.wasm")).map_err(|e| format!("worker.wasm: {e}"))?;
+                let comp = Component::new(&engine, &wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
+                let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
+                Ok(Loaded { manifest, record, pre, dir: d.clone() })
+            };
+            match one() {
+                Ok(l) => {
+                    loaded.insert(name, l);
+                }
+                Err(why) => {
+                    tracing::warn!(worker = %name, "worker not loaded: {why}");
+                    broken.insert(name, why);
+                }
+            }
+        }
+        let ticks = Arc::new(AtomicU64::new(0));
+        if !loaded.is_empty() {
+            let engine = engine.clone();
+            let ticks = ticks.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(TICK_MS));
+                ticks.fetch_add(1, Ordering::SeqCst);
+                engine.increment_epoch();
+            });
+        }
+        Ok(Workers { engine, ticks, loaded, broken })
+    }
+
+    /// The installed workers: name, version, description, tools, signature, and the ones that
+    /// did not load with their reason.
+    pub fn list(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = self
+            .loaded
+            .iter()
+            .map(|(n, l)| {
+                json!({
+                    "name": n, "version": l.manifest.version, "description": l.manifest.description, "tools": l.manifest.tools,
+                    "previewable": l.manifest.tools.is_empty(),
+                    "signature": if l.record.signed { json!({"signed": true, "key": l.record.key}) } else { json!({"signed": false}) },
+                    "sha256": l.record.sha256, "installedAt": l.record.installed_at, "loadError": null,
+                })
+            })
+            .collect();
+        out.extend(self.broken.iter().map(|(n, why)| json!({"name": n, "version": null, "tools": [], "previewable": false, "signature": null, "loadError": why})));
+        out
+    }
+
+    /// The installed package of a worker and its signature (hex), for drones to verify and run.
+    pub fn package(&self, name: &str) -> IResult<(Vec<u8>, Option<String>, String)> {
+        let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
+        let pkg = std::fs::read(l.dir.join("package.tar.gz")).map_err(|e| BaseError::internal(format!("worker package: {e}")).with("worker", name.to_string()))?;
+        let sig = std::fs::read_to_string(l.dir.join("package.tar.gz.sig")).ok().map(|s| s.trim().to_string());
+        Ok((pkg, sig, l.manifest.version.clone()))
+    }
+
+    /// Run a worker on the inputs, without tools; nothing is stored.
+    pub async fn preview(&self, name: &str, task: &str, inputs: Vec<Input>) -> IResult<Value> {
+        let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
+        if !l.manifest.tools.is_empty() {
+            return Err(needs_tools(name, &l.manifest.tools.join(", ")));
+        }
+        check_inputs(&inputs)?;
+        let refs: Vec<InputRef> = inputs.iter().map(|i| InputRef { name: i.name.clone(), media_type: i.media_type.clone(), size: i.bytes.len() as u64 }).collect();
+        let state = State {
+            table: ResourceTable::new(),
+            wasi: WasiCtx::builder().build(),
+            limits: StoreLimitsBuilder::new().memory_size(MAX_MEMORY_BYTES).instances(16).build(),
+            inputs,
+            outputs: vec![],
+            out_bytes: 0,
+            log: String::new(),
+            log_cut: false,
+            wanted_tool: None,
+            too_large: None,
+        };
+        let mut store = wasmtime::Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
+        store.set_epoch_deadline((PREVIEW_TIMEOUT.as_millis() as u64 / TICK_MS).max(1));
+        store.epoch_deadline_trap();
+        let started = Instant::now();
+        let _ = self.ticks.load(Ordering::SeqCst);
+        let res = async {
+            let inst = l.pre.instantiate_async(&mut store).await?;
+            inst.call_run(&mut store, task, &refs).await
+        }
+        .await;
+        let ms = started.elapsed().as_millis() as u64;
+        let st = store.into_data();
+        if let Some(t) = &st.wanted_tool {
+            return Err(needs_tools(name, t));
+        }
+        if let Some(what) = st.too_large {
+            return Err(BaseError::invalid("worker.too_large", "the outputs exceed the limits of the preview").with("what", what).with("maxBytes", MAX_OUTPUT_BYTES).with("maxFiles", MAX_OUTPUT_FILES));
+        }
+        let out = match res {
+            Err(trap) => {
+                let timed_out = trap.downcast_ref::<wasmtime::Trap>().is_some_and(|t| *t == wasmtime::Trap::Interrupt) || ms >= PREVIEW_TIMEOUT.as_millis() as u64;
+                if timed_out {
+                    return Err(BaseError::invalid("worker.timeout", "the worker ran out of time").with("seconds", PREVIEW_TIMEOUT.as_secs()).hint("preview smaller inputs; long runs belong in a drone"));
+                }
+                return Err(BaseError::invalid("worker.trap", "the worker failed").with("worker", name.to_string()).with("detail", format!("{trap:#}")).hint("look at the worker's log and its build; memory is limited to 256 MiB"));
+            }
+            Ok(Err(e)) => {
+                let mut err = BaseError::new(i3cm_core::ErrorKind::Unprocessable, "worker.failed", "the worker refused the task").with("worker", name.to_string()).with("workerErrorId", e.error_id).with("workerDescription", e.description);
+                if let Some(h) = e.hint {
+                    err = err.with("workerHint", h);
+                }
+                return Err(err.with("log", st.log));
+            }
+            Ok(Ok(o)) => o,
+        };
+        let text_bytes: usize = out.texts.iter().map(|(_, t)| t.len()).sum();
+        if text_bytes + st.out_bytes > MAX_OUTPUT_BYTES {
+            return Err(BaseError::invalid("worker.too_large", "the outputs exceed the limits of the preview").with("what", "texts").with("maxBytes", MAX_OUTPUT_BYTES));
+        }
+        use base64::Engine as _;
+        let texts: Map<String, Value> = out.texts.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+        let metrics: Map<String, Value> = out.metrics.into_iter().map(|(k, v)| (k, json!(v))).collect();
+        let blobs: Vec<Value> = st
+            .outputs
+            .iter()
+            .map(|(n, m, b)| {
+                json!({"name": n, "mediaType": m, "size": b.len(), "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b)), "base64": base64::engine::general_purpose::STANDARD.encode(b), "declared": out.blobs.contains(n)})
+            })
+            .collect();
+        Ok(json!({
+            "worker": name, "version": l.manifest.version,
+            "verdict": verdict_name(out.verdict), "texts": texts, "blobs": blobs, "metrics": metrics, "note": out.note, "toolVersion": out.tool_version,
+            "log": st.log, "logTruncated": st.log_cut, "durationMs": ms,
+        }))
+    }
+}
+
+fn verdict_name(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Ok => "ok",
+        Verdict::Poor => "poor",
+        Verdict::Empty => "empty",
+        Verdict::Skipped => "skipped",
+        Verdict::Failed => "failed",
+    }
+}
+
+fn unknown(name: &str) -> BaseError {
+    BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.to_string()).hint("list installed workers with GET /v1/workers")
+}
+
+fn needs_tools(name: &str, tools: &str) -> BaseError {
+    BaseError::invalid("worker.needs_tools", "the worker runs tools, the preview offers none").with("worker", name.to_string()).with("tools", tools.to_string()).hint("run the worker in a drone whose runner provides the tool")
+}
+
+/// Count, size and names of the inputs of a preview.
+pub fn check_inputs(inputs: &[Input]) -> IResult<()> {
+    if inputs.len() > MAX_INPUTS {
+        return Err(BaseError::invalid("worker.too_large", "too many inputs").with("what", "inputs").with("max", MAX_INPUTS));
+    }
+    let total: usize = inputs.iter().map(|i| i.bytes.len()).sum();
+    if total > MAX_INPUT_BYTES {
+        return Err(BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for i in inputs {
+        if i.name.is_empty() || i.name.len() > 200 || !seen.insert(i.name.as_str()) {
+            return Err(BaseError::invalid("worker.bad_input", "every input has its own, non-empty name").with("name", i.name.clone()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifests_are_checked() {
+        assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","tools":[]}"#).is_ok());
+        assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.7"}"#).is_ok());
+        assert_eq!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.2.0"}"#).unwrap_err().error_id, "worker.bad_world");
+        assert_eq!(Manifest::parse(br#"{"name":"Md Plain","version":"0.1.0","world":"i3cm:worker@0.1.0"}"#).unwrap_err().error_id, "worker.bad_manifest");
+        assert_eq!(Manifest::parse(br#"{"name":"x","version":"1","world":"i3cm:worker@0.1.0","extra":1}"#).unwrap_err().error_id, "worker.bad_manifest");
+    }
+
+    #[test]
+    fn inputs_are_limited() {
+        let i = |n: &str, len: usize| Input { name: n.into(), media_type: "text/markdown".into(), bytes: vec![b'a'; len] };
+        assert!(check_inputs(&[i("md", 10)]).is_ok());
+        assert_eq!(check_inputs(&[i("md", 1), i("md", 1)]).unwrap_err().error_id, "worker.bad_input");
+        assert_eq!(check_inputs(&(0..17).map(|k| i(&format!("i{k}"), 1)).collect::<Vec<_>>()).unwrap_err().error_id, "worker.too_large");
+        assert_eq!(check_inputs(&[i("a", MAX_INPUT_BYTES), i("b", 1)]).unwrap_err().error_id, "worker.too_large");
+    }
+}

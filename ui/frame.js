@@ -43,7 +43,7 @@ const UI_DE = {
   "New token": "Neues Token", "Switch off this drone? Its token stops working at once.": "Diese Drohne abschalten? Ihr Token wirkt sofort nicht mehr.",
   "Issue a new token? The old one stops working at once.": "Ein neues Token ausstellen? Das alte wirkt sofort nicht mehr.",
   "The new token is shown only now:": "Das neue Token wird nur jetzt angezeigt:", "Used by": "Genutzt von", "installed": "installiert",
-  "not installed": "nicht installiert", "No drones.": "Keine Drohnen.", "No workers.": "Keine Worker.", "more than": "mehr als",
+  "not installed": "nicht installiert", "Settings": "Einstellungen", "Version": "Version", "Signature": "Signatur", "signed": "signiert", "unsigned": "unsigniert", "not loaded": "nicht geladen", "No drones.": "Keine Drohnen.", "No workers.": "Keine Worker.", "more than": "mehr als",
 };
 /** A text of the frame in its language (English is the key). */
 const T = (en) => (uiLang === "de" && UI_DE[en]) || en;
@@ -630,7 +630,7 @@ async function start() {
   tree.replaceChildren(...aspects.map((a) => treeItem(a.name, { node: "", file: false, displayName: a.displayName || a.name, name: a.displayName || a.name }, "")));
   pageButtons();
   // the control panel only for tenant administrators (others get 404 and see no button)
-  $("#drones").hidden = !(await fetch(config.apiBase + "/v1/drones", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false));
+  $("#drones").hidden = !(await fetch(config.apiBase + "/v1/workers", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false));
   show("#app");
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get("p")) showPage(h.get("p"));
@@ -722,8 +722,8 @@ async function showDrones(openId) {
       if (question && !confirm(T(question))) return;
       try {
         const v = await (await api(`/v1/drones/${d.id}/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).json();
-        msg.replaceChildren(v.token ? el("span", {}, T("The new token is shown only now:") + " ", el("code", {}, v.token.token)) : "");
-        render(d.id);
+        msg.replaceChildren(v.token ? el("span", {}, `${d.name}: ${T("The new token is shown only now:")} `, el("code", {}, v.token.token)) : "");
+        await render(d.id);
       } catch (e) { msg.textContent = errText(e); }
     };
     const detail = drones.find((d) => d.id === detailId);
@@ -731,7 +731,7 @@ async function showDrones(openId) {
       el("h2", {}, T("Drones")),
       drones.length ? el("table", { class: "drones" }, el("tr", {}, ...["Name", T("State"), T("Last contact"), T("Locks"), T("Queue"), T("Errors"), ""].map((h) => el("th", {}, h))),
         ...drones.map((d) => el("tr", { "data-drone": d.id },
-          el("td", {}, el("a", { href: "#", onclick: (ev) => { ev.preventDefault(); render(d.id); } }, d.name)),
+          el("td", {}, el("a", { href: "#", onclick: (ev) => { ev.preventDefault(); msg.replaceChildren(); render(d.id); } }, d.name)),
           el("td", { class: `state-${d.state}` }, T(d.state)), el("td", {}, fmtTime(d.lastContact)), el("td", {}, String(d.openLocks)),
           el("td", {}, d.queue.map(queueText).join(", ") || "—"), el("td", {}, String(d.errors.length)),
           el("td", {}, d.deactivated
@@ -743,12 +743,15 @@ async function showDrones(openId) {
         el("h3", {}, detail.name),
         el("p", {}, `${T("Profiles")}: ${detail.profiles.join(", ") || "—"}`),
         el("p", {}, `${T("Configuration")}: ${detail.config ? JSON.stringify({ filters: detail.config.filters, worker: detail.config.worker, concurrency: detail.config.concurrency, pollSeconds: detail.config.pollSeconds }) : "—"}`),
+        detail.config?.settings ? el("p", {}, `${T("Settings")}: ${JSON.stringify(detail.config.settings)}`) : "",
         el("ul", {}, ...detail.queue.map((q) => el("li", {}, queueText(q), q.description ? ` — ${q.description}` : ""))),
         el("h4", {}, T("Errors")),
         el("ul", { class: "drone-errors" }, ...detail.errors.map((e) => el("li", {}, `${fmtTime(e.at)} ${e.errorId}: ${e.description}`, e.hint ? el("div", { class: "hint" }, e.hint) : "")))) : "",
       el("h2", {}, T("Workers")),
-      workers.length ? el("table", {}, el("tr", {}, ...["Name", T("State"), T("Used by")].map((h) => el("th", {}, h))),
-        ...workers.map((w) => el("tr", {}, el("td", {}, w.name), el("td", {}, T(w.installed ? "installed" : "not installed")),
+      workers.length ? el("table", {}, el("tr", {}, ...["Name", T("Version"), T("State"), T("Signature"), T("Used by")].map((h) => el("th", {}, h))),
+        ...workers.map((w) => el("tr", {}, el("td", {}, w.name), el("td", {}, w.version || "—"),
+          el("td", {}, w.loadError ? `${T("not loaded")}: ${w.loadError}` : T(w.installed ? "installed" : "not installed")),
+          el("td", {}, w.signature ? T(w.signature.signed ? "signed" : "unsigned") : "—"),
           el("td", {}, w.drones.map((id) => drones.find((d) => d.id === id)?.name || id).join(", "))))) : el("p", {}, T("No workers.")),
     );
   };

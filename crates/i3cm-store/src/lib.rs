@@ -64,7 +64,9 @@ pub struct Store {
     /// Open event streams and long polls per tenant in this process.
     pub(crate) streams: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, usize>>>,
     /// Queue counts of the control panel per (tenant, drone, filter), kept for a short while.
-    pub(crate) queue_cache: Arc<std::sync::Mutex<std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, i64)>>>,
+    /// Installed workers as the runtime loaded them (for the control panel).
+    pub(crate) workers_info: Arc<std::sync::RwLock<Vec<serde_json::Value>>>,
+    pub(crate) queue_cache: Arc<std::sync::Mutex<std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, std::result::Result<i64, (String, String)>)>>>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -78,6 +80,11 @@ pub struct Auth {
 
 impl Store {
     /// Register the runner that adds the hooks of module code to every order (module runtime).
+    /// Tell the store which workers are installed (the runtime does at start).
+    pub fn set_workers_info(&self, list: Vec<serde_json::Value>) {
+        *self.workers_info.write().unwrap_or_else(|e| e.into_inner()) = list;
+    }
+
     pub fn set_order_runner(&self, runner: Arc<dyn OrderRunner>) {
         *self.runner.write().unwrap_or_else(|e| e.into_inner()) = Some(runner);
     }
@@ -96,7 +103,7 @@ impl Store {
         cfg.pool = Some(pc);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
-        let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default(), streams: Default::default(), queue_cache: Default::default() };
+        let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default(), streams: Default::default(), queue_cache: Default::default(), workers_info: Default::default() };
         store.trigram = store.migrate().await?;
         Ok(store)
     }

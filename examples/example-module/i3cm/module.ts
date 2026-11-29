@@ -44,6 +44,8 @@ export const filters: Record<string, FilterDef> = {
   done: { type: "example:Note", where: "status = 'done'" },
   /** No hook binds it: subscribers get its events (`GET /v1/filters/example:open/events`). */
   open: { type: "example:Note", where: "status = 'open'" },
+  /** With time: no events, but drones poll it (`POST /v1/locks {"filter": "@example:late"}`). */
+  late: { type: "example:Note", where: "due < now() and status != 'done'" },
 };
 export const hooks: HookDef[] = [
   { type: "example:Note", on: "create", phase: "before", op: "checkNote" },
