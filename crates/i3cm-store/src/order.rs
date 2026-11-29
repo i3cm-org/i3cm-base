@@ -1107,18 +1107,23 @@ impl Exec<'_> {
             }
             Op::Unlink { reference, id, end: Some(end), target } => {
                 let obj = self.resolve(id)?;
-                // the object first: no link can be added at it while the links are read and ended
-                self.lock(&[obj]).await?;
-                let (_, _) = self.live(obj).await?;
                 let set = types_of(self.tx, tenant, obj, None).await?;
                 let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
                 let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
                 let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
                 let want = target.as_deref().map(|t| self.resolve(t)).transpose()?;
+                // the object and every other end in one sorted batch (no crosswise waiting); with
+                // the object locked no link can be added at it, so the links read afterwards are
+                // exactly the ones ended (and the ones the hooks saw)
+                let others_sql = format!("SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL", ref_table(&def));
+                let mut all: Vec<Uuid> = self.tx.query(&others_sql, &[&tenant, &obj, &want]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                all.push(obj);
+                self.lock(&all).await?;
+                let (_, _) = self.live(obj).await?;
                 let rows = self
                     .tx
                     .query(
-                        &format!("SELECT id FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL ORDER BY id", ref_table(&def)),
+                        &format!("SELECT id, {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL ORDER BY id", ref_table(&def)),
                         &[&tenant, &obj, &want],
                     )
                     .await
@@ -1126,16 +1131,9 @@ impl Exec<'_> {
                 if rows.is_empty() && want.is_some() {
                     return Err(BaseError::not_found("reference.not_found", "no such link at this end").with("end", end.clone()));
                 }
-                // every other end in one sorted batch (no crosswise waiting with parallel unlinks)
-                let others: Vec<Uuid> = self
-                    .tx
-                    .query(&format!("SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL", ref_table(&def)), &[&tenant, &obj, &want])
-                    .await
-                    .map_err(db)?
-                    .iter()
-                    .map(|r| r.get(0))
-                    .collect();
-                self.lock(&others).await?;
+                // an end linked meanwhile (before the object was locked) is locked as well
+                let late: Vec<Uuid> = rows.iter().map(|r| r.get::<_, Uuid>(1)).filter(|o| !all.contains(o)).collect();
+                self.lock(&late).await?;
                 for r in rows {
                     let lid: Uuid = r.get(0);
                     Box::pin(self.apply(&Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None })).await?;

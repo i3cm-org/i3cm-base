@@ -335,11 +335,20 @@ impl Store {
     /// order's transaction), so no link can be added at it before the unlink runs: the hooks see
     /// exactly the links the unlink ends.
     pub async fn links_at_end(&self, c: &tokio_postgres::Client, tenant: Uuid, id: Uuid, end: &str, reference: Option<&str>, target: Option<Uuid>) -> Result<Vec<(String, Uuid, Uuid)>> {
-        c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &id]).await.map_err(db)?;
         let types = types_of(c, tenant, id, None).await?;
         let Ok(st) = end_step(&self.model, types.keys(), end, reference) else { return Ok(vec![]) };
         let Some(def) = self.model.ref_def(&st.reference) else { return Ok(vec![]) };
         let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
+        // the object and its other ends in id order, as the unlink locks them
+        let mut all: Vec<Uuid> = c
+            .query(&format!("SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL", crate::schema::ref_table(def)), &[&tenant, &id, &target])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        all.push(id);
+        c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &all]).await.map_err(db)?;
         let sql = format!(
             "SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL ORDER BY id",
             crate::schema::ref_table(def)
