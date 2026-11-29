@@ -36,6 +36,8 @@ export const operations: OperationDef[] = [
   { name: "onLink" },
   { name: "checkAtEnd" },
   { name: "may" },
+  { name: "refuse" },
+  { name: "orderRaw" },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {

@@ -7,7 +7,8 @@ self-description: `GET /` (entry page), `/guide/agents` (guide for agents), `/op
 `/skill.zip` (the guide as a skill) and `/v1/version` (version and source revision). Errors are
 `{"error_id": "...", "description": "...", "params": {...}, "hint": "..."}` with status 400 (invalid),
 401 (no or unknown token), 404 (not found or not allowed: both look the same), 409 (conflict,
-integrity), 500. `hint`, where present, says what to do next.
+integrity), 422 (refused by a module's domain rules), 500. Every error carries a `hint` with the
+next step; the user interface shows it below the message.
 
 ## Limits
 

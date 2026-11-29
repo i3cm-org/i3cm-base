@@ -93,6 +93,7 @@ for (const d of docs) {
   for (const m of text.matchAll(/(^|[^.\w\/-])(i3cm-[a-z]+)(?![\w\/-])/gm)) {
     const n = m[2];
     if (n === "i3cm-bin") continue; // directory name in examples
+    if (["i3cm-theme", "i3cm-changed"].includes(n)) continue; // events of the frame
     if (/^i3cm-(base|org|server|core|store|api|client|tools|cli|wasm|loadtest|tasks|dms|mail|studio|example|registry|ui|module)$/.test(n)) continue;
     checked.commands.add(n);
     const tool = n.slice(5);
@@ -119,6 +120,27 @@ for (const f of walk(path.join(root, "crates"), (p) => p.endsWith(".rs") && !p.i
 }
 checked.limits = consts;
 for (const c of consts) if (!new RegExp(`\\b${c}\\b`).test(limitsText)) problems.push(`limit ${c} is not listed in a "## Limits" section`);
+
+// --- decision records: every record is in the index, the index names only existing records ---
+const decDir = path.join(root, "docs", "decisions");
+if (fs.existsSync(decDir)) {
+  const index = read(path.join(decDir, "README.md"));
+  const records = fs.readdirSync(decDir).filter((n) => /^\d{4}-.+\.md$/.test(n) && !n.startsWith("0000-"));
+  for (const r of records) {
+    if (!index.includes(`(${r})`)) problems.push(`docs/decisions/${r} is not in the index`);
+    const t = read(path.join(decDir, r));
+    if (!/^- Status: (proposed|accepted|superseded by .+)$/m.test(t)) problems.push(`docs/decisions/${r}: no Status line`);
+    for (const h of ["## Context", "## Decision", "## Alternatives considered", "## Consequences"]) if (!t.includes(h)) problems.push(`docs/decisions/${r}: section ${h} missing`);
+  }
+  for (const m of index.matchAll(/\]\((\d{4}-[^)]+\.md)\)/g)) if (!fs.existsSync(path.join(decDir, m[1]))) problems.push(`docs/decisions index names ${m[1]}, which does not exist`);
+}
+
+// --- no references to the private workshop anywhere in the product (code, docs, examples) ---
+const everything = walk(root, (p) => /\.(md|rs|ts|mjs|js|html|wit|toml|ya?ml|conf|sh|json)$/.test(p) && !p.includes("/node_modules/") && !p.endsWith("doccheck.mjs") && !p.endsWith("Cargo.lock") && !p.endsWith("package-lock.json"));
+for (const f of everything) {
+  const t = read(f);
+  for (const m of t.matchAll(/\b(DEC|SPEC|REP)-\d{3}\b/g)) problems.push(`${rel(f)}: workshop reference ${m[0]}`);
+}
 
 if (list) {
   for (const [k, v] of Object.entries(checked)) console.log(`${k} (${v.size}): ${[...v].sort().join(" ")}`);

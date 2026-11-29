@@ -131,15 +131,27 @@ writes go in immediately, any error or trap aborts the whole order; every order 
 | `put-upload(data)` | stores bytes as a completed upload of the handle's identity and returns its handle; an `order` assigns it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "upload": "<handle>"}`; not on a read-only handle |
 
 In `order`, the `room` of `create` and `move` may also be the name of one of the module's own
-rooms (`"room": "example"`). Errors of kernel functions come back as the JSON error object
-`{"error_id", "description", "params", "hint"}`; returned unchanged by an operation, they keep their
-HTTP status (`lock.held` stays 409, `rights.denied` 404). A handle of a carrier writes with the locks
-and expected versions of the order that called it.
+rooms (`"room": "example"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
+(0.6.5): if one of the objects changed since it was read (`_version` from `get`), the whole order is
+aborted with `version.changed`, as in `POST /v1/orders`. Without `expectVersions` the last writer
+wins; to protect work across several orders, lock the objects first (`POST /v1/locks`) and call the
+operation with `I3cm-Lock`.
 
-The WIT package is `i3cm:module@0.6.4`, a compatible extension of the earlier 0.6 versions:
+### Errors of module code
+
+An operation or hook refuses with a JSON error object
+`{"error_id": "<ns>.<what>", "description", "params", "hint", "status"}`. Give every error a `hint`
+with the next step in the caller's terms. `status` (0.6.5) chooses the HTTP status: 400 (default),
+404, 409 or 422; other values answer 400. Errors of kernel functions come back as the same object
+with their `status`; returned unchanged by an operation, they keep it (`lock.held` stays 409,
+`rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
+carrier writes with the locks and expected versions of the order that called it.
+
+The WIT package is `i3cm:module@0.6.5`, a compatible extension of the earlier 0.6 versions:
 components built against those keep running; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
-identity read, write, remove or delete the object now; `false` for objects it cannot see).
+identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
+for `expectVersions` in `order` and `status` in errors.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
 schedule) with its code in Rust (`wit-bindgen`).
 

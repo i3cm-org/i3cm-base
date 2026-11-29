@@ -54,6 +54,17 @@ are compared); a version the operator installed over them, or a copy that did no
 is kept (the log says so: `bundled modules: …`). A new image therefore updates the
 mandatory modules without touching modules you installed.
 
+The server refuses to start when the catalog names a module with operations whose code is not in
+the modules directory (`module code missing … <module>.wasm`); it never runs such a module without
+its code. This happens when a modules volume is mounted that lacks a mandatory module (for example a
+fresh volume next to an image without bundled code, or a volume restored without its `.wasm` files).
+Install the missing package first in a one-shot container on the same volumes, then start the
+server:
+
+```sh
+docker compose -f deploy/compose.yaml run --rm server i3cm-server module install <package>
+```
+
 Upgrading from a version that kept contents in the database (before the file store): add the `data`
 volume, start the new version (it reads old contents from the database), then move them once with
 `docker compose -f deploy/compose.yaml exec server i3cm-server migrate-blobs` (prints `{"moved": n}`;

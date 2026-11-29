@@ -40,12 +40,18 @@ impl IntoResponse for ApiError {
             ErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
             ErrorKind::NotFound => StatusCode::NOT_FOUND,
             ErrorKind::Conflict => StatusCode::CONFLICT,
+            ErrorKind::Unprocessable => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        if status == StatusCode::INTERNAL_SERVER_ERROR {
-            tracing::error!(error = %self.0, "internal error");
+        let mut e = self.0;
+        // every error names the next step: the kernel's table fills what the code left open
+        if e.hint.is_none() {
+            e.hint = i3cm_core::hints::hint_for(&e.error_id).map(str::to_string);
         }
-        (status, Json(self.0)).into_response()
+        if status == StatusCode::INTERNAL_SERVER_ERROR {
+            tracing::error!(error = %e, "internal error");
+        }
+        (status, Json(e)).into_response()
     }
 }
 

@@ -177,8 +177,22 @@ pub struct Runtime {
     store: Store,
 }
 
+/// A kernel error handed to module code, with the status it answers with (so it keeps it when
+/// the module passes it on unchanged).
 fn err(e: BaseError) -> String {
-    serde_json::to_string(&e).unwrap_or_else(|_| e.description.clone())
+    let status = match e.kind {
+        i3cm_core::ErrorKind::Invalid => 400,
+        i3cm_core::ErrorKind::Unauthenticated => 401,
+        i3cm_core::ErrorKind::NotFound => 404,
+        i3cm_core::ErrorKind::Conflict => 409,
+        i3cm_core::ErrorKind::Unprocessable => 422,
+        i3cm_core::ErrorKind::Internal => 500,
+    };
+    let mut v = serde_json::to_value(&e).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("status".into(), json!(status));
+    }
+    v.to_string()
 }
 
 impl Runtime {
@@ -363,8 +377,18 @@ impl i3cm_store::OrderRunner for HookRunner {
 
 /// An error string returned by module code: a JSON error object or plain text.
 fn module_error(e: &str) -> BaseError {
+    // the status a module asks for (0.6.5): 400, 404, 409 or 422; anything else stays 400
+    let status = serde_json::from_str::<Value>(e).ok().and_then(|v| v.get("status").and_then(Value::as_u64));
     match serde_json::from_str::<BaseError>(e) {
         Ok(mut b) => {
+            b.kind = match status {
+                Some(404) => i3cm_core::ErrorKind::NotFound,
+                Some(409) => i3cm_core::ErrorKind::Conflict,
+                Some(422) => i3cm_core::ErrorKind::Unprocessable,
+                // only kernel errors carry these; a module cannot claim them for its own ids
+                Some(401) if !b.error_id.contains(':') && b.error_id.starts_with("auth.") => i3cm_core::ErrorKind::Unauthenticated,
+                _ => b.kind,
+            };
             // kernel errors passed through module code keep their kind (status)
             b.kind = match b.error_id.as_str() {
                 "lock.held" | "lock.expired" | "lock.too_many" | "version.changed" | "order.retry" | "tenant.busy" | "upload.consumed" | "upload.too_many_open" | "upload.staging_full"
@@ -837,10 +861,43 @@ impl HostConnection for HostState {
             return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
         }
         let (mut ctx, depth, module, op_name) = (c.ctx.clone(), c.depth, c.module.clone(), c.op.clone());
-        let ops: Vec<Op> = match serde_json::from_str(&ops) {
-            Ok(o) => o,
-            Err(e) => return Ok(Err(err(BaseError::invalid("order.bad_ops", "ops must be a JSON array of operations").with("detail", e.to_string())))),
+        // a list of operations, or {"ops": [...], "expectVersions": {"<id>": n}} (0.6.5)
+        let bad = |detail: String| {
+            BaseError::invalid("order.bad_ops", "ops must be a JSON array of operations, or an object with ops and expectVersions")
+                .with("detail", detail)
+                .hint("pass [{\"op\": ...}] or {\"ops\": [...], \"expectVersions\": {\"<id>\": <version>}}")
         };
+        let arg: Value = match serde_json::from_str(&ops) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(err(bad(e.to_string())))),
+        };
+        let (ops_v, expect): (Value, Map<String, Value>) = match arg {
+            Value::Array(_) => (arg, Map::new()),
+            Value::Object(mut o) => (o.remove("ops").unwrap_or(Value::Null), o.remove("expectVersions").and_then(|v| v.as_object().cloned()).unwrap_or_default()),
+            _ => return Ok(Err(err(bad("neither a list nor an object".into())))),
+        };
+        let ops: Vec<Op> = match serde_json::from_value(ops_v) {
+            Ok(o) => o,
+            Err(e) => return Ok(Err(err(bad(e.to_string())))),
+        };
+        let mut expected = std::collections::BTreeMap::new();
+        for (k, v) in &expect {
+            match (Uuid::parse_str(k), v.as_i64()) {
+                (Ok(id), Some(v)) => {
+                    ctx.order.expect.insert(id, v);
+                    expected.insert(id, v);
+                }
+                _ => return Ok(Err(err(BaseError::invalid("order.bad_expect", "expectVersions maps object ids to versions").with("id", k.clone()).hint("use the id and _version of an object read earlier")))),
+            }
+        }
+        if !expected.is_empty() {
+            // objects this order locked before are not checked again when the operations lock them
+            let g = self.order.session.lock().await;
+            let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+            if let Err(e) = sess.check_expected_locked(ctx.tenant, &expected).await {
+                return Ok(Err(err(e)));
+            }
+        }
         let mut created = Map::new();
         // rooms created or moved anywhere in this order (other calls, hooks, other handles)
         self.order.rooms_in(&mut ctx);

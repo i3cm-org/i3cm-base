@@ -62,7 +62,7 @@ each other; a failed sync is logged and does not stop the server, the next start
 [../developer/modules.md](../developer/modules.md).
 
 The UI frame loads `modules/<ns>.html` and the module's browser code (`modules/<ns>/<ns>.js`) for every
-active module. The server serves them from its modules directory under `/v1/ui/modules/` (public, no
+active module. The server serves them from its modules directory under `/v1/ui/modules/{path}` (public, no
 token); the nginx of `deploy/compose.ui.yaml` maps `/modules/` there, so installing a module needs no
 copying into the frame. The page is served with a Content Security Policy (`script-src 'self'` plus
 the hash of the frame's import map, `deploy/ui/nginx.conf`): a proxy of your own must pass that header

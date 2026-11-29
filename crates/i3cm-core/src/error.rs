@@ -25,6 +25,8 @@ pub enum ErrorKind {
     /// Not allowed or not visible; both look the same to the caller.
     NotFound,
     Conflict,
+    /// Well-formed but not acceptable to the domain rules of a module (422).
+    Unprocessable,
     Internal,
 }
 

@@ -1,14 +1,16 @@
-package i3cm:module@0.6.4;
+package i3cm:module@0.6.5;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
 ///
 /// 0.6.1 (kernel 0.8) is a compatible extension of 0.6.0: `get` also reports reference ends,
 /// `query` takes a filter expression with paging, `ends` is new. 0.6.2 (kernel 0.9) adds
-/// `rooms`, `content`, `text`, `upload` and `put-upload`; 0.6.3 adds `generator`, 0.6.4 adds `may`. Components built
+/// `rooms`, `content`, `text`, `upload` and `put-upload`; 0.6.3 adds `generator`, 0.6.4 adds `may`, 0.6.5 lets `order` take
+/// `expectVersions` and errors carry an optional `status`. Components built
 /// against earlier 0.6 versions keep running unchanged.
 ///
-/// Errors are JSON objects `{"error_id", "description", "params", "hint"?}`; `hint`, when
-/// present, names the next step.
+/// Errors are JSON objects `{"error_id", "description", "params", "hint"?, "status"?}`; `hint`,
+/// when present, names the next step. `status` (0.6.5) is the HTTP status a module error
+/// answers with: 400, 404, 409 or 422 (default 400; kernel errors passed through keep theirs).
 interface host {
   resource connection {
     /// The account (identity) this handle acts as.
@@ -30,7 +32,9 @@ interface host {
     ends: func(id: string, end: string, offset: u32, limit: u32) -> result<string, string>;
     /// Apply operations (JSON array, same form as `POST /v1/orders` ops) immediately in the open
     /// order; returns the created objects as a JSON object `{local name: id}`. Any error aborts
-    /// the whole order. Handles of `before` hooks may only read.
+    /// the whole order. Handles of `before` hooks may only read. Since 0.6.5 also
+    /// `{"ops": [...], "expectVersions": {"<id>": <version>}}`: a stale version aborts the whole
+    /// order with `version.changed`, as in `POST /v1/orders`.
     order: func(ops: string) -> result<string, string>;
     /// Call an operation of a module (`ns:op`) through the kernel, same order, same identity.
     call: func(op: string, params: string) -> result<string, string>;

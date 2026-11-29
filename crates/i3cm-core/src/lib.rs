@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod checker;
 pub mod error;
 pub mod fhirpath;
+pub mod hints;
 pub mod i18n;
 pub mod paths;
 pub mod rights;

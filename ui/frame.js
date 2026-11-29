@@ -147,7 +147,7 @@ class BaseListView extends HTMLElement {
     this.foot.replaceChildren(el("fluent-spinner", { size: "tiny" }));
     let page;
     try { page = await this._source(this.items.length, this.pageSize); }
-    catch (e) { this.foot.replaceChildren(el("span", { class: "error" }, e.message)); return; }
+    catch (e) { this.foot.replaceChildren(errorView(e, "span")); return; }
     for (const it of page) {
       const li = el("li", { role: "option", tabindex: this.items.length ? "-1" : "0", "aria-selected": "false" },
         el("span", { class: "icon" }), el("span", { class: "primary" }, it.displayName),
@@ -199,7 +199,7 @@ class BaseGridView extends HTMLElement {
   async fill() {
     let r;
     try { r = await this._source({ offset: this.offset, limit: this.pageSize, sort: this.sort, desc: this.desc }); }
-    catch (e) { this.tableBox.replaceChildren(el("div", { class: "error" }, e.message)); return; }
+    catch (e) { this.tableBox.replaceChildren(errorView(e)); return; }
     const head = el("tr", {}, this.columns.map((c, i) => el("th", { onclick: () => this.sortBy(i), "aria-sort": this.sort === i ? (this.desc ? "descending" : "ascending") : "none" },
       c, this.sort === i ? el("span", { class: "dir" }, this.desc ? "▼" : "▲") : null)));
     const body = r.rows.map((row) => el("tr", { onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: row })) },
@@ -251,7 +251,7 @@ class BaseAction extends HTMLElement {
       this.msg.textContent = "";
       this.dispatchEvent(new CustomEvent("done", { detail: result, bubbles: true }));
     } catch (e) {
-      this.msg.textContent = e.message;
+      this.msg.replaceChildren(errorView(e, "span"));
       this.dispatchEvent(new CustomEvent("failed", { detail: e.message, bubbles: true }));
     } finally { this.btn.disabled = false; }
   }
@@ -294,10 +294,20 @@ function moduleFailed(ns, e) {
 /** Give module components inside root the frame's properties (api, context, lang, theme, t, catalog). */
 let catalogPromise = null;
 const catalogOnce = () => (catalogPromise ??= api("/v1/catalog").then((r) => r.json()));
+/** The translator of a module's texts (cached per module). */
+const moduleTexts = new Map();
+function textsOf(ns) {
+  if (!moduleTexts.has(ns)) moduleTexts.set(ns, translator(moduleInfo.get(ns)?.i18n ?? {}, navigator.language || "en"));
+  return moduleTexts.get(ns);
+}
+/** An error as shown in the frame: the message and, below it, the next step (`hint`). */
+function errorView(e, tag = "div") {
+  const hint = e?.hint ?? null;
+  return el(tag, { class: "error" }, e?.message ?? String(e), hint ? el("div", { class: "error-hint" }, hint) : null);
+}
 function wireModules(root, context) {
   const lang = navigator.language || "en";
-  const texts = new Map();
-  const t = (ns) => { if (!texts.has(ns)) texts.set(ns, translator(moduleInfo.get(ns)?.i18n ?? {}, lang)); return texts.get(ns); };
+  const t = textsOf;
   for (const w of [...wired]) if (!w.isConnected) wired.delete(w);
   wire(root, (e) => { wired.add(e); return { api, context, lang, theme: dark ? "dark" : "light", t: t(e.localName.split("-")[0]), catalog: catalogOnce }; });
 }
@@ -315,7 +325,16 @@ function moduleSummary(aspect, type, detail) {
   const frag = t.content.cloneNode(true);
   const attrs = Object.fromEntries((detail.attributes || []).map((a) => [a.key, a]));
   frag.querySelectorAll("[data-attr]").forEach((e) => (e.textContent = fmt(attrs[e.dataset.attr]?.values)));
-  frag.querySelectorAll("[data-label]").forEach((e) => (e.textContent = attrs[e.dataset.label]?.label ?? e.textContent));
+  // a label of an attribute, or (no such attribute) the module's text <ns>-<aspect>--label-<key>
+  const ns = aspect.includes(":") ? aspect.slice(0, aspect.indexOf(":")) : (type || "").split(":")[0];
+  const tr = ns ? textsOf(ns) : null;
+  frag.querySelectorAll("[data-label]").forEach((e) => {
+    const k = e.dataset.label;
+    if (attrs[k]?.label) { e.textContent = attrs[k].label; return; }
+    const msg = `${ns}-${local}--label-${k}`;
+    const text = tr ? tr(msg) : msg;
+    if (text !== msg) e.textContent = text;
+  });
   frag.querySelectorAll("[data-field]").forEach((e) => (e.textContent = fmt(detail.node?.[e.dataset.field])));
   // actions get the values of the node for their parameters
   const values = Object.fromEntries((detail.attributes || []).map((a) => [a.key, Array.isArray(a.values) && a.values.length <= 1 ? a.values[0] : a.values]));
@@ -361,7 +380,7 @@ function tabs(list) {
   const activate = async (id) => {
     for (const p of panels.children) p.hidden = p.id !== `${id}-panel`;
     const p = document.getElementById(`${id}-panel`);
-    if (p && p._render) { const r = p._render; p._render = null; p.append(el("fluent-spinner", { size: "tiny" })); try { const c = await r(); p.replaceChildren(c); } catch (e) { p.replaceChildren(el("div", { class: "error" }, e.message)); } }
+    if (p && p._render) { const r = p._render; p._render = null; p.append(el("fluent-spinner", { size: "tiny" })); try { const c = await r(); p.replaceChildren(c); } catch (e) { p.replaceChildren(errorView(e)); } }
   };
   tl.onchange = () => activate(tl.activeid);
   activate(tl.firstElementChild?.id);

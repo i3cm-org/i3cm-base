@@ -168,6 +168,26 @@ impl Session {
 
     /// The object an id of an operation names: a UUID or the local name of an object created
     /// earlier in this order.
+    /// Expected versions of objects this order has already locked (they are not checked again
+    /// when a later operation locks them): any difference refuses with `version.changed`.
+    pub async fn check_expected_locked(&self, tenant: Uuid, expect: &std::collections::BTreeMap<Uuid, i64>) -> Result<()> {
+        for (id, expected) in expect {
+            if !self.state.locked.contains(id) {
+                continue;
+            }
+            let row = self.client().query_opt("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, id]).await.map_err(db)?;
+            let current: i64 = row.map(|r| r.get(0)).unwrap_or(-1);
+            if current != *expected {
+                return Err(i3cm_core::BaseError::conflict("version.changed", "the object was changed since it was read")
+                    .with("id", id.to_string())
+                    .with("expected", expected.to_string())
+                    .with("current", current.to_string())
+                    .hint("read the object again and repeat with its version"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn resolve_id(&self, s: &str) -> Option<Uuid> {
         self.state.local.get(s).copied().or_else(|| Uuid::parse_str(s).ok())
     }

@@ -56,6 +56,17 @@ impl Guest for Example {
             }
             // generators of this module, passed through: {"action": "create" | "update" | "remove" | "list", ...}
             "gen" => conn.generator(&params),
+            // an error with the status the caller asks for (400, 404, 409, 422) and a hint
+            "refuse" => Err(json!({ "error_id": "example.refused", "description": "refused on request", "params": {}, "hint": "ask without refusing",
+                                    "status": args["status"].as_u64().unwrap_or(400) }).to_string()),
+            // the parameters are handed to order() unchanged: a list, or {"ops", "expectVersions"}
+            // with "first": that list runs before (it locks its objects in this order)
+            "orderRaw" => {
+                if args["first"].is_array() {
+                    conn.order(&args["first"].to_string())?;
+                }
+                conn.order(&args["order"].to_string())
+            }
             "crash" => {
                 note(conn, "written before the crash")?;
                 panic!("deliberate crash");

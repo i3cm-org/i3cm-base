@@ -209,8 +209,8 @@ fn operations_write_call_and_impersonate_in_one_order() {
         assert_eq!((row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, i64>(2)), ("example".into(), "stamp".into(), 1));
 
         let (code, v) = e.op("stampDenied", json!({})).await;
-        // the error passes through module code, which returns it as its own result: 400
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.impersonate_denied")), "{v}");
+        // the kernel's error passes through module code unchanged and keeps its status (0.6.5)
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("module.impersonate_denied")), "{v}");
     });
 }
 
@@ -1708,6 +1708,48 @@ fn generator_templates_schedules_and_runs_keep_their_rules() {
         assert_eq!(gen_count(&e, "SELECT failures::bigint FROM generator WHERE tenant_id=$1 AND id=$2", &mid).await, 0);
         assert_eq!(gen_count(&e, "SELECT count(*) FROM generator_notice WHERE tenant_id=$1 AND generator_id=$2", &mid).await, 0);
         let _ = Method::GET;
+    });
+}
+
+#[test]
+fn module_errors_choose_their_status_and_module_orders_expect_versions() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        // the status a module asks for, its hint kept; others fall back to 400
+        for (asked, got) in [(404, 404), (409, 409), (422, 422), (418, 400), (500, 400)] {
+            let (code, v) = e.op("refuse", json!({"status": asked})).await;
+            assert_eq!((code, v["error_id"].as_str(), v["hint"].as_str()), (got, Some("example.refused"), Some("ask without refusing")), "{asked}: {v}");
+        }
+        // kernel errors passed through module code keep their status and get the table's hint
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": [{"op": "update", "id": uuid::Uuid::new_v4().to_string(), "types": {"example:Note": {"title": "x"}}}]}})).await;
+        assert_eq!(code, 404, "{v}");
+        assert!(v["hint"].as_str().is_some_and(|h| !h.is_empty()), "every error names the next step: {v}");
+
+        // expectVersions in order() of module code: a stale version aborts, the current one writes
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "v1"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["created"]["n"].as_str().unwrap().to_string();
+        let (_, o) = e.get(&format!("/v1/objects/{id}")).await;
+        let v1 = o["_version"].as_i64().unwrap();
+        let upd = |t: &str| json!([{"op": "update", "id": id, "types": {"example:Note": {"title": t}}}]);
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": upd("v2"), "expectVersions": {id.clone(): v1}}})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": upd("late"), "expectVersions": {id.clone(): v1}}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{id}")).await;
+        let title = o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Note").unwrap()["attributes"]["title"].clone();
+        assert_eq!(title, "v2", "the stale order wrote nothing: {o}");
+        // an object this order locked before is checked as well
+        let (_, o) = e.get(&format!("/v1/objects/{id}")).await;
+        let cur = o["_version"].as_i64().unwrap();
+        let (code, v) = e.op("orderRaw", json!({"first": [{"op": "update", "id": id, "types": {"example:Note": {"author": "x"}}}], "order": {"ops": upd("late2"), "expectVersions": {id.clone(): cur - 1}}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+        // the 0.6.0 form (a plain list) still works
+        let (code, v) = e.op("orderRaw", json!({"order": upd("plain")})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": upd("bad"), "expectVersions": {"nope": 1}}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("order.bad_expect")), "{v}");
     });
 }
 

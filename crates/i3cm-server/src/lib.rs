@@ -214,7 +214,10 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
             t.len() == st.token.len() && t.bytes().zip(st.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
         })
     }
-    fn fail(e: i3cm_core::BaseError) -> (StatusCode, Json<Value>) {
+    fn fail(mut e: i3cm_core::BaseError) -> (StatusCode, Json<Value>) {
+        if e.hint.is_none() {
+            e.hint = i3cm_core::hints::hint_for(&e.error_id).map(str::to_string);
+        }
         let code = match e.kind {
             i3cm_core::ErrorKind::NotFound => StatusCode::NOT_FOUND,
             i3cm_core::ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,

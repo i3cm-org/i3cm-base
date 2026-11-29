@@ -22,7 +22,7 @@ is no build step and no server-side rendering. Deploying is copying the director
 modules rely on. Each module delivers **one** file `modules/<namespace>.html` with `<template>`
 elements (no data) and, if it needs them, its own components (below); the frame loads both for every
 active namespace. Frame and module files do not overlap. The server serves the files of the installed
-modules under `/v1/ui/modules/` without a token (they come from the packages); nginx maps
+modules under `/v1/ui/modules/{path}` without a token (they come from the packages); nginx maps
 `/modules/` there.
 
 **Keep code out of the template snippets (strong recommendation).** A `<template>` is cloned for
@@ -71,7 +71,7 @@ A module may bring its own web components and further code for the browser:
 * **After a write** a component dispatches `i3cm-changed` (`this.changed()`); the frame shows the
   selected node again.
 * **Same API, same rights:** module code talks to the server only through `api`; the server checks
-  every order (DEC-161 point 5 in the product's words: logic in the client never has the last word).
+  every order: logic in the client never has the last word.
 * **Content Security Policy:** the page runs under `script-src 'self'` plus the hash of its import map
   (`deploy/ui/nginx.conf`, kept together by `ui/test/csp.test.mjs`): no inline scripts, no `eval`, in
   the frame and in module code. A module that needs a further library ships it as its own file.

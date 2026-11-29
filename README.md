@@ -17,7 +17,7 @@ instances), development tenants and the studio support, and a self-description f
 
 | For | Start here |
 |---|---|
-| Everyone | [docs/architecture.md](docs/architecture.md): how the parts fit together |
+| Everyone | [docs/README.md](docs/README.md): where to start; [docs/architecture.md](docs/architecture.md): how the parts fit together; [docs/decisions/](docs/decisions/README.md): why |
 | Operators | [docs/operator/](docs/operator/README.md): installation, configuration, tenants, installing modules, tokens, backups, FUSE |
 | Tenant administrators | [docs/tenant-admin/](docs/tenant-admin/README.md): activating modules, groups, profiles, rights paths, tokens for agents |
 | Module developers | [docs/developer/types.md](docs/developer/types.md) (type notation and views), [modules.md](docs/developer/modules.md) (module repos, WebAssembly code, packaging, registry), [ui.md](docs/developer/ui.md) (browser UI) |
