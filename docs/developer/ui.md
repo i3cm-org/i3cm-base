@@ -285,6 +285,155 @@ Known limits:
 * The server does not page the version list: the component receives all versions in one answer
   and only shows them 50 at a time with "Load more".
 
+### Object forms
+
+`<base-object-form>` (`ui/components/object-form.js`) creates or edits one object with a form
+built from its type definitions. The frame uses it for **Edit** in the **Details** tab of every
+object and for the **New…** button in the header. The form writes with orders only
+(`POST /v1/orders`, see [api.md](api.md#orders)), so the hooks of the modules run and the server
+checks everything again.
+
+* **Fields:** from `GET /v1/types/{type}` of every type the object has (edit) or is to get
+  (create), and of everything these types extend, each type once. Per type a group with one
+  input per attribute in the order of the declaration, then one field per reference the type
+  holds. References where the type is the target are not shown; they are edited from the other
+  side. Required fields are marked; whether a value is missing is the server's to say.
+* **Inputs by value type:**
+
+  | Value type | Input | Sent as |
+  |---|---|---|
+  | `string`, `formatted`, `duration`, `recurrence` | one line | string |
+  | `int` | one line, whole numbers within the safe integer range | number |
+  | `decimal` | one line, `.` or `,` as decimal separator | string with `.` |
+  | `boolean` | checkbox | `true` or `false` |
+  | `date`, `time` | the browser's date or time input | string |
+  | `datetime` | the browser's date-time input in local time, shown to the minute | UTC, `2026-11-29T10:00:00Z` |
+  | `enum` | a choice of the type's values, or none | string |
+  | `money` | amount (`.` or `,`) and currency code (upper-cased) | `{"amount": "12.50", "currency": "EUR"}` |
+  | `text` | a text area, with a choice of the format where the type allows several | `{"format", "content"}` |
+  | `struct` | a text area with JSON | the record |
+  | a list of any of these | a text area, one value per line | an array |
+
+  A placeholder is shown for `formatted` (its format), `duration` (`P1D, PT2H`), `recurrence`
+  (`FREQ=WEEKLY;BYDAY=MO`) and `decimal` (`0.` and as many zeros as its scale), not for `string`.
+  In a list, records, money and texts are one JSON value per line and booleans `true` or `false`;
+  date-times are written as UTC ISO text (`2026-11-29T10:00:00Z`), and date, time and enum values
+  as plain text (no choice is offered; the server rejects values outside the enum).
+  An empty input is sent as `null` (the attribute is cleared), an empty list too. A text keeps the
+  format it had, else the first one the type allows. The form refuses only what it cannot send at
+  all (no number, no JSON, an amount without a currency); everything else is checked by the server.
+* **References:** the chosen targets by display name, each with a button to remove it, and
+  "Choose…" (or "Change…") opening a picker: the objects of the target type from
+  `GET /v1/types/{type}/objects`, 50 per step with `after` and "Load more", a filter over the
+  entries loaded so far (display name, or the start of the id), usable by keyboard (arrows, Enter
+  or Space, Escape). A reference to any type (`*`) has a field for an object id instead. An end
+  that allows one target replaces the choice; others collect. For an edit the current targets
+  are read from `GET /v1/objects/{id}/ends/{end}` (`limit` 200, `offset`).
+* **Implied parts:** types the object carries as implied, and types that only implied types
+  extend, are shown in a disabled group. Their attributes and their references are never sent.
+* **Check and Save:** both build the same order. "Check" sends it with `"dry_run": true` and
+  reports that saving would succeed now, with the warnings of the answer; "Save" (or "Create")
+  sends it for real and shows the saved object in the form again.
+  * Create: one `create` with the room, the types and the attributes that have a value, then a
+    `link` per chosen target. A checkbox of a new object sends what it shows: unticked is sent
+    as `false`.
+  * Edit: one `update` with the changed attributes only, an `unlink` (by link id) per removed
+    target and a `link` per added one, unlinks first, so an end never holds more targets than it
+    allows on the way. `expectVersions` carries the version read. With nothing changed, nothing
+    is sent ("Nothing changed.").
+  * A value the form shows unchanged keeps the object's own: it is not converted back from the
+    input, so a date-time with seconds, a text with its format or a boolean the object never had
+    do not turn into an update.
+  * A save carries an `Idempotency-Key`. The key stays the same while the order is the same, so
+    a save repeated after a lost answer is not written twice; a changed order gets a new key. A
+    dry run carries none.
+  * While the form loads, "Check" and "Save" send nothing and show "The form is still loading.".
+* **Errors:** an error that names a type and an attribute, or a reference (attribute errors,
+  violations of a cardinality with the allowed range and the count), is shown at its field, with
+  the server's description and hint. Errors for fields the form does not show, violations of
+  other objects and everything else appear above the form. Typing into a field removes its error
+  without rebuilding the form.
+* **Conflicts:** if someone else saved the object meanwhile, the order is refused with
+  `version.changed` (see [api.md](api.md#versions-and-conflicts)). The form takes the current
+  state from `params.objects` (or reads the object again), reads the current links and merges three
+  ways, from the values read, the current ones and those of the form: what only they changed comes
+  in, what only I changed stays, and an attribute both changed differently is a conflict. Links
+  merge per reference: targets I added or removed stay so, theirs come in otherwise; only an end
+  with one target can conflict. The note above the form names the new version and the fields
+  they changed, and lists the conflicts with their value and mine and the buttons "Take theirs"
+  and "Keep mine"; until decided, the form keeps mine. The next save expects the new version.
+  Nothing is saved by the merge itself. The current links are read before the new state is
+  applied: if that read fails, the form stays as it was and shows the error.
+* **Locks:** an edit form shows the locks others hold (`GET /v1/objects/{id}/locks`), each with
+  the time it expires: a lock of scope `content` (an online office edits the file) is shown as
+  such and does not block saving attributes; other locks do. "Lock while editing" takes a write
+  lock for 10 minutes (`POST /v1/locks`); the save presents it and releases it with the order
+  (`"locks"`, `"release": true`), and the form deletes it after the save in any case. "Release lock",
+  "Cancel" and removing the form from the document (another node, a reload of the view) release
+  it as well. A save refused with `lock.held` while the form holds no lock shows until when the
+  object is locked; with the form's own lock (not presented or expired) it advises to lock
+  again, as does a lock the server no longer knows. The lock is not refreshed while the form is
+  open.
+
+Properties set by the frame: `api` (the frame's authenticated fetch), `t` (the frame's texts; the
+English text is the key) and `lang` (for times). Methods: `edit(id)` (loads the object, its type
+definitions, the targets of its references and the locks of others), `create({types, room})` (an
+empty form for a new object of these types in that room), `check()`, `save()` (both resolve to
+the answer of the order, or `null` when nothing was sent or it was refused), `lock(ttl = 600)`,
+`unlock()` and `cancel()`. `setValue(key, raw)`, `setFormat(key, format)`, `setRefs(key, ids)`,
+`takeTheirs(key)`, `keepMine(key)`, `openPicker(key)`, `morePicker()` and `closePicker()` do what
+the inputs and buttons do; `values()` answers `{values}` or `{errors}`. Field keys are
+`ns:Type.attribute` and `ref:<reference>`. `mode`, `fields`, `errors`, `note` and `lockId` can be
+read. A newer `edit` or `create` makes the answers of older loads void and frees a form that was
+still sending; `check` and `save` send nothing while the form loads (a note says so) or while an
+order is under way.
+
+Events: `saved` (`detail: {id, answer, mode}`, after a save; for a create `id` is the new object,
+which the form then edits), `i3cm-changed` (`detail: {id}`, bubbles out of shadow trees, so the
+frame shows the selected node again) and `cancel` (after "Cancel", once the lock is released).
+
+The logic without DOM is in `ui/lib/forms.js`: `widgetOf(vt, list)` (the input for a value type),
+`fieldsOf(def)` (the fields of one type definition), `toInput(field, value)` and
+`fromInput(field, raw)` (a value as the input holds it, and back as `{value}` or `{error}`),
+`same(a, b)` (equality of values: the key order of records does not count, date-times compare by
+instant), `valuesOf(object)` (the attributes of an object by field key), `byType(values, only)`
+(field keys grouped into the `types` of an operation), `buildOrder(form)` (the order of a create
+or an edit and the keys that changed), `errorsByField(error, {known, id})`
+(`{fields, general}`), `merge(base, theirs, mine)` and `mergeRefs(base, theirs, mine, max)` (the
+three-way merges). `ui/test/forms.test.mjs` tests these and the component itself with `fakeApi`.
+
+In the frame (`ui/frame.js`):
+
+* **Edit:** the Details tab (`detailsView`) shows the attributes with an "Edit" button that puts
+  the form in their place. After a save the frame shows the object again (`i3cm-changed`), and
+  the Details tab shows the note of that save ("Saved." and the warnings of the answer) once.
+  "Cancel" also shows the object again, as it is now.
+* **Changes from elsewhere:** while a form is open in the panels, the frame ignores `i3cm-changed`
+  of other components, so the form keeps its edits and its lock; only the form's own save shows
+  the object again.
+* **New…:** the header button opens a page (`showCreate`) with a choice of the type (the types
+  of `GET /v1/types` that are not abstract) and the room (`GET /v1/rooms`); "Start" puts an empty
+  form for that type and room below. After "Create" the form edits the new object, and a link
+  "Open the new object" leads to it in the `_id` view.
+
+Known limits:
+
+* The form cannot know in advance what the caller may write: Edit and New… are offered to
+  everyone, all types and rooms are listed, and the server answers the order.
+* Date-times are shown to the minute in the browser's local time (seconds can be typed, the
+  input has `step="1"`). A value that is not touched is kept as it is; an existing one that is
+  edited loses its stored seconds.
+* Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
+* The filter of the picker looks only at the entries already loaded; there is no search on the
+  server. A far entry is reached with "Load more".
+* At most 2000 targets of a reference are read. Further ones are not shown and not touched; the
+  field says so.
+* One type per new object: the page does not offer to combine types, and types are not attached
+  or detached in the form (`create` itself takes several types).
+* Content, texts, the room and deleting are not part of the form.
+* A lock lasts 10 minutes and is not refreshed; a form closed with the browser tab leaves its
+  lock to expire.
+
 ## Actions
 
 `<base-action>` runs an operation of a module from a snippet, without code of the module:
