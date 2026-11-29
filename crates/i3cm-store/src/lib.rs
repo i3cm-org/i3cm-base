@@ -63,6 +63,8 @@ pub struct Store {
     turns: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Arc<tokio::sync::Mutex<()>>>>>,
     /// Open event streams and long polls per tenant in this process.
     pub(crate) streams: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, usize>>>,
+    /// Queue counts of the control panel per (tenant, drone, filter), kept for a short while.
+    pub(crate) queue_cache: Arc<std::sync::Mutex<std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, i64)>>>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -94,7 +96,7 @@ impl Store {
         cfg.pool = Some(pc);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
-        let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default(), streams: Default::default() };
+        let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default(), streams: Default::default(), queue_cache: Default::default() };
         store.trigram = store.migrate().await?;
         Ok(store)
     }

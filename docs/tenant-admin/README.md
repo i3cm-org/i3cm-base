@@ -133,6 +133,12 @@ server's self-description (`GET /guide/agents`).
 Programs that work for the tenant on their own (text recognition, conversion, import) get a drone
 account: `POST /v1/drones {"name": "ocr-1", "profiles": ["dms:worker"]}` creates it with its
 profiles and answers a token once. A drone never grants rights or issues tokens, whatever its
-profiles say. `GET /v1/drones` is the control panel: last contact, open locks and the last errors of
-each drone. To stop a drone, deactivate its account; its locks are released at once and its tokens
-stop working.
+profiles say. Attach `base:DroneConfig` to name the filters it works on and its worker (no
+credentials: they stay in the drone's environment).
+
+The control panel is the **Drones** page in the browser (shown to tenant administrators only) and
+`GET /v1/drones` in the API: state (active, idle, switched off), last contact, open locks, the
+queue per configured filter, the last errors with a hint, and the workers in use. **Switch off**
+stops a drone at once (its token no longer works, its locks are released, open event streams end
+within 30 s); **New token** issues a token once and revokes the old one at once. See the developer
+API reference, section "Drone accounts", for the requests.

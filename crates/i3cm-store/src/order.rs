@@ -1189,6 +1189,9 @@ impl Exec<'_> {
                     self.touched.insert(id);
                     return Ok(());
                 };
+                if def.owner == "base:DroneConfig" {
+                    crate::drones::check_drone_settings(content)?;
+                }
                 self.tx
                     .execute(
                         "INSERT INTO text_part (tenant_id, object_id, text_type, content, media_type, valid_from) VALUES ($1,$2,$3,$4,$5,$6)",

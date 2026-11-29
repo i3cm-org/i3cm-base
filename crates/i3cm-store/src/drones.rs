@@ -26,6 +26,46 @@ pub const EVENT_RETENTION: i64 = 24 * 3600;
 pub const EVENT_BATCH: i64 = 500;
 /// Errors kept per drone account for the control panel.
 pub const DRONE_ERRORS_KEPT: i64 = 20;
+/// A drone without contact for this long counts as idle (unless `pollSeconds × 3` is longer).
+pub const DRONE_IDLE_SECS: i64 = 300;
+/// Open matches of a filter are counted up to this number in the control panel.
+pub const QUEUE_CAP: i64 = 10_000;
+/// At most this many configured filters of one drone are counted.
+pub const MAX_QUEUE_FILTERS: usize = 10;
+/// Queue counts are kept this long.
+pub const QUEUE_CACHE_SECS: u64 = 30;
+
+/// Words that mark a credential in the free settings of a drone (compared without case, `_` and
+/// `-`); such keys are refused: credentials stay in the environment of the drone.
+const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "credential", "privatekey"];
+
+/// The settings of a drone configuration: a JSON object without keys that look like credentials.
+pub(crate) fn check_drone_settings(content: &str) -> Result<()> {
+    let v: Value = serde_json::from_str(content).map_err(|e| {
+        BaseError::invalid("droneconfig.bad_settings", "the settings of a drone are a JSON object").with("reason", e.to_string())
+    })?;
+    if !v.is_object() {
+        return Err(BaseError::invalid("droneconfig.bad_settings", "the settings of a drone are a JSON object").with("reason", "not an object"));
+    }
+    fn walk(v: &Value) -> Option<String> {
+        match v {
+            Value::Object(m) => m.iter().find_map(|(k, x)| {
+                let n: String = k.chars().filter(|c| *c != '_' && *c != '-').collect::<String>().to_lowercase();
+                if SECRET_WORDS.iter().any(|w| n.contains(w)) { Some(k.clone()) } else { walk(x) }
+            }),
+            Value::Array(a) => a.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    if let Some(k) = walk(&v) {
+        return Err(BaseError::invalid("droneconfig.secret", "credentials do not belong into the configuration of a drone").with("key", k));
+    }
+    Ok(())
+}
+
+fn queue_value(filter: &str, n: i64) -> Value {
+    json!({"filter": filter, "open": n.min(QUEUE_CAP), "more": n > QUEUE_CAP})
+}
 
 /// One page of events: what the caller may see, the cursor past everything looked at, and
 /// whether more rows were waiting.
@@ -694,48 +734,243 @@ impl Store {
         Ok(json!({"id": id, "name": name, "profiles": profiles, "token": serde_json::to_value(issued).unwrap_or_default()}))
     }
 
-    /// The drone accounts of the tenant with last contact, open locks and recent errors.
-    pub async fn drones(&self, ctx: &Ctx) -> Result<Vec<Value>> {
+    /// The drone accounts of the tenant for the control panel: identity, profiles, state, last
+    /// contact, held locks, recent errors (with hint in `lang`), configuration and the queue per
+    /// configured filter. Only for tenant administrators (others: not found).
+    pub async fn drones(&self, ctx: &Ctx, lang: &str) -> Result<Vec<Value>> {
         if !Self::may_grant_root(ctx) {
             return Err(denied().with("art", "grant"));
         }
+        let ids = self.drone_ids(ctx, None).await?;
+        let mut out = vec![];
+        for id in ids {
+            out.push(self.drone_entry(ctx, id, lang).await?);
+        }
+        Ok(out)
+    }
+
+    /// One drone account for the control panel (as in `drones`).
+    pub async fn drone(&self, ctx: &Ctx, id: Uuid, lang: &str) -> Result<Value> {
+        if !Self::may_grant_root(ctx) || self.drone_ids(ctx, Some(id)).await?.is_empty() {
+            return Err(denied().with("art", "grant"));
+        }
+        self.drone_entry(ctx, id, lang).await
+    }
+
+    async fn drone_ids(&self, ctx: &Ctx, only: Option<Uuid>) -> Result<Vec<Uuid>> {
         let acc = type_table(self.model.require_type("base:Account")?);
         let drone = type_table(self.model.require_type("base:DroneAccount")?);
         let c = self.client().await?;
-        let rows = c
-            .query(
+        Ok(c.query(
+            &format!(
+                "SELECT a.object_id FROM {acc} a JOIN {drone} d ON d.tenant_id=a.tenant_id AND d.object_id=a.object_id AND d.valid_to IS NULL AND d.deleted_at IS NULL \
+                 WHERE a.tenant_id=$1 AND a.valid_to IS NULL AND a.deleted_at IS NULL AND ($2::uuid IS NULL OR a.object_id=$2) ORDER BY a.\"login\""
+            ),
+            &[&ctx.tenant, &only],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+    }
+
+    /// The configuration of a drone (`base:DroneConfig` on its account), if attached.
+    async fn drone_config<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Option<Value>> {
+        let Some(def) = self.model.type_def("base:DroneConfig") else { return Ok(None) };
+        let t = type_table(def);
+        let row = c
+            .query_opt(
                 &format!(
-                    "SELECT a.object_id, a.\"login\", coalesce(a.\"deactivated\", false), \
-                     (SELECT max(last_used) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id), \
-                     (SELECT count(*) FROM lease l WHERE l.tenant_id=a.tenant_id AND l.holder=a.object_id AND l.expires_at > now()) \
-                     FROM {acc} a JOIN {drone} d ON d.tenant_id=a.tenant_id AND d.object_id=a.object_id AND d.valid_to IS NULL AND d.deleted_at IS NULL \
-                     WHERE a.tenant_id=$1 AND a.valid_to IS NULL AND a.deleted_at IS NULL ORDER BY a.\"login\""
+                    "SELECT to_jsonb(x.\"filters\"), x.\"worker\", x.\"concurrency\", x.\"pollSeconds\" FROM {t} x \
+                     WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL"
                 ),
-                &[&ctx.tenant],
+                &[&tenant, &id],
             )
             .await
             .map_err(db)?;
-        let mut out = vec![];
-        for r in rows {
-            let id: Uuid = r.get(0);
-            let errors: Vec<Value> = c
-                .query("SELECT at, error_id, description FROM drone_error WHERE tenant_id=$1 AND account=$2 ORDER BY at DESC LIMIT $3", &[&ctx.tenant, &id, &DRONE_ERRORS_KEPT])
-                .await
-                .map_err(db)?
-                .iter()
-                .map(|e| json!({"at": e.get::<_, chrono::DateTime<chrono::Utc>>(0), "errorId": e.get::<_, String>(1), "description": e.get::<_, String>(2)}))
-                .collect();
-            let login: String = r.get(1);
-            out.push(json!({
-                "id": id,
-                "name": login.strip_prefix("drone:").unwrap_or(&login),
-                "deactivated": r.get::<_, bool>(2),
-                "lastContact": r.get::<_, Option<chrono::DateTime<chrono::Utc>>>(3),
-                "openLocks": r.get::<_, i64>(4),
-                "errors": errors,
-            }));
+        let Some(r) = row else { return Ok(None) };
+        let settings: Option<String> = c
+            .query_opt("SELECT content FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND text_type='base:settings' AND valid_to IS NULL", &[&tenant, &id])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0));
+        let filters: Value = r.get::<_, Option<Value>>(0).unwrap_or(Value::Null);
+        let filters = match filters {
+            Value::Array(a) => Value::Array(a),
+            Value::String(s) => serde_json::from_str(&s).unwrap_or(json!([])),
+            _ => json!([]),
+        };
+        Ok(Some(json!({
+            "filters": filters,
+            "worker": r.get::<_, Option<String>>(1),
+            "concurrency": r.get::<_, Option<i64>>(2),
+            "pollSeconds": r.get::<_, Option<i64>>(3),
+            "settings": settings.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+        })))
+    }
+
+    async fn drone_entry(&self, ctx: &Ctx, id: Uuid, lang: &str) -> Result<Value> {
+        let acc = type_table(self.model.require_type("base:Account")?);
+        let c = self.client().await?;
+        let r = c
+            .query_one(
+                &format!(
+                    "SELECT a.\"login\", coalesce(a.\"deactivated\", false), \
+                     (SELECT max(last_used) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id), \
+                     (SELECT count(*) FROM lease l WHERE l.tenant_id=a.tenant_id AND l.holder=a.object_id AND l.expires_at > now()), \
+                     (SELECT count(*) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())) \
+                     FROM {acc} a WHERE a.tenant_id=$1 AND a.object_id=$2 AND a.valid_to IS NULL"
+                ),
+                &[&ctx.tenant, &id],
+            )
+            .await
+            .map_err(db)?;
+        let login: String = r.get(0);
+        let deactivated: bool = r.get(1);
+        let last: Option<chrono::DateTime<chrono::Utc>> = r.get(2);
+        let errors: Vec<Value> = c
+            .query("SELECT at, error_id, description FROM drone_error WHERE tenant_id=$1 AND account=$2 ORDER BY at DESC LIMIT $3", &[&ctx.tenant, &id, &DRONE_ERRORS_KEPT])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|e| {
+                let eid: String = e.get(1);
+                let hint = i3cm_core::hints::hint_in(&eid, lang, &Default::default());
+                json!({"at": e.get::<_, chrono::DateTime<chrono::Utc>>(0), "errorId": eid, "description": e.get::<_, String>(2), "hint": hint})
+            })
+            .collect();
+        let profiles: Vec<String> = c
+            .query("SELECT DISTINCT profile FROM assignment WHERE tenant_id=$1 AND carrier=$2 AND valid_to IS NULL ORDER BY profile", &[&ctx.tenant, &id])
+            .await
+            .map(|rows| rows.iter().map(|r| r.get(0)).collect())
+            .unwrap_or_default();
+        let config = self.drone_config(&**c, ctx.tenant, id).await?;
+        let poll = config.as_ref().and_then(|v| v["pollSeconds"].as_i64()).filter(|p| *p > 0);
+        let idle_after = poll.map(|p| (p * 3).max(DRONE_IDLE_SECS)).unwrap_or(DRONE_IDLE_SECS);
+        let state = if deactivated {
+            "deactivated"
+        } else {
+            match last {
+                Some(t) if (chrono::Utc::now() - t).num_seconds() < idle_after => "active",
+                _ => "idle",
+            }
+        };
+        let mut queue = vec![];
+        if let Some(fs) = config.as_ref().and_then(|v| v["filters"].as_array()) {
+            for f in fs.iter().filter_map(|f| f.as_str()).take(MAX_QUEUE_FILTERS) {
+                queue.push(self.drone_queue(ctx.tenant, id, f).await);
+            }
         }
-        Ok(out)
+        Ok(json!({
+            "id": id,
+            "name": login.strip_prefix("drone:").unwrap_or(&login),
+            "profiles": profiles,
+            "state": state,
+            "idleAfterSeconds": idle_after,
+            "deactivated": deactivated,
+            "lastContact": last,
+            "openLocks": r.get::<_, i64>(3),
+            "validTokens": r.get::<_, i64>(4),
+            "errors": errors,
+            "config": config,
+            "queue": queue,
+        }))
+    }
+
+    /// Open matches of one configured filter as the drone sees them (its own rights), counted up
+    /// to `QUEUE_CAP` and kept `QUEUE_CACHE_SECS`; an unusable filter is reported, not raised.
+    async fn drone_queue(&self, tenant: Uuid, drone: Uuid, filter: &str) -> Value {
+        let key = (tenant, drone, filter.to_string());
+        if let Some((at, n)) = self.queue_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
+            if at.elapsed().as_secs() < QUEUE_CACHE_SECS {
+                return queue_value(filter, n);
+            }
+        }
+        let counted: Result<i64> = async {
+            let c = self.client().await?;
+            // the drone's own view, also while it is deactivated (what would wait for it)
+            let dctx = self.load_ctx(&**c, tenant, drone).await?;
+            let (name, t) = self.event_filter_for(&dctx, filter)?;
+            let def = self.model.named_filter(&name, "").ok_or_else(|| BaseError::not_found("filter.unknown", "no such named filter"))?;
+            let expr = format!("@{}", def.name);
+            self.count_filter(&c, &dctx, &t, &expr, QUEUE_CAP).await
+        }
+        .await;
+        match counted {
+            Ok(n) => {
+                let mut m = self.queue_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if m.len() > 10_000 {
+                    m.retain(|_, (at, _)| at.elapsed().as_secs() < QUEUE_CACHE_SECS);
+                }
+                m.insert(key, (std::time::Instant::now(), n));
+                queue_value(filter, n)
+            }
+            Err(e) => json!({"filter": filter, "open": null, "errorId": e.error_id, "description": e.description}),
+        }
+    }
+
+    /// Switch a drone off or on (tenant administrators). Off: its tokens stop working at once,
+    /// open event streams end at their next check (within 30 s).
+    pub async fn set_drone_active(&self, ctx: &Ctx, id: Uuid, active: bool) -> Result<()> {
+        if !Self::may_grant_root(ctx) || self.drone_ids(ctx, Some(id)).await?.is_empty() {
+            return Err(denied().with("art", "grant"));
+        }
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("deactivated".into(), json!(!active));
+        let op = crate::order::Op::Update { id: id.to_string(), types: [("base:DroneAccount".to_string(), attrs)].into() };
+        let mut c2 = ctx.clone();
+        self.execute(&mut c2, &crate::order::Order { ops: vec![op], ..Default::default() }).await?;
+        Ok(())
+    }
+
+    /// Give a drone a new token (returned once) and revoke all its other tokens at once.
+    pub async fn rotate_drone_token(&self, ctx: &Ctx, id: Uuid, ttl_days: Option<i64>) -> Result<Value> {
+        if !Self::may_grant_root(ctx) || self.drone_ids(ctx, Some(id)).await?.is_empty() {
+            return Err(denied().with("art", "grant"));
+        }
+        let days = crate::tenant::check_ttl(ttl_days)?;
+        let expires = chrono::Utc::now() + chrono::Duration::days(days);
+        let token = crate::tenant::new_token();
+        // one transaction, one rotation per drone at a time: the new token is in, every other one
+        // revoked, or nothing happened
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-rotate:' || $1::text, 0))", &[&id.to_string()]).await.map_err(db)?;
+        let new_id: Uuid = tx
+            .query_one(
+                "INSERT INTO token (hash, tenant_id, account, label, expires_at) VALUES ($1,$2,$3,'drone',$4) RETURNING id",
+                &[&crate::tenant::hash_token(&token), &ctx.tenant, &id, &expires],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        let revoked = tx
+            .execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND id<>$3 AND revoked_at IS NULL", &[&ctx.tenant, &id, &new_id])
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        let issued = crate::tenant::Issued { id: new_id, token, expires_at: Some(expires) };
+        Ok(json!({"token": serde_json::to_value(issued).unwrap_or_default(), "revoked": revoked}))
+    }
+
+    /// Workers named in drone configurations, with the drones that use them. Installed WASM
+    /// workers (version, signature, preview errors) join this view once workers can be installed.
+    pub async fn workers(&self, ctx: &Ctx) -> Result<Vec<Value>> {
+        if !Self::may_grant_root(ctx) {
+            return Err(denied().with("art", "grant"));
+        }
+        let mut by: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let c = self.client().await?;
+        for id in self.drone_ids(ctx, None).await? {
+            if let Some(w) = self.drone_config(&**c, ctx.tenant, id).await?.and_then(|v| v["worker"].as_str().map(str::to_string)) {
+                by.entry(w).or_default().push(json!(id));
+            }
+        }
+        Ok(by
+            .into_iter()
+            .map(|(name, drones)| json!({"name": name, "installed": false, "version": null, "signature": null, "drones": drones, "previewErrors": []}))
+            .collect())
     }
 
     /// Note a failed request of a drone account for the control panel (outside the failed

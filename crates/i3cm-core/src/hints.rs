@@ -50,6 +50,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ("device.not_found", "list your devices with GET /v1/devices"),
     ("device.too_many", "revoke a device you no longer use (DELETE /v1/devices/{id}), then redeem a new invitation"),
     ("drone.bad_name", "name the drone with letters, digits and dashes"),
+    ("droneconfig.bad_settings", "write the settings as a JSON object, for example {\"batch\": 10}"),
+    ("droneconfig.secret", "keep credentials in the environment of the drone, not in its configuration"),
     ("events.gone", "read the head (GET without after), then the current state again (type listing with where=), and subscribe from the head"),
     ("events.too_many", "close streams you no longer need before opening another"),
     ("events.wait_too_long", "wait at most the documented time per request and ask again"),

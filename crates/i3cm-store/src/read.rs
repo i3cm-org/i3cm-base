@@ -497,6 +497,30 @@ impl Store {
         Ok((out, next))
     }
 
+    /// How many current objects of type `t` match a catalog filter for the caller, counted up to
+    /// `cap` (the answer is at most `cap + 1`, meaning "more than cap"), with the same rights
+    /// branches as a listing (blocks with a condition included).
+    pub(crate) async fn count_filter(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, expr: &str, cap: i64) -> Result<i64> {
+        let def = self.model.require_type(t)?;
+        let access = self.access(ctx, Art::Read, t)?;
+        if access.is_empty() {
+            return Ok(0);
+        }
+        let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
+        let f = i3cm_core::paths::filter_in(&self.model, t, expr, i3cm_core::paths::Origin::Catalog, i3cm_core::Model::module_of(t), &ctx.inactive)?;
+        let conds = format!(" AND {}", self.query_filter_sql(&f, t, ctx, &mut params)?);
+        let from = format!(
+            "FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL",
+            type_table(def)
+        );
+        let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{conds}");
+        let branches = self.rights_branches(&access, ctx, &mut params)?;
+        let lim = cap.max(0) + 1;
+        let parts: Vec<String> = branches.iter().map(|b| format!("(SELECT x.object_id {from} {wh} AND {b} LIMIT {lim})")).collect();
+        let sql = format!("SELECT count(*) FROM (SELECT object_id FROM ({}) u LIMIT {lim}) z", parts.join(" UNION "));
+        Ok(c.query_one(&sql, &refs(&params)).await.map_err(db)?.get(0))
+    }
+
     /// Ids (with link id) of the objects at the named end of an object, without checking that
     /// they are readable; `None` when the object has no such end.
     async fn end_rows<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, end: &str, limit: i64, offset: i64) -> Result<Option<Vec<(Uuid, Uuid)>>> {

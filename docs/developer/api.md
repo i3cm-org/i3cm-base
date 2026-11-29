@@ -215,10 +215,32 @@ objects, reads their content and writes results. `POST /v1/drones {"name": "ocr-
 ["dms:worker"], "ttl": 90}` (needs the right to grant rights at the root room) creates the account
 `drone:<name>` (type `base:DroneAccount`) with the given profiles and answers its id and a token
 (`token.token`, shown once). A drone account never grants rights or issues tokens for others, even
-with an administrator profile; it has no password and no interactive login. `GET /v1/drones` lists
-the drone accounts with `lastContact` (last use of a token), `openLocks`, `deactivated` and the
-last `errors` (`at`, `errorId`, `description`) of requests that failed. Deactivating a drone
-(`base:Account.deactivated = true`) or deleting it releases its locks at once.
+with an administrator profile; it has no password and no interactive login. Deactivating a drone
+or deleting it releases its locks at once.
+
+**Configuration.** Attach `base:DroneConfig` to the drone account (`{"op": "attach", "id":
+"<drone>", "type": "base:DroneConfig", "values": {"filters": ["dms:needsMdOcr"], "worker":
+"ocrmypdf", "concurrency": 2, "pollSeconds": 60}}`). `filters` names the named filters the drone
+works on (`ns:name`, see `GET /v1/filters`); free settings go into the text `base:settings`, a JSON
+object. Credentials never go there: a key that looks like one (`password`, `secret`, `token`,
+`apikey`, `credential`, `privatekey`, compared without case, `_` and `-`, at any depth) is refused
+with `droneconfig.secret`, anything but a JSON object with `droneconfig.bad_settings`. Credentials
+stay in the environment of the drone.
+
+**Control panel** (tenant administrators: the right to grant at the root room; everyone else gets
+`404`):
+
+| Request | Answer |
+|---|---|
+| `GET /v1/drones` | all drone accounts, each as below |
+| `GET /v1/drones/{id}` | `id`, `name`, `profiles`, `state` (`active`: contact within `idleAfterSeconds`; `idle`; `deactivated`), `idleAfterSeconds` (300, or `pollSeconds × 3` when longer), `lastContact`, `openLocks`, `validTokens`, `errors` (last 20 failed requests: `at`, `errorId`, `description`, `hint` in the language of `Accept-Language`), `config` (as attached, with `settings`), `queue` (per configured filter: `filter`, `open` = objects matching it as the drone may read them, counted up to 10 000 with `more: true` above, kept 30 s; an unusable filter gives `open: null` with `errorId`) |
+| `POST /v1/drones/{id}/deactivate` | switches the drone off: its tokens stop working at once, open event streams end within 30 s, locks are released |
+| `POST /v1/drones/{id}/activate` | switches it on again (its tokens work again unless revoked or expired) |
+| `POST /v1/drones/{id}/rotate-token` | body `{"ttl": 90}` optional; answers a new token once (`token.token`) and revokes every other token of the drone at once (`revoked`: how many) |
+| `GET /v1/workers` | workers named in drone configurations: `name`, `drones` (ids), `installed`, `version`, `signature`, `previewErrors` (filled once workers can be installed) |
+
+The queue counts what a listing of the filter would show the drone (its rights, blocks with a
+condition included), at most for the first 10 configured filters of a drone.
 
 ### Generators
 

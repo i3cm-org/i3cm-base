@@ -1122,6 +1122,103 @@ fn drone_accounts_hold_locks_but_never_grant() {
 }
 
 
+/// Control panel: configuration with named filters and no credentials, queue counted per filter
+/// as the drone sees it, state, switching off ends event streams, rotating the token revokes the
+/// old one at once, worker view; nothing of it for others than tenant administrators.
+#[test]
+fn control_panel_counts_queues_switches_and_rotates() {
+    // open event streams check again every second in this test (default 30 s)
+    i3cm_api::set_event_recheck_secs(1);
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        for i in 0..3 {
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": format!("q{i}"), "status": "open"}}}]})).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "fertig", "status": "done"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, d) = e.post("/v1/drones", json!({"name": "panel-1", "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let (did, old) = (d["id"].as_str().unwrap().to_string(), d["token"]["token"].as_str().unwrap().to_string());
+        // credentials are refused in the free settings, at any depth
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open", "example:nope"], "worker": "mdplain", "pollSeconds": 600}},
+            {"op": "text", "id": did, "textType": "base:settings", "content": "{\"imap\": {\"host\": \"x\", \"Pass-Word\": \"geheim\"}}"}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("droneconfig.secret")), "{v}");
+        assert_eq!(v["params"]["key"], "Pass-Word", "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open", "example:nope"], "worker": "mdplain", "pollSeconds": 600}},
+            {"op": "text", "id": did, "textType": "base:settings", "content": "[1]"}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("droneconfig.bad_settings")), "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open", "example:nope"], "worker": "mdplain", "pollSeconds": 600}},
+            {"op": "text", "id": did, "textType": "base:settings", "content": "{\"batch\": 10}"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        // detail: queue per filter, unknown filter reported, idle before the first contact
+        let (code, me) = e.get(&format!("/v1/drones/{did}")).await;
+        assert_eq!(code, 200, "{me}");
+        assert_eq!(me["queue"][0]["filter"], "example:open", "{me}");
+        assert_eq!(me["queue"][0]["open"].as_i64(), Some(3), "only open notes count: {me}");
+        assert_eq!(me["queue"][1]["errorId"], "filter.unknown", "{me}");
+        assert_eq!((me["state"].as_str(), me["idleAfterSeconds"].as_i64()), (Some("idle"), Some(1800)), "{me}");
+        assert_eq!(me["config"]["settings"]["batch"], 10, "{me}");
+        assert_eq!(me["profiles"], json!(["example:writer"]), "{me}");
+        let dget = |tok: &str, path: &str| e.http.get(format!("{}{path}", e.base)).bearer_auth(tok.to_string()).send();
+        let r = dget(&old, "/v1/me").await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        // a failed request shows up with its hint in the asked language
+        let r = e.http.post(format!("{}/v1/locks", e.base)).bearer_auth(&old).json(&json!({"filter": "@example:nope"})).send().await.unwrap();
+        assert!(r.status().is_client_error());
+        let r = e.http.get(format!("{}/v1/drones/{did}", e.base)).bearer_auth(&e.token).header("Accept-Language", "de").send().await.unwrap();
+        let me: Value = r.json().await.unwrap();
+        assert_eq!(me["state"], "active", "{me}");
+        let err = &me["errors"][0];
+        assert!(err["hint"].as_str().is_some_and(|h| !h.is_empty()), "{me}");
+        // the worker view names the worker and the drones using it
+        let (code, w) = e.get("/v1/workers").await;
+        assert_eq!(code, 200, "{w}");
+        assert_eq!((w[0]["name"].as_str(), w[0]["drones"][0].as_str()), (Some("mdplain"), Some(did.as_str())), "{w}");
+        // others than tenant administrators: not found, also for the drone itself
+        for path in [format!("/v1/drones/{did}"), "/v1/workers".to_string(), "/v1/drones".to_string()] {
+            let r = dget(&old, &path).await.unwrap();
+            assert_eq!(r.status().as_u16(), 404, "{path}");
+        }
+        for path in ["deactivate", "rotate-token"] {
+            let r = e.http.post(format!("{}/v1/drones/{did}/{path}", e.base)).bearer_auth(&old).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), 404, "{path}");
+        }
+        // rotating: the old token is refused at once, the new one works
+        let (code, rot) = e.post(&format!("/v1/drones/{did}/rotate-token"), json!({})).await;
+        assert_eq!(code, 200, "{rot}");
+        let new = rot["token"]["token"].as_str().unwrap().to_string();
+        assert_eq!(dget(&old, "/v1/me").await.unwrap().status().as_u16(), 401);
+        assert_eq!(dget(&new, "/v1/me").await.unwrap().status().as_u16(), 200);
+        // switching off ends an open event stream at its next check
+        let resp = e.http.get(format!("{}/v1/filters/example:open/events", e.base)).bearer_auth(&new).header("Accept", "text/event-stream").send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let (code, v) = e.post(&format!("/v1/drones/{did}/deactivate"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let mut stream = resp.bytes_stream();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            use futures_util::StreamExt;
+            while let Some(c) = stream.next().await {
+                if c.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the stream of a switched-off drone ends");
+        let (_, me) = e.get(&format!("/v1/drones/{did}")).await;
+        assert_eq!(me["state"], "deactivated", "{me}");
+        assert_eq!(dget(&new, "/v1/me").await.unwrap().status().as_u16(), 401);
+        let (code, _) = e.post(&format!("/v1/drones/{did}/activate"), json!({})).await;
+        assert_eq!(code, 200);
+        assert_eq!(dget(&new, "/v1/me").await.unwrap().status().as_u16(), 200);
+    });
+}
+
 /// Kernel 0.9.e: securing the import chain.
 #[test]
 fn module_operation_answer_is_recorded_with_its_data() {
@@ -2286,6 +2383,31 @@ fn k_catalog() -> PathBuf {
 fn k_db() -> String {
     static URL: OnceLock<String> = OnceLock::new();
     URL.get_or_init(|| db_named("k_test")).clone()
+}
+
+/// The queue of the control panel counts what the drone may read: an object hidden from it by a
+/// block with a condition does not count.
+#[test]
+fn control_panel_queue_respects_conditional_blocks() {
+    rt().block_on(async {
+        let e = Env::with_catalog(&k_catalog(), &k_db()).await;
+        e.activate().await;
+        for t in ["a", "b", "sealed"] {
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": t, "status": "open"}}}]})).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        let (code, d) = e.post("/v1/drones", json!({"name": format!("q{}", rand_u128() % 100000), "profiles": ["example:openReader"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let did = d["id"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open"]}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, me) = e.get(&format!("/v1/drones/{did}")).await;
+        assert_eq!(code, 200, "{me}");
+        let (_, all) = e.get("/v1/types/example:Note/objects?where=%40example%3Aopen&limit=500").await;
+        let sealed = all.as_array().unwrap().iter().filter(|o| o["displayName"] == "sealed").count() as i64;
+        let open = all.as_array().unwrap().len() as i64;
+        assert_eq!(me["queue"][0]["open"].as_i64(), Some(open - sealed), "the sealed note is not in the drone's queue: {me}");
+    });
 }
 
 #[test]

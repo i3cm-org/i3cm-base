@@ -1,4 +1,4 @@
-import { ns, abstractType, requires, indexed, unique, Ref, Formatted, LocalDate } from "../lib";
+import { ns, abstractType, requires, indexed, unique, texts, noGrep, Ref, Formatted, LocalDate, Int } from "../lib";
 
 @ns("base")
 export class Person {
@@ -43,6 +43,19 @@ export class AgentAccount extends Account {
  * Created by a tenant administrator with tailored profiles; never holds the right to grant. */
 @ns("base")
 export class DroneAccount extends AgentAccount {}
+
+/** Configuration of a drone, attached to its account and shown in the control panel: the named
+ * filters it works on (`ns:name`), the worker it runs, how many items at once and how often it
+ * polls. Free settings go into the text `settings` (JSON object). No credentials here: keys such
+ * as `password`, `secret` or `token` in the settings are refused; credentials stay in the
+ * environment of the drone. */
+@ns("base") @requires(DroneAccount) @texts("settings:application/json") @noGrep("settings")
+export class DroneConfig {
+  filters?: string[];
+  worker?: string;
+  concurrency?: Int;
+  pollSeconds?: Int;
+}
 
 /** Membership of a carrier in a group (technical, distinct from business memberships). */
 @ns("base")

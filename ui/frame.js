@@ -37,6 +37,13 @@ const UI_DE = {
   "Add a device": "Gerät hinzufügen", "Open the link once on the other device. It is valid for 72 hours.": "Öffne den Link einmal auf dem anderen Gerät. Er gilt 72 Stunden.",
   "Create a sign-in link": "Anmeldelink erstellen", "Open invitations": "Offene Einladungen", "until": "bis", "device": "Gerät",
   " (this browser)": " (dieser Browser)",
+  "Drones": "Drohnen", "Drones and workers": "Drohnen und Worker", "Workers": "Worker", "State": "Zustand", "Last contact": "Letzter Kontakt",
+  "Locks": "Sperren", "Queue": "Warteschlange", "Errors": "Fehler", "Profiles": "Profile", "Configuration": "Konfiguration",
+  "active": "aktiv", "idle": "ruhend", "deactivated": "abgeschaltet", "Switch off": "Abschalten", "Switch on": "Einschalten",
+  "New token": "Neues Token", "Switch off this drone? Its token stops working at once.": "Diese Drohne abschalten? Ihr Token wirkt sofort nicht mehr.",
+  "Issue a new token? The old one stops working at once.": "Ein neues Token ausstellen? Das alte wirkt sofort nicht mehr.",
+  "The new token is shown only now:": "Das neue Token wird nur jetzt angezeigt:", "Used by": "Genutzt von", "installed": "installiert",
+  "not installed": "nicht installiert", "No drones.": "Keine Drohnen.", "No workers.": "Keine Worker.", "more than": "mehr als",
 };
 /** A text of the frame in its language (English is the key). */
 const T = (en) => (uiLang === "de" && UI_DE[en]) || en;
@@ -116,7 +123,7 @@ function resetSession() {
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map();
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
-  current = null; $("#pages").replaceChildren(); $("#page").replaceChildren();
+  current = null; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true;
   show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
@@ -622,6 +629,8 @@ async function start() {
   const tree = $("#tree");
   tree.replaceChildren(...aspects.map((a) => treeItem(a.name, { node: "", file: false, displayName: a.displayName || a.name, name: a.displayName || a.name }, "")));
   pageButtons();
+  // the control panel only for tenant administrators (others get 404 and see no button)
+  $("#drones").hidden = !(await fetch(config.apiBase + "/v1/drones", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false));
   show("#app");
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get("p")) showPage(h.get("p"));
@@ -697,6 +706,57 @@ async function showDevices() {
   await render();
 }
 $("#devices").addEventListener("click", () => showDevices().catch((e) => { $("#page").textContent = e.message; }));
+
+// ---- control panel (tenant administrators) -----------------------------------------------
+const errText = (e) => `${e.message}${e.hint ? " — " + e.hint : ""}`;
+const queueText = (q) => q.errorId ? `${q.filter}: ${q.errorId}` : `${q.filter}: ${q.more ? T("more than") + " " : ""}${q.open}`;
+/** Drones with state, contact, locks, queue and errors; switch off/on, new token; workers. */
+async function showDrones(openId) {
+  current = null;
+  const page = $("#page");
+  const msg = el("div", { class: "error", role: "status" });
+  const render = async (detailId) => {
+    const drones = await (await api("/v1/drones")).json();
+    const workers = await (await api("/v1/workers")).json();
+    const act = (d, path, question) => async () => {
+      if (question && !confirm(T(question))) return;
+      try {
+        const v = await (await api(`/v1/drones/${d.id}/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).json();
+        msg.replaceChildren(v.token ? el("span", {}, T("The new token is shown only now:") + " ", el("code", {}, v.token.token)) : "");
+        render(d.id);
+      } catch (e) { msg.textContent = errText(e); }
+    };
+    const detail = drones.find((d) => d.id === detailId);
+    page.replaceChildren(
+      el("h2", {}, T("Drones")),
+      drones.length ? el("table", { class: "drones" }, el("tr", {}, ...["Name", T("State"), T("Last contact"), T("Locks"), T("Queue"), T("Errors"), ""].map((h) => el("th", {}, h))),
+        ...drones.map((d) => el("tr", { "data-drone": d.id },
+          el("td", {}, el("a", { href: "#", onclick: (ev) => { ev.preventDefault(); render(d.id); } }, d.name)),
+          el("td", { class: `state-${d.state}` }, T(d.state)), el("td", {}, fmtTime(d.lastContact)), el("td", {}, String(d.openLocks)),
+          el("td", {}, d.queue.map(queueText).join(", ") || "—"), el("td", {}, String(d.errors.length)),
+          el("td", {}, d.deactivated
+            ? el("fluent-button", { size: "small", onclick: act(d, "activate") }, T("Switch on"))
+            : el("fluent-button", { size: "small", onclick: act(d, "deactivate", "Switch off this drone? Its token stops working at once.") }, T("Switch off")),
+            " ", el("fluent-button", { size: "small", onclick: act(d, "rotate-token", "Issue a new token? The old one stops working at once.") }, T("New token")))))) : el("p", {}, T("No drones.")),
+      msg,
+      detail ? el("section", { class: "drone-detail" },
+        el("h3", {}, detail.name),
+        el("p", {}, `${T("Profiles")}: ${detail.profiles.join(", ") || "—"}`),
+        el("p", {}, `${T("Configuration")}: ${detail.config ? JSON.stringify({ filters: detail.config.filters, worker: detail.config.worker, concurrency: detail.config.concurrency, pollSeconds: detail.config.pollSeconds }) : "—"}`),
+        el("ul", {}, ...detail.queue.map((q) => el("li", {}, queueText(q), q.description ? ` — ${q.description}` : ""))),
+        el("h4", {}, T("Errors")),
+        el("ul", { class: "drone-errors" }, ...detail.errors.map((e) => el("li", {}, `${fmtTime(e.at)} ${e.errorId}: ${e.description}`, e.hint ? el("div", { class: "hint" }, e.hint) : "")))) : "",
+      el("h2", {}, T("Workers")),
+      workers.length ? el("table", {}, el("tr", {}, ...["Name", T("State"), T("Used by")].map((h) => el("th", {}, h))),
+        ...workers.map((w) => el("tr", {}, el("td", {}, w.name), el("td", {}, T(w.installed ? "installed" : "not installed")),
+          el("td", {}, w.drones.map((id) => drones.find((d) => d.id === id)?.name || id).join(", "))))) : el("p", {}, T("No workers.")),
+    );
+  };
+  document.querySelector("main").hidden = true;
+  page.hidden = false;
+  await render(openId);
+}
+$("#drones").addEventListener("click", () => showDrones().catch((e) => { $("#page").textContent = errText(e); }));
 
 const invite = inviteFromHash(location.hash);
 if (invite) redeemInvite(invite).catch(() => show("#login"));

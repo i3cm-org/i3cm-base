@@ -37,6 +37,8 @@ content-media_type_missing = nenne den Medientyp mit dem Inhalt oder beim Öffne
 content-none = dieses Objekt hat noch keinen Inhalt; schreibe ihn zuerst
 content-source = übernimm Inhalt von einem Objekt mit Inhalt, das du lesen darfst
 drone-bad_name = benenne die Drohne mit Buchstaben, Ziffern und Bindestrichen
+droneconfig-bad_settings = schreibe die Einstellungen als JSON-Objekt, zum Beispiel {"batch": 10}
+droneconfig-secret = lege Zugangsdaten in die Umgebung der Drohne, nicht in ihre Konfiguration
 events-gone = lies den Kopf (GET ohne after), dann den aktuellen Stand neu (Typliste mit where=) und abonniere ab dem Kopf
 events-too_many = schließe Ströme, die du nicht mehr brauchst, bevor du einen neuen öffnest
 events-wait_too_long = warte höchstens die dokumentierte Zeit je Anfrage und frage erneut

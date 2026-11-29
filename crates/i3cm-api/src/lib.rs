@@ -323,6 +323,11 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text).delete(delete_text))
         .route("/v1/locks", post(take_lock).get(held_locks))
         .route("/v1/drones", post(create_drone).get(drones))
+        .route("/v1/drones/{id}", get(drone))
+        .route("/v1/drones/{id}/deactivate", post(drone_deactivate))
+        .route("/v1/drones/{id}/activate", post(drone_activate))
+        .route("/v1/drones/{id}/rotate-token", post(drone_rotate))
+        .route("/v1/workers", get(workers))
         .route("/v1/generators", post(create_generator).get(generators))
         .route("/v1/generators/notices", get(generator_notices))
         .route("/v1/generators/{id}", get(generator).patch(update_generator).delete(delete_generator))
@@ -753,9 +758,47 @@ async fn create_drone(State(s): State<Store>, h: HeaderMap, Json(b): Json<DroneB
     Ok(Json(s.create_drone(&r.ctx, &r.auth, &b.name, &b.profiles, b.ttl).await?))
 }
 
+fn lang_of(h: &HeaderMap) -> &'static str {
+    i3cm_core::hints::pick_language(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()))
+}
+
 async fn drones(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(Value::Array(s.drones(&r.ctx).await?)))
+    Ok(Json(Value::Array(s.drones(&r.ctx, lang_of(&h)).await?)))
+}
+
+async fn drone(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.drone(&r.ctx, id, lang_of(&h)).await?))
+}
+
+async fn drone_deactivate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.set_drone_active(&r.ctx, id, false).await?;
+    Ok(Json(json!({"id": id, "state": "deactivated"})))
+}
+
+async fn drone_activate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.set_drone_active(&r.ctx, id, true).await?;
+    Ok(Json(json!({"id": id, "state": "active"})))
+}
+
+#[derive(Deserialize, Default)]
+struct RotateBody {
+    #[serde(default)]
+    ttl: Option<i64>,
+}
+
+async fn drone_rotate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, b: Option<Json<RotateBody>>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let ttl = b.and_then(|Json(b)| b.ttl);
+    Ok(Json(s.rotate_drone_token(&r.ctx, id, ttl).await?))
+}
+
+async fn workers(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(Value::Array(s.workers(&r.ctx).await?)))
 }
 
 async fn create_generator(State(s): State<Store>, h: HeaderMap, Json(b): Json<i3cm_store::generators::NewGenerator>) -> R<Json<Value>> {
@@ -859,7 +902,7 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
         let mut checked = std::time::Instant::now();
         loop {
             // a long poll checks token, account and rights again like an open stream does
-            if checked.elapsed() >= EVENT_RECHECK {
+            if checked.elapsed() >= event_recheck() {
                 checked = std::time::Instant::now();
                 let fresh = auth(&s, &h).await?;
                 s.event_filter_for(&fresh.ctx, &filter)?;
@@ -912,7 +955,7 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
         loop {
             // the caller's token, account and rights as they are now, not as at the start; checked
             // before queued events go out, and the queue (read with the old rights) is read again
-            if st.checked.elapsed() >= EVENT_RECHECK {
+            if st.checked.elapsed() >= event_recheck() {
                 st.checked = std::time::Instant::now();
                 let fresh = match auth(&st.s, &st.h).await {
                     Ok(r) => st.s.event_filter_for(&r.ctx, &st.filter).map(|_| r.ctx).map_err(ApiError::from),
@@ -959,8 +1002,18 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))).into_response())
 }
 
-/// How often an open event stream checks the caller's token, account and rights again.
-const EVENT_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often an open event stream (and a long poll) checks the caller's token, account and
+/// rights again, in seconds: 30 unless set shorter (tests).
+static EVENT_RECHECK_SECS: AtomicU64 = AtomicU64::new(30);
+
+/// Shorten the interval of the recheck of open event streams (1 to 30 s; for tests).
+pub fn set_event_recheck_secs(secs: u64) {
+    EVENT_RECHECK_SECS.store(secs.clamp(1, 30), Ordering::Relaxed);
+}
+
+fn event_recheck() -> std::time::Duration {
+    std::time::Duration::from_secs(EVENT_RECHECK_SECS.load(Ordering::Relaxed))
+}
 
 /// The locks the caller holds.
 async fn object_locks(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
