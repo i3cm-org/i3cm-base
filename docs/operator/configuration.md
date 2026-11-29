@@ -93,5 +93,7 @@ command starts nothing; the operator runs
   its own origin.
 * The office calls the WOPI host at `I3CM_PUBLIC_URL`; the server reads the discovery through the
   office URL, so the pages it names are the ones the browser reaches.
+* Collabora signs its calls with a proof key the image does not generate: `offers enable collabora`
+  writes one with `openssl` into `offers/office/keys/` (kept on later runs).
 * Tenants activate the module `office` to get "Open in office" next to files the office opens.
 * Behind TLS the outer proxy terminates it; the overlay then tells the office (`I3CM_OFFICE_TLS`).

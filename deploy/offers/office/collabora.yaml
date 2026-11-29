@@ -16,6 +16,10 @@ services:
         --o:ssl.enable=false --o:ssl.termination=${I3CM_OFFICE_TLS:-false}
         --o:net.content_security_policy=frame-ancestors\ ${I3CM_PUBLIC_URL}
         --o:admin_console.enable=false
+    # proof keys: the office signs every WOPI call with them (the image generates none);
+    # `offers enable collabora` writes the key once into offers/office/keys
+    volumes:
+      - ./offers/office/keys/proof_key:/etc/coolwsd/proof_key:ro
     cap_add: [MKNOD]
     networks: [office]
     restart: unless-stopped

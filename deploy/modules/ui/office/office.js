@@ -11,11 +11,16 @@ function officeInfo(api) {
 }
 const extOf = (name) => (name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "");
 export class OfficeFrame extends I3cmElement {
+    opened = "";
     update() {
         const id = this.getAttribute("object");
         const mode = this.getAttribute("mode") === "view" ? "view" : "edit";
         if (!id || !this.api)
             return;
+        // the frame may call update() again (wiring, theme): one session per object and mode
+        if (this.opened === `${id}/${mode}`)
+            return;
+        this.opened = `${id}/${mode}`;
         void this.open(id, mode);
     }
     async open(id, mode) {
@@ -30,7 +35,8 @@ export class OfficeFrame extends I3cmElement {
                 this.replaceChildren(el("p", { class: "empty" }, this.t ? this.t("office-not-configured") : "No online office for this file."));
                 return;
             }
-            const name = `office-${crypto.randomUUID()}`;
+            // a name for the iframe the form posts into (crypto.randomUUID needs a secure context)
+            const name = `office-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
             const frame = el("iframe", { name, class: "office-frame", title: "Online office", allow: "clipboard-read; clipboard-write; fullscreen" });
             frame.style.width = "100%";
             frame.style.height = "75vh";

@@ -98,7 +98,45 @@ pub fn enable(dir: &Path, name: &str, public_url: &str, office_url: &str) -> Res
         write(dir, rel, content)?;
     }
     write(dir, "office.env", &env)?;
+    if name == "collabora" {
+        proof_key(dir)?;
+    }
     println!("start: docker compose -f compose.ui.yaml -f offers/office/{name}.yaml --env-file offers/office.env up -d");
+    Ok(())
+}
+
+/// The proof key of Collabora (RSA, PEM), written once with `openssl`; an existing key stays (a
+/// new one would only rotate it). The directory is for the operator only; the file is readable
+/// for the office's user inside its container.
+fn proof_key(dir: &Path) -> Result<()> {
+    let keys = dir.join("offers/office/keys");
+    let key = keys.join("proof_key");
+    if key.is_file() {
+        println!("kept {}", key.display());
+        return Ok(());
+    }
+    std::fs::create_dir_all(&keys).with_context(|| format!("cannot create {}", keys.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let st = std::process::Command::new("openssl")
+        .args(["genrsa", "-traditional", "-out"])
+        .arg(&key)
+        .arg("2048")
+        .stderr(std::process::Stdio::null())
+        .status()
+        .context("openssl is needed to create the office's proof key (or create offers/office/keys/proof_key yourself: openssl genrsa -traditional 2048)")?;
+    if !st.success() {
+        bail!("openssl could not create {}", key.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
+    }
+    println!("wrote {} (proof key of the office)", key.display());
     Ok(())
 }
 
