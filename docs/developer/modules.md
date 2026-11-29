@@ -128,7 +128,7 @@ writes go in immediately, any error or trap aborts the whole order; every order 
 | `content(id)` | the bytes of an object's content (read right needed) |
 | `text(id, text-type)` | a text of an object |
 | `upload(handle)` | the bytes of a completed upload of the caller (`upl_…`), e.g. one a client handed to an operation |
-| `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor`; child rooms with the first page (0.6.6) |
+| `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore", "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor` (a page can be shorter and still carry `next`); child rooms only under `rooms`, with the first page, at most 500 (`roomsMore` when there are more) (0.6.6) |
 | `put-upload(data)` | stores bytes as a completed upload of the handle's identity and returns its handle; an `order` assigns it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "upload": "<handle>"}`; not on a read-only handle |
 
 In `order`, the `room` of `create` and `move` may also be the name of one of the module's own

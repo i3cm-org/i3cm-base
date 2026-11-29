@@ -247,16 +247,7 @@ impl Exec<'_> {
     /// A block with a condition on `art` that holds for object `id` in a room with this path (on
     /// any type it carries, supertypes included): the type it names.
     async fn cond_blocked(&self, art: Art, id: Uuid, path: &[Uuid]) -> Result<Option<String>> {
-        let types = types_of(self.tx, self.tenant(), id, None).await?;
-        let all: BTreeSet<String> = types.keys().flat_map(|t| self.m.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).collect();
-        for t in all {
-            for cond in self.ctx.subject.block_conds(art, &t, path) {
-                if self.store.cond_holds(self.tx, self.ctx, &t, &cond, id).await? {
-                    return Ok(Some(t));
-                }
-            }
-        }
-        Ok(None)
+        self.store.blocked_on(self.tx, self.ctx, art, id, path).await
     }
 
     /// Rights to take an object and its parts (transitively) out of room path `from` and put
@@ -977,6 +968,16 @@ impl Exec<'_> {
                 }
                 // parts ("part of") go with their whole: the right to delete the whole suffices;
                 // every reference of a deleted object ends, at both ends (references have no direction)
+                // a block on a part (with or without condition) stops the delete of its whole
+                for x in self.with_parts(id).await? {
+                    if x == id {
+                        continue;
+                    }
+                    let (_, p) = self.live(x).await?;
+                    if let Some(t) = self.store.blocked_on(self.tx, self.ctx, Art::Delete, x, &p).await? {
+                        return Err(denied(Art::Delete, &t));
+                    }
+                }
                 let mut todo = vec![id];
                 while let Some(x) = todo.pop() {
                     self.version_state(x, None, true).await?;

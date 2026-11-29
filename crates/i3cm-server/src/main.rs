@@ -49,6 +49,15 @@ enum Cmd {
         #[arg(long)]
         ttl: Option<i64>,
     },
+    /// Invite a person account (the first administrator, a person who lost all devices); prints the
+    /// one-time sign-in link (base: I3CM_PUBLIC_URL)
+    Invite {
+        tenant: String,
+        login: String,
+        /// Lifetime in hours (default 72, at most 720)
+        #[arg(long)]
+        ttl: Option<i64>,
+    },
     /// Move content still held in the database to the data directory (once, after upgrading)
     MigrateBlobs,
     /// Remove a tenant with all data, history, uploads and its unreferenced blobs for good; a
@@ -159,6 +168,10 @@ async fn main() -> Result<()> {
         Cmd::Serve { listen, pool } => {
             // settings that would otherwise switch something off silently are checked first
             flag("I3CM_ALLOW_DEVELOPMENT")?;
+            flag("I3CM_DEV_HTTP")?;
+            if i3cm_api::session::dev_http() {
+                tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
+            }
             let operator_token = match std::env::var("I3CM_OPERATOR_TOKEN") {
                 Ok(t) if t.trim().chars().count() < 32 => anyhow::bail!(
                     "I3CM_OPERATOR_TOKEN has {} characters (without surrounding spaces), at least 32 are required; set a longer secret or unset the variable to run without the operator surface",
@@ -304,6 +317,18 @@ async fn main() -> Result<()> {
                 eprintln!("expires: {}", exp.to_rfc3339());
             }
             println!("{}", issued.token);
+        }
+        Cmd::Invite { tenant, login, ttl } => {
+            let store = connect(&db()?, &catalog, 4).await?;
+            let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let a = store.account_by_login(t, &login).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let i = store.create_invitation_unchecked(t, a, ttl).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let base = std::env::var("I3CM_PUBLIC_URL").unwrap_or_default();
+            eprintln!("expires: {}", i.expires_at.to_rfc3339());
+            if base.is_empty() {
+                eprintln!("I3CM_PUBLIC_URL is not set: put the address of the web interface in front of the link");
+            }
+            println!("{}/#invite={}", base.trim_end_matches('/'), i.secret);
         }
         Cmd::Health { listen } => {
             let host = match listen.ip() {

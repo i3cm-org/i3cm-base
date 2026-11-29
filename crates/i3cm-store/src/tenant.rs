@@ -17,7 +17,7 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(<sha2::Sha256 as sha2::Digest>::digest(token.as_bytes()))
 }
 
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     format!("bt_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
@@ -266,18 +266,12 @@ impl Store {
             .collect())
     }
 
-    /// Revoke a token: one's own, or any of the tenant with the right to grant rights.
+    /// Revoke a token: one's own, or any of the tenant with the right to grant rights; never the
+    /// last way in of the last administrator.
     pub async fn revoke_token(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
-        let c = self.client().await?;
-        let owner: Option<Uuid> = c.query_opt("SELECT account FROM token WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.map(|r| r.get(0));
-        match owner {
-            Some(a) if a == ctx.me() || Self::may_grant(ctx) => {
-                c.execute("UPDATE token SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL", &[&id]).await.map_err(db)?;
-                Ok(())
-            }
-            _ => Err(BaseError::not_found("token.not_found", "not allowed or not found").with("id", id.to_string())),
-        }
+        self.revoke_credential(ctx, id, None).await
     }
+
 }
 
 pub const TOKEN_TTL_DAYS: i64 = 90;

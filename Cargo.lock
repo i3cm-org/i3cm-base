@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-api"
-version = "0.10.0-a"
+version = "0.10.0-b"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-cli"
-version = "0.10.0-a"
+version = "0.10.0-b"
 dependencies = [
  "base64 0.22.1",
  "fuser",
@@ -1552,7 +1552,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-client"
-version = "0.10.0-a"
+version = "0.10.0-b"
 dependencies = [
  "base64 0.22.1",
  "i3cm-sdk",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-core"
-version = "0.10.0-a"
+version = "0.10.0-b"
 dependencies = [
  "chrono",
  "fluent-bundle",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-loadtest"
-version = "0.10.0-a"
+version = "0.10.0-b"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1596,14 +1596,14 @@ dependencies = [
 
 [[package]]
 name = "i3cm-sdk"
-version = "0.10.0-a"
+version = "0.10.0-b"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "i3cm-server"
-version = "0.10.0-a"
+version = "0.10.0-b"
 dependencies = [
  "anyhow",
  "axum",
@@ -1635,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-store"
-version = "0.10.0-a"
+version = "0.10.0-b"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1643,6 +1643,7 @@ dependencies = [
  "deadpool-postgres",
  "futures-core",
  "futures-util",
+ "getrandom 0.3.4",
  "hex",
  "i3cm-core",
  "i3cm-tools",
@@ -1659,7 +1660,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-tools"
-version = "0.10.0-a"
+version = "0.10.0-b"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1672,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-wasm"
-version = "0.10.0-a"
+version = "0.10.0-b"
 dependencies = [
  "chrono",
  "i3cm-core",

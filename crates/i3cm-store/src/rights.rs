@@ -86,6 +86,9 @@ impl Store {
     }
 
     /// References over which a part of type `t` takes the rights of its whole (read and write).
+    /// A reference held by a subtype of `t` counts too: the supertype part of such a part (its
+    /// attributes, content and texts) follows the whole as well; only objects that hold the
+    /// reference have a link, so other objects of `t` gain nothing.
     pub(crate) fn inherit_refs(&self, art: Art, t: &str) -> Vec<&i3cm_core::catalog::RefDef> {
         if !matches!(art, Art::Read | Art::Write) {
             return vec![];
@@ -94,7 +97,7 @@ impl Store {
             .catalog
             .references
             .iter()
-            .filter(|r| r.part_of && r.inherit_rights && r.target.type_name != i3cm_core::catalog::ANY && (r.holder.type_name == t || self.model.is_a(t, &r.holder.type_name)))
+            .filter(|r| r.part_of && r.inherit_rights && r.target.type_name != i3cm_core::catalog::ANY && (r.holder.type_name == t || self.model.is_a(t, &r.holder.type_name) || self.model.is_a(&r.holder.type_name, t)))
             .collect()
     }
 

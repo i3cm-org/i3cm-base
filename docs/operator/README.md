@@ -34,6 +34,15 @@ with it over the API (`POST /v1/tokens`) never outlives it; a lasting token come
 line: `i3cm-server create-token <tenant> <login>` (see [tokens-backup-fuse.md](tokens-backup-fuse.md)). The server listens on port 8480.
 TLS belongs to a reverse proxy in front of it.
 
+People sign in through invitations, not tokens. The first administrator gets the first link from the
+command line, `i3cm-server invite <tenant> <login> [--ttl <hours>]`; set `I3CM_PUBLIC_URL` to the
+address of the web interface (for example `https://erp.example.org`) so that links are complete. The
+link is valid once; the browser that opens it keeps a device cookie with the `Secure` flag, so the web
+interface must be reached over HTTPS. Only for a development instance on plain HTTP, set
+`I3CM_DEV_HTTP=1`: cookies of development tenants then go without `Secure` (the server warns at start;
+never on a production instance). Redeeming is limited per source address; behind the bundled nginx the
+server takes the address from `X-Real-IP`.
+
 `deploy/compose.ui.yaml` adds the browser UI: a static file server (nginx) delivers `ui/` at `/` and
 passes everything under `/v1`, `/health`, `/guide/agents`, `/openapi.json` and `/skill.zip` to the server under the
 same origin, `http://localhost:8090` by default (`I3CM_UI_PORT`). The server's own entry page `/` is

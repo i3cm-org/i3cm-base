@@ -38,6 +38,15 @@ export function apiPath(path) {
   return path;
 }
 
+/**
+ * The invitation secret in a location hash (`#invite=<secret>`), or null. The frame redeems it
+ * and removes the fragment at once, so it stays neither in the address bar nor in the history.
+ */
+export function inviteFromHash(hash) {
+  const m = /^#?invite=([A-Za-z0-9_-]{16,200})$/.exec(String(hash ?? ""));
+  return m ? m[1] : null;
+}
+
 /** Messages of a Fluent (.ftl) file: simple `key = value` entries, continuation lines indented. */
 export function parseFtl(text) {
   const out = {};

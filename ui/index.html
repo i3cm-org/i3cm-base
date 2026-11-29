@@ -192,7 +192,7 @@
     <fluent-field label-position="above">
       <label slot="label" for="token">Token</label>
       <fluent-text-input slot="input" id="token" type="password" autocomplete="off"></fluent-text-input>
-      <fluent-text slot="message" size="200">Issued by <code>i3cm-server create-token</code> or <code>POST /v1/tokens</code>; kept for this browser tab only.</fluent-text>
+      <fluent-text slot="message" size="200">People sign in by opening the invitation link they were sent. A token (<code>i3cm-server create-token</code>, <code>POST /v1/tokens</code>) can be pasted here instead; it is kept for this page only.</fluent-text>
     </fluent-field>
     <div class="error" id="login-error"></div>
     <fluent-button appearance="primary" type="submit">Sign in</fluent-button>
@@ -206,6 +206,7 @@
     <span class="spacer"></span>
     <span class="user" id="user"></span>
     <fluent-button appearance="transparent" id="theme-toggle" title="Light or dark">Dark</fluent-button>
+    <fluent-button appearance="transparent" id="devices" title="Devices and sign-in links">Devices</fluent-button>
     <fluent-button appearance="transparent" id="logout">Sign out</fluent-button>
   </header>
   <!-- Modules whose code did not load (no silent fallback). -->

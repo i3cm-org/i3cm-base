@@ -69,10 +69,13 @@ interface host {
     /// it. Unknown objects and objects the identity cannot see give `false` (nothing is revealed).
     may: func(id: string, art: string) -> result<bool, string>;
     /// What lies directly in room `room` (0.6.6): `{"objects": [{"id", "types"}], "rooms":
-    /// [{"id"}], "next"}`, only what the identity may read (`types`: the types it may read). Objects come in id order, at most
-    /// `limit` (1 to 500, else `value.out_of_range`) per call; pass `next` (opaque) as `cursor`
-    /// for the following page ("" for the first; child rooms come with the first page). A room the identity cannot read is
-    /// `object.not_found`. Lets a module clear and delete rooms it no longer needs.
+    /// [{"id"}], "roomsMore", "next"}`, only what the identity may read (`types`: the types it may read,
+    /// supertype parts included). Objects come in id order, at most `limit` (1 to 500, else
+    /// `value.out_of_range`) per call; pass `next` (opaque) as `cursor` for the following page ("" for
+    /// the first). A page may hold fewer objects than `limit` and still carry `next` (a call looks at
+    /// most 10 × `limit` objects). Child rooms come only under `rooms`, with the first page, at most 500;
+    /// `roomsMore` is true when there are more. A room the identity cannot read is `object.not_found`.
+    /// Lets a module clear and delete rooms it no longer needs.
     room-children: func(room: string, limit: u32, cursor: string) -> result<string, string>;
   }
 }

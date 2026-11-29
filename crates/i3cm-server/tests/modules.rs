@@ -2375,6 +2375,19 @@ fn parts_inherit_read_and_write_and_conditional_blocks_hold_on_every_read_path()
         assert_eq!(code, 200, "an open note moves: {v}");
         let (code, v) = call(&e, Method::POST, &gt, "/v1/orders", Some(json!({"ops": [{"op": "move", "id": w, "room": ex_room}]}))).await;
         assert_ne!(code, 200, "its done part stays: {v}");
+        // `block write` leaves the done note readable (a block stops exactly what it names)
+        let (code, v) = call(&e, Method::GET, &gt, &format!("/v1/objects/{l}"), None).await;
+        assert_eq!(code, 200, "a sealed note stays readable: {v}");
+        // module code asking may() hears the same as the order: no delete, no remove of the done note
+        for art in ["delete", "remove", "write"] {
+            let (code, v) = call(&e, Method::POST, &gt, "/v1/modules/example/ops/may", Some(json!({"id": l, "art": art}))).await;
+            assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "may({art}) on a done note: {v}");
+        }
+        // a done part stops deleting its open whole
+        let (code, v) = call(&e, Method::POST, &gt, "/v1/orders", Some(json!({"ops": [{"op": "delete", "id": w}]}))).await;
+        assert_ne!(code, 200, "deleting the whole of a done part: {v}");
+        let (code, v) = call(&e, Method::POST, &gt, "/v1/modules/example/ops/may", Some(json!({"id": w, "art": "delete"}))).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "may(delete) on the whole of a done part: {v}");
     });
 }
 

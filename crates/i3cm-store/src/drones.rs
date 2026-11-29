@@ -73,7 +73,7 @@ fn too_large(what: &str, size: usize) -> BaseError {
 }
 
 impl Store {
-    fn may_grant_root(ctx: &Ctx) -> bool {
+    pub(crate) fn may_grant_root(ctx: &Ctx) -> bool {
         ctx.subject.may(Art::Grant, ANY, &[ctx.rooms.root])
     }
 
@@ -118,9 +118,14 @@ impl Store {
             return Err(unknown());
         }
         let limit = limit as i64;
+        let path = ctx.rooms.path(room).map_err(|_| unknown())?;
         let mut objects = vec![];
         let mut next: Option<Uuid> = None;
         let mut cursor = after.unwrap_or(Uuid::nil());
+        // at most this many objects are looked at per call; a page cut short by it still carries
+        // `next` (the scan goes on from there)
+        let budget = limit * 10;
+        let mut scanned = 0i64;
         // scan in id order until the page is full; objects the caller cannot read are skipped
         'scan: loop {
             let rows = c
@@ -136,21 +141,30 @@ impl Store {
             let n = rows.len() as i64;
             for r in rows {
                 let id: Uuid = r.get(0);
-                cursor = id;
                 if objects.len() as i64 == limit {
                     next = objects.last().and_then(|o: &serde_json::Value| o["id"].as_str()).and_then(|s| Uuid::parse_str(s).ok());
                     break 'scan;
                 }
-                // only the types the caller may read are named (nothing about the others)
-                let Some((r, None)) = state_of(c, ctx.tenant, id, None).await? else { continue };
-                let Ok(path) = ctx.rooms.path(r) else { continue };
+                if scanned == budget {
+                    next = Some(cursor);
+                    break 'scan;
+                }
+                cursor = id;
+                scanned += 1;
+                // child rooms are listed under `rooms`, not twice
+                let all = types_of(c, ctx.tenant, id, None).await?;
+                if all.contains_key("base:Room") {
+                    continue;
+                }
+                // only the types the caller may read are named (nothing about the others); a
+                // readable supertype part names that supertype
                 let mut ts: Vec<String> = vec![];
-                for (t, implied) in types_of(c, ctx.tenant, id, None).await? {
-                    if !implied && !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj(c, ctx, Art::Read, &t, &path, id).await? {
+                for t in self.model.table_types(&all.keys().cloned().collect()) {
+                    if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj(c, ctx, Art::Read, &t, &path, id).await? {
                         ts.push(t);
                     }
                 }
-                if !ts.is_empty() || self.readable_on(c, ctx, id).await? {
+                if !ts.is_empty() {
                     objects.push(serde_json::json!({"id": id, "types": ts}));
                 }
             }
@@ -159,15 +173,19 @@ impl Store {
             }
         }
         let mut rooms = vec![];
+        let mut rooms_more = false;
         if after.is_none()
             && let Some(def) = self.model.ref_def("base:Room.parent")
         {
             let sql = format!(
                 "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL ORDER BY x.a_id LIMIT 500",
+                 WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL ORDER BY x.a_id LIMIT 501",
                 crate::schema::ref_table(def)
             );
-            for r in c.query(&sql, &[&ctx.tenant, &room]).await.map_err(db)? {
+            let rows = c.query(&sql, &[&ctx.tenant, &room]).await.map_err(db)?;
+            // more than 500 child rooms are not listed silently cut: `roomsMore` says so
+            rooms_more = rows.len() > 500;
+            for r in rows.iter().take(500) {
                 let id: Uuid = r.get(0);
                 if self.readable_on(c, ctx, id).await? {
                     rooms.push(serde_json::json!({"id": id}));
@@ -175,7 +193,7 @@ impl Store {
             }
         }
         let next = next.map(|u| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(u.as_bytes()));
-        Ok(serde_json::json!({"objects": objects, "rooms": rooms, "next": next}))
+        Ok(serde_json::json!({"objects": objects, "rooms": rooms, "roomsMore": rooms_more, "next": next}))
     }
 
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
@@ -209,6 +227,19 @@ impl Store {
                 Ok(false)
             }
             Art::Delete => {
+                // a block on the object or one of its parts, with or without condition, stops it
+                // (as a delete checks it)
+                if self.blocked_on(c, ctx, Art::Delete, id, &path).await?.is_some() {
+                    return Ok(false);
+                }
+                for x in self.parts_closure(c, ctx.tenant, id).await? {
+                    if let Some((r, None)) = state_of(c, ctx.tenant, x, None).await?
+                        && let Ok(p) = ctx.rooms.path(r)
+                        && self.blocked_on(c, ctx, Art::Delete, x, &p).await?.is_some()
+                    {
+                        return Ok(false);
+                    }
+                }
                 if ctx.subject.may(Art::Delete, i3cm_core::catalog::ANY, &path) {
                     return Ok(true);
                 }
@@ -243,7 +274,7 @@ impl Store {
                     let blocked = tx.keys().flat_map(|t| self.model.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).any(|t| {
                         matches!(ctx.subject.decide(Art::Remove, &t, &p), i3cm_core::rights::Decision::Blocked { .. })
                     });
-                    if blocked {
+                    if blocked || self.blocked_on(c, ctx, Art::Remove, x, &p).await?.is_some() {
                         return Ok(false);
                     }
                     let ex: Vec<&String> = tx.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
@@ -267,6 +298,48 @@ impl Store {
                 Ok(true)
             }
         }
+    }
+
+    /// The type whose block (unconditional, or with a condition that holds for the object) stops
+    /// `art` on object `id` in room path `path`; every type of the object counts, implied ones
+    /// and supertypes included.
+    pub(crate) async fn blocked_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, id: Uuid, path: &[Uuid]) -> Result<Option<String>> {
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        let all: std::collections::BTreeSet<String> =
+            types.keys().flat_map(|t| self.model.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).collect();
+        for t in all {
+            if matches!(ctx.subject.decide(art, &t, path), i3cm_core::rights::Decision::Blocked { .. }) {
+                return Ok(Some(t));
+            }
+            for cond in ctx.subject.block_conds(art, &t, path) {
+                if self.cond_holds(c, ctx, &t, &cond, id).await? {
+                    return Ok(Some(t));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The parts of an object, transitively ("part of"), without the object itself.
+    async fn parts_closure<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Vec<Uuid>> {
+        let mut out = Vec::new();
+        let mut todo = vec![id];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(x) = todo.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if x != id {
+                out.push(x);
+            }
+            for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
+                let sql = format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", crate::schema::ref_table(r));
+                for row in c.query(&sql, &[&tenant, &x]).await.map_err(db)? {
+                    todo.push(row.get(0));
+                }
+            }
+        }
+        Ok(out)
     }
 
     // ---------------------------------------------------------------- module code
@@ -530,7 +603,11 @@ impl Store {
                     Some(r) => ctx.rooms.path(r).ok(),
                     None => Some(vec![ctx.rooms.root]),
                 };
-                show = path.is_some_and(|p| !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && ctx.subject.may(Art::Read, &t, &p));
+                // a block with a condition cannot be judged on a deleted object: such a type keeps
+                // its leave events back (they would only carry the id)
+                show = path.is_some_and(|p| {
+                    !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && ctx.subject.may(Art::Read, &t, &p) && ctx.subject.block_conds(Art::Read, &t, &p).is_empty()
+                });
             }
             if show {
                 out.push(FilterEvent { seq, filter: filter.to_string(), id, kind });

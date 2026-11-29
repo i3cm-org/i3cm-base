@@ -113,6 +113,13 @@ pub fn check(m: &Model) -> Result<()> {
                 return Err(err("reference.end_clashes_attribute", "end name equals an attribute name").with("type", t.clone()).with("end", e.clone()));
             }
         }
+        // inherited rights come from the whole of a part: only on a "part of" reference to a named type
+        if r.inherit_rights && !r.part_of {
+            return Err(err("reference.inherits_without_part", "inheritRights needs a part-of reference").with("reference", r.name.clone()));
+        }
+        if r.inherit_rights && r.target.type_name == ANY {
+            return Err(err("reference.inherits_any", "inheritRights needs a named target type, not *").with("reference", r.name.clone()));
+        }
         if let Some(max) = r.target.max {
             if max < r.target.min {
                 return Err(err("reference.bad_cardinality", "max below min").with("reference", r.name.clone()));

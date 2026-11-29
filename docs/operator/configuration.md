@@ -35,6 +35,8 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_REGISTRY_TOKEN` | — | bearer token for private release assets when fetching packages |
 | — | `I3CM_OPERATOR_TOKEN` | — (surface off) | secret of the operator surface over HTTP, at least 32 characters; a shorter one, or one without a modules directory, stops the start with a message |
 | — | `I3CM_ALLOW_DEVELOPMENT` | off | `true`, `1` or `yes` (any case): development tenants may be created, and module packages without a trusted signature are installed (with a warning); `false`, `0`, `no`, empty or unset: off; any other value stops every command |
+| — | `I3CM_PUBLIC_URL` | unset | address of the web interface (`https://erp.example.org`); invitation links start with it |
+| — | `I3CM_DEV_HTTP` | off | `true`, `1` or `yes`: plain-HTTP development instance, device cookies of development tenants go without `Secure` (warning at start); never on a production instance; other values as for `I3CM_ALLOW_DEVELOPMENT` |
 | — | `I3CM_NODE` | `node` | Node for source checks |
 | — | `I3CM_TYPECAT` | image: `/opt/i3cm/typecat/typecat.mjs` | `typecat` for source checks |
 | — | `I3CM_TYPES_DIR` | image: `/opt/i3cm/types` | type sources of the kernel for source checks |

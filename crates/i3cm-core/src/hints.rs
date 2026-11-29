@@ -28,6 +28,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("auth.expired_token", "sign in again or ask for a new token"),
     ("auth.invalid_token", "send a valid token as Authorization: Bearer <token>"),
     ("auth.missing_token", "send a token as Authorization: Bearer <token>"),
+    ("auth.request_header_missing", "send X-I3cm-Request: 1 with requests that change something when signed in by the device cookie"),
     ("auth.revoked_token", "this token was revoked; ask for a new one"),
     ("auth.unused_token", "use the token once before it expires, or ask for a new one"),
     ("catalog.duplicate_reference", "rename one of the references in the module's types and pack the module again"),
@@ -45,8 +46,11 @@ pub const HINTS: &[(&str, &str)] = &[
     ("content.media_type_missing", "name the media type with the content or when opening the upload"),
     ("content.none", "this object has no content yet; write it first"),
     ("content.source", "take content from an object you may read that has content"),
+    ("device.bad_name", "name the device with at most 100 characters"),
+    ("device.not_found", "list your devices with GET /v1/devices"),
+    ("device.too_many", "revoke a device you no longer use (DELETE /v1/devices/{id}), then redeem a new invitation"),
     ("drone.bad_name", "name the drone with letters, digits and dashes"),
-    ("events.gone", "read the current state again (type listing with where=) and subscribe from the newest event"),
+    ("events.gone", "read the head (GET without after), then the current state again (type listing with where=), and subscribe from the head"),
     ("events.too_many", "close streams you no longer need before opening another"),
     ("events.wait_too_long", "wait at most the documented time per request and ask again"),
     ("filter.not_bindable", "bind only filters the module declares as bindable"),
@@ -84,6 +88,15 @@ pub const HINTS: &[(&str, &str)] = &[
     ("index.reserved_field", "leave fields starting with _ unchanged"),
     ("integrity.not_unique", "choose a value no other object has"),
     ("integrity.violated", "keep the references the type requires"),
+    ("invitation.bad_ttl", "give the lifetime in hours, 1 to 720 (default 72)"),
+    ("invitation.expired", "ask for a new invitation"),
+    ("invitation.not_found", "list the invitations with GET /v1/invitations"),
+    ("invitation.not_human", "invite a person account; agents and drones get tokens (POST /v1/tokens, POST /v1/drones)"),
+    ("invitation.rate_limited", "wait a minute, then try the link again"),
+    ("invitation.revoked", "ask for a new invitation"),
+    ("invitation.session_active", "confirm that this browser switches to the invited account (repeat with \"replace\": true), or sign out first"),
+    ("invitation.unknown", "check that the whole link was copied, or ask for a new invitation"),
+    ("invitation.used", "an invitation is redeemed once; ask for a new one for this device"),
     ("list.unsupported_attribute", "filter or sort by an attribute the listing supports"),
     ("list.where_combined", "use either where= or the simple filters, not both"),
     ("lock.bad_mode", "lock with mode write or read"),
@@ -148,6 +161,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ("query.path_not_allowed", "filter on attributes of the listed type here"),
     ("query.unknown_attribute", "use an attribute of the listed type"),
     ("reference.bad_id", "pass the link's id (a UUID)"),
+    ("reference.inherits_any", "inherit rights only from a named type: give the reference a target type instead of *"),
+    ("reference.inherits_without_part", "mark the reference as part of (@partOf) or drop @inheritsRights"),
     ("reference.not_found", "list the object's links and use one of their ids"),
     ("reference.unknown", "use a reference the catalog defines"),
     ("reference.unknown_end", "use one of the reference's two ends"),
@@ -228,14 +243,24 @@ pub fn languages() -> Vec<&'static str> {
 /// The best language for an `Accept-Language` header among those hints come in (English if none).
 pub fn pick_language(accept: Option<&str>) -> &'static str {
     let langs = languages();
+    // the highest q among the languages there are (English included); q=0 means "not this one";
+    // on a tie the first wins
+    let mut best: (&'static str, f32) = ("en", -1.0);
     for part in accept.unwrap_or("").split(',') {
-        let tag = part.split(';').next().unwrap_or("").trim().to_lowercase();
+        let mut it = part.split(';');
+        let tag = it.next().unwrap_or("").trim().to_lowercase();
         let primary = tag.split('-').next().unwrap_or("");
-        if let Some(l) = langs.iter().find(|l| **l == primary) {
-            return l;
+        let q = it.find_map(|p| p.trim().strip_prefix("q=").and_then(|v| v.trim().parse::<f32>().ok())).unwrap_or(1.0);
+        if q <= 0.0 || q <= best.1 {
+            continue;
+        }
+        if primary == "en" {
+            best = ("en", q);
+        } else if let Some(l) = langs.iter().find(|l| **l == primary) {
+            best = (l, q);
         }
     }
-    "en"
+    best.0
 }
 
 /// The Fluent message id of an error id (`upload.too_large` → `upload-too_large`).
@@ -386,6 +411,9 @@ mod tests {
         assert_eq!(description_in("rights.denied", "en"), None, "English descriptions stay as written");
         assert_eq!(pick_language(Some("de-DE,de;q=0.9,en;q=0.8")), "de");
         assert_eq!(pick_language(Some("fr")), "en");
+        assert_eq!(pick_language(Some("de;q=0.1, en;q=0.9")), "en");
+        assert_eq!(pick_language(Some("de;q=0, en")), "en");
+        assert_eq!(pick_language(Some("fr, de;q=0.5")), "de");
         // a placeholder that does not match the English text breaks the check
         let bad = "value-required = fülle { $attribute }\n";
         assert!(check_translation("de", bad).is_err());

@@ -1,5 +1,5 @@
-//! i3cm-api: REST API (`/v1`, JSON). Every request carries `Authorization: Bearer <token>`;
-//! the token determines tenant and `me`. Display names follow `Accept-Language`.
+//! i3cm-api: REST API (`/v1`, JSON). Every request carries `Authorization: Bearer <token>` or the
+//! device cookie of a person signed in through an invitation; the token determines tenant and `me`. Display names follow `Accept-Language`.
 
 /// Source revision the binaries were built from (`I3CM_REV` or git).
 pub const REVISION: &str = env!("I3CM_REV");
@@ -7,6 +7,7 @@ pub const REVISION: &str = env!("I3CM_REV");
 pub mod describe;
 pub mod dev;
 mod files;
+pub mod session;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -64,12 +65,12 @@ struct Req {
 }
 
 async fn auth(s: &Store, h: &HeaderMap) -> R<Req> {
-    let token = h
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| BaseError::new(ErrorKind::Unauthenticated, "auth.missing_token", "bearer token required"))?;
-    let auth = s.authenticate(token.trim()).await?;
+    // a bearer token (machines, agents) or the device cookie (people)
+    let token = match h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) {
+        Some(t) => t.trim().to_string(),
+        None => session::cookie_token(h).ok_or_else(|| BaseError::new(ErrorKind::Unauthenticated, "auth.missing_token", "bearer token or device cookie required"))?,
+    };
+    let auth = s.authenticate(&token).await?;
     let ctx = s.ctx(auth.tenant, auth.account).await?;
     let lang = s.i18n.pick(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
     Ok(Req { ctx, lang, auth })
@@ -183,7 +184,11 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .route("/v1/catalog/check", post(catalog_check))
         .with_state(Mods { store: store.clone(), rt })
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20));
-    base_router(store).merge(mods).layer(axum::middleware::from_fn(json_errors)).layer(axum::middleware::from_fn(localize_hints))
+    base_router(store)
+        .merge(mods)
+        .layer(axum::middleware::from_fn(session::require_request_header))
+        .layer(axum::middleware::from_fn(json_errors))
+        .layer(axum::middleware::from_fn(localize_hints))
 }
 
 /// Hints in the caller's language (`Accept-Language`): an error whose hint is the kernel's
@@ -199,8 +204,15 @@ async fn localize_hints(req: axum::extract::Request, next: axum::middleware::Nex
     if !json {
         return res;
     }
+    // a large error body passes untouched (reading it would cost the body)
+    let len = axum::body::HttpBody::size_hint(res.body()).upper();
+    if len.is_none_or(|l| l > 1 << 20) {
+        return res;
+    }
     let (mut parts, body) = res.into_parts();
-    let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap_or_default();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return Response::from_parts(parts, axum::body::Body::from(Bytes::new()));
+    };
     let mut v: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(_) => return Response::from_parts(parts, axum::body::Body::from(bytes)),
@@ -327,6 +339,12 @@ fn base_router(store: Store) -> Router {
         .route("/v1/assignments/{id}", delete(unassign))
         .route("/v1/tokens", post(token).get(tokens))
         .route("/v1/tokens/{id}", delete(revoke))
+        .route("/v1/invitations", post(session::invite).get(session::invitations))
+        .route("/v1/invitations/redeem", post(session::redeem))
+        .route("/v1/invitations/{id}", delete(session::revoke_invitation))
+        .route("/v1/devices", get(session::devices))
+        .route("/v1/devices/{id}", delete(session::revoke_device))
+        .route("/v1/session/signout", post(session::signout))
         .route("/v1/metrics", get(move |State(s): State<Store>, h: HeaderMap| async move {
             auth(&s, &h).await?;
             Ok::<_, ApiError>(Json(json!({"requests": m.requests.load(Ordering::Relaxed)})))
@@ -1094,7 +1112,7 @@ async fn tokens(State(s): State<Store>, h: HeaderMap, Query(q): Query<TokenQuery
 
 async fn revoke(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    s.revoke_token(&r.ctx, id).await?;
+    s.revoke_credential(&r.ctx, id, None).await?;
     Ok(Json(json!({"revoked": id})))
 }
 

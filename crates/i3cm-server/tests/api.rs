@@ -241,6 +241,22 @@ fn catalog_checker_rejects_cycles() {
     assert_eq!(e.error_id, "type.implication_cycle");
 }
 
+#[test]
+fn catalog_checker_rejects_inherited_rights_without_a_whole() {
+    let json = std::fs::read_to_string(i3cm_server::test_catalog()).unwrap();
+    let base: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let r = base["references"].as_array().unwrap().iter().position(|r| r["partOf"] == json!(true) && r["target"]["type"] != json!("*")).expect("a part-of reference");
+    let mut c = base.clone();
+    c["references"][r]["inheritRights"] = json!(true);
+    assert!(Model::from_json(&c.to_string()).is_ok(), "on a part-of reference it is fine");
+    c["references"][r]["partOf"] = json!(false);
+    assert_eq!(Model::from_json(&c.to_string()).unwrap_err().error_id, "reference.inherits_without_part");
+    let mut c = base.clone();
+    c["references"][r]["inheritRights"] = json!(true);
+    c["references"][r]["target"]["type"] = json!("*");
+    assert_eq!(Model::from_json(&c.to_string()).unwrap_err().error_id, "reference.inherits_any");
+}
+
 #[tokio::test]
 async fn person_with_account_is_me() {
     let env = env().await;
@@ -2485,4 +2501,259 @@ async fn list_display_names_from_hosts_without_a_query_per_object() {
     let list = env.store.list(&ctx, "t:LeaveNote", &q, "en").await.unwrap();
     assert_eq!(list.len(), 100);
     assert!(list.iter().all(|s| s.display_name.trim() == "m"), "attributes of an unreadable host leaked: {:?}", list[0].display_name);
+}
+
+// ---- sign-in through invitations, devices, the last administrator --------------------------
+
+/// A raw request: bearer token and/or device cookie, `X-I3cm-Request` on demand, a source
+/// address of its own (the redeem limit counts per address).
+async fn raw(env: &Env, method: &str, path: &str, body: Option<Value>, bearer: Option<&str>, cookie: Option<&str>, header: bool, ip: &str) -> (u16, reqwest::header::HeaderMap, Value) {
+    let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+    let mut r = reqwest::Client::new().request(m, format!("{}{}", env.admin.base_url(), path)).header("x-real-ip", ip);
+    if let Some(b) = body {
+        r = r.json(&b);
+    }
+    if let Some(t) = bearer {
+        r = r.bearer_auth(t);
+    }
+    if let Some(c) = cookie {
+        r = r.header("cookie", format!("i3cm_device={c}"));
+    }
+    if header {
+        r = r.header("x-i3cm-request", "1");
+    }
+    let resp = r.send().await.unwrap();
+    let st = resp.status().as_u16();
+    let h = resp.headers().clone();
+    let text = resp.text().await.unwrap();
+    (st, h, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+/// The device token from a `Set-Cookie` header.
+fn set_cookie_token(h: &reqwest::header::HeaderMap) -> String {
+    let c = h.get("set-cookie").unwrap().to_str().unwrap();
+    c.split(';').next().unwrap().trim().strip_prefix("i3cm_device=").unwrap().to_string()
+}
+
+fn some_ip() -> String {
+    let b = Uuid::new_v4().into_bytes();
+    format!("10.{}.{}.{}", b[0], b[1], b[2])
+}
+
+async fn invite(env: &Env, bearer: &str, account: Option<Uuid>) -> (u16, Value) {
+    let body = match account {
+        Some(a) => json!({"account": a}),
+        None => json!({}),
+    };
+    let (st, _, v) = raw(env, "POST", "/v1/invitations", Some(body), Some(bearer), None, false, "127.0.0.1").await;
+    (st, v)
+}
+
+async fn redeem(env: &Env, secret: &str, ip: &str) -> (u16, reqwest::header::HeaderMap, Value) {
+    raw(env, "POST", "/v1/invitations/redeem", Some(json!({"secret": secret, "deviceName": "laptop"})), None, None, true, ip).await
+}
+
+#[tokio::test]
+async fn invitations_are_redeemed_once() {
+    let env = env().await;
+    let ip = some_ip();
+    let (lea_id, lea) = env.person("lea-inv", &[]).await;
+    let lea_token = lea.issue_token(None, None, None).await.unwrap().token;
+    let err = |v: &Value| v["error_id"].as_str().unwrap_or("").to_string();
+    // the administrator invites a person; the link carries the secret in the fragment
+    let (st, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
+    assert_eq!(st, 200, "{inv}");
+    let secret = inv["secret"].as_str().unwrap().to_string();
+    assert!(secret.len() >= 46, "256 bits base64url: {secret}");
+    assert!(inv["link"].as_str().unwrap().ends_with(&format!("/#invite={secret}")));
+    // without the request header: refused, the invitation stays open
+    let (st, _, v) = raw(&env, "POST", "/v1/invitations/redeem", Some(json!({"secret": secret})), None, None, false, &ip).await;
+    assert_eq!((st, err(&v).as_str()), (400, "auth.request_header_missing"));
+    let (st, h, v) = redeem(&env, &secret, &ip).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(!v.to_string().contains("bt_"), "no token in the body: {v}");
+    let device = set_cookie_token(&h);
+    let (st, _, me) = raw(&env, "GET", "/v1/me", None, None, Some(&device), false, &ip).await;
+    assert_eq!((st, me["id"].as_str().map(str::to_string)), (200, Some(lea_id.to_string())));
+    // once only
+    let (st, _, v) = redeem(&env, &secret, &ip).await;
+    assert_eq!((st, err(&v).as_str()), (401, "invitation.used"));
+    // expired and revoked
+    let (_, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
+    env.store.client().await.unwrap().execute("UPDATE invitation SET expires_at = now() - interval '1 second' WHERE id=$1", &[&Uuid::parse_str(inv["id"].as_str().unwrap()).unwrap()]).await.unwrap();
+    assert_eq!(err(&redeem(&env, inv["secret"].as_str().unwrap(), &ip).await.2), "invitation.expired");
+    let (_, inv) = invite(&env, &lea_token, None).await;
+    let (st, _, _) = raw(&env, "DELETE", &format!("/v1/invitations/{}", inv["id"].as_str().unwrap()), None, Some(&lea_token), None, false, &ip).await;
+    assert_eq!(st, 200);
+    assert_eq!(err(&redeem(&env, inv["secret"].as_str().unwrap(), &ip).await.2), "invitation.revoked");
+    assert_eq!(err(&redeem(&env, "inv_nothing", &ip).await.2), "invitation.unknown");
+    // two concurrent redemptions: exactly one device
+    let (_, inv) = invite(&env, &lea_token, None).await;
+    let s = inv["secret"].as_str().unwrap().to_string();
+    let tries = futures_util::future::join_all((0..6).map(|i| {
+        let (env, s) = (&env, s.clone());
+        async move { redeem(env, &s, &format!("10.200.0.{i}")).await.0 }
+    }))
+    .await;
+    assert_eq!(tries.iter().filter(|c| **c == 200).count(), 1, "{tries:?}");
+    assert!(tries.iter().all(|c| *c == 200 || *c == 401), "{tries:?}");
+    // not for agents or drones; another account only by an administrator
+    let agent = env.admin.order(Order::new().create("a", None, json!({"base:AgentAccount": {"login": "bot-inv", "purpose": "test"}}))).await.unwrap().created["a"];
+    let (st, v) = invite(&env, &env.init.token, Some(agent)).await;
+    assert_eq!((st, err(&v).as_str()), (400, "invitation.not_human"));
+    let (st, v) = invite(&env, &lea_token, Some(env.init.admin_account)).await;
+    assert_eq!((st, err(&v).as_str()), (404, "rights.denied"));
+    let (st, _, v) = raw(&env, "POST", "/v1/invitations", Some(json!({"ttl": 721})), Some(&lea_token), None, false, &ip).await;
+    assert_eq!((st, err(&v).as_str()), (400, "invitation.bad_ttl"));
+    // the list carries no secrets; a person sees only invitations for herself
+    let (_, _, mine) = raw(&env, "GET", "/v1/invitations", None, Some(&lea_token), None, false, &ip).await;
+    assert!(mine.as_array().unwrap().iter().all(|i| i["account"] == json!(lea_id) && i.get("secret").is_none()), "{mine}");
+    assert!(mine.as_array().unwrap().iter().any(|i| i["state"] == "revoked") && mine.as_array().unwrap().iter().any(|i| i["state"] == "used"));
+    // a signed-in browser is not switched without being asked
+    let (_, inv) = invite(&env, &lea_token, None).await;
+    let body = json!({"secret": inv["secret"], "deviceName": "phone"});
+    let (st, _, v) = raw(&env, "POST", "/v1/invitations/redeem", Some(body.clone()), None, Some(&device), true, &ip).await;
+    assert_eq!((st, err(&v).as_str()), (409, "invitation.session_active"));
+    let mut b = body;
+    b["replace"] = json!(true);
+    let (st, _, v) = raw(&env, "POST", "/v1/invitations/redeem", Some(b), None, Some(&device), true, &ip).await;
+    assert_eq!(st, 200, "{v}");
+}
+
+#[tokio::test]
+async fn the_device_cookie_is_safe() {
+    let env = env().await;
+    let ip = some_ip();
+    let (lea_id, _) = env.person("lea-cookie", &[]).await;
+    let (_, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
+    let (_, h, _) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
+    let c = h.get("set-cookie").unwrap().to_str().unwrap().to_string();
+    for part in ["HttpOnly", "Secure", "SameSite=Strict", "Path=/v1"] {
+        assert!(c.split(';').any(|p| p.trim() == part), "{part} missing: {c}");
+    }
+    assert_eq!(h.get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+    let device = set_cookie_token(&h);
+    let create = json!({"types": {"base:Group": {"name": "via cookie"}}});
+    // reading needs no header; changing does, with the cookie only
+    assert_eq!(raw(&env, "GET", "/v1/me", None, None, Some(&device), false, &ip).await.0, 200);
+    let (st, _, v) = raw(&env, "POST", "/v1/objects", Some(create.clone()), None, Some(&device), false, &ip).await;
+    assert_eq!((st, v["error_id"].as_str()), (400, Some("auth.request_header_missing")));
+    let (st, _, v) = raw(&env, "POST", "/v1/objects", Some(create.clone()), None, Some(&device), true, &ip).await;
+    assert_ne!(v["error_id"].as_str(), Some("auth.request_header_missing"), "{st} {v}");
+    // a bearer request needs no header
+    let (st, _, v) = raw(&env, "POST", "/v1/objects", Some(create), Some(&env.init.token), None, false, &ip).await;
+    assert_eq!(st, 200, "{v}");
+    // no CORS with credentials, also not for a preflight from another origin
+    let resp = reqwest::Client::new()
+        .request(reqwest::Method::OPTIONS, format!("{}/v1/me", env.admin.base_url()))
+        .header("origin", "https://elsewhere.example")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get("access-control-allow-credentials").is_none());
+    assert!(resp.headers().get("access-control-allow-origin").is_none());
+    let (_, h, _) = raw(&env, "GET", "/v1/me", None, None, Some(&device), false, &ip).await;
+    assert!(h.get("access-control-allow-credentials").is_none());
+}
+
+#[tokio::test]
+async fn devices_are_listed_and_revoked() {
+    let env = env().await;
+    let ip = some_ip();
+    let (lea_id, lea) = env.person("lea-dev", &[]).await;
+    let lea_token = lea.issue_token(None, None, None).await.unwrap().token;
+    let (_, inv) = invite(&env, &lea_token, None).await;
+    let (_, h, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
+    let lea_device = set_cookie_token(&h);
+    let lea_device_id = v["device"].as_str().unwrap().to_string();
+    let (_, _, list) = raw(&env, "GET", "/v1/devices", None, None, Some(&lea_device), false, &ip).await;
+    let list = list.as_array().unwrap().clone();
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0]["name"].as_str(), list[0]["current"].as_bool()), (Some("laptop"), Some(true)));
+    // the administrator's device: lea cannot revoke it
+    let (_, inv) = invite(&env, &env.init.token, None).await;
+    let (_, _, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
+    let admin_device = v["device"].as_str().unwrap().to_string();
+    let (st, _, v) = raw(&env, "DELETE", &format!("/v1/devices/{admin_device}"), None, None, Some(&lea_device), true, &ip).await;
+    assert_eq!((st, v["error_id"].as_str()), (404, Some("device.not_found")));
+    // an administrator revokes lea's device: it gets 401 from then on
+    let (st, _, v) = raw(&env, "DELETE", &format!("/v1/devices/{lea_device_id}"), None, Some(&env.init.token), None, false, &ip).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, _, v) = raw(&env, "GET", "/v1/me", None, None, Some(&lea_device), false, &ip).await;
+    assert_eq!((st, v["error_id"].as_str()), (401, Some("auth.revoked_token")));
+    // a device unused for longer than 90 days lapses
+    let (_, inv) = invite(&env, &lea_token, None).await;
+    let (_, h, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
+    let d2 = set_cookie_token(&h);
+    env.store.client().await.unwrap()
+        .execute("UPDATE token SET last_used = now() - interval '91 days', created_at = now() - interval '100 days' WHERE id=$1", &[&Uuid::parse_str(v["device"].as_str().unwrap()).unwrap()])
+        .await.unwrap();
+    let (st, _, v) = raw(&env, "GET", "/v1/me", None, None, Some(&d2), false, &ip).await;
+    assert_eq!((st, v["error_id"].as_str()), (401, Some("auth.unused_token")));
+    let _ = lea_id;
+}
+
+#[tokio::test]
+async fn the_last_admin_keeps_a_way_in() {
+    let env = env().await;
+    let ip = some_ip();
+    let last = |v: &Value| assert_eq!(v["error_id"].as_str(), Some("tenant.last_admin"), "{v}");
+    // a second administrator, deactivated, with a token that is still valid
+    let (bob_id, bob) = env.person("bob-last", &[env.init.admin_group]).await;
+    let bob_token = bob.issue_token(None, None, None).await.unwrap().token;
+    let mut o = Order::new();
+    o.update(bob_id, json!({"base:PersonAccount": {"deactivated": true}}));
+    env.admin.order(&o).await.unwrap();
+    // the administrator signs in on a device, then gives up the start token
+    let (_, inv) = invite(&env, &env.init.token, None).await;
+    let (_, h, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
+    let device = set_cookie_token(&h);
+    let device_id = v["device"].as_str().unwrap().to_string();
+    let start = env.admin.tokens().await.unwrap().into_iter().find(|t| t.account == env.init.admin_account).unwrap().id;
+    let (st, _, v) = raw(&env, "DELETE", &format!("/v1/tokens/{start}"), None, None, Some(&device), true, &ip).await;
+    assert_eq!(st, 200, "{v}");
+    // the device is the last way in: refused, for devices and for tokens alike
+    let (st, _, v) = raw(&env, "DELETE", &format!("/v1/devices/{device_id}"), None, None, Some(&device), true, &ip).await;
+    assert_eq!(st, 409);
+    last(&v);
+    let (_, _, v) = raw(&env, "DELETE", &format!("/v1/tokens/{device_id}"), None, None, Some(&device), true, &ip).await;
+    last(&v);
+    // an expired token of the administrator does not count
+    let (st, _, t) = raw(&env, "POST", "/v1/tokens", Some(json!({"label": "old"})), None, Some(&device), true, &ip).await;
+    assert_eq!(st, 200, "{t}");
+    env.store.client().await.unwrap().execute("UPDATE token SET expires_at = now() - interval '1 second' WHERE id=$1", &[&Uuid::parse_str(t["id"].as_str().unwrap()).unwrap()]).await.unwrap();
+    last(&raw(&env, "DELETE", &format!("/v1/devices/{device_id}"), None, None, Some(&device), true, &ip).await.2);
+    // nor the valid token of the deactivated administrator (bob, see above)
+    // signing out removes the cookie, the device stays valid and the answer says why
+    let (st, h, v) = raw(&env, "POST", "/v1/session/signout", None, None, Some(&device), false, &ip).await;
+    assert_eq!((st, v["revoked"].as_bool(), v["reason"].as_str()), (200, Some(false), Some("tenant.last_admin")), "{v}");
+    let c = h.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(c.starts_with("i3cm_device=;") && c.contains("Max-Age=0"), "{c}");
+    assert_eq!(raw(&env, "GET", "/v1/me", None, None, Some(&device), false, &ip).await.0, 200);
+    // with an active second administrator holding a valid token, the device may go
+    let (st, _, v) = raw(&env, "PATCH", &format!("/v1/objects/{bob_id}"), Some(json!({"types": {"base:PersonAccount": {"deactivated": false}}})), None, Some(&device), true, &ip).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, h, v) = raw(&env, "POST", "/v1/session/signout", None, None, Some(&device), false, &ip).await;
+    assert_eq!((st, v["revoked"].as_bool()), (200, Some(true)), "{v}");
+    assert!(h.get("set-cookie").unwrap().to_str().unwrap().contains("Max-Age=0"));
+    assert_eq!(raw(&env, "GET", "/v1/me", None, None, Some(&device), false, &ip).await.0, 401);
+    let _ = bob_token;
+}
+
+#[tokio::test]
+async fn redeem_attempts_are_limited() {
+    let env = env().await;
+    let ip = some_ip();
+    for _ in 0..10 {
+        let (st, _, v) = redeem(&env, "inv_wrong", &ip).await;
+        assert_eq!((st, v["error_id"].as_str()), (401, Some("invitation.unknown")));
+    }
+    let (st, h, v) = redeem(&env, "inv_wrong", &ip).await;
+    assert_eq!((st, v["error_id"].as_str()), (429, Some("invitation.rate_limited")), "{v}");
+    assert!(h.get("retry-after").is_some() && v["hint"].as_str().is_some());
+    // another address is not affected; after a while the address may try again
+    assert_eq!(redeem(&env, "inv_wrong", &some_ip()).await.0, 401);
+    tokio::time::sleep(std::time::Duration::from_millis(6500)).await;
+    assert_eq!(redeem(&env, "inv_wrong", &ip).await.0, 401);
 }

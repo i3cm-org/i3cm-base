@@ -10,6 +10,7 @@ pub mod aspect;
 pub mod files;
 pub mod fs;
 pub mod generators;
+pub mod invitations;
 pub mod leases;
 pub mod context;
 pub mod drones;

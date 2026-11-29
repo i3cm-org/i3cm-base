@@ -10,8 +10,9 @@ apply to its sub rooms. Objects change rooms with the order operation `move`.
 
 A profile is a collection of rights; the word "role" is kept for business roles in a context (a team
 leader of one team). Profiles come with the modules (`profiles` in `module.ts`) and are listed by
-`GET /v1/profiles`. A right names a sign (`+`, `-` or `block`), kinds (`read`, `write` (includes read),
-`create`, `place`, `remove`, `delete`, `grant`), types (or `*`) and a room.
+`GET /v1/profiles`. A right names a sign (`+`, `-` or `block`), kinds (`read`, `write` (a granted
+write includes read; a `-` or `block` stops exactly the kinds it names, so `block write` leaves an
+object readable), `create`, `place`, `remove`, `delete`, `grant`), types (or `*`) and a room.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -39,7 +40,10 @@ over any reference; conditions give `read`, `write` and `delete` on existing obj
 `place` or `remove`. A `block` may carry a condition too: it stops `read`, `write`, `delete` or
 `remove` of exactly the objects the condition holds for (a booked entry, a signed contract), whatever
 else allows them, on every way of reading (object, lists, views, events, module code); a block with a
-condition on `create` or `place` is refused when the catalog is loaded (`profile.conditional_sign`). A right on a type covers that type's part of every object carrying it, also of
+condition on `create` or `place` is refused when the catalog is loaded (`profile.conditional_sign`).
+A block on `read` or `write` of a supertype stops that supertype's part of an object; a block on
+`delete` or `remove` stops the whole object, whichever of its types or supertypes it names, and a
+block on a part stops deleting its whole. A right on a type covers that type's part of every object carrying it, also of
 objects of a subtype: a right to read documents reads mails as documents (they show in document
 lists, with their document attributes, texts and content), but not what only mails have (sender,
 recipients, headers); that needs a right on mails. Moving an object needs `remove` and `place` on

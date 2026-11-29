@@ -1,0 +1,344 @@
+//! Invitations and devices: people sign in through a one-time link, each device gets a token of
+//! its own (kept by the browser as an HTTP-only cookie). No passwords.
+//!
+//! - An invitation carries a 256-bit secret; only its hash is stored. It is redeemed once,
+//!   atomically, and expires (72 hours by default, at most 30 days).
+//! - Anyone invites themselves (another device); only an administrator invites another account,
+//!   and only a human one (a person account, not an agent, drone or module carrier).
+//! - A device token lapses after 90 days without use and after one year at the latest.
+//! - Revoking a device or token keeps a valid way in for at least one active administrator.
+
+use crate::context::{db, Ctx};
+use crate::tenant::hash_token;
+use crate::Store;
+use base64::Engine;
+use chrono::{DateTime, Duration, Utc};
+use i3cm_core::{BaseError, ErrorKind, Result};
+use serde::{Deserialize, Serialize};
+use tokio_postgres::GenericClient;
+use uuid::Uuid;
+
+/// Default lifetime of an invitation in hours.
+pub const INVITE_TTL_HOURS: i64 = 72;
+/// Longest lifetime of an invitation in hours (30 days).
+pub const INVITE_TTL_MAX_HOURS: i64 = 720;
+/// Devices per account (not revoked, not expired).
+pub const DEVICES_MAX: i64 = 20;
+/// Longest lifetime of a device token in days.
+pub const DEVICE_TTL_DAYS: i64 = 365;
+/// Longest device name.
+pub const DEVICE_NAME_MAX: usize = 100;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvitationIssued {
+    pub id: Uuid,
+    pub account: Uuid,
+    /// The secret, shown once; the link carries it in the fragment (`#invite=<secret>`).
+    pub secret: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvitationInfo {
+    pub id: Uuid,
+    pub account: Uuid,
+    pub created_by: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// `open`, `used`, `revoked` or `expired`.
+    pub state: String,
+}
+
+/// A redeemed invitation: the new device and its token (the token goes into the cookie only).
+#[derive(Debug, Clone)]
+pub struct Redeemed {
+    pub tenant: Uuid,
+    pub account: Uuid,
+    pub device: Uuid,
+    pub token: String,
+    pub expires_at: DateTime<Utc>,
+    /// The tenant is a development tenant (the cookie may go without `Secure` on a plain-HTTP
+    /// development instance).
+    pub development: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub id: Uuid,
+    pub account: Uuid,
+    pub name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_used: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// A 256-bit secret from the operating system's random source, base64url without padding.
+fn new_secret() -> Result<String> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
+    Ok(format!("inv_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)))
+}
+
+fn check_invite_ttl(hours: Option<i64>) -> Result<i64> {
+    let h = hours.unwrap_or(INVITE_TTL_HOURS);
+    if !(1..=INVITE_TTL_MAX_HOURS).contains(&h) {
+        return Err(BaseError::invalid("invitation.bad_ttl", "the lifetime of an invitation is 1 to 720 hours").with("ttl", h));
+    }
+    Ok(h)
+}
+
+fn not_human() -> BaseError {
+    BaseError::invalid("invitation.not_human", "invitations are for active person accounts only; agents, drones and module carriers use tokens")
+}
+
+fn state_of(used: bool, revoked: bool, expired: bool) -> &'static str {
+    if used {
+        "used"
+    } else if revoked {
+        "revoked"
+    } else if expired {
+        "expired"
+    } else {
+        "open"
+    }
+}
+
+impl Store {
+    /// Whether an account is an active person account (not an agent or drone account).
+    pub(crate) async fn is_human<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<bool> {
+        if !self.account_active(c, tenant, account).await? {
+            return Ok(false);
+        }
+        let set = crate::read::types_of(c, tenant, account, None).await?;
+        Ok(self.model.set_is_a(set.keys(), "base:PersonAccount") && !self.model.set_is_a(set.keys(), "base:AgentAccount"))
+    }
+
+    /// Invite an account (default: the caller, for another device). Another account needs the
+    /// right to grant rights at the root room.
+    pub async fn create_invitation(&self, ctx: &Ctx, account: Option<Uuid>, ttl_hours: Option<i64>) -> Result<InvitationIssued> {
+        let hours = check_invite_ttl(ttl_hours)?;
+        let target = account.unwrap_or_else(|| ctx.me());
+        if target != ctx.me() && !Self::may_grant_root(ctx) {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
+        }
+        let c = self.client().await?;
+        if !self.is_human(&**c, ctx.tenant, target).await? {
+            return Err(not_human());
+        }
+        self.insert_invitation(&**c, ctx.tenant, target, ctx.me(), hours).await
+    }
+
+    /// Invite an account without rights check (command line: the first link for the first
+    /// administrator).
+    pub async fn create_invitation_unchecked(&self, tenant: Uuid, account: Uuid, ttl_hours: Option<i64>) -> Result<InvitationIssued> {
+        let hours = check_invite_ttl(ttl_hours)?;
+        let c = self.client().await?;
+        if !self.is_human(&**c, tenant, account).await? {
+            return Err(not_human());
+        }
+        self.insert_invitation(&**c, tenant, account, account, hours).await
+    }
+
+    async fn insert_invitation<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid, by: Uuid, hours: i64) -> Result<InvitationIssued> {
+        let secret = new_secret()?;
+        let expires_at = Utc::now() + Duration::hours(hours);
+        let id: Uuid = c
+            .query_one(
+                "INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING id",
+                &[&tenant, &account, &hash_token(&secret), &by, &expires_at],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        Ok(InvitationIssued { id, account, secret, expires_at })
+    }
+
+    /// Invitations for the caller's account, or with the right to grant rights all of the tenant.
+    /// Secrets are never returned.
+    pub async fn invitations(&self, ctx: &Ctx) -> Result<Vec<InvitationInfo>> {
+        let filter = if Self::may_grant_root(ctx) { None } else { Some(ctx.me()) };
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                "SELECT id, account, created_by, created_at, expires_at, used_at, revoked_at, expires_at <= now() FROM invitation \
+                 WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at DESC, id LIMIT 500",
+                &[&ctx.tenant, &filter],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let (used, revoked): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = (r.get(5), r.get(6));
+                InvitationInfo {
+                    id: r.get(0),
+                    account: r.get(1),
+                    created_by: r.get(2),
+                    created_at: r.get(3),
+                    expires_at: r.get(4),
+                    state: state_of(used.is_some(), revoked.is_some(), r.get(7)).to_string(),
+                    used_at: used,
+                    revoked_at: revoked,
+                }
+            })
+            .collect())
+    }
+
+    /// Revoke an open invitation: one for the caller's account, or any with the right to grant rights.
+    pub async fn revoke_invitation(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
+        let c = self.client().await?;
+        let owner: Option<Uuid> = c.query_opt("SELECT account FROM invitation WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.map(|r| r.get(0));
+        match owner {
+            Some(a) if a == ctx.me() || Self::may_grant_root(ctx) => {
+                c.execute("UPDATE invitation SET revoked_at=now() WHERE id=$1 AND used_at IS NULL AND revoked_at IS NULL", &[&id]).await.map_err(db)?;
+                Ok(())
+            }
+            _ => Err(BaseError::not_found("invitation.not_found", "not allowed or not found").with("id", id.to_string())),
+        }
+    }
+
+    /// Redeem an invitation for a new device: exactly once, also under concurrent attempts.
+    pub async fn redeem_invitation(&self, secret: &str, device_name: Option<&str>) -> Result<Redeemed> {
+        let name = device_name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or("device");
+        if name.chars().count() > DEVICE_NAME_MAX {
+            return Err(BaseError::invalid("device.bad_name", "a device name has at most 100 characters").with("max", DEVICE_NAME_MAX as i64));
+        }
+        let hash = hash_token(secret.trim());
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let row = tx
+            .query_opt(
+                "UPDATE invitation SET used_at=now() WHERE hash=$1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now() RETURNING id, tenant_id, account",
+                &[&hash],
+            )
+            .await
+            .map_err(db)?;
+        let Some(row) = row else {
+            let why = tx
+                .query_opt("SELECT used_at IS NOT NULL, revoked_at IS NOT NULL, expires_at <= now() FROM invitation WHERE hash=$1", &[&hash])
+                .await
+                .map_err(db)?;
+            let unauth = |id: &str, d: &str| BaseError::new(ErrorKind::Unauthenticated, id, d);
+            return Err(match why.map(|r| state_of(r.get(0), r.get(1), r.get(2))) {
+                Some("used") => unauth("invitation.used", "this invitation was already redeemed"),
+                Some("revoked") => unauth("invitation.revoked", "this invitation was revoked"),
+                Some("expired") => unauth("invitation.expired", "this invitation has expired"),
+                _ => unauth("invitation.unknown", "unknown invitation"),
+            });
+        };
+        let (invitation, tenant, account): (Uuid, Uuid, Uuid) = (row.get(0), row.get(1), row.get(2));
+        if !self.is_human(&*tx, tenant, account).await? {
+            return Err(not_human());
+        }
+        let devices: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM token WHERE tenant_id=$1 AND account=$2 AND kind='device' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
+                &[&tenant, &account],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if devices >= DEVICES_MAX {
+            return Err(BaseError::conflict("device.too_many", "this account has the most devices allowed").with("max", DEVICES_MAX));
+        }
+        let token = crate::tenant::new_token();
+        let expires_at = Utc::now() + Duration::days(DEVICE_TTL_DAYS);
+        let device: Uuid = tx
+            .query_one(
+                "INSERT INTO token (hash, tenant_id, account, label, expires_at, kind) VALUES ($1,$2,$3,$4,$5,'device') RETURNING id",
+                &[&hash_token(&token), &tenant, &account, &name, &expires_at],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        tx.execute("UPDATE invitation SET device=$2 WHERE id=$1", &[&invitation, &device]).await.map_err(db)?;
+        let development: bool = tx.query_one("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
+        tx.commit().await.map_err(db)?;
+        Ok(Redeemed { tenant, account, device, token, expires_at, development })
+    }
+
+    /// Devices of the caller; with the right to grant rights those of another account.
+    pub async fn devices(&self, ctx: &Ctx, account: Option<Uuid>) -> Result<Vec<DeviceInfo>> {
+        let who = match account {
+            Some(a) if a != ctx.me() && Self::may_grant_root(ctx) => a,
+            _ => ctx.me(),
+        };
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                "SELECT id, account, label, created_at, last_used, expires_at, revoked_at FROM token WHERE tenant_id=$1 AND account=$2 AND kind='device' ORDER BY created_at, id",
+                &[&ctx.tenant, &who],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows
+            .iter()
+            .map(|r| DeviceInfo { id: r.get(0), account: r.get(1), name: r.get(2), created_at: r.get(3), last_used: r.get(4), expires_at: r.get(5), revoked_at: r.get(6) })
+            .collect())
+    }
+
+    /// Whether a token is a device token.
+    pub async fn is_device(&self, token: Uuid) -> Result<bool> {
+        let c = self.client().await?;
+        Ok(c.query_opt("SELECT kind = 'device' FROM token WHERE id=$1", &[&token]).await.map_err(db)?.is_some_and(|r| r.get(0)))
+    }
+
+    /// Revoke a token or device (`kind`: `Some("device")` for devices only): one's own, or any of
+    /// the tenant with the right to grant rights. Refused with `tenant.last_admin` when it would
+    /// leave no valid way in for an active administrator.
+    pub async fn revoke_credential(&self, ctx: &Ctx, id: Uuid, kind: Option<&str>) -> Result<()> {
+        let (missing, what) = match kind {
+            Some("device") => ("device.not_found", "device"),
+            _ => ("token.not_found", "token"),
+        };
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let owner: Option<Uuid> = tx
+            .query_opt("SELECT account FROM token WHERE tenant_id=$1 AND id=$2 AND ($3::text IS NULL OR kind=$3)", &[&ctx.tenant, &id, &kind])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0));
+        match owner {
+            Some(a) if a == ctx.me() || Self::may_grant_root(ctx) => {}
+            _ => return Err(BaseError::not_found(missing, "not allowed or not found").with("id", id.to_string()).with("kind", what)),
+        }
+        crate::admin::lock_admins(&*tx, ctx.tenant).await?;
+        if !self.keeps_admin_access(&*tx, ctx.tenant, id).await? {
+            return Err(crate::admin::last_admin_error());
+        }
+        tx.execute("UPDATE token SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL", &[&id]).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Whether, without the token `id`, an active administrator (no drone) keeps a valid token or
+    /// device: not revoked, not expired, used within 90 days. A token that is no longer valid
+    /// itself never blocks.
+    pub(crate) async fn keeps_admin_access<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
+        const VALID: &str = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND coalesce(last_used, created_at) >= now() - interval '90 days'";
+        let Some(row) = c.query_opt(&format!("SELECT account FROM token WHERE tenant_id=$1 AND id=$2 AND {VALID}"), &[&tenant, &id]).await.map_err(db)? else {
+            return Ok(true);
+        };
+        let account: Uuid = row.get(0);
+        let mut admins = Vec::new();
+        for a in self.admins_of(c, tenant, false).await? {
+            if !self.is_drone(c, tenant, a).await? {
+                admins.push(a);
+            }
+        }
+        if !admins.contains(&account) {
+            return Ok(true);
+        }
+        Ok(c
+            .query_opt(&format!("SELECT 1 FROM token WHERE tenant_id=$1 AND id<>$2 AND account = ANY($3) AND {VALID} LIMIT 1"), &[&tenant, &id, &admins])
+            .await
+            .map_err(db)?
+            .is_some())
+    }
+}

@@ -11,7 +11,7 @@ import "./components/diagram.js";
 import "./components/issue-list.js";
 import "./components/source-workbench.js";
 import { splitOp, fillParams } from "./lib/actions.js";
-import { el, ApiError, wire, translator, apiPath } from "./lib/i3cm-ui.js";
+import { el, ApiError, wire, translator, apiPath, inviteFromHash } from "./lib/i3cm-ui.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -49,11 +49,14 @@ document.querySelectorAll(".app-name").forEach((e) => (e.textContent = config.ap
 document.title = config.appName;
 
 // ---- API ---------------------------------------------------------------------------------
-let token = load("token");
+// People sign in through an invitation: the device token is an HTTP-only cookie the frame never
+// sees. A pasted token (operators, tests) is kept in memory only, for this page.
+let token = null;
+const authHeaders = () => ({ "X-I3cm-Request": "1", ...(token ? { Authorization: `Bearer ${token}` } : {}) });
 async function api(path, opts = {}) {
-  // only paths of the API: the token never goes to another host
-  const r = await fetch(config.apiBase + apiPath(path), { ...opts, headers: { Authorization: `Bearer ${token}`, "Accept-Language": navigator.language, ...(opts.headers || {}) } });
-  if (r.status === 401) { signOut(); throw new ApiError(401, { error_id: "auth.not_signed_in", description: "not signed in" }); }
+  // only paths of the API: nothing goes to another host
+  const r = await fetch(config.apiBase + apiPath(path), { credentials: "same-origin", ...opts, headers: { ...authHeaders(), "Accept-Language": navigator.language, ...(opts.headers || {}) } });
+  if (r.status === 401) { resetSession(); throw new ApiError(401, { error_id: "auth.not_signed_in", description: "not signed in" }); }
   // errors carry status, error_id, description, hint and params (module code: instanceof ApiError)
   if (!r.ok) throw await ApiError.from(r);
   return r;
@@ -66,7 +69,18 @@ const fileOf = (a, node, name) => api(`/v1/aspects/${encodeURIComponent(a)}/file
 
 // ---- sign in ----------------------------------------------------------------------------
 function show(id) { for (const s of ["#loading", "#login", "#app"]) $(s).hidden = s !== id; }
-function signOut() {
+/** Sign out: the server removes the cookie and revokes the device where it may. */
+async function signOut() {
+  let note = "";
+  try {
+    const r = await fetch(config.apiBase + "/v1/session/signout", { method: "POST", credentials: "same-origin", headers: authHeaders() });
+    const v = await r.json().catch(() => ({}));
+    if (v.revoked === false && v.reason) note = `Signed out in this browser. The device stays valid (${v.reason}): ${v.hint || ""}`;
+  } catch {}
+  resetSession();
+  $("#login-error").textContent = note;
+}
+function resetSession() {
   token = null; store("token");
   // nothing of the previous session stays: catalog, module code state, templates, load errors
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map();
@@ -79,10 +93,10 @@ $("#login form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   token = $("#token").value.trim();
   $("#login-error").textContent = "";
-  try { await start(); store("token", token); }
+  try { await start(); }
   catch (e) { $("#login-error").textContent = e.error_id === "auth.not_signed_in" ? "The token was not accepted." : e.message; }
 });
-$("#logout").addEventListener("click", signOut);
+$("#logout").addEventListener("click", () => signOut());
 $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); });
 
 // ---- tree --------------------------------------------------------------------------------
@@ -557,4 +571,68 @@ window.addEventListener("hashchange", () => {
     select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 });
 
-if (token) start().catch(() => show("#login")); else show("#login");
+// ---- invitation and devices --------------------------------------------------------------
+/** Redeem `#invite=<secret>`: the fragment goes at once; a signed-in browser asks first. */
+async function redeemInvite(secret) {
+  history.replaceState(null, "", location.pathname + location.search);
+  const signedIn = await fetch(config.apiBase + "/v1/me", { credentials: "same-origin" }).then((r) => r.ok).catch(() => false);
+  if (signedIn && !confirm("This browser is signed in already. Switch it to the invited account?")) return start();
+  const deviceName = (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100);
+  const r = await fetch(config.apiBase + "/v1/invitations/redeem", {
+    method: "POST", credentials: "same-origin",
+    headers: { "Content-Type": "application/json", "X-I3cm-Request": "1", "Accept-Language": navigator.language },
+    body: JSON.stringify({ secret, deviceName, replace: signedIn }),
+  });
+  if (!r.ok) {
+    const e = await ApiError.from(r);
+    show("#login");
+    $("#login-error").textContent = `${e.message}${e.hint ? " — " + e.hint : ""}`;
+    return;
+  }
+  return start();
+}
+const fmt = (t) => (t ? new Date(t).toLocaleString(navigator.language) : "—");
+/** Devices of this account, an invitation for another device, open invitations. */
+async function showDevices() {
+  current = null;
+  const page = $("#page");
+  const msg = el("div", { class: "error", role: "status" });
+  const render = async () => {
+    const devices = await (await api("/v1/devices")).json();
+    const invitations = (await (await api("/v1/invitations")).json()).filter((i) => i.state === "open");
+    const revoke = (path) => async () => {
+      try { await api(path, { method: "DELETE" }); msg.textContent = ""; render(); }
+      catch (e) { msg.textContent = `${e.message}${e.hint ? " — " + e.hint : ""}`; }
+    };
+    page.replaceChildren(
+      el("h2", {}, "Devices"),
+      el("table", {}, el("tr", {}, ...["Name", "Signed in", "Last used", "Expires", ""].map((h) => el("th", {}, h))),
+        ...devices.filter((d) => !d.revokedAt).map((d) => el("tr", {},
+          el("td", {}, d.name || "device", d.current ? " (this browser)" : ""), el("td", {}, fmt(d.createdAt)), el("td", {}, fmt(d.lastUsed)), el("td", {}, fmt(d.expiresAt)),
+          el("td", {}, el("fluent-button", { size: "small", onclick: revoke(`/v1/devices/${d.id}`) }, "Revoke"))))),
+      el("h2", {}, "Add a device"),
+      el("p", {}, "Open the link once on the other device. It is valid for 72 hours."),
+      el("fluent-button", { appearance: "primary", onclick: async () => {
+        try {
+          const i = await (await api("/v1/invitations", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).json();
+          const link = i.link.startsWith("/") ? location.origin + i.link : i.link;
+          msg.replaceChildren(el("code", {}, link));
+          navigator.clipboard?.writeText(link).catch(() => {});
+          render();
+        } catch (e) { msg.textContent = `${e.message}${e.hint ? " — " + e.hint : ""}`; }
+      } }, "Create a sign-in link"),
+      msg,
+      invitations.length ? el("h2", {}, "Open invitations") : "",
+      ...invitations.map((i) => el("div", {}, `until ${fmt(i.expiresAt)} `, el("fluent-button", { size: "small", onclick: revoke(`/v1/invitations/${i.id}`) }, "Revoke"))),
+    );
+  };
+  document.querySelector("main").hidden = true;
+  page.hidden = false;
+  await render();
+}
+$("#devices").addEventListener("click", () => showDevices().catch((e) => { $("#page").textContent = e.message; }));
+
+const invite = inviteFromHash(location.hash);
+if (invite) redeemInvite(invite).catch(() => show("#login"));
+// signed in by the device cookie, or not
+else start().catch(() => show("#login"));

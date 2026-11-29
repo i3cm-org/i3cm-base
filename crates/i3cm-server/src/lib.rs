@@ -127,7 +127,7 @@ pub async fn serve_with(store: Store, rt: Option<i3cm_wasm::Runtime>, addr: Sock
     let bound = listener.local_addr()?;
     let app = i3cm_api::router_with(store, rt);
     let task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
             tracing::error!(%e, "server stopped");
         }
     });
@@ -269,7 +269,7 @@ pub async fn serve_full(store: Store, rt: Option<i3cm_wasm::Runtime>, op: Option
         app = app.merge(purge_router(op.token.clone(), store)).merge(operator_router(op));
     }
     let task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
             tracing::error!(%e, "server stopped");
         }
     });

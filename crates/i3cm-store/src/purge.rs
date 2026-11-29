@@ -206,6 +206,7 @@ impl Store {
             counts.insert("assignment".into(), n);
         }
         tx.execute("DELETE FROM token WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+        tx.execute("DELETE FROM invitation WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         // what a purged account still held or left: locks, uploads (files after the commit),
         // drone errors, idempotent answers
         let uploads: Vec<String> =

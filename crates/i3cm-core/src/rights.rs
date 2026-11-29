@@ -32,7 +32,9 @@ pub struct EffRight {
 
 impl EffRight {
     pub fn covers(&self, art: Art, type_name: &str) -> bool {
-        let art_ok = self.arts.contains(&art) || (art == Art::Read && self.arts.contains(&Art::Write));
+        // write includes read for a granted right only: a block or minus names exactly what it stops
+        // (a sealed object stays readable under `block write`)
+        let art_ok = self.arts.contains(&art) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
         let type_ok = self.types.iter().any(|t| t == ANY || t == type_name);
         art_ok && type_ok
     }

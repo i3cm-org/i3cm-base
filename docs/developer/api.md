@@ -1,6 +1,7 @@
 # REST API (v1)
 
-All requests send `Authorization: Bearer <token>` (401 with `auth.missing_token`, `auth.invalid_token`,
+All requests send `Authorization: Bearer <token>` or, for people signed in through an invitation, the
+device cookie (see [Signing in people](#signing-in-people)) (401 with `auth.missing_token`, `auth.invalid_token`,
 `auth.expired_token`, `auth.revoked_token`, `auth.unused_token` or `auth.account_inactive`
 otherwise), except the
 self-description: `GET /` (entry page), `/guide/agents` (guide for agents), `/openapi.json`,
@@ -64,6 +65,11 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | runs kept per generator (`RUN_LOG`) | 100 | | — |
 | failures in a row before a generator rests (`FAILURES_TO_REST`) | 3 | a broken routine must not fail forever | — (state `resting`, a notice) |
 | run of a generator | like an order of module code: 10 s, depth 16 | | `module.timeout`, `module.depth` |
+| lifetime of an invitation (`INVITE_TTL_HOURS`, `INVITE_TTL_MAX_HOURS`) | 72 hours by default, at most 30 days (`ttl` in hours) | misuse of forwarded links | `invitation.bad_ttl` |
+| attempts to redeem invitations (`REDEEM_PER_ADDRESS`, `REDEEM_PER_INSTANCE`) | 10 per minute per address, 100 per minute per instance | guessing, overload | 429 `invitation.rate_limited` |
+| devices per account (`DEVICES_MAX`) | 20 | overview | `device.too_many` |
+| device token (`DEVICE_TTL_DAYS`) | lapses after 90 days without use, at most 1 year | lost devices | `auth.unused_token`, `auth.expired_token` |
+| device name (`DEVICE_NAME_MAX`) | 100 characters | | `device.bad_name` |
 
 ## Orders
 
@@ -523,6 +529,40 @@ tenant without an active account able to grant rights at the root room is refuse
 `tenant.last_admin` (deleting, deactivating or detaching that account, deleting or unlinking its group
 or membership, ending the profile assignment or adding one with `-` or `block` rights). A deactivated
 account cannot act through module code either (impersonation, schedules). Add another administrator first.
+
+## Signing in people
+
+People have no passwords. An administrator invites a person, the person opens the link once, and the
+browser gets a token of its own for that device, kept as a cookie the page cannot read.
+
+- `POST /v1/invitations {"account"?, "ttl"?}` invites the caller (another device; no right needed) or,
+  with the right to grant rights at the root room, another account. Only active person accounts
+  (`base:PersonAccount`) are invited; agents and drones get tokens (`invitation.not_human`). The answer
+  carries `secret` and `link` (`<I3CM_PUBLIC_URL>/#invite=<secret>`) once; the server keeps only a hash.
+  The secret sits in the fragment, so it reaches no server or proxy log.
+- `GET /v1/invitations` lists the caller's invitations (an administrator: all of the tenant) with
+  `state` (`open`, `used`, `revoked`, `expired`), never the secret; `DELETE /v1/invitations/{id}`
+  revokes an open one.
+- `POST /v1/invitations/redeem {"secret", "deviceName"?, "replace"?}` needs no token but the header
+  `X-I3cm-Request: 1`. It succeeds once (`invitation.used`, `invitation.expired`, `invitation.revoked`,
+  `invitation.unknown` otherwise; of two concurrent attempts exactly one wins). A browser that is
+  signed in already gets 409 `invitation.session_active` until the request says `"replace": true`
+  (no silent switch to another account). The answer sets the cookie `i3cm_device` (`HttpOnly`,
+  `SameSite=Strict`, `Path=/v1`, `Secure`) and names account and device; the token is never in the body.
+- With the cookie, a request that changes something must carry `X-I3cm-Request: 1`
+  (`auth.request_header_missing` otherwise); reading requests and requests with a bearer token need no
+  such header. The server sets no CORS headers: the cookie works on the server's own origin only.
+- `GET /v1/devices` lists the caller's devices (`current` marks this one; an administrator: `?account=`),
+  `DELETE /v1/devices/{id}` revokes one (one's own, or any as administrator). A device token lapses
+  after 90 days without use and after one year at the latest.
+- `POST /v1/session/signout` always removes the cookie in the browser and revokes the device, unless that
+  would leave no administrator a way in: then `revoked` is false, `reason` is `tenant.last_admin`, and
+  the device stays valid.
+
+**The last administrator keeps a way in.** Revoking a device or a token (`DELETE /v1/devices/{id}`,
+`DELETE /v1/tokens/{id}`) is refused with 409 `tenant.last_admin` when afterwards no active
+administrator (no drone) would hold a valid token or device: not revoked, not expired, used within 90
+days. An expired token or one of a deactivated account does not count.
 
 ## Modules
 

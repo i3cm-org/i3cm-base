@@ -65,6 +65,17 @@ group or membership, unlinking the membership, ending or overriding its profile 
 `block` rights) is refused with `tenant.last_admin`; make another account an
 administrator first, for example by adding it to the group `admins`.
 
+## Inviting people
+
+People sign in through a link, without a password: `POST /v1/invitations {"account": "<person account id>"}`
+(only administrators invite others, and only person accounts) answers a `link` valid for 72 hours
+(`ttl` in hours, at most 720). Send it to the person; it works once, and the browser that opens it
+becomes a device of that person. `GET /v1/invitations` lists open, used, revoked and expired
+invitations, `DELETE /v1/invitations/{id}` revokes one. `GET /v1/devices?account=<id>` lists a person's
+devices and `DELETE /v1/devices/{id}` revokes a lost one at once. A person adds another device of their
+own in the web interface (Devices, "Create a sign-in link"). The last administrator's last device or
+token cannot be revoked (`tenant.last_admin`).
+
 ## Tokens for agents
 
 An agent gets an account of its own (`base:AgentAccount`) with small profiles cut to its task, and a
