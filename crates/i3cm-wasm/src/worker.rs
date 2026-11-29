@@ -146,6 +146,8 @@ pub struct Input {
 struct Loaded {
     manifest: Manifest,
     record: InstallRecord,
+    /// The signature as checked at load (hex), when signed by a trusted key.
+    sig: Option<String>,
     pre: wit::WorkerPre<State>,
     dir: PathBuf,
 }
@@ -305,7 +307,8 @@ impl Workers {
                 }
                 let comp = Component::new(&engine, &wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
                 let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
-                Ok(Loaded { manifest, record, pre, dir: d.clone() })
+                let sig = if record.signed { sig.map(|b| String::from_utf8_lossy(&b).trim().to_string()) } else { None };
+                Ok(Loaded { manifest, record, sig, pre, dir: d.clone() })
             };
             match one() {
                 Ok(l) => {
@@ -362,8 +365,8 @@ impl Workers {
         if sha256_hex(&pkg) != l.record.sha256 {
             return Err(BaseError::conflict("worker.changed", "the installed package changed since the start").with("worker", name.to_string()));
         }
-        let sig = if l.record.signed { std::fs::read_to_string(l.dir.join("package.tar.gz.sig")).ok().map(|s| s.trim().to_string()) } else { None };
-        Ok((pkg, sig, l.manifest.version.clone()))
+        // the signature as it was checked at load, whatever the file says now
+        Ok((pkg, l.sig.clone(), l.manifest.version.clone()))
     }
 
     /// Whether a worker is installed and runs without tools (checked before inputs are read);
