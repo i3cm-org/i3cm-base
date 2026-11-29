@@ -19,6 +19,16 @@ export function sanitizeName(name, fallback = "download") {
   return n || fallback;
 }
 
+/**
+ * The answer of an operation from its body text: JSON, else the text itself; an empty body is
+ * an empty answer (`{}`, shown as "Done."), and a body that could not be read (null) is none.
+ */
+export function answerOf(text) {
+  if (text == null) return null;
+  if (!text.trim()) return {};
+  try { return JSON.parse(text); } catch { return text; }
+}
+
 /** Read an operation's answer: { message, messageKey, messageArgs, files, open, rest } (rest: the other fields). */
 export function readResult(answer) {
   const out = { message: null, messageKey: null, messageArgs: {}, files: [], open: null, rest: null, raw: answer };

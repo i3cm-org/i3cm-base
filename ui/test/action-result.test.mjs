@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readResult, fileOf, fileName, bytesOf, sanitizeName } from "../lib/action-result.js";
+import { readResult, answerOf, fileOf, fileName, bytesOf, sanitizeName } from "../lib/action-result.js";
 import { fakeApi, installDom } from "../lib/testing.js";
 
 const ID = "6223b40d-800c-42c8-9f05-e42eae097b28";
@@ -72,4 +72,13 @@ test("a download the browser cannot offer is reported, not counted as done", asy
   c.result = { files: [{ name: "a.txt", base64: "YQ==" }] };
   assert.equal(await c.download(0), null);
   assert.ok(text(c).includes("did not offer the file"));
+});
+
+test("the body of an answer: JSON, else text; empty is an empty answer, unreadable is none", () => {
+  assert.deepEqual(answerOf('{"message":"ok"}'), { message: "ok" });
+  assert.equal(answerOf("plain text"), "plain text");
+  assert.deepEqual(answerOf(""), {}, "a success without a body shows Done.");
+  assert.deepEqual(answerOf("  \n"), {});
+  assert.equal(answerOf(null), null, "a body that could not be read shows nothing");
+  assert.ok(readResult(answerOf("")), "an empty answer is shown");
 });
