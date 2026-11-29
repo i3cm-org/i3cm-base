@@ -14,6 +14,7 @@ import "./components/source-workbench.js";
 import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
+import "./components/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
@@ -45,6 +46,7 @@ const UI_DE = {
   "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
   "changes the list does not name": "Änderungen, die die Liste nicht nennt", "No differences.": "Keine Unterschiede.",
   "Edit": "Bearbeiten", "The form is still loading.": "Das Formular lädt noch.", "Someone else saved this object meanwhile. Correct the marked fields, then save again to merge.": "Jemand anderes hat dieses Objekt inzwischen gespeichert. Korrigiere die markierten Felder und speichere erneut, um zusammenzuführen.", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
+  "too large to show here": "zu groß, um es hier zu zeigen", "The answer cannot be saved as a file.": "Die Antwort lässt sich nicht als Datei speichern.", "The browser did not offer the file for saving.": "Der Browser hat die Datei nicht zum Speichern angeboten.", "text": "Text", "file": "Datei", "Open": "Öffnen", "Done.": "Erledigt.", "Downloading": "Wird heruntergeladen",
   "Enter true or false.": "Gib true oder false ein.", "The number is too large for this form.": "Die Zahl ist für dieses Formular zu groß.", "Conflicts": "Konflikte",
   "Someone else saved this object meanwhile, and its current state cannot be read.": "Jemand anderes hat dieses Objekt inzwischen gespeichert, und sein aktueller Stand ist nicht lesbar.",
   "Only the first {n} targets are shown and kept.": "Nur die ersten {n} Ziele werden gezeigt und behalten.", "New object": "Neues Objekt", "New…": "Neu…", "Create an object": "Ein Objekt anlegen", "Open the new object": "Das neue Objekt öffnen", "Start": "Beginnen",
@@ -152,7 +154,7 @@ async function signOut() {
 function resetSession() {
   token = null; store("token");
   // nothing of the previous session stays: catalog, module code state, templates, load errors
-  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map();
+  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); lastAction = null;
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
   current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
@@ -325,8 +327,15 @@ class BaseAction extends HTMLElement {
     this.textContent = "";
     this.btn = el("fluent-button", { appearance: this.getAttribute("appearance") || "outline", onclick: () => this.run() }, label);
     this.msg = el("span", { class: "action-msg", role: "status" });
-    this.append(this.btn, this.msg);
+    this.out = el("base-action-result");
+    Object.assign(this.out, { api: this.api, t: T, mt: textsOf(splitOp(this.getAttribute("op"))?.[0] ?? ""), save: (blob, name) => (save(blob, name), true) });
+    // through the address, so that Back returns here and the link can be kept
+    this.out.addEventListener("open", (ev) => { location.hash = q({ a: "_id", n: `o:${ev.detail}` }); });
+    this.append(this.btn, this.msg, this.out);
+    if (this._pending !== undefined) { this.out.result = this._pending; this._pending = undefined; }
   }
+  /** Show an answer of the operation (also after the frame showed the node again). */
+  set result(answer) { if (this.out) this.out.result = answer; else this._pending = answer; }
   async run() {
     const name = splitOp(this.getAttribute("op"));
     if (!name) { this.msg.textContent = "op must be module/op"; return; }
@@ -336,11 +345,16 @@ class BaseAction extends HTMLElement {
     let params = {};
     try { params = fillParams(JSON.parse(this.getAttribute("params") || "{}"), this.context); }
     catch { this.msg.textContent = "params is not JSON"; return; }
-    this.btn.disabled = true; this.msg.textContent = "…";
+    this.btn.disabled = true; this.msg.textContent = "…"; this.result = null;
+    this.dispatchEvent(new CustomEvent("started", { bubbles: true }));
     try {
       const r = await this.api(`/v1/modules/${encodeURIComponent(module)}/ops/${encodeURIComponent(op)}`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}` }, body: JSON.stringify(params) });
-      const result = await r.json().catch(() => null);
+      // an answer that is not JSON is shown as text
+      const text = await r.text().catch(() => "");
+      let result = null;
+      if (text.trim()) { try { result = JSON.parse(text); } catch { result = text; } }
       this.msg.textContent = "";
+      this.result = result;
       this.dispatchEvent(new CustomEvent("done", { detail: result, bubbles: true }));
     } catch (e) {
       this.msg.replaceChildren(errorView(e, "span"));
@@ -498,6 +512,8 @@ function fmt(v) {
 }
 
 let current = null;
+/** The answer of the last operation run from a node's template: { key: node|op|params, answer }. */
+let lastAction = null;
 async function select(aspect, entry, parentName) {
   if (!$("#page").hidden) hidePage();
   current = { aspect, entry, parentName };
@@ -517,8 +533,18 @@ async function select(aspect, entry, parentName) {
   const summary = moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
   $("#summary").replaceChildren(summary ?? "");
   if (summary) wireModules($("#summary"), summary.i3cmContext);
-  // an open form keeps its edits and its lock: an action then does not show the node again
-  $("#summary").querySelectorAll("base-action").forEach((b) => b.addEventListener("done", () => { if (current?.entry === entry && !formOpen()) select(aspect, entry, parentName); }));
+  // after an operation the node is shown again once; its answer stays under the button that ran it
+  // (by position in the template), and is forgotten when another node is shown; an open form keeps
+  // its edits and its lock, so then the node is not shown again
+  const pending = lastAction;
+  lastAction = null;
+  $("#summary").querySelectorAll("base-action").forEach((b, i) => {
+    const key = `${aspect}|${entry.node ?? entry.id ?? entry.name ?? ""}|${i}|${b.getAttribute("op")}|${b.getAttribute("params") ?? ""}`;
+    if (pending?.key === key) { b.result = pending.answer; requestAnimationFrame(() => b.out?.focusResult()); }
+    b.addEventListener("started", () => { lastAction = null; });
+    // kept only for the reload that follows; with a form open there is none, the answer stays where it is
+    b.addEventListener("done", (ev) => { if (current?.entry === entry && !formOpen()) { lastAction = { key, answer: ev.detail }; select(aspect, entry, parentName); } });
+  });
   tabs([
     ...(isObject ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),
     ...(detail.tabs || []).map((t) => [t.label, async () => tabView(aspect, entry.node, t)]),
@@ -715,7 +741,14 @@ async function preview(aspect, node, name) {
   return wrap;
 }
 async function download(aspect, node, name) { save(await (await fileOf(aspect, node, name)).blob(), name); }
-function save(blob, name) { const a = el("a", { href: URL.createObjectURL(blob), download: name }); document.body.append(a); a.click(); a.remove(); }
+/** Offer bytes for saving. Typed as octet-stream, whatever the server called them, so the browser
+ *  saves them and never shows them in a page of this origin; the object URL is revoked afterwards. */
+function save(blob, name) {
+  const url = URL.createObjectURL(new Blob([blob], { type: "application/octet-stream" }));
+  const a = el("a", { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
 
 // ---- start -------------------------------------------------------------------------------
 async function start() {
