@@ -10,8 +10,11 @@ import "./components/code-editor.js";
 import "./components/diagram.js";
 import "./components/issue-list.js";
 import "./components/source-workbench.js";
+// frame components for people: module console
+import "./components/module-console.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
+import { CONSOLE_DE } from "./lib/texts-de.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -21,6 +24,7 @@ const $ = (s) => document.querySelector(s);
 // and asks the API for hints in the same language: one language on a page.
 const uiLang = (navigator.language || "en").toLowerCase().startsWith("de") ? "de" : "en";
 const UI_DE = {
+  ...CONSOLE_DE,
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
   "Select an entry in the tree.": "Wähle einen Eintrag im Baum.",
@@ -123,7 +127,7 @@ function resetSession() {
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map();
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
-  current = null; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true;
+  current = null; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
   show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
@@ -630,7 +634,8 @@ async function start() {
   tree.replaceChildren(...aspects.map((a) => treeItem(a.name, { node: "", file: false, displayName: a.displayName || a.name, name: a.displayName || a.name }, "")));
   pageButtons();
   // the control panel only for tenant administrators (others get 404 and see no button)
-  $("#drones").hidden = !(await fetch(config.apiBase + "/v1/workers", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false));
+  const admin = await fetch(config.apiBase + "/v1/workers", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false);
+  $("#drones").hidden = !admin; $("#modules").hidden = !admin;
   show("#app");
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get("p")) showPage(h.get("p"));
@@ -760,6 +765,18 @@ async function showDrones(openId) {
   await render(openId);
 }
 $("#drones").addEventListener("click", () => showDrones().catch((e) => { $("#page").textContent = errText(e); }));
+
+// ---- module console (tenant administrators); installing is on operator.html, a page without module code ----
+function showModules() {
+  current = null;
+  const page = $("#page");
+  const c = el("base-module-console");
+  Object.assign(c, { api, t: T });
+  page.replaceChildren(c);
+  document.querySelector("main").hidden = true;
+  page.hidden = false;
+}
+$("#modules").addEventListener("click", () => showModules());
 
 const invite = inviteFromHash(location.hash);
 if (invite) redeemInvite(invite).catch(() => show("#login"));
