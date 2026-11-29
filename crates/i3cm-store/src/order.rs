@@ -969,10 +969,15 @@ impl Exec<'_> {
             Op::Move { id, room } => {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
+                // lock order by id: the object's parts below the target room, the room (shared),
+                // then the rest (parts that turn up meanwhile follow in `lock_parts`)
+                let parts = self.with_parts(id).await?;
+                let below: Vec<Uuid> = parts.iter().copied().filter(|p| *p < target).collect();
+                self.lock(&below).await?;
+                self.hold_target_room(target).await?;
                 self.lock_parts(&[id], false).await?;
                 let (_, from) = self.live(id).await?;
                 let to = self.ctx.rooms.path(target)?;
-                self.hold_target_room(target).await?;
                 self.check_relocate(id, &from, &to).await?;
                 self.relocate(id, target).await?;
                 self.touched.insert(id);

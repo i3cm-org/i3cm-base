@@ -900,7 +900,17 @@ impl HostConnection for HostState {
         };
         let (ops_v, expect): (Value, Map<String, Value>) = match arg {
             Value::Array(_) => (arg, Map::new()),
-            Value::Object(mut o) => (o.remove("ops").unwrap_or(Value::Null), o.remove("expectVersions").and_then(|v| v.as_object().cloned()).unwrap_or_default()),
+            Value::Object(mut o) => {
+                let expect = match o.remove("expectVersions") {
+                    None | Some(Value::Null) => Map::new(),
+                    Some(Value::Object(m)) => m,
+                    Some(_) => {
+                        return Ok(Err(err(BaseError::invalid("order.bad_expect", "expectVersions maps object ids to versions")
+                            .hint("pass {\"<id>\": <version>} with the id and _version of objects read earlier"))))
+                    }
+                };
+                (o.remove("ops").unwrap_or(Value::Null), expect)
+            }
             _ => return Ok(Err(err(bad("neither a list nor an object".into())))),
         };
         let ops: Vec<Op> = match serde_json::from_value(ops_v) {
@@ -921,7 +931,7 @@ impl HostConnection for HostState {
             // objects this order locked before are not checked again when the operations lock them
             let g = self.order.session.lock().await;
             let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-            if let Err(e) = sess.check_expected_locked(ctx.tenant, &expected).await {
+            if let Err(e) = sess.check_expected_locked(&self.order.store, &ctx, &expected).await {
                 return Ok(Err(err(e)));
             }
         }

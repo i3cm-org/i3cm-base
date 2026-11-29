@@ -869,11 +869,12 @@ impl Store {
         if g.target.get("clone").and_then(Value::as_bool) != Some(true) {
             return Err(BaseError::invalid("template.no_clone", "only a generator that clones takes templates").hint("set the target to {\"clone\": true, \"room\": \"<room id>\"}"));
         }
-        let data = self.check_template(ctx, data).await?;
         let mut c = self.client().await?;
         let c = c.transaction().await.map_err(db)?;
-        // the blob collector waits for this insert (and it for a running collection)
+        // the blob collector waits for this insert (and it for a running collection); the content
+        // a template names is checked under this lock, so it cannot be collected in between
         c.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
+        let data = self.check_template(ctx, data).await?;
         c.execute("SELECT 1 FROM generator WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
         let n: i64 = c.query_one("SELECT count(*) FROM generator_template WHERE tenant_id=$1 AND generator_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.get(0);
         if n >= MAX_TEMPLATES {
@@ -888,10 +889,10 @@ impl Store {
     /// `PUT /v1/generators/{id}/templates/{tid}`: replace a template.
     pub async fn put_template(&self, ctx: &Ctx, id: Uuid, tid: Uuid, data: &Value) -> Result<Value> {
         self.changeable_gen(ctx, id).await?;
-        let data = self.check_template(ctx, data).await?;
         let mut c = self.client().await?;
         let c = c.transaction().await.map_err(db)?;
         c.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
+        let data = self.check_template(ctx, data).await?;
         let n = c.execute("UPDATE generator_template SET data=$4 WHERE tenant_id=$1 AND generator_id=$2 AND id=$3", &[&ctx.tenant, &id, &tid, &data]).await.map_err(db)?;
         if n == 0 {
             return Err(BaseError::not_found("template.not_found", "no such template at this generator").with("template", tid.to_string()));

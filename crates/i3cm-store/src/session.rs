@@ -170,22 +170,34 @@ impl Session {
     /// earlier in this order.
     /// Expected versions of objects this order has already locked (they are not checked again
     /// when a later operation locks them): any difference refuses with `version.changed`.
-    pub async fn check_expected_locked(&self, tenant: Uuid, expect: &std::collections::BTreeMap<Uuid, i64>) -> Result<()> {
+    pub async fn check_expected_locked(&self, store: &Store, ctx: &Ctx, expect: &std::collections::BTreeMap<Uuid, i64>) -> Result<()> {
+        let mut changed = vec![];
         for (id, expected) in expect {
             if !self.state.locked.contains(id) {
                 continue;
             }
-            let row = self.client().query_opt("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, id]).await.map_err(db)?;
+            let row = self.client().query_opt("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, id]).await.map_err(db)?;
             let current: i64 = row.map(|r| r.get(0)).unwrap_or(-1);
             if current != *expected {
-                return Err(i3cm_core::BaseError::conflict("version.changed", "the object was changed since it was read")
-                    .with("id", id.to_string())
-                    .with("expected", expected.to_string())
-                    .with("current", current.to_string())
-                    .hint("read the object again and repeat with its version"));
+                changed.push((*id, *expected, current));
             }
         }
-        Ok(())
+        let Some(&(id, expected, current)) = changed.first() else { return Ok(()) };
+        // as for every order: only a caller who may read the objects learns their versions
+        let mut objects = vec![];
+        for (oid, exp, cur) in &changed {
+            if !store.readable_on(self.client(), ctx, *oid).await? {
+                return Err(i3cm_core::BaseError::not_found("rights.denied", "not allowed or not found"));
+            }
+            let view = store.view(self.client(), ctx, *oid, None, "en").await?;
+            objects.push(serde_json::json!({"id": oid, "expected": exp, "current": cur, "object": view}));
+        }
+        Err(i3cm_core::BaseError::conflict("version.changed", "the object was changed since it was read")
+            .with("id", id.to_string())
+            .with("expected", expected.to_string())
+            .with("current", current.to_string())
+            .with("objects", serde_json::Value::Array(objects))
+            .hint("decide on the current state in `objects` and repeat with its version"))
     }
 
     pub fn resolve_id(&self, s: &str) -> Option<Uuid> {

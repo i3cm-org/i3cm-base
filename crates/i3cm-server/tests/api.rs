@@ -1430,6 +1430,30 @@ async fn upload_rules_foreign_expired_checksum_and_sweep() {
     assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.expired"));
 }
 
+/// Hints name the rule the code checks (numbers and fields), not a different one.
+#[tokio::test]
+async fn hints_agree_with_the_rules() {
+    let env = env().await;
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let hint = |v: &Value| v["hint"].as_str().unwrap_or_default().to_string();
+    // a key of 256 characters is too long: the hint states the range the check uses
+    let r = http.post(format!("{base}/v1/orders")).bearer_auth(&env.init.token).header("idempotency-key", "k".repeat(256)).json(&json!({"ops": []})).send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error_id"], json!("idempotency.bad_key"), "{v}");
+    assert!(hint(&v).contains("1 to 255"), "{v}");
+    // unlink without reference and end: the hint names the two forms with their fields
+    let r = http.post(format!("{base}/v1/orders")).bearer_auth(&env.init.token).json(&json!({"ops": [{"op": "unlink", "id": Uuid::new_v4().to_string()}]})).send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error_id"], json!("order.unlink_form"), "{v}");
+    assert!(hint(&v).contains("`end`") && hint(&v).contains("`reference`") && !hint(&v).contains(" to"), "{v}");
+    // a broken open request: the hint names the fields the body takes, not a size
+    let r = http.post(format!("{base}/v1/uploads")).bearer_auth(&env.init.token).header("Content-Type", "application/json").body("{broken").send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error_id"], json!("upload.bad_request"), "{v}");
+    assert!(hint(&v).contains("sha256") && !hint(&v).contains("size"), "{v}");
+}
+
 #[tokio::test]
 async fn idempotent_orders_write_once() {
     let env = env().await;

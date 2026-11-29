@@ -66,7 +66,7 @@ impl Runtime {
                 }
                 true
             }
-            Err(e) if e.error_id == "generator.identity_inactive" => {
+            Err(e) if e.error_id == "generator.identity_inactive" || e.error_id == "auth.account_inactive" => {
                 // deactivated between the check above and the claim
                 if let Err(e2) = store.note_generator_failure(g, due, worker, &e, g.origin != Origin::User, true).await {
                     tracing::warn!(error = %e2.description, "noting a generator failure failed");

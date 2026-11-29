@@ -1745,11 +1745,14 @@ fn module_errors_choose_their_status_and_module_orders_expect_versions() {
         let cur = o["_version"].as_i64().unwrap();
         let (code, v) = e.op("orderRaw", json!({"first": [{"op": "update", "id": id, "types": {"example:Note": {"author": "x"}}}], "order": {"ops": upd("late2"), "expectVersions": {id.clone(): cur - 1}}})).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+        assert_eq!(v["params"]["objects"][0]["object"]["id"].as_str(), Some(id.as_str()), "the conflict carries the current state like every version.changed: {v}");
         // the 0.6.0 form (a plain list) still works
         let (code, v) = e.op("orderRaw", json!({"order": upd("plain")})).await;
         assert_eq!(code, 200, "{v}");
         let (code, v) = e.op("orderRaw", json!({"order": {"ops": upd("bad"), "expectVersions": {"nope": 1}}})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("order.bad_expect")), "{v}");
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": upd("bad2"), "expectVersions": [1]}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("order.bad_expect")), "expectVersions that is not an object is refused, not ignored: {v}");
     });
 }
 
@@ -1993,6 +1996,7 @@ fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
         let (code, v) = e.op("may", json!({"id": a, "art": "fly"})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_art")), "{v}");
+        assert!(v["hint"].as_str().is_some_and(|h| h.contains("remove") && !h.contains("grant")), "the hint names the arts may takes: {v}");
     });
 }
 

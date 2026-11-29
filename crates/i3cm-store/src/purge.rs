@@ -54,13 +54,17 @@ impl Store {
                 .with("tenant", name)
                 .hint("repeat with --confirm <tenant name>"));
         }
-        // files of its uploads (staging) go after the commit
-        let uploads: Vec<String> = tx.query("SELECT id FROM upload WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
-        tx.execute("DELETE FROM upload_part WHERE upload_id = ANY($1)", &[&uploads]).await.map_err(db)?;
         let mut counts = BTreeMap::new();
         // the global lock order: objects, then admins, then leases, then the tenant clock; the tenant's object
         // rows are locked first so running orders of the tenant finish or wait
         tx.query("SELECT id FROM object WHERE tenant_id=$1 ORDER BY id FOR UPDATE", &[&tenant]).await.map_err(db)?;
+        // uploads with their parts: the rows deleted are exactly the ones whose parts go (an upload
+        // opened meanwhile cannot keep parts without its row); their staging files go after the commit
+        let uploads: Vec<String> = tx.query("DELETE FROM upload WHERE tenant_id=$1 RETURNING id", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        tx.execute("DELETE FROM upload_part WHERE upload_id = ANY($1)", &[&uploads]).await.map_err(db)?;
+        if !uploads.is_empty() {
+            counts.insert("upload".to_string(), uploads.len() as u64);
+        }
         let mut tables = tables_with(&*tx, &["tenant_id"]).await?;
         // objects, then everything else (admins among it), then leases, then the clock
         let rank = |t: &str| match t {
