@@ -43,9 +43,10 @@ const UI_DE = {
   "Versions": "Versionen", "Time": "Zeit", "Account": "Konto", "current": "aktuell", "Show": "Zeigen", "Changes": "Änderungen", "{n} versions": "{n} Versionen",
   "Compare A with B": "A mit B vergleichen", "only changes": "nur Änderungen", "No versions.": "Keine Versionen.", "State at version {v}": "Stand zu Version {v}",
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
-  "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "too large to show here": "zu groß, um es hier zu zeigen", "The answer cannot be saved as a file.": "Die Antwort lässt sich nicht als Datei speichern.", "The browser did not offer the file for saving.": "Der Browser hat die Datei nicht zum Speichern angeboten.", "text": "Text", "file": "Datei", "Open": "Öffnen", "Done.": "Erledigt.", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
-  "references or other links changed": "Referenzen oder andere Verknüpfungen geändert", "No differences.": "Keine Unterschiede.",
-  "Edit": "Bearbeiten", "The form is still loading.": "Das Formular lädt noch.", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
+  "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
+  "changes the list does not name": "Änderungen, die die Liste nicht nennt", "No differences.": "Keine Unterschiede.",
+  "Edit": "Bearbeiten", "The form is still loading.": "Das Formular lädt noch.", "Someone else saved this object meanwhile. Correct the marked fields, then save again to merge.": "Jemand anderes hat dieses Objekt inzwischen gespeichert. Korrigiere die markierten Felder und speichere erneut, um zusammenzuführen.", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
+  "too large to show here": "zu groß, um es hier zu zeigen", "The answer cannot be saved as a file.": "Die Antwort lässt sich nicht als Datei speichern.", "The browser did not offer the file for saving.": "Der Browser hat die Datei nicht zum Speichern angeboten.", "text": "Text", "file": "Datei", "Open": "Öffnen", "Done.": "Erledigt.",
   "Enter true or false.": "Gib true oder false ein.", "The number is too large for this form.": "Die Zahl ist für dieses Formular zu groß.", "Conflicts": "Konflikte",
   "Someone else saved this object meanwhile, and its current state cannot be read.": "Jemand anderes hat dieses Objekt inzwischen gespeichert, und sein aktueller Stand ist nicht lesbar.",
   "Only the first {n} targets are shown and kept.": "Nur die ersten {n} Ziele werden gezeigt und behalten.", "New object": "Neues Objekt", "New…": "Neu…", "Create an object": "Ein Objekt anlegen", "Open the new object": "Das neue Objekt öffnen", "Start": "Beginnen",
@@ -423,8 +424,8 @@ function wireModules(root, context) {
 document.addEventListener("i3cm-changed", (ev) => {
   if (!$("#page").hidden) return;
   // an open form keeps its edits and its lock: only its own save shows the object again
-  const form = $("#panels")?.querySelector("base-object-form");
-  if (form?.isConnected && !form.contains(ev.target) && ev.target !== form) return;
+  const form = formOpen();
+  if (form && !form.contains(ev.target) && ev.target !== form) return;
   if (current) select(current.aspect, current.entry, current.parentName);
 });
 /** Fill a module template: `data-attr` takes the attribute values by key, `data-field` a field of the node. */
@@ -533,14 +534,15 @@ async function select(aspect, entry, parentName) {
   $("#summary").replaceChildren(summary ?? "");
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // after an operation the node is shown again once; its answer stays under the button that ran it
-  // (by position in the template), and is forgotten when another node is shown
+  // (by position in the template), and is forgotten when another node is shown; an open form keeps
+  // its edits and its lock, so then the node is not shown again
   const pending = lastAction;
   lastAction = null;
   $("#summary").querySelectorAll("base-action").forEach((b, i) => {
     const key = `${aspect}|${entry.node ?? entry.id ?? entry.name ?? ""}|${i}|${b.getAttribute("op")}|${b.getAttribute("params") ?? ""}`;
     if (pending?.key === key) { b.result = pending.answer; requestAnimationFrame(() => b.out?.focusResult()); }
     b.addEventListener("started", () => { lastAction = null; });
-    b.addEventListener("done", (ev) => { lastAction = { key, answer: ev.detail }; if (current?.entry === entry) select(aspect, entry, parentName); });
+    b.addEventListener("done", (ev) => { lastAction = { key, answer: ev.detail }; if (current?.entry === entry && !formOpen()) select(aspect, entry, parentName); });
   });
   tabs([
     ...(isObject ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),
@@ -570,11 +572,13 @@ function detailsView(detail, id) {
     f.addEventListener("cancel", () => { if (current) select(current.aspect, current.entry, current.parentName); else show(); });
     f.addEventListener("saved", (ev) => { savedNote = { id, text: T(ev.detail.mode === "create" ? "Created." : "Saved."), warnings: ev.detail.answer?.warnings ?? [] }; });
     box.replaceChildren(f);
-    f.edit(id);
+    f.edit(id).then(() => f.focusFirst());
   };
   show();
   return box;
 }
+/** The object form open in the detail pane, if any. */
+function formOpen() { const f = $("#panels")?.querySelector("base-object-form"); return f?.isConnected ? f : null; }
 /** The note of the last save, shown once by the details of that object. */
 let savedNote = null;
 

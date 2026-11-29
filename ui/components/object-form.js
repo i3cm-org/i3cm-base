@@ -137,7 +137,8 @@ export class BaseObjectForm extends HTMLElement {
     for (const f of this.#fields) if (f.kind === "attr") {
       this.#raw[f.key] = toInput(f, this.#original[f.key]);
       const v = this.#original[f.key];
-      if (f.widget === "textarea" && v && typeof v === "object" && v.format) this.#format[f.key] ??= v.format;
+      // the format of the state taken (after a conflict: theirs); mine is put back where my text stays
+      if (f.widget === "textarea") { if (v && typeof v === "object" && v.format) this.#format[f.key] = v.format; else delete this.#format[f.key]; }
     }
   }
 
@@ -151,7 +152,8 @@ export class BaseObjectForm extends HTMLElement {
         const page = await (await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=${ENDS_PAGE}&offset=${offset}`)).json();
         if (gen !== this.#gen) return null;
         list.push(...page);
-        if (page.length < ENDS_PAGE) break;
+        // the server leaves out what the caller may not read after paging: only an empty page ends the list
+        if (page.length === 0) break;
         if (offset + ENDS_PAGE >= ENDS_MAX) this.#truncated.add(f.key);
       }
       for (const s of list) this.#names.set(s.id, s.displayName || s.id);
@@ -233,7 +235,10 @@ export class BaseObjectForm extends HTMLElement {
     const gen = this.#gen, mode = this.#mode, savedId = this.#id;
     this.#busy = true; this.#errors = { fields: {}, general: [] }; this.#note = null; this.render();
     try { return await this.#sendIn(dry, o, gen, mode, savedId); }
-    finally { if (gen === this.#gen && this.#busy) { this.#busy = false; this.render(); } }
+    finally {
+      if (gen === this.#gen && this.#busy) { this.#busy = false; this.render(); }
+      if (gen === this.#gen && Object.keys(this.#errors.fields).length) this.focusFirst();
+    }
   }
 
   async #sendIn(dry, o, gen, mode, savedId) {
@@ -274,7 +279,11 @@ export class BaseObjectForm extends HTMLElement {
       if (!current) try { current = await (await this.api(`/v1/objects/${encodeURIComponent(this.#id)}`)).json(); } catch {}
       if (gen !== this.#gen) return;
       if (!current) { this.#errors = { fields: {}, general: [this.t("Someone else saved this object meanwhile, and its current state cannot be read.")] }; return; }
-      const mine = this.values().values ?? {};
+      const read = this.values();
+      // an input that cannot be read now would count as "no change" and be overwritten by theirs: stop
+      if (read.errors) { this.#errors = { ...read.errors, general: [this.t("Someone else saved this object meanwhile. Correct the marked fields, then save again to merge.")] }; return; }
+      const mine = read.values;
+      const myFormats = { ...this.#format };
       const m = merge(this.#original, valuesOf(current), mine);
       // links: three-way per reference, from the links read, the current ones and the form
       const baseLinks = Object.fromEntries(Object.entries(this.#links).map(([k, l]) => [k, l.map((x) => x.id)]));
@@ -283,7 +292,11 @@ export class BaseObjectForm extends HTMLElement {
       const links = await this.#readLinks(this.#id, gen);
       if (!links) return;
       this.#apply(current);
-      for (const f of this.#fields.filter((x) => x.kind === "attr")) this.#raw[f.key] = toInput(f, m.values[f.key]);
+      for (const f of this.#fields.filter((x) => x.kind === "attr")) {
+        this.#raw[f.key] = toInput(f, m.values[f.key]);
+        // where my text stays, my format stays with it
+        if (f.widget === "textarea" && !same(m.values[f.key], this.#original[f.key]) && myFormats[f.key]) this.#format[f.key] = myFormats[f.key];
+      }
       this.#links = links;
       const refConflicts = [];
       for (const f of this.#fields.filter((x) => x.kind === "ref")) {
@@ -296,7 +309,11 @@ export class BaseObjectForm extends HTMLElement {
       return;
     }
     if (e instanceof ApiError && e.error_id === "lock.held") {
-      this.#note = { kind: "lock", holder: e.params?.holder ?? null, expires: e.params?.expires ?? null, own: !!this.#lock };
+      // own: the holder is the signed-in account (a lock of this form, or of another tab of the same person)
+      let me = null;
+      try { me = (await (await this.api("/v1/me")).json()).id ?? null; } catch {}
+      const holder = e.params?.holder ?? null;
+      this.#note = { kind: "lock", holder, expires: e.params?.expires ?? null, own: holder && me ? holder === me : !!this.#lock };
       await this.#loadLocks(gen);
       return;
     }
@@ -312,7 +329,11 @@ export class BaseObjectForm extends HTMLElement {
   /** After a conflict: take their value for a field (mine stays otherwise). */
   takeTheirs(key) {
     const f = this.#fields.find((x) => x.key === key);
-    if (f?.kind === "attr") this.#raw[key] = toInput(f, this.#original[key]);
+    if (f?.kind === "attr") {
+      this.#raw[key] = toInput(f, this.#original[key]);
+      const v = this.#original[key];
+      if (f.widget === "textarea") { if (v && typeof v === "object" && v.format) this.#format[key] = v.format; else delete this.#format[key]; }
+    }
     if (f?.kind === "ref") this.#refs[key] = (this.#links[key] ?? []).map((x) => x.id);
     if (this.#note?.kind === "conflict") this.#note.conflicts = this.#note.conflicts.filter((c) => c.key !== key);
     this.render();
@@ -368,6 +389,12 @@ export class BaseObjectForm extends HTMLElement {
     if (key) this.querySelector?.(`[data-focus="${CSS.escape(`${key}#pick`)}"]`)?.focus?.();
   }
 
+  /** Focus the first field with an error, else the first input (after opening the form). */
+  focusFirst() {
+    const target = this.querySelector?.(".of-invalid .of-input, .of-invalid [role=group]") ?? this.querySelector?.("fieldset:not([disabled]) .of-input");
+    target?.focus?.();
+  }
+
   #msg(e) { return e?.hint ? `${e.message} — ${e.hint}` : e?.message ?? String(e); }
   #time(s) { if (!s) return "—"; try { return new Date(s).toLocaleString(this.lang || undefined); } catch { return new Date(s).toLocaleString(); } }
 
@@ -396,7 +423,7 @@ export class BaseObjectForm extends HTMLElement {
       this.#foreignLocks.length ? el("p", { class: "of-lock-info", role: "status" }, this.#foreignLocks.map((l) => fill(t(l.scope === "content" ? "Being edited in an online office until {time} (attributes stay writable)." : "Locked by someone else until {time}."), { time: this.#time(l.expires) })).join(" ")) : null,
       this.#renderNote(),
       this.#errors.general.length ? el("div", { class: "error", role: "alert" }, this.#errors.general.map((m) => el("div", {}, m))) : null,
-      ...groups.map((g) => el("fieldset", { class: "of-group", disabled: this.#readonly.has(g) },
+      ...groups.map((g) => el("fieldset", { class: "of-group", disabled: this.#readonly.has(g) || busy },
         el("legend", {}, g, this.#readonly.has(g) ? ` (${t("implied, read only")})` : ""),
         ...this.#fields.filter((f) => f.type === g).map((f) => this.#renderField(f)))),
       el("div", { class: "of-bar" },
@@ -484,7 +511,8 @@ export class BaseObjectForm extends HTMLElement {
     const choose = (sid) => this.setRefs(f.key, [...chosen, sid]);
     const filterIn = el("input", { class: "of-input", "data-focus": `${f.key}#filter`, "aria-label": f.target === "*" ? t("object id") : t("filter loaded entries"),
       placeholder: f.target === "*" ? t("object id") : t("filter loaded entries"), value: p?.filter ?? "",
-      oninput: (ev) => { if (this.#picker) { this.#picker.filter = ev.target.value; this.render(); } } });
+      oninput: (ev) => { if (this.#picker) { this.#picker.filter = ev.target.value; this.render(); } },
+      onkeydown: (ev) => { if (ev.key === "Escape") { ev.preventDefault(); this.closePicker(); } else if (ev.key === "ArrowDown") { ev.preventDefault(); this.querySelector?.(".of-options li")?.focus?.(); } } });
     const items = p ? p.items.filter((s) => !p.filter || (s.displayName ?? "").toLowerCase().includes(p.filter.toLowerCase()) || s.id.startsWith(p.filter)) : [];
     const keys = (ev, sid) => {
       if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); choose(sid); }
