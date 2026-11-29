@@ -15,6 +15,7 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
+import { answerOf } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
@@ -349,13 +350,8 @@ class BaseAction extends HTMLElement {
     this.dispatchEvent(new CustomEvent("started", { bubbles: true }));
     try {
       const r = await this.api(`/v1/modules/${encodeURIComponent(module)}/ops/${encodeURIComponent(op)}`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}` }, body: JSON.stringify(params) });
-      // an answer that is not JSON is shown as text
-      // a body that cannot be read is not an empty answer: it shows nothing rather than "Done."
-      const text = await r.text().catch(() => null);
-      let result = null;
-      // a success without a body counts as an empty answer ("Done.")
-      if (text == null) result = null;
-      else if (text.trim()) { try { result = JSON.parse(text); } catch { result = text; } } else result = {};
+      // JSON or text; a success without a body is an empty answer ("Done."), an unreadable body none
+      const result = answerOf(await r.text().catch(() => null));
       this.msg.textContent = "";
       this.result = result;
       this.dispatchEvent(new CustomEvent("done", { detail: result, bubbles: true }));

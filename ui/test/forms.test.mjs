@@ -315,7 +315,7 @@ test("a reference with exactly as many targets as the form reads is not reported
   const page = (o) => Array.from({ length: 200 }, (_, i) => ({ id: `t${o + i}`, link: `l${o + i}`, displayName: `T${o + i}` }));
   const routes = { "GET /v1/objects/o": { body: obj(7) }, "GET /v1/types/tasks%3ATask": { body: taskDef }, "GET /v1/objects/o/ends/parent?limit=200&offset=0": { body: [] }, "GET /v1/objects/o/locks": { body: { locks: [] } } };
   for (let o = 0; o < 2000; o += 200) routes[`GET /v1/objects/o/ends/editor?limit=200&offset=${o}`] = { body: page(o) };
-  routes["GET /v1/objects/o/ends/editor?limit=1&offset=2000"] = { body: [] };
+  routes["GET /v1/objects/o/ends/editor?limit=200&offset=2000"] = { body: [] };
   const f = document.createElement("base-object-form");
   f.api = fakeApi(routes);
   document.connect(f);
@@ -323,13 +323,68 @@ test("a reference with exactly as many targets as the form reads is not reported
   assert.ok(!f.textContent.includes("Only the first"), "2000 targets and none beyond: not cut");
   // the text of the test DOM is collected below the fields
   const text = (e) => (e?.children ?? []).map((c) => (typeof c === "string" ? c : c?.children?.length ? text(c) : c?.textContent ?? "")).join("");
-  routes["GET /v1/objects/o/ends/editor?limit=1&offset=2000"] = { body: [{ id: "x" }] };
+  routes["GET /v1/objects/o/ends/editor?limit=200&offset=2000"] = { body: [{ id: "x" }] };
   f.api = fakeApi(routes);
   await f.edit("o");
   assert.ok(text(f).includes("Only the first"), "a target beyond: cut");
-  routes["GET /v1/objects/o/ends/editor?limit=1&offset=2000"] = { status: 500, body: { error_id: "internal" } };
+  routes["GET /v1/objects/o/ends/editor?limit=200&offset=2000"] = { status: 500, body: { error_id: "internal" } };
   f.api = fakeApi(routes);
   await f.edit("o");
   assert.ok(text(f).includes("Only the first"), "a failed probe counts as cut, and the form still loads");
   assert.equal(f.errors.general.length, 0);
+});
+
+test("after a check the focus returns to the control that sent it, unless it moved elsewhere meanwhile", async () => {
+  // the test DOM has no focus: the browser's part is played here (activeElement, contains, [data-focus])
+  const all = (e) => (e?.children ?? []).flatMap((c) => (c instanceof HTMLElement ? [c, ...all(c)] : []));
+  let moveTo = null;
+  const f = form({ "GET /v1/objects/o": { body: obj(7) }, "POST /v1/orders": ({ body }) => { document.activeElement = moveTo();
+    return body.dry_run ? { body: { txn: 8, dry_run: true } } : { status: 500, body: { error_id: "internal", description: "refused" } }; } });
+  f.contains = (e) => all(f).includes(e);
+  f.querySelector = (sel) => { const m = /^\[data-focus="(.*)"\]$/.exec(sel); return m ? all(f).find((e) => e.getAttribute("data-focus") === m[1]) ?? null : HTMLElement.prototype.querySelector.call(f, sel); };
+  const hadCss = "CSS" in globalThis;
+  globalThis.CSS ??= { escape: (s) => s };
+  const prior = HTMLElement.prototype.focus;
+  HTMLElement.prototype.focus = function () { document.activeElement = this; };
+  document.body = new HTMLElement("body");
+  try {
+    await f.edit("o");
+    f.setValue("tasks:Task.status", "done");
+    const control = () => all(f).find((e) => e.getAttribute("data-focus") === "check");
+    assert.ok(control(), "the form has a check button with data-focus");
+    // the disabled fieldsets drop the focus to the body: it comes back to the button
+    document.activeElement = control();
+    moveTo = () => document.body;
+    await f.check();
+    assert.equal(document.activeElement, control());
+    // someone clicked elsewhere while the check ran: the focus stays there
+    const elsewhere = new HTMLElement("input");
+    document.activeElement = control();
+    moveTo = () => elsewhere;
+    await f.check();
+    assert.equal(document.activeElement, elsewhere);
+    // nor when it went to another field of the same form
+    const field = () => all(f).find((e) => { const k = e.getAttribute("data-focus"); return k && k !== "check" && k !== "save"; });
+    assert.ok(field(), "the form has a field with data-focus");
+    document.activeElement = control();
+    moveTo = () => field();
+    await f.check();
+    assert.equal(document.activeElement.getAttribute("data-focus"), field().getAttribute("data-focus"));
+    // the focus on nothing at all: back to the button
+    document.activeElement = control();
+    moveTo = () => null;
+    await f.check();
+    assert.equal(document.activeElement, control());
+    // a refused save without a field error: back to "Save", unless the focus moved
+    const save = () => all(f).find((e) => e.getAttribute("data-focus") === "save");
+    document.activeElement = save();
+    moveTo = () => document.body;
+    await f.save();
+    assert.ok(f.errors.general.length, "the save was refused");
+    assert.equal(document.activeElement, save());
+    document.activeElement = save();
+    moveTo = () => elsewhere;
+    await f.save();
+    assert.equal(document.activeElement, elsewhere);
+  } finally { HTMLElement.prototype.focus = prior; delete document.activeElement; delete document.body; if (hadCss === false) delete globalThis.CSS; }
 });

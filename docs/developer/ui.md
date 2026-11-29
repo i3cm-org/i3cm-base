@@ -377,8 +377,10 @@ checks everything again.
   without rebuilding the form. After a refused check or save (by the server, or because of an
   input the form cannot read), the focus goes to the first field with an error. Otherwise,
   after a check or a refused save, the control that sent the order (Enter in a field, "Save",
-  "Check") gets the focus back, else "Save". After a successful save the form is rebuilt and
-  the focus is not restored.
+  "Check") gets the focus back, else "Save", but only if the focus is then on nothing, on the
+  page body or still on that control: if it was moved meanwhile (even to another field of the
+  form), it stays there. After a successful save the form is rebuilt and the focus is not
+  restored.
 * **Conflicts:** if someone else saved the object meanwhile, the order is refused with
   `version.changed` (see [api.md](api.md#versions-and-conflicts)). The form takes the current
   state from `params.objects` (or reads the object again), reads the current links and merges three
@@ -466,8 +468,9 @@ Known limits:
   server. A far entry is reached with "Load more".
 * At most 2000 targets of a reference are read (10 pages of 200, counted before the server
   leaves out unreadable ones). Further ones are not shown and not touched; the field says so.
-  The form asks for one more target to find out: a list that ends exactly at 2000 is not shown
-  as cut.
+  The form asks for one more page (200) beyond them to find out: a list that ends exactly at
+  2000 is not shown as cut, and an unreadable target right behind the 2000 does not hide
+  readable ones after it. If that request fails, the list counts as cut.
 * There is no warning before unsaved edits are discarded: selecting another node in the tree
   or following a link drops the form.
 * One type per new object: the page does not offer to combine types, and types are not attached
@@ -549,7 +552,7 @@ Rules of reading:
   and spaces are removed; the name is cut to 200 characters.
 * An empty answer shows "Done.": `{}`, and also a success without a body, which counts as `{}`.
   No answer shows nothing: while the operation runs and when it was refused; a JSON `null`
-  shows nothing either.
+  and a body that cannot be read show nothing either (not "Done.").
 * Downloads go through the frame's `api`, so they carry the token and stay on the same origin.
   The button shows "…" while its download runs, with the accessible name "Downloading <name>"
   and `aria-busy`; an error of the download is shown in the answer with its hint.

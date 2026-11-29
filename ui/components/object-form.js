@@ -156,8 +156,9 @@ export class BaseObjectForm extends HTMLElement {
         if (page.length === 0) break;
         if (offset + ENDS_PAGE >= ENDS_MAX) {
           // read as much as the form keeps: only a target beyond it means the list is cut
-          // a failed probe only decides the hint: then the list counts as cut (the safe side)
-          const beyond = await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=1&offset=${ENDS_MAX}`).then((r) => r.json()).catch(() => [null]);
+          // a failed probe only decides the hint: then the list counts as cut (the safe side);
+          // a whole page, because the server leaves out unreadable targets after paging
+          const beyond = await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=${ENDS_PAGE}&offset=${ENDS_MAX}`).then((r) => r.json()).catch(() => [null]);
           if (gen !== this.#gen) return null;
           if (beyond.length) this.#truncated.add(f.key);
         }
@@ -247,9 +248,16 @@ export class BaseObjectForm extends HTMLElement {
     finally {
       if (gen === this.#gen && this.#busy) { this.#busy = false; this.render(); }
       if (gen === this.#gen && Object.keys(this.#errors.fields).length) this.focusFirst();
-      // only when the order came from a control of the form (not from a call while the focus was elsewhere)
-      else if (gen === this.#gen && this.isConnected && focusKey != null) (this.querySelector?.(`[data-focus="${CSS.escape(focusKey)}"]`) ?? this.querySelector?.('[data-focus="save"]'))?.focus?.();
+      // only when the order came from a control of the form (not from a call while the focus was elsewhere),
+      // and only when the focus was not moved meanwhile (it is on nothing, the body or still that control)
+      else if (gen === this.#gen && this.isConnected && focusKey != null && this.#focusFree(focusKey)) (this.querySelector?.(`[data-focus="${CSS.escape(focusKey)}"]`) ?? this.querySelector?.('[data-focus="save"]'))?.focus?.();
     }
+  }
+
+  /** The focus is on nothing, on the body or still on the control `key` (render keeps it there): giving it back takes it from no one. */
+  #focusFree(key) {
+    const now = globalThis.document?.activeElement;
+    return !now || now === globalThis.document?.body || (!!this.contains?.(now) && now.getAttribute?.("data-focus") === key);
   }
 
   async #sendIn(dry, o, gen, mode, savedId) {
