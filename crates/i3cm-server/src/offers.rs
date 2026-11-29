@@ -31,6 +31,26 @@ pub const OFFERS: &[Offer] = &[
     },
 ];
 
+/// Tools for drones: an unmodified official image with `i3cm-runner` mounted read-only as its
+/// entrypoint, alone on an internal network, no published port, no Docker socket.
+pub const TOOLS: &[Offer] = &[
+    Offer {
+        name: "ocrmypdf",
+        what: "OCRmyPDF as a tool for drones (text layer for scans), driven by i3cm-runner",
+        files: &[("tools/ocrmypdf.yaml", include_str!("../../../deploy/offers/tools/ocrmypdf.yaml"))],
+    },
+    Offer {
+        name: "docling",
+        what: "docling (command line) as a tool for drones (documents to Markdown), driven by i3cm-runner",
+        files: &[("tools/docling.yaml", include_str!("../../../deploy/offers/tools/docling.yaml"))],
+    },
+    Offer {
+        name: "converter",
+        what: "collabora/code as a document converter for drones (not the online office), driven by i3cm-runner",
+        files: &[("tools/converter.yaml", include_str!("../../../deploy/offers/tools/converter.yaml"))],
+    },
+];
+
 /// Offers without an overlay: named so the operator knows they exist.
 pub const NOTES: &[(&str, &str)] = &[
     ("external", "an online office run elsewhere: `offers external <office-url>`"),
@@ -113,6 +133,55 @@ pub fn list() {
     for (n, w) in NOTES {
         println!("{n:<12} {w}");
     }
+    for o in TOOLS {
+        println!("tool {:<7} {}", o.name, o.what);
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// Write a tool offer: its overlay, the runner binary (copied, mode 0755) and its checksum. The
+/// checksum the runner's release names is required: a different binary, a malformed checksum or a
+/// file that is no 64-bit Linux executable for amd64 or arm64 is refused before anything is
+/// written; the checksum is kept in `offers/tools/runner.sha256`.
+pub fn tool(dir: &Path, name: &str, runner: &Path, expect_sha256: &str) -> Result<()> {
+    let Some(o) = TOOLS.iter().find(|o| o.name == name) else {
+        bail!("no tool offer {name}; `i3cm-server offers list` names them");
+    };
+    let bytes = std::fs::read(runner).with_context(|| format!("cannot read the runner {}", runner.display()))?;
+    let want = expect_sha256.trim().to_ascii_lowercase();
+    if want.len() != 64 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("--runner-sha256 needs the 64 hex digits the runner's release names");
+    }
+    // a 64-bit little-endian ELF executable for amd64 (62) or arm64 (183), not a script or archive
+    let elf_ok = bytes.len() >= 20 && &bytes[..4] == b"\x7fELF" && bytes[4] == 2 && bytes[5] == 1 && matches!(u16::from_le_bytes([bytes[18], bytes[19]]), 62 | 183);
+    if !elf_ok {
+        bail!("{} is not a 64-bit Linux executable for amd64 or arm64; take i3cm-runner from its release", runner.display());
+    }
+    let sum = sha256_hex(&bytes);
+    if want != sum {
+        bail!("the runner's SHA-256 is {sum}, the release names {want}: not written");
+    }
+    for (rel, content) in o.files {
+        write(dir, rel, content)?;
+    }
+    let bin = dir.join("offers/tools/bin");
+    std::fs::create_dir_all(&bin).with_context(|| format!("cannot create {}", bin.display()))?;
+    let target = bin.join("i3cm-runner");
+    std::fs::write(&target, &bytes).with_context(|| format!("cannot write {}", target.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+    }
+    println!("wrote {} (sha256 {sum})", target.display());
+    write(dir, "tools/runner.sha256", &format!("{sum}  i3cm-runner\n"))?;
+    println!("start: docker compose -f compose.ui.yaml -f offers/tools/{name}.yaml up -d");
+    println!("a drone joins the network i3cm-tool-{name} and reaches the runner at tool-{name}:8700 (files: :8701)");
+    Ok(())
 }
 
 /// Write an offer's overlay and the settings next to the compose file in `dir`.
@@ -214,6 +283,51 @@ mod tests {
             assert!(yaml.contains("I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}"), "{}: the proxy allows the office origin", o.name);
             assert!(yaml.contains("${I3CM_OFFICE_BIND:-127.0.0.1:9980}:9980"), "{}: the plain office port is bound as configured", o.name);
         }
+    }
+
+    #[test]
+    fn tools_run_the_runner_alone_on_an_internal_network() {
+        for o in TOOLS {
+            let (_, yaml) = o.files[0];
+            assert!(!yaml.contains("ports:") && !yaml.contains("expose:"), "{}: no published port", o.name);
+            assert!(!yaml.contains("docker.sock") && !yaml.contains("privileged"), "{}: no Docker socket, not privileged", o.name);
+            assert!(yaml.contains("entrypoint: [\"/i3cm/i3cm-runner\"]"), "{}: the runner is the entrypoint", o.name);
+            assert!(yaml.contains("./offers/tools/bin/i3cm-runner:/i3cm/i3cm-runner:ro"), "{}: the runner is mounted read-only", o.name);
+            assert!(yaml.contains(&format!("networks: [tool-{}]", o.name)), "{}: only its own network", o.name);
+            assert!(yaml.contains(&format!("name: i3cm-tool-{}\n    internal: true", o.name)), "{}: the network is internal", o.name);
+            assert!(!yaml.contains("\n  server:") && !yaml.contains("\n  web:") && !yaml.contains("\n  office:"), "{}: nothing shared with the server or the office", o.name);
+            assert!(!yaml.contains(":-latest}"), "{}: no moving default tag", o.name);
+        }
+    }
+
+    #[test]
+    fn a_tool_offer_checks_the_runner() {
+        let dir = std::env::temp_dir().join(format!("i3cm-offers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let runner = dir.join("runner");
+        // an ELF header: 64 bit, little endian, machine at offset 18
+        let elf = |machine: u16| {
+            let mut b = b"\x7fELF\x02\x01\x01".to_vec();
+            b.resize(18, 0);
+            b.extend_from_slice(&machine.to_le_bytes());
+            b.extend_from_slice(b"rest of a runner");
+            b
+        };
+        std::fs::write(&runner, b"#!/bin/sh\necho\n").unwrap();
+        assert!(tool(&dir, "ocrmypdf", &runner, &sha256_hex(b"#!/bin/sh\necho\n")).is_err(), "a script is no runner");
+        std::fs::write(&runner, elf(3)).unwrap();
+        assert!(tool(&dir, "ocrmypdf", &runner, &sha256_hex(&elf(3))).is_err(), "an i386 binary is no runner here");
+        std::fs::write(&runner, elf(62)).unwrap();
+        let sum = sha256_hex(&elf(62));
+        assert!(tool(&dir, "ocrmypdf", &runner, &"0".repeat(64)).is_err(), "another checksum is refused");
+        assert!(tool(&dir, "ocrmypdf", &runner, "").is_err() && tool(&dir, "ocrmypdf", &runner, "abc").is_err(), "a checksum is required");
+        assert!(!dir.join("offers/tools/ocrmypdf.yaml").exists(), "nothing written when refused");
+        tool(&dir, "ocrmypdf", &runner, &sum.to_uppercase()).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("offers/tools/runner.sha256")).unwrap(), format!("{sum}  i3cm-runner\n"));
+        assert!(dir.join("offers/tools/bin/i3cm-runner").is_file() && dir.join("offers/tools/ocrmypdf.yaml").is_file());
+        assert!(tool(&dir, "nmap", &runner, &sum).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -40,6 +40,19 @@ enum OffersCmd {
         #[arg(long, default_value = ".")]
         dir: std::path::PathBuf,
     },
+    /// Write a tool offer for drones (ocrmypdf, docling, converter): overlay plus the runner binary
+    Tool {
+        name: String,
+        /// The i3cm-runner binary (static, from its release)
+        #[arg(long)]
+        runner: std::path::PathBuf,
+        /// SHA-256 the runner's release names (required); a different binary is refused
+        #[arg(long)]
+        runner_sha256: String,
+        /// Directory of compose.ui.yaml
+        #[arg(long, default_value = ".")]
+        dir: std::path::PathBuf,
+    },
     /// An office run elsewhere: its origin (the discovery is <url>/hosting/discovery)
     External {
         office_url: String,
@@ -429,6 +442,7 @@ async fn main() -> Result<()> {
             OffersCmd::List => i3cm_server::offers::list(),
             OffersCmd::Enable { name, public_url, office_url, dir } => i3cm_server::offers::enable(&dir, &name, &public_url, &office_url)?,
             OffersCmd::External { office_url, public_url, dir } => i3cm_server::offers::external(&dir, &office_url, &public_url)?,
+            OffersCmd::Tool { name, runner, runner_sha256, dir } => i3cm_server::offers::tool(&dir, &name, &runner, &runner_sha256)?,
         },
         Cmd::Invite { tenant, login, ttl } => {
             let store = connect(&db()?, &catalog, 4).await?;

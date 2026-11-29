@@ -2877,3 +2877,189 @@ fn workers_install_signed_and_preview_without_tools() {
         }
     });
 }
+
+/// Long run of filter events (operation check, not part of the normal suite): writers open and
+/// close notes without pause and keep a ledger of every transition; a subscriber follows
+/// `@example:open` by long poll. Every round the subscriber is away while the writers go on, the
+/// events it missed are pruned, it gets `events.gone` and sets up again the documented way (head,
+/// then state, then events after the head). Checks: every transition written while the subscriber
+/// was following arrives exactly once and in the order of the ledger; at the end its view equals
+/// the state.
+/// `I3CM_SOAK_SECS` sets the length (default 120 s; the acceptance run takes 1800).
+/// `I3CM_SOAK_RED=state` skips reading the state after `events.gone`, `I3CM_SOAK_RED=drop` drops
+/// every 97th event the subscriber receives (either way the check must fail).
+#[test]
+#[ignore]
+fn filter_events_long_run_with_gone_loses_nothing() {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    let secs: u64 = std::env::var("I3CM_SOAK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+    let red_mode = std::env::var("I3CM_SOAK_RED").unwrap_or_default();
+    let (red, drop) = (red_mode == "state", red_mode == "drop");
+    // (sent, answered, object, kind)
+    type Ledger = Arc<Mutex<Vec<(Instant, Instant, String, &'static str)>>>;
+    rt().block_on(async move {
+        let e = Arc::new(Env::new().await);
+        e.activate().await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let ledger: Ledger = Arc::new(Mutex::new(Vec::new()));
+        let mut writers = Vec::new();
+        for w in 0..4 {
+            let (e, stop, ledger) = (e.clone(), stop.clone(), ledger.clone());
+            writers.push(tokio::spawn(async move {
+                let mut open: Vec<String> = Vec::new();
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    let sent = Instant::now();
+                    let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": format!("soak-{w}-{n}"), "status": "open"}}}]})).await;
+                    assert_eq!(code, 200, "{v}");
+                    let id = v["created"]["n"].as_str().unwrap().to_string();
+                    ledger.lock().unwrap().push((sent, Instant::now(), id.clone(), "enter"));
+                    open.push(id);
+                    // keep a few open; close the oldest (a leave event)
+                    if open.len() > 5 {
+                        let id = open.remove(0);
+                        let sent = Instant::now();
+                        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"status": "done"}}}]})).await;
+                        assert_eq!(code, 200, "{v}");
+                        ledger.lock().unwrap().push((sent, Instant::now(), id, "leave"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                n
+            }));
+        }
+        let head = |e: Arc<Env>| async move {
+            let (code, v) = e.get("/v1/filters/example:open/events").await;
+            assert_eq!(code, 200, "{v}");
+            v["next"].as_i64().unwrap()
+        };
+        let state = |e: Arc<Env>| async move {
+            let mut ids = BTreeSet::new();
+            let mut after = String::new();
+            loop {
+                let (code, v) = e.get(&format!("/v1/types/example:Note/objects?where=%40example%3Aopen&limit=500{after}")).await;
+                assert_eq!(code, 200, "{v}");
+                let page = v.as_array().unwrap();
+                for o in page {
+                    ids.insert(o["id"].as_str().unwrap().to_string());
+                }
+                if page.len() < 500 {
+                    return ids;
+                }
+                after = format!("&after={}", page.last().unwrap()["id"].as_str().unwrap());
+            }
+        };
+        // windows in which the subscriber follows: from taking the head to the last poll sent
+        // before it goes away; every transition sent and answered inside one must arrive
+        let mut windows: Vec<(Instant, Instant)> = Vec::new();
+        let mut win_start = Instant::now();
+        let mut cursor = head(e.clone()).await;
+        let mut seen = state(e.clone()).await;
+        // (object, kind) as received, in order
+        let mut got: Vec<(String, String)> = Vec::new();
+        let mut gones = 0u64;
+        let t0 = Instant::now();
+        let mut last_poll_sent = Instant::now();
+        let mut next_gone = Instant::now() + Duration::from_secs(20);
+        let mut received = 0usize;
+        let mut take = |v: &Value, seen: &mut BTreeSet<String>, got: &mut Vec<(String, String)>| {
+            for ev in v["events"].as_array().unwrap() {
+                received += 1;
+                if drop && received % 97 == 0 {
+                    continue;
+                }
+                let id = ev["id"].as_str().unwrap().to_string();
+                match ev["kind"].as_str() {
+                    Some("enter") => {
+                        seen.insert(id.clone());
+                    }
+                    Some("leave") => {
+                        seen.remove(&id);
+                    }
+                    k => panic!("unknown event kind {k:?}: {ev}"),
+                }
+                got.push((id, ev["kind"].as_str().unwrap().to_string()));
+            }
+        };
+        while t0.elapsed() < Duration::from_secs(secs) {
+            if Instant::now() >= next_gone {
+                windows.push((win_start, last_poll_sent));
+                // away: the writers go on, what happened meanwhile is pruned
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let c = e.store.client().await.unwrap();
+                c.execute("UPDATE filter_event SET at = now() - interval '2 days' WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
+                e.store.prune_events().await.unwrap();
+                next_gone = Instant::now() + Duration::from_secs(20);
+            }
+            last_poll_sent = Instant::now();
+            let (code, v) = e.get(&format!("/v1/filters/example:open/events?after={cursor}&wait=2")).await;
+            if code == 400 && v["error_id"] == "events.gone" {
+                gones += 1;
+                win_start = Instant::now();
+                cursor = head(e.clone()).await;
+                if !red {
+                    seen = state(e.clone()).await;
+                }
+                continue;
+            }
+            assert_eq!(code, 200, "{v}");
+            take(&v, &mut seen, &mut got);
+            cursor = v["next"].as_i64().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let mut writes = 0;
+        for w in writers {
+            writes += w.await.unwrap();
+        }
+        // drain what the writers did last, then compare
+        loop {
+            last_poll_sent = Instant::now();
+            let (code, v) = e.get(&format!("/v1/filters/example:open/events?after={cursor}&wait=1")).await;
+            assert_eq!(code, 200, "{v}");
+            let empty = v["events"].as_array().unwrap().is_empty();
+            take(&v, &mut seen, &mut got);
+            cursor = v["next"].as_i64().unwrap();
+            if empty {
+                break;
+            }
+        }
+        windows.push((win_start, last_poll_sent));
+        // every transition inside a window arrives exactly once, in the ledger's order per object
+        let ledger = ledger.lock().unwrap().clone();
+        let mut pos: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        for (i, k) in got.iter().enumerate() {
+            pos.entry(k.clone()).or_default().push(i);
+        }
+        let (mut expected, mut missing, mut twice) = (0usize, Vec::new(), Vec::new());
+        for (sent, answered, id, kind) in &ledger {
+            if !windows.iter().any(|(a, b)| sent > a && answered < b) {
+                continue;
+            }
+            expected += 1;
+            match pos.get(&(id.clone(), kind.to_string())).map(Vec::len) {
+                None => missing.push(format!("{kind} {id}")),
+                Some(1) => {}
+                Some(_) => twice.push(format!("{kind} {id}")),
+            }
+        }
+        for (_, _, id, kind) in ledger.iter().filter(|l| l.3 == "leave") {
+            if let (Some(en), Some(le)) = (pos.get(&(id.clone(), "enter".into())), pos.get(&(id.clone(), kind.to_string()))) {
+                assert!(en[0] < le[0], "the leave of {id} came before its enter");
+            }
+        }
+        let truth = state(e.clone()).await;
+        eprintln!(
+            "long run: {secs} s, {writes} notes created, {} events read, {expected} transitions checked, {gones} times events.gone, {} open",
+            got.len(),
+            truth.len()
+        );
+        assert!(gones >= 1 || secs < 25, "events.gone was provoked");
+        assert!(missing.is_empty() && twice.is_empty(), "transitions lost: {} {:?}, twice: {} {:?}", missing.len(), missing.iter().take(5).collect::<Vec<_>>(), twice.len(), twice.iter().take(5).collect::<Vec<_>>());
+        let lost: Vec<_> = truth.symmetric_difference(&seen).collect();
+        assert!(lost.is_empty(), "the subscriber's view differs from the state in {} objects: {lost:?}", lost.len());
+    });
+}

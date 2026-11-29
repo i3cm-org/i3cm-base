@@ -142,3 +142,14 @@ queue per configured filter, the last errors with a hint, and the workers in use
 stops a drone at once (its token no longer works, its locks are released, open event streams end
 within 30 s); **New token** issues a token once and revokes the old one at once. See the developer
 API reference, section "Drone accounts", for the requests.
+
+Running drones day to day:
+
+* A queue that grows while the drone is **idle** (no contact for five poll intervals) means the drone
+  or its tool is down: look at its last errors, then at the tool's container (`docs/operator/configuration.md`,
+  Tools for drones). Infrastructure failures (tool or runner unreachable) release the lock and write
+  nothing, so the object comes back into the queue by itself.
+* A drone that was away for more than a day gets `events.gone` and reads its filter again; nothing
+  is lost, it only takes one listing longer.
+* Switch a drone off before you change its profiles or configuration, switch it on again afterwards;
+  rotate its token when a machine that held it is no longer trusted.

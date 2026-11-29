@@ -506,8 +506,24 @@ impl Store {
     /// types, read with the caller's rights.
     pub async fn text_by_name(&self, ctx: &Ctx, id: Uuid, name: &str) -> Result<(String, String)> {
         let c = self.client().await?;
+        // state and rights first: what texts an unreadable object has is not told
+        let (room, deleted) = state_of(&**c, ctx.tenant, id, None).await?.ok_or_else(denied)?;
+        if deleted.is_some() {
+            return Err(denied());
+        }
+        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
         let types = types_of(&**c, ctx.tenant, id, None).await?;
-        let set: std::collections::BTreeSet<String> = types.keys().cloned().collect();
+        let set: std::collections::BTreeSet<String> = types.keys().filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))).cloned().collect();
+        let mut readable = false;
+        for t in self.model.table_types(&set) {
+            if self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? {
+                readable = true;
+                break;
+            }
+        }
+        if !readable {
+            return Err(denied());
+        }
         let tt = self
             .model
             .text_type_for(&set, name)

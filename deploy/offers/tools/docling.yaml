@@ -1,0 +1,30 @@
+# Offer: docling (the official image unchanged; its command line, not the serving queue) as a tool
+# for drones, driven by i3cm-runner.
+# Written by `i3cm-server offers tool docling --runner <file>`; start with
+#   docker compose -f compose.ui.yaml -f offers/tools/docling.yaml up -d
+# The runner is mounted read-only and set as the entrypoint; it has no authentication, so the tool
+# sits alone on an internal network without a published port. A drone joins that network
+# (`i3cm-tool-docling`) and the default network of the server. No Docker socket, no SSH.
+# The image is large (several GB unpacked): check the free space of the host first.
+# The runner's SHA-256 is in offers/tools/runner.sha256 (checked when the offer was written).
+services:
+  tool-docling:
+    image: ghcr.io/docling-project/docling-serve-cpu:${I3CM_DOCLING_TAG:-v1.40.0}
+    entrypoint: ["/i3cm/i3cm-runner"]
+    volumes:
+      - ./offers/tools/bin/i3cm-runner:/i3cm/i3cm-runner:ro
+    tmpfs:
+      - /work:size=${I3CM_TOOL_WORK:-3g},uid=1001,gid=0
+    environment:
+      I3CM_RUNNER_SPOOL: /work/spool
+    security_opt: ["no-new-privileges:true"]
+    networks: [tool-docling]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: ${I3CM_DOCLING_MEMORY:-6g}
+networks:
+  tool-docling:
+    name: i3cm-tool-docling
+    internal: true

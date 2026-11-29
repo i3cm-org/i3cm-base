@@ -233,7 +233,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("wopi.bad_override", "on /wopi/files/{id} send X-WOPI-Override LOCK, UNLOCK, REFRESH_LOCK or GET_LOCK; PutFile on /contents takes PUT"),
     ("worker.bad_component", "build the worker for wasm32-wasip2 against wit/worker/worker.wit of this kernel"),
     ("worker.bad_input", "give each input as {\"name\", \"object\": <object id>} or {\"name\", \"upload\": <your upload handle>}"),
-    ("worker.bad_manifest", "give worker.json exactly name, version, world, description and tools, see docs/developer/workers.md"),
+    ("worker.bad_manifest", "give worker.json name, version and world, optionally description, tools and inputs (`content` or a text name), nothing else, see docs/developer/workers.md"),
     ("worker.bad_world", "build the worker against wit/worker/worker.wit of this kernel and name that world in worker.json"),
     ("worker.busy", "too many previews run at the same time: try again in a moment"),
     ("worker.changed", "the installed package changed since the start: restart the server so that it loads the new one"),

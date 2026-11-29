@@ -108,3 +108,27 @@ command starts nothing; the operator runs
   list of WOPI hosts of its own: the proxy refuses (403) every request whose `WOPISrc` does not name a
   file of this instance (`I3CM_WOPI_SRC_RX`, `I3CM_WOPI_SRC_RX_ENC`, written by `offers enable`).
 * `offers enable collabora` needs `openssl` (installed in the server image).
+
+## Tools for drones (offers)
+
+Drones (programs working for a tenant under their own drone account) call tools such as OCRmyPDF
+through `i3cm-runner`, a small static program that is mounted read-only into the **unmodified**
+official tool image and set as its entrypoint. `i3cm-server offers list` names the tool offers;
+`i3cm-server offers tool ocrmypdf|docling|converter --runner <i3cm-runner binary>
+--runner-sha256 <checksum from its release> [--dir <directory of compose.ui.yaml>]` writes the
+overlay `offers/tools/<name>.yaml`, copies the runner to `offers/tools/bin/i3cm-runner` and keeps its
+checksum in `offers/tools/runner.sha256`. The checksum is required: a different binary, or a file
+that is no 64-bit Linux executable for amd64 or arm64, is refused before anything is written. The command starts
+nothing: `docker compose -f compose.ui.yaml -f offers/tools/<name>.yaml up -d`.
+
+* Each tool runs alone on its own internal network (`i3cm-tool-<name>`), without a published port,
+  without the Docker socket and with `no-new-privileges`. The runner has no authentication: never
+  publish its ports (8700 HTTP, 8701 files).
+* A drone joins the tool's network and a network that reaches the server; it finds the runner at
+  `tool-<name>:8700`. Drones come from their own project and are configured in the control panel
+  (`docs/tenant-admin/README.md`, Drones); their credentials stay in their environment.
+* `converter` uses `collabora/code` only to convert documents (`soffice --headless`); it is a
+  separate container on a separate network, not the online office of `offers enable collabora`.
+* Images and memory: `I3CM_OCRMYPDF_TAG` and `I3CM_DOCLING_TAG` default to a tested version,
+  `I3CM_CONVERTER_TAG` has no default (set a fixed `collabora/code` version); `…_MEMORY` per tool; `I3CM_TOOL_WORK` sizes the working area in memory (default 3g). The docling image is
+  several GB unpacked: check the host's free space before starting it.
