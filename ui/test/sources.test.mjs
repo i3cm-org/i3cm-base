@@ -27,6 +27,7 @@ test("locating module code in module.ts", () => {
     "];",
     "export const hooks: HookDef[] = [",                                             // 7
     '  { type: "lend:Loan", on: "create", phase: "before", op: "check" },',          // 8
+    '{ type: "lend:Loan", on: "update", op: "check" },',                            // 9
     "];",
     'export const schedules: ScheduleDef[] = [ { op: "remind", rrule: "FREQ=DAILY" } ];', // 10
     "export const filters: Record<string, FilterDef> = {",                           // 11
@@ -38,9 +39,11 @@ test("locating module code in module.ts", () => {
   assert.deepEqual(locate(code, "operation", "check"), { file: "module.ts", line: 5, column: 5 });
   assert.deepEqual(locate(code, "carrier", "lend:system"), { file: "module.ts", line: 2, column: 43 });
   assert.deepEqual(locate(code, "hook", "check"), { file: "module.ts", line: 8, column: 55 });
-  assert.deepEqual(locate(code, "schedule", "remind"), { file: "module.ts", line: 10, column: 45 });
-  assert.deepEqual(locate(code, "filter", "lend:late"), { file: "module.ts", line: 12, column: 3 });
-  assert.deepEqual(locate(code, "filter", "lend:open"), { file: "module.ts", line: 13, column: 3 });
+  assert.deepEqual(locate(code, "hook", "check", 1), { file: "module.ts", line: 9, column: 36 });
+  assert.equal(locate(code, "hook", "check", 2), null);
+  assert.deepEqual(locate(code, "schedule", "remind"), { file: "module.ts", line: 11, column: 45 });
+  assert.deepEqual(locate(code, "filter", "lend:late"), { file: "module.ts", line: 13, column: 3 });
+  assert.deepEqual(locate(code, "filter", "lend:open"), { file: "module.ts", line: 14, column: 3 });
   assert.equal(locate(code, "operation", "missing"), null);
   assert.equal(locate(code, "hook", "remind"), null);
   // the list may be in several files: each file is searched within its own list

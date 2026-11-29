@@ -39,6 +39,53 @@ pub struct ModuleCode {
     pub callers: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+/// The source with `//` and `/* */` comments replaced by spaces (strings kept, escapes honoured),
+/// so quotes, braces or `export` in comments do not count.
+pub fn strip_comments(source: &str) -> String {
+    let cs: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if matches!(c, '"' | '\'' | '`') {
+            out.push(c);
+            i += 1;
+            while i < cs.len() {
+                out.push(cs[i]);
+                if cs[i] == '\\' && i + 1 < cs.len() {
+                    out.push(cs[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if cs[i - 1] == c {
+                    break;
+                }
+            }
+        } else if c == '/' && cs.get(i + 1) == Some(&'/') {
+            while i < cs.len() && cs[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if c == '/' && cs.get(i + 1) == Some(&'*') {
+            out.push_str("  ");
+            i += 2;
+            while i < cs.len() && !(cs[i] == '*' && cs.get(i + 1) == Some(&'/')) {
+                out.push(if cs[i] == '\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+            if i < cs.len() {
+                out.push_str("  ");
+                i += 2;
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// The source of one `export const <name>` up to the next `export` (or the end).
 fn export_block<'a>(source: &'a str, name: &str) -> Option<&'a str> {
     let mut from = 0;
@@ -61,10 +108,14 @@ fn items(block: &str) -> Vec<&str> {
     let Some(open) = block[eq..].find('[').map(|i| eq + i) else { return vec![] };
     let mut out = vec![];
     let (mut depth, mut start, mut quote) = (0usize, 0usize, None::<char>);
-    let mut prev = ' ';
+    let mut escaped = false;
     for (i, c) in block[open..].char_indices().map(|(i, c)| (open + i, c)) {
         if let Some(q) = quote {
-            if c == q && prev != '\\' {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
                 quote = None;
             }
         } else if matches!(c, '"' | '\'' | '`') {
@@ -82,7 +133,6 @@ fn items(block: &str) -> Vec<&str> {
         } else if c == ']' && depth == 0 {
             break;
         }
-        prev = c;
     }
     out
 }
@@ -108,6 +158,7 @@ fn field(item: &str, key: &str) -> Option<String> {
 
 /// Operations, hooks and schedules of `i3cm/module.ts`.
 pub fn module_code(source: &str) -> ModuleCode {
+    let source = &strip_comments(source);
     let mut code = ModuleCode::default();
     for item in export_block(source, "operations").map(items).unwrap_or_default() {
         if let Some(n) = field(item, "name") {
@@ -158,8 +209,15 @@ pub fn ops_rust(module: &str, code: &ModuleCode) -> Files {
     let ops: Vec<String> = if code.operations.is_empty() { vec!["hello".into()] } else { code.operations.clone() };
     let mut arms = String::new();
     let mut fns = String::new();
+    let mut used = BTreeSet::new();
     for op in &ops {
-        let f = op_fn(op);
+        let mut f = op_fn(op);
+        let base = f.clone();
+        let mut n = 2;
+        while !used.insert(f.clone()) {
+            f = format!("{base}_{n}");
+            n += 1;
+        }
         arms.push_str(&format!("            \"{op}\" => {f}(conn, &p),\n"));
         let mut doc = format!("/// Operation `{op}`.");
         for c in code.callers.get(op).into_iter().flatten() {
@@ -299,10 +357,10 @@ pub fn aspects_in(source: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// Tag of the component `ui --code` writes: `<ns>-summary`, lower case, `-` for other characters.
+/// Tag of the component `ui --code` writes: `<ns>-summary` with the module name as it is, because
+/// tags of a module start with exactly `<ns>-` (typecat's `ui.tag_name`).
 pub fn component_tag(module: &str) -> String {
-    let ns: String = module.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-    format!("{}-summary", ns.trim_matches('-'))
+    format!("{module}-summary")
 }
 
 pub fn ui(module: &str, aspects: &[(String, Vec<String>)], code: bool) -> Files {
@@ -324,7 +382,8 @@ pub fn ui(module: &str, aspects: &[(String, Vec<String>)], code: bool) -> Files 
     }
     let mut files = vec![(format!("i3cm/ui/{module}.html"), html)];
     if code {
-        let class: String = tag.split('-').map(|w| { let mut c = w.chars(); c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default() }).collect();
+        let words: String = tag.split(|c: char| !c.is_ascii_alphanumeric()).map(|w| { let mut c = w.chars(); c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default() }).collect();
+        let class = if words.starts_with(|c: char| c.is_ascii_digit()) { format!("M{words}") } else { words };
         files.push((format!("i3cm/ui/{module}.ts"), format!(
             r#"// Browser code of the module `{module}`: the entry the frame imports (see the kernel's docs/developer/ui.md).
 // Imports: "@i3cm/ui" and this module's own files only; tags start with `{prefix}-`.
@@ -339,7 +398,7 @@ class {class} extends I3cmElement {{
 }}
 customElements.define("{tag}", {class});
 "#,
-            prefix = tag.trim_end_matches("-summary")
+            prefix = module
         )));
     }
     files
@@ -556,6 +615,19 @@ export const schedules: ScheduleDef[] = [ { op: "remind", rrule: "FREQ=DAILY;BYH
         assert_eq!(code.callers["checkLoan"], ["hook: before create lend:Loan", "hook: commit link lend:Loan.item"]);
         assert_eq!(code.callers["remind"], ["hook: after enter @late", "schedule: FREQ=DAILY;BYHOUR=7"]);
         assert_eq!(module_code("export const module = { name: \"x\" };"), ModuleCode::default());
+        let commented = r#"
+// export const operations = [ { name: "old" } ];
+export const operations: OperationDef[] = [
+  { name: "a" }, // the user's check: { name: "b" }
+  /* { name: "c" } */ { name: "d\\" },
+  { name: "e" },
+];
+export const hooks = [ { type: "x:Y", on: "create", op: "a" } ]; // "export const hooks"
+"#;
+        let code = module_code(commented);
+        assert_eq!(code.operations, ["a", "d\\\\", "e"]);
+        assert_eq!(code.callers["a"], ["hook: after create x:Y"]);
+        assert_eq!(strip_comments("a // b\nc /* d\ne */ f \"//x\""), "a     \nc     \n     f \"//x\"");
         assert_eq!(op_fn("checkLoan"), "op_check_loan");
         assert_eq!(op_fn("x-y"), "op_x_y");
     }
@@ -569,6 +641,8 @@ export const schedules: ScheduleDef[] = [ { op: "remind", rrule: "FREQ=DAILY;BYH
         assert!(lib.contains("/// Run by hook: before create lend:Loan."));
         assert!(lib.contains("/// Run by schedule: FREQ=DAILY;BYHOUR=7."));
         assert!(!lib.contains("op_hello"));
+        let clash = ops_rust("x", &module_code("export const operations = [ { name: \"checkPath\" }, { name: \"check_path\" } ];"));
+        assert!(clash[1].1.contains("\"checkPath\" => op_check_path(conn, &p),") && clash[1].1.contains("\"check_path\" => op_check_path_2(conn, &p),"));
         assert!(lib.contains("\"status\": status"));
     }
 
@@ -608,7 +682,8 @@ export const people = aspect('people', { entry: { type: "base:Person" }, nodes: 
         assert_eq!(files[0].1.matches("<lend-summary></lend-summary>").count(), 1);
         assert!(files[1].1.contains("customElements.define(\"lend-summary\", LendSummary);"));
         assert!(files[1].1.contains("from \"@i3cm/ui\""));
-        assert_eq!(component_tag("Mein_Verein"), "mein-verein-summary");
+        assert_eq!(component_tag("mein_verein"), "mein_verein-summary");
+        assert!(ui("2do", &[], true)[1].1.contains("class M2doSummary extends I3cmElement"));
     }
 
     #[test]

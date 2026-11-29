@@ -253,16 +253,16 @@ fn fetch(api: &Api, name: &str) -> Result<Remote, String> {
     let Some(id) = list.as_array().and_then(|a| a.first()).and_then(|o| o["id"].as_str()).map(String::from) else {
         return Ok(Remote { container: None, files: vec![] });
     };
+    // by offset: the server leaves out ends the caller cannot read, so only an empty page ends it
     let mut ends = vec![];
-    loop {
-        let offset = ends.len().to_string();
+    for n in 0.. {
+        let offset = (n * PAGE).to_string();
         let page = api.get_json(&format!("/objects/{id}/ends/{FILE_END}"), &[("limit", PAGE_STR), ("offset", &offset)])?;
         let page = page.as_array().cloned().unwrap_or_default();
-        let last = page.len() < PAGE;
-        ends.extend(page);
-        if last {
+        if page.is_empty() {
             break;
         }
+        ends.extend(page);
     }
     let mut files = vec![];
     for e in ends {

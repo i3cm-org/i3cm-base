@@ -84,14 +84,18 @@ export class BaseSourceWorkbench extends HTMLElement {
 
   async json(path, opts) { return (await this._api(path, opts)).json(); }
 
-  /** All pages of a list: `next(page, items)` gives the query of the next page; pages of `size`. */
-  async all(path, next, size = PAGE) {
+  /**
+   * All pages of a list, `size` items per request. `next(page, pages)` gives the query of the next
+   * page (`pages`: requests made so far). By key (`after`) a short page is the last; by offset
+   * (`byOffset`) the server may leave out items the caller cannot read, so only an empty page is.
+   */
+  async all(path, next, { size = PAGE, byOffset = false } = {}) {
     const out = [];
-    for (let query = `limit=${size}`; ;) {
+    for (let query = `limit=${size}`, pages = 1; ; pages++) {
       const page = await this.json(`${path}?${query}`);
       out.push(...page);
-      if (page.length < size) return out;
-      query = `limit=${size}&${next(page, out)}`;
+      if (!page.length || (!byOffset && page.length < size)) return out;
+      query = `limit=${size}&${next(page, pages)}`;
     }
   }
   // a fresh Idempotency-Key per save: a retry of the same request does not write twice
@@ -118,7 +122,7 @@ export class BaseSourceWorkbench extends HTMLElement {
     this.container = { id, name: this.attr(obj, this.a("container-type"), this.a("name-attr")), room: obj.room };
     this.diagram.setAttribute("storage-key", `wb:${this.container.name}`);
     this.diagram.restore();
-    const ends = await this.all(`/v1/objects/${id}/ends/${encodeURIComponent(this.a("file-end"))}`, (_, all) => `offset=${all.length}`);
+    const ends = await this.all(`/v1/objects/${id}/ends/${encodeURIComponent(this.a("file-end"))}`, (_, pages) => `offset=${pages * PAGE}`, { byOffset: true });
     this.files = await Promise.all(ends.map(async (s) => {
       const [o, text] = await Promise.all([this.json(`/v1/objects/${s.id}`), this._api(`/v1/objects/${s.id}/content`).then((r) => r.text()).catch(() => "")]);
       return { id: s.id, path: this.attr(o, this.a("file-type"), this.a("path-attr")) || s.displayName, text, saved: text };
@@ -219,8 +223,8 @@ export class BaseSourceWorkbench extends HTMLElement {
       for (const [label, key, kind] of groups) {
         if (!p[key]?.length) continue;
         d.append(el("div", { class: "wb-group" }, label), el("ul", { class: "wb-items" }, p[key].map((item) => {
-          const { name, label: text } = typeof item === "string" ? { name: item, label: short(item) } : item;
-          return el("li", {}, el("a", { class: "link", onclick: () => this.goTo(kind, name, p.editable, p.name) }, text));
+          const { name, label: text, nth = 0 } = typeof item === "string" ? { name: item, label: short(item) } : item;
+          return el("li", {}, el("a", { class: "link", onclick: () => this.goTo(kind, name, p.editable, p.name, nth) }, text));
         })));
       }
       return d;
@@ -228,23 +232,23 @@ export class BaseSourceWorkbench extends HTMLElement {
   }
 
   /** Open the file of a catalog element at its declaration and show a type in the diagram. */
-  async goTo(kind, name, editable = true, pkg = null) {
+  async goTo(kind, name, editable = true, pkg = null, nth = 0) {
     if (kind === "type") this.diagram.show(name);
     const module = name.includes(":") ? name.split(":")[0] : pkg;
-    if (!editable && module && module !== this.container?.name) return this.showInstalled(module, kind, name);
-    const pos = positionOf(this.positions, kind, name, this.container?.name) || locate(this.files, kind, name);
+    if (!editable && module && module !== this.container?.name) return this.showInstalled(module, kind, name, nth);
+    const pos = positionOf(this.positions, kind, name, this.container?.name) || locate(this.files, kind, name, nth);
     if (!pos) { this.state.textContent = `${name}: not in the sources of this module`; return; }
     this.reveal(pos);
   }
 
   /** Sources of an installed module (`GET /v1/modules/{name}/sources`), shown read only. */
-  async showInstalled(module, kind, name) {
+  async showInstalled(module, kind, name, nth = 0) {
     this.installed ??= {};
     try {
       this.installed[module] ??= (await this.json(`/v1/modules/${encodeURIComponent(module)}/sources`)).files
         .map((f) => ({ path: f.path.replace(/^i3cm\//, ""), text: f.text }));
     } catch (e) { this.state.textContent = `${module}: no sources (${e.message})`; return; }
-    const pos = locate(this.installed[module], kind, name);
+    const pos = locate(this.installed[module], kind, name, nth);
     const f = pos && this.installed[module].find((x) => x.path === pos.file);
     if (!f) { this.state.textContent = `${name}: not found in the sources of ${module}`; return; }
     this.capture();

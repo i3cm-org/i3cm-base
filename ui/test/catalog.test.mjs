@@ -42,8 +42,8 @@ test("packages list the module code: operations, hooks, schedules, filters and c
   assert.deepEqual(p.operations, ["check", "remind"]);
   assert.deepEqual(p.hooks.map((h) => h.label), ["before create lend:Loan → check", "after enter lend:late → remind",
     "commit link lend:Loan.item → check", "after text lend:Loan lend:note → remind"]);
-  assert.deepEqual(p.hooks.map((h) => h.name), ["check", "remind", "check", "remind"]);
-  assert.deepEqual(p.schedules, [{ name: "remind", label: "remind FREQ=DAILY;BYHOUR=7" }]);
+  assert.deepEqual(p.hooks.map((h) => [h.name, h.nth]), [["check", 0], ["remind", 0], ["check", 1], ["remind", 1]]);
+  assert.deepEqual(p.schedules, [{ name: "remind", label: "remind FREQ=DAILY;BYHOUR=7", nth: 0 }]);
   assert.deepEqual(p.filters, ["lend:late"]);
   assert.deepEqual(p.carriers, ["lend:system"]);
   assert.equal(hookLabel({ type: "a:B", on: "update", op: "x" }), "after update a:B → x");
