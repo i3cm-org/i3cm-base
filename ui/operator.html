@@ -6,7 +6,8 @@
 <title>i3cm operator</title>
 <link rel="icon" href="data:,">
 <!-- The operator page: installing modules from the registry with the operator secret. It loads no
-     module code and has no tenant sign-in, so nothing but this page's own code sees the secret. -->
+     module code, has no tenant sign-in and refuses to run inside a frame or when opened by another
+     window (operator.js; the server sends frame-ancestors 'none'). -->
 <style>
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
@@ -32,7 +33,7 @@
 </head>
 <body>
 <header><span class="app-name">i3cm</span> · <span id="title">Operator</span></header>
-<main><base-module-console mode="operator"></base-module-console></main>
+<main></main>
 <script type="module" src="./operator.js"></script>
 </body>
 </html>

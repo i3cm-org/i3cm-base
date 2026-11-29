@@ -21,3 +21,13 @@ test("operator.js imports no module code and no templates", () => {
   assert.ok(!/modules\//.test(js), "nothing under modules/");
   assert.ok(!/import\(/.test(js), "no dynamic import");
 });
+
+test("the operator page refuses frames and openers, and the server forbids framing it", () => {
+  assert.match(js, /window\.top !== window \|\| window\.opener/);
+  const conf = fs.readFileSync(new URL("../../deploy/ui/nginx.conf", import.meta.url), "utf8");
+  const loc = /location = \/operator\.html \{[^}]*Content-Security-Policy "([^"]+)"/.exec(conf);
+  assert.ok(loc, "a location for operator.html with its own policy");
+  assert.match(loc[1], /frame-ancestors 'none'/);
+  assert.match(loc[1], /script-src 'self'/);
+  assert.ok(!html.includes("<base-module-console"), "mounted by operator.js after its configuration is read");
+});
