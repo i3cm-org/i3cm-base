@@ -331,10 +331,13 @@ impl Store {
     }
 
     /// Live links at end `end` of object `id` (optionally only to `target`): (reference, holder,
-    /// target) each, for hooks on unlink by end.
-    pub async fn links_at_end(&self, c: &tokio_postgres::Client, tenant: Uuid, id: Uuid, end: &str, target: Option<Uuid>) -> Result<Vec<(String, Uuid, Uuid)>> {
+    /// target) each, for hooks on unlink by end. Locks the object first (it is in the open
+    /// order's transaction), so no link can be added at it before the unlink runs: the hooks see
+    /// exactly the links the unlink ends.
+    pub async fn links_at_end(&self, c: &tokio_postgres::Client, tenant: Uuid, id: Uuid, end: &str, reference: Option<&str>, target: Option<Uuid>) -> Result<Vec<(String, Uuid, Uuid)>> {
+        c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &id]).await.map_err(db)?;
         let types = types_of(c, tenant, id, None).await?;
-        let Some(st) = types.keys().find_map(|t| i3cm_core::paths::step(&self.model, t, end).ok()) else { return Ok(vec![]) };
+        let Ok(st) = end_step(&self.model, types.keys(), end, reference) else { return Ok(vec![]) };
         let Some(def) = self.model.ref_def(&st.reference) else { return Ok(vec![]) };
         let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
         let sql = format!(
@@ -1090,5 +1093,27 @@ impl Store {
         .iter()
         .map(|r| serde_json::json!({"name": r.get::<_, String>(0), "guardian": r.get::<_, bool>(1), "includes": r.get::<_, Vec<String>>(2)}))
         .collect())
+    }
+}
+
+/// The reference end `end` of an object with these types: exactly one reference may match
+/// (narrowed by `reference` when given), otherwise the end is unknown or ambiguous.
+pub(crate) fn end_step<'a>(m: &i3cm_core::Model, types: impl Iterator<Item = &'a String>, end: &str, reference: Option<&str>) -> Result<i3cm_core::paths::Step> {
+    let mut found: Vec<i3cm_core::paths::Step> = vec![];
+    for t in types {
+        if let Ok(st) = i3cm_core::paths::step(m, t, end) {
+            if reference.is_some_and(|r| r != st.reference) {
+                continue;
+            }
+            if !found.iter().any(|f| f.reference == st.reference && f.from_holder == st.from_holder) {
+                found.push(st);
+            }
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 if reference.is_some() => Err(BaseError::invalid("reference.wrong_end", "the end belongs to another reference").with("end", end).hint("name the reference the end belongs to, or leave it out")),
+        0 => Err(BaseError::invalid("reference.unknown_end", "the object has no reference end with this name").with("end", end).hint("name an end of one of the object's types")),
+        _ => Err(BaseError::invalid("path.ambiguous", "several references of the object have an end with this name").with("end", end).hint("name the reference with `reference`")),
     }
 }

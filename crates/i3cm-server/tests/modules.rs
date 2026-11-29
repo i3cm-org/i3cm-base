@@ -1930,6 +1930,19 @@ fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_
         // emptied in the same order, the room goes
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": n}, {"op": "delete", "id": r}]})).await;
         assert_eq!(code, 200, "{v}");
+        // nothing goes into a room deleted earlier in the same order
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "r2", "types": {"base:Room": {"name": "g room 2"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "r2", "to": root.to_string()}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let r2 = v["created"]["r2"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": r2}, {"op": "create", "room": r2, "types": {"example:Note": {"title": "into the void"}}}]})).await;
+        assert!(code == 404 || code == 400, "{code}: {v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "m", "types": {"example:Note": {"title": "mover"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let m = v["created"]["m"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": r2}, {"op": "move", "id": m, "room": r2}]})).await;
+        assert!(code == 404 || code == 400, "{code}: {v}");
 
         // unlink without link ids: every link of an end, or the one to a target
         let (code, v) = e.post("/v1/orders", json!({"ops": [
@@ -1969,6 +1982,14 @@ fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_
         assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
         let (_, ut) = person(&e, &format!("nobody{}", rand_u128()), &[]).await;
         let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "write"}))).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
+        let (code, v) = e.op("may", json!({"id": a, "art": "write@example:Note"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
+        let (code, v) = e.op("may", json!({"id": a, "art": "write@base:Room"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "a type the object does not carry: {v}");
+        let (code, v) = e.op("may", json!({"id": a, "art": "remove"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
+        let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "remove"}))).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
         let (code, v) = e.op("may", json!({"id": a, "art": "fly"})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_art")), "{v}");

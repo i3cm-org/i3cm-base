@@ -284,6 +284,7 @@ impl Exec<'_> {
                     // a conditional place (or create, for a new object) decides on the end state
                     let cond = !self.ctx.subject.conds(Art::Place, t, to).is_empty() || (new && t != ANY && !self.ctx.subject.conds(Art::Create, t, to).is_empty());
                     if cond && t != ANY {
+                        // place first; for a new object the end state may also show create
                         deferred.push((x, if new && self.ctx.subject.conds(Art::Place, t, to).is_empty() { Art::Create } else { Art::Place }, t.to_string(), to.to_vec()));
                         continue;
                     }
@@ -301,62 +302,71 @@ impl Exec<'_> {
     /// each other, so two orders cannot both pass.
     async fn check_unique_in_room(&self) -> Result<()> {
         let tenant = self.tenant();
+        // first everything to check; then one lock per (type, attribute, room) in key order, so
+        // orders checking several objects never wait for each other crosswise, and values that
+        // are equal in SQL but differ in text (1.0 and 1.00) meet at the same lock
+        let mut checks: Vec<(String, Uuid, String, String, Uuid)> = vec![];
         for id in &self.touched {
             let Some((room, None)) = state_of(self.tx, tenant, *id, None).await? else { continue };
             let set: BTreeSet<String> = types_of(self.tx, tenant, *id, None).await?.into_keys().collect();
             for t in self.m.table_types(&set) {
                 let def = self.m.require_type(&t)?;
                 for a in def.attributes.iter().filter(|a| a.unique_in.as_deref() == Some("room") && !a.list) {
-                    let tb = type_table(def);
-                    let c = crate::schema::col(&a.name);
-                    let v: Option<String> = self
-                        .tx
-                        .query_one(&format!("SELECT {c}::text FROM {tb} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL"), &[&tenant, id])
-                        .await
-                        .map_err(db)?
-                        .get(0);
-                    let Some(v) = v else { continue };
-                    let key = format!("{tenant}|{t}|{}|{room}|{v}", a.name);
-                    self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&key]).await.map_err(db)?;
-                    let other: Option<Uuid> = self
-                        .tx
-                        .query_opt(
-                            &format!(
-                                "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3 \
-                                 AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL) LIMIT 1"
-                            ),
-                            &[&tenant, id, &room],
-                        )
-                        .await
-                        .map_err(db)?
-                        .map(|r| r.get(0));
-                    if let Some(o) = other {
-                        let mut e = BaseError::conflict("integrity.not_unique", "another object in this room has the value")
-                            .with("type", t.clone())
-                            .with("attribute", a.name.clone())
-                            .with("id", id.to_string())
-                            .hint("choose another value, or use the existing object");
-                        // the existing object is named only to who may read it
-                        if self.store.readable_on(self.tx, self.ctx, o).await? {
-                            e = e.with("existing", o.to_string());
-                        }
-                        return Err(e);
-                    }
+                    checks.push((format!("{tenant}|{t}|{}|{room}", a.name), *id, t.clone(), a.name.clone(), room));
                 }
+            }
+        }
+        checks.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)));
+        let mut held = BTreeSet::new();
+        for (key, _, _, _, _) in &checks {
+            if held.insert(key.clone()) {
+                self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[key]).await.map_err(db)?;
+            }
+        }
+        for (_, id, t, attr, room) in &checks {
+            let def = self.m.require_type(t)?;
+            let tb = type_table(def);
+            let c = crate::schema::col(attr);
+            let other: Option<Uuid> = self
+                .tx
+                .query_opt(
+                    &format!(
+                        "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                         WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3 \
+                         AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) LIMIT 1"
+                    ),
+                    &[&tenant, id, room],
+                )
+                .await
+                .map_err(db)?
+                .map(|r| r.get(0));
+            if let Some(o) = other {
+                let mut e = BaseError::conflict("integrity.not_unique", "another object in this room has the value")
+                    .with("type", t.clone())
+                    .with("attribute", attr.clone())
+                    .with("id", id.to_string())
+                    .hint("choose another value, or use the existing object");
+                // the existing object is named only to who may read it
+                if self.store.readable_on(self.tx, self.ctx, o).await? {
+                    e = e.with("existing", o.to_string());
+                }
+                return Err(e);
             }
         }
         Ok(())
     }
 
-    /// Conditional rights noted during the order (`create`/`place` with `when`), decided on the
-    /// end state: the condition holds for the object as it is now, after all operations.
     async fn check_deferred(&self) -> Result<()> {
         for (id, art, t, path) in &self.deferred {
             // the condition is evaluated for the room it was asked for, on the object as it is at
             // the end; an object deleted again in the order cannot show that the condition held
             let live = matches!(state_of(self.tx, self.tenant(), *id, None).await?, Some((_, None)));
-            if !live || (!self.ctx.subject.may(*art, t, path) && !self.store.may_obj(self.tx, self.ctx, *art, t, path, *id).await?) {
+            let mut ok = live && (self.ctx.subject.may(*art, t, path) || self.store.may_obj(self.tx, self.ctx, *art, t, path, *id).await?);
+            // an object of this order placed under a condition may also be covered by create
+            if live && !ok && *art == Art::Place && self.new_objects.contains(id) {
+                ok = self.ctx.subject.may(Art::Create, t, path) || self.store.may_obj(self.tx, self.ctx, Art::Create, t, path, *id).await?;
+            }
+            if !ok {
                 return Err(denied(*art, t).with("id", id.to_string()).hint("the right holds only under its condition, checked on the end state of the order"));
             }
         }
@@ -754,6 +764,7 @@ impl Exec<'_> {
                     None => self.ctx.rooms.root,
                 };
                 let path = self.ctx.rooms.path(room)?;
+                self.hold_target_room(room).await?;
                 if types.is_empty() {
                     return Err(BaseError::invalid("order.no_types", "an object needs at least one type"));
                 }
@@ -834,9 +845,17 @@ impl Exec<'_> {
                 let new_tables = self.m.table_types(&closure);
                 let given: BTreeMap<String, Map<String, Value>> = [(type_name.clone(), values.clone())].into();
                 let vals = self.distribute(&given, &new_tables)?;
-                self.check(create_art(type_name), type_name, &path)?;
-                for t in vals.keys() {
-                    self.check(create_art(t), t, &path)?;
+                // a conditional create decides on the end state of the order, as for a new object
+                let mut need: BTreeSet<&String> = [type_name].into();
+                need.extend(vals.keys());
+                for t in need {
+                    if let Err(e) = self.check(create_art(t), t, &path) {
+                        if create_art(t) == Art::Create && !self.ctx.subject.conds(Art::Create, t, &path).is_empty() {
+                            self.deferred.push((id, Art::Create, t.clone(), path.clone()));
+                            continue;
+                        }
+                        return Err(e);
+                    }
                 }
                 for t in &closure {
                     let implied = !explicit.contains(t);
@@ -920,6 +939,8 @@ impl Exec<'_> {
                 // (objects deleted earlier in the same order no longer count)
                 if types_of(self.tx, tenant, id, None).await?.contains_key("base:Room") {
                     self.check_room_empty(id).await?;
+                    // later operations of this order cannot put anything into it
+                    self.ctx.rooms.parent.remove(&id);
                 }
                 // parts ("part of") go with their whole: the right to delete the whole suffices;
                 // every reference of a deleted object ends, at both ends (references have no direction)
@@ -940,6 +961,7 @@ impl Exec<'_> {
                 self.lock_parts(&[id], false).await?;
                 let (_, from) = self.live(id).await?;
                 let to = self.ctx.rooms.path(target)?;
+                self.hold_target_room(target).await?;
                 self.check_relocate(id, &from, &to).await?;
                 self.relocate(id, target).await?;
                 self.touched.insert(id);
@@ -1085,18 +1107,11 @@ impl Exec<'_> {
             }
             Op::Unlink { reference, id, end: Some(end), target } => {
                 let obj = self.resolve(id)?;
+                // the object first: no link can be added at it while the links are read and ended
+                self.lock(&[obj]).await?;
                 let (_, _) = self.live(obj).await?;
                 let set = types_of(self.tx, tenant, obj, None).await?;
-                let types: Vec<String> = set.keys().cloned().collect();
-                let st = types
-                    .iter()
-                    .find_map(|t| i3cm_core::paths::step(self.m, t, end).ok())
-                    .ok_or_else(|| BaseError::invalid("reference.unknown_end", "the object has no reference end with this name").with("end", end.clone()).hint("name an end of one of the object's types"))?;
-                if let Some(r) = reference
-                    && r != &st.reference
-                {
-                    return Err(BaseError::invalid("reference.wrong_end", "the end belongs to another reference").with("end", end.clone()).with("reference", r.clone()));
-                }
+                let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
                 let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
                 let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
                 let want = target.as_deref().map(|t| self.resolve(t)).transpose()?;
@@ -1111,6 +1126,16 @@ impl Exec<'_> {
                 if rows.is_empty() && want.is_some() {
                     return Err(BaseError::not_found("reference.not_found", "no such link at this end").with("end", end.clone()));
                 }
+                // every other end in one sorted batch (no crosswise waiting with parallel unlinks)
+                let others: Vec<Uuid> = self
+                    .tx
+                    .query(&format!("SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL", ref_table(&def)), &[&tenant, &obj, &want])
+                    .await
+                    .map_err(db)?
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect();
+                self.lock(&others).await?;
                 for r in rows {
                     let lid: Uuid = r.get(0);
                     Box::pin(self.apply(&Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None })).await?;
@@ -1148,6 +1173,27 @@ impl Exec<'_> {
                 self.touched.insert(a);
                 self.touched.insert(b);
             }
+        }
+        Ok(())
+    }
+
+    /// The room objects are put into: held (shared) until commit so it cannot be deleted
+    /// meanwhile, and alive now (not deleted earlier in this order or by an order that committed
+    /// while this one waited).
+    async fn hold_target_room(&self, room: Uuid) -> Result<()> {
+        if self.new_objects.contains(&room) {
+            return Ok(());
+        }
+        let tenant = self.tenant();
+        self.tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR SHARE", &[&tenant, &room]).await.map_err(db)?;
+        let alive = self
+            .tx
+            .query_opt("SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&tenant, &room])
+            .await
+            .map_err(db)?
+            .is_some();
+        if !alive && room != self.ctx.rooms.root {
+            return Err(BaseError::not_found("room.unknown", "the room does not exist (any more)").with("room", room.to_string()).hint("choose a room that exists; GET /v1/rooms lists them"));
         }
         Ok(())
     }

@@ -94,33 +94,95 @@ impl Store {
         Ok(false)
     }
 
-    /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`, `write`
-    /// and `remove`: on at least one type part of the object; `delete`: on all types (`*`) or
-    /// on each explicit type, as a delete needs. Unknown or unreadable objects give false.
-    pub async fn may_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art) -> Result<bool> {
+    /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
+    /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
+    /// it (each explicit type of the object and its parts, no block); `delete`: on all types
+    /// (`*`) or on each explicit type, as a delete needs. With `only`, the right on that one
+    /// type of the object. Unknown or unreadable objects give false.
+    pub async fn may_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art, only: Option<&str>) -> Result<bool> {
         let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
         let Ok(path) = ctx.rooms.path(room) else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
-        if art == Art::Delete {
-            if ctx.subject.may(Art::Delete, i3cm_core::catalog::ANY, &path) {
-                return Ok(true);
+        if types.is_empty() {
+            return Ok(false);
+        }
+        // one type asked for: the object must carry it
+        if let Some(t) = only {
+            if !types.contains_key(t) || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+                return Ok(false);
             }
-            for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
-                if !self.may_obj(c, ctx, Art::Delete, t, &path, id).await? {
-                    return Ok(false);
+            return self.may_obj(c, ctx, art, t, &path, id).await;
+        }
+        let explicit: Vec<&String> = types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
+        match art {
+            // read: any type of the object is visible
+            Art::Read => {
+                for t in self.model.table_types(&types.keys().cloned().collect()) {
+                    if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj(c, ctx, art, &t, &path, id).await? {
+                        return Ok(true);
+                    }
                 }
+                Ok(false)
             }
-            return Ok(!types.is_empty());
+            Art::Delete => {
+                if ctx.subject.may(Art::Delete, i3cm_core::catalog::ANY, &path) {
+                    return Ok(true);
+                }
+                for t in explicit {
+                    if !self.may_obj(c, ctx, Art::Delete, t, &path, id).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // write: every explicit type of the object (ask "write@ns:Type" for one of them)
+            Art::Write => {
+                for t in explicit {
+                    if !self.may_obj(c, ctx, Art::Write, t, &path, id).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // remove: as a move checks it, on the object and its parts: remove on each explicit
+            // type, and no block on any type (implied ones and supertypes included)
+            _ => {
+                let mut todo = vec![id];
+                let mut seen = std::collections::BTreeSet::new();
+                while let Some(x) = todo.pop() {
+                    if !seen.insert(x) {
+                        continue;
+                    }
+                    let Some((r, None)) = state_of(c, ctx.tenant, x, None).await? else { continue };
+                    let Ok(p) = ctx.rooms.path(r) else { return Ok(false) };
+                    let tx = types_of(c, ctx.tenant, x, None).await?;
+                    let blocked = tx.keys().flat_map(|t| self.model.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).any(|t| {
+                        matches!(ctx.subject.decide(Art::Remove, &t, &p), i3cm_core::rights::Decision::Blocked { .. })
+                    });
+                    if blocked {
+                        return Ok(false);
+                    }
+                    let ex: Vec<&String> = tx.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
+                    if ex.is_empty() {
+                        if !ctx.subject.may(Art::Remove, i3cm_core::catalog::ANY, &p) {
+                            return Ok(false);
+                        }
+                    }
+                    for t in ex {
+                        if !ctx.subject.may(Art::Remove, t, &p) && !self.may_obj(c, ctx, Art::Remove, t, &p, x).await? {
+                            return Ok(false);
+                        }
+                    }
+                    for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
+                        let sql = format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", crate::schema::ref_table(r));
+                        for row in c.query(&sql, &[&ctx.tenant, &x]).await.map_err(db)? {
+                            todo.push(row.get(0));
+                        }
+                    }
+                }
+                Ok(true)
+            }
         }
-        for t in self.model.table_types(&types.keys().cloned().collect()) {
-            if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
-                continue;
-            }
-            if self.may_obj(c, ctx, art, &t, &path, id).await? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     // ---------------------------------------------------------------- module code

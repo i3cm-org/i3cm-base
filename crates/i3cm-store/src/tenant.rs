@@ -417,7 +417,8 @@ impl Store {
                     )
                     .await
                     .map_err(db)?;
-                    let foreign = r.room == "root" || r.types.iter().any(|t| t == "*" || Model::module_of(t) != name);
+                    // outside the module's own rooms (root or a room of another module) is foreign
+                    let foreign = !m.rooms.contains(&r.room) || r.types.iter().any(|t| t == "*" || Model::module_of(t) != name);
                     rights.push(json!({ "profile": profile.name, "art": arts, "types": r.types, "room": r.room, "color": if foreign && sign == "+" { "red" } else { "green" } }));
                 }
                 for inc in &profile.includes {
@@ -606,6 +607,17 @@ impl Store {
                     sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, r, &id]).await.map_err(db)?;
                     room_ids.insert(r.clone(), id);
                     changes.push(format!("{name}: room {r} created"));
+                }
+                // a room found nowhere refuses the sync instead of landing on root
+                for p in &m.profiles {
+                    for r in &p.rights {
+                        if r.room != "root" && !room_ids.contains_key(&r.room) {
+                            return Err(BaseError::invalid("profile.foreign_room", "a profile names a room that does not exist in the tenant")
+                                .hint("activate the module the room belongs to first (it must be in `requires`)")
+                                .with("profile", p.name.clone())
+                                .with("room", r.room.clone()));
+                        }
+                    }
                 }
                 let room_of = |n: &str| -> Uuid { if n == "root" { root } else { room_ids.get(n).copied().unwrap_or(root) } };
                 for p in &m.profiles {

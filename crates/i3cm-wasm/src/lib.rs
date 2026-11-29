@@ -83,11 +83,23 @@ type CommitHook = (String, String, Option<Uuid>, Value);
 
 impl Shared {
     /// Note a hook in phase `commit` for the end of the order (once per module, op and object).
+    /// A commit hook runs once per (hook, object); every event that triggered it is listed in
+    /// `triggers` (the first one also stands at the top level, as before).
     fn note_commit(&self, module: &str, op: &str, id: Option<Uuid>, params: Value) {
         let mut g = self.commit.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.iter().any(|(m, o, i, _)| m == module && o == op && *i == id) {
-            g.push((module.to_string(), op.to_string(), id, params));
+        if let Some((_, _, _, p)) = g.iter_mut().find(|(m, o, i, _)| m == module && o == op && *i == id) {
+            if let Some(t) = p.get_mut("triggers").and_then(Value::as_array_mut) {
+                if !t.contains(&params) {
+                    t.push(params);
+                }
+            }
+            return;
         }
+        let mut p = params.clone();
+        if let Some(o) = p.as_object_mut() {
+            o.insert("triggers".into(), json!([params]));
+        }
+        g.push((module.to_string(), op.to_string(), id, p));
     }
 }
 
@@ -459,10 +471,10 @@ async fn link_events(shared: &Shared, ctx: &Ctx, model: &Model, op: &Op) -> IRes
             let Ok(lid) = Uuid::parse_str(id) else { return Ok(vec![]) };
             ("unlink", shared.store.link_ends(c, ctx.tenant, r, lid).await?.map(|(a, b)| vec![(r.clone(), a, b)]).unwrap_or_default())
         }
-        Op::Unlink { id, end: Some(end), target, .. } => {
+        Op::Unlink { reference, id, end: Some(end), target } => {
             let Some(obj) = s.resolve_id(id) else { return Ok(vec![]) };
             let tgt = target.as_deref().and_then(|t| s.resolve_id(t));
-            ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, tgt).await?)
+            ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt).await?)
         }
         _ => return Ok(vec![]),
     };
@@ -583,9 +595,22 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
         let g = shared.session.lock().await;
         if let Some(s) = g.as_ref() {
             for id in &ids {
-                if let Ok(v) = shared.store.view_in(s.client(), ctx, *id, "en").await {
-                    shared.old.lock().unwrap_or_else(|e| e.into_inner()).entry(*id).or_insert(serde_json::to_value(&v).unwrap_or(Value::Null));
-                }
+                // the state as `get` shows it, references included; null if the caller cannot
+                // read it (the hook still learns that the object was deleted)
+                let old = match shared.store.view_in(s.client(), ctx, *id, "en").await {
+                    Ok(v) => {
+                        let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
+                        if let (Some(o), Ok((refs, truncated))) = (out.as_object_mut(), shared.store.references_in(s.client(), ctx, *id, REFS_PER_END).await) {
+                            o.insert("references".into(), json!(refs));
+                            if !truncated.is_empty() {
+                                o.insert("referencesTruncated".into(), json!(truncated));
+                            }
+                        }
+                        out
+                    }
+                    Err(_) => Value::Null,
+                };
+                shared.old.lock().unwrap_or_else(|e| e.into_inner()).entry(*id).or_insert(old);
             }
         }
     }
@@ -650,7 +675,9 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                         && let Some(old) = shared.old.lock().unwrap_or_else(|e| e.into_inner()).get(&id)
                     {
                         params["deleted"] = json!(true);
-                        params["old"] = old.clone();
+                        if !old.is_null() {
+                            params["old"] = old.clone();
+                        }
                     }
                     hook_frame(rt, shared, ctx, module, &h.op, round, true, params).await?;
                     shared.rooms_in(ctx);
@@ -1082,13 +1109,18 @@ impl HostConnection for HostState {
 
     async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
         let c = self.conn(&s)?;
+        // "write" or "write@ns:Type": the right on the whole object or on one of its types
+        let (art, only): (String, Option<String>) = match art.split_once('@') {
+            Some((a, t)) => (a.to_string(), Some(t.to_string())),
+            None => (art, None),
+        };
         let Some(art) = i3cm_core::catalog::Art::parse(&art).filter(|a| matches!(a, i3cm_core::catalog::Art::Read | i3cm_core::catalog::Art::Write | i3cm_core::catalog::Art::Remove | i3cm_core::catalog::Art::Delete)) else {
             return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove or delete").with("art", art))));
         };
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Ok(false)) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.may_on(sess.client(), &c.ctx, uid, art).await.map_err(err))
+        Ok(self.order.store.may_on(sess.client(), &c.ctx, uid, art, only.as_deref()).await.map_err(err))
     }
 
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {

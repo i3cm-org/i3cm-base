@@ -135,11 +135,11 @@ if (fs.existsSync(decDir)) {
   for (const m of index.matchAll(/\]\((\d{4}-[^)]+\.md)\)/g)) if (!fs.existsSync(path.join(decDir, m[1]))) problems.push(`docs/decisions index names ${m[1]}, which does not exist`);
 }
 
-// --- no references to the private workshop anywhere in the product (code, docs, examples) ---
+// --- no internal planning references (decision, spec or report numbers) anywhere in the product ---
 const everything = walk(root, (p) => /\.(md|rs|ts|mjs|js|html|wit|toml|ya?ml|conf|sh|json)$/.test(p) && !p.includes("/node_modules/") && !p.endsWith("doccheck.mjs") && !p.endsWith("Cargo.lock") && !p.endsWith("package-lock.json"));
 for (const f of everything) {
   const t = read(f);
-  for (const m of t.matchAll(/\b(DEC|SPEC|REP)-\d{3}\b/g)) problems.push(`${rel(f)}: workshop reference ${m[0]}`);
+  for (const m of t.matchAll(/\b(DEC|SPEC|REP)-\d{3}\b/g)) problems.push(`${rel(f)}: internal planning reference ${m[0]}`);
 }
 
 if (list) {

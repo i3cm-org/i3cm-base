@@ -151,7 +151,9 @@ The WIT package is `i3cm:module@0.6.5`, a compatible extension of the earlier 0.
 components built against those keep running; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
-for `expectVersions` in `order` and `status` in errors.
+for `expectVersions` in `order` and `status` in errors. Since 0.6.5 `may(id, "write")` asks for
+every explicit type of the object (`"write@ns:Type"` for one of them) and `may(id, "remove")`
+checks what a move checks, the object's parts included.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
 schedule) with its code in Rust (`wit-bindgen`).
 
