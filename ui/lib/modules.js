@@ -17,6 +17,16 @@ export function rightsPreview(catalog, name) {
   if (!m) return null;
   const rooms = new Set(m.rooms ?? []);
   const out = [];
+  // what the server does not list as rights but grants all the same: a guardian profile may do
+  // everything, an included profile of another module brings that module's rights, a carrier
+  // of the module may get a profile of another module. Marked `extra` (not compared with the answer)
+  for (const p of m.profiles ?? []) {
+    if (p.guardian) out.push({ profile: p.name, sign: "+", art: ["guardian"], types: ["*"], room: "root", when: null, color: "red", reasons: ["guardian"], extra: true });
+    for (const inc of p.includes ?? []) if (moduleOf(inc) !== name)
+      out.push({ profile: p.name, sign: "+", art: ["includes"], types: [inc], room: "—", when: null, color: "red", reasons: ["foreign-include"], extra: true });
+  }
+  for (const c of m.carriers ?? []) for (const prof of c.profiles ?? []) if (moduleOf(prof) !== name)
+    out.push({ profile: `${c.name} (carrier)`, sign: "+", art: ["assigned"], types: [prof], room: "—", when: null, color: "red", reasons: ["foreign-carrier-profile"], extra: true });
   for (const p of m.profiles ?? []) {
     for (const r of p.rights ?? []) {
       const types = r.types ?? [];
@@ -63,7 +73,7 @@ export function activationOrder(modules, name) {
   let cycle = null;
   const visit = (n) => {
     if (seen.has(n)) return;
-    if (stack.has(n)) { cycle ??= [...stack, n]; return; }
+    if (stack.has(n)) { if (!cycle) { const path = [...stack]; cycle = [...path.slice(path.indexOf(n)), n]; } return; }
     const m = by.get(n);
     if (!m) { if (!missing.includes(n)) missing.push(n); return; }
     if (m.active && n !== name) { seen.add(n); return; }
@@ -79,11 +89,19 @@ export function activationOrder(modules, name) {
 
 /** Compare two dotted version strings numerically where they are numbers (`0.10.0` > `0.9.2`). */
 export function compareVersions(a, b) {
-  const pa = String(a ?? "").split(/[.+-]/), pb = String(b ?? "").split(/[.+-]/);
+  // SemVer: build metadata (+…) does not count; a prerelease (-…) sorts below its release and
+  // compares by dot-separated identifiers, numbers numerically
+  const split = (v) => { const [core, pre] = String(v ?? "").split("+")[0].split(/-(.*)/s); return { core: core.split("."), pre: pre ? pre.split(".") : null }; };
+  const A = split(a), B = split(b);
+  const c = compareIds(A.core, B.core, true);
+  if (c) return c;
+  if (!A.pre || !B.pre) return A.pre === B.pre ? 0 : A.pre ? -1 : 1;
+  return compareIds(A.pre, B.pre, false);
+}
+function compareIds(pa, pb, core) {
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const x = pa[i] ?? "", y = pb[i] ?? "";
-    // a release is newer than its prerelease (1.0.0 > 1.0.0-rc1)
-    if (x === "" || y === "") { if (x === y) continue; return x === "" ? (/^\d+$/.test(y) ? -1 : 1) : (/^\d+$/.test(x) ? 1 : -1); }
+    const x = pa[i], y = pb[i];
+    if (x === undefined || y === undefined) { if (core) { if (Number(x ?? 0) !== Number(y ?? 0)) return Number(x ?? 0) < Number(y ?? 0) ? -1 : 1; continue; } return x === undefined ? -1 : 1; }
     const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
     const c = nx && ny ? Number(x) - Number(y) : x.localeCompare(y);
     if (c) return c < 0 ? -1 : 1;
@@ -116,6 +134,7 @@ export function registryView(registry, installed) {
  * colour. Empty when the preview was right.
  */
 export function compareRights(preview, answered) {
+  preview = (preview ?? []).filter((r) => !r.extra);
   const key = (r) => JSON.stringify([r.profile, [...(r.art ?? [])].sort(), [...(r.types ?? [])].sort(), r.room]);
   const count = (list) => { const m = new Map(); for (const r of list ?? []) { const k = key(r); (m.get(k) ?? m.set(k, []).get(k)).push(r); } return m; };
   const a = count(preview), b = count(answered), out = [];

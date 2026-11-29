@@ -46,7 +46,7 @@ test("inactive requirements are activated first, active ones are skipped", () =>
   const mods = [{ name: "base", active: true, requires: [] }, { name: "crm", active: false, requires: ["base"] }, { name: "sales", active: false, requires: ["crm"] }];
   assert.deepEqual(activationOrder(mods, "sales"), { order: ["crm", "sales"], missing: [], cycle: null });
   assert.deepEqual(activationOrder([{ name: "x", requires: ["y"] }], "x").missing, ["y"]);
-  assert.ok(activationOrder([{ name: "a", requires: ["b"] }, { name: "b", requires: ["a"] }], "a").cycle);
+  assert.deepEqual(activationOrder([{ name: "x", requires: ["a"] }, { name: "a", requires: ["b"] }, { name: "b", requires: ["a"] }], "x").cycle, ["a", "b", "a"], "the cycle names only its members");
 });
 
 test("registry: newest version first by number, installed by name", () => {
@@ -54,6 +54,9 @@ test("registry: newest version first by number, installed by name", () => {
   assert.equal(compareVersions("1.0.0", "1.0.0"), 0);
   assert.equal(compareVersions("1.0.0", "1.0.0-rc1"), 1, "a release is newer than its prerelease");
   assert.equal(compareVersions("1.0.0.1", "1.0.0"), 1);
+  assert.equal(compareVersions("1.0.0+build.5", "1.0.0+build.9"), 0, "build metadata does not count");
+  assert.equal(compareVersions("1.0.0-rc.10", "1.0.0-rc.9"), 1, "numeric prerelease identifiers compare as numbers");
+  assert.equal(compareVersions("1.0.0-alpha", "1.0.0-alpha.1"), -1);
   const v = registryView([
     { name: "crm", version: "0.9.0", requires: [] }, { name: "crm", version: "0.10.1", requires: ["base"], key: "k1" }, { name: "abc", version: "1.0.0" },
   ], [{ name: "crm" }]);
@@ -79,10 +82,11 @@ const modules = [{ name: "base", active: true, mandatory: true, requires: [] }, 
 const activation = (name) => ({ body: { module: name, txn: 42, rooms: [name], profiles: [], carriers: [], imprinted: 0,
   rights: (rightsPreview(catalog, name) ?? []).map(({ profile, art, types, room, color }) => ({ profile, art, types, room, color })) } });
 
-function consoleWith(routes, operator = {}) {
+function consoleWith(routes, operator = null) {
   const c = document.createElement("base-module-console");
+  if (operator) c.setAttribute("mode", "operator");
   c.api = fakeApi({ "GET /v1/modules": { body: modules }, "GET /v1/catalog": { body: catalog }, ...routes });
-  c.operatorApi = fakeOperator(operator);
+  c.operatorApi = fakeOperator(operator ?? {});
   return c;
 }
 function fakeOperator(routes) {
@@ -131,7 +135,7 @@ test("the operator secret goes only to the operator surface and installs from th
   await settle();
   const reg = await c.loadRegistry("s".repeat(40));
   assert.equal(reg[0].latest, "0.10.0");
-  assert.equal(reg[0].installed, true);
+  assert.equal(c.api.calls.length, 0, "the operator page reads nothing of a tenant");
   assert.equal(c.operatorApi.calls[0].init.headers.Authorization, `Bearer ${"s".repeat(40)}`);
   assert.ok(!c.api.calls.some((x) => x.path.startsWith("/v1/operator")), "the tenant api never sees the operator secret");
   const a = await c.install("crm", "0.10.0");
@@ -163,4 +167,29 @@ test("a failed installation frees the console again", async () => {
   const again = await c.install("crm");
   assert.equal(again, null, "a second attempt is sent, not blocked");
   assert.equal(c.operatorApi.calls.filter((x) => x.path.endsWith("/install")).length, 2);
+});
+
+test("guardian profiles, includes and carrier profiles of other modules are red, but not compared with the answer", () => {
+  const cat = { modules: [{ name: "ops", rooms: ["ops"], carriers: [{ name: "ops-bot", profiles: ["dms:clerk", "ops:own"] }], profiles: [
+    { name: "ops:admin", guardian: true, rights: [] }, { name: "ops:own", includes: ["dms:reader", "ops:admin"], rights: [] }] }], types: [] };
+  const r = rightsPreview(cat, "ops");
+  assert.deepEqual(r.map((x) => [x.profile, x.reasons[0], x.color]), [["ops:admin", "guardian", "red"], ["ops:own", "foreign-include", "red"], ["ops-bot (carrier)", "foreign-carrier-profile", "red"]]);
+  assert.deepEqual(compareRights(r, []), [], "extra rows are not expected in the server's answer");
+});
+
+test("an activation already done counts, an unreadable answer counts as done, a missing plan blocks", async () => {
+  const c = consoleWith({ "POST /v1/modules/crm/activate": { status: 409, body: { error_id: "module.active", description: "module is already active" } }, "POST /v1/modules/sales/activate": { body: "not json" } });
+  document.connect(c);
+  await settle();
+  c.prepare("sales"); c.accept();
+  const r = await c.activate();
+  assert.deepEqual(r.done.map((a) => [a.module, !!a.already, !!a.unreadable]), [["crm", true, false], ["sales", false, true]]);
+  assert.equal(r.failed, null);
+  // a module the catalog does not describe cannot be prepared into an activation
+  const d = consoleWith({ "GET /v1/catalog": { body: { modules: [], types: [] } } });
+  document.connect(d);
+  await settle();
+  d.prepare("crm");
+  assert.equal(await d.activate(), null);
+  assert.ok(!d.api.calls.some((x) => x.method === "POST"));
 });

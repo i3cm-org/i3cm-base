@@ -14,6 +14,7 @@ import "./components/source-workbench.js";
 import "./components/module-console.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
+import { CONSOLE_DE } from "./lib/texts-de.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -23,6 +24,7 @@ const $ = (s) => document.querySelector(s);
 // and asks the API for hints in the same language: one language on a page.
 const uiLang = (navigator.language || "en").toLowerCase().startsWith("de") ? "de" : "en";
 const UI_DE = {
+  ...CONSOLE_DE,
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
   "Select an entry in the tree.": "Wähle einen Eintrag im Baum.",
@@ -35,28 +37,6 @@ const UI_DE = {
   "Markdown source": "Markdown-Quelle", "This node has no files.": "Dieser Knoten hat keine Dateien.", "Download": "Herunterladen",
   "No preview for this type.": "Keine Vorschau für diesen Typ.",
   "This browser is signed in already. Switch it to the invited account?": "Dieser Browser ist schon angemeldet. Zum eingeladenen Konto wechseln?",
-  "Modules": "Module", "Modules of this tenant": "Module dieses Mandanten", "Module": "Modul", "Kind": "Art", "Requires": "Benötigt",
-  "not active": "nicht aktiv", "mandatory": "Pflicht", "development only": "nur Entwicklung", "with code": "mit Code", "Activate…": "Aktivieren…",
-  "No modules.": "Keine Module.", "Activate {name}": "{name} aktivieren", "Required modules are not installed: {list}": "Benötigte Module sind nicht installiert: {list}",
-  "The modules require each other: {list}": "Die Module benötigen sich gegenseitig: {list}", "Activated in this order: {list}": "Aktiviert in dieser Reihenfolge: {list}",
-  "I accept the rights marked red: they reach beyond the module's own rooms or types.": "Ich übernehme die rot markierten Rechte: Sie reichen über die eigenen Räume oder Typen des Moduls hinaus.",
-  "Activate": "Aktivieren", "Cancel": "Abbrechen", "The catalog does not describe {name}.": "Der Katalog beschreibt {name} nicht.", "Rooms": "Räume",
-  "Carriers": "Träger", "Attached to existing objects": "An vorhandene Objekte angehängt", "The module brings no rights.": "Das Modul bringt keine Rechte mit.",
-  "root room": "Wurzelraum", "room of another module": "Raum eines anderen Moduls", "all types": "alle Typen", "types of other modules": "Typen anderer Module",
-  "Profile": "Profil", "Sign": "Vorzeichen", "Rights": "Rechte", "Types": "Typen", "Room": "Raum", "Condition": "Bedingung", "beyond": "darüber hinaus", "within": "im Modul",
-  "{name} is active": "{name} ist aktiv", "{n} objects received imprinted types": "{n} Objekte haben aufgeprägte Typen bekommen",
-  "The server granted other rights than the preview showed:": "Der Server hat andere Rechte vergeben, als die Vorschau zeigte:",
-  "only on the server": "nur beim Server", "only in the preview": "nur in der Vorschau", "{name} was not activated.": "{name} wurde nicht aktiviert.",
-  "Reload the page to see the views of the new modules.": "Lade die Seite neu, um die Sichten der neuen Module zu sehen.", "Reload": "Neu laden",
-  "Accept the rights marked red first.": "Übernimm zuerst die rot markierten Rechte.", "Operator secret": "Betreiber-Geheimnis",
-  "Install from the registry": "Aus der Registry installieren",
-  "Installing is for the operator of the instance and needs its operator secret (I3CM_OPERATOR_TOKEN). It stays in this page's memory only. A module takes effect after the next start of the server, and is then activated per tenant.": "Installieren ist Sache des Betreibers der Instanz und braucht dessen Betreiber-Geheimnis (I3CM_OPERATOR_TOKEN). Es bleibt nur im Speicher dieser Seite. Ein Modul wirkt nach dem nächsten Start des Servers und wird dann je Mandant aktiviert.",
-  "Reload registry": "Registry neu laden", "Forget the secret": "Geheimnis vergessen", "Show registry": "Registry zeigen", "{name} installed": "{name} installiert",
-  "in force after the next start": "wirkt nach dem nächsten Start", "Installed": "Installiert", "after the next start": "nach dem nächsten Start", "yes": "ja", "no": "nein",
-  "Install {name} {version}? It takes effect after the next start of the server.": "{name} {version} installieren? Es wirkt nach dem nächsten Start des Servers.",
-  "Install again": "Erneut installieren", "Install": "Installieren", "The registry lists no modules.": "Die Registry nennt keine Module.",
-  "The operator secret is missing.": "Das Betreiber-Geheimnis fehlt.", "Action": "Aktion", "Reach": "Reichweite", "Transaction": "Transaktion",
-  "This module cannot be activated: see above.": "Dieses Modul kann nicht aktiviert werden, siehe oben.", "Only a development tenant can activate: {list}": "Nur ein Entwicklungsmandant kann aktivieren: {list}",
   "Name": "Name", "Signed in": "Angemeldet", "Last used": "Zuletzt genutzt", "Expires": "Läuft ab", "Revoke": "Widerrufen",
   "Add a device": "Gerät hinzufügen", "Open the link once on the other device. It is valid for 72 hours.": "Öffne den Link einmal auf dem anderen Gerät. Er gilt 72 Stunden.",
   "Create a sign-in link": "Anmeldelink erstellen", "Open invitations": "Offene Einladungen", "until": "bis", "device": "Gerät",
@@ -786,14 +766,12 @@ async function showDrones(openId) {
 }
 $("#drones").addEventListener("click", () => showDrones().catch((e) => { $("#page").textContent = errText(e); }));
 
-// ---- module console (tenant administrators; installing needs the operator secret) ---------------
-/** The operator surface is not the tenant's API: no cookie, no tenant token, and a 401 there does not sign out. */
-const operatorApi = (path, opts = {}) => fetch(config.apiBase + apiPath(path), { ...opts, credentials: "omit", headers: { "Accept-Language": uiLang, ...(opts.headers || {}) } });
+// ---- module console (tenant administrators); installing is on operator.html, a page without module code ----
 function showModules() {
   current = null;
   const page = $("#page");
   const c = el("base-module-console");
-  Object.assign(c, { api, operatorApi, t: T });
+  Object.assign(c, { api, t: T });
   page.replaceChildren(c);
   document.querySelector("main").hidden = true;
   page.hidden = false;
