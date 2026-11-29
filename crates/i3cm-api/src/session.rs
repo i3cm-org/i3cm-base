@@ -251,23 +251,40 @@ pub async fn revoke_device(State(s): State<Store>, h: HeaderMap, Path(id): Path<
     Ok(Json(json!({"revoked": id})))
 }
 
-/// `POST /v1/session/signout`: always removes the cookie in the browser; revokes the device when
-/// that leaves an administrator a way in, else it stays valid and the answer says so.
+/// `POST /v1/session/signout`: always removes the cookie in the browser. The device is revoked;
+/// only when that would leave no administrator a way in does it stay valid, and the answer says
+/// so (`revoked: false`, `reason`). A cookie that no longer signs in (revoked, expired) has nothing
+/// to revoke. Any other failure answers as an error (the cookie is removed all the same), so a
+/// sign-out is never reported done while the device still works.
 pub async fn signout(State(s): State<Store>, h: HeaderMap) -> Response {
-    let mut body = json!({"signedOut": true, "revoked": false});
-    if let Some(t) = cookie_token(&h)
-        && let Ok(a) = s.authenticate(&t).await
-        && let Ok(ctx) = s.ctx(a.tenant, a.account).await
-    {
+    let res: R<Value> = async {
+        let mut body = json!({"signedOut": true, "revoked": false});
+        let Some(t) = cookie_token(&h) else { return Ok(body) };
+        let a = match s.authenticate(&t).await {
+            Ok(a) => a,
+            Err(e) if e.kind == ErrorKind::Unauthenticated => return Ok(body),
+            Err(e) => return Err(e.into()),
+        };
+        let ctx = match s.ctx(a.tenant, a.account).await {
+            Ok(c) => c,
+            Err(e) if e.kind == ErrorKind::Unauthenticated => return Ok(body),
+            Err(e) => return Err(e.into()),
+        };
         match s.revoke_credential(&ctx, a.token, Some("device")).await {
             Ok(()) => body["revoked"] = json!(true),
-            Err(e) => {
+            Err(e) if e.error_id == "tenant.last_admin" => {
                 body["reason"] = json!(e.error_id);
                 body["hint"] = json!("the device stays valid: give another active account the right to grant rights, or add a second device, then sign out again");
             }
+            Err(e) => return Err(e.into()),
         }
+        Ok(body)
     }
-    let mut resp = Json(body).into_response();
+    .await;
+    let mut resp = match res {
+        Ok(body) => Json(body).into_response(),
+        Err(e) => e.into_response(),
+    };
     resp.headers_mut().insert(header::SET_COOKIE, clear_cookie());
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp

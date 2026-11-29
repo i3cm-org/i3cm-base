@@ -75,7 +75,8 @@ async function signOut() {
   try {
     const r = await fetch(config.apiBase + "/v1/session/signout", { method: "POST", credentials: "same-origin", headers: authHeaders() });
     const v = await r.json().catch(() => ({}));
-    if (v.revoked === false && v.reason) note = `Signed out in this browser. The device stays valid (${v.reason}): ${v.hint || ""}`;
+    if (!r.ok) note = `Signed out in this browser, but the device could not be revoked (${v.error_id || r.status}); revoke it under Devices from another device.`;
+    else if (v.revoked === false && v.reason) note = `Signed out in this browser. The device stays valid (${v.reason}): ${v.hint || ""}`;
   } catch {}
   resetSession();
   $("#login-error").textContent = note;
