@@ -2778,6 +2778,105 @@ fn may_create_attaches_a_type_that_requires_the_object() {
     });
 }
 
+/// `may(id, "create@T")` answers as an order would: `@requiresAll` needs every host type, a type
+/// that needs a host is never "created beside" an object that is no host (nor in a room), a
+/// supertype with a required attribute needs its own create right, and types the identity cannot
+/// read do not make an object a host.
+#[test]
+fn may_create_answers_as_the_order_checks() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("mo", |cat| {
+            let types = cat["types"].as_array_mut().unwrap();
+            let doc = types.iter_mut().find(|t| t["name"] == "example:Doc").unwrap();
+            doc["requires"] = json!({"mode": "any", "types": ["example:Note"]});
+            let mut tag = doc.clone();
+            tag["name"] = json!("example:Tag");
+            tag["local"] = json!("Tag");
+            tag["requires"] = json!({"mode": "all", "types": ["example:Note", "base:Person"]});
+            tag["textTypes"] = json!([]);
+            let note = types.iter().find(|t| t["name"] == "example:Note").unwrap().clone();
+            let mut memo = note;
+            memo["name"] = json!("example:Memo");
+            memo["local"] = json!("Memo");
+            memo["extends"] = json!("example:Note");
+            memo["attributes"] = json!([]);
+            memo["textTypes"] = json!([]);
+            types.push(tag);
+            types.push(memo);
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            let profiles = ex["profiles"].as_array_mut().unwrap();
+            profiles.push(json!({"name": "example:memoOnly", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read"], "types": ["*"], "room": "root"},
+                {"sign": "+", "art": ["create"], "types": ["example:Memo"], "room": "root"}]}));
+            profiles.push(json!({"name": "example:personDoc", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"},
+                {"sign": "+", "art": ["create"], "types": ["example:Doc"], "room": "root"}]}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("mo_test")).await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let root = rooms["root"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "a"}}},
+            {"op": "create", "ref": "o", "types": {"example:Note": {"title": "o"}, "base:Person": {"lastName": "O"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (a, o) = (v["created"]["a"].as_str().unwrap().to_string(), v["created"]["o"].as_str().unwrap().to_string());
+        // @requiresAll: a note alone is no host for the tag, a note that is a person is
+        let (code, v) = e.op("may", json!({"id": a, "art": "create@example:Tag"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "requiresAll needs every host type: {v}");
+        let (code, v) = e.op("may", json!({"id": o, "art": "create@example:Tag"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
+        // a type that needs a host is not created in a room on its own
+        let (code, v) = e.op("may", json!({"id": root, "art": "create@example:Doc"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "a doc needs a note: {v}");
+        // a memo needs create on the note it extends (its title is required)
+        let (code, v) = e.op("may", json!({"id": root, "art": "create@example:Memo"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
+        let (_, mt) = person(&e, &format!("mo{}", rand_u128() % 100000), &["example:memoOnly"]).await;
+        let (code, v) = call(&e, Method::POST, &mt, "/v1/modules/example/ops/may", Some(json!({"id": root, "art": "create@example:Memo"}))).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "no create on the note part: {v}");
+        let (code, v) = call(&e, Method::POST, &mt, "/v1/orders", Some(json!({"ops": [{"op": "create", "types": {"example:Memo": {"title": "m"}}}]}))).await;
+        assert_eq!((code, v["params"]["type"].as_str()), (404, Some("example:Note")), "the order agrees: {v}");
+        // a type asked for by name covers the part a subtype carries: a memo is a note
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "m", "types": {"example:Memo": {"title": "m1"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let m = v["created"]["m"].as_str().unwrap().to_string();
+        let (code, v) = e.op("may", json!({"id": m, "art": "write@example:Note"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "the note part of a memo: {v}");
+        // a host type the identity cannot read does not count
+        let (_, pt) = person(&e, &format!("mp{}", rand_u128() % 100000), &["example:personDoc"]).await;
+        let (code, v) = call(&e, Method::POST, &pt, "/v1/modules/example/ops/may", Some(json!({"id": o, "art": "create@example:Doc"}))).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "the note part is unreadable: {v}");
+    });
+}
+
+/// An `order` that fails in module code aborts the whole order, even when the module catches the
+/// error and returns a result: what the call did before the failure is not committed.
+#[test]
+fn a_caught_order_failure_still_aborts_the_order() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let title = format!("half-{}", rand_u128() % 1_000_000);
+        let (code, v) = e
+            .op("orderIgnore", json!({"order": [
+                {"op": "create", "types": {"example:Note": {"title": title}}},
+                {"op": "update", "id": uuid::Uuid::new_v4().to_string(), "types": {"example:Note": {"title": "x"}}}]}))
+            .await;
+        assert_ne!(code, 200, "the module went on, the kernel still aborts: {v}");
+        assert_eq!(v["params"]["op_index"].as_u64(), Some(1), "the first failure is reported: {v}");
+        assert!(!e.notes().await.contains(&title), "nothing of the failed call is committed");
+        // a write that succeeded, then an order refused before it runs (malformed): still aborted
+        let title2 = format!("before-{}", rand_u128() % 1_000_000);
+        let (code, v) = e
+            .op("orderIgnore", json!({"first": [{"op": "create", "types": {"example:Note": {"title": title2}}}], "order": {"ops": "not a list"}}))
+            .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("order.bad_ops")), "{v}");
+        assert!(!e.notes().await.contains(&title2), "the earlier write of the operation is not committed");
+    });
+}
+
 /// `@uniqueIn("room", attr)` on a class: the value is unique per room among the objects that
 /// carry the class, not among all objects of the type that declares the attribute.
 #[test]

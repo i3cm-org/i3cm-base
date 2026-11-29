@@ -182,13 +182,21 @@ pub fn tool(dir: &Path, name: &str, runner: &Path, expect_sha256: &str) -> Resul
     let same = std::fs::read(&target).map(|b| sha256_hex(&b) == sum).unwrap_or(false);
     if !same {
         let tmp = bin.join(format!(".i3cm-runner.{}", std::process::id()));
-        std::fs::write(&tmp, &bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        let put = || -> anyhow::Result<()> {
+            std::fs::write(&tmp, &bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+            }
+            std::fs::rename(&tmp, &target).with_context(|| format!("cannot replace {}", target.display()))?;
+            Ok(())
+        };
+        if let Err(e) = put() {
+            // no half-written runner is left behind
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, &target).with_context(|| format!("cannot replace {}", target.display()))?;
     }
     println!("wrote {} (sha256 {sum})", target.display());
     write(dir, "tools/runner.sha256", &format!("{sum}  bin/i3cm-runner\n"))?;

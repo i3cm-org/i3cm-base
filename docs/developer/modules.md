@@ -157,12 +157,18 @@ clears and deletes rooms it no longer needs). Since 0.6.5 `may(id, "write")` ask
 every explicit type of the object (`"write@ns:Type"` for one of them) and `may(id, "remove")`
 checks what a move checks, the object's parts included.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
-schedule) with its code in Rust (`wit-bindgen`). `may(id, "create@ns:Type")` asks, on a room, whether an object of the type may be created
-in it; on an object the type can be attached to (the type requires one of the object's types),
-whether it may be attached (the check an order's `attach` makes); on any other object, whether an
-object of the type may be created in that object's room (e.g. the next task beside a completed
-one); a create right that holds only under a condition answers `false`, because it
-depends on the object the order would write.
+schedule) with its code in Rust (`wit-bindgen`). `may(id, "create@ns:Type")` answers what an order would: a type that needs a host (`@requires`,
+`@requiresAll`) is only ever attached, so on an object that meets the requirement it asks whether
+the type may be attached there (`false` if it is attached already), and on any other object or
+room `false`; a type of its own asks, on a room, whether it may be created in it, and on another
+object whether it may be created in that object's room (e.g. the next task beside a completed
+one). Both need create on the type and on each further type whose rows get a required attribute
+(a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
+for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
+an object it cannot read at all gives `false`. A create right that holds only under a condition
+answers `false`, because it depends on the object the order would write. `may(id,
+"write@ns:Type")` and the other arts with a type also cover the part a subtype carries (a mail is a
+document).
 
 `module.ts` declares the code:
 
@@ -200,6 +206,9 @@ export const filters: Record<string, FilterDef> = {
   with `order` in the same order, with the same rights; what it writes runs hooks again, so an
   `after` hook must stop writing once its work is done (check the state first). A chain of hooks
   and calls ends at depth 16 with `module.depth`; any failing hook aborts the whole order.
+  An `order` or `call` that fails, for whatever reason, aborts the whole order too, even when
+  the module code catches the error and returns a result: what that call did before the failure is never committed
+  (there are no savepoints). Ask first (`may`, `get`) instead of trying and recovering.
 * Hooks on a type react to `create`, `update`, `delete`, `content` (new content of an object) and
   `text` (a new text, only `textType` if given), on objects of the type and its subtypes, in phase
   `before` or `after` (default). Content and text hooks run on every way of writing: orders,

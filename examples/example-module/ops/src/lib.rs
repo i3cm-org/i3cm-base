@@ -67,6 +67,14 @@ impl Guest for Example {
                 }
                 conn.order(&args["order"].to_string())
             }
+            // runs "order" and goes on when it fails: the kernel still aborts the whole order
+            "orderIgnore" => {
+                if args["first"].is_array() {
+                    conn.order(&args["first"].to_string())?;
+                }
+                let first = conn.order(&args["order"].to_string());
+                Ok(json!({ "ignored": first.err() }).to_string())
+            }
             "crash" => {
                 note(conn, "written before the crash")?;
                 panic!("deliberate crash");

@@ -266,7 +266,7 @@ export function buildCatalog(typesDir, opts = {}) {
                 // on the class: an attribute (own or inherited) unique per room among the objects
                 // that carry this type, not among all objects of the type that declares it
                 const [scope, attr] = d.args.map((a) => a.text);
-                if (scope !== "room" || !attr || d.args.length !== 2)
+                if (scope !== "room" || !attr || d.args.length !== 2 || !d.args.every((a) => ts.isStringLiteral(a)))
                   throw new CatError("typecat.bad_unique_in", "@uniqueIn on a class takes the scope \"room\" and an attribute name", { class: full });
                 (t.uniqueInRoom ??= []).push(attr);
                 break;

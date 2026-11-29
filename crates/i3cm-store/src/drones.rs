@@ -5,11 +5,11 @@ use crate::context::{db, Ctx};
 use crate::read::{state_of, types_of};
 use crate::schema::type_table;
 use crate::{Auth, Store};
-use i3cm_core::catalog::{Art, ANY};
+use i3cm_core::catalog::{Art, RequireMode, ANY};
 use i3cm_core::{BaseError, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
@@ -298,32 +298,62 @@ impl Store {
             if def.is_abstract || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
                 return Ok(false);
             }
-            let ca = if t == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
-            // an object (or room) the identity cannot see gives false: nothing is revealed
-            let mut visible = false;
+            // only what the identity can read of the object counts: an unreadable type neither
+            // makes the object a host nor tells anything else (an object it cannot see at all
+            // gives false)
+            let mut readable: BTreeSet<String> = BTreeSet::new();
             for x in self.model.table_types(&types.keys().cloned().collect()) {
                 if !ctx.inactive.contains(i3cm_core::Model::module_of(&x)) && self.may_obj(c, ctx, Art::Read, &x, &path, id).await? {
-                    visible = true;
-                    break;
+                    readable.insert(x);
                 }
             }
-            if !visible {
+            if readable.is_empty() {
                 return Ok(false);
             }
-            if types.contains_key("base:Room") {
-                let Ok(inside) = ctx.rooms.path(id) else { return Ok(false) };
-                return Ok(ctx.subject.may(ca, t, &inside));
+            // as an order checks it: create on the type, and on every further table the new rows
+            // need values for (a supertype or brought type with a required attribute)
+            let creates = |fresh: &BTreeSet<String>, at: &[Uuid]| -> bool {
+                let art_of = |x: &str| if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
+                if !ctx.subject.may(art_of(t), t, at) {
+                    return false;
+                }
+                fresh.iter().filter(|x| x.as_str() != t).all(|x| {
+                    let required = self.model.type_def(x).is_some_and(|d| d.attributes.iter().any(|a| a.required));
+                    !required || ctx.subject.may(art_of(x), x, at)
+                })
+            };
+            if !def.requires.types.is_empty() {
+                // a type that needs a host is only ever attached, to an object that meets its
+                // requirement (one of the types, or all of them), in that object's room
+                let met = match def.requires.mode {
+                    RequireMode::Any => def.requires.types.iter().any(|r| self.model.set_is_a(&readable, r)),
+                    RequireMode::All => def.requires.types.iter().all(|r| self.model.set_is_a(&readable, r)),
+                };
+                if !met || types.get(t) == Some(&false) {
+                    return Ok(false);
+                }
+                let explicit: BTreeSet<String> = types.iter().filter(|(_, imp)| !**imp).map(|(x, _)| x.clone()).chain([t.to_string()]).collect();
+                let old = self.model.table_types(&types.keys().cloned().collect());
+                let fresh: BTreeSet<String> = self.model.table_types(&self.model.implied_closure_in(&explicit, &ctx.inactive)).difference(&old).cloned().collect();
+                return Ok(creates(&fresh, &path));
             }
-            let tables = self.model.table_types(&types.keys().cloned().collect());
-            let attachable = def.requires.types.iter().any(|r| tables.contains(r));
-            if attachable && types.get(t) == Some(&false) {
-                return Ok(false);
-            }
-            return Ok(ctx.subject.may(ca, t, &path));
+            // a type of its own: created in the room (asked on a room) or beside the object
+            let at = if readable.contains("base:Room") {
+                match ctx.rooms.path(id) {
+                    Ok(p) => p,
+                    Err(_) => return Ok(false),
+                }
+            } else {
+                path.clone()
+            };
+            let fresh = self.model.table_types(&self.model.implied_closure_in(&[t.to_string()].into(), &ctx.inactive));
+            return Ok(creates(&fresh, &at));
         }
-        // one type asked for: the object must carry it
+        // one type asked for: the object must carry it, itself or as the supertype of one of its
+        // types (a mail is a document: write@dms:Document asks for its document part, as an
+        // update of that part checks it)
         if let Some(t) = only {
-            if !types.contains_key(t) || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+            if !self.model.table_types(&types.keys().cloned().collect()).contains(t) || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
                 return Ok(false);
             }
             return self.may_obj(c, ctx, art, t, &path, id).await;

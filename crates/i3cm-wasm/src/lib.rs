@@ -2,7 +2,8 @@
 //!
 //! One order is one database transaction (a [`Session`]); every call into module code is a
 //! frame with a fresh store and instance and its own `connection` handle. Writes go straight
-//! into the transaction; any error or trap aborts the whole order (no savepoints). `call` runs
+//! into the transaction; any error or trap aborts the whole order (no savepoints): a failed
+//! `order` or `call` aborts it even when the module code catches the error and goes on. `call` runs
 //! through the kernel with the identity of the calling handle; `impersonate` hands out a new
 //! handle for a carrier of the same module, only for operations marked for it. Hooks of the
 //! phase `before` get read-only handles; hooks of the phase `after` write in the same order with
@@ -77,12 +78,29 @@ struct Shared {
     commit: std::sync::Mutex<Vec<CommitHook>>,
     /// State of objects before the order deleted them (for `leave` hooks fired by the delete).
     old: std::sync::Mutex<BTreeMap<Uuid, Value>>,
+    /// The first `order` or `call` of module code that failed. What it did before failing stays
+    /// in the open transaction, so the whole order is aborted with this error even if the module
+    /// goes on and returns a result (an order is never committed half done).
+    failed: std::sync::Mutex<Option<BaseError>>,
 }
 
 /// A hook in phase `commit` to run: module, operation, object, parameters.
 type CommitHook = (String, String, Option<Uuid>, Value);
 
 impl Shared {
+    /// Remember the first failed `order` or `call` of module code (see `failed`).
+    fn fail(&self, e: &BaseError) {
+        let mut g = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(e.clone());
+        }
+    }
+
+    /// The failure that aborts the order, if module code went on after one.
+    fn failure(&self) -> Option<BaseError> {
+        self.failed.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Note a hook in phase `commit` for the end of the order (once per module, op and object).
     /// A commit hook runs once per (hook, object); every event that triggered it is listed in
     /// `triggers` (the first one also stands at the top level, as before).
@@ -282,6 +300,9 @@ impl Runtime {
     pub(crate) async fn run_in(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<Value> {
         let order = self.shared(session);
         let mut res = run_frame(self.inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, params.to_string()).await;
+        if let (Ok(Ok(_)), Some(e)) = (&res, order.failure()) {
+            res = Ok(Err(err(e)));
+        }
         if let Ok(Ok(_)) = &res {
             let mut c = ctx.clone();
             let end = async {
@@ -289,6 +310,8 @@ impl Runtime {
                 run_commit_hooks(&self.inner, &order, &mut c).await
             };
             if let Err(e) = end.await {
+                res = Ok(Err(err(e)));
+            } else if let Some(e) = order.failure() {
                 res = Ok(Err(err(e)));
             }
         }
@@ -348,6 +371,7 @@ fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
         puts: std::sync::atomic::AtomicU32::new(0),
         commit: std::sync::Mutex::new(vec![]),
         old: std::sync::Mutex::new(BTreeMap::new()),
+        failed: std::sync::Mutex::new(None),
     })
 }
 
@@ -368,7 +392,12 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
             apply_with_hooks(inner, &shared, ctx, op, 0).await.map_err(|e| e.with("op_index", i))?;
         }
         settle(inner, &shared, ctx).await?;
-        run_commit_hooks(inner, &shared, ctx).await
+        run_commit_hooks(inner, &shared, ctx).await?;
+        // a hook that went on after a failed order or call does not get half of it committed
+        match shared.failure() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
     .await;
     let session = shared.session.lock().await.take().ok_or_else(|| BaseError::internal("order lost its session"))?;
@@ -794,105 +823,7 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
 impl Host for HostState {}
 
 impl HostState {
-    /// The handle, with the order's current room tree (rooms created by other frames, hooks or
-    /// handles of the same order are known to reads and writes alike).
-    fn conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
-        let mut c = self.table.get(r)?.clone();
-        self.order.rooms_in(&mut c.ctx);
-        Ok(c)
-    }
-}
-
-impl HostConnection for HostState {
-    async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
-        Ok(self.conn(&s)?.ctx.me().to_string())
-    }
-
-    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
-        let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        let v = match self.order.store.view_in(sess.client(), &ctx, uid, "en").await {
-            Ok(v) => v,
-            Err(e) => return Ok(Err(err(e))),
-        };
-        let (refs, truncated) = match self.order.store.references_in(sess.client(), &ctx, uid, REFS_PER_END).await {
-            Ok(r) => r,
-            Err(e) => return Ok(Err(err(e))),
-        };
-        let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
-        if let Some(o) = out.as_object_mut() {
-            o.insert("references".into(), json!(refs));
-            if !truncated.is_empty() {
-                o.insert("referencesTruncated".into(), json!(truncated));
-            }
-        }
-        Ok(Ok(out.to_string()))
-    }
-
-    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
-        let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(match self.order.store.end_ids_in(sess.client(), &ctx, uid, &end, offset as i64, limit.clamp(1, 500) as i64).await {
-            Ok(ids) => Ok(json!(ids).to_string()),
-            Err(e) => Err(err(e)),
-        })
-    }
-
-    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
-        let f: Map<String, Value> = match serde_json::from_str(&filter) {
-            Ok(Value::Object(m)) => m,
-            _ if filter.trim().is_empty() => Map::new(),
-            _ => return Ok(Err(err(BaseError::invalid("query.bad_filter", "filter must be a JSON object")))),
-        };
-        let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        if let Some(w) = f.get("where") {
-            let Some(w) = w.as_str() else { return Ok(Err(err(BaseError::invalid("query.bad_filter", "where must be a string")))) };
-            let after = match f.get("after") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(a)) => match Uuid::parse_str(a) {
-                    Ok(u) => Some(u),
-                    Err(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
-                },
-                Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
-            };
-            let limit = f.get("limit").and_then(|l| l.as_i64()).unwrap_or(100);
-            let (items, next) = match self.order.store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await {
-                Ok(r) => r,
-                Err(e) => return Ok(Err(err(e))),
-            };
-            let mut out = vec![];
-            for v in items {
-                let mut o = serde_json::to_value(&v).unwrap_or(Value::Null);
-                if f.get("references").and_then(|r| r.as_bool()).unwrap_or(false) {
-                    match self.order.store.references_in(sess.client(), &ctx, v.id, REFS_PER_END).await {
-                        Ok((refs, truncated)) => {
-                            if let Some(m) = o.as_object_mut() {
-                                m.insert("references".into(), json!(refs));
-                                if !truncated.is_empty() {
-                                    m.insert("referencesTruncated".into(), json!(truncated));
-                                }
-                            }
-                        }
-                        Err(e) => return Ok(Err(err(e))),
-                    }
-                }
-                out.push(o);
-            }
-            return Ok(Ok(json!({ "items": out, "next": next }).to_string()));
-        }
-        Ok(match self.order.store.find_in(sess.client(), &ctx, &t, &f, 200, "en").await {
-            Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
-            Err(e) => Err(err(e)),
-        })
-    }
-
-    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn order_inner(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if !c.writable {
             return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
@@ -995,7 +926,7 @@ impl HostConnection for HostState {
         Ok(Ok(Value::Object(created).to_string()))
     }
 
-    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call_inner(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         let Some((module, name)) = op.split_once(':') else { return Ok(Err(err(BaseError::invalid("module.bad_op", "operation must be ns:op")))) };
         if !self.rt.pres.contains_key(module) || !self.rt.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == name)) {
@@ -1005,8 +936,125 @@ impl HostConnection for HostState {
             return Ok(Err(err(BaseError::invalid("module.depth", "call depth limit"))));
         }
         let (ctx, depth, writable) = (c.ctx.clone(), c.depth + 1, c.writable);
-        // a trap in the callee aborts the whole order (no savepoints)
+        // a trap in the callee aborts the whole order (no savepoints); an error it returns does
+        // too, even if the caller goes on (what the callee wrote stays in the transaction)
         Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, params)).await
+    }
+
+    /// The handle, with the order's current room tree (rooms created by other frames, hooks or
+    /// handles of the same order are known to reads and writes alike).
+    fn conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
+        let mut c = self.table.get(r)?.clone();
+        self.order.rooms_in(&mut c.ctx);
+        Ok(c)
+    }
+}
+
+impl HostConnection for HostState {
+    async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
+        Ok(self.conn(&s)?.ctx.me().to_string())
+    }
+
+    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let ctx = self.conn(&s)?.ctx.clone();
+        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        let v = match self.order.store.view_in(sess.client(), &ctx, uid, "en").await {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(err(e))),
+        };
+        let (refs, truncated) = match self.order.store.references_in(sess.client(), &ctx, uid, REFS_PER_END).await {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(err(e))),
+        };
+        let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
+        if let Some(o) = out.as_object_mut() {
+            o.insert("references".into(), json!(refs));
+            if !truncated.is_empty() {
+                o.insert("referencesTruncated".into(), json!(truncated));
+            }
+        }
+        Ok(Ok(out.to_string()))
+    }
+
+    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
+        let ctx = self.conn(&s)?.ctx.clone();
+        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(match self.order.store.end_ids_in(sess.client(), &ctx, uid, &end, offset as i64, limit.clamp(1, 500) as i64).await {
+            Ok(ids) => Ok(json!(ids).to_string()),
+            Err(e) => Err(err(e)),
+        })
+    }
+
+    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let ctx = self.conn(&s)?.ctx.clone();
+        let f: Map<String, Value> = match serde_json::from_str(&filter) {
+            Ok(Value::Object(m)) => m,
+            _ if filter.trim().is_empty() => Map::new(),
+            _ => return Ok(Err(err(BaseError::invalid("query.bad_filter", "filter must be a JSON object")))),
+        };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        if let Some(w) = f.get("where") {
+            let Some(w) = w.as_str() else { return Ok(Err(err(BaseError::invalid("query.bad_filter", "where must be a string")))) };
+            let after = match f.get("after") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(a)) => match Uuid::parse_str(a) {
+                    Ok(u) => Some(u),
+                    Err(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
+                },
+                Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
+            };
+            let limit = f.get("limit").and_then(|l| l.as_i64()).unwrap_or(100);
+            let (items, next) = match self.order.store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await {
+                Ok(r) => r,
+                Err(e) => return Ok(Err(err(e))),
+            };
+            let mut out = vec![];
+            for v in items {
+                let mut o = serde_json::to_value(&v).unwrap_or(Value::Null);
+                if f.get("references").and_then(|r| r.as_bool()).unwrap_or(false) {
+                    match self.order.store.references_in(sess.client(), &ctx, v.id, REFS_PER_END).await {
+                        Ok((refs, truncated)) => {
+                            if let Some(m) = o.as_object_mut() {
+                                m.insert("references".into(), json!(refs));
+                                if !truncated.is_empty() {
+                                    m.insert("referencesTruncated".into(), json!(truncated));
+                                }
+                            }
+                        }
+                        Err(e) => return Ok(Err(err(e))),
+                    }
+                }
+                out.push(o);
+            }
+            return Ok(Ok(json!({ "items": out, "next": next }).to_string()));
+        }
+        Ok(match self.order.store.find_in(sess.client(), &ctx, &t, &f, 200, "en").await {
+            Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
+            Err(e) => Err(err(e)),
+        })
+    }
+
+    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        // any failure of an order, also one refused before its operations run, aborts the whole
+        // order at its end (see `Shared::failed`), even if the module goes on
+        let out = self.order_inner(s, ops).await;
+        if let Ok(Err(e)) = &out {
+            self.order.fail(&module_error(e));
+        }
+        out
+    }
+
+    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let out = self.call_inner(s, op, params).await;
+        if let Ok(Err(e)) = &out {
+            self.order.fail(&module_error(e));
+        }
+        out
     }
 
     async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
