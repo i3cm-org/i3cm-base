@@ -65,6 +65,10 @@ pub struct Manifest {
     /// Logical names of the tools it runs (`run-tool`); empty: no tools, previewable.
     #[serde(default)]
     pub tools: Vec<String>,
+    /// The inputs it reads, by role: `content` (an object's content) or the name of a text
+    /// (`md`, `mdplain`, or `ns:md`); the host names the inputs accordingly. Empty: not declared.
+    #[serde(default)]
+    pub inputs: Vec<String>,
 }
 
 impl Manifest {
@@ -83,6 +87,11 @@ impl Manifest {
         if !same_minor(&m.world, WORLD) {
             return Err(BaseError::invalid("worker.bad_world", "the worker is built against another world").with("world", m.world.clone()).with("expected", WORLD));
         }
+        for i in &m.inputs {
+            if !input_role_ok(i) {
+                return Err(BaseError::invalid("worker.bad_manifest", "an input is `content` or the name of a text").with("input", i.clone()));
+            }
+        }
         for t in &m.tools {
             if t.is_empty() || t.len() > 64 || !t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
                 return Err(BaseError::invalid("worker.bad_manifest", "a tool is named with letters, digits, `-`, `_` and `.`").with("tool", t.clone()));
@@ -90,6 +99,11 @@ impl Manifest {
         }
         Ok(m)
     }
+}
+
+/// An input role: `content`, or a text name like `md` or `dms:md`.
+pub fn input_role_ok(r: &str) -> bool {
+    !r.is_empty() && r.len() <= 100 && r.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && r.chars().all(|c| c.is_ascii_alphanumeric() || "_-:.".contains(c)) && r.matches(':').count() <= 1
 }
 
 /// `pkg:name@major.minor.patch`: same package, same major and minor.
@@ -108,6 +122,9 @@ pub struct InstallRecord {
     pub key: Option<String>,
     /// SHA-256 of the package.
     pub sha256: String,
+    /// SHA-256 of the signature file, when signed.
+    #[serde(default)]
+    pub sig_sha256: Option<String>,
     /// SHA-256 of `worker.wasm` and `worker.json` as unpacked from the package.
     pub wasm_sha256: String,
     pub manifest_sha256: String,
@@ -137,6 +154,8 @@ struct Loaded {
 pub struct Workers {
     engine: Engine,
     ticks: Arc<AtomicU64>,
+    /// Ends the epoch thread when the workers go.
+    stop: Arc<std::sync::atomic::AtomicBool>,
     loaded: BTreeMap<String, Loaded>,
     /// Workers that could not be loaded, with the reason.
     broken: BTreeMap<String, String>,
@@ -179,7 +198,7 @@ impl wit::i3cm::worker::host::Host for State {
     }
 
     async fn write_output(&mut self, name: String, media_type: String, bytes: Vec<u8>) -> wasmtime::Result<Result<(), WError>> {
-        if name.is_empty() || name.len() > 200 || name.contains('/') || name.contains('\\') {
+        if name.is_empty() || name.len() > 200 || name.contains('/') || name.contains('\\') || name == "." || name == ".." || name.chars().any(char::is_control) {
             return Ok(Err(werr("worker.bad_output", "an output name is a plain file name", None)));
         }
         let replaced = self.outputs.iter().position(|(n, _, _)| *n == name);
@@ -245,7 +264,7 @@ pub fn check_component(wasm: &[u8]) -> IResult<()> {
 impl Workers {
     /// No workers.
     pub fn none() -> Workers {
-        Workers { engine: engine().expect("wasm engine"), ticks: Arc::new(AtomicU64::new(0)), loaded: BTreeMap::new(), broken: BTreeMap::new() }
+        Workers { engine: engine().expect("wasm engine"), ticks: Arc::new(AtomicU64::new(0)), stop: Default::default(), loaded: BTreeMap::new(), broken: BTreeMap::new() }
     }
 
     /// Load the workers installed in `dir` (`<modules dir>/workers`). A worker that does not
@@ -271,8 +290,17 @@ impl Workers {
                 let record: InstallRecord = serde_json::from_slice(&std::fs::read(d.join("installed.json")).map_err(|e| format!("installed.json: {e}"))?).map_err(|e| format!("installed.json: {e}"))?;
                 let wasm = std::fs::read(d.join("worker.wasm")).map_err(|e| format!("worker.wasm: {e}"))?;
                 let pkg = std::fs::read(d.join("package.tar.gz")).map_err(|e| format!("package.tar.gz: {e}"))?;
+                if pkg.len() > MAX_PACKAGE_BYTES {
+                    return Err(format!("package.tar.gz is larger than {} MiB", MAX_PACKAGE_BYTES >> 20));
+                }
+                let sig = std::fs::read(d.join("package.tar.gz.sig")).ok();
                 // what runs is what was installed: any change since then and the worker stays off
-                if sha256_hex(&pkg) != record.sha256 || sha256_hex(&wasm) != record.wasm_sha256 || sha256_hex(&manifest_bytes) != record.manifest_sha256 {
+                let sig_ok = match (&record.sig_sha256, &sig) {
+                    (Some(h), Some(b)) => sha256_hex(b) == *h,
+                    (None, None) => !record.signed,
+                    _ => false,
+                };
+                if sha256_hex(&pkg) != record.sha256 || sha256_hex(&wasm) != record.wasm_sha256 || sha256_hex(&manifest_bytes) != record.manifest_sha256 || !sig_ok {
                     return Err("files changed since the installation (checksum mismatch); install the package again".into());
                 }
                 let comp = Component::new(&engine, &wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
@@ -290,16 +318,20 @@ impl Workers {
             }
         }
         let ticks = Arc::new(AtomicU64::new(0));
+        let stop: Arc<std::sync::atomic::AtomicBool> = Default::default();
         if !loaded.is_empty() {
             let engine = engine.clone();
             let ticks = ticks.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(TICK_MS));
-                ticks.fetch_add(1, Ordering::SeqCst);
-                engine.increment_epoch();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(TICK_MS));
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                    engine.increment_epoch();
+                }
             });
         }
-        Ok(Workers { engine, ticks, loaded, broken })
+        Ok(Workers { engine, ticks, stop, loaded, broken })
     }
 
     /// The installed workers: name, version, description, tools, signature, and the ones that
@@ -310,7 +342,7 @@ impl Workers {
             .iter()
             .map(|(n, l)| {
                 json!({
-                    "name": n, "version": l.manifest.version, "description": l.manifest.description, "tools": l.manifest.tools,
+                    "name": n, "version": l.manifest.version, "description": l.manifest.description, "tools": l.manifest.tools, "inputs": l.manifest.inputs,
                     "previewable": l.manifest.tools.is_empty(),
                     "signature": if l.record.signed { json!({"signed": true, "key": l.record.key}) } else { json!({"signed": false}) },
                     "sha256": l.record.sha256, "installedAt": l.record.installed_at, "loadError": null,
@@ -321,12 +353,27 @@ impl Workers {
         out
     }
 
-    /// The installed package of a worker and its signature (hex), for drones to verify and run.
+    /// The installed package of a worker and its signature (hex, only when signed by a trusted
+    /// key), for drones to verify and run. The package is the one that was loaded: a package
+    /// replaced since the start is not handed out until the next start.
     pub fn package(&self, name: &str) -> IResult<(Vec<u8>, Option<String>, String)> {
         let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
         let pkg = std::fs::read(l.dir.join("package.tar.gz")).map_err(|e| BaseError::internal(format!("worker package: {e}")).with("worker", name.to_string()))?;
-        let sig = std::fs::read_to_string(l.dir.join("package.tar.gz.sig")).ok().map(|s| s.trim().to_string());
+        if sha256_hex(&pkg) != l.record.sha256 {
+            return Err(BaseError::conflict("worker.changed", "the installed package changed since the start").with("worker", name.to_string()));
+        }
+        let sig = if l.record.signed { std::fs::read_to_string(l.dir.join("package.tar.gz.sig")).ok().map(|s| s.trim().to_string()) } else { None };
         Ok((pkg, sig, l.manifest.version.clone()))
+    }
+
+    /// Whether a worker is installed and runs without tools (checked before inputs are read);
+    /// answers the input roles it declares (empty: any).
+    pub fn check_previewable(&self, name: &str) -> IResult<Vec<String>> {
+        let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
+        if !l.manifest.tools.is_empty() {
+            return Err(needs_tools(name, &l.manifest.tools.join(", ")));
+        }
+        Ok(l.manifest.inputs.clone())
     }
 
     /// Run a worker on the inputs, without tools; nothing is stored.
@@ -355,11 +402,17 @@ impl Workers {
         store.epoch_deadline_trap();
         let started = Instant::now();
         let _ = self.ticks.load(Ordering::SeqCst);
-        let res = async {
+        // the epoch deadline stops running code; the outer limit also ends a worker that waits in
+        // the host (a sleep through the WASI clocks)
+        let res = match tokio::time::timeout(PREVIEW_TIMEOUT + Duration::from_millis(500), async {
             let inst = l.pre.instantiate_async(&mut store).await?;
             inst.call_run(&mut store, task, &refs).await
-        }
-        .await;
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => return Err(BaseError::invalid("worker.timeout", "the worker ran out of time").with("seconds", PREVIEW_TIMEOUT.as_secs())),
+        };
         let ms = started.elapsed().as_millis() as u64;
         let st = store.into_data();
         if let Some(t) = &st.wanted_tool {
@@ -385,8 +438,14 @@ impl Workers {
             }
             Ok(Ok(o)) => o,
         };
-        let text_bytes: usize = out.texts.iter().map(|(_, t)| t.len()).sum();
-        if text_bytes + st.out_bytes > MAX_OUTPUT_BYTES {
+        // everything the worker hands back counts: texts with their names, note, tool version,
+        // metrics, names of blobs, and the files
+        let answer_bytes: usize = out.texts.iter().map(|(k, t)| k.len() + t.len()).sum::<usize>()
+            + out.note.as_ref().map_or(0, String::len)
+            + out.tool_version.as_ref().map_or(0, String::len)
+            + out.metrics.iter().map(|(k, _)| k.len() + 8).sum::<usize>()
+            + out.blobs.iter().map(String::len).sum::<usize>();
+        if answer_bytes + st.out_bytes > MAX_OUTPUT_BYTES || out.metrics.len() > 1000 || out.blobs.len() > MAX_OUTPUT_FILES {
             return Err(BaseError::invalid("worker.too_large", "the outputs exceed the limits of the preview").with("what", "texts").with("maxBytes", MAX_OUTPUT_BYTES));
         }
         use base64::Engine as _;
@@ -404,6 +463,12 @@ impl Workers {
             "verdict": verdict_name(out.verdict), "texts": texts, "blobs": blobs, "metrics": metrics, "note": out.note, "toolVersion": out.tool_version,
             "log": st.log, "logTruncated": st.log_cut, "durationMs": ms,
         }))
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -451,6 +516,8 @@ mod tests {
     fn manifests_are_checked() {
         assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","tools":[]}"#).is_ok());
         assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.7"}"#).is_ok());
+        assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","inputs":["md","content","dms:md"]}"#).is_ok());
+        assert_eq!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","inputs":["Md File"]}"#).unwrap_err().error_id, "worker.bad_manifest");
         assert_eq!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.2.0"}"#).unwrap_err().error_id, "worker.bad_world");
         assert_eq!(Manifest::parse(br#"{"name":"Md Plain","version":"0.1.0","world":"i3cm:worker@0.1.0"}"#).unwrap_err().error_id, "worker.bad_manifest");
         assert_eq!(Manifest::parse(br#"{"name":"x","version":"1","world":"i3cm:worker@0.1.0","extra":1}"#).unwrap_err().error_id, "worker.bad_manifest");

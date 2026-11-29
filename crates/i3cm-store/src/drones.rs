@@ -502,6 +502,37 @@ impl Store {
         Ok((content, r.get(1)))
     }
 
+    /// A text of an object by its name (`md` or `dms:md`) among the text types of the object's
+    /// types, read with the caller's rights.
+    pub async fn text_by_name(&self, ctx: &Ctx, id: Uuid, name: &str) -> Result<(String, String)> {
+        let c = self.client().await?;
+        let types = types_of(&**c, ctx.tenant, id, None).await?;
+        let set: std::collections::BTreeSet<String> = types.keys().cloned().collect();
+        let tt = self
+            .model
+            .text_type_for(&set, name)
+            .ok_or_else(|| BaseError::not_found("text.none", "the object has no such text").with("text", name.to_string()))?
+            .name
+            .clone();
+        self.text_on(&**c, ctx, id, &tt).await
+    }
+
+    /// Size and file of a completed upload of the calling account (read it after giving back
+    /// the connection).
+    pub async fn upload_file_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, handle: &str) -> Result<(u64, std::path::PathBuf)> {
+        let fs = self.files()?;
+        let r = c
+            .query_opt("SELECT state, size, expires_at <= now() FROM upload WHERE id=$1 AND tenant_id=$2 AND account=$3", &[&handle, &ctx.tenant, &ctx.me()])
+            .await
+            .map_err(db)?
+            .ok_or_else(|| BaseError::not_found("upload.not_found", "no such upload of this account"))?;
+        let (state, size, expired): (String, Option<i64>, bool) = (r.get(0), r.get(1), r.get(2));
+        if state != "complete" || expired {
+            return Err(BaseError::invalid("upload.not_complete", "the upload is not complete or has expired").with("state", state));
+        }
+        Ok((size.unwrap_or(0).max(0) as u64, fs.root().join("staging").join(handle).join("data")))
+    }
+
     /// The bytes of a completed upload of the calling account, for module code.
     pub async fn upload_bytes_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, handle: &str) -> Result<Vec<u8>> {
         let fs = self.files()?;

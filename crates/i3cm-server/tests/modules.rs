@@ -2803,9 +2803,11 @@ fn workers_install_signed_and_preview_without_tools() {
         use base64::Engine as _;
         let (code, v) = e.post("/v1/orders", json!({"ops": [
             {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "src"}}},
-            {"op": "content", "id": "d", "mediaType": "text/markdown", "filename": "a.md", "base64": base64::engine::general_purpose::STANDARD.encode(md)}]})).await;
+            {"op": "content", "id": "d", "mediaType": "application/pdf", "filename": "a.pdf", "base64": base64::engine::general_purpose::STANDARD.encode("%PDF-not-markdown")},
+            {"op": "text", "id": "d", "textType": "example:md", "content": md}]})).await;
         assert_eq!(code, 200, "{v}");
         let doc = v["created"]["d"].as_str().unwrap().to_string();
+        // the worker declares the input `md`: the host reads the object's text `md`, not its content
         let (code, p) = e.post("/v1/workers/mdplain/preview", json!({"task": {"pages": 1}, "inputs": [{"name": "md", "object": doc}]})).await;
         assert_eq!(code, 200, "{p}");
         let expected = plain::to_mdplain(md);
@@ -2815,6 +2817,16 @@ fn workers_install_signed_and_preview_without_tools() {
         assert_eq!(p["metrics"]["tables"].as_u64(), Some(verdict.tables as u64), "{p}");
         assert_eq!(p["verdict"].as_str(), Some(format!("{:?}", verdict.grade).to_lowercase().as_str()), "{p}");
         assert!(p["log"].as_str().unwrap().contains("mdplain:"), "{p}");
+        // an input the worker does not declare is refused
+        let (code, p) = e.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "content", "object": doc}]})).await;
+        assert_eq!((code, p["error_id"].as_str()), (400, Some("worker.bad_input")), "{p}");
+        // an own upload as input; another account's upload is not found
+        let r = e.http.post(format!("{}/v1/uploads?single=1", e.base)).bearer_auth(&e.token).body(md.as_bytes().to_vec()).send().await.unwrap();
+        let up: Value = r.json().await.unwrap();
+        let handle = up["id"].as_str().unwrap().to_string();
+        let (code, p) = e.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "md", "upload": handle, "mediaType": "text/markdown"}]})).await;
+        assert_eq!(code, 200, "{p}");
+        assert_eq!(p["texts"]["mdplain"].as_str(), Some(expected.as_str()), "{p}");
         // the worker's own refusal comes back as such
         let (code, p) = e.post("/v1/workers/mdplain/preview", json!({"task": {}, "inputs": []})).await;
         assert_eq!((code, p["error_id"].as_str(), p["params"]["workerErrorId"].as_str()), (422, Some("worker.failed"), Some("worker.bad_input")), "{p}");
@@ -2825,7 +2837,9 @@ fn workers_install_signed_and_preview_without_tools() {
         let other = Env::with_dir(&cat, &db_url(), &mods).await;
         let (code, p) = other.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "md", "object": doc}]})).await;
         assert_eq!(code, 404, "{p}");
-        assert!(p["error_id"] == "object.not_found" || p["error_id"] == "rights.denied", "{p}");
+        assert!(p["error_id"] == "object.not_found" || p["error_id"] == "rights.denied" || p["error_id"] == "text.none", "{p}");
+        let (code, p) = other.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "md", "upload": handle}]})).await;
+        assert_eq!((code, p["error_id"].as_str()), (404, Some("upload.not_found")), "{p}");
         // a worker that runs tools has no preview
         let (code, p) = e.post("/v1/workers/ocr-probe/preview", json!({"inputs": [{"name": "md", "object": doc}]})).await;
         assert_eq!((code, p["error_id"].as_str()), (400, Some("worker.needs_tools")), "{p}");
@@ -2849,5 +2863,17 @@ fn workers_install_signed_and_preview_without_tools() {
         assert_eq!(sig.as_deref(), Some(std::fs::read_to_string(format!("{}.sig", signed.display())).unwrap().trim()));
         let r = e.http.post(format!("{}/v1/workers/mdplain/preview", e.base)).bearer_auth(&tok).json(&json!({"inputs": []})).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 404);
+        // an ordinary person without the right to grant: neither preview, package nor panel
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "p", "types": {"base:Person": {"lastName": "Pia"}, "base:PersonAccount": {"login": format!("pia-{}", uuid::Uuid::new_v4())}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let pid = v["created"]["p"].as_str().unwrap().to_string();
+        let (code, t) = e.post("/v1/tokens", json!({"account": pid, "ttl": 1})).await;
+        assert_eq!(code, 200, "{t}");
+        let ptok = t["token"].as_str().unwrap().to_string();
+        for (m, path) in [("POST", "/v1/workers/mdplain/preview"), ("GET", "/v1/workers/mdplain/package"), ("GET", "/v1/drones"), ("GET", "/v1/workers")] {
+            let req = if m == "POST" { e.http.post(format!("{}{path}", e.base)).json(&json!({"inputs": []})) } else { e.http.get(format!("{}{path}", e.base)) };
+            let r = req.bearer_auth(&ptok).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), 404, "{m} {path}");
+        }
     });
 }

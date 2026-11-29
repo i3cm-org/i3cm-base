@@ -125,7 +125,9 @@ export function packWorker({ dir, wasm, out, keyPem }) {
   const m = JSON.parse(manifestBytes.toString("utf8"));
   for (const k of ["name", "version", "world"]) if (typeof m[k] !== "string" || !m[k]) throw new Error(`pack worker: worker.json needs "${k}"`);
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(m.name)) throw new Error(`pack worker: name ${m.name}: lower-case letters, digits, hyphens`);
-  const extra = Object.keys(m).filter((k) => !["name", "version", "world", "description", "tools"].includes(k));
+  if (!/^[A-Za-z0-9.+-]{1,64}$/.test(m.version)) throw new Error(`pack worker: version ${m.version}: like 1.2.3`);
+  for (const k of ["tools", "inputs"]) if (m[k] !== undefined && !(Array.isArray(m[k]) && m[k].every((x) => typeof x === "string" && x))) throw new Error(`pack worker: "${k}" is a list of names`);
+  const extra = Object.keys(m).filter((k) => !["name", "version", "world", "description", "tools", "inputs"].includes(k));
   if (extra.length) throw new Error(`pack worker: unknown fields in worker.json: ${extra.join(", ")}`);
   if (!wasm) throw new Error("pack worker: --wasm <component.wasm> is required");
   const file = `${m.name}-${m.version}.tar.gz`;

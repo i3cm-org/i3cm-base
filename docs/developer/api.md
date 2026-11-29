@@ -45,6 +45,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | log of a worker preview (`MAX_LOG_BYTES`) | 1 MiB | | cut, `logTruncated: true` |
 | bytes per `read-input` call of a worker (`MAX_READ_BYTES`) | 4 MiB | the worker reads large inputs in pieces | fewer bytes returned |
 | worker package (`MAX_PACKAGE_BYTES`) | 32 MiB | | install refused |
+| unpacked size of a module or worker package (`MAX_UNPACKED_BYTES`) | 512 MiB | a small archive can unpack to anything | install refused |
 | memory of a worker instance (`MAX_MEMORY_BYTES`) | 256 MiB | protects the kernel | `worker.trap` |
 | time of a worker preview (`PREVIEW_TIMEOUT`) | 10 s (as module code) | long runs belong in a drone | `worker.timeout` |
 | locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 | protects from forgotten locks | `lock.too_many` |
@@ -269,10 +270,14 @@ A worker is a WebAssembly component of the world `i3cm:worker` (`wit/worker/work
 | `POST /v1/workers/{name}/preview` | tenant administrators | body `{"task": {…}, "inputs": [{"name": "md", "object": "<id>"}, {"name": "scan", "upload": "<handle>", "mediaType": "application/pdf"}]}`; runs the worker without tools and stores nothing: `verdict`, `texts` (by text type), `blobs` (`name`, `mediaType`, `size`, `sha256`, `base64`), `metrics`, `note`, `toolVersion`, `log`, `durationMs` |
 | `GET /v1/workers/{name}/package` | drones of the tenant, tenant administrators | the installed package (`application/gzip`) with `I3cm-Signature` (hex ed25519 signature, when signed) and `I3cm-Worker-Version`; the drone verifies it itself |
 
-Inputs are object ids (the content is read with the caller's rights: `404` otherwise) or the
-caller's own completed uploads, never checksums or bytes (`worker.bad_input`). Limits: 16 inputs,
+Inputs are object ids (read with the caller's rights: `404` otherwise) or the caller's own
+completed uploads, never checksums or bytes (`worker.bad_input`). When the worker declares its
+inputs (`inputs` in `GET /v1/workers`), an object input named `content` is the object's content and
+any other name one of its texts (`md` reads the text `md`); undeclared names are refused. At most 4
+previews run at the same time; a fifth waits up to 10 s, then `503 worker.busy`. Limits: 16 inputs,
 64 MiB of inputs, 32 output files and 64 MiB of outputs, 1 MiB of log, 256 MiB of memory, 10 s.
-Errors: `worker.unknown`, `worker.needs_tools` (the worker runs tools, see its `tools`),
+Errors: `worker.unknown`, `worker.busy`, `worker.changed` (package replaced since the start; restart),
+`worker.needs_tools` (the worker runs tools, see its `tools`),
 `worker.failed` (422, the worker's own error in `workerErrorId`, `workerDescription`,
 `workerHint`), `worker.timeout`, `worker.trap`, `worker.too_large`.
 

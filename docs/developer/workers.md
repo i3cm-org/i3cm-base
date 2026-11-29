@@ -38,11 +38,15 @@ Components built against another minor version of the world are refused at insta
 
 ```json
 { "name": "mdplain", "version": "0.1.0", "world": "i3cm:worker@0.1.0",
-  "description": "Cuts mdplain out of md and judges the result", "tools": [] }
+  "description": "Cuts mdplain out of md and judges the result", "tools": [], "inputs": ["md"] }
 ```
 
 `tools` lists the logical tool names the worker runs (`ocrmypdf`, …); empty means it runs anywhere,
-also as a preview. Pack and sign with
+also as a preview. `inputs` names the inputs by role: `content` is an object's content, any other
+name is one of its texts (`md`, or with namespace `dms:md`). The host names the inputs accordingly:
+in the preview, `{"name": "md", "object": "<id>"}` reads the object's text `md`, `{"name":
+"content", "object": "<id>"}` its content; an input the worker does not declare is refused. Without
+`inputs` the worker takes inputs of any name, and an object input is its content. Pack and sign with
 
 ```sh
 node tools/typecat/pack.mjs worker <worker dir> --wasm <component.wasm> --out dist --key signing.pem

@@ -140,6 +140,9 @@ pub fn verify(pkg: &[u8], sig_hex: &str, keys: &[String]) -> Result<BTreeMap<Str
     Ok(verify_with(pkg, Some(sig_hex), &Trust::keys(keys))?.0)
 }
 
+/// Bytes a package may unpack to.
+pub const MAX_UNPACKED_BYTES: u64 = 512 << 20;
+
 /// Files of a package by name.
 pub type Files = BTreeMap<String, Vec<u8>>;
 
@@ -158,7 +161,9 @@ pub fn verify_with(pkg: &[u8], sig_hex: Option<&str>, trust: &Trust) -> Result<(
         warnings.push(format!("{why}: accepted because the instance allows development"));
     }
     let mut files = BTreeMap::new();
-    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(pkg));
+    // unpacked, a package may not grow beyond this (a small archive can unpack to anything)
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(pkg).take(MAX_UNPACKED_BYTES + 1));
+    let mut unpacked: u64 = 0;
     for e in ar.entries()? {
         let mut e = e?;
         let name = e.path()?.to_string_lossy().to_string();
@@ -173,6 +178,10 @@ pub fn verify_with(pkg: &[u8], sig_hex: Option<&str>, trust: &Trust) -> Result<(
         }
         let mut b = vec![];
         e.read_to_end(&mut b)?;
+        unpacked += b.len() as u64;
+        if unpacked > MAX_UNPACKED_BYTES {
+            bail!("package unpacks to more than {} MiB", MAX_UNPACKED_BYTES >> 20);
+        }
         files.insert(name, b);
     }
     let sums = String::from_utf8(files.get("SHA256SUMS").context("package without SHA256SUMS")?.clone())?;
@@ -232,9 +241,12 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
     let tmp = root.join(format!(".{}.install-{}", manifest.name, std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
+    // a signature only counts (and is kept) when a trusted key made it
+    let sig = if key.is_some() { sig } else { None };
     let record = InstallRecord {
         signed: key.is_some(),
         key,
+        sig_sha256: sig.as_ref().map(|s| hex_sha(s.as_bytes())),
         sha256: hex_sha(&pkg),
         wasm_sha256: hex_sha(wasm),
         manifest_sha256: hex_sha(files.get("worker.json").expect("checked")),
@@ -250,10 +262,18 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
     // swap in whole: the old version moves aside and goes, the new one takes its place
     let dest = root.join(&manifest.name);
     let old = root.join(format!(".{}.old-{}", manifest.name, std::process::id()));
-    if dest.exists() {
+    let had = dest.exists();
+    if had {
         std::fs::rename(&dest, &old)?;
     }
-    std::fs::rename(&tmp, &dest)?;
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        // the old version comes back
+        if had {
+            let _ = std::fs::rename(&old, &dest);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e.into());
+    }
     let _ = std::fs::remove_dir_all(&old);
     Ok(InstalledWorker { worker: manifest.name, version: manifest.version, sha256: record.sha256, signed: record.signed, tools: manifest.tools, warnings })
 }

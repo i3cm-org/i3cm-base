@@ -817,17 +817,34 @@ struct PreviewBody {
 /// Run an installed worker on inputs the caller may read (tenant administrators); nothing is
 /// stored. Inputs are object ids (content read with the caller's rights) or the caller's own
 /// completed uploads, never checksums.
-async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>, Json(b): Json<PreviewBody>) -> R<Json<Value>> {
+/// Previews running at the same time (each may hold up to 64 MiB of inputs and 256 MiB of memory).
+static PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>, Json(b): Json<PreviewBody>) -> R<Response> {
     use i3cm_wasm::worker::{Input, MAX_INPUTS, MAX_INPUT_BYTES};
     let r = auth(&m.store, &h).await?;
     if !Store::may_preview_workers(&r.ctx) {
         return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant").into());
     }
     let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.clone()))?;
+    // before any input is read: the worker exists and needs no tools
+    let roles = rt.workers().check_previewable(&name)?;
     if b.inputs.len() > MAX_INPUTS {
         return Err(BaseError::invalid("worker.too_large", "too many inputs").with("what", "inputs").with("max", MAX_INPUTS).into());
     }
+    let _permit = match tokio::time::timeout(std::time::Duration::from_secs(10), PREVIEWS.acquire()).await {
+        Ok(Ok(p)) => p,
+        _ => {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error_id": "worker.busy", "description": "too many previews at the same time", "params": {}, "hint": i3cm_core::hints::hint_for("worker.busy")})),
+            )
+                .into_response())
+        }
+    };
     let bad = |d: &str| BaseError::invalid("worker.bad_input", d.to_string());
+    let too_large = || BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES);
+    let read = |path: std::path::PathBuf| async move { tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}"))) };
     let mut inputs = vec![];
     let mut total: u64 = 0;
     for v in &b.inputs {
@@ -835,27 +852,43 @@ async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
             return Err(bad("inputs are object ids or your own uploads, never checksums or bytes").into());
         }
         let i: PreviewInput = serde_json::from_value(v.clone()).map_err(|e| bad(&format!("not an input: {e}")))?;
+        if !roles.is_empty() && !roles.contains(&i.name) {
+            return Err(bad("the worker does not read an input of that name").with("input", i.name.clone()).with("inputs", roles.clone()).into());
+        }
+        // by role: `content` is the object's content, any other declared name one of its texts
+        let text_role = i.object.is_some() && !roles.is_empty() && i.name != "content";
         let (bytes, media) = match (i.object, i.upload) {
+            (Some(id), None) if text_role => {
+                let (text, media) = m.store.text_by_name(&r.ctx, id, &i.name).await?;
+                total += text.len() as u64;
+                if total > MAX_INPUT_BYTES as u64 {
+                    return Err(too_large().into());
+                }
+                (text.into_bytes(), media)
+            }
             (Some(id), None) => {
                 let info = m.store.content_info(&r.ctx, id).await?;
                 total += info.size;
                 if total > MAX_INPUT_BYTES as u64 {
-                    return Err(BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES).into());
+                    return Err(too_large().into());
                 }
                 let data = match info.body {
                     i3cm_store::uploads::ContentBody::Bytes(b) => b,
-                    i3cm_store::uploads::ContentBody::File { path, .. } => tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}")))?,
+                    i3cm_store::uploads::ContentBody::File { path, .. } => read(path).await?,
                 };
                 (data, info.media_type)
             }
             (None, Some(handle)) => {
-                let c = m.store.client().await?;
-                let data = m.store.upload_bytes_on(&**c, &r.ctx, &handle).await?;
-                total += data.len() as u64;
+                // size first, the connection back, then the file
+                let (size, path) = {
+                    let c = m.store.client().await?;
+                    m.store.upload_file_on(&**c, &r.ctx, &handle).await?
+                };
+                total += size;
                 if total > MAX_INPUT_BYTES as u64 {
-                    return Err(BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES).into());
+                    return Err(too_large().into());
                 }
-                (data, i.media_type.clone().unwrap_or_else(|| "application/octet-stream".into()))
+                (read(path).await?, i.media_type.clone().unwrap_or_else(|| "application/octet-stream".into()))
             }
             _ => return Err(bad("an input names exactly one of `object` and `upload`").into()),
         };
@@ -866,7 +899,7 @@ async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
         Value::String(s) => s.clone(),
         v => v.to_string(),
     };
-    Ok(Json(rt.workers().preview(&name, &task, inputs).await?))
+    Ok(Json(rt.workers().preview(&name, &task, inputs).await?).into_response())
 }
 
 /// The installed package of a worker with its signature, for drones to verify and run (drones

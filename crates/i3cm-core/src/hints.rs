@@ -235,6 +235,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ("worker.bad_input", "give each input as {\"name\", \"object\": <object id>} or {\"name\", \"upload\": <your upload handle>}"),
     ("worker.bad_manifest", "give worker.json exactly name, version, world, description and tools, see docs/developer/workers.md"),
     ("worker.bad_world", "build the worker against wit/worker/worker.wit of this kernel and name that world in worker.json"),
+    ("worker.busy", "too many previews run at the same time: try again in a moment"),
+    ("worker.changed", "the installed package changed since the start: restart the server so that it loads the new one"),
     ("worker.failed", "read workerErrorId and workerHint: the worker says what it needs"),
     ("worker.needs_tools", "run this worker in a drone whose runner provides its tools; the preview offers none"),
     ("worker.timeout", "preview a smaller input; long runs belong in a drone"),
