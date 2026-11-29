@@ -242,10 +242,10 @@ into the **Versions** tab of every object (see Layout).
   so the numbers of one object are not consecutive (see [api.md](api.md#versions-and-conflicts)).
 * **Current version:** the component also reads `GET /v1/objects/{id}` and marks the version equal
   to `_version` as current. The server's list names only the versions in which the object's own
-  data changed, not those in which references or other links changed (linking another object to
-  it raises `_version` without a new entry). If the current version is newer than every listed
-  one, it is shown on top without time and account, labelled "references or other links changed";
-  its "Changes" compares it with the newest listed version.
+  readable data changed; the object's version also rises for changes of references, links or
+  parts the caller cannot read. If the current version is newer than every listed one, it is
+  shown on top without time and account, labelled "changes the list does not name"; its
+  "Changes" compares it with the newest listed version.
 * **Accounts:** shown by display name where the caller may read the account, else by its id. Per
   step of the list, the accounts not yet known are asked with `POST /v1/objects/batch`, in chunks
   of at most 200 ids. An account that cannot be read keeps its id and is not asked again.
@@ -272,9 +272,15 @@ other object. `pageSize` (50) is the number of versions shown per step. Methods:
 the list and the current version again), `open(version)`, `mark("a"|"b", version)`,
 `compare(a?, b?)` and `more()`; `view` is what is shown below the list (`{version, state}` or
 `{a, b, diff}`). An answer that arrives after a newer `load`, `open` or `compare` is discarded
-(`open` and `compare` then resolve to `null`). The radio groups are named per instance, so
-several histories in one document do not share their marks. The component fires no events and
-writes nothing.
+(`open` and `compare` then resolve to `null`); `more()` does not render an answer that arrives
+for an older object. The radio groups are named per instance, so several histories in one
+document do not share their marks. The component fires no events and writes nothing.
+
+Keyboard and screen readers: the component renders itself anew on every change and puts the
+focus back on the control that had it (radio buttons, "only changes", "Show", "Changes",
+"Compare A with B", "Load more"). After a click on "Show", "Changes" or "Compare A with B" the
+focus moves to the state or comparison that was opened, a focusable section, so it is read out.
+Column headers carry `scope="col"`.
 
 The logic without DOM is in `ui/lib/versions.js`: `showValue(v)` (a value as text: money, lists,
 records, null), `rows(state)` (a state as rows with unique keys: system fields, one row per type,
@@ -285,8 +291,8 @@ tests these and the component itself with `fakeApi`.
 
 Known limits:
 
-* Changes to references or other links do not appear in the list; only a newer current version
-  shows that there were some, not which or when.
+* Changes the list does not name (references, links, parts the caller cannot read) have no
+  entry of their own; only a newer current version shows that there were some, not which or when.
 * A comparison shows attributes, types, room, content metadata and text types, not links.
 * Texts are compared by presence (their text type) only, not by their content; contents by
   metadata, not line by line.
