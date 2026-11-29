@@ -12,6 +12,7 @@ import "./components/issue-list.js";
 import "./components/source-workbench.js";
 // frame components for people: module console
 import "./components/module-console.js";
+import "./components/version-history.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
@@ -37,6 +38,10 @@ const UI_DE = {
   "Markdown source": "Markdown-Quelle", "This node has no files.": "Dieser Knoten hat keine Dateien.", "Download": "Herunterladen",
   "No preview for this type.": "Keine Vorschau für diesen Typ.",
   "This browser is signed in already. Switch it to the invited account?": "Dieser Browser ist schon angemeldet. Zum eingeladenen Konto wechseln?",
+  "Versions": "Versionen", "Time": "Zeit", "Account": "Konto", "current": "aktuell", "Show": "Zeigen", "Changes": "Änderungen", "{n} versions": "{n} Versionen",
+  "Compare A with B": "A mit B vergleichen", "only changes": "nur Änderungen", "No versions.": "Keine Versionen.", "State at version {v}": "Stand zu Version {v}",
+  "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
+  "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "No differences.": "Keine Unterschiede.", "Action": "Aktion", "Reach": "Reichweite", "Transaction": "Transaktion",
   "Name": "Name", "Signed in": "Angemeldet", "Last used": "Zuletzt genutzt", "Expires": "Läuft ab", "Revoke": "Widerrufen",
   "Add a device": "Gerät hinzufügen", "Open the link once on the other device. It is valid for 72 hours.": "Öffne den Link einmal auf dem anderen Gerät. Er gilt 72 Stunden.",
   "Create a sign-in link": "Anmeldelink erstellen", "Open invitations": "Offene Einladungen", "until": "bis", "device": "Gerät",
@@ -493,8 +498,17 @@ async function select(aspect, entry, parentName) {
     [T("Contents"), async () => contentsView(aspect, entry)],
     [T("Index"), async () => indexView(aspect, entry, await nodeIndex(aspect, entry.node, entry.name))],
     ...(isObject ? [[T("Files"), async () => filesView(aspect, entry.node, detail.files || [], detail.node?.id ?? entry.id)]] : []),
+    ...(isObject ? [[T("Versions"), async () => versionsView(detail.node?.id ?? entry.id)]] : []),
   ]);
   if (isObject) showLocks(detail.node?.id ?? entry.id, entry);
+}
+
+/** The versions of an object: list, a state of the past, comparison of two versions. */
+function versionsView(id) {
+  const h = el("base-version-history");
+  Object.assign(h, { api, t: T, lang: navigator.language || "en" });
+  h.objectId = id;
+  return h;
 }
 
 /** Children of a node as a list; opening an item shows it here. */
