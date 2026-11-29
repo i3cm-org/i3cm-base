@@ -8,6 +8,15 @@
 // Only paths of the frame's API are built (ids are encoded); nothing here fetches.
 
 const MAX_INLINE = 1024 * 1024;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TEXT_EXT = { md: ".md", mdplain: ".md", html: ".html", txt: ".txt", plain: ".txt" };
+
+/** A file name safe to save: no paths, control or reserved characters, no leading dots; at most 200 characters. */
+export function sanitizeName(name, fallback = "download") {
+  let n = String(name ?? "").replace(/[\u0000-\u001f\u007f]/g, "").replace(/[\\/:*?"<>|]/g, "_").trim();
+  n = n.replace(/^\.+/, "").replace(/[. ]+$/, "").slice(0, 200);
+  return n || fallback;
+}
 
 /** Read an operation's answer: { message, messageKey, messageArgs, files, open, rest } (rest: the other fields). */
 export function readResult(answer) {
@@ -21,10 +30,13 @@ export function readResult(answer) {
     if (answer.messageArgs && typeof answer.messageArgs === "object") { out.messageArgs = answer.messageArgs; delete rest.messageArgs; }
   }
   if (Array.isArray(answer.files)) {
-    out.files = answer.files.map(fileOf).filter(Boolean);
-    delete rest.files;
+    const read = answer.files.map((f) => [f, fileOf(f)]);
+    out.files = read.map(([, x]) => x).filter(Boolean);
+    // entries that are not understood stay visible under the details
+    const dropped = read.filter(([, x]) => !x).map(([f]) => f);
+    if (dropped.length) rest.files = dropped; else delete rest.files;
   }
-  if (typeof answer.open === "string" && /^[0-9a-f-]{36}$/i.test(answer.open)) { out.open = answer.open; delete rest.open; }
+  if (typeof answer.open === "string" && UUID.test(answer.open)) { out.open = answer.open; delete rest.open; }
   out.rest = Object.keys(rest).length ? rest : null;
   return out;
 }
@@ -32,10 +44,12 @@ export function readResult(answer) {
 /** One entry of `files` as { kind, path?, name, mediaType?, base64? } or null when it is not understood. */
 export function fileOf(f) {
   if (!f || typeof f !== "object") return null;
-  const id = typeof f.object === "string" && /^[0-9a-f-]{36}$/i.test(f.object) ? f.object : null;
-  const name = typeof f.name === "string" && f.name.trim() ? f.name.trim().replace(/[\\/]/g, "_") : null;
-  if (id && typeof f.text === "string" && /^[\w-]+:[\w.-]+$/.test(f.text))
-    return { kind: "text", path: `/v1/objects/${encodeURIComponent(id)}/texts/${encodeURIComponent(f.text)}`, name: name ?? `${f.text.split(":")[1]}`, object: id };
+  const id = typeof f.object === "string" && UUID.test(f.object) ? f.object : null;
+  const name = typeof f.name === "string" && f.name.trim() ? sanitizeName(f.name) : null;
+  if (id && typeof f.text === "string" && /^[\w-]+:[\w.-]+$/.test(f.text)) {
+    const local = f.text.split(":")[1];
+    return { kind: "text", path: `/v1/objects/${encodeURIComponent(id)}/texts/${encodeURIComponent(f.text)}`, name: name ?? sanitizeName(`${local}${TEXT_EXT[local] ?? ".txt"}`), object: id };
+  }
   if (id) return { kind: "content", path: `/v1/objects/${encodeURIComponent(id)}/content`, name, object: id };
   if (typeof f.base64 === "string" && name) {
     if (f.base64.length > Math.ceil(MAX_INLINE / 3) * 4) return { kind: "too-large", name };
@@ -46,10 +60,12 @@ export function fileOf(f) {
 
 /** The file name a download answer names (Content-Disposition), else the fallback. */
 export function fileName(disposition, fallback) {
-  const star = /filename\*=UTF-8''([^;]+)/i.exec(disposition ?? "");
-  if (star) try { return decodeURIComponent(star[1]); } catch {}
-  const plain = /filename="?([^";]+)"?/i.exec(disposition ?? "");
-  return (plain?.[1] ?? fallback ?? "download").replace(/[\\/]/g, "_");
+  const d = disposition ?? "";
+  const star = /filename\*\s*=\s*UTF-8'[^']*'([^;\s]+)/i.exec(d);
+  if (star) try { return sanitizeName(decodeURIComponent(star[1]), fallback); } catch {}
+  const quoted = /filename\s*=\s*"((?:[^"\\]|\\.)*)"/i.exec(d);
+  const plain = quoted ? quoted[1].replace(/\\(.)/g, "$1") : /filename\s*=\s*([^;\s]+)/i.exec(d)?.[1];
+  return sanitizeName(plain ?? fallback ?? "download", fallback ?? "download");
 }
 
 /** Bytes of a base64 string. */

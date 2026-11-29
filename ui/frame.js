@@ -43,7 +43,7 @@ const UI_DE = {
   "Versions": "Versionen", "Time": "Zeit", "Account": "Konto", "current": "aktuell", "Show": "Zeigen", "Changes": "Änderungen", "{n} versions": "{n} Versionen",
   "Compare A with B": "A mit B vergleichen", "only changes": "nur Änderungen", "No versions.": "Keine Versionen.", "State at version {v}": "Stand zu Version {v}",
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
-  "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "too large to show here": "zu groß, um es hier zu zeigen", "text": "Text", "file": "Datei", "Open": "Öffnen", "Done.": "Erledigt.", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
+  "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "too large to show here": "zu groß, um es hier zu zeigen", "The answer cannot be saved as a file.": "Die Antwort lässt sich nicht als Datei speichern.", "The browser did not offer the file for saving.": "Der Browser hat die Datei nicht zum Speichern angeboten.", "text": "Text", "file": "Datei", "Open": "Öffnen", "Done.": "Erledigt.", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
   "references or other links changed": "Referenzen oder andere Verknüpfungen geändert", "No differences.": "Keine Unterschiede.",
   "Edit": "Bearbeiten", "The form is still loading.": "Das Formular lädt noch.", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
   "Enter true or false.": "Gib true oder false ein.", "The number is too large for this form.": "Die Zahl ist für dieses Formular zu groß.", "Conflicts": "Konflikte",
@@ -327,8 +327,9 @@ class BaseAction extends HTMLElement {
     this.btn = el("fluent-button", { appearance: this.getAttribute("appearance") || "outline", onclick: () => this.run() }, label);
     this.msg = el("span", { class: "action-msg", role: "status" });
     this.out = el("base-action-result");
-    Object.assign(this.out, { api: this.api, t: T, mt: textsOf(splitOp(this.getAttribute("op"))?.[0] ?? "") });
-    this.out.addEventListener("open", (ev) => select("_id", { node: `o:${ev.detail}`, displayName: ev.detail, name: ev.detail, file: false }));
+    Object.assign(this.out, { api: this.api, t: T, mt: textsOf(splitOp(this.getAttribute("op"))?.[0] ?? ""), save: (blob, name) => (save(blob, name), true) });
+    // through the address, so that Back returns here and the link can be kept
+    this.out.addEventListener("open", (ev) => { location.hash = q({ a: "_id", n: `o:${ev.detail}` }); });
     this.append(this.btn, this.msg, this.out);
     if (this._pending !== undefined) { this.out.result = this._pending; this._pending = undefined; }
   }
@@ -343,10 +344,14 @@ class BaseAction extends HTMLElement {
     let params = {};
     try { params = fillParams(JSON.parse(this.getAttribute("params") || "{}"), this.context); }
     catch { this.msg.textContent = "params is not JSON"; return; }
-    this.btn.disabled = true; this.msg.textContent = "…";
+    this.btn.disabled = true; this.msg.textContent = "…"; this.result = null;
+    this.dispatchEvent(new CustomEvent("started", { bubbles: true }));
     try {
       const r = await this.api(`/v1/modules/${encodeURIComponent(module)}/ops/${encodeURIComponent(op)}`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}` }, body: JSON.stringify(params) });
-      const result = await r.json().catch(() => null);
+      // an answer that is not JSON is shown as text
+      const text = await r.text().catch(() => "");
+      let result = null;
+      if (text.trim()) { try { result = JSON.parse(text); } catch { result = text; } }
       this.msg.textContent = "";
       this.result = result;
       this.dispatchEvent(new CustomEvent("done", { detail: result, bubbles: true }));
@@ -527,10 +532,14 @@ async function select(aspect, entry, parentName) {
   const summary = moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
   $("#summary").replaceChildren(summary ?? "");
   if (summary) wireModules($("#summary"), summary.i3cmContext);
-  // after an operation the node is shown again; its answer stays under the button that ran it
-  $("#summary").querySelectorAll("base-action").forEach((b) => {
-    const key = `${entry.node}|${b.getAttribute("op")}|${b.getAttribute("params") ?? ""}`;
-    if (lastAction?.key === key) b.result = lastAction.answer;
+  // after an operation the node is shown again once; its answer stays under the button that ran it
+  // (by position in the template), and is forgotten when another node is shown
+  const pending = lastAction;
+  lastAction = null;
+  $("#summary").querySelectorAll("base-action").forEach((b, i) => {
+    const key = `${aspect}|${entry.node ?? entry.id ?? entry.name ?? ""}|${i}|${b.getAttribute("op")}|${b.getAttribute("params") ?? ""}`;
+    if (pending?.key === key) { b.result = pending.answer; requestAnimationFrame(() => b.out?.focusResult()); }
+    b.addEventListener("started", () => { lastAction = null; });
     b.addEventListener("done", (ev) => { lastAction = { key, answer: ev.detail }; if (current?.entry === entry) select(aspect, entry, parentName); });
   });
   tabs([
