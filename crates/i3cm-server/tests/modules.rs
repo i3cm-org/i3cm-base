@@ -1904,3 +1904,46 @@ fn hooks_on_links_and_at_the_end_of_the_order() {
         assert!(notes.contains(&format!("old {d} gone soon")), "the leave hook saw the deleted note: {notes:?}");
     });
 }
+
+#[test]
+fn upgrading_a_module_removes_browser_code_the_new_package_no_longer_carries() {
+    use i3cm_server::install::{install_with, Trust};
+    rt().block_on(async {
+        let db = db_named("ui_upgrade_test");
+        let root = root();
+        let work = std::env::temp_dir().join(format!("i3cm-ui-upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let repo = work.join("test-module");
+        let copy = |from: &Path, to: &Path| {
+            let st = Command::new("cp").arg("-R").arg(from).arg(to).status().unwrap();
+            assert!(st.success());
+        };
+        std::fs::create_dir_all(&work).unwrap();
+        copy(&root.join("tools/typecat/test/fixtures/test-module"), &repo);
+        let pack = |version: &str| {
+            let st = Command::new("node")
+                .arg(root.join("tools/typecat/pack.mjs"))
+                .arg(root.join("types"))
+                .arg(&repo)
+                .args(["--version", version, "--out"])
+                .arg(work.join("dist"))
+                .status()
+                .unwrap();
+            assert!(st.success());
+            work.join(format!("dist/test-{version}.tar.gz"))
+        };
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let dev = Trust::build("", &[], "", None, true);
+        install_with(&db, &i3cm_server::default_catalog(), &mods, &pack("0.1.0"), &dev).await.unwrap();
+        assert!(mods.join("ui/test/hello.js").is_file() && mods.join("ui/test/test.js").is_file());
+        // 0.2.0 has no hello.ts any more
+        std::fs::remove_file(repo.join("i3cm/ui/hello.ts")).unwrap();
+        std::fs::write(repo.join("i3cm/ui/test.ts"), "import { I3cmElement } from \"@i3cm/ui\";\ncustomElements.define(\"test-hello\", class extends I3cmElement {});\n").unwrap();
+        install_with(&db, &i3cm_server::default_catalog(), &mods, &pack("0.2.0"), &dev).await.unwrap();
+        assert!(mods.join("ui/test/test.js").is_file());
+        assert!(!mods.join("ui/test/hello.js").exists(), "removed file of the old version is gone");
+        assert!(!mods.join("src/test/i3cm/ui/hello.ts").exists(), "old sources too");
+        assert!(mods.join("ui/test.html").is_file());
+    })
+}

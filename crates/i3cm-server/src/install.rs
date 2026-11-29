@@ -299,7 +299,35 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
         }
     }
     let placed: Vec<String> = placed.into_iter().map(|(_, _, n)| n).collect();
+    // files of the previous version that the new package no longer carries: browser code would
+    // stay publicly served (/v1/ui/modules/), sources would stay in checks
+    remove_stale(dir, &module, &placed);
     Ok(Installed { module, sha256: sha, tables: ddl.len(), files: placed, warnings })
+}
+
+/// Remove the files of `module` under `ui/` and `src/<module>/` that are not in `kept` (paths
+/// relative to `dir`, as placed by the install), and directories left empty.
+fn remove_stale(dir: &Path, module: &str, kept: &[String]) {
+    let kept: std::collections::BTreeSet<&str> = kept.iter().map(String::as_str).collect();
+    let template = format!("ui/{module}.html");
+    if !kept.contains(template.as_str()) {
+        let _ = std::fs::remove_file(dir.join(&template));
+    }
+    fn walk(dir: &Path, rel: &str, kept: &std::collections::BTreeSet<&str>) {
+        let Ok(entries) = std::fs::read_dir(dir.join(rel)) else { return };
+        for e in entries.flatten() {
+            let r = format!("{rel}/{}", e.file_name().to_string_lossy());
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                walk(dir, &r, kept);
+                let _ = std::fs::remove_dir(dir.join(&r));
+            } else if !kept.contains(r.as_str()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    walk(dir, &format!("ui/{module}"), &kept);
+    let _ = std::fs::remove_dir(dir.join(format!("ui/{module}")));
+    walk(dir, &format!("src/{module}"), &kept);
 }
 
 /// Registry entry (`registry.json` of `i3cm-org/i3cm-registry`).
