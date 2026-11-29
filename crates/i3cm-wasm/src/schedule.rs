@@ -39,7 +39,9 @@ impl Runtime {
         match store.identity_active(g.tenant, g.identity).await {
             Ok(true) => {}
             Ok(false) => {
-                let e = BaseError::invalid("generator.identity_inactive", "the account this generator runs as is deactivated or deleted").with("identity", g.identity.to_string());
+                let e = BaseError::invalid("generator.identity_inactive", "the account this generator runs as is deactivated or deleted")
+                    .with("identity", g.identity.to_string())
+                    .hint("reactivate the account, or delete the generator");
                 let notify = g.origin != Origin::User;
                 if let Err(e2) = store.note_generator_failure(g, due, worker, &e, notify, true).await {
                     tracing::warn!(error = %e2.description, "noting a generator failure failed");
@@ -51,7 +53,11 @@ impl Runtime {
                 return false;
             }
         }
-        let res = self.run_generator_order(g, due, worker).await;
+        // a conflict between parallel orders is retried once at once, like the client libraries do
+        let mut res = self.run_generator_order(g, due, worker).await;
+        if matches!(&res, Err(e) if e.error_id == "order.retry") {
+            res = self.run_generator_order(g, due, worker).await;
+        }
         match res {
             Ok(None) => false,
             Ok(Some(created)) => {
@@ -59,6 +65,13 @@ impl Runtime {
                     tracing::warn!(error = %e.description, "noting a generator run failed");
                 }
                 true
+            }
+            Err(e) if e.error_id == "generator.identity_inactive" => {
+                // deactivated between the check above and the claim
+                if let Err(e2) = store.note_generator_failure(g, due, worker, &e, g.origin != Origin::User, true).await {
+                    tracing::warn!(error = %e2.description, "noting a generator failure failed");
+                }
+                false
             }
             Err(e) => {
                 tracing::warn!(generator = %g.id, error = %e.description, "generator run failed");
@@ -98,10 +111,24 @@ impl Runtime {
                 return Err(e);
             }
         };
+        // the identity is checked again inside this order: no gap to a deactivation
+        match store.identity_active_on(session.client(), g.tenant, g.identity).await {
+            Ok(true) => {}
+            Ok(false) => {
+                session.abort().await;
+                return Err(BaseError::invalid("generator.identity_inactive", "the account this generator runs as is deactivated or deleted")
+                    .with("identity", g.identity.to_string())
+                    .hint("reactivate the account, or delete the generator"));
+            }
+            Err(e) => {
+                session.abort().await;
+                return Err(e);
+            }
+        }
         // the templates as they are when the occurrence is claimed, in the same order
         let clone_ops = match op {
             Some(_) => None,
-            None => match store.clone_ops(session.client(), g, due, run).await {
+            None => match store.clone_ops(session.client(), &ctx, g, due, run).await {
                 Ok(o) => Some(o),
                 Err(e) => {
                     session.abort().await;

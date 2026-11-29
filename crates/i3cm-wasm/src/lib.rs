@@ -1013,9 +1013,14 @@ impl HostConnection for HostState {
         if !c.writable && !reads {
             return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
         }
-        let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.module_generator(sess.client(), &c.ctx, &c.module, &req).await.map(|v| v.to_string()).map_err(err))
+        let mut g = self.order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Ok(Err("order lost its session".into())) };
+        let res = self.order.store.module_generator(sess.client(), &c.ctx, &c.module, &req).await;
+        if res.is_ok() && !reads {
+            // generator rows are written by this order: it commits with a sequence number
+            sess.mark_wrote();
+        }
+        Ok(res.map(|v| v.to_string()).map_err(err))
     }
 
     async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {

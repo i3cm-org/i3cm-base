@@ -140,6 +140,21 @@ impl Store {
             counts.insert("assignment".into(), n);
         }
         tx.execute("DELETE FROM token WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+        // generators owned by or running as a purged account go with it
+        let gens: Vec<Uuid> = tx
+            .query("SELECT id FROM generator WHERE tenant_id=$1 AND (owner = ANY($2) OR identity = ANY($2))", &[&tenant, &ids])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        if !gens.is_empty() {
+            for t in ["generator_template", "generator_run", "generator_notice"] {
+                tx.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1 AND generator_id = ANY($2)"), &[&tenant, &gens]).await.map_err(db)?;
+            }
+            let n = tx.execute("DELETE FROM generator WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &gens]).await.map_err(db)?;
+            counts.insert("generator".into(), n);
+        }
         tx.execute("DELETE FROM object WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         let summary = json!({"tenant": tenant_name, "ids": ids, "rows": counts});
         tx.execute("INSERT INTO purge_log (tenant_id, kind, target, who, summary) VALUES ($1,'object',$2,$3,$4)", &[&tenant, &id.to_string(), &who, &summary])

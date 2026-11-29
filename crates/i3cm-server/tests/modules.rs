@@ -1520,6 +1520,8 @@ fn a_user_generator_clones_its_templates_and_only_its_user_changes_it() {
         assert_eq!(r.status().as_u16(), 200);
         {
             let c = e.store.client().await.unwrap();
+            // occurrences before `since` never run: move it back past the inserted ones
+            c.execute("UPDATE generator SET since = now() - interval '12 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&gid).unwrap()]).await.unwrap();
             for h in [10, 9, 8, 7] {
                 c.execute("INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - make_interval(hours => $3)) ON CONFLICT DO NOTHING", &[&e.tenant, &uuid::Uuid::parse_str(&gid).unwrap(), &h]).await.unwrap();
             }
@@ -1545,6 +1547,7 @@ fn a_user_generator_clones_its_templates_and_only_its_user_changes_it() {
         assert_eq!(code, 200, "{v}");
         {
             let c = e.store.client().await.unwrap();
+            c.execute("UPDATE generator SET since = now() - interval '5 minutes' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&gid).unwrap()]).await.unwrap();
             c.execute("INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - interval '1 minute') ON CONFLICT DO NOTHING", &[&e.tenant, &uuid::Uuid::parse_str(&gid).unwrap()]).await.unwrap();
         }
         e.rt.tick("one").await.unwrap();
@@ -1636,6 +1639,75 @@ fn module_and_tenant_generators_follow_their_origin() {
         let dt = d["token"]["token"].as_str().unwrap().to_string();
         let (code, v) = call(&e, Method::POST, &dt, "/v1/generators", Some(json!({"rrule": "FREQ=DAILY", "target": {"op": "example:tick"}}))).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("generator.drone")), "{v}");
+    });
+}
+
+#[test]
+fn generator_templates_schedules_and_runs_keep_their_rules() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let room = rooms["example"].as_str().unwrap().to_string();
+        // a template names attributes of supertypes; abstract types and unknown text types are refused
+        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=DAILY", "target": {"clone": true, "room": room}})).await;
+        assert_eq!(code, 200, "{g}");
+        let gid = g["id"].as_str().unwrap().to_string();
+        let (code, v) = e.post(&format!("/v1/generators/{gid}/templates"), json!({"types": {"base:Person": {"lastName": "x"}, "base:PersonAccount": {"login": "{run}", "deactivated": false}}})).await;
+        assert_eq!(code, 200, "inherited attributes belong to the type: {v}");
+        let (code, v) = e.post(&format!("/v1/generators/{gid}/templates"), json!({"types": {"base:Account": {"login": "x"}}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("type.abstract")), "{v}");
+        let (code, v) = e.post(&format!("/v1/generators/{gid}/templates"), json!({"types": {"example:Note": {}}, "texts": {"example:nothing": "x"}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("text.unknown_type")), "{v}");
+        // a generator that stops cloning keeps no templates
+        let r = e.http.patch(format!("{}/v1/generators/{gid}", e.base)).bearer_auth(&e.token).json(&json!({"target": {"op": "example:tick"}})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        assert_eq!(gen_count(&e, "SELECT count(*) FROM generator_template WHERE tenant_id=$1 AND generator_id=$2", &gid).await, 0);
+
+        // occurrences from before a resume are not replayed
+        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "replayed"}}})).await;
+        assert_eq!(code, 200, "{g}");
+        let rid = g["id"].as_str().unwrap().to_string();
+        {
+            let c = e.store.client().await.unwrap();
+            c.execute("INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - interval '2 hours')", &[&e.tenant, &uuid::Uuid::parse_str(&rid).unwrap()]).await.unwrap();
+        }
+        e.rt.tick("one").await.unwrap();
+        assert!(!e.notes().await.iter().any(|n| n == "replayed"), "a run due before since must not run");
+
+        // the declared schedules belong to the catalog: module code neither changes nor removes them,
+        // and a changed target is restored on the next pass
+        e.rt.tick("one").await.unwrap();
+        let (_, all) = e.get("/v1/generators").await;
+        let sid = all.as_array().unwrap().iter().find(|g| g["name"] == "schedule:tick").unwrap()["id"].as_str().unwrap().to_string();
+        let (code, v) = e.op("gen", json!({"action": "update", "id": sid, "rrule": "FREQ=DAILY"})).await;
+        assert_ne!(code, 200, "{v}");
+        let (code, v) = e.op("gen", json!({"action": "remove", "id": sid})).await;
+        assert_ne!(code, 200, "{v}");
+        {
+            let c = e.store.client().await.unwrap();
+            c.execute("UPDATE generator SET target='{\"op\": \"example:addNote\", \"params\": {}}'::jsonb WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&sid).unwrap()]).await.unwrap();
+        }
+        e.rt.tick("one").await.unwrap();
+        let (_, sg) = e.get(&format!("/v1/generators/{sid}")).await;
+        assert_eq!(sg["target"]["op"], "example:tick", "{sg}");
+
+        // module code activating its generator clears failures and the notice
+        let (code, v) = e.op("gen", json!({"action": "create", "name": "s2", "rrule": "FREQ=DAILY", "target": {"op": "example:tick"}})).await;
+        assert_eq!(code, 200, "{v}");
+        let mid = v["id"].as_str().unwrap().to_string();
+        {
+            let c = e.store.client().await.unwrap();
+            let id = uuid::Uuid::parse_str(&mid).unwrap();
+            c.execute("UPDATE generator SET state='resting', failures=3 WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &id]).await.unwrap();
+            c.execute("INSERT INTO generator_notice (tenant_id, generator_id, error, count, updated_at) VALUES ($1,$2,'{}'::jsonb,3,now())", &[&e.tenant, &id]).await.unwrap();
+        }
+        let (code, v) = e.op("gen", json!({"action": "update", "id": mid, "state": "active"})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(gen_count(&e, "SELECT failures::bigint FROM generator WHERE tenant_id=$1 AND id=$2", &mid).await, 0);
+        assert_eq!(gen_count(&e, "SELECT count(*) FROM generator_notice WHERE tenant_id=$1 AND generator_id=$2", &mid).await, 0);
+        let _ = Method::GET;
     });
 }
 

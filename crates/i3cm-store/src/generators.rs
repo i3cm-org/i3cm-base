@@ -40,8 +40,16 @@ pub const RUN_LOG: i64 = 100;
 /// Failures in a row that put a generator to rest.
 pub const FAILURES_TO_REST: i32 = 3;
 
-fn tenant_limit() -> i64 {
-    std::env::var("I3CM_GENERATORS_PER_TENANT").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_TENANT_LIMIT)
+/// The operator's limit; a set but unreadable value is an error, never a silent default.
+fn tenant_limit() -> Result<i64> {
+    match std::env::var("I3CM_GENERATORS_PER_TENANT") {
+        Err(_) => Ok(DEFAULT_TENANT_LIMIT),
+        Ok(v) => v.trim().parse::<i64>().ok().filter(|n| *n >= 0).ok_or_else(|| {
+            BaseError::internal("I3CM_GENERATORS_PER_TENANT is not a non-negative number")
+                .with("value", v.clone())
+                .hint("the operator sets I3CM_GENERATORS_PER_TENANT to a whole number or removes it")
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -139,6 +147,20 @@ impl Rule {
             Freq::Daily | Freq::Weekly if !r.bymonthday.is_empty() => return Err(bad_rrule(rrule, "BYMONTHDAY belongs to MONTHLY")),
             Freq::Monthly if !r.byday.is_empty() => return Err(bad_rrule(rrule, "MONTHLY takes BYMONTHDAY, not BYDAY")),
             _ => {}
+        }
+        // Every rule must recur within the 800-day window the evaluation scans.
+        let max_interval = match r.freq {
+            Freq::Minutely => 1_000,
+            Freq::Hourly => 1_000,
+            Freq::Daily => 730,
+            Freq::Weekly => 104,
+            Freq::Monthly => 24,
+        };
+        if r.interval > max_interval {
+            return Err(bad_rrule(rrule, &format!("INTERVAL is at most {max_interval} for this FREQ")));
+        }
+        if r.next_after(Utc::now()).is_none() {
+            return Err(bad_rrule(rrule, "the rule never yields an occurrence"));
         }
         Ok(r)
     }
@@ -239,16 +261,32 @@ impl Rule {
         None
     }
 
-    /// Shortest gap between consecutive occurrences (sampled over the recent past).
-    pub fn min_gap_secs(&self, now: DateTime<Utc>) -> i64 {
-        let mut gap = i64::MAX;
-        let Some(mut cur) = self.last_at_or_before(now) else { return gap };
-        for _ in 0..64 {
-            let Some(prev) = self.last_at_or_before(cur - Duration::seconds(1)) else { break };
-            gap = gap.min((cur - prev).num_seconds());
-            cur = prev;
+    /// Shortest possible gap between two occurrences, computed from the rule itself (not
+    /// sampled): the closest two times of one period, and the step from the last time of one
+    /// period to the first of the next, assuming adjacent periods may both match.
+    pub fn min_gap_secs(&self, _now: DateTime<Utc>) -> i64 {
+        fn closest(points: &[i64], period: i64) -> i64 {
+            let mut gap = period;
+            for w in points.windows(2) {
+                gap = gap.min(w[1] - w[0]);
+            }
+            if let (Some(first), Some(last)) = (points.first(), points.last()) {
+                gap = gap.min(period - (last - first));
+            }
+            gap
         }
-        gap
+        match self.freq {
+            Freq::Minutely => 60 * self.interval,
+            Freq::Hourly => {
+                let mins: Vec<i64> = if self.byminute.is_empty() { vec![0] } else { self.byminute.iter().map(|m| *m as i64 * 60).collect() };
+                closest(&mins, 3600 * self.interval)
+            }
+            _ => {
+                let mut t: Vec<i64> = self.times().iter().map(|(h, m)| *h as i64 * 3600 + *m as i64 * 60).collect();
+                t.sort_unstable();
+                closest(&t, 86400)
+            }
+        }
     }
 }
 
@@ -411,6 +449,11 @@ pub struct GeneratorPatch {
     pub rules: Option<Map<String, Value>>,
 }
 
+fn schedule_owned() -> BaseError {
+    BaseError::invalid("generator.bad_request", "generators named schedule: are the module's declared schedules")
+        .hint("change the schedules in the module's catalog, or use another name")
+}
+
 fn not_found(id: Uuid) -> BaseError {
     BaseError::not_found("generator.not_found", "no such generator").with("id", id.to_string()).hint("list your generators with GET /v1/generators")
 }
@@ -566,7 +609,11 @@ impl Store {
                 (account, None)
             }
         };
-        let c = self.client().await?;
+        let limit = tenant_limit()?;
+        let mut c = self.client().await?;
+        let c = c.transaction().await.map_err(db)?;
+        // counting and inserting under one lock per tenant: parallel creates cannot both pass
+        c.execute("SELECT pg_advisory_xact_lock(hashtextextended('generator:' || $1::uuid::text, 0))", &[&ctx.tenant]).await.map_err(db)?;
         if origin == Origin::User {
             let n: i64 = c.query_one("SELECT count(*) FROM generator WHERE tenant_id=$1 AND origin='user' AND owner=$2", &[&ctx.tenant, &ctx.me()]).await.map_err(db)?.get(0);
             if n >= MAX_PER_USER {
@@ -574,8 +621,8 @@ impl Store {
             }
         }
         let n: i64 = c.query_one("SELECT count(*) FROM generator WHERE tenant_id=$1 AND origin <> 'module'", &[&ctx.tenant]).await.map_err(db)?.get(0);
-        if n >= tenant_limit() {
-            return Err(BaseError::invalid("generator.tenant_limit", "the tenant has the largest number of generators the operator allows").with("limit", tenant_limit()));
+        if n >= limit {
+            return Err(BaseError::invalid("generator.tenant_limit", "the tenant has the largest number of generators the operator allows").with("limit", limit).hint("delete a generator the tenant no longer needs, or ask the operator to raise the limit"));
         }
         let id = Uuid::new_v4();
         c.execute(
@@ -584,6 +631,7 @@ impl Store {
         )
         .await
         .map_err(db)?;
+        c.commit().await.map_err(db)?;
         self.generator(ctx, id).await
     }
 
@@ -618,7 +666,7 @@ impl Store {
             .map(|r| json!({"id": r.get::<_, Uuid>(0), "template": r.get::<_, Value>(1)}))
             .collect();
         let runs: Vec<Value> = c
-            .query("SELECT due, done_at, result, error, created FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 ORDER BY due DESC LIMIT 20", &[&ctx.tenant, &id])
+            .query("SELECT due, done_at, result, error, created FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 ORDER BY due DESC LIMIT $3", &[&ctx.tenant, &id, &RUN_LOG])
             .await
             .map_err(db)?
             .iter()
@@ -657,13 +705,19 @@ impl Store {
             }
             None => None,
         };
-        let c = self.client().await?;
-        c.execute(
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        tx.execute(
             "UPDATE generator SET name=coalesce($3, name), rrule=coalesce($4, rrule), target=coalesce($5, target), rules=coalesce($6, rules), updated_at=now() WHERE tenant_id=$1 AND id=$2",
             &[&ctx.tenant, &id, &p.name, &p.rrule, &target, &p.rules.clone().map(Value::Object)],
         )
         .await
         .map_err(db)?;
+        // a generator that no longer clones keeps no templates
+        if target.as_ref().is_some_and(|t| t.get("clone").and_then(Value::as_bool) != Some(true)) {
+            tx.execute("DELETE FROM generator_template WHERE tenant_id=$1 AND generator_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
         self.generator(ctx, id).await
     }
 
@@ -728,13 +782,17 @@ impl Store {
         let types = o.get("types").and_then(Value::as_object).filter(|t| !t.is_empty()).ok_or_else(|| BaseError::invalid("template.bad", "a template names at least one type with its attributes"))?;
         for (t, attrs) in types {
             let def = self.model.type_def(t).ok_or_else(|| BaseError::not_found("type.unknown", "unknown type").with("type", t.clone()))?;
+            if def.is_abstract {
+                return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", t.clone()).hint("name a concrete subtype in the template"));
+            }
             if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
                 return Err(BaseError::not_found("type.unknown", "unknown type").with("type", t.clone()));
             }
             let a = attrs.as_object().ok_or_else(|| BaseError::invalid("template.bad", "the attributes of a type are an object").with("type", t.clone()))?;
             for k in a.keys() {
-                if !def.attributes.iter().any(|x| &x.name == k) {
-                    return Err(BaseError::invalid("attribute.unknown", "unknown attribute").with("type", t.clone()).with("attribute", k.clone()));
+                // inherited attributes of supertypes count as the type's own
+                if self.model.defining_type(t, k).is_none() {
+                    return Err(BaseError::invalid("attribute.unknown", "unknown attribute").with("type", t.clone()).with("attribute", k.clone()).hint("use an attribute of the type or one of its supertypes"));
                 }
             }
         }
@@ -742,7 +800,12 @@ impl Store {
         if let Some(texts) = o.get("texts") {
             let ok = texts.as_object().map(|m| m.values().all(Value::is_string)).unwrap_or(false);
             if !ok {
-                return Err(BaseError::invalid("template.bad", "texts map a text type to its text"));
+                return Err(BaseError::invalid("template.bad", "texts map a text type to its text").hint("{\"texts\": {\"ns:textType\": \"text\"}}"));
+            }
+            for tt in texts.as_object().into_iter().flat_map(|m| m.keys()) {
+                if self.model.text_type(tt).is_none() {
+                    return Err(BaseError::invalid("text.unknown_type", "unknown text type").with("textType", tt.clone()).hint("use a text type the catalog defines"));
+                }
             }
         }
         if let Some(content) = o.get("content") {
@@ -776,13 +839,18 @@ impl Store {
             return Err(BaseError::invalid("template.no_clone", "only a generator that clones takes templates").hint("set the target to {\"clone\": true, \"room\": \"<room id>\"}"));
         }
         let data = self.check_template(ctx, data).await?;
-        let c = self.client().await?;
+        let mut c = self.client().await?;
+        let c = c.transaction().await.map_err(db)?;
+        // the blob collector waits for this insert (and it for a running collection)
+        c.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
+        c.execute("SELECT 1 FROM generator WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
         let n: i64 = c.query_one("SELECT count(*) FROM generator_template WHERE tenant_id=$1 AND generator_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.get(0);
         if n >= MAX_TEMPLATES {
             return Err(BaseError::invalid("generator.too_many_templates", "this generator has the largest number of templates").with("limit", MAX_TEMPLATES));
         }
         let tid = Uuid::new_v4();
         c.execute("INSERT INTO generator_template (tenant_id, generator_id, id, ord, data) VALUES ($1,$2,$3,$4,$5)", &[&ctx.tenant, &id, &tid, &(n as i32), &data]).await.map_err(db)?;
+        c.commit().await.map_err(db)?;
         Ok(json!({"id": tid, "template": data}))
     }
 
@@ -790,11 +858,14 @@ impl Store {
     pub async fn put_template(&self, ctx: &Ctx, id: Uuid, tid: Uuid, data: &Value) -> Result<Value> {
         self.changeable_gen(ctx, id).await?;
         let data = self.check_template(ctx, data).await?;
-        let c = self.client().await?;
+        let mut c = self.client().await?;
+        let c = c.transaction().await.map_err(db)?;
+        c.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
         let n = c.execute("UPDATE generator_template SET data=$4 WHERE tenant_id=$1 AND generator_id=$2 AND id=$3", &[&ctx.tenant, &id, &tid, &data]).await.map_err(db)?;
         if n == 0 {
             return Err(BaseError::not_found("template.not_found", "no such template at this generator").with("template", tid.to_string()));
         }
+        c.commit().await.map_err(db)?;
         Ok(json!({"id": tid, "template": data}))
     }
 
@@ -838,7 +909,7 @@ impl Store {
                 check_rules(&rules)?;
                 let name = req.get("name").and_then(Value::as_str).map(str::to_string);
                 if name.as_deref().is_some_and(|n| n.starts_with("schedule:")) {
-                    return Err(BaseError::invalid("generator.bad_request", "names starting with schedule: belong to the module's schedules"));
+                    return Err(schedule_owned());
                 }
                 let id = Uuid::new_v4();
                 let taken = match &name {
@@ -859,6 +930,9 @@ impl Store {
             "update" => {
                 let id = get_id()?;
                 let g = self.gen_on(c, ctx.tenant, id).await?.filter(own).ok_or_else(|| not_found(id))?;
+                if g.name.as_deref().is_some_and(|n| n.starts_with("schedule:")) {
+                    return Err(schedule_owned());
+                }
                 let rrule = req.get("rrule").and_then(Value::as_str).map(str::to_string);
                 if let Some(r) = &rrule {
                     check_rrule(r, Origin::Module)?;
@@ -877,16 +951,24 @@ impl Store {
                     Some(s) => return Err(BaseError::invalid("generator.bad_request", "state is active or resting").with("state", s)),
                 };
                 c.execute(
-                    "UPDATE generator SET rrule=coalesce($3, rrule), target=coalesce($4, target), state=coalesce($5, state), since=CASE WHEN $5::text='active' AND state<>'active' THEN now() ELSE since END, updated_at=now() WHERE tenant_id=$1 AND id=$2",
+                    "UPDATE generator SET rrule=coalesce($3, rrule), target=coalesce($4, target), state=coalesce($5, state), \
+                     since=CASE WHEN $5::text='active' AND state<>'active' THEN now() ELSE since END, \
+                     failures=CASE WHEN $5::text='active' THEN 0 ELSE failures END, updated_at=now() WHERE tenant_id=$1 AND id=$2",
                     &[&ctx.tenant, &g.id, &rrule, &target, &state],
                 )
                 .await
                 .map_err(db)?;
+                if state.as_deref() == Some("active") {
+                    c.execute("DELETE FROM generator_notice WHERE tenant_id=$1 AND generator_id=$2", &[&ctx.tenant, &g.id]).await.map_err(db)?;
+                }
                 Ok(json!({"id": id}))
             }
             "remove" => {
                 let id = get_id()?;
-                self.gen_on(c, ctx.tenant, id).await?.filter(own).ok_or_else(|| not_found(id))?;
+                let g = self.gen_on(c, ctx.tenant, id).await?.filter(own).ok_or_else(|| not_found(id))?;
+                if g.name.as_deref().is_some_and(|n| n.starts_with("schedule:")) {
+                    return Err(schedule_owned());
+                }
                 delete_gen_rows(c, ctx.tenant, id).await?;
                 Ok(json!({"id": id}))
             }
@@ -921,16 +1003,18 @@ impl Store {
         }
         let c = self.client().await?;
         let have = c
-            .query("SELECT id, module, name, rrule, identity FROM generator WHERE tenant_id=$1 AND origin='module' AND name LIKE 'schedule:%'", &[&tenant])
+            .query("SELECT id, module, name, rrule, identity, target FROM generator WHERE tenant_id=$1 AND origin='module' AND name LIKE 'schedule:%'", &[&tenant])
             .await
             .map_err(db)?;
         let mut seen = std::collections::BTreeSet::new();
         for r in have {
-            let (id, module, name, rrule, identity): (Uuid, String, String, String, Uuid) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
+            let (id, module, name, rrule, identity, target): (Uuid, String, String, String, Uuid, Value) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
             match want.get(&(module.clone(), name.clone())) {
                 Some((w, acc)) => {
-                    if &rrule != w || &identity != acc {
-                        c.execute("UPDATE generator SET rrule=$3, identity=$4, updated_at=now() WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, w, acc]).await.map_err(db)?;
+                    // the declared operation is restored as well, whatever changed it
+                    let declared = json!({"op": format!("{module}:{}", name.trim_start_matches("schedule:")), "params": {}});
+                    if &rrule != w || &identity != acc || target != declared {
+                        c.execute("UPDATE generator SET rrule=$3, identity=$4, target=$5, updated_at=now() WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, w, acc, &declared]).await.map_err(db)?;
                     }
                     seen.insert((module, name));
                 }
@@ -978,7 +1062,7 @@ impl Store {
             .query(
                 &format!(
                     "SELECT {}, r.due FROM generator_run r JOIN generator g ON g.tenant_id=r.tenant_id AND g.id=r.generator_id \
-                     WHERE r.done_at IS NULL AND r.due <= now() AND g.state='active' ORDER BY r.due LIMIT $1",
+                     WHERE r.done_at IS NULL AND r.due <= now() AND g.state='active' AND r.due >= g.since ORDER BY r.due LIMIT $1",
                     COLS.split(", ").map(|c| format!("g.{c}")).collect::<Vec<_>>().join(", ")
                 ),
                 &[&limit],
@@ -986,6 +1070,11 @@ impl Store {
             .await
             .map_err(db)?;
         Ok(rows.iter().map(|r| (row_gen(r), r.get(13))).collect())
+    }
+
+    /// Like [`Self::identity_active`], inside the run's own order (no gap to a deactivation).
+    pub async fn identity_active_on<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<bool> {
+        self.account_active(c, tenant, account).await
     }
 
     /// Whether the identity of a generator can still act (exists, not deleted, not deactivated).
@@ -999,7 +1088,7 @@ impl Store {
     pub async fn claim_generator_run<C: GenericClient>(&self, c: &C, g: &Generator, due: DateTime<Utc>, worker: &str) -> Result<Option<i64>> {
         let row = c
             .query_opt("SELECT 1 FROM generator_run r WHERE r.tenant_id=$1 AND r.generator_id=$2 AND r.due=$3 AND r.done_at IS NULL \
-                 AND EXISTS (SELECT 1 FROM generator g WHERE g.tenant_id=$1 AND g.id=$2 AND g.state='active') FOR UPDATE OF r SKIP LOCKED", &[&g.tenant, &g.id, &due])
+                 AND EXISTS (SELECT 1 FROM generator g WHERE g.tenant_id=$1 AND g.id=$2 AND g.state='active' AND r.due >= g.since) FOR UPDATE OF r SKIP LOCKED", &[&g.tenant, &g.id, &due])
             .await
             .map_err(db)?;
         if row.is_none() {
@@ -1057,7 +1146,7 @@ impl Store {
 
     /// The operations that clone the templates of a generator for run number `run`, read in
     /// the run's own order (after its claim: the templates as they are at that moment).
-    pub async fn clone_ops<C: GenericClient>(&self, c: &C, g: &Generator, due: DateTime<Utc>, run: i64) -> Result<Vec<Op>> {
+    pub async fn clone_ops<C: GenericClient>(&self, c: &C, ctx: &Ctx, g: &Generator, due: DateTime<Utc>, run: i64) -> Result<Vec<Op>> {
         let rows = c.query("SELECT data FROM generator_template WHERE tenant_id=$1 AND generator_id=$2 ORDER BY ord, id", &[&g.tenant, &g.id]).await.map_err(db)?;
         if rows.is_empty() {
             return Err(BaseError::invalid("generator.no_templates", "this generator clones but has no templates").hint("add one with POST /v1/generators/{id}/templates"));
@@ -1078,6 +1167,17 @@ impl Store {
                 ops.push(Op::Text { id: local.clone(), text_type: tt, content: text.as_str().map(str::to_string) });
             }
             if let Some(ct) = data.get("content") {
+                // the run's identity must still read the object the content was taken from
+                let from = ct.get("from").and_then(Value::as_str).and_then(|f| Uuid::parse_str(f).ok());
+                let readable = match from {
+                    Some(f) => self.readable_on(c, ctx, f).await?,
+                    None => false,
+                };
+                if !readable {
+                    return Err(BaseError::not_found("rights.denied", "the account this generator runs as cannot read the object the template takes its content from")
+                        .with("id", from.map(|f| f.to_string()).unwrap_or_default())
+                        .hint("give the generator's account read access to that object, or replace the template"));
+                }
                 ops.push(Op::SetContent {
                     id: local.clone(),
                     sha256: ct.get("sha256").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -1110,7 +1210,7 @@ impl Store {
                 Some(_) => continue,
                 None => k.as_str(),
             };
-            let Some(def) = self.model.type_def(t).and_then(|d| d.attributes.iter().find(|a| a.name == name)) else { continue };
+            let Some(def) = self.model.defining_type(t, name).and_then(|d| d.attributes.iter().find(|a| a.name == name)) else { continue };
             let value = match (&def.vt, add_iso_duration(due, rule)) {
                 (ValueType::Date, Some(d)) => json!(d.format("%Y-%m-%d").to_string()),
                 (ValueType::Datetime, Some(d)) => json!(d.to_rfc3339()),
@@ -1176,7 +1276,12 @@ mod tests {
     fn gaps_and_bad_rules() {
         assert_eq!(Rule::parse("FREQ=MINUTELY;INTERVAL=30").unwrap().min_gap_secs(Utc::now()), 1800);
         assert_eq!(Rule::parse("FREQ=HOURLY;BYMINUTE=0,30").unwrap().min_gap_secs(Utc::now()), 1800);
-        assert!(Rule::parse("FREQ=WEEKLY;BYDAY=MO,TH").unwrap().min_gap_secs(Utc::now()) >= 3 * 86400);
+        assert!(Rule::parse("FREQ=WEEKLY;BYDAY=MO,TH").unwrap().min_gap_secs(Utc::now()) >= 3600);
+        // sampled gaps used to report i64::MAX here and let a two-minute rule through
+        assert_eq!(Rule::parse("FREQ=MONTHLY;INTERVAL=24;BYMINUTE=0,1").unwrap().min_gap_secs(Utc::now()), 60);
+        assert_eq!(Rule::parse("FREQ=DAILY;BYHOUR=0,23;BYMINUTE=30").unwrap().min_gap_secs(Utc::now()), 3600);
+        assert!(Rule::parse("FREQ=MONTHLY;INTERVAL=30").is_err());
+        assert!(Rule::parse("FREQ=WEEKLY;INTERVAL=105").is_err());
         assert_eq!(Rule::parse("FREQ=YEARLY").unwrap_err().error_id, "generator.bad_rrule");
         assert_eq!(Rule::parse("FREQ=DAILY;COUNT=3").unwrap_err().error_id, "generator.bad_rrule");
         assert_eq!(check_rrule("FREQ=MINUTELY;INTERVAL=30", Origin::User).unwrap_err().error_id, "generator.too_frequent");

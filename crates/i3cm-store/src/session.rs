@@ -154,7 +154,7 @@ impl Session {
     /// Hold the tenant's row for the rest of the transaction (module sync, tenant setup: writers of
     /// tenant-wide state that is not versioned per object).
     /// The order wrote rows outside its operations: it gets a sequence number at commit.
-    pub(crate) fn mark_wrote(&mut self) {
+    pub fn mark_wrote(&mut self) {
         self.state.marked = true;
     }
 
