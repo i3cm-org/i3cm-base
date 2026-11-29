@@ -432,7 +432,13 @@ impl Store {
             Some(Operand::Attr(a)) => {
                 let mut ad = self.attr_def_of(a)?;
                 ad.required = false;
+                // a list is compared with one value of its elements
+                ad.list = false;
                 params.push(param(&to_val(&ad, v)?, Col::of(&ad.vt), false));
+            }
+            Some(Operand::Count(_)) => {
+                let n = v.as_i64().ok_or_else(|| BaseError::invalid("path.bad_filter", "count() is compared with a whole number"))?;
+                params.push(Box::new(n));
             }
             Some(Operand::Content("size")) => {
                 let n = v.as_i64().ok_or_else(|| BaseError::invalid("path.bad_filter", "the content size is compared with a whole number"))?;
@@ -472,7 +478,19 @@ impl Store {
                 format!("({b} {op} interval '{n} {unit}')")
             }
             Operand::Lit(v) => self.lit_param(other, v, params)?,
+            Operand::Count(a) => {
+                let c = if a.steps.is_empty() { self.entry_attr(q, a, params)? } else { format!("o.{}", col(&a.name)) };
+                format!("COALESCE(cardinality({c}), 0)::bigint")
+            }
         })
+    }
+
+    /// Is the operand a list attribute?
+    fn list_attr<'b>(&self, o: &'b Operand) -> Option<&'b AttrRef> {
+        match o {
+            Operand::Attr(a) if self.attr_def_of(a).is_ok_and(|d| d.list) => Some(a),
+            _ => None,
+        }
     }
 
     /// SQL for a filter of the catalog on the entry object `x` of type `t`; `$1` is the tenant.
@@ -582,6 +600,13 @@ impl Store {
                 let (from, _) = self.path_sql(steps);
                 format!("{}EXISTS (SELECT 1 {from})", if *yes { "" } else { "NOT " })
             }
+            Filter::AttrExists(a, yes) if self.attr_def_of(a).is_ok_and(|d| d.list) => {
+                // a list exists when it has a value; an empty list counts as absent
+                let c = if a.steps.is_empty() { self.entry_attr(q, a, params)? } else { format!("o.{}", col(&a.name)) };
+                let has = format!("COALESCE(cardinality({c}), 0) > 0");
+                let e = if a.steps.is_empty() { format!("({has})") } else { self.over_path(a, &has)? };
+                if *yes { e } else { format!("(NOT {e})") }
+            }
             Filter::AttrExists(a, yes) => {
                 if a.steps.is_empty() {
                     format!("{} IS {}NULL", self.entry_attr(q, a, params)?, if *yes { "NOT " } else { "" })
@@ -613,7 +638,7 @@ impl Store {
                 for v in vals {
                     items.push(self.lit_param(Some(o), v, params)?);
                 }
-                let cond = format!("{lhs} IN ({})", items.join(", "));
+                let cond = if self.list_attr(o).is_some() { format!("{lhs} && ARRAY[{}]", items.join(", ")) } else { format!("{lhs} IN ({})", items.join(", ")) };
                 match path_attr(o) {
                     Some(a) => self.over_path(&a, &cond)?,
                     None => format!("({cond})"),
@@ -622,7 +647,12 @@ impl Store {
             Filter::Cmp(a, op, b) => {
                 let l = self.operand_sql(q, a, Some(b), params)?;
                 let r = self.operand_sql(q, b, Some(a), params)?;
-                let cond = format!("({l} {} {r})", if *op == "!=" { "<>" } else { op });
+                let cond = match (self.list_attr(a), self.list_attr(b)) {
+                    // `list = v`: the list contains v; `list != v`: it does not
+                    (Some(_), _) => if *op == "=" { format!("({r} = ANY({l}))") } else { format!("(({r} = ANY({l})) IS NOT TRUE)") },
+                    (_, Some(_)) => if *op == "=" { format!("({l} = ANY({r}))") } else { format!("(({l} = ANY({r})) IS NOT TRUE)") },
+                    _ => format!("({l} {} {r})", if *op == "!=" { "<>" } else { op }),
+                };
                 match path_attr(a).or_else(|| path_attr(b)) {
                     Some(p) => self.over_path(&p, &cond)?,
                     None => cond,

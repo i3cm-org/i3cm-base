@@ -100,6 +100,15 @@ pub async fn connect_with(url: &str, catalog: &Path, modules_dir: Option<&Path>,
     Store::connect(url, model, pool).await.map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
 }
 
+/// Connect for serving: the module parts are checked one by one (guardian profiles only from
+/// `base`, packages signed by a key trusted now or files of the image's bundle, see
+/// [`install::trust_check`]); parts that may not load stay out instead of stopping the start.
+pub async fn connect_serving(url: &str, catalog: &Path, modules_dir: &Path, bundled: Option<&Path>, trust: &install::Trust, pool: usize) -> Result<Store> {
+    let check = install::trust_check(modules_dir, bundled, trust);
+    let model = install::load_model_checked(catalog, Some(modules_dir), &check)?;
+    Store::connect(url, model, pool).await.map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
+}
+
 /// Serve the API; returns the bound address and the server task.
 pub async fn serve(store: Store, addr: SocketAddr) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     serve_with(store, None, addr).await
@@ -195,7 +204,12 @@ pub fn operator_router(op: Operator) -> axum::Router {
                 let Some(name) = b["name"].as_str() else { return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into()) };
                 match install::install_from_registry_with(&op.db_url, &op.catalog, &op.modules_dir, src, name, b["version"].as_str(), &op.trust).await {
                     Ok(r) => (StatusCode::OK, Json(json!({"installed": r, "note": "in force after the next start"}))),
-                    Err(e) => fail(StatusCode::BAD_REQUEST, "operator.install_failed", format!("{e:#}")),
+                    Err(e) => {
+                        // refusals with their own error id (`<id>: <text>`) keep it
+                        let msg = format!("{e:#}");
+                        let id = ["attribute.type_changed", "profile.guardian_not_allowed"].into_iter().find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:"))).unwrap_or("operator.install_failed");
+                        fail(StatusCode::BAD_REQUEST, id, msg)
+                    }
                 }
             }),
         )

@@ -151,13 +151,15 @@ pub enum Operand {
     Today,
     /// A date/time operand shifted by a quantity: `today() + 7 days` (op `+` or `-`, amount, unit).
     Shifted(Box<Operand>, &'static str, f64, String),
+    /// Number of values of a list attribute (`recipients.count()`); an absent list counts 0.
+    Count(AttrRef),
 }
 
 impl Operand {
     /// The attribute this operand reads, also through a shift (`due + 7 days`).
     pub fn attr_ref(&self) -> Option<&AttrRef> {
         match self {
-            Operand::Attr(a) => Some(a),
+            Operand::Attr(a) | Operand::Count(a) => Some(a),
             Operand::Shifted(b, ..) => b.attr_ref(),
             _ => None,
         }
@@ -418,7 +420,8 @@ impl Lower<'_> {
     /// Attribute `name` readable at type `t`: its own, inherited, guaranteed host, or of an
     /// attachable type (absent when not attached).
     fn attr_owner(&self, t: &str, name: &str) -> Result<Option<String>> {
-        let scalar = |d: &crate::catalog::TypeDef| d.attributes.iter().any(|a| a.name == name && !a.list && crate::values::Col::of(&a.vt) != crate::values::Col::Json);
+        // lists too: `list = v` tests membership, `list.count()` and `list.empty()` its size
+        let scalar = |d: &crate::catalog::TypeDef| d.attributes.iter().any(|a| a.name == name && crate::values::Col::of(&a.vt) != crate::values::Col::Json);
         if let Some(d) = self.m.path_types(t).into_iter().find(|d| scalar(d)) {
             return Ok(Some(d.name.clone()));
         }
@@ -435,6 +438,11 @@ impl Lower<'_> {
         self.m.attachable_types(t).into_iter().filter(|d| !self.inactive.contains(Model::module_of(&d.name))).collect()
     }
 
+    /// Is the attribute a list?
+    fn is_list(&self, a: &AttrRef) -> bool {
+        self.m.type_def(&a.owner).and_then(|d| d.attributes.iter().find(|x| x.name == a.name)).is_some_and(|x| x.list)
+    }
+
     /// Column kind of an attribute operand.
     fn col_of(&self, a: &AttrRef) -> Option<crate::values::Col> {
         self.m.type_def(&a.owner)?.attributes.iter().find(|x| x.name == a.name).map(|x| crate::values::Col::of(&x.vt))
@@ -449,6 +457,7 @@ impl Lower<'_> {
             Operand::Content(_) => Some(Col::Text),
             Operand::Now | Operand::CreatedAt => Some(Col::Ts),
             Operand::Today => Some(Col::Date),
+            Operand::Count(_) => Some(Col::Int),
             Operand::Shifted(b, ..) => match self.kind(b) {
                 Some(Col::Date) | Some(Col::Ts) => Some(Col::Ts),
                 k => k,
@@ -460,11 +469,14 @@ impl Lower<'_> {
     /// Can a literal stand for a value of `o`? Checked like a value written to the attribute.
     fn lit_fits(&self, o: &Operand, v: &serde_json::Value) -> Result<()> {
         let fits = match o.attr_ref() {
+            _ if matches!(o, Operand::Count(_)) => v.is_i64(),
             Some(a) if !matches!(o, Operand::Shifted(..)) => {
                 let ad = self.m.type_def(&a.owner).and_then(|d| d.attributes.iter().find(|x| x.name == a.name)).cloned();
                 match ad {
                     Some(mut ad) => {
                         ad.required = false;
+                        // a list is compared with one of its values
+                        ad.list = false;
                         crate::values::to_val(&ad, v).is_ok()
                     }
                     None => false,
@@ -497,6 +509,13 @@ impl Lower<'_> {
             Expr::Lit(v) => Ok(Operand::Lit(v.clone())),
             Expr::Call(None, f, a) if f == "now" && a.is_empty() => Ok(Operand::Now),
             Expr::Call(None, f, a) if f == "today" && a.is_empty() => Ok(Operand::Today),
+            Expr::Call(Some(x), f, a) if f == "count" && a.is_empty() => {
+                let names = chain(x).ok_or_else(|| self.bad("path.bad_filter", "count() applies to a list attribute"))?;
+                match self.attr(t, &names)? {
+                    Some(r) if self.is_list(&r) => Ok(Operand::Count(r)),
+                    _ => Err(self.bad("path.bad_filter", "count() applies to a list attribute").with("name", names.last().cloned().unwrap_or_default())),
+                }
+            }
             Expr::Bin(op @ ("+" | "-"), a, b) => match b.as_ref() {
                 Expr::Lit(q) if q.get("quantity").is_some() => {
                     let base = self.operand(t, a)?;
@@ -615,7 +634,7 @@ impl Lower<'_> {
                     return Err(self.bad("path.bad_filter", "`in` needs at least one value"));
                 }
                 let o = self.operand(t, a)?;
-                if !matches!(o, Operand::Attr(_) | Operand::Content(_)) {
+                if !matches!(o, Operand::Attr(_) | Operand::Content(_) | Operand::Count(_)) {
                     return Err(self.bad("path.bad_filter", "`in` tests an attribute or a content field"));
                 }
                 for v in &vals {
@@ -631,6 +650,14 @@ impl Lower<'_> {
                     return Err(self.bad("path.bad_filter", "only one side of a comparison may follow references"));
                 }
                 let reads = |o: &Operand| o.attr_ref().is_some() || matches!(o, Operand::Content(_) | Operand::CreatedAt);
+                // a list attribute is tested for one value: `list = v` (contains), `list != v`
+                let list_side = |o: &Operand| matches!(o, Operand::Attr(a) if self.is_list(a));
+                if list_side(&l) || list_side(&r) {
+                    let other = if list_side(&l) { &r } else { &l };
+                    if !["=", "!="].contains(op) || !matches!(other, Operand::Lit(_)) {
+                        return Err(self.bad("path.bad_filter", "a list attribute is compared with = or != to one value (contains), or counted with count()"));
+                    }
+                }
                 if !reads(&l) && !reads(&r) {
                     return Err(self.bad("path.bad_filter", "a comparison needs an attribute or a content field"));
                 }

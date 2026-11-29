@@ -348,6 +348,10 @@ export function buildCatalog(typesDir, opts = {}) {
     if (fs.existsSync(path.join(dir, "ui"))) uiDirs.set(mod.name, path.join(dir, "ui"));
     { const e = fs.existsSync(path.join(dir, "ui")) ? uiEntry(mod.name, path.join(dir, "ui")) : null; if (e) mod.ui = e; else delete mod.ui; }
     mod.profiles = mod.profiles.map((r) => ({ ...r, name: `${mod.name}:${r.name}`, includes: r.includes ?? [], guardian: !!r.guardian }));
+    // guardian profiles come only from the module base (the server refuses others as well)
+    for (const r of mod.profiles)
+      if (r.guardian && mod.name !== "base")
+        throw new CatError("profile.guardian_not_allowed", "only the module base brings guardian profiles", { module: mod.name, profile: r.name });
     mod.aspects = mod.aspects.map((a) => ({ ...a, name: `${mod.name}:${a.name}` }));
     const q = (n) => (n.includes(":") ? n : `${mod.name}:${n}`);
     mod.carriers = mod.carriers.map((c) => ({ name: q(c.name), profiles: (c.profiles ?? []).map(q), ...(c.forTenantGenerators === true ? { forTenantGenerators: true } : {}) }));

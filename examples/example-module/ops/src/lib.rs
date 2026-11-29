@@ -105,6 +105,12 @@ impl Guest for Example {
                 }
                 Ok("{}".into())
             }
+            // a query passed through: {"filter": {...}}; answers the host's result or its error
+            "rawQuery" => {
+                let raw = conn.query("example:Note", &args["filter"].to_string())?;
+                let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                Ok(json!({ "result": v }).to_string())
+            }
             // all open notes due before a time, read page by page through the filter expression
             "findOpen" => {
                 let mut after = Value::Null;
@@ -150,6 +156,36 @@ impl Guest for Example {
             }
             // hooks on references: a link at `parent` (or an unlink at `children`) of a note whose
             // title contains "linkhook" writes a log note naming end and other object
+            // after create of a document: an attach (op.op = "attach") named "attachlog" leaves a note
+            "onAttached" => {
+                let title = args["op"]["types"]["example:Doc"]["name"].as_str().unwrap_or("");
+                if args["op"]["op"] == "attach" && title.contains("attachlog") {
+                    let t = format!("attached {} {}", args["id"].as_str().unwrap_or(""), args["op"]["id"].as_str().unwrap_or(""));
+                    let ops = json!([{ "op": "create", "types": { "example:Note": { "title": t, "author": conn.me() } } }]);
+                    conn.order(&ops.to_string())?;
+                }
+                Ok("{}".into())
+            }
+            // before delete of the note part: a detach of a note titled "nodetach" is refused
+            "onNoteDelete" => {
+                if args["op"]["op"] != "detach" {
+                    return Ok("{}".into());
+                }
+                let id = args["id"].as_str().unwrap_or_default();
+                let v: Value = serde_json::from_str(&conn.get(id)?).map_err(|e| e.to_string())?;
+                let title = v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or("").to_string();
+                if title.contains("nodetach") {
+                    return Err(json!({ "error_id": "example.no_detach", "description": "this note must stay attached", "params": { "type": args["type"] } }).to_string());
+                }
+                Ok("{}".into())
+            }
+            // before delete of a document: a detach of another type must not reach it
+            "onDocDelete" => {
+                if args["op"]["op"] == "detach" && args["op"]["type"] != "example:Doc" {
+                    return Err(json!({ "error_id": "example.wrong_hook", "description": "the document hook ran for another type's detach", "params": {} }).to_string());
+                }
+                Ok("{}".into())
+            }
             "onLink" => {
                 let id = args["id"].as_str().unwrap_or_default();
                 let v: Value = serde_json::from_str(&conn.get(id)?).map_err(|e| e.to_string())?;

@@ -433,3 +433,13 @@ test("pack puts the translated browser code under ui/<name>/ with SHA256SUMS, ne
   for (const n of ["ui/test.html", "ui/test/test.js", "ui/test/hello.js", "i18n/de.ftl", "SHA256SUMS"]) assert.ok(names.includes(n), n);
   assert.ok(!names.some((n) => n.startsWith("ui/") && n.endsWith(".ts")), "no TypeScript under ui/");
 });
+
+test("refuses a guardian profile outside the module base, also with mandatory: true", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-guard-"));
+  fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "i3cm/module.ts"), `export const module = { name: "boss", requires: ["base"], mandatory: true };\nexport const rooms: string[] = [];\nexport const profiles = [{ name: "all", guardian: true, rights: [] }];\n`);
+  fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("boss") export class A { x!: string; }\n`);
+  assert.throws(() => buildCatalog(typesDir, { modules: [repo] }), (e) => e.id === "profile.guardian_not_allowed" && e.params.module === "boss");
+  // base keeps its guardian
+  assert.ok(buildCatalog(typesDir).modules.find((m) => m.name === "base").profiles.some((p) => p.guardian));
+});

@@ -267,3 +267,6 @@ worker-too_large = nimm für die Vorschau weniger oder kleinere Eingaben; die Gr
 worker-trap = lies das Log des Workers; ihm ging vielleicht der Speicher aus (256 MiB), oder er ist abgestürzt
 worker-unknown = liste die installierten Worker mit GET /v1/workers; Worker installiert der Betreiber
 write-unchanged = nichts zu schreiben: die Werte sind schon gesetzt
+attribute-type_changed = gib dem Attribut einen neuen Namen: eine frühere Version hat es mit einem anderen Typ gespeichert
+module-untrusted = installiere das Paket des Moduls neu, signiert mit einem Schlüssel, dem der Server vertraut (eingebaut, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)
+profile-guardian_not_allowed = Wächter-Profile bringt nur das Modul base mit; gib dem Profil stattdessen die nötigen Rechte

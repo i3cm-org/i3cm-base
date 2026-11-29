@@ -79,6 +79,41 @@ Checks that became stricter (a module that passed before may be refused on insta
   (`aspect.bad_tab`); so is a `groupTabs` level that is not a record (`aspect.bad_group_tabs`). A group
   node the caller cannot read any object of, or one that does not exist, now answers
   `404 aspect.no_group` for its details and tabs.
+- **0.11.1:** only the module `base` brings guardian profiles. A package with a profile marked
+  `guardian` is refused on install (`profile.guardian_not_allowed`), also when it is marked
+  `mandatory`; a catalog part with one that is already in the modules directory is left out at start
+  (see below), and so is every module that requires it.
+- **0.11.1:** modules are checked at every start like workers (see below). On a production
+  instance a module installed with 0.11.0 or earlier has no kept package yet: it stays out until its
+  package is fetched (see "Module packages after an upgrade from 0.11.0").
+
+Modules that may not load do not stop the start. The server leaves out the module's catalog part,
+and every module that requires it, logs `module not loaded` with the reason, and lists the module in
+`GET /v1/modules` with `"loaded": false` and `loadError` (`error_id`, `hint`); the other modules load
+and work. The module's activations and data stay; they are in force again once it loads.
+
+**Module packages are kept and checked at every start.** The installer keeps the package and its
+signature beside the module (`<modules dir>/.packages/<module>.tar.gz` and `.sig`). At every start the
+server checks each installed module against the trusted keys it has then and against the files in
+use: a package signed by a key that was removed from `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE`,
+an unsigned package, or files that differ from the kept package (`<module>.json`, `<module>.wasm`)
+keep the module out on a production instance (`module.untrusted`); a development instance loads it,
+listed with `"trusted": false`. Give the key back and restart, and it loads again. The mandatory modules
+of the image need no package: a module whose files are those of the image's bundle
+(`I3CM_BUNDLED_MODULES`) is trusted through the image; once you install another version over it, its
+package counts.
+
+**Module packages after an upgrade from 0.11.0.** Modules installed with 0.11.0 or earlier have no
+kept package. At start the server fetches their packages in the background from the registry
+(`I3CM_REGISTRY`, the one `POST /v1/operator/modules/install` uses), matching name, version and checksum
+of the installation, and checks the signature; the start does not wait (at most 30 s per package and
+5 minutes in all). Until then the module is out with the hint that its package is being fetched; a
+fetched package is in force after the next start (the log says `restart needed`). Without a registry,
+or when it lacks the package or does not answer, the module stays out with a hint to install it
+again; the service and the other modules run. To avoid the second start, install the modules again
+with the 0.11.1 tools before the upgrade, or put each package and its signature at
+`<modules dir>/.packages/<module>.tar.gz` (`.sig`) before starting 0.11.1. A module placed by hand in
+the modules directory, without an installation, is never fetched.
 
 The server refuses to start when the catalog names a module with operations whose code is not in
 the modules directory (`module code missing … <module>.wasm`); it never runs such a module without

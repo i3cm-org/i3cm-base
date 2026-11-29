@@ -517,6 +517,12 @@ and queries. It translates into SQL; what does not translate is refused when the
   as midnight UTC, a date-time literal needs RFC 3339 (`2026-11-28T10:00:00+01:00`);
 * `exists()`, `empty()` on attributes and reference ends; `and`, `or`, `not()` (also `not(x)`); the
   logic is two-valued: a comparison with an absent value is false, so its `not()` is true;
+* list attributes: `list = v` is true when the list contains `v`, `list != v` when it does not
+  (also when the list is absent), `list in ('a', 'b')` when it contains one of the values;
+  `list.count()` compares the number of values like a whole number (an absent list counts 0);
+  `list.empty()` is true for an absent or empty list, `exists()` for one with a value; other
+  comparisons of a list (`<`, `>`, a list with another attribute) are refused (`path.bad_filter`).
+  This holds in rights conditions as well;
 * paths over reference ends with at most 3 steps, to `%me` (`applicant.team.leader = %me`) or to an
   attribute of the object reached (`applicant.team.name = 'a'`, true when some object reached matches);
 * texts and content: `_texts.<text type>.exists()` / `.empty()`, `_content.exists()`,
@@ -703,7 +709,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts) |
+| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`, `hint`: `profile.guardian_not_allowed`, `module.untrusted`) |
 | `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages); 404 `ui.not_found` otherwise |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root) |
 | `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params |

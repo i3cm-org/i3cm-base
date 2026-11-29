@@ -306,7 +306,26 @@ async fn main() -> Result<()> {
             let data_dir = cli.data_dir.clone().ok_or_else(|| {
                 anyhow::anyhow!("I3CM_DATA_DIR is not set: set it to a writable directory on a volume (content and uploads are stored there)")
             })?;
-            let store = with_data(connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), pool).await?, &data_dir)?;
+            let bundled = std::env::var("I3CM_BUNDLED_MODULES").ok().filter(|b| !b.trim().is_empty()).map(std::path::PathBuf::from);
+            let server_trust = i3cm_server::install::Trust::from_env(&[])?;
+            let store = match &cli.modules_dir {
+                Some(dir) => with_data(i3cm_server::connect_serving(&db()?, &catalog, dir, bundled.as_deref(), &server_trust, pool).await?, &data_dir)?,
+                None => with_data(connect_with(&db()?, &catalog, None, pool).await?, &data_dir)?,
+            };
+            // modules left out because their package was not kept yet (installed before 0.11.1):
+            // fetched from the registry in the background; the start does not wait
+            if let Some(dir) = cli.modules_dir.clone() {
+                let missing: Vec<String> = store.model.not_loaded.iter().filter(|n| n.error_id == "module.untrusted" && n.hint == i3cm_server::install::FETCHING).map(|n| n.name.clone()).collect();
+                if !missing.is_empty() {
+                    let (url, trust, reg) = (db()?, server_trust.clone(), std::env::var("I3CM_REGISTRY").ok());
+                    tokio::spawn(async move {
+                        let lines = i3cm_server::install::fetch_missing_packages(&url, &dir, reg.as_deref(), &trust, &missing, std::time::Duration::from_secs(30), std::time::Duration::from_secs(300)).await;
+                        for l in lines {
+                            tracing::warn!("module packages: {l}");
+                        }
+                    });
+                }
+            }
             spawn_sweep(store.clone());
             if let Some((url, mode, public_url)) = wopi {
                 spawn_discovery(url, mode, public_url);

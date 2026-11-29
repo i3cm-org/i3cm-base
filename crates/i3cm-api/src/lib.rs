@@ -565,9 +565,15 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 // browser code: the entry under modules/<name>/ and the texts for t(key)
                 "ui": x.ui,
                 "i18n": if x.ui.is_some() { json!(x.i18n) } else { Value::Null },
+                "loaded": true,
+                // development instances load modules whose package is not trusted, marked so
+                "trusted": !m.store.model.untrusted.contains(&x.name),
             })
         })
         .collect();
+    // installed but not loaded, with the reason: nothing is switched off silently
+    let mut list = list;
+    list.extend(m.store.model.not_loaded.iter().map(|n| json!({ "name": n.name, "loaded": false, "active": false, "loadError": { "error_id": n.error_id, "hint": n.hint } })));
     Ok(Json(json!(list)))
 }
 

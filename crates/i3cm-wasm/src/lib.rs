@@ -519,6 +519,18 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
             Some(("text", types_of(uid).await?, Some(uid), Some(text_type.clone())))
         }
+        // attaching a type is creating that type on an existing object: its create hooks run
+        Op::Attach { id, type_name, .. } => {
+            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            Some(("create", vec![type_name.clone()], Some(uid), None))
+        }
+        // detaching a type deletes that type's part; hooks of the other types do not run
+        Op::Detach { id, type_name } => {
+            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            Some(("delete", vec![type_name.clone()], Some(uid), None))
+        }
+        // move sets no values (checked by the rights remove and place); link and unlink have
+        // their own events (link_events)
         _ => None,
     })
 }
@@ -762,6 +774,15 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
     Err(BaseError::invalid("module.depth", "filter hooks keep changing objects (depth limit)"))
 }
 
+/// The operation as hooks see it. An attach comes in the shape of a create, so a hook reading
+/// `op.types[T]` sees the values given: `{"op": "attach", "id", "types": {T: values}}`.
+fn hook_op_json(op: &Op) -> Value {
+    match op {
+        Op::Attach { id, type_name, values } => json!({ "op": "attach", "id": id, "types": { type_name.clone(): values } }),
+        _ => serde_json::to_value(op).unwrap_or(Value::Null),
+    }
+}
+
 /// Apply one operation of an order, with the hooks around it, in the identity of the order.
 /// Before hooks get read-only handles and may reject the order; after hooks may write in the
 /// same order. Any failing hook aborts the order.
@@ -769,7 +790,7 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     shared.rooms_in(ctx);
     let ev = hook_event(shared, ctx, op).await?;
     let links = link_events(shared, ctx, &rt.model, op).await?;
-    let op_json = serde_json::to_value(op).unwrap_or(Value::Null);
+    let op_json = hook_op_json(op);
     if let Some((on, types, id, tt)) = &ev {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
             let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
@@ -1028,10 +1049,31 @@ impl HostConnection for HostState {
             _ if filter.trim().is_empty() => Map::new(),
             _ => return Ok(Err(err(BaseError::invalid("query.bad_filter", "filter must be a JSON object")))),
         };
+        // reserved keys page through a filter expression (no `where`: all readable objects);
+        // `equals` is equality over attributes (no paging, at most 200); a map of attributes
+        // only is the older form of `equals`
+        const PAGED: [&str; 4] = ["where", "after", "limit", "references"];
+        let paged = f.keys().any(|k| PAGED.contains(&k.as_str()));
+        let unknown: Vec<String> = f.keys().filter(|k| !PAGED.contains(&k.as_str()) && k.as_str() != "equals").cloned().collect();
+        let equals: Option<Map<String, Value>> = match f.get("equals") {
+            None => None,
+            Some(Value::Object(m)) => Some(m.clone()),
+            Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_filter", "equals must be an object of attribute values")))),
+        };
+        if equals.is_some() && (paged || !unknown.is_empty()) {
+            return Ok(Err(err(BaseError::invalid("query.bad_filter", "equals takes no other keys (no limit, after, where or references)").with("keys", f.keys().cloned().collect::<Vec<_>>()))));
+        }
+        if paged && !unknown.is_empty() {
+            return Ok(Err(err(BaseError::invalid("query.bad_filter", "unknown key in a query").with("keys", unknown))));
+        }
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        if let Some(w) = f.get("where") {
-            let Some(w) = w.as_str() else { return Ok(Err(err(BaseError::invalid("query.bad_filter", "where must be a string")))) };
+        if paged {
+            let w = match f.get("where") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(w)) => w.as_str(),
+                Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_filter", "where must be a string")))),
+            };
             let after = match f.get("after") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(a)) => match Uuid::parse_str(a) {
@@ -1065,7 +1107,8 @@ impl HostConnection for HostState {
             }
             return Ok(Ok(json!({ "items": out, "next": next }).to_string()));
         }
-        Ok(match self.order.store.find_in(sess.client(), &ctx, &t, &f, 200, "en").await {
+        let eq = equals.unwrap_or(f);
+        Ok(match self.order.store.find_in(sess.client(), &ctx, &t, &eq, 200, "en").await {
             Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
             Err(e) => Err(err(e)),
         })

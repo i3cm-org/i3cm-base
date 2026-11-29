@@ -111,7 +111,7 @@ impl Store {
             }
         }
         for profile in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)).flat_map(|m| m.profiles.iter()) {
-            tx.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &profile.name, &profile.guardian]).await.map_err(db)?;
+            tx.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &profile.name, &guardian_of(profile)]).await.map_err(db)?;
             for (i, r) in profile.rights.iter().enumerate() {
                 let sign = match r.sign {
                     Sign::Plus => "+",
@@ -400,7 +400,7 @@ impl Store {
             }
             let mut rights = vec![];
             for profile in &m.profiles {
-                c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &profile.name, &profile.guardian]).await.map_err(db)?;
+                c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &profile.name, &guardian_of(profile)]).await.map_err(db)?;
                 for (i, r) in profile.rights.iter().enumerate() {
                     let sign = match r.sign {
                         Sign::Plus => "+",
@@ -636,7 +636,7 @@ impl Store {
                     let mut want_inc = p.includes.clone();
                     want_inc.sort();
                     if !have_profiles.contains(&p.name) {
-                        c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &p.name, &p.guardian]).await.map_err(db)?;
+                        c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
                         changes.push(format!("{name}: profile {} created", p.name));
                     } else {
                         let have: Vec<RightRow> = c
@@ -650,10 +650,10 @@ impl Store {
                             c.query("SELECT includes FROM profile_include WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
                         have_inc.sort();
                         let guardian: bool = c.query_one("SELECT guardian FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name]).await.map_err(db)?.get(0);
-                        if have == want && have_inc == want_inc && guardian == p.guardian {
+                        if have == want && have_inc == want_inc && guardian == guardian_of(p) {
                             continue;
                         }
-                        c.execute("UPDATE profile SET guardian=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name, &p.guardian]).await.map_err(db)?;
+                        c.execute("UPDATE profile SET guardian=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
                         c.execute("DELETE FROM profile_right WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
                         c.execute("DELETE FROM profile_include WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
                         changes.push(format!("{name}: profile {} updated", p.name));
@@ -756,5 +756,25 @@ impl Store {
             let _ = c.execute("SELECT pg_advisory_unlock($1)", &[&SYNC_LOCK]).await;
         }
         res
+    }
+}
+
+/// Whether a profile is stored as guardian: only profiles of the module base are (the catalog
+/// check and the loader refuse others before; this is the last safeguard).
+fn guardian_of(p: &i3cm_core::catalog::ProfileDef) -> bool {
+    p.guardian && i3cm_core::Model::module_of(&p.name) == "base"
+}
+
+#[cfg(test)]
+mod guardian_tests {
+    use super::guardian_of;
+    use i3cm_core::catalog::ProfileDef;
+
+    #[test]
+    fn only_profiles_of_base_are_stored_as_guardian() {
+        let p = |name: &str| ProfileDef { name: name.into(), guardian: true, includes: vec![], rights: vec![], self_service: None };
+        assert!(guardian_of(&p("base:admin")));
+        assert!(!guardian_of(&p("crm:boss")), "a module's guardian profile is stored without guardian");
+        assert!(!guardian_of(&ProfileDef { guardian: false, ..p("base:admin") }));
     }
 }

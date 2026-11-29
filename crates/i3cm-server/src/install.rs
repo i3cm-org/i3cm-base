@@ -4,10 +4,10 @@
 
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use i3cm_core::catalog::Catalog;
+use i3cm_core::catalog::{Catalog, NotLoaded};
 use i3cm_core::Model;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -99,18 +99,101 @@ fn hex_sha(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
 }
 
-/// Merge the base catalog with the module parts in `dir` (`<module>.json`).
+/// Merge the base catalog with the module parts in `dir` (`<module>.json`). A part that may not
+/// load (a guardian profile outside `base`) is left out, with the modules that require it; see
+/// [`merged_catalog_checked`].
 pub fn merged_catalog(base: &Path, dir: Option<&Path>) -> Result<Catalog> {
+    Ok(merged_catalog_checked(base, dir, &|_, _| Verdict::Load)?.catalog)
+}
+
+/// What a check says about a module part.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// Loads.
+    Load,
+    /// Loads, marked untrusted (development instance), with the reason.
+    LoadUntrusted(String),
+    /// Stays out: error id and hint.
+    Drop(String, String),
+}
+
+/// A check per module part (its path and its catalog part).
+pub type PartCheck<'a> = dyn Fn(&Path, &Catalog) -> Verdict + 'a;
+
+/// What loading the module parts found: the catalog, the parts left out, the parts loaded but
+/// not trusted.
+pub struct Merged {
+    pub catalog: Catalog,
+    pub not_loaded: Vec<NotLoaded>,
+    pub untrusted: Vec<(String, String)>,
+}
+
+/// Merge the base catalog with the module parts in `dir`, checking each part on its own before
+/// it joins: a guardian profile outside `base` (`profile.guardian_not_allowed`) or whatever
+/// `check` finds keeps the part out, and every part that requires a module left out stays out
+/// as well. The server then starts with the other modules; the parts left out are returned (and
+/// logged) instead of failing the whole catalog.
+pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) -> Result<Merged> {
     let mut cat: Catalog = serde_json::from_str(&std::fs::read_to_string(base).with_context(|| format!("cannot read {}", base.display()))?)?;
+    let mut out: Vec<NotLoaded> = vec![];
+    let mut untrusted: Vec<(String, String)> = vec![];
     if let Some(dir) = dir {
-        let mut parts: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect()).unwrap_or_default();
-        parts.sort();
-        for p in parts {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect()).unwrap_or_default();
+        paths.sort();
+        let mut parts: Vec<(PathBuf, Catalog)> = vec![];
+        for p in paths {
             let part: Catalog = serde_json::from_str(&std::fs::read_to_string(&p)?).with_context(|| format!("module part {}", p.display()))?;
-            add_part(&mut cat, part);
+            parts.push((p, part));
+        }
+        let name_of = |c: &Catalog, p: &Path| c.modules.first().map(|m| m.name.clone()).unwrap_or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+        let mut keep = vec![true; parts.len()];
+        for (i, (p, part)) in parts.iter().enumerate() {
+            let verdict = match i3cm_core::catalog::guardian_outside_base(part) {
+                Some((_, profile)) => Verdict::Drop("profile.guardian_not_allowed".into(), format!("the profile {profile} is a guardian; only the module base brings guardian profiles")),
+                None => check(p, part),
+            };
+            match verdict {
+                Verdict::Load => {}
+                Verdict::LoadUntrusted(why) => untrusted.push((name_of(part, p), why)),
+                Verdict::Drop(error_id, hint) => {
+                    keep[i] = false;
+                    out.push(NotLoaded { name: name_of(part, p), error_id, hint });
+                }
+            }
+        }
+        // modules that require a module left out stay out too
+        loop {
+            let gone: BTreeSet<String> = out.iter().map(|n| n.name.clone()).collect();
+            let mut more = false;
+            for (i, (p, part)) in parts.iter().enumerate() {
+                if !keep[i] {
+                    continue;
+                }
+                if let Some(r) = part.modules.iter().flat_map(|m| m.requires.iter()).find(|r| gone.contains(*r)) {
+                    keep[i] = false;
+                    more = true;
+                    let cause = out.iter().find(|n| &n.name == r).map(|n| n.error_id.clone()).unwrap_or_default();
+                    out.push(NotLoaded { name: name_of(part, p), error_id: cause, hint: format!("requires the module {r}, which was not loaded") });
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        for ((_, part), k) in parts.into_iter().zip(keep) {
+            if k {
+                add_part(&mut cat, part);
+            }
         }
     }
-    Ok(cat)
+    for n in &out {
+        tracing::error!(module = %n.name, error_id = %n.error_id, hint = %n.hint, "module not loaded");
+    }
+    for (n, why) in &untrusted {
+        tracing::warn!(module = %n, "module loaded untrusted (development instance): {why}");
+    }
+    untrusted.retain(|(n, _)| !out.iter().any(|o| &o.name == n));
+    Ok(Merged { catalog: cat, not_loaded: out, untrusted })
 }
 
 fn add_part(cat: &mut Catalog, part: Catalog) {
@@ -130,7 +213,132 @@ fn add_part(cat: &mut Catalog, part: Catalog) {
 
 /// Load the catalog for serving: base plus installed module parts.
 pub fn load_model(base: &Path, dir: Option<&Path>) -> Result<Model> {
-    Model::new(merged_catalog(base, dir)?).map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))
+    load_model_checked(base, dir, &|_, _| Verdict::Load)
+}
+
+/// Like [`load_model`], with a further check per module part ([`merged_catalog_checked`]); the
+/// parts left out are in [`Model::not_loaded`].
+pub fn load_model_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) -> Result<Model> {
+    let merged = merged_catalog_checked(base, dir, check)?;
+    let mut m = Model::new(merged.catalog).map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
+    m.not_loaded = merged.not_loaded;
+    m.untrusted = merged.untrusted.into_iter().map(|(n, _)| n).collect();
+    Ok(m)
+}
+
+/// The package a module was installed from, kept on the modules volume beside it:
+/// `.packages/<module>.tar.gz` and its signature `.packages/<module>.tar.gz.sig`.
+pub fn kept_package(dir: &Path, module: &str) -> (PathBuf, PathBuf) {
+    let p = dir.join(".packages").join(format!("{module}.tar.gz"));
+    let s = PathBuf::from(format!("{}.sig", p.display()));
+    (p, s)
+}
+
+/// Note shown while a missing package is fetched from the registry.
+pub const FETCHING: &str = "no kept package; it is fetched from the registry (I3CM_REGISTRY) and the module loads after the next start";
+
+/// The trust check of module parts at start, as for workers: a module whose files are those of
+/// the image's bundle (`bundled`) is trusted through the image; any other module needs its kept
+/// package, signed by a key trusted now and holding exactly the module's files. Production
+/// instances leave other modules out (`module.untrusted`); development instances load them marked
+/// untrusted.
+pub fn trust_check<'a>(dir: &'a Path, bundled: Option<&'a Path>, trust: &'a Trust) -> impl Fn(&Path, &Catalog) -> Verdict + 'a {
+    move |_p: &Path, part: &Catalog| {
+        let Some(name) = part.modules.first().map(|m| m.name.clone()) else { return Verdict::Load };
+        if let Some(b) = bundled
+            && let (Ok(Some(mine)), Ok(Some(image))) = (module_hash(dir, &name), module_hash(b, &name))
+            && mine == image
+        {
+            return Verdict::Load;
+        }
+        let refuse = |why: String| if trust.allow_unsigned { Verdict::LoadUntrusted(why) } else { Verdict::Drop("module.untrusted".into(), why) };
+        let (pkg_path, sig_path) = kept_package(dir, &name);
+        let Ok(pkg) = std::fs::read(&pkg_path) else {
+            return refuse(FETCHING.into());
+        };
+        let sig = std::fs::read_to_string(&sig_path).ok();
+        if !sig.as_deref().is_some_and(|s| signed_by(&pkg, s, &trust.keys)) {
+            return refuse(format!("the kept package of {name} is not signed by a key the server trusts now; install it again with a trusted signature"));
+        }
+        // the files in use are the package's: catalog part and code
+        let files = match verify_with(&pkg, None, &Trust { keys: vec![], allow_unsigned: true }) {
+            Ok((f, _)) => f,
+            Err(e) => return refuse(format!("the kept package of {name} cannot be read: {e}")),
+        };
+        let same_part = files.get("module.json").and_then(|b| serde_json::from_slice::<Catalog>(b).ok()).and_then(|c| serde_json::to_value(c).ok()) == serde_json::to_value(part).ok();
+        let wasm = std::fs::read(dir.join(format!("{name}.wasm"))).ok();
+        if !same_part || files.get("module.wasm") != wasm.as_ref() {
+            return refuse(format!("the files of {name} differ from its kept package; install it again"));
+        }
+        Verdict::Load
+    }
+}
+
+/// Fetch the packages of modules left out for want of a kept package (installed before packages
+/// were kept): from the registry, matching name, version and checksum of `module_install`, the
+/// signature checked against `trust`. Runs after the start, at most `per` per package and `total`
+/// in all; a module fetched loads after the next start. Returns one line per module.
+pub async fn fetch_missing_packages(db_url: &str, dir: &Path, registry_src: Option<&str>, trust: &Trust, missing: &[String], per: std::time::Duration, total: std::time::Duration) -> Vec<String> {
+    let mut out = vec![];
+    if missing.is_empty() {
+        return out;
+    }
+    let Some(src) = registry_src.filter(|s| !s.trim().is_empty()) else {
+        return missing.iter().map(|m| format!("{m}: no registry (I3CM_REGISTRY) to fetch its package from; install it again")).collect();
+    };
+    let work = async {
+        let mut lines = vec![];
+        let rows: Vec<(String, String, String)> = match tokio_postgres::connect(db_url, tokio_postgres::NoTls).await {
+            Ok((client, conn)) => {
+                tokio::spawn(conn);
+                client.query("SELECT name, version, sha256 FROM module_install", &[]).await.map(|r| r.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect()).unwrap_or_default()
+            }
+            Err(e) => return missing.iter().map(|m| format!("{m}: cannot read module_install: {e}")).collect(),
+        };
+        let entries = match tokio::time::timeout(per, registry(src)).await {
+            Ok(Ok(e)) => e,
+            Ok(Err(e)) => return missing.iter().map(|m| format!("{m}: registry not readable: {e:#}")).collect(),
+            Err(_) => return missing.iter().map(|m| format!("{m}: registry did not answer")).collect(),
+        };
+        for m in missing {
+            let Some((_, version, sha)) = rows.iter().find(|r| &r.0 == m) else {
+                lines.push(format!("{m}: not installed through the installer (no module_install entry); install it again"));
+                continue;
+            };
+            let Some(e) = entries.iter().find(|e| &e.name == m && &e.version == version && &e.sha256 == sha) else {
+                lines.push(format!("{m}: the registry has no package {m}@{version} with the installed checksum; install it again"));
+                continue;
+            };
+            let got = tokio::time::timeout(per, async { Ok::<_, anyhow::Error>((fetch(&e.package).await?, fetch(&e.signature).await?)) }).await;
+            let (pkg, sig) = match got {
+                Ok(Ok(x)) => x,
+                Ok(Err(err)) => {
+                    lines.push(format!("{m}: fetching failed: {err:#}"));
+                    continue;
+                }
+                Err(_) => {
+                    lines.push(format!("{m}: fetching took longer than {}s", per.as_secs()));
+                    continue;
+                }
+            };
+            if &hex_sha(&pkg) != sha || !signed_by(&pkg, &String::from_utf8_lossy(&sig), &trust.keys) {
+                lines.push(format!("{m}: the fetched package does not match the installed checksum or has no trusted signature; install it again"));
+                continue;
+            }
+            let (pp, sp) = kept_package(dir, m);
+            let kept = std::fs::create_dir_all(pp.parent().unwrap_or(dir)).and_then(|_| std::fs::write(&pp, &pkg)).and_then(|_| std::fs::write(&sp, &sig));
+            match kept {
+                Ok(()) => lines.push(format!("{m}: package fetched; restart needed to load it")),
+                Err(err) => lines.push(format!("{m}: cannot keep the package: {err}")),
+            }
+        }
+        lines
+    };
+    match tokio::time::timeout(total, work).await {
+        Ok(l) => out.extend(l),
+        Err(_) => out.extend(missing.iter().map(|m| format!("{m}: fetching packages took longer than {}s; install it again or restart", total.as_secs()))),
+    }
+    out
 }
 
 /// Whether `sig_hex` is a signature of the package by one of the keys.
@@ -325,6 +533,10 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
     let part: Catalog = serde_json::from_slice(files.get("module.json").context("package without module.json")?)?;
     let module = part.modules.first().context("module.json without module")?.name.clone();
+    // guardian profiles come only from base: refused before anything is written
+    if let Some((_, profile)) = i3cm_core::catalog::guardian_outside_base(&part) {
+        bail!("profile.guardian_not_allowed: the module {module} brings the guardian profile {profile}; only the module base brings guardian profiles");
+    }
     let mut cat = merged_catalog(base, Some(dir))?;
     add_part(&mut cat, part.clone());
     let model = Model::new(cat).map_err(|e| anyhow::anyhow!("catalog check failed: {}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
@@ -338,7 +550,7 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     for (table, column, sql) in i3cm_store::schema::expected_columns(&model) {
         let row = tx
             .query_opt(
-                "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped AND a.atttypid <> $3::text::regtype",
+                "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND a.attnum > 0 AND NOT a.attisdropped AND a.atttypid <> $3::text::regtype",
                 &[&table, &column, &sql],
             )
             .await?;
@@ -383,6 +595,11 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     }
     let staged_ok = (|| -> Result<()> {
         stage(format!("{module}.json"), &serde_json::to_vec_pretty(&part)?)?;
+        // the package and its signature stay beside the module: checked again at every start
+        stage(format!(".packages/{module}.tar.gz"), &pkg)?;
+        if let Some(sig) = &sig {
+            stage(format!(".packages/{module}.tar.gz.sig"), sig.as_bytes())?;
+        }
         if let Some(w) = files.get("module.wasm") {
             stage(format!("{module}.wasm"), w)?;
         }

@@ -407,10 +407,32 @@ pub struct Model {
     /// Rights-relevant references: those a rights path of some profile runs over. Linking them
     /// needs no more than any other reference; writing data never grants rights.
     rights_relevant: HashSet<String>,
+    /// Modules found installed but not loaded, with the reason (set by whoever loads the module
+    /// parts; nothing is switched off silently).
+    pub not_loaded: Vec<NotLoaded>,
+    /// Modules loaded although their package is not trusted (development instances only).
+    pub untrusted: Vec<String>,
+}
+
+/// A module that was not loaded, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NotLoaded {
+    pub name: String,
+    pub error_id: String,
+    pub hint: String,
+}
+
+/// The first profile with `guardian: true` of a module other than `base`: guardian profiles
+/// come only from `base`.
+pub fn guardian_outside_base(catalog: &Catalog) -> Option<(String, String)> {
+    catalog.modules.iter().filter(|m| m.name != "base").find_map(|m| m.profiles.iter().find(|p| p.guardian).map(|p| (m.name.clone(), p.name.clone())))
 }
 
 impl Model {
     pub fn new(catalog: Catalog) -> Result<Model> {
+        if let Some((module, profile)) = guardian_outside_base(&catalog) {
+            return Err(BaseError::invalid("profile.guardian_not_allowed", "only the module base brings guardian profiles").with("module", module).with("profile", profile));
+        }
         let mut types = HashMap::new();
         for (i, t) in catalog.types.iter().enumerate() {
             if types.insert(t.name.clone(), i).is_some() {
@@ -429,7 +451,7 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new() };
+        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), not_loaded: vec![], untrusted: vec![] };
         crate::checker::check(&m)?;
         let mut relevant: HashSet<String> = HashSet::new();
         for p in m.profiles() {

@@ -2279,6 +2279,11 @@ fn upgrading_a_module_removes_browser_code_the_new_package_no_longer_carries() {
         std::fs::write(repo.join("i3cm/types/greeting.ts"), "import { ns, indexed } from \"@i3cm/lib\";\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting {\n  @indexed label!: boolean;\n}\n").unwrap();
         let e = install_with(&db, &i3cm_server::default_catalog(), &mods, &pack("0.4.0"), &dev).await.unwrap_err();
         assert!(e.to_string().contains("attribute.type_changed") && e.to_string().contains("label"), "{e}");
+        assert!(e.to_string().starts_with("attribute.type_changed:"), "the error id leads the message (the operator surface answers with it): {e}");
+        // a system column of the table is no earlier attribute: no attribute.type_changed for it
+        std::fs::write(repo.join("i3cm/types/greeting.ts"), "import { ns, indexed } from \"@i3cm/lib\";\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting {\n  @indexed label!: string;\n  xmin?: string;\n}\n").unwrap();
+        let e = install_with(&db, &i3cm_server::default_catalog(), &mods, &pack("0.5.0"), &dev).await.unwrap_err();
+        assert!(!e.to_string().contains("attribute.type_changed"), "{e}");
     })
 }
 
@@ -2295,7 +2300,7 @@ fn repack_with(pkg: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
         e.read_to_end(&mut b).unwrap();
         files.push((n, b));
     }
-    files.retain(|(n, _)| n != "SHA256SUMS");
+    files.retain(|(n, _)| n != "SHA256SUMS" && n != name);
     files.push((name.to_string(), data.to_vec()));
     let sums: String = files.iter().map(|(n, d)| format!("{}  {n}\n", hex::encode(sha2::Sha256::digest(d)))).collect();
     files.push(("SHA256SUMS".into(), sums.into_bytes()));
@@ -3538,5 +3543,305 @@ fn filter_events_long_run_with_gone_loses_nothing() {
             truth.len()
         );
         assert!(me.gones >= 1 || secs < 25, "events.gone was provoked");
+    });
+}
+
+/// Attaching a type runs that type's create hooks with the values under `op.types[T]`
+/// (`op.op` is "attach"); detaching a type runs the delete hooks of that type only.
+#[test]
+fn attach_runs_create_hooks_and_detach_the_delete_hooks_of_its_type() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "d", "types": {"example:Doc": {"name": "host"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let d = v["created"]["d"].as_str().unwrap().to_string();
+        // the before hook that refuses a forbidden title on create refuses the same value on attach
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "forbidden attach"}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.forbidden_title")), "attach ran the create hook: {v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "forbidden create"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.forbidden_title")), "{v}");
+        // the after hook sees the id and op.op = "attach"
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "h", "types": {"example:Note": {"title": "host note"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let h = v["created"]["h"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": h, "type": "example:Doc", "values": {"name": "attachlog ok"}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&format!("attached {h} {h}")), "the after hook saw the attach: {notes:?}");
+        // detaching the note runs the note's delete hook (type example:Note), not the document's
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "plain attach"}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "detach", "id": d, "type": "example:Note"}]})).await;
+        assert_eq!(code, 200, "the document's delete hook stayed silent: {v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "nodetach"}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "detach", "id": d, "type": "example:Note"}]})).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["type"].as_str()), (400, Some("example.no_detach"), Some("example:Note")), "{v}");
+        // attaching a type without hooks goes through unchanged
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": n, "type": "example:Doc", "values": {"name": "no hook objects here"}}]})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
+/// `query` from module code: without `where` the reserved keys page through all readable
+/// objects; `equals` is equality without paging (at most 200); unknown keys beside reserved ones
+/// are refused.
+#[test]
+fn module_query_without_where_pages_and_equals_compares() {
+    rt().block_on(async {
+        let e = Env::with_catalog(&example().0, &db_named("q_test")).await;
+        e.activate().await;
+        let mut ops = vec![];
+        for i in 0..250 {
+            ops.push(json!({"op": "create", "types": {"example:Note": {"title": format!("eq{i}"), "status": "open"}}}));
+        }
+        let (code, v) = e.post("/v1/orders", json!({"ops": ops})).await;
+        assert_eq!(code, 200, "{v}");
+        let q = |f: Value| e.op("rawQuery", json!({"filter": f}));
+        let (code, v) = q(json!({"limit": 10})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["result"]["items"].as_array().map(|a| a.len()), Some(10), "limit is a page size, not an attribute: {v}");
+        let next = v["result"]["next"].clone();
+        assert!(next.is_string(), "{v}");
+        let (_, v2) = q(json!({"limit": 10, "after": next})).await;
+        assert_eq!(v2["result"]["items"].as_array().map(|a| a.len()), Some(10), "{v2}");
+        assert_ne!(v2["result"]["items"][0]["id"], v["result"]["items"][0]["id"]);
+        let (_, v) = q(json!({"limit": 0})).await;
+        assert_eq!(v["result"]["items"].as_array().map(|a| a.len()), Some(1), "limit 0 counts as 1: {v}");
+        let (_, v) = q(json!({"limit": 9999})).await;
+        assert_eq!(v["result"]["items"].as_array().map(|a| a.len()), Some(250), "at most 500 per page: {v}");
+        let (_, v) = q(json!({"references": false})).await;
+        assert_eq!(v["result"]["items"].as_array().map(|a| a.len()), Some(100), "without limit 100: {v}");
+        // equals: equality, no paging, at most 200
+        let (code, v) = q(json!({"equals": {"status": "open"}})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["result"].as_array().map(|a| a.len()), Some(200), "{v}");
+        let (code, v) = q(json!({"equals": {"title": "eq7"}})).await;
+        assert_eq!((code, v["result"].as_array().map(|a| a.len())), (200, Some(1)), "{v}");
+        let (code, v) = q(json!({"equals": {"status": "open"}, "limit": 5})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.bad_filter")), "{v}");
+        let (code, v) = q(json!({"limit": 5, "colour": "red"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.bad_filter")), "{v}");
+        // the older form, attributes only, still compares (as equals)
+        let (code, v) = q(json!({"title": "eq9"})).await;
+        assert_eq!((code, v["result"].as_array().map(|a| a.len())), (200, Some(1)), "{v}");
+    });
+}
+
+/// List attributes in filters: `list = v` tests membership, `list in (...)` overlap,
+/// `count()` and `empty()` the size; a rights condition over a list gives exactly those objects.
+#[test]
+fn list_attributes_filter_by_membership_and_size() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("lists", |cat| {
+            let note = cat["types"].as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "example:Note").unwrap();
+            note["attributes"].as_array_mut().unwrap().push(json!({"name": "tags", "vt": {"kind": "string"}, "required": false, "list": true, "indexed": false, "unique": false}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:tagged", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "root", "when": "tags = 'public'"}]}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("lists_test")).await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "a", "tags": ["public", "x"]}}},
+            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b", "tags": ["x"]}}},
+            {"op": "create", "ref": "c", "types": {"example:Note": {"title": "c", "tags": []}}},
+            {"op": "create", "ref": "d", "types": {"example:Note": {"title": "d"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let titles = |v: &Value| -> Vec<String> {
+            let mut t: Vec<String> = v.as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).collect();
+            t.sort();
+            t
+        };
+        let q = |w: &str| {
+            let path = format!("/v1/types/example:Note/objects?limit=100&where={}", urlencode(w));
+            let e = &e;
+            async move { e.get(&path).await }
+        };
+        let (code, v) = q("tags = 'public'").await;
+        assert_eq!((code, titles(&v)), (200, vec!["a".to_string()]), "{v}");
+        let (_, v) = q("tags != 'public'").await;
+        assert_eq!(titles(&v), vec!["b", "c", "d"], "{v}");
+        let (_, v) = q("tags in ('public', 'x')").await;
+        assert_eq!(titles(&v), vec!["a", "b"], "{v}");
+        let (_, v) = q("tags.count() = 2").await;
+        assert_eq!(titles(&v), vec!["a"], "{v}");
+        let (_, v) = q("tags.count() < 1").await;
+        assert_eq!(titles(&v), vec!["c", "d"], "absent counts 0: {v}");
+        let (_, v) = q("tags.empty()").await;
+        assert_eq!(titles(&v), vec!["c", "d"], "{v}");
+        let (_, v) = q("tags.exists()").await;
+        assert_eq!(titles(&v), vec!["a", "b"], "{v}");
+        let (code, v) = q("tags < 'x'").await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.bad_filter")), "{v}");
+        // a rights condition over a list attribute gives exactly the matching notes
+        let (_, ut) = person(&e, &format!("tg{}", rand_u128() % 100000), &["example:tagged"]).await;
+        let (code, v) = call(&e, Method::GET, &ut, "/v1/types/example:Note/objects?limit=100", None).await;
+        assert_eq!((code, titles(&v)), (200, vec!["a".to_string()]), "{v}");
+    });
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// A signed package of the example module in `work/dist` (key in `work`); returns the package
+/// path and the public key.
+fn example_package(work: &Path, version: &str) -> (PathBuf, String) {
+    let root = root();
+    let pack = root.join("tools/typecat/pack.mjs");
+    std::fs::create_dir_all(work).unwrap();
+    let out = Command::new("node").arg(&pack).arg("keygen").arg(work).output().unwrap();
+    assert!(out.status.success());
+    let pubkey = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let st = Command::new("node")
+        .arg(&pack)
+        .arg(root.join("types"))
+        .arg(root.join("examples/example-module"))
+        .arg("--wasm")
+        .arg(root.join("examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm"))
+        .args(["--version", version, "--out"])
+        .arg(work.join("dist"))
+        .arg("--key")
+        .arg(work.join("signing.pem"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    (work.join(format!("dist/example-{version}.tar.gz")), pubkey)
+}
+
+/// Guardian profiles come only from `base`: the installer refuses others (also with
+/// `mandatory: true`); a part placed past the installer stays out at start, with the modules that
+/// require it, and the server starts with the rest; `Model::new` refuses it as the second
+/// safeguard.
+#[test]
+fn guardian_profiles_only_from_base() {
+    use i3cm_server::install::{install_with, load_model, Trust};
+    rt().block_on(async {
+        let (_, _) = example();
+        let db = db_named("guard_test");
+        let work = std::env::temp_dir().join(format!("i3cm-guard-test-{}", uuid::Uuid::new_v4()));
+        let (pkg, _) = example_package(&work, "0.9.0");
+        // a package whose catalog part brings a guardian profile, marked mandatory
+        let files = i3cm_server::install::verify_with(&std::fs::read(&pkg).unwrap(), None, &Trust { keys: vec![], allow_unsigned: true }).unwrap().0;
+        let mut part: Value = serde_json::from_slice(&files["module.json"]).unwrap();
+        part["modules"][0]["mandatory"] = json!(true);
+        part["modules"][0]["profiles"].as_array_mut().unwrap().push(json!({"name": "example:boss", "guardian": true, "includes": [], "rights": []}));
+        let bad = work.join("dist/example-0.9.1.tar.gz");
+        std::fs::write(&bad, repack_with(&std::fs::read(&pkg).unwrap(), "module.json", part.to_string().as_bytes())).unwrap();
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let base = i3cm_server::default_catalog();
+        let e = install_with(&db, &base, &mods, &bad, &Trust { keys: vec![], allow_unsigned: true }).await.unwrap_err();
+        assert!(format!("{e:#}").contains("profile.guardian_not_allowed"), "{e:#}");
+        assert!(!mods.join("example.json").exists(), "nothing written");
+        // placed past the installer: left out at start, with a module that requires it; another
+        // module loads
+        std::fs::write(mods.join("example.json"), part.to_string()).unwrap();
+        let module = |name: &str, requires: &[&str]| json!({"format": 1, "modules": [{"name": name, "requires": requires, "rooms": [], "profiles": [], "i18n": {}}], "types": [], "references": [], "textTypes": []});
+        std::fs::write(mods.join("dep.json"), module("dep", &["base", "example"]).to_string()).unwrap();
+        std::fs::write(mods.join("plain.json"), module("plain", &["base"]).to_string()).unwrap();
+        let model = load_model(&base, Some(&mods)).unwrap();
+        let names: Vec<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"plain") && !names.contains(&"example") && !names.contains(&"dep"), "{names:?}");
+        let gone: Vec<(&str, &str)> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
+        assert!(gone.contains(&("example", "profile.guardian_not_allowed")) && gone.contains(&("dep", "profile.guardian_not_allowed")), "{gone:?}");
+        // the server starts and lists them as not loaded
+        let store = Store::connect(&db, model, 4).await.unwrap();
+        let init = store.init_tenant(&format!("g-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let (addr, _t) = serve_with(store, None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let v: Value = reqwest::Client::new().get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+        let ex = v.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap_or_default();
+        assert_eq!((ex["loaded"].as_bool(), ex["loadError"]["error_id"].as_str()), (Some(false), Some("profile.guardian_not_allowed")), "{v}");
+        assert!(v.as_array().unwrap().iter().any(|m| m["name"] == "plain" && m["loaded"] == true), "{v}");
+        // base keeps its guardian; the merged catalog without the filter fails in Model::new
+        let base_cat: i3cm_core::catalog::Catalog = serde_json::from_str(&std::fs::read_to_string(&base).unwrap()).unwrap();
+        assert!(i3cm_core::catalog::guardian_outside_base(&base_cat).is_none());
+        let mut with_boss = base_cat.clone();
+        with_boss.modules.extend(serde_json::from_value::<i3cm_core::catalog::Catalog>(part.clone()).unwrap().modules);
+        with_boss.types.extend(serde_json::from_value::<i3cm_core::catalog::Catalog>(part.clone()).unwrap().types);
+        with_boss.references.extend(serde_json::from_value::<i3cm_core::catalog::Catalog>(part.clone()).unwrap().references);
+        with_boss.text_types.extend(serde_json::from_value::<i3cm_core::catalog::Catalog>(part).unwrap().text_types);
+        assert_eq!(i3cm_core::Model::new(with_boss).map(|_| ()).unwrap_err().error_id, "profile.guardian_not_allowed");
+    });
+}
+
+/// Modules are checked like workers at every start: a kept package signed by a key trusted now,
+/// holding the files in use; the image's bundle is trusted through the image; a module whose key
+/// was removed stays out on production (loads untrusted on development) and comes back with the
+/// key; packages missing after an update are fetched from the registry, the start not waiting.
+#[test]
+fn module_packages_are_checked_at_every_start() {
+    use i3cm_server::install::{fetch_missing_packages, install_with, kept_package, load_model_checked, trust_check, Trust, Verdict, FETCHING};
+    rt().block_on(async {
+        let (_, _) = example();
+        let db = db_named("mtrust_test");
+        let work = std::env::temp_dir().join(format!("i3cm-mtrust-test-{}", uuid::Uuid::new_v4()));
+        let (pkg, key) = example_package(&work, "0.9.0");
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let base = i3cm_server::default_catalog();
+        let prod = Trust { keys: vec![key.clone()], allow_unsigned: false };
+        install_with(&db, &base, &mods, &pkg, &prod).await.unwrap();
+        let (kp, ks) = kept_package(&mods, "example");
+        assert!(kp.exists() && ks.exists(), "package and signature are kept");
+        let part: i3cm_core::catalog::Catalog = serde_json::from_str(&std::fs::read_to_string(mods.join("example.json")).unwrap()).unwrap();
+        let p = mods.join("example.json");
+        assert_eq!(trust_check(&mods, None, &prod)(&p, &part), Verdict::Load);
+        // the key removed: production leaves the module out, the server starts with the rest
+        let nokey = Trust { keys: vec![], allow_unsigned: false };
+        assert!(matches!(trust_check(&mods, None, &nokey)(&p, &part), Verdict::Drop(ref id, _) if id == "module.untrusted"));
+        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &nokey)).unwrap();
+        assert!(model.catalog.modules.iter().all(|m| m.name != "example") && model.not_loaded.iter().any(|n| n.name == "example" && n.error_id == "module.untrusted"));
+        assert!(model.catalog.modules.iter().any(|m| m.name == "base"));
+        // development loads it marked untrusted; the key back, it loads trusted again
+        let dev = Trust { keys: vec![], allow_unsigned: true };
+        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &dev)).unwrap();
+        assert!(model.catalog.modules.iter().any(|m| m.name == "example") && model.untrusted == vec!["example".to_string()]);
+        assert_eq!(trust_check(&mods, None, &prod)(&p, &part), Verdict::Load);
+        // a file changed by hand no longer matches the kept package
+        let wasm = std::fs::read(mods.join("example.wasm")).unwrap();
+        std::fs::write(mods.join("example.wasm"), b"changed").unwrap();
+        assert!(matches!(trust_check(&mods, None, &prod)(&p, &part), Verdict::Drop(..)));
+        std::fs::write(mods.join("example.wasm"), &wasm).unwrap();
+        // the image's bundle: same files, trusted without a package; a changed file is not
+        let bundled = work.join("bundled");
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::copy(mods.join("example.json"), bundled.join("example.json")).unwrap();
+        std::fs::copy(mods.join("example.wasm"), bundled.join("example.wasm")).unwrap();
+        // the sources the installer placed belong to the module's files as well
+        let st = Command::new("cp").arg("-r").arg(mods.join("src")).arg(&bundled).status().unwrap();
+        assert!(st.success());
+        std::fs::remove_file(&kp).unwrap();
+        assert_eq!(trust_check(&mods, Some(&bundled), &nokey)(&p, &part), Verdict::Load);
+        std::fs::write(bundled.join("example.wasm"), b"other").unwrap();
+        assert!(matches!(trust_check(&mods, Some(&bundled), &nokey)(&p, &part), Verdict::Drop(_, ref h) if h == FETCHING));
+        // update from a version that kept no package: fetched from the registry by name, version
+        // and checksum of module_install, then trusted at the next start
+        let entry: Value = serde_json::from_slice(&std::fs::read(work.join("dist/example-0.9.0.json")).unwrap()).unwrap();
+        let reg = work.join("registry.json");
+        std::fs::write(&reg, json!({"format": 1, "modules": [{"name": "example", "version": "0.9.0", "requires": ["base"], "sha256": entry["sha256"], "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())}]}).to_string()).unwrap();
+        let per = std::time::Duration::from_secs(2);
+        let lines = fetch_missing_packages(&db, &mods, Some(&reg.display().to_string()), &prod, &["example".to_string()], per, per * 3).await;
+        assert!(lines[0].contains("restart needed"), "{lines:?}");
+        assert_eq!(trust_check(&mods, None, &prod)(&p, &part), Verdict::Load);
+        // a registry without the package, a registry that hangs, no registry: only lines, quickly
+        std::fs::remove_file(&kp).unwrap();
+        std::fs::write(&reg, json!({"format": 1, "modules": []}).to_string()).unwrap();
+        let lines = fetch_missing_packages(&db, &mods, Some(&reg.display().to_string()), &prod, &["example".to_string()], per, per * 3).await;
+        assert!(lines[0].contains("install it again"), "{lines:?}");
+        let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/registry.json", hang.local_addr().unwrap());
+        let t0 = std::time::Instant::now();
+        let lines = fetch_missing_packages(&db, &mods, Some(&url), &prod, &["example".to_string()], per, per * 3).await;
+        assert!(t0.elapsed() < per * 2 && lines[0].contains("did not answer"), "{lines:?} after {:?}", t0.elapsed());
+        let lines = fetch_missing_packages(&db, &mods, None, &prod, &["example".to_string()], per, per * 3).await;
+        assert!(lines[0].contains("no registry"), "{lines:?}");
+        drop(hang);
     });
 }
