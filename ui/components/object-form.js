@@ -32,7 +32,8 @@ export class BaseObjectForm extends HTMLElement {
   #mode = null;          // "create" | "edit"
   #id = null; #version = null; #room = null; #types = [];
   #fields = [];
-  #readonly = new Set(); // types the object carries implied: shown, not edited
+  #readonly = new Set(); // types the object carries implied (and what only they extend): shown, not edited
+  #extends = new Map();  // type → the type it extends
   #original = {};        // attribute values read (edit)
   #raw = {};             // form inputs by field key
   #format = {};          // chosen text format by field key
@@ -71,6 +72,7 @@ export class BaseObjectForm extends HTMLElement {
       const got = await Promise.all(batch.map((t) => this.api(`/v1/types/${encodeURIComponent(t)}`).then((r) => r.json())));
       if (gen !== this.#gen) return null;
       defs.push(...got);
+      for (const d of got) if (d.type?.extends) this.#extends.set(d.type.name, d.type.extends);
       queue = got.map((d) => d.type?.extends).filter((x) => x && !seen.has(x));
     }
     const fields = [], keys = new Set();
@@ -90,6 +92,11 @@ export class BaseObjectForm extends HTMLElement {
       const fields = await this.#fieldsFor(this.#types, gen);
       if (!fields) return this;
       this.#fields = fields;
+      // a type that only implied types extend is read-only too
+      const own = (obj.types ?? []).filter((t) => !t.implied).map((t) => t.type);
+      const reach = (t, acc = new Set()) => { for (let x = t; x && !acc.has(x); x = this.#extends.get(x)) acc.add(x); return acc; };
+      const writable = new Set(own.flatMap((t) => [...reach(t)]));
+      for (const t of [...this.#readonly]) for (const a of reach(t)) if (!writable.has(a)) this.#readonly.add(a);
       this.#apply(obj);
       const links = await this.#readLinks(id, gen);
       if (!links) return this;
@@ -119,7 +126,7 @@ export class BaseObjectForm extends HTMLElement {
     this.#mode = mode; this.#id = this.#version = this.#room = null; this.#types = []; this.#fields = []; this.#readonly = new Set();
     this.#original = {}; this.#raw = {}; this.#format = {}; this.#refs = {}; this.#links = {}; this.#truncated = new Set();
     this.#errors = { fields: {}, general: [] }; this.#note = null; this.#picker = null; this.#foreignLocks = []; this.#idem = null;
-    this.#loading = true;
+    this.#loading = true; this.#busy = false;
     return gen;
   }
 
@@ -189,7 +196,9 @@ export class BaseObjectForm extends HTMLElement {
       const orig = this.#original[f.key];
       const fmt = this.#format[f.key];
       const origFmt = orig && typeof orig === "object" ? orig.format : undefined;
-      if (same(this.#raw[f.key], toInput(f, orig)) && (fmt === undefined || fmt === origFmt)) { values[f.key] = orig ?? null; continue; }
+      // a checkbox of a new object says what it shows (false is a value, not "nothing")
+      const createBool = this.#mode === "create" && f.widget === "checkbox";
+      if (!createBool && same(this.#raw[f.key], toInput(f, orig)) && (fmt === undefined || fmt === origFmt)) { values[f.key] = orig ?? null; continue; }
       const r = fromInput(fmt ? { ...f, format: fmt } : f, this.#raw[f.key]);
       if (r.error) fields[f.key] = [this.t(r.error)];
       else values[f.key] = r.value;
@@ -200,11 +209,12 @@ export class BaseObjectForm extends HTMLElement {
   #order() {
     const v = this.values();
     if (v.errors) return v;
+    const refs = Object.fromEntries(Object.entries(this.#refs).filter(([k]) => !this.#readonly.has(this.#fields.find((f) => f.key === k)?.type)));
     const locks = this.#lock ? [this.#lock.lock] : [];
-    if (this.#mode === "create") return buildOrder({ mode: "create", room: this.#room, types: this.#types, values: v.values, refs: this.#refs, locks });
+    if (this.#mode === "create") return buildOrder({ mode: "create", room: this.#room, types: this.#types, values: v.values, refs, locks });
     // values the object did not have and the form leaves empty are not sent
     const values = Object.fromEntries(Object.entries(v.values).filter(([k, x]) => !(x == null && this.#original[k] == null)));
-    return buildOrder({ mode: "edit", id: this.#id, version: this.#version, original: this.#original, values, refs: this.#refs, links: this.#links, locks });
+    return buildOrder({ mode: "edit", id: this.#id, version: this.#version, original: this.#original, values, refs, links: this.#links, locks });
   }
 
   /** Check the order without writing (dry run): the same checks, hooks included. */
@@ -213,12 +223,20 @@ export class BaseObjectForm extends HTMLElement {
   save() { return this.#send(false); }
 
   async #send(dry) {
-    if (this.#busy || this.#loading || (this.#mode === "edit" && this.#version == null)) return null;
+    if (this.#loading || (this.#mode === "edit" && this.#version == null)) {
+      this.#note = { kind: "info", text: this.t("The form is still loading.") }; this.render(); return null;
+    }
+    if (this.#busy) return null;
     const o = this.#order();
     if (o.errors) { this.#errors = o.errors; this.#note = null; this.render(); return null; }
     if (!o.order.ops.length) { this.#note = { kind: "info", text: this.t("Nothing changed.") }; this.render(); return null; }
     const gen = this.#gen, mode = this.#mode, savedId = this.#id;
     this.#busy = true; this.#errors = { fields: {}, general: [] }; this.#note = null; this.render();
+    try { return await this.#sendIn(dry, o, gen, mode, savedId); }
+    finally { if (gen === this.#gen && this.#busy) { this.#busy = false; this.render(); } }
+  }
+
+  async #sendIn(dry, o, gen, mode, savedId) {
     let answer = null;
     try {
       const body = JSON.stringify(dry ? { ...o.order, dry_run: true } : o.order);
@@ -240,9 +258,12 @@ export class BaseObjectForm extends HTMLElement {
         this.dispatchEvent(new CustomEvent("i3cm-changed", { detail: { id }, bubbles: true, composed: true }));
         return answer;
       }
-    } catch (e) { if (gen === this.#gen) await this.#failed(e, gen); }
-    this.#busy = false;
-    if (gen === this.#gen) this.render();
+    } catch (e) {
+      if (gen === this.#gen) {
+        try { await this.#failed(e, gen); }
+        catch (e2) { this.#errors = { fields: {}, general: [this.#msg(e), this.#msg(e2)] }; }
+      }
+    }
     return answer;
   }
 
@@ -258,10 +279,11 @@ export class BaseObjectForm extends HTMLElement {
       // links: three-way per reference, from the links read, the current ones and the form
       const baseLinks = Object.fromEntries(Object.entries(this.#links).map(([k, l]) => [k, l.map((x) => x.id)]));
       const mineRefs = { ...this.#refs };
-      this.#apply(current);
-      for (const f of this.#fields.filter((x) => x.kind === "attr")) this.#raw[f.key] = toInput(f, m.values[f.key]);
+      // the current links first: if they cannot be read, the form stays as it was
       const links = await this.#readLinks(this.#id, gen);
       if (!links) return;
+      this.#apply(current);
+      for (const f of this.#fields.filter((x) => x.kind === "attr")) this.#raw[f.key] = toInput(f, m.values[f.key]);
       this.#links = links;
       const refConflicts = [];
       for (const f of this.#fields.filter((x) => x.kind === "ref")) {
@@ -478,7 +500,7 @@ export class BaseObjectForm extends HTMLElement {
         filterIn,
         f.target === "*" ? el("fluent-button", { type: "button", size: "small", onclick: () => { const v = (p.filter ?? "").trim(); if (/^[0-9a-f-]{36}$/i.test(v)) choose(v); } }, t("Add")) : null,
         p.error ? el("div", { class: "error" }, p.error) : null,
-        el("ul", { class: "of-options", role: "listbox", "aria-label": f.name }, items.map((s) => el("li", { role: "option", tabindex: "0", "aria-selected": chosen.includes(s.id) ? "true" : "false",
+        el("ul", { class: "of-options", role: "listbox", "aria-label": f.name }, items.map((s) => el("li", { role: "option", tabindex: "0", "data-focus": `${f.key}#opt:${s.id}`, "aria-selected": chosen.includes(s.id) ? "true" : "false",
           onclick: () => choose(s.id), onkeydown: (ev) => keys(ev, s.id) }, s.displayName || s.id))),
         el("div", { class: "of-bar" }, !p.done && f.target !== "*" ? el("fluent-button", { type: "button", size: "small", onclick: () => this.morePicker() }, t("Load more")) : null,
           el("fluent-button", { type: "button", size: "small", onclick: () => this.closePicker() }, t("Done"))))

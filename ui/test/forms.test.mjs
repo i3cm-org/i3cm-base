@@ -253,3 +253,26 @@ test("a second edit wins over a slower first one", async () => {
   await first;
   assert.match(f.textContent, /Version 7 as read/);
 });
+
+test("a new edit while a save is under way frees the form again", async () => {
+  let release;
+  const routes = {
+    "GET /v1/objects/o": { body: obj(7) }, "GET /v1/types/tasks%3ATask": { body: taskDef },
+    "GET /v1/objects/o/ends/editor?limit=200&offset=0": { body: [] }, "GET /v1/objects/o/ends/parent?limit=200&offset=0": { body: [] },
+    "GET /v1/objects/o/locks": { body: { locks: [] } },
+    "POST /v1/orders": () => (release ? { body: { txn: 9, dry_run: true } } : new Promise((r) => (release = () => r({ body: { txn: 8 } })))),
+  };
+  const f = document.createElement("base-object-form");
+  f.api = fakeApi(routes);
+  document.connect(f);
+  await f.edit("o");
+  f.setValue("tasks:Task.status", "done");
+  const pending = f.save();
+  await settle();
+  await f.edit("o");
+  release();
+  await pending;
+  f.setValue("tasks:Task.status", "done");
+  await f.check();
+  assert.equal(f.api.calls.filter((c) => c.path === "/v1/orders").length, 2, "the second order is sent: the form is not stuck");
+});

@@ -45,7 +45,7 @@ const UI_DE = {
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
   "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "too large to show here": "zu groß, um es hier zu zeigen", "text": "Text", "file": "Datei", "Open": "Öffnen", "Done.": "Erledigt.", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
   "references or other links changed": "Referenzen oder andere Verknüpfungen geändert", "No differences.": "Keine Unterschiede.",
-  "Edit": "Bearbeiten", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
+  "Edit": "Bearbeiten", "The form is still loading.": "Das Formular lädt noch.", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
   "Enter true or false.": "Gib true oder false ein.", "The number is too large for this form.": "Die Zahl ist für dieses Formular zu groß.", "Conflicts": "Konflikte",
   "Someone else saved this object meanwhile, and its current state cannot be read.": "Jemand anderes hat dieses Objekt inzwischen gespeichert, und sein aktueller Stand ist nicht lesbar.",
   "Only the first {n} targets are shown and kept.": "Nur die ersten {n} Ziele werden gezeigt und behalten.", "New object": "Neues Objekt", "New…": "Neu…", "Create an object": "Ein Objekt anlegen", "Open the new object": "Das neue Objekt öffnen", "Start": "Beginnen",
@@ -415,8 +415,11 @@ function wireModules(root, context) {
   wire(root, (e) => { wired.add(e); return { api, context, lang, theme: dark ? "dark" : "light", t: t(nsOf(e.localName)), catalog: catalogOnce }; });
 }
 // a component wrote: show the current state again
-document.addEventListener("i3cm-changed", () => {
+document.addEventListener("i3cm-changed", (ev) => {
   if (!$("#page").hidden) return;
+  // an open form keeps its edits and its lock: only its own save shows the object again
+  const form = $("#panels")?.querySelector("base-object-form");
+  if (form?.isConnected && !form.contains(ev.target) && ev.target !== form) return;
   if (current) select(current.aspect, current.entry, current.parentName);
 });
 /** Fill a module template: `data-attr` takes the attribute values by key, `data-field` a field of the node. */
