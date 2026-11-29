@@ -350,9 +350,12 @@ class BaseAction extends HTMLElement {
     try {
       const r = await this.api(`/v1/modules/${encodeURIComponent(module)}/ops/${encodeURIComponent(op)}`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}` }, body: JSON.stringify(params) });
       // an answer that is not JSON is shown as text
-      const text = await r.text().catch(() => "");
+      // a body that cannot be read is not an empty answer: it shows nothing rather than "Done."
+      const text = await r.text().catch(() => null);
       let result = null;
-      if (text.trim()) { try { result = JSON.parse(text); } catch { result = text; } }
+      // a success without a body counts as an empty answer ("Done.")
+      if (text == null) result = null;
+      else if (text.trim()) { try { result = JSON.parse(text); } catch { result = text; } } else result = {};
       this.msg.textContent = "";
       this.result = result;
       this.dispatchEvent(new CustomEvent("done", { detail: result, bubbles: true }));
