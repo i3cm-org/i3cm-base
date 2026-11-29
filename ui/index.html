@@ -177,6 +177,23 @@
   .wb-group { color: var(--colorNeutralForeground3); margin: 6px 0 2px 8px; font-size: var(--fontSizeBase200); }
   .wb-items { list-style: none; margin: 0; padding: 0 0 0 16px; }
   .wb-items li { padding: 2px 0; }
+  /* ---- frame components for people: module console ---- */
+  base-module-console { display: block; }
+  .mc h2 { margin-top: 0; }
+  .mc-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  .mc-active { color: var(--colorPaletteGreenForeground1); }
+  .mc-inactive { color: var(--colorNeutralForeground3); }
+  .mc-rights tr.mc-red td { background: color-mix(in srgb, var(--colorPaletteRedBackground2, #eeacb2) 35%, transparent); }
+  .mc-rights tr.mc-green td { background: color-mix(in srgb, var(--colorPaletteGreenBackground2, #9fd89f) 25%, transparent); }
+  .mc-mark { white-space: nowrap; font-weight: var(--fontWeightSemibold); }
+  .mc-red .mc-mark { color: var(--colorPaletteRedForeground1); }
+  .mc-green .mc-mark { color: var(--colorPaletteGreenForeground1); }
+  .mc-accept { display: block; margin-top: 12px; }
+  .mc-step { margin-top: 12px; }
+  .mc-step h4 { margin: 0 0 4px; }
+  .mc-secret, .mc-version { font: inherit; padding: 4px 6px; border-radius: 4px; border: 1px solid var(--colorNeutralStroke1);
+    background: var(--colorNeutralBackground1); color: var(--colorNeutralForeground1); }
+  .mc-installed { margin-top: 8px; }
   @media (max-width: 720px) {
     main { grid-template-columns: 1fr; grid-template-rows: 40% 60%; }
     nav { border-right: 0; border-bottom: 1px solid var(--colorNeutralStroke2); }
@@ -206,6 +223,7 @@
     <span class="spacer"></span>
     <span class="user" id="user"></span>
     <fluent-button appearance="transparent" id="theme-toggle" title="Light or dark" data-t-title>Dark</fluent-button>
+    <fluent-button appearance="transparent" id="modules" title="Modules of this tenant" data-t data-t-title hidden>Modules</fluent-button>
     <fluent-button appearance="transparent" id="drones" title="Drones and workers" data-t data-t-title hidden>Drones</fluent-button>
     <fluent-button appearance="transparent" id="devices" title="Devices and sign-in links" data-t data-t-title>Devices</fluent-button>
     <fluent-button appearance="transparent" id="logout" data-t>Sign out</fluent-button>
