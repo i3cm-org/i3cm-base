@@ -44,7 +44,10 @@ const UI_DE = {
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
   "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
   "references or other links changed": "Referenzen oder andere Verknüpfungen geändert", "No differences.": "Keine Unterschiede.",
-  "Edit": "Bearbeiten", "New object": "Neues Objekt", "New…": "Neu…", "Create an object": "Ein Objekt anlegen", "Open the new object": "Das neue Objekt öffnen", "Start": "Beginnen",
+  "Edit": "Bearbeiten", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
+  "Enter true or false.": "Gib true oder false ein.", "The number is too large for this form.": "Die Zahl ist für dieses Formular zu groß.", "Conflicts": "Konflikte",
+  "Someone else saved this object meanwhile, and its current state cannot be read.": "Jemand anderes hat dieses Objekt inzwischen gespeichert, und sein aktueller Stand ist nicht lesbar.",
+  "Only the first {n} targets are shown and kept.": "Nur die ersten {n} Ziele werden gezeigt und behalten.", "New object": "Neues Objekt", "New…": "Neu…", "Create an object": "Ein Objekt anlegen", "Open the new object": "Das neue Objekt öffnen", "Start": "Beginnen",
   "New {types}": "Neu: {types}", "Version {v} as read": "Gelesen in Version {v}", "Create": "Anlegen", "Save": "Speichern", "Check": "Prüfen",
   "Lock while editing": "Beim Bearbeiten sperren", "Release lock": "Sperre freigeben", "Nothing changed.": "Nichts geändert.",
   "The check passed: saving would succeed now.": "Die Prüfung ist bestanden: Speichern würde jetzt gelingen.", "Created.": "Angelegt.", "Saved.": "Gespeichert.",
@@ -60,8 +63,8 @@ const UI_DE = {
   "one value per line": "ein Wert je Zeile", "currency": "Währung", "object id": "Objekt-Kennung", "filter loaded entries": "geladene Einträge filtern",
   "Remove {name}": "{name} entfernen", "Add": "Hinzufügen", "Done": "Fertig", "Change…": "Ändern…", "Choose…": "Auswählen…",
   "Enter an amount like 12.50.": "Gib einen Betrag wie 12.50 ein.", "Enter a currency code like EUR.": "Gib einen Währungscode wie EUR ein.",
-  "Enter a whole number.": "Gib eine ganze Zahl ein.", "Enter a number.": "Gib eine Zahl ein.", "Enter a date and time.": "Gib Datum und Uhrzeit ein.", "Enter valid JSON.": "Gib gültiges JSON ein.", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
-  "references or other links changed": "Referenzen oder andere Verknüpfungen geändert", "No differences.": "Keine Unterschiede.", "Action": "Aktion", "Reach": "Reichweite", "Transaction": "Transaktion",
+  "Enter a whole number.": "Gib eine ganze Zahl ein.", "Enter a number.": "Gib eine Zahl ein.", "Enter a date and time.": "Gib Datum und Uhrzeit ein.", "Enter valid JSON.": "Gib gültiges JSON ein.",
+  "Action": "Aktion", "Reach": "Reichweite", "Transaction": "Transaktion",
   "Name": "Name", "Signed in": "Angemeldet", "Last used": "Zuletzt genutzt", "Expires": "Läuft ab", "Revoke": "Widerrufen",
   "Add a device": "Gerät hinzufügen", "Open the link once on the other device. It is valid for 72 hours.": "Öffne den Link einmal auf dem anderen Gerät. Er gilt 72 Stunden.",
   "Create a sign-in link": "Anmeldelink erstellen", "Open invitations": "Offene Einladungen", "until": "bis", "device": "Gerät",
@@ -526,19 +529,27 @@ async function select(aspect, entry, parentName) {
 /** The attributes of an object, with "Edit": a form from the type definitions (the server checks the order). */
 function detailsView(detail, id) {
   const box = el("div");
+  // a note of the last save of this object survives the frame showing the object again
+  const note = savedNote?.id === id ? savedNote : null;
+  savedNote = null;
   const show = () => box.replaceChildren(
+    note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
     el("div", { class: "of-bar" }, el("fluent-button", { size: "small", onclick: edit }, T("Edit"))),
     table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : r.values)));
   const edit = () => {
     const f = el("base-object-form");
     Object.assign(f, { api, t: T, lang: navigator.language || "en" });
-    f.addEventListener("cancel", show);
+    // cancelled: the object as it is now (someone may have changed it meanwhile)
+    f.addEventListener("cancel", () => { if (current) select(current.aspect, current.entry, current.parentName); else show(); });
+    f.addEventListener("saved", (ev) => { savedNote = { id, text: T(ev.detail.mode === "create" ? "Created." : "Saved."), warnings: ev.detail.answer?.warnings ?? [] }; });
     box.replaceChildren(f);
     f.edit(id);
   };
   show();
   return box;
 }
+/** The note of the last save, shown once by the details of that object. */
+let savedNote = null;
 
 /** A page to create an object: types and room, then the form. */
 async function showCreate() {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { widgetOf, fieldsOf, toInput, fromInput, valuesOf, byType, buildOrder, errorsByField, merge } from "../lib/forms.js";
+import { widgetOf, fieldsOf, toInput, fromInput, valuesOf, byType, buildOrder, errorsByField, merge, mergeRefs, same } from "../lib/forms.js";
 import { fakeApi, installDom, settle } from "../lib/testing.js";
 
 const taskDef = { type: { name: "tasks:Task", attributes: [
@@ -59,8 +59,8 @@ test("edit: only changed attributes, link and unlink by link id, the version rea
     refs: { "ref:tasks:Task.editor": ["p2"] }, links: { "ref:tasks:Task.editor": [{ id: "p1", link: "l1" }] }, locks: ["lk_1"] });
   assert.deepEqual(order, { ops: [
     { op: "update", id: "o", types: { "tasks:Task": { status: "done" } } },
-    { op: "link", reference: "tasks:Task.editor", from: "o", to: "p2" },
     { op: "unlink", reference: "tasks:Task.editor", id: "l1" },
+    { op: "link", reference: "tasks:Task.editor", from: "o", to: "p2" },
   ], expectVersions: { o: 7 }, locks: ["lk_1"], release: true });
   assert.deepEqual(buildOrder({ mode: "edit", id: "o", version: 7, original, values: original }).order.ops, []);
 });
@@ -85,6 +85,29 @@ test("merge after a conflict: theirs where only they changed, mine where only I 
   assert.deepEqual(m.theirsChanged.sort(), ["a", "c", "d"]);
 });
 
+test("lists of records, money and booleans; large integers; formats; datetimes by instant", () => {
+  const list = (kind) => ({ key: "t:T.x", type: "t:T", name: "x", kind: "attr", list: true, vt: { kind }, widget: "lines" });
+  assert.deepEqual(fromInput(list("money"), '{"amount":"1.00","currency":"EUR"}'), { value: [{ amount: "1.00", currency: "EUR" }] });
+  assert.deepEqual(fromInput(list("boolean"), "true\nfalse"), { value: [true, false] });
+  assert.ok(fromInput(list("boolean"), "yes").error);
+  assert.ok(fromInput({ widget: "number", vt: { kind: "int" } }, "9007199254740993").error);
+  assert.deepEqual(fromInput({ widget: "textarea", vt: { kind: "text", formats: ["MD", "HTML"] }, format: "HTML" }, "<b>x</b>"), { value: { format: "HTML", content: "<b>x</b>" } });
+  assert.ok(same("2026-12-01T10:00:00Z", "2026-12-01T10:00:00+00:00"));
+});
+
+test("errors of fields the form does not show, or of other objects, become general messages", () => {
+  const e = { error_id: "integrity.violated", params: { violations: [{ reference: "a:A.x", object: "other", min: 1, max: 1, count: 0, error_id: "cardinality.violated" }, { reference: "a:A.y", object: "me", error_id: "cardinality.violated" }] } };
+  const r = errorsByField(e, { known: new Set(["ref:a:A.x"]), id: "me" });
+  assert.deepEqual(Object.keys(r.fields), []);
+  assert.equal(r.general.length, 2);
+});
+
+test("links merge three ways; one target both changed is a conflict", () => {
+  assert.deepEqual(mergeRefs(["a", "b"], ["a", "b", "c"], ["b", "d"]).ids.sort(), ["b", "c", "d"]);
+  assert.deepEqual(mergeRefs(["a"], ["b"], ["a"], 1), { ids: ["b"], conflict: null });
+  assert.deepEqual(mergeRefs(["a"], ["b"], ["c"], 1).conflict, { base: "a", theirs: "b", mine: "c" });
+});
+
 test("values of an object and grouping by type", () => {
   const v = valuesOf({ parts: [{ type: "a:A", attributes: { x: 1 } }, { type: "b:B", attributes: { y: 2 } }] });
   assert.deepEqual(v, { "a:A.x": 1, "b:B.y": 2 });
@@ -99,7 +122,7 @@ const { BaseObjectForm } = await import("../components/object-form.js");
 const obj = (v, status = "open", subject = "S") => ({ id: "o", _version: v, room: "r", parts: [{ type: "tasks:Task", attributes: { subject, status } }], types: [{ type: "tasks:Task" }] });
 function form(routes) {
   const f = document.createElement("base-object-form");
-  f.api = fakeApi({ "GET /v1/types/tasks%3ATask": { body: taskDef }, "GET /v1/objects/o/ends/editor?limit=200": { body: [] }, "GET /v1/objects/o/ends/parent?limit=200": { body: [] },
+  f.api = fakeApi({ "GET /v1/types/tasks%3ATask": { body: taskDef }, "GET /v1/objects/o/ends/editor?limit=200&offset=0": { body: [] }, "GET /v1/objects/o/ends/parent?limit=200&offset=0": { body: [] },
     "GET /v1/objects/o/locks": { body: { locks: [] } }, ...routes });
   document.connect(f);
   return f;
@@ -146,7 +169,7 @@ test("version.changed: their change comes in, mine stays, a field both changed i
   assert.deepEqual(f.note.conflicts.map((c) => c.key), ["tasks:Task.subject"]);
   assert.ok(f.note.theirs.includes("tasks:Task.status"));
   // the next save expects their version and sends my subject, their status stays
-  f.api = fakeApi({ "POST /v1/orders": ({ body }) => ({ body: { txn: 10, echo: body } }), "GET /v1/objects/o": { body: obj(10, "done", "Mine") }, "GET /v1/types/tasks%3ATask": { body: taskDef }, "GET /v1/objects/o/ends/editor?limit=200": { body: [] }, "GET /v1/objects/o/ends/parent?limit=200": { body: [] }, "GET /v1/objects/o/locks": { body: { locks: [] } } });
+  f.api = fakeApi({ "POST /v1/orders": ({ body }) => ({ body: { txn: 10, echo: body } }), "GET /v1/objects/o": { body: obj(10, "done", "Mine") }, "GET /v1/types/tasks%3ATask": { body: taskDef }, "GET /v1/objects/o/ends/editor?limit=200&offset=0": { body: [] }, "GET /v1/objects/o/ends/parent?limit=200&offset=0": { body: [] }, "GET /v1/objects/o/locks": { body: { locks: [] } } });
   await f.save();
   const sent = f.api.calls.find((c) => c.method === "POST").body;
   assert.deepEqual(sent.expectVersions, { o: 8 });
@@ -160,7 +183,7 @@ test("lock.held names the holder's time; a lock taken in the form is presented a
   await f.save();
   assert.equal(f.note.kind, "lock");
   f.api = fakeApi({ ...Object.fromEntries([]), "POST /v1/locks": { body: { lock: "lk_9", objects: ["o"], expires: "2026-11-29T20:10:00Z" } }, "POST /v1/orders": { body: { txn: 11 } },
-    "GET /v1/objects/o": { body: obj(11, "done") }, "GET /v1/types/tasks%3ATask": { body: taskDef }, "GET /v1/objects/o/ends/editor?limit=200": { body: [] }, "GET /v1/objects/o/ends/parent?limit=200": { body: [] }, "GET /v1/objects/o/locks": { body: { locks: [] } } });
+    "GET /v1/objects/o": { body: obj(11, "done") }, "GET /v1/types/tasks%3ATask": { body: taskDef }, "GET /v1/objects/o/ends/editor?limit=200&offset=0": { body: [] }, "GET /v1/objects/o/ends/parent?limit=200&offset=0": { body: [] }, "GET /v1/objects/o/locks": { body: { locks: [] } } });
   await f.lock();
   await f.save();
   const sent = f.api.calls.find((c) => c.path === "/v1/orders").body;
@@ -189,4 +212,44 @@ test("the reference picker pages through the target type", async () => {
   await f.morePicker();
   assert.ok(f.textContent.includes("Last"));
   await settle();
+});
+
+test("unchanged values are not sent: a boolean the object never had, an HTML text, an implied part", async () => {
+  const def = { type: { name: "a:A", attributes: [
+    { name: "flag", required: false, list: false, vt: { kind: "boolean" } },
+    { name: "body", required: false, list: false, vt: { kind: "text", formats: ["MD", "HTML"] } },
+    { name: "title", required: false, list: false, vt: { kind: "string" } },
+  ] }, references: [] };
+  const imp = { type: { name: "b:B", attributes: [{ name: "x", required: false, list: false, vt: { kind: "string" } }] }, references: [] };
+  const o = { id: "o", _version: 3, room: "r", types: [{ type: "a:A" }, { type: "b:B", implied: true }],
+    parts: [{ type: "a:A", attributes: { body: { format: "HTML", content: "<b>x</b>" }, title: "T" } }, { type: "b:B", attributes: { x: "1" } }] };
+  const f = document.createElement("base-object-form");
+  f.api = fakeApi({ "GET /v1/objects/o": { body: o }, "GET /v1/types/a%3AA": { body: def }, "GET /v1/types/b%3AB": { body: imp }, "GET /v1/objects/o/locks": { body: { locks: [] } }, "POST /v1/orders": { body: { txn: 4 } } });
+  document.connect(f);
+  await f.edit("o");
+  f.setValue("b:B.x", "changed but read only");
+  await f.save();
+  assert.equal(f.note.kind, "info", "nothing changed: no order");
+  assert.ok(!f.api.calls.some((c) => c.path === "/v1/orders"));
+  f.setValue("a:A.body", "<i>y</i>");
+  await f.check();
+  const sent = f.api.calls.find((c) => c.path === "/v1/orders").body;
+  assert.deepEqual(sent.ops, [{ op: "update", id: "o", types: { "a:A": { body: { format: "HTML", content: "<i>y</i>" } } } }], "the text keeps its format; nothing else is sent");
+});
+
+test("a second edit wins over a slower first one", async () => {
+  let release;
+  const f = document.createElement("base-object-form");
+  f.api = fakeApi({
+    "GET /v1/objects/slow": () => new Promise((r) => (release = () => r({ body: obj(1, "open", "Slow") }))),
+    "GET /v1/objects/o": { body: obj(7, "open", "Fast") },
+    "GET /v1/types/tasks%3ATask": { body: taskDef }, "GET /v1/objects/o/ends/editor?limit=200&offset=0": { body: [] }, "GET /v1/objects/o/ends/parent?limit=200&offset=0": { body: [] },
+    "GET /v1/objects/o/locks": { body: { locks: [] } },
+  });
+  document.connect(f);
+  const first = f.edit("slow");
+  await f.edit("o");
+  release();
+  await first;
+  assert.match(f.textContent, /Version 7 as read/);
 });

@@ -84,15 +84,25 @@ export function fromInput(field, raw) {
     const items = s.split("\n").map((x) => x.trim()).filter(Boolean);
     const one = { ...field, list: false, widget: widgetOf(vt) };
     const out = [];
-    for (const x of items) { const r = fromInput(one, x); if (r.error) return r; out.push(r.value); }
+    for (const x of items) {
+      // one line per value: records, money and texts as JSON, booleans as true/false
+      if (["text", "money", "struct"].includes(vt.kind)) { try { out.push(JSON.parse(x)); } catch { return { error: "Enter valid JSON." }; } continue; }
+      if (vt.kind === "boolean") { if (x !== "true" && x !== "false") return { error: "Enter true or false." }; out.push(x === "true"); continue; }
+      const r = fromInput(one, x); if (r.error) return r; out.push(r.value);
+    }
     return { value: out.length ? out : null };
   }
   if (!s.trim()) return { value: null };
   switch (field.widget) {
     case "number":
-      if (vt.kind === "int") return /^-?\d+$/.test(s.trim()) ? { value: Number(s.trim()) } : { error: "Enter a whole number." };
+      if (vt.kind === "int") {
+        if (!/^-?\d+$/.test(s.trim())) return { error: "Enter a whole number." };
+        const n = Number(s.trim());
+        return Number.isSafeInteger(n) ? { value: n } : { error: "The number is too large for this form." };
+      }
       return /^-?\d+([.,]\d+)?$/.test(s.trim()) ? { value: s.trim().replace(",", ".") } : { error: "Enter a number." };
-    case "textarea": return { value: { format: (vt.formats ?? ["TXT"])[0], content: s } };
+    // the format chosen in the form, else the one the value had, else the first the type allows
+    case "textarea": return { value: { format: field.format ?? (vt.formats ?? ["TXT"])[0], content: s } };
     case "datetime": { const d = new Date(s); return isNaN(d) ? { error: "Enter a date and time." } : { value: d.toISOString().replace(/\.\d{3}Z$/, "Z") }; }
     case "json": try { return { value: JSON.parse(s) }; } catch { return { error: "Enter valid JSON." }; }
     default: return { value: s };
@@ -101,6 +111,8 @@ export function fromInput(field, raw) {
 
 /** Stable text of a value for comparing (key order of records does not count). */
 export function same(a, b) {
+  const iso = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/;
+  if (typeof a === "string" && typeof b === "string" && iso.test(a) && iso.test(b)) return new Date(a).getTime() === new Date(b).getTime();
   const canon = (v) => (v === undefined || v === null ? "null" : typeof v !== "object" ? JSON.stringify(v)
     : Array.isArray(v) ? `[${v.map(canon).join(",")}]` : `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(",")}}`);
   return canon(a) === canon(b);
@@ -138,8 +150,9 @@ export function buildOrder(f) {
   const refOps = (from, key, chosen, before = []) => {
     const reference = key.slice(4);
     const had = new Set(before.map((x) => x.id));
-    for (const id of chosen ?? []) if (!had.has(id)) { ops.push({ op: "link", reference, from, to: id }); changed.push(key); }
+    // removed links first, so that hooks of modules never see more targets than the end allows
     for (const x of before) if (!(chosen ?? []).includes(x.id)) { ops.push({ op: "unlink", reference, id: x.link }); changed.push(key); }
+    for (const id of chosen ?? []) if (!had.has(id)) { ops.push({ op: "link", reference, from, to: id }); changed.push(key); }
   };
   if (f.mode === "create") {
     const types = {};
@@ -164,23 +177,32 @@ export function buildOrder(f) {
  * errors name `type` and `attribute`; integrity violations name `reference` (and `end`). The
  * messages are the server's description and hint; `params.reason` and `allowed` are added.
  */
-export function errorsByField(e) {
+export function errorsByField(e, { known = null, id = null } = {}) {
   const out = { fields: {}, general: [] };
   if (!e) return out;
   const p = e.params ?? {};
   const add = (key, msg) => { if (key) (out.fields[key] ??= []).push(msg); else out.general.push(msg); };
   if (Array.isArray(p.violations) && p.violations.length) {
     for (const v of p.violations) {
-      const key = v.reference ? `ref:${v.reference}` : v.type && v.attribute ? `${v.type}.${v.attribute}` : null;
+      // only violations of this object belong to its fields
+      const mine = !v.object || !id || v.object === id;
+      const key = !mine ? null : v.reference ? `ref:${v.reference}` : v.type && v.attribute ? `${v.type}.${v.attribute}` : null;
       const span = v.min != null ? ` (${v.min}..${v.max ?? "n"}, ${v.count ?? 0})` : "";
-      add(key, `${v.error_id ?? e.error_id}${span}`);
+      add(key, `${v.description ?? v.error_id ?? e.error_id}${span}`);
     }
     if (e.hint) out.general.push(e.hint);
-    return out;
+    return placeErrors(out, known);
   }
   const detail = [e.description, p.reason, p.allowed ? `(${p.allowed})` : null].filter(Boolean).join(": ");
   const key = p.type && p.attribute ? `${p.type}.${p.attribute}` : p.reference ? `ref:${p.reference}` : null;
   add(key, e.hint ? `${detail} — ${e.hint}` : detail);
+  return placeErrors(out, known);
+}
+
+/** Errors for fields the form does not show go to the general messages. */
+function placeErrors(out, known) {
+  if (!known) return out;
+  for (const k of Object.keys(out.fields)) if (!known.has(k)) { out.general.push(...out.fields[k].map((m) => `${k}: ${m}`)); delete out.fields[k]; }
   return out;
 }
 
@@ -201,4 +223,23 @@ export function merge(base, theirs, mine) {
     else values[k] = iChanged ? m : t;
   }
   return { values, conflicts, theirsChanged };
+}
+
+/**
+ * Three-way merge of the targets of one reference: `base` (read), `theirs` (current), `mine`
+ * (the form). Targets I added or removed stay so; theirs come in otherwise. With `max` 1 a choice
+ * both changed differently is a conflict (mine is kept until decided). Answers `{ ids, conflict }`.
+ */
+export function mergeRefs(base, theirs, mine, max = null) {
+  const b = new Set(base), t = new Set(theirs), m = new Set(mine);
+  if (max === 1) {
+    const bb = base[0] ?? null, tt = theirs[0] ?? null, mm = mine[0] ?? null;
+    const iChanged = mm !== bb, theyChanged = tt !== bb;
+    if (iChanged && theyChanged && mm !== tt) return { ids: mine.slice(0, 1), conflict: { base: bb, theirs: tt, mine: mm } };
+    return { ids: (iChanged ? [mm] : [tt]).filter(Boolean), conflict: null };
+  }
+  const out = new Set(t);
+  for (const x of m) if (!b.has(x)) out.add(x);
+  for (const x of b) if (!m.has(x)) out.delete(x);
+  return { ids: [...out], conflict: null };
 }
