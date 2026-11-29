@@ -109,7 +109,7 @@ export class BaseModuleConsole extends HTMLElement {
     if (done.length) this.dispatchEvent(new CustomEvent("activated", { detail: done, bubbles: true }));
     await this.load();
     // the focus goes to the result, not to the start of the page
-    this.querySelector?.(".mc-result h3, .mc-result p")?.focus?.();
+    this.querySelector?.(".mc-result h3, .mc-result .mc-failed")?.focus?.();
     return this.#result;
   }
 
@@ -236,7 +236,7 @@ export class BaseModuleConsole extends HTMLElement {
         a.differences.length ? el("div", { class: "error mc-diff", role: "alert" }, t("The server granted other rights than the preview showed:"),
           el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${d.preview} → ${d.server}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${d.right.room}`)))) : null,
         this.#rightsTable((a.rights ?? []).map((r) => ({ ...r, art: r.art ?? [], types: r.types ?? [], reasons: [] }))))),
-      res.failed ? el("p", { class: "error" }, fill(t("{name} was not activated."), { name: res.failed })) : null,
+      res.failed ? el("p", { class: "error mc-failed", tabindex: "-1" }, fill(t("{name} was not activated."), { name: res.failed })) : null,
       res.done.length ? el("p", {}, t("Reload the page to see the views of the new modules."), " ",
         el("fluent-button", { size: "small", "data-focus": "reload", onclick: () => globalThis.location?.reload() }, t("Reload"))) : null);
   }

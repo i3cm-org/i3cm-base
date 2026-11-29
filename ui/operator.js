@@ -1,5 +1,13 @@
 // The operator page: the module console in operator mode (registry and installation). No sign-in of a
-// tenant, no module templates or module code: the operator secret is seen only by this page's code.
+// tenant, no module templates or module code. It refuses to run inside a frame or when opened by
+// another window, so code of the frame cannot script it; a browser extension or other code that
+// runs in every page of the origin is beyond what a page can guard against.
+// Opened inside a frame or by another window (module code of the frame shares this origin and could
+// script such a page): refuse before the console is mounted. The server also sends frame-ancestors 'none'.
+if (window.top !== window || window.opener) {
+  document.body.textContent = "Open this page directly in its own tab, not from another page or inside a frame.";
+  throw new Error("operator page: opened inside a frame or by another window");
+}
 import "./vendor/fluentui-web-components-3.2.1/web-components-all.min.js";
 import { setTheme } from "./vendor/fluentui-web-components-3.2.1/web-components-all.min.js";
 import { createLightTheme, createDarkTheme } from "./vendor/fluentui-tokens-1.0.0-alpha.24/lib/index.js";
@@ -25,6 +33,8 @@ document.title = `${config.appName} · ${T("Operator")}`;
 
 /** The operator surface: no cookie, no tenant token; the console adds the operator secret. */
 const operatorApi = (path, opts = {}) => fetch(config.apiBase + apiPath(path), { ...opts, credentials: "omit", headers: { "Accept-Language": lang, ...(opts.headers || {}) } });
-const c = document.querySelector("base-module-console");
+// mounted only now, with its texts and fetch in place: nothing typed is lost to a later re-render
+const c = document.createElement("base-module-console");
+c.setAttribute("mode", "operator");
 Object.assign(c, { operatorApi, t: T });
-c.render();
+document.querySelector("main").append(c);
