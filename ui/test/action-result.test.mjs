@@ -1,0 +1,54 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readResult, fileOf, fileName, bytesOf } from "../lib/action-result.js";
+import { fakeApi, installDom } from "../lib/testing.js";
+
+const ID = "6223b40d-800c-42c8-9f05-e42eae097b28";
+
+test("an answer: message, files, an object to open, the rest as details", () => {
+  const r = readResult({ message: "3 Mails versandt", files: [{ object: ID, name: "report.pdf" }, { object: ID, text: "dms:mdplain" }, { name: "a.csv", mediaType: "text/csv", base64: "YSxi" }, { object: "../x" }, "junk"], open: ID, count: 3 });
+  assert.equal(r.message, "3 Mails versandt");
+  assert.deepEqual(r.files.map((f) => [f.kind, f.name, f.path ?? null]), [
+    ["content", "report.pdf", `/v1/objects/${ID}/content`],
+    ["text", "mdplain", `/v1/objects/${ID}/texts/dms%3Amdplain`],
+    ["inline", "a.csv", null],
+  ]);
+  assert.equal(r.open, ID);
+  assert.deepEqual(r.rest, { count: 3 });
+  assert.deepEqual(readResult({ messageKey: "sent", messageArgs: { n: 3 } }).messageArgs, { n: 3 });
+  assert.equal(readResult(null).rest, null);
+  assert.equal(readResult("ok").rest, "ok");
+  assert.equal(readResult([1]).rest.length, 1);
+});
+
+test("files: names without path separators, inline bytes have a limit, unknown entries are dropped", () => {
+  assert.equal(fileOf({ object: ID, name: "../../etc/passwd" }).name, ".._.._etc_passwd");
+  assert.equal(fileOf({ name: "big.bin", base64: "A".repeat(2_000_000) }).kind, "too-large");
+  assert.equal(fileOf({ base64: "YSxi" }), null, "inline bytes need a name");
+  assert.equal(fileOf({ object: ID, text: "bad text type/../" }).kind, "content", "a text type that is not ns:name is not used in a path");
+  assert.equal(fileName('attachment; filename="r-1.pdf"', "x"), "r-1.pdf");
+  assert.equal(fileName("attachment; filename*=UTF-8''M%C3%A4rz.pdf", "x"), "März.pdf");
+  assert.equal(fileName(null, "x"), "x");
+  assert.deepEqual([...bytesOf("YSxi")], [97, 44, 98]);
+});
+
+installDom();
+const { BaseActionResult } = await import("../components/action-result.js");
+
+test("the result shows the message (module text for messageKey) and downloads through the api", async () => {
+  const c = document.createElement("base-action-result");
+  c.api = fakeApi({ [`GET /v1/objects/${ID}/content`]: { body: "PDF", headers: { "content-disposition": 'attachment; filename="r.pdf"' } } });
+  c.mt = (k, a) => (k === "sent" ? `${a.n} versandt` : k);
+  c.result = { messageKey: "sent", messageArgs: { n: 2 }, files: [{ object: ID }] };
+  assert.ok(c.textContent.includes("2 versandt"));
+  // fakeApi answers have no blob(): give it one
+  const api = c.api;
+  c.api = async (p, i) => Object.assign(await api(p, i), { blob: async () => new Blob(["PDF"]) });
+  assert.equal(await c.download(0), "r.pdf");
+  c.api = fakeApi({});
+  assert.equal(await c.download(0), null);
+  assert.ok(c.textContent.includes("no such object"), "a failed download is shown");
+  c.result = null;
+  c.result = {};
+  assert.ok(c.textContent.includes("Done."));
+});

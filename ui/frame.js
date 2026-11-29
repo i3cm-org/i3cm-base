@@ -14,6 +14,7 @@ import "./components/source-workbench.js";
 import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
+import "./components/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
@@ -42,7 +43,7 @@ const UI_DE = {
   "Versions": "Versionen", "Time": "Zeit", "Account": "Konto", "current": "aktuell", "Show": "Zeigen", "Changes": "Änderungen", "{n} versions": "{n} Versionen",
   "Compare A with B": "A mit B vergleichen", "only changes": "nur Änderungen", "No versions.": "Keine Versionen.", "State at version {v}": "Stand zu Version {v}",
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
-  "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
+  "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "too large to show here": "zu groß, um es hier zu zeigen", "text": "Text", "file": "Datei", "Open": "Öffnen", "Done.": "Erledigt.", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
   "references or other links changed": "Referenzen oder andere Verknüpfungen geändert", "No differences.": "Keine Unterschiede.",
   "Edit": "Bearbeiten", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
   "Enter true or false.": "Gib true oder false ein.", "The number is too large for this form.": "Die Zahl ist für dieses Formular zu groß.", "Conflicts": "Konflikte",
@@ -152,7 +153,7 @@ async function signOut() {
 function resetSession() {
   token = null; store("token");
   // nothing of the previous session stays: catalog, module code state, templates, load errors
-  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map();
+  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); lastAction = null;
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
   current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
@@ -325,8 +326,14 @@ class BaseAction extends HTMLElement {
     this.textContent = "";
     this.btn = el("fluent-button", { appearance: this.getAttribute("appearance") || "outline", onclick: () => this.run() }, label);
     this.msg = el("span", { class: "action-msg", role: "status" });
-    this.append(this.btn, this.msg);
+    this.out = el("base-action-result");
+    Object.assign(this.out, { api: this.api, t: T, mt: textsOf(splitOp(this.getAttribute("op"))?.[0] ?? "") });
+    this.out.addEventListener("open", (ev) => select("_id", { node: `o:${ev.detail}`, displayName: ev.detail, name: ev.detail, file: false }));
+    this.append(this.btn, this.msg, this.out);
+    if (this._pending !== undefined) { this.out.result = this._pending; this._pending = undefined; }
   }
+  /** Show an answer of the operation (also after the frame showed the node again). */
+  set result(answer) { if (this.out) this.out.result = answer; else this._pending = answer; }
   async run() {
     const name = splitOp(this.getAttribute("op"));
     if (!name) { this.msg.textContent = "op must be module/op"; return; }
@@ -341,6 +348,7 @@ class BaseAction extends HTMLElement {
       const r = await this.api(`/v1/modules/${encodeURIComponent(module)}/ops/${encodeURIComponent(op)}`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}` }, body: JSON.stringify(params) });
       const result = await r.json().catch(() => null);
       this.msg.textContent = "";
+      this.result = result;
       this.dispatchEvent(new CustomEvent("done", { detail: result, bubbles: true }));
     } catch (e) {
       this.msg.replaceChildren(errorView(e, "span"));
@@ -495,6 +503,8 @@ function fmt(v) {
 }
 
 let current = null;
+/** The answer of the last operation run from a node's template: { key: node|op|params, answer }. */
+let lastAction = null;
 async function select(aspect, entry, parentName) {
   if (!$("#page").hidden) hidePage();
   current = { aspect, entry, parentName };
@@ -514,7 +524,12 @@ async function select(aspect, entry, parentName) {
   const summary = moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
   $("#summary").replaceChildren(summary ?? "");
   if (summary) wireModules($("#summary"), summary.i3cmContext);
-  $("#summary").querySelectorAll("base-action").forEach((b) => b.addEventListener("done", () => { if (current?.entry === entry) select(aspect, entry, parentName); }));
+  // after an operation the node is shown again; its answer stays under the button that ran it
+  $("#summary").querySelectorAll("base-action").forEach((b) => {
+    const key = `${entry.node}|${b.getAttribute("op")}|${b.getAttribute("params") ?? ""}`;
+    if (lastAction?.key === key) b.result = lastAction.answer;
+    b.addEventListener("done", (ev) => { lastAction = { key, answer: ev.detail }; if (current?.entry === entry) select(aspect, entry, parentName); });
+  });
   tabs([
     ...(isObject ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),
     ...(detail.tabs || []).map((t) => [t.label, async () => tabView(aspect, entry.node, t)]),

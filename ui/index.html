@@ -69,6 +69,11 @@
   .md a, a.link { color: var(--colorBrandForeground1); cursor: pointer; }
   base-action { display: inline-flex; align-items: center; gap: 8px; }
   base-action .action-msg { color: var(--colorPaletteRedForeground1); }
+  base-action { flex-wrap: wrap; }
+  base-action-result { display: block; flex-basis: 100%; }
+  .ar { margin-top: 6px; padding: 6px 10px; border-left: 3px solid var(--colorBrandStroke1, #0f6cbd); background: var(--colorNeutralBackground1); }
+  .ar-files { list-style: none; margin: 4px 0; padding: 0; display: flex; gap: 6px; flex-wrap: wrap; }
+  .ar-rest pre { max-height: 200px; overflow: auto; }
   pre { white-space: pre-wrap; word-break: break-word; font-family: var(--fontFamilyMonospace); margin: 0; }
   .files li { margin: 6px 0; display: flex; gap: 8px; align-items: center; }
   .preview { margin-top: 12px; }
