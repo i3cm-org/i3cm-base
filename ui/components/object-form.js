@@ -230,7 +230,7 @@ export class BaseObjectForm extends HTMLElement {
     }
     if (this.#busy) return null;
     const o = this.#order();
-    if (o.errors) { this.#errors = o.errors; this.#note = null; this.render(); return null; }
+    if (o.errors) { this.#errors = o.errors; this.#note = null; this.render(); this.focusFirst(); return null; }
     if (!o.order.ops.length) { this.#note = { kind: "info", text: this.t("Nothing changed.") }; this.render(); return null; }
     const gen = this.#gen, mode = this.#mode, savedId = this.#id;
     this.#busy = true; this.#errors = { fields: {}, general: [] }; this.#note = null; this.render();

@@ -602,7 +602,7 @@ async function showCreate() {
     f.addEventListener("saved", (ev) => { msg.replaceChildren(el("a", { class: "link", href: `#${q({ a: "_id", n: `o:${ev.detail.id}` })}` }, T("Open the new object"))); });
     f.addEventListener("cancel", () => slot.replaceChildren());
     slot.replaceChildren(f);
-    f.create({ types: [typeSel.value], room: roomSel.value });
+    f.create({ types: [typeSel.value], room: roomSel.value }).then(() => f.focusFirst());
   };
   page.replaceChildren(el("h2", {}, T("New object")),
     el("div", { class: "of-bar" }, el("label", { for: "new-type" }, T("Type")), typeSel, el("label", { for: "new-room" }, T("Room")), roomSel,
