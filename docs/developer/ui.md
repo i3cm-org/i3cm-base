@@ -186,8 +186,9 @@ offered when its module has at least one aspect in the tenant (inactive modules 
   and declarations are found in the sources by name. Elements of other modules open read only
   from their sources (`GET /v1/modules/{name}/sources`). An operation, hook, schedule, filter or
   carrier opens `module.ts` at its declaration; a hook is listed as phase, event, watched type or
-  filter and operation, a schedule as operation and rule, and both open at the first entry that
-  runs the operation. Modules and the files of a module are read in pages of 500.
+  filter and operation, a schedule as operation and rule, and each entry opens at its own
+  declaration, also when several run the same operation. Modules and the files of a module are
+  read in pages of 500.
 
 The logic without DOM (catalog index, diagram model, layout, highlighting, issue conversion,
 finding declarations) lives in `ui/lib/` and has unit tests: `node --test ui/test/*.test.mjs` (Node's test runner,
