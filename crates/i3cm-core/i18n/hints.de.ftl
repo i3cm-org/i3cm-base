@@ -220,6 +220,15 @@ reference-inherits_without_part = markiere die Referenz als Teil (@partOf) oder 
 # Descriptions in German (optional, `<id>--description`); without one the description stays as written.
 rights-denied--description = dafür fehlt dir das Recht
 object-not_found--description = das Objekt gibt es nicht, oder du darfst es nicht sehen
+invitation-expired--description = diese Einladung ist abgelaufen
+invitation-rate_limited--description = zu viele Versuche, eine Einladung einzulösen; warte eine Minute
+invitation-revoked--description = diese Einladung wurde widerrufen
+invitation-session_active--description = dieser Browser ist schon angemeldet; bestätige, um die Sitzung zu ersetzen
+invitation-unknown--description = unbekannte Einladung
+invitation-used--description = diese Einladung wurde schon eingelöst
+invitation-inactive--description = das Konto ist deaktiviert oder gelöscht; eine Einladung würde es nicht hereinlassen
+tenant-last_admin--description = danach hätte der Mandant keinen Verwalter mehr, der sich anmelden kann
+wopi-no_action--description = das Online-Office öffnet diesen Dateityp nicht
 version-changed--description = das Objekt hat sich geändert, seit du es gelesen hast
 value-required--description = ein Pflichtattribut fehlt
 auth-missing_token--description = die Anfrage trägt kein Token

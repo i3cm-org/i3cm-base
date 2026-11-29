@@ -80,8 +80,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
           "base:PersonAccount": {"login": "anna", "email": "anna@example.org"}}}' $SERVER/v1/objects
 ```
 
-`login` is unique in the tenant. The answer names the new object (`id`): that is the account to
-invite. `GET /v1/rooms` names the root room (`init-tenant` printed its id as well).
+`login` is unique in the tenant. The answer names the new object (`created.new`): that is the
+account to invite. `GET /v1/rooms` names the root room (`init-tenant` printed its id as well).
 
 To make the person an administrator, add the account to the group `admins` (its id: `init-tenant`
 printed it as `admin_group`, or `GET /v1/me/groups` as an administrator):
