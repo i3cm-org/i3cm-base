@@ -156,7 +156,8 @@ export class BaseObjectForm extends HTMLElement {
         if (page.length === 0) break;
         if (offset + ENDS_PAGE >= ENDS_MAX) {
           // read as much as the form keeps: only a target beyond it means the list is cut
-          const beyond = await (await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=1&offset=${ENDS_MAX}`)).json();
+          // a failed probe only decides the hint: then the list counts as cut (the safe side)
+          const beyond = await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=1&offset=${ENDS_MAX}`).then((r) => r.json()).catch(() => [null]);
           if (gen !== this.#gen) return null;
           if (beyond.length) this.#truncated.add(f.key);
         }
@@ -246,7 +247,8 @@ export class BaseObjectForm extends HTMLElement {
     finally {
       if (gen === this.#gen && this.#busy) { this.#busy = false; this.render(); }
       if (gen === this.#gen && Object.keys(this.#errors.fields).length) this.focusFirst();
-      else if (gen === this.#gen && this.isConnected) (this.querySelector?.(`[data-focus="${CSS.escape(focusKey ?? "save")}"]`) ?? this.querySelector?.('[data-focus="save"]'))?.focus?.();
+      // only when the order came from a control of the form (not from a call while the focus was elsewhere)
+      else if (gen === this.#gen && this.isConnected && focusKey != null) (this.querySelector?.(`[data-focus="${CSS.escape(focusKey)}"]`) ?? this.querySelector?.('[data-focus="save"]'))?.focus?.();
     }
   }
 

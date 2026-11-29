@@ -321,8 +321,15 @@ test("a reference with exactly as many targets as the form reads is not reported
   document.connect(f);
   await f.edit("o");
   assert.ok(!f.textContent.includes("Only the first"), "2000 targets and none beyond: not cut");
+  // the text of the test DOM is collected below the fields
+  const text = (e) => (e?.children ?? []).map((c) => (typeof c === "string" ? c : c?.children?.length ? text(c) : c?.textContent ?? "")).join("");
   routes["GET /v1/objects/o/ends/editor?limit=1&offset=2000"] = { body: [{ id: "x" }] };
   f.api = fakeApi(routes);
   await f.edit("o");
-  assert.ok(JSON.stringify(f.fields).length > 0);
+  assert.ok(text(f).includes("Only the first"), "a target beyond: cut");
+  routes["GET /v1/objects/o/ends/editor?limit=1&offset=2000"] = { status: 500, body: { error_id: "internal" } };
+  f.api = fakeApi(routes);
+  await f.edit("o");
+  assert.ok(text(f).includes("Only the first"), "a failed probe counts as cut, and the form still loads");
+  assert.equal(f.errors.general.length, 0);
 });
