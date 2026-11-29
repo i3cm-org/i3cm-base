@@ -115,6 +115,17 @@ pub fn parse_actions(xml: &str) -> Result<Vec<Action>, String> {
     }
 }
 
+/// Only actions on the origin the discovery was read from: the page's content security policy
+/// allows that one origin (`I3CM_OFFICE_ORIGIN`), an office page elsewhere would stay blank.
+pub fn same_origin(actions: Vec<Action>, discovery_url: &str) -> Vec<Action> {
+    let want = origin_of(discovery_url);
+    let (keep, drop): (Vec<_>, Vec<_>) = actions.into_iter().partition(|a| origin_of(&a.urlsrc) == want);
+    if !drop.is_empty() {
+        tracing::warn!(dropped = drop.len(), origin = ?want, "WOPI discovery: actions on another origin than the discovery are left out");
+    }
+    keep
+}
+
 /// Wakes the discovery reader early (a proof failed: the office may have rotated its keys).
 pub static REFRESH: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -229,7 +240,7 @@ pub async fn fetch_discovery(url: &str) -> Result<Discovery, String> {
     }
     let xml = String::from_utf8_lossy(&body);
     let (current, old) = parse_discovery(&xml)?;
-    Ok(Discovery { current, old, actions: parse_actions(&xml)? })
+    Ok(Discovery { current, old, actions: same_origin(parse_actions(&xml)?, url) })
 }
 
 /// .NET ticks (100 ns since 0001-01-01) of 1970-01-01.
@@ -614,6 +625,9 @@ mod tests {
         assert_eq!(action_url(&a[1].urlsrc, "https://h/w"), "https://o/x?WOPISrc=https%3A%2F%2Fh%2Fw");
         assert_eq!(origin_of("http://o:9980/browser/x"), Some("http://o:9980".into()));
         assert!(parse_actions(r#"<!DOCTYPE x><wopi-discovery/>"#).is_err());
+        // only the discovery's origin (the one the CSP allows)
+        let kept = same_origin(a, "http://o:9980/hosting/discovery");
+        assert_eq!(kept.iter().map(|x| x.ext.as_str()).collect::<Vec<_>>(), vec!["docx"]);
     }
 
     #[test]
