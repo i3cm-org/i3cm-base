@@ -6,8 +6,8 @@ import { fakeApi, installDom } from "../lib/testing.js";
 const ID = "6223b40d-800c-42c8-9f05-e42eae097b28";
 
 test("an answer: message, files, an object to open, the rest as details", () => {
-  const r = readResult({ message: "3 Mails versandt", files: [{ object: ID, name: "report.pdf" }, { object: ID, text: "dms:mdplain" }, { name: "a.csv", mediaType: "text/csv", base64: "YSxi" }, { object: "../x" }, "junk"], open: ID, count: 3 });
-  assert.equal(r.message, "3 Mails versandt");
+  const r = readResult({ message: "3 mails sent", files: [{ object: ID, name: "report.pdf" }, { object: ID, text: "dms:mdplain" }, { name: "a.csv", mediaType: "text/csv", base64: "YSxi" }, { object: "../x" }, "junk"], open: ID, count: 3 });
+  assert.equal(r.message, "3 mails sent");
   assert.deepEqual(r.files.map((f) => [f.kind, f.name, f.path ?? null]), [
     ["content", "report.pdf", `/v1/objects/${ID}/content`],
     ["text", "mdplain.md", `/v1/objects/${ID}/texts/dms%3Amdplain`],
@@ -27,6 +27,7 @@ test("files: names without path separators, inline bytes have a limit, unknown e
   assert.equal(fileName('attachment; filename="a;b.pdf"', "f"), "a;b.pdf");
   assert.equal(sanitizeName("con:x?.txt. "), "con_x_.txt");
   assert.equal(sanitizeName("..."), "download");
+  assert.equal(sanitizeName("invoice\u202Efdp.exe"), "invoicefdp.exe", "direction overrides are removed");
   assert.equal(readResult({ open: "-".repeat(36) }).open, null, "open must be a UUID");
   assert.equal(fileOf({ name: "big.bin", base64: "A".repeat(2_000_000) }).kind, "too-large");
   assert.equal(fileOf({ base64: "YSxi" }), null, "inline bytes need a name");
@@ -45,9 +46,9 @@ const { BaseActionResult } = await import("../components/action-result.js");
 test("the result shows the message (module text for messageKey) and downloads through the api", async () => {
   const c = document.createElement("base-action-result");
   c.api = fakeApi({ [`GET /v1/objects/${ID}/content`]: { body: "PDF", headers: { "content-disposition": 'attachment; filename="r.pdf"' } } });
-  c.mt = (k, a) => (k === "sent" ? `${a.n} versandt` : k);
+  c.mt = (k, a) => (k === "sent" ? `${a.n} sent` : k);
   c.result = { messageKey: "sent", messageArgs: { n: 2 }, files: [{ object: ID }] };
-  assert.ok(text(c).includes("2 versandt"));
+  assert.ok(text(c).includes("2 sent"));
   // fakeApi answers have no blob(): give it one
   const api = c.api;
   c.api = async (p, i) => Object.assign(await api(p, i), { blob: async () => new Blob(["PDF"]) });
@@ -57,8 +58,12 @@ test("the result shows the message (module text for messageKey) and downloads th
   assert.equal(await c.download(0), null);
   assert.ok(text(c).includes("no such object"), "a failed download is shown");
   c.result = null;
+  assert.ok(!text(c).includes("Done."), "no answer (running, or refused) shows nothing");
   c.result = {};
   assert.ok(text(c).includes("Done."));
+  c.mt = (k) => k;
+  c.result = { messageKey: "unknown-key", message: "Plain" };
+  assert.ok(text(c).includes("Plain"), "a key the module does not know falls back to message");
 });
 
 test("a download the browser cannot offer is reported, not counted as done", async () => {

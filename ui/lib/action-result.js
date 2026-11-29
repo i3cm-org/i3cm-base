@@ -13,7 +13,8 @@ const TEXT_EXT = { md: ".md", mdplain: ".md", html: ".html", txt: ".txt", plain:
 
 /** A file name safe to save: no paths, control or reserved characters, no leading dots; at most 200 characters. */
 export function sanitizeName(name, fallback = "download") {
-  let n = String(name ?? "").replace(/[\u0000-\u001f\u007f]/g, "").replace(/[\\/:*?"<>|]/g, "_").trim();
+  // control characters, and direction marks and overrides that can disguise an extension
+  let n = String(name ?? "").replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").replace(/[\\/:*?"<>|]/g, "_").trim();
   n = n.replace(/^\.+/, "").replace(/[. ]+$/, "").slice(0, 200);
   return n || fallback;
 }

@@ -20,7 +20,8 @@ export class BaseActionResult extends HTMLElement {
   #busy = new Set();
   #status = null;   // persistent role=status region
   #alert = null;    // persistent role=alert region
-  set result(answer) { this.#result = readResult(answer); this.#error = null; this.render(); }
+  /** The answer to show; null or undefined shows nothing (no answer yet, or a refusal). */
+  set result(answer) { this.#result = answer == null ? null : readResult(answer); this.#error = null; this.render(); }
   get result() { return this.#result; }
 
   /** Download the i-th file: fetched with the frame's api (token, same origin), saved by the browser. */
@@ -59,12 +60,15 @@ export class BaseActionResult extends HTMLElement {
     this.#alert.replaceChildren(this.#error ? el("div", { class: "error" }, this.#error.message ?? String(this.#error), this.#error.hint ? el("div", { class: "error-hint" }, this.#error.hint) : null) : "");
     if (!r) { this.#status.hidden = true; this.#status.replaceChildren(); return; }
     this.#status.hidden = false;
-    const msg = r.messageKey && this.mt ? this.mt(r.messageKey, r.messageArgs) : r.message;
+    // a key the module does not know falls back to the plain message
+    const keyed = r.messageKey && this.mt ? this.mt(r.messageKey, r.messageArgs) : null;
+    const msg = keyed && keyed !== r.messageKey ? keyed : r.message ?? keyed;
     this.#status.replaceChildren(
       msg ? el("div", { class: "ar-msg" }, msg) : null,
       r.files.length ? el("ul", { class: "ar-files" }, r.files.map((f, i) => el("li", {},
         f.kind === "too-large" ? el("span", { class: "error" }, `${f.name}: ${t("too large to show here")}`)
-          : el("fluent-button", { size: "small", "data-file": String(i), disabled: this.#busy.has(i), onclick: () => this.download(i) },
+          : el("fluent-button", { size: "small", "data-file": String(i), disabled: this.#busy.has(i), "aria-busy": this.#busy.has(i) ? "true" : null,
+            "aria-label": this.#busy.has(i) ? `${t("Downloading")} ${f.name ?? ""}`.trim() : null, onclick: () => this.download(i) },
             this.#busy.has(i) ? "…" : `${t("Download")} ${f.name ?? (f.kind === "text" ? t("text") : t("file"))}`)))) : null,
       r.open ? el("fluent-button", { size: "small", "aria-label": `${t("Open")} ${r.open}`, title: r.open,
         onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: r.open, bubbles: true })) }, t("Open")) : null,
@@ -77,9 +81,10 @@ export class BaseActionResult extends HTMLElement {
 /** Offer a blob for saving; false when the browser cannot. */
 function saveBlob(blob, name) {
   if (!globalThis.URL?.createObjectURL || !globalThis.document?.body) return false;
-  const a = el("a", { href: URL.createObjectURL(blob), download: name });
+  const url = URL.createObjectURL(new Blob([blob], { type: "application/octet-stream" }));
+  const a = el("a", { href: url, download: name });
   document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
   return true;
 }
 
