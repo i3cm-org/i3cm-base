@@ -4855,6 +4855,64 @@ fn the_live_instance_started_last_decides_which_catalog_a_tenant_follows() {
     });
 }
 
+/// A later instance that stops without signing off (a crash) still supersedes for the grace:
+/// the older instance serves its tenants as it left them and does not sync them back. After the
+/// grace the older instance syncs them to its catalog in the background and serves them as they
+/// are meanwhile: no `tenant.syncing` in between. A tenant deleted meanwhile is dropped, not synced.
+#[test]
+fn an_older_instance_takes_tenants_back_after_the_grace_without_closing_them() {
+    rt().block_on(async {
+        let url = db_named("grace_test");
+        let serving = |m: PathBuf| {
+            let url = url.clone();
+            async move {
+                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8).await.unwrap();
+                s.set_instance_timing(1, 2);
+                s.set_instance_grace(4);
+                s.register_instance().await.unwrap();
+                s
+            }
+        };
+        let x = serving(example_catalog_variant("grace-x", |_| {})).await;
+        let t = x.init_tenant(&format!("grace-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let gone_name = format!("grace-gone-{}", uuid::Uuid::new_v4());
+        let gone = x.init_tenant(&gone_name, "admin").await.unwrap().tenant;
+        let y = serving(example_catalog_variant("grace-y", |ex| ex["version"] = json!("1.1.0"))).await;
+        y.sync_modules(t).await.unwrap();
+        y.sync_modules(gone).await.unwrap();
+        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
+        let c = x.client().await.unwrap();
+        let cx = x.sync_status()["catalog"].as_str().unwrap().to_string();
+        assert!(x.tenant_open(t).await.unwrap() && x.tenant_open(gone).await.unwrap(), "X serves both as Y left them");
+        assert_eq!(x.sync_status()["supersededTenants"], json!(2), "{}", x.sync_status());
+        // Y crashes: its heartbeat stops, its row stays; one tenant is deleted meanwhile
+        y.stop_heartbeat();
+        x.purge_tenant(&gone_name, Some(&gone_name), "test").await.unwrap();
+        // past Y's liveness (2 s), within its grace (4 s more): X still serves t as Y left it
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(x.tenant_open(t).await.unwrap(), "within the grace the tenant stays open");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"), "not synced back within the grace");
+        // after the grace: open all the time, and synced back to X in the background
+        let mut back = false;
+        for _ in 0..400 {
+            assert!(x.tenant_open(t).await.unwrap(), "never closed while it is taken back");
+            if matches!(sync_state(&c, t, &cx).await.as_deref(), Some("complete" | "held_modules")) {
+                back = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(back, "X synced the tenant back after the grace: {:?}", sync_state(&c, t, &cx).await);
+        x.heartbeat_once().await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let rows: i64 = c.query_one("SELECT count(*) FROM tenant_sync WHERE tenant_id=$1", &[&gone]).await.unwrap().get(0);
+        assert_eq!(rows, 0, "the deleted tenant is not synced");
+        assert_eq!(x.sync_status()["supersededTenants"], json!(0), "{}", x.sync_status());
+        assert_eq!(x.sync_status()["failing"], json!([]), "{}", x.sync_status());
+    });
+}
+
 /// A tenant created on the command line (not a serving instance: its record carries no
 /// generation, and it has no module code) is synced by a running server at the first request:
 /// the lifecycle hooks of the mandatory module run there and its operations answer.

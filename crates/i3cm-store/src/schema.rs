@@ -105,9 +105,10 @@ ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS state text;
 ALTER TABLE tenant_sync ALTER COLUMN state SET DEFAULT 'complete';
 UPDATE tenant_sync SET state = CASE WHEN complete THEN 'complete' ELSE 'stale' END WHERE state IS NULL;
 ALTER TABLE tenant_sync ALTER COLUMN state SET NOT NULL;
-ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS epoch timestamptz;
+-- `epoch` (0.11.1 previews) is not used any more
+ALTER TABLE tenant_sync DROP COLUMN IF EXISTS epoch;
 -- the generation of the latest serving instance that recorded the catalog (NULL: a tool or the
--- command line, counts as oldest); `epoch` above is no longer read
+-- command line, counts as oldest)
 ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS generation bigint;
 -- serving instances: a generation from the sequence (strictly increasing, no clock), the catalog
 -- they run, a heartbeat

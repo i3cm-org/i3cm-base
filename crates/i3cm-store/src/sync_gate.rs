@@ -29,9 +29,14 @@
 //! when its own row is `complete` or `held_modules`, or when the latest record is of another
 //! catalog by a later generation and an instance of that catalog with a later generation is
 //! still live (it is the older version of a rolling deploy: it serves the tenant as the newer
-//! version left it and does not sync it back). Once no such instance is live any more, the
-//! tenant is no longer superseded: the instance syncs it to its own catalog (at the next request,
-//! by the scheduler, or by the heartbeat, which queues the tenants it served as superseded). An
+//! version left it and does not sync it back). An instance that stopped its heartbeat still
+//! supersedes for `I3CM_INSTANCE_GRACE` seconds after it stopped counting as live, so that a
+//! later version crashing and restarting does not make the older instances sync back on every
+//! crash. Once no such instance is live or within its grace, the tenant is no longer superseded:
+//! the instance keeps serving it as it is and syncs it to its own catalog in the background (at
+//! the next request, by the scheduler, or by the heartbeat, which looks again at the tenants it
+//! served as superseded when the live instances changed and when a grace ended); the tenant
+//! switches with the record and never answers `tenant.syncing` in between. An
 //! instance started after the latest record (a newer version, or a rollback) brings the tenant to
 //! its own catalog first. What a process saw open is remembered for at most `OPEN_TTL`.
 //!
@@ -96,6 +101,18 @@ pub const HEARTBEAT_SECS: u64 = 10;
 
 /// Default seconds an instance counts as live after its last heartbeat (`I3CM_INSTANCE_ALIVE`).
 pub const ALIVE_SECS: u64 = 60;
+
+/// Default seconds an instance that stopped its heartbeat still counts as superseding, after it
+/// stopped counting as live (`I3CM_INSTANCE_GRACE`): a later version that crashes and restarts
+/// does not make the older instances sync tenants back on every crash.
+pub const GRACE_SECS: u64 = 300;
+
+/// A heartbeat that takes longer than this is logged as a warning.
+const SLOW_HEARTBEAT: Duration = Duration::from_secs(10);
+
+/// How often `register_instance` draws a new generation when the drawn one is taken (a database
+/// restored with an older sequence).
+const REGISTER_TRIES: usize = 5;
 
 /// Instances not seen for this long are removed from `server_instance`.
 const INSTANCE_KEEP_HOURS: i32 = 24;
@@ -162,10 +179,16 @@ pub(crate) struct SyncGate {
     lock_timeout_secs: AtomicU64,
     heartbeat_secs: AtomicU64,
     alive_secs: AtomicU64,
+    grace_secs: AtomicU64,
     /// Set when the instance retires: the heartbeat stops.
     retired: AtomicBool,
     /// Live instances per catalog, as of the last heartbeat.
     live: Mutex<HashMap<String, usize>>,
+    /// When the heartbeat looks at the superseded tenants again although the live instances did
+    /// not change (the grace of an instance that went ends then).
+    recheck_at: Mutex<Option<Instant>>,
+    /// Tenants found no longer superseded since the last heartbeat (logged there).
+    newly_reclaimed: AtomicUsize,
     /// Tenants this instance serves as left by a later-started live instance of another catalog.
     superseded: Mutex<HashSet<Uuid>>,
     /// Tenants found superseded since the last heartbeat (logged there, once per heartbeat).
@@ -196,8 +219,11 @@ impl SyncGate {
             lock_timeout_secs: AtomicU64::new(lock_timeout_secs.max(1)),
             heartbeat_secs: AtomicU64::new(env_secs("I3CM_INSTANCE_HEARTBEAT", HEARTBEAT_SECS)),
             alive_secs: AtomicU64::new(env_secs("I3CM_INSTANCE_ALIVE", ALIVE_SECS)),
+            grace_secs: AtomicU64::new(env_secs("I3CM_INSTANCE_GRACE", GRACE_SECS)),
             retired: AtomicBool::new(false),
             live: Default::default(),
+            recheck_at: Mutex::new(None),
+            newly_reclaimed: AtomicUsize::new(0),
             superseded: Default::default(),
             newly_superseded: AtomicUsize::new(0),
             open: Default::default(),
@@ -221,6 +247,11 @@ impl SyncGate {
 
     fn alive(&self) -> f64 {
         self.alive_secs.load(Ordering::SeqCst) as f64
+    }
+
+    /// Seconds after its last heartbeat an instance still supersedes: live, then the grace.
+    fn superseding(&self) -> f64 {
+        (self.alive_secs.load(Ordering::SeqCst) + self.grace_secs.load(Ordering::SeqCst)) as f64
     }
 }
 
@@ -300,7 +331,7 @@ pub(crate) fn strikes_module(e: &BaseError) -> bool {
 }
 
 /// One row of `tenant_sync` of a tenant, with whether an instance of its catalog with a
-/// generation after the reader's is live.
+/// generation after the reader's is live or within its grace (`live_later`).
 #[derive(Clone, Debug)]
 pub(crate) struct SyncRow {
     pub(crate) catalog: String,
@@ -309,15 +340,22 @@ pub(crate) struct SyncRow {
     pub(crate) live_later: bool,
 }
 
-/// Whether the latest record of a tenant is of another catalog, by an instance of a later
-/// generation than `mine`, while an instance of that catalog with a later generation is live.
-/// Rows without a generation count as oldest; a process without a generation (not serving) is
-/// never superseded. Generations are unique; rows without one tie, broken by the catalog.
-pub(crate) fn superseded(rows: &[SyncRow], mine: &str, generation: Option<i64>) -> bool {
-    let Some(g) = generation else { return false };
+/// The latest record of a tenant when it is of another catalog, by an instance of a later
+/// generation than `mine`. Rows without a generation count as oldest; a process without a
+/// generation (not serving) never meets one. Generations are unique; rows without one tie,
+/// broken by the catalog.
+fn later_record<'a>(rows: &'a [SyncRow], mine: &str, generation: Option<i64>) -> Option<&'a SyncRow> {
+    let g = generation?;
     rows.iter()
         .max_by(|a, b| a.generation.cmp(&b.generation).then_with(|| a.catalog.cmp(&b.catalog)))
-        .is_some_and(|r| r.catalog != mine && r.generation.is_some_and(|e| e > g) && r.live_later)
+        .filter(|r| r.catalog != mine && r.generation.is_some_and(|e| e > g))
+}
+
+/// Whether the latest record of a tenant is of another catalog, by an instance of a later
+/// generation than `mine`, while an instance of that catalog with a later generation is live
+/// or within its grace.
+pub(crate) fn superseded(rows: &[SyncRow], mine: &str, generation: Option<i64>) -> bool {
+    later_record(rows, mine, generation).is_some_and(|r| r.live_later)
 }
 
 /// How a tenant stands for an instance.
@@ -329,6 +367,10 @@ pub(crate) enum Standing {
     Held,
     /// Served as a later-started live instance of another catalog left it.
     Superseded,
+    /// Was superseded, but no instance of the later catalog is live any more and their grace
+    /// ended: served as it is, and synced to this instance's catalog in the background (it
+    /// switches with the record, no answer `tenant.syncing` in between).
+    Reclaim,
     /// It has to be synced first.
     Closed,
 }
@@ -344,8 +386,11 @@ pub(crate) fn open_for(rows: &[SyncRow], mine: &str, generation: Option<i64>) ->
     match rows.iter().find(|r| r.catalog == mine).map(|r| r.state.as_str()) {
         Some("complete") => Standing::Open,
         Some("held_modules") => Standing::Held,
-        _ if superseded(rows, mine, generation) => Standing::Superseded,
-        _ => Standing::Closed,
+        _ => match later_record(rows, mine, generation) {
+            Some(r) if r.live_later => Standing::Superseded,
+            Some(_) => Standing::Reclaim,
+            None => Standing::Closed,
+        },
     }
 }
 
@@ -396,18 +441,27 @@ impl Store {
     }
 
     pub(crate) async fn sync_rows<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Vec<SyncRow>> {
+        Ok(self.sync_rows_of(c, &[tenant]).await?.remove(&tenant).unwrap_or_default())
+    }
+
+    /// The `tenant_sync` rows of several tenants in one query (`live_later`: an instance of the
+    /// row's catalog with a generation after this process's is live or within its grace).
+    async fn sync_rows_of<C: tokio_postgres::GenericClient>(&self, c: &C, tenants: &[Uuid]) -> Result<HashMap<Uuid, Vec<SyncRow>>> {
         let generation = self.gate.generation();
-        Ok(c.query(
-            "SELECT s.catalog, s.state, s.generation, EXISTS (SELECT 1 FROM server_instance i WHERE i.catalog = s.catalog \
-             AND i.last_seen > clock_timestamp() - make_interval(secs => $2) AND ($3::bigint IS NULL OR i.generation > $3)) \
-             FROM tenant_sync s WHERE s.tenant_id=$1",
-            &[&tenant, &self.gate.alive(), &generation],
-        )
-        .await
-        .map_err(db)?
-        .iter()
-        .map(|r| SyncRow { catalog: r.get(0), state: r.get(1), generation: r.get(2), live_later: r.get(3) })
-        .collect())
+        let mut out: HashMap<Uuid, Vec<SyncRow>> = HashMap::new();
+        for r in c
+            .query(
+                "SELECT s.tenant_id, s.catalog, s.state, s.generation, EXISTS (SELECT 1 FROM server_instance i WHERE i.catalog = s.catalog \
+                 AND i.last_seen > clock_timestamp() - make_interval(secs => $2) AND ($3::bigint IS NULL OR i.generation > $3)) \
+                 FROM tenant_sync s WHERE s.tenant_id = ANY($1)",
+                &[&tenants, &self.gate.superseding(), &generation],
+            )
+            .await
+            .map_err(db)?
+        {
+            out.entry(r.get(0)).or_default().push(SyncRow { catalog: r.get(1), state: r.get(2), generation: r.get(3), live_later: r.get(4) });
+        }
+        Ok(out)
     }
 
     /// `tenant_synced` on a given connection.
@@ -417,8 +471,10 @@ impl Store {
         }
         let rows = self.sync_rows(c, tenant).await?;
         let standing = open_for(&rows, &self.gate.catalog, self.gate.generation());
-        if standing == Standing::Superseded {
-            self.note_superseded(tenant);
+        match standing {
+            Standing::Superseded => self.note_superseded(tenant),
+            Standing::Reclaim => self.reclaim(tenant),
+            _ => {}
         }
         if standing.open() {
             self.note_open(tenant, standing == Standing::Held);
@@ -435,27 +491,75 @@ impl Store {
         }
     }
 
+    /// No instance of the catalog that superseded the tenant is live any more, and their grace
+    /// ended: the tenant is served as it is and queued (background lane) to be synced to this
+    /// instance's catalog. It stays open meanwhile and switches with the record.
+    fn reclaim(&self, tenant: Uuid) {
+        if self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant) {
+            self.gate.newly_reclaimed.fetch_add(1, Ordering::SeqCst);
+        }
+        if !self.failed_within(tenant, RETRY_PAUSE) {
+            self.enqueue(tenant, false, false, None);
+        }
+    }
+
     /// Register this process as a serving instance: draw its generation, record it as live and
-    /// keep a heartbeat. Only processes that serve requests call it, once, before they serve.
+    /// keep a heartbeat. Only processes that serve requests call it, once, before they serve. A
+    /// generation already taken (a database restored with an older sequence) is drawn again.
     pub async fn register_instance(&self) -> Result<i64> {
         if let Some(g) = self.gate.generation() {
             return Ok(g);
         }
         let c = self.client().await?;
-        let g: i64 = c.query_one("SELECT nextval('server_generation')", &[]).await.map_err(db)?.get(0);
         let host = std::env::var("HOSTNAME").unwrap_or_default();
-        c.execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3)", &[&g, &self.gate.catalog, &host]).await.map_err(db)?;
+        let mut drawn = None;
+        for _ in 0..REGISTER_TRIES {
+            let g: i64 = c.query_one("SELECT nextval('server_generation')", &[]).await.map_err(db)?.get(0);
+            let n = c
+                .execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host])
+                .await
+                .map_err(db)?;
+            if n == 1 {
+                drawn = Some(g);
+                break;
+            }
+            tracing::warn!(generation = g, "generation taken by another instance (database restored with an older sequence?); drawing again");
+        }
+        let Some(g) = drawn else {
+            // the sequence lags far behind the instances recorded: move it past them
+            let g: i64 = c
+                .query_one("SELECT setval('server_generation', GREATEST((SELECT coalesce(max(generation), 0) FROM server_instance), 1) + 1)", &[])
+                .await
+                .map_err(db)?
+                .get(0);
+            c.execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3)", &[&g, &self.gate.catalog, &host]).await.map_err(db)?;
+            tracing::warn!(generation = g, "the generation sequence lagged behind the recorded instances; moved it on");
+            return self.registered(c, g).await;
+        };
+        self.registered(c, g).await
+    }
+
+    /// The instance's generation is drawn and recorded: keep it and start the heartbeat, one
+    /// every `I3CM_INSTANCE_HEARTBEAT` seconds counted from the start of the previous one.
+    async fn registered(&self, c: deadpool_postgres::Object, g: i64) -> Result<i64> {
         drop(c);
         let _ = self.gate.generation.set(g);
         self.heartbeat_once().await;
         let store = self.clone();
         tokio::spawn(async move {
+            let mut took = Duration::ZERO;
             loop {
-                tokio::time::sleep(Duration::from_secs(store.gate.heartbeat_secs.load(Ordering::SeqCst))).await;
+                let every = Duration::from_secs(store.gate.heartbeat_secs.load(Ordering::SeqCst));
+                tokio::time::sleep(every.saturating_sub(took)).await;
                 if store.gate.retired.load(Ordering::SeqCst) {
                     return;
                 }
+                let start = Instant::now();
                 store.heartbeat_once().await;
+                took = start.elapsed();
+                if took > SLOW_HEARTBEAT {
+                    tracing::warn!(seconds = took.as_secs(), "instance heartbeat was slow; other instances may count this one as gone");
+                }
             }
         });
         tracing::info!(generation = g, catalog = %self.gate.catalog, "registered as a serving instance");
@@ -507,31 +611,86 @@ impl Store {
             .iter()
             .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as usize))
             .collect();
-        *self.gate.live.lock().unwrap_or_else(|e| e.into_inner()) = live;
+        let changed = {
+            let mut l = self.gate.live.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *l != live;
+            *l = live;
+            changed
+        };
         let newly = self.gate.newly_superseded.swap(0, Ordering::SeqCst);
         if newly > 0 {
             tracing::warn!(tenants = newly, "tenants served as a later-started live instance of another catalog left them; this instance does not sync them while that instance is live");
         }
+        // the superseded tenants are looked at again only when the live instances changed, and
+        // once more when the grace of an instance that went has ended
+        let due = {
+            let mut r = self.gate.recheck_at.lock().unwrap_or_else(|e| e.into_inner());
+            if changed {
+                *r = Some(Instant::now() + Duration::from_secs_f64(self.gate.superseding()));
+            }
+            let passed = r.is_some_and(|at| Instant::now() >= at);
+            if passed {
+                *r = None;
+            }
+            changed || passed
+        };
         let watched: Vec<Uuid> = self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
-        let mut back = 0usize;
+        if !due || watched.is_empty() {
+            self.log_reclaimed();
+            return Ok(());
+        }
+        let rows = self.sync_rows_of(&**c, &watched).await?;
+        let existing: HashSet<Uuid> = c.query("SELECT id FROM tenant WHERE id = ANY($1)", &[&watched]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let mut gone = 0usize;
         for t in watched {
-            let rows = self.sync_rows(&**c, t).await?;
-            match open_for(&rows, &self.gate.catalog, Some(g)) {
+            if !existing.contains(&t) {
+                // deleted meanwhile: nothing to sync
+                self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
+                self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
+                gone += 1;
+                continue;
+            }
+            match open_for(rows.get(&t).map(Vec::as_slice).unwrap_or_default(), &self.gate.catalog, Some(g)) {
                 Standing::Superseded => {}
-                standing => {
+                Standing::Reclaim => {
+                    // stays open as it is, synced in the background
+                    self.reclaim(t);
+                }
+                Standing::Closed => {
                     self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
-                    if standing == Standing::Closed {
-                        self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
-                        self.enqueue(t, false, false, None);
-                        back += 1;
-                    }
+                    self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
+                    self.enqueue(t, false, false, None);
+                    self.gate.newly_reclaimed.fetch_add(1, Ordering::SeqCst);
+                }
+                Standing::Open | Standing::Held => {
+                    self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
                 }
             }
         }
-        if back > 0 {
-            tracing::warn!(tenants = back, "tenants no longer superseded (no live instance of the later catalog left); syncing them to this instance's catalog");
+        self.log_reclaimed();
+        if gone > 0 {
+            tracing::info!(tenants = gone, "superseded tenants deleted meanwhile; dropped");
         }
         Ok(())
+    }
+
+    /// Log the tenants found no longer superseded since the last heartbeat.
+    fn log_reclaimed(&self) {
+        let n = self.gate.newly_reclaimed.swap(0, Ordering::SeqCst);
+        if n > 0 {
+            tracing::warn!(tenants = n, "tenants no longer superseded (no instance of the later catalog live or within its grace); syncing them to this instance's catalog in the background, served as they are meanwhile");
+        }
+    }
+
+    /// Set how long an instance that stopped its heartbeat still supersedes after it stopped
+    /// counting as live (seconds; 0 allowed; tests).
+    pub fn set_instance_grace(&self, grace_secs: u64) {
+        self.gate.grace_secs.store(grace_secs, Ordering::SeqCst);
+    }
+
+    /// Stop the heartbeat without retiring the instance's row (tests: an instance that crashed).
+    pub fn stop_heartbeat(&self) {
+        self.gate.retired.store(true, Ordering::SeqCst);
     }
 
     /// `Ok` for an open tenant, else `tenant.syncing` (and the tenant is queued first).
@@ -834,6 +993,7 @@ impl Store {
             "generation": self.gate.generation(),
             "liveInstances": live,
             "supersededTenants": self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            "graceSeconds": self.gate.grace_secs.load(Ordering::SeqCst),
             "slots": self.gate.slot_count,
             "peak": self.gate.peak.load(Ordering::SeqCst),
             "running": running,
@@ -978,9 +1138,11 @@ mod tests {
         assert_eq!(open_for(&rows, "x", Some(2)), Superseded, "X2, started before Y: serves as Y left it");
         assert_eq!(open_for(&rows, "x", Some(4)), Closed, "X3, started after Y (a rollback): brings it back");
         assert_eq!(open_for(&rows, "y", Some(3)), Held);
-        // Y is gone: X2 is no longer superseded and brings the tenant back to X
+        // Y is gone and its grace ended: X2 serves the tenant as it is and brings it back to X in
+        // the background (no answer `tenant.syncing` in between)
         let rows = vec![row("x", "stale", Some(1), false), row("y", "complete", Some(3), false)];
-        assert_eq!(open_for(&rows, "x", Some(2)), Closed, "no live instance of the later catalog");
+        assert_eq!(open_for(&rows, "x", Some(2)), Reclaim, "no instance of the later catalog live or within its grace");
+        assert!(Reclaim.open());
         // a process that does not serve is never superseded, and rows without a generation are oldest
         let rows = vec![row("x", "stale", Some(1), false), row("y", "complete", Some(3), true)];
         assert_eq!(open_for(&rows, "x", None), Closed);

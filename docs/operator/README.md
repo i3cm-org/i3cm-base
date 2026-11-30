@@ -163,18 +163,31 @@ Checks that became stricter (a module that passed before may be refused on insta
   also not on a request (mixed operation). A container started after the latest record with
   another catalog (a newer version, or a rollback X, Y, X) finds the tenant closed and brings it to
   its catalog before it answers for it; the Y containers, now the older ones, then serve it as X
-  left it **while that X container is live**. Once no live instance of the later catalog is left
-  (the old containers of a deploy are gone, or an old container that restarted during the deploy
-  is stopped again), the tenant is no longer superseded: the remaining containers sync it to their
-  catalog, at the next request, by the scheduler, or by their heartbeat, which queues the tenants
-  it served as superseded (logged). An operator's sync (`POST /v1/operator/modules/sync`) always
-  syncs to the container's catalog; while a later-started live container of another catalog
-  runs, that one brings the tenant back at its next request. A container sees a row changed by
-  another one within 5 seconds and the end of another instance within `I3CM_INSTANCE_ALIVE`
-  seconds. A database whose heartbeats fail (the instance cannot reach it) lets others count the
-  instance as gone; when it is back, it is the later start again. Two containers never interleave
-  the sync of one tenant (the sync lock), whatever their catalogs. Rows of catalogs not synced for
-  30 days and instances not seen for a day are removed. Mixing with containers older than 0.11.1
+  left it **while that X container is live**. An instance that stopped its heartbeat still counts
+  as superseding for `I3CM_INSTANCE_GRACE` seconds (default 300) after it stopped counting as
+  live: a new version that crashes and restarts in a loop does not make the old containers sync
+  the tenants back after every crash. Once no instance of the later catalog is live or within its
+  grace (the old containers of a deploy are gone, or an old container that restarted during the
+  deploy is stopped again), the tenant is no longer superseded: the remaining containers keep
+  serving it as it is and sync it to their catalog in the background (at the next request, by the
+  scheduler, or by their heartbeat, which looks at the tenants it served as superseded when the
+  live instances change and when a grace ends; logged); the tenant switches with the record and
+  does not answer `503` in between. A tenant deleted meanwhile is dropped from that list. An
+  operator's sync (`POST /v1/operator/modules/sync`) always syncs to the container's catalog; on
+  an older container, while a later-started container of another catalog is live or within its
+  grace, that one finds the tenant closed at its next request and brings it back: the forced sync
+  does not stick until the later container is gone. A container sees a row changed by another
+  one within 5 seconds and the end of another instance within `I3CM_INSTANCE_ALIVE` seconds plus
+  the grace. An instance whose heartbeats fail (it cannot reach the database) counts as gone for
+  the others once `I3CM_INSTANCE_ALIVE` has passed; when it reaches the database again it goes on
+  with the generation it drew at its start (it does not count as started later), and its
+  heartbeat records it again. Two containers never interleave the sync of one tenant (the sync
+  lock), whatever their catalogs. Rows of catalogs not synced for 30 days are removed at a sync of
+  the tenant; instances not seen for a day are removed by the heartbeat of any running container
+  (while no container runs, their rows stay). **After restoring the database from a backup**,
+  restart every container: the generation sequence may be behind the instances recorded since,
+  and a container that keeps running would count as older than it is (a new container that draws
+  a generation already taken draws again). Mixing with containers older than 0.11.1
   is not supported (see the note at the top of this section): they neither write nor read
   `tenant_sync`, and the 0.11.1 pre-releases up to c7 write no generation (their rows count as
   the oldest; a row written by such a container gets `state` `complete` by default, whatever it
@@ -335,7 +348,7 @@ These commands bypass versioning; they record who removed what and when in `purg
   `GET /v1/operator/modules/sync` answers the sync state of the container: its catalog
   fingerprint, its `generation` (none when it does not serve), the live instances per catalog
   (`liveInstances`, as of its last heartbeat), how many tenants it serves as a later-started live
-  instance of another catalog left them (`supersededTenants`), slots, the syncs running and
+  instance of another catalog left them (`supersededTenants`), the grace of stopped instances (`graceSeconds`), slots, the syncs running and
   queued (`queuedRequested`, `queuedBackground`), whether the background pass is over, and the
   tenants whose syncs fail as a whole (`failing`: `failures`, `waits` for another container's
   lock, `tenantOpen`, the struck `module`, and `alarm` from the third failure or wait in a row of

@@ -15,6 +15,7 @@ Changeable by the operator:
 | a module sync waits for the tenant's sync lock | 30 seconds | `I3CM_MODULE_SYNC_LOCK_TIMEOUT` (seconds; then `module_sync.lock_timeout`: the sync is tried again, not counted as a failure) |
 | heartbeat of a serving instance | 10 seconds | `I3CM_INSTANCE_HEARTBEAT` (seconds) |
 | a serving instance counts as live after its last heartbeat | 60 seconds | `I3CM_INSTANCE_ALIVE` (seconds; keep it several heartbeats long) |
+| a stopped instance still supersedes tenants after it stopped counting as live | 300 seconds | `I3CM_INSTANCE_GRACE` (seconds) |
 | request body behind the bundled nginx | 200 MiB (`client_max_body_size`) | `deploy/ui/nginx.conf`; uploads send parts of at most 64 MiB |
 
 ## Server (`i3cm-server`)
