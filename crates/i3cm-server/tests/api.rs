@@ -390,6 +390,29 @@ async fn versions_only_for_changed_parts() {
     assert_eq!(n("t_base_account").await, 1, "account part untouched");
 }
 
+/// Every order that raised `_version` is in the history, also a link; a change the reader may
+/// not see in detail is listed as `hidden`, without account.
+#[tokio::test]
+async fn versions_list_every_change_and_hide_unreadable_ones() {
+    let env = env().await;
+    let (id, vera) = env.person("vera", &[]).await;
+    let g = env.group("gv", None).await;
+    env.add_member(g, id).await;
+    let cur = env.admin.get_object(id, None).await.unwrap().version;
+    let all = env.admin.versions(id).await.unwrap();
+    let last = all.last().unwrap();
+    assert_eq!(last.version, cur, "the list ends at the object's _version");
+    assert!(last.kinds.iter().any(|k| k == "reference"), "the link is named: {:?}", last.kinds);
+    assert_eq!(last.account, Some(env.init.admin_account));
+    // vera reads herself but not the membership that points at her
+    let own = vera.versions(id).await.unwrap();
+    let last = own.last().unwrap();
+    assert_eq!(last.version, cur, "the reader's list ends at _version too");
+    assert_eq!(last.kinds, vec!["hidden".to_string()]);
+    assert_eq!(last.account, None, "no account for a hidden change");
+    assert_eq!(own.len(), all.len(), "the same versions, only less detail");
+}
+
 #[tokio::test]
 async fn integrity_rejects_and_dry_run_reports() {
     let env = env().await;
@@ -4090,6 +4113,30 @@ async fn written_batch_references_combined_filters_and_end_paging() {
     assert_eq!(r.status().as_u16(), 200);
     let v: Value = r.json().await.unwrap();
     assert_eq!(v.as_array().map(Vec::len), Some(2), "n in 2..=3 and n >= 1: {v}");
+    // the literal follows the value type: no NaN, inf or exponent read as a name or a number
+    for bad in ["NaN", "inf", "1e3", "2.5", "n"] {
+        let r = http.get(format!("{base}/v1/types/t:Page/objects?attr=n&eq={bad}&where=n%20%3E%3D%201")).bearer_auth(&tok).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 400, "{bad} is no integer");
+    }
+    // an end is cut only when readable ends are cut: 101 pages the reader cannot read are not
+    let mut ops = vec![json!({"op": "create", "ref": "big", "room": root, "types": {"t:Scan": {"label": "big"}}})];
+    for n in 0..101 {
+        ops.push(json!({"op": "create", "ref": format!("q{n}"), "room": root, "types": {"t:Page": {"n": n}}}));
+        ops.push(json!({"op": "link", "reference": "t:Page.scan", "from": format!("q{n}"), "to": "big"}));
+    }
+    let v: Value = post("/v1/orders", json!({"ops": ops})).await.unwrap().json().await.unwrap();
+    let big = v["created"]["big"].as_str().unwrap().to_string();
+    let v: Value = post("/v1/objects/batch", json!({"ids": [big], "references": true})).await.unwrap().json().await.unwrap();
+    assert_eq!(v["objects"][0]["referencesTruncated"], json!(["pages"]), "the admin reads all 101: {v}");
+    let (rid, reader) = env.person("scanreader", &[]).await;
+    env.admin.assign("t:scan-editor", rid).await.unwrap();
+    let r = http.post(format!("{base}/v1/objects/batch")).bearer_auth(reader.token()).json(&json!({"ids": [big], "references": true})).send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert!(v["objects"][0].get("referencesTruncated").is_none(), "nothing readable was cut: {v}");
+    // with references a batch takes at most 50 ids
+    let many: Vec<String> = (0..51).map(|_| p1.clone()).collect();
+    let r = post("/v1/objects/batch", json!({"ids": many, "references": true})).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
     let r = http.get(format!("{base}/v1/types/t:Page/objects?offset=1&where=n%20%3E%3D%201")).bearer_auth(&tok).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 400, "offset still does not combine with where");
     // an end in pages: the next offset in I3cm-Next, none at the real end

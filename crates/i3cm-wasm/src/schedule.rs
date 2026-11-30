@@ -179,7 +179,45 @@ impl Runtime {
         let identity = store.module_carrier(caller.tenant, module, &carrier.name).await?;
         let ctx = store.ctx(caller.tenant, identity).await?;
         let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: Some(format!("schedule run by {}", caller.me())) };
-        let session = store.begin(&ctx, &audit).await?;
+        let mut session = store.begin(&ctx, &audit).await?;
+        // as the scheduler: the carrier must still be active, checked inside this order
+        match store.identity_active_on(session.client(), caller.tenant, identity).await {
+            Ok(true) => {}
+            Ok(false) => {
+                session.abort().await;
+                return Err(BaseError::invalid("generator.identity_inactive", "the account this generator runs as is deactivated or deleted")
+                    .with("identity", identity.to_string())
+                    .hint("reactivate the account, or delete the generator"));
+            }
+            Err(e) => {
+                session.abort().await;
+                return Err(e);
+            }
+        }
+        // the schedule's generator row is held for the run: a scheduler pass claiming an occurrence
+        // (or a second request) waits or is refused instead of running it twice at once
+        let name = format!("schedule:{op}");
+        let held = session
+            .client()
+            .query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3 FOR UPDATE SKIP LOCKED", &[&caller.tenant, &module, &name])
+            .await;
+        let exists = session.client().query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3", &[&caller.tenant, &module, &name]).await;
+        match (held, exists) {
+            (Ok(None), Ok(Some(_))) => {
+                session.abort().await;
+                return Err(BaseError::conflict("module.schedule_running", "the schedule is running right now").with("module", module).with("op", op));
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                session.abort().await;
+                return Err(BaseError::internal(e.to_string()));
+            }
+            _ => {}
+        }
+        // who asked, as a line of the audit trail (the account, not only a text)
+        if let Err(e) = session.audit(caller, 0, Some(module), Some(op), "schedule_run", Some(&identity.to_string())).await {
+            session.abort().await;
+            return Err(e);
+        }
         let params = json!({ "scheduled": chrono::Utc::now().to_rfc3339(), "onDemand": true });
         let out = self.run_in(session, &ctx, module, op, &params).await?;
         Ok(json!({ "result": out, "identity": identity }))

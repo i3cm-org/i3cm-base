@@ -436,6 +436,10 @@ impl Store {
         }
         let tenant = ctx.tenant;
         let root = ctx.rooms.root;
+        // lifecycle hooks are part of the activation: without module code it is refused whole
+        if self.has_lifecycle(name, "activate") && self.order_runner().is_none() {
+            return Err(BaseError::not_found("module.no_runtime", "this server runs without module code").with("module", name));
+        }
         // guardian context with the module visible, for creating its rooms and carriers
         let mut gctx = ctx.clone();
         gctx.subject.guardian = true;
@@ -549,6 +553,10 @@ impl Store {
                 let hit: Vec<Uuid> = rows.iter().map(|r| r.get(0)).collect();
                 sess.client().execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &hit, &sess.txn]).await.map_err(db)?;
                 sess.client()
+                    .execute("INSERT INTO object_change (tenant_id, object_id, txn) SELECT $1, x, $3 FROM unnest($2::uuid[]) x ON CONFLICT DO NOTHING", &[&tenant, &hit, &sess.txn])
+                    .await
+                    .map_err(db)?;
+                sess.client()
                     .execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) SELECT $1, x, $3, true, $4 FROM unnest($2::uuid[]) x", &[&tenant, &hit, &t.name, &sess.txn])
                     .await
                     .map_err(db)?;
@@ -561,12 +569,18 @@ impl Store {
             }
             sess.mark_wrote();
             sess.client().execute("INSERT INTO module_active (tenant_id, name, txn) VALUES ($1,$2,$3)", &[&tenant, &name, &sess.txn]).await.map_err(db)?;
+            sess.client()
+                .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
+                .await
+                .map_err(db)?;
             Ok::<_, BaseError>((m.rooms.clone(), m.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), carriers, rights, imprinted))
         }
         .await;
         match res {
             Ok((rooms, profiles, carriers, rights, imprinted)) => {
                 let txn = sess.txn;
+                // the module's `on: "activate"` hooks, as its carrier, in this same order
+                let sess = self.run_lifecycle(sess, tenant, name, "activate", json!({ "on": "activate", "module": name, "version": m.version })).await?;
                 sess.finish(self, &mut gctx, !dry_run).await?;
                 Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, dry_run })
             }
@@ -579,6 +593,25 @@ impl Store {
 }
 
 impl Store {
+    /// Whether a module declares lifecycle hooks `on` (`activate`, `upgrade`).
+    pub(crate) fn has_lifecycle(&self, module: &str, on: &str) -> bool {
+        self.model.catalog.modules.iter().any(|m| m.name == module && m.hooks.iter().any(|h| h.on == on))
+    }
+
+    /// Run a module's lifecycle hooks inside the open order (through the module runtime).
+    async fn run_lifecycle(&self, sess: crate::session::Session, tenant: Uuid, module: &str, on: &str, params: Value) -> Result<crate::session::Session> {
+        if !self.has_lifecycle(module, on) {
+            return Ok(sess);
+        }
+        match self.order_runner() {
+            Some(r) => r.lifecycle(self, sess, tenant, module, on, params).await,
+            None => {
+                sess.abort().await;
+                Err(BaseError::not_found("module.no_runtime", "this server runs without module code").with("module", module))
+            }
+        }
+    }
+
     /// The account of a carrier owned by a module in a tenant (created on activation); only these
     /// accounts can be impersonated.
     pub async fn module_carrier(&self, tenant: Uuid, module: &str, carrier: &str) -> Result<Uuid> {
@@ -792,13 +825,45 @@ impl Store {
                         }
                     }
                 }
-                Ok::<_, BaseError>(changes)
+                // lifecycle: a module first seen here runs its `activate` hooks (a mandatory module
+                // in a new tenant, a module active before versions were recorded), a changed
+                // version its `upgrade` hooks; without module code the version waits unrecorded
+                let had: Option<Option<String>> =
+                    sess.client().query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.map(|r| r.get(0));
+                let life = match &had {
+                    None => Some(("activate", json!({ "on": "activate", "module": name, "version": m.version }))),
+                    Some(v) if *v != m.version => Some(("upgrade", json!({ "on": "upgrade", "module": name, "from": v, "to": m.version }))),
+                    Some(_) => None,
+                };
+                let life = match life {
+                    Some((on, _)) if self.has_lifecycle(&name, on) && self.order_runner().is_none() => {
+                        warnings.push(format!("{name}: {on} hooks wait for a server with module code"));
+                        None
+                    }
+                    Some(l) => {
+                        sess.client()
+                            .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
+                            .await
+                            .map_err(db)?;
+                        changes.push(match &had {
+                            Some(v) => format!("{name}: version {} after {}", m.version.as_deref().unwrap_or("-"), v.as_deref().unwrap_or("-")),
+                            None => format!("{name}: version {} recorded", m.version.as_deref().unwrap_or("-")),
+                        });
+                        Some(l)
+                    }
+                    None => None,
+                };
+                Ok::<_, BaseError>((changes, life))
             }
             .await;
             out.warnings.append(&mut warnings);
             match res {
-                Ok(changes) if changes.is_empty() => sess.abort().await,
-                Ok(changes) => {
+                Ok((changes, _)) if changes.is_empty() => sess.abort().await,
+                Ok((changes, life)) => {
+                    let mut sess = match life {
+                        Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await.map_err(|e| e.with("module", name.clone()))?,
+                        None => sess,
+                    };
                     sess.mark_wrote();
                     sess.finish(self, &mut gctx, true).await?;
                     out.changes.extend(changes);
@@ -825,8 +890,16 @@ impl Store {
         };
         let res = async {
             let mut out = vec![];
+            // one tenant's failure (a refusing lifecycle hook, say) does not hold up the others
             for t in self.tenant_ids().await? {
-                out.push(self.sync_modules(t).await?);
+                match self.sync_modules(t).await {
+                    Ok(s) => out.push(s),
+                    Err(e) => out.push(ModuleSync {
+                        tenant: t,
+                        warnings: vec![format!("module sync failed, repeated at the next start: {} {}", e.error_id, Value::Object(e.params.clone()))],
+                        ..Default::default()
+                    }),
+                }
             }
             Ok(out)
         }

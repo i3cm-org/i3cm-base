@@ -150,7 +150,51 @@ pub const WRITTEN_MAX: usize = 1000;
 /// when the caller may read them now, or (deleted ones) just before the order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i64, written: &BTreeSet<Uuid>, new_objects: &BTreeSet<Uuid>, links: &[Uuid], unlinked: &[Uuid]) -> Result<Written> {
-    let mut w = Written { txn, linked: links.to_vec(), unlinked: unlinked.to_vec(), ..Default::default() };
+    let mut w = Written { txn, ..Default::default() };
+    // a link shows by id only to a caller who can read one of its ends (now, or before the order
+    // for an end it deleted); otherwise it counts in `hidden`, like an object
+    if !links.is_empty() || !unlinked.is_empty() {
+        let ids: Vec<Uuid> = links.iter().chain(unlinked).copied().collect();
+        let mut ends: HashMap<Uuid, (Uuid, Uuid)> = HashMap::new();
+        let tables: Vec<String> = store.model.catalog.references.iter().map(crate::schema::ref_table).collect();
+        for chunk in tables.chunks(50) {
+            let sql = chunk.iter().map(|t| format!("SELECT id, a_id, b_id FROM {t} WHERE tenant_id=$1 AND id = ANY($2)")).collect::<Vec<_>>().join(" UNION ");
+            for r in c.query(&sql, &[&ctx.tenant, &ids]).await.map_err(db)? {
+                ends.insert(r.get(0), (r.get(1), r.get(2)));
+            }
+        }
+        let mut seen: HashMap<Uuid, bool> = HashMap::new();
+        for (list, out) in [(links, 0usize), (unlinked, 1usize)] {
+            for l in list {
+                let visible = match ends.get(l) {
+                    Some((a, b)) => {
+                        let mut v = false;
+                        for o in [a, b] {
+                            let ok = match seen.get(o) {
+                                Some(x) => *x,
+                                None => {
+                                    let x = store.view(c, ctx, *o, None, "en").await.is_ok() || store.view(c, ctx, *o, Some(txn - 1), "en").await.is_ok();
+                                    seen.insert(*o, x);
+                                    x
+                                }
+                            };
+                            if ok {
+                                v = true;
+                                break;
+                            }
+                        }
+                        v
+                    }
+                    None => false,
+                };
+                if visible {
+                    if out == 0 { w.linked.push(*l) } else { w.unlinked.push(*l) }
+                } else {
+                    w.hidden += 1;
+                }
+            }
+        }
+    }
     for (i, id) in written.iter().enumerate() {
         if i >= WRITTEN_MAX {
             w.truncated = true;
@@ -522,6 +566,11 @@ impl Exec<'_> {
             return Err(e.hint(hint));
         }
         self.tx.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &want, &self.txn]).await.map_err(db)?;
+        // every order that raises `_version` is listed in the object's history
+        self.tx
+            .execute("INSERT INTO object_change (tenant_id, object_id, txn) SELECT $1, x, $3 FROM unnest($2::uuid[]) x ON CONFLICT DO NOTHING", &[&tenant, &want, &self.txn])
+            .await
+            .map_err(db)?;
         self.locked.extend(want);
         Ok(())
     }

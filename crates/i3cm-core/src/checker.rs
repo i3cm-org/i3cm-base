@@ -20,6 +20,18 @@ pub fn check(m: &Model) -> Result<()> {
                 return Err(err("type.unknown_supertype", "unknown supertype").with("type", t.name.clone()).with("supertype", p.clone()));
             }
         }
+        // rooms, groups, memberships and accounts shape rights: only the base defines their kinds,
+        // so the guard on conditional `*` rights (`rights::STRUCTURAL`) names them all
+        if Model::module_of(&t.name) != "base" {
+            if let Some(p) = &t.extends {
+                if crate::rights::STRUCTURAL.contains(&p.as_str()) || m.ancestors(p).iter().any(|a| crate::rights::STRUCTURAL.contains(&a.name.as_str())) {
+                    return Err(err("type.structural_subtype", "a module cannot derive a type from a room, group, membership or account type")
+                        .with("type", t.name.clone())
+                        .with("supertype", p.clone())
+                        .hint("attach an own type with @requires to the base type instead of deriving from it"));
+                }
+            }
+        }
         for x in t.requires.types.iter().chain(&t.imprints_on).chain(&t.brings) {
             if !known(x) {
                 return Err(err("type.unknown_rule_type", "query rule names an unknown type").with("type", t.name.clone()).with("other", x.clone()));
@@ -278,6 +290,19 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
         return Err(bad("`end` belongs to hooks on link and unlink"));
     }
     match (h.on.as_str(), &h.filter) {
+        // lifecycle: once per tenant when the module is activated or its version changes, as the
+        // module's carrier
+        ("activate" | "upgrade", None) => {
+            if !h.type_name.is_empty() || h.text_type.is_some() {
+                return Err(bad("a hook on activate or upgrade names no type, text type or end"));
+            }
+            if h.phase != "after" {
+                return Err(bad("hooks on activate and upgrade run in phase after"));
+            }
+            if !m.catalog.modules.iter().any(|x| x.name == module && !x.carriers.is_empty()) {
+                return Err(bad("a hook on activate or upgrade runs as a carrier of its module: declare one"));
+            }
+        }
         ("link" | "unlink", None) => {
             if m.type_def(&h.type_name).is_none() {
                 return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));

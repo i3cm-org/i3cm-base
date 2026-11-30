@@ -47,6 +47,9 @@ pub struct Module {
     /// Entry file of the module's browser code (`<name>.js` under `ui/<name>/`), if it has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<String>,
+    /// The module's own version (`module.version` in its declaration), if it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// An operation exported by a module's WebAssembly component.
@@ -416,6 +419,8 @@ pub struct Model {
     pub not_loaded: Vec<NotLoaded>,
     /// Modules loaded although their package is not trusted (development instances only).
     pub untrusted: Vec<String>,
+    /// Modules loaded from the image's bundle (byte for byte), not from an installed package.
+    pub bundled: Vec<String>,
     /// The checked code of the modules loaded from a trusted package or from the image's bundle:
     /// what the code and browser files must be when they are read for use (a file changed after
     /// the check is refused). Modules without an entry were loaded unchecked.
@@ -515,7 +520,7 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), not_loaded: vec![], untrusted: vec![], code: BTreeMap::new(), checking: false };
+        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false };
         crate::checker::check(&m)?;
         let mut relevant: HashSet<String> = HashSet::new();
         for p in m.profiles() {

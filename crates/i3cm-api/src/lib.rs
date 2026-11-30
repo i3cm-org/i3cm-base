@@ -647,11 +647,12 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 "loaded": true,
                 // development instances load modules whose package is not trusted, marked so
                 "trusted": !m.store.model.untrusted.contains(&x.name),
-                // an installed package: its version and checksum; a module that came with the
-                // image (or its modules directory) carries the image's version
-                "version": installed.get(&x.name).map(|v| v.0.clone()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+                // an installed package: its version and checksum; otherwise the version the module
+                // declares (null if it names none); the kernel's own modules carry the kernel's
+                "version": installed.get(&x.name).map(|v| v.0.clone()).or_else(|| x.version.clone()).or_else(|| (x.name == "base").then(|| env!("CARGO_PKG_VERSION").to_string())),
                 "sha256": installed.get(&x.name).map(|v| v.1.clone()),
-                "bundled": !installed.contains_key(&x.name),
+                // loaded from the image's bundle byte for byte (not from an installed package)
+                "bundled": m.store.model.bundled.contains(&x.name),
             })
         })
         .collect();
@@ -756,6 +757,13 @@ const REFS_PER_END: i64 = 100;
 
 async fn objects_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<BatchBody>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
+    if b.references && b.ids.len() > i3cm_store::read::MAX_BATCH_READ_REFS {
+        return Err(BaseError::invalid("objects.too_many", "too many objects in one batch read")
+            .with("limit", i3cm_store::read::MAX_BATCH_READ_REFS.to_string())
+            .with("count", b.ids.len().to_string())
+            .hint("with references, split the ids into batches of at most 50")
+            .into());
+    }
     let (objects, missing) = s.get_objects(&r.ctx, &b.ids, &r.lang).await?;
     if !b.references {
         return Ok(Json(json!({ "objects": objects, "missing": missing })));

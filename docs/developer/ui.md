@@ -78,6 +78,10 @@ A module may bring its own web components and further code for the browser:
   `update()` call per change.
 * **After a write** a component dispatches `i3cm-changed` (`this.changed()`); the frame shows the
   selected node again.
+* **Opening an object:** `open(id)` from `@i3cm/ui` shows an object in the `_id` view (a calendar
+  entry, a row of a page). Its address `#a=_id&n=o:<id>` (`objectHref(id)`, for links) is stable:
+  it keeps working across kernel versions. Anything that is not an object id is refused
+  (`TypeError`).
 * **Same API, same rights:** module code talks to the server only through `api`; the server checks
   every order: logic in the client never has the last word.
 * **Content Security Policy:** the page runs under `script-src 'self'` plus the hash of its import map
@@ -581,7 +585,8 @@ not fetch; its tests are in `ui/test/action-result.test.mjs`.
 
 Besides templates for nodes, a module file may hold **one page template**
 `<template data-page="<ns>" data-title="…">`. The frame shows a button with the title in the
-header and, when it is pressed (address `#p=<ns>`), the page instead of tree and detail pane.
+header (with `data-title-key="<key>"` the title is that text of the module's `.ftl` files in the
+user's language, `data-title` the fallback; `toolPageTitle` in `@i3cm/ui`) and, when it is pressed (address `#p=<ns>`), the page instead of tree and detail pane.
 The page is built from components (see the recommendation above on code in snippets); the frame hands every element that has an `api`
 property its authenticated `fetch`, so all data still comes from the public API. A page is
 offered when its module has at least one aspect in the tenant (inactive modules have none).

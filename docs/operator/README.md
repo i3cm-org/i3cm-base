@@ -103,6 +103,12 @@ Checks that became stricter (a module that passed before may be refused on insta
   groups, group memberships or accounts in the room (reading stays). A profile that relied on it
   names those types explicitly.
 - **0.11.1:** the `note` of `POST /v1/operator/modules/install` follows `Accept-Language`.
+- **0.11.1:** the first start runs the `activate` hooks of every active module that declares them,
+  once per tenant (versions per tenant are recorded from then on); later a new module version runs
+  its `upgrade` hooks at the start that brings it. A failing hook leaves that module's sync of the
+  tenant undone (logged, retried at the next start). A module that derives a type from a room,
+  group, membership or account type no longer loads (`type.structural_subtype`).
+- **0.11.1:** the module sync runs after the module code is loaded (it needs it for lifecycle hooks).
 
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in

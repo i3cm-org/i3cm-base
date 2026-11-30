@@ -333,7 +333,12 @@ async fn main() -> Result<()> {
             if let Some((url, mode, public_url)) = wopi {
                 spawn_discovery(url, mode, public_url);
             }
-            // bring tenants to the installed module versions (new profiles, rights, carriers)
+            let rt = match &cli.modules_dir {
+                Some(d) => Some(runtime(&store, d)?),
+                None => None,
+            };
+            // bring tenants to the installed module versions (new profiles, rights, carriers;
+            // lifecycle hooks of module code, so after the runtime is loaded)
             match store.sync_modules_all().await {
                 Ok(all) => {
                     for s in all {
@@ -348,10 +353,6 @@ async fn main() -> Result<()> {
                 // a failed sync must not keep the instance down; the next start tries again
                 Err(e) => tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed"),
             }
-            let rt = match &cli.modules_dir {
-                Some(d) => Some(runtime(&store, d)?),
-                None => None,
-            };
             if let Some(rt) = &rt {
                 let worker = format!("{}-{}", std::env::var("HOSTNAME").unwrap_or_else(|_| "server".into()), std::process::id());
                 spawn_scheduler(rt.clone(), worker, std::time::Duration::from_secs(20));

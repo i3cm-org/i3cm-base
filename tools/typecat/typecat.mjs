@@ -202,7 +202,7 @@ export function buildCatalog(typesDir, opts = {}) {
           if (!ts.isVariableStatement(st)) continue;
           for (const d of st.declarationList.declarations) {
             const v = d.initializer ? literalJson(d.initializer) : null;
-            if (d.name.getText() === "module") { mod.name = v.name; mod.requires = v.requires ?? []; mod.mandatory = !!v.mandatory; mod.developmentOnly = !!v.developmentOnly; }
+            if (d.name.getText() === "module") { mod.name = v.name; mod.requires = v.requires ?? []; mod.mandatory = !!v.mandatory; mod.developmentOnly = !!v.developmentOnly; if (v.version != null) { if (typeof v.version !== "string" || !/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(v.version)) throw new Error(`module.version must be a version like "1.2.0": ${JSON.stringify(v.version)}`); mod.version = v.version; } }
             if (d.name.getText() === "rooms") mod.rooms = v;
             if (d.name.getText() === "profiles") mod.profiles = v;
             if (d.name.getText() === "operations") mod.operations = v;
@@ -379,9 +379,10 @@ export function buildCatalog(typesDir, opts = {}) {
         const onType = ["create", "update", "delete", "content", "text"].includes(h.on) && h.type && !h.filter && !h.end;
         const onLink = ["link", "unlink"].includes(h.on) && h.type && h.end && !h.filter;
         const onFilter = ["enter", "leave"].includes(h.on) && h.filter && !h.type && h.phase === "after";
-        if (!(onType || onLink || onFilter) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
+        const onLife = ["activate", "upgrade"].includes(h.on) && !h.type && !h.filter && !h.end && !h.textType && h.phase === "after" && mod.carriers.length > 0;
+        if (!(onType || onLink || onFilter || onLife) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
           throw new CatError("typecat.bad_hook",
-            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or filter with on: enter|leave in phase after",
+            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier)",
             { module: mod.name, op: h.op });
       }
       for (const sc of mod.schedules) {

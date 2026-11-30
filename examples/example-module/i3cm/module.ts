@@ -1,9 +1,9 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
-export const module = { name: "example", requires: ["base"] };
+export const module = { name: "example", requires: ["base"], version: "1.0.0" };
 export const rooms: string[] = ["example"];
 export const profiles: ProfileDef[] = [
-  { name: "writer", rights: [ { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc", "example:Label"], room: "root" } ] },
+  { name: "writer", rights: [ { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc", "example:Label", "example:Template"], room: "root" } ] },
   { name: "roomReader", rights: [ { sign: "+", art: ["read"], types: ["example:Note"], room: "example" } ] },
 ];
 /** The module's own identity (`system`) and a carrier tenant administrators may let tenant
@@ -16,6 +16,8 @@ export const operations: OperationDef[] = [
   { name: "greet" },
   { name: "addNote" },
   { name: "stamp", impersonates: ["system"] },
+  { name: "stampLinked", impersonates: ["system"] },
+  { name: "setup" },
   { name: "stampDenied" },
   { name: "callGreet" },
   // a data source: reads only, whoever calls it (writes are refused with module.read_only)
@@ -64,6 +66,9 @@ export const filters: Record<string, FilterDef> = {
   stampMe: { type: "example:Note", where: "title = 'stamp me'" },
 };
 export const hooks: HookDef[] = [
+  // lifecycle: the templates the module needs, set up by purpose (idempotent), on activation and upgrade
+  { on: "activate", op: "setup" },
+  { on: "upgrade", op: "setup" },
   { type: "example:Note", on: "create", phase: "before", op: "checkNote" },
   { type: "example:Note", on: "update", phase: "after", op: "onUpdate" },
   { filter: "@done", on: "enter", op: "onEnter" },

@@ -32,6 +32,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS txn_seq_per_tenant ON txn (tenant_id, seq) WHE
 CREATE TABLE IF NOT EXISTS tenant_clock (tenant_id uuid PRIMARY KEY, seq bigint NOT NULL);
 CREATE TABLE IF NOT EXISTS object (tenant_id uuid NOT NULL, id uuid NOT NULL, created_by uuid, created_at timestamptz NOT NULL DEFAULT now(), created_txn bigint NOT NULL, PRIMARY KEY (tenant_id, id));
 ALTER TABLE object ADD COLUMN IF NOT EXISTS last_txn bigint;
+CREATE TABLE IF NOT EXISTS object_change (tenant_id uuid NOT NULL, object_id uuid NOT NULL, txn bigint NOT NULL, PRIMARY KEY (tenant_id, object_id, txn));
 CREATE TABLE IF NOT EXISTS lease (tenant_id uuid NOT NULL, id text NOT NULL, object_id uuid NOT NULL, mode text NOT NULL, holder uuid NOT NULL, expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, id, object_id));
 CREATE INDEX IF NOT EXISTS lease_object ON lease (tenant_id, object_id);
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS scope text NOT NULL DEFAULT 'all';
@@ -94,6 +95,8 @@ END $$;
 CREATE TABLE IF NOT EXISTS txn_audit (tenant_id uuid NOT NULL, txn bigint NOT NULL, seq int NOT NULL, depth int NOT NULL, module text, function text, identity uuid NOT NULL, action text NOT NULL, target text, PRIMARY KEY (tenant_id, txn, seq));
 CREATE TABLE IF NOT EXISTS module_install (name text PRIMARY KEY, version text NOT NULL, sha256 text NOT NULL, installed_at timestamptz NOT NULL DEFAULT now(), catalog jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS module_active (tenant_id uuid NOT NULL, name text NOT NULL, activated_at timestamptz NOT NULL DEFAULT now(), txn bigint, PRIMARY KEY (tenant_id, name));
+-- the module version a tenant last ran its lifecycle hooks for (`on: activate`, `on: upgrade`)
+CREATE TABLE IF NOT EXISTS module_version (tenant_id uuid NOT NULL, name text NOT NULL, version text, PRIMARY KEY (tenant_id, name));
 CREATE TABLE IF NOT EXISTS module_carrier (tenant_id uuid NOT NULL, module text NOT NULL, name text NOT NULL, account uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 CREATE TABLE IF NOT EXISTS schedule_run (tenant_id uuid NOT NULL, module text NOT NULL, op text NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, PRIMARY KEY (tenant_id, module, op, due));
 CREATE INDEX IF NOT EXISTS schedule_run_open ON schedule_run (due) WHERE done_at IS NULL;

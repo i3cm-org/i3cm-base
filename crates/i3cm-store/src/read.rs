@@ -89,6 +89,10 @@ type AttrsById = std::collections::HashMap<Uuid, Map<String, Value>>;
 
 /// Most objects one `POST /v1/objects/batch` reads.
 pub const MAX_BATCH_READ: usize = 200;
+/// Objects of one batch read that also asks for their references.
+pub const MAX_BATCH_READ_REFS: usize = 50;
+/// Pages of an end that `references_in` scans for ends the caller can read.
+const REFS_SCAN_PAGES: i64 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectView {
@@ -573,16 +577,35 @@ impl Store {
         names.sort();
         names.dedup();
         let (mut refs_out, mut truncated) = (BTreeMap::new(), vec![]);
+        // an end counts as cut only when more readable ends exist than returned; ends the caller
+        // cannot read are skipped (scanned page by page, at most REFS_SCAN_PAGES pages: an end
+        // still unscanned then is reported as cut, it may hold more)
         for n in names {
-            let Some(rows) = self.end_rows(c, ctx, id, &n, per_end + 1, 0).await? else { continue };
-            if rows.len() as i64 > per_end {
-                truncated.push(n.clone());
-            }
             let mut ids = vec![];
-            for (other, _) in rows.into_iter().take(per_end as usize) {
-                if self.readable(c, ctx, other).await? {
-                    ids.push(other);
+            let mut offset = 0i64;
+            let mut cut = false;
+            'pages: for page in 0..REFS_SCAN_PAGES {
+                let Some(rows) = self.end_rows(c, ctx, id, &n, per_end + 1, offset).await? else { break };
+                let full = rows.len() as i64 > per_end;
+                for (other, _) in rows.into_iter().take(per_end as usize) {
+                    if self.readable(c, ctx, other).await? {
+                        if ids.len() as i64 == per_end {
+                            cut = true;
+                            break 'pages;
+                        }
+                        ids.push(other);
+                    }
                 }
+                if !full {
+                    break;
+                }
+                offset += per_end;
+                if page + 1 == REFS_SCAN_PAGES {
+                    cut = true;
+                }
+            }
+            if cut {
+                truncated.push(n.clone());
             }
             if !ids.is_empty() {
                 refs_out.insert(n, ids);
@@ -647,25 +670,119 @@ impl Store {
     }
 
     /// Versions (transaction marks) that changed the object, with time and account.
+    /// Every order that changed the object (raised `_version`), oldest first, with time and
+    /// account and what changed (`kinds`: `created`, `state`, `attributes`, `type`, `content`,
+    /// `text`, `reference`). A change the caller may not see in any detail is listed as
+    /// `kinds: ["hidden"]`, without account, so the list and `_version` always agree.
     pub async fn versions(&self, ctx: &Ctx, id: Uuid) -> Result<Vec<Value>> {
+        use std::collections::{BTreeMap, BTreeSet};
         let c = self.client().await?;
         let v = self.view(&**c, ctx, id, None, "en").await?;
-        let mut unions = vec!["SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id=$2".to_string(),
-            "SELECT valid_from FROM object_type WHERE tenant_id=$1 AND object_id=$2".to_string(),
-            "SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2".to_string(),
-            "SELECT valid_from FROM text_part WHERE tenant_id=$1 AND object_id=$2".to_string()];
-        for p in &v.parts {
-            unions.push(format!("SELECT valid_from FROM {} WHERE tenant_id=$1 AND object_id=$2", type_table(self.model.require_type(&p.type_name)?)));
-        }
-        let sql = format!(
-            "SELECT t.id, t.at, t.account FROM txn t WHERE t.tenant_id=$1 AND t.id IN ({}) ORDER BY t.id",
-            unions.join(" UNION ")
-        );
-        Ok(c.query(&sql, &[&ctx.tenant, &id])
+        let path = ctx.rooms.path(v.room).unwrap_or_else(|_| vec![v.room]);
+        // every type the object ever carried (also detached ones), as far as the catalog knows it
+        let ever: BTreeMap<String, bool> = c
+            .query("SELECT DISTINCT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2", &[&ctx.tenant, &id])
             .await
             .map_err(db)?
             .iter()
-            .map(|r| serde_json::json!({"version": r.get::<_, i64>(0), "at": r.get::<_, chrono::DateTime<chrono::Utc>>(1), "account": r.get::<_, Option<Uuid>>(2)}))
+            .map(|r| (r.get::<_, String>(0), false))
+            .filter(|(t, _)| self.model.type_def(t).is_some())
+            .collect();
+        let tables = self.model.table_types(&ever.keys().cloned().collect());
+        let mut readable: BTreeSet<String> = BTreeSet::new();
+        let own = id == ctx.me();
+        for t in &tables {
+            if (own && self.model.is_a(t, "base:Carrier")) || self.may_obj(&**c, ctx, Art::Read, t, &path, id).await? {
+                readable.insert(t.clone());
+            }
+        }
+        let content_visible = tables.iter().any(|t| readable.contains(t) && self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false));
+        // (txn, kind, detail): detail names the type, the text type or the other end
+        let mut rows: Vec<(i64, &'static str, Option<String>)> = vec![];
+        let mut add = |kind: &'static str, rs: &[tokio_postgres::Row]| {
+            for r in rs {
+                let t: Option<i64> = r.get(0);
+                if let Some(t) = t {
+                    rows.push((t, kind, if r.len() > 1 { r.get::<_, Option<String>>(1) } else { None }));
+                }
+            }
+        };
+        let p: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&ctx.tenant, &id];
+        for (sql, kind) in [
+            ("SELECT created_txn FROM object WHERE tenant_id=$1 AND id=$2", "created"),
+            ("SELECT txn FROM object_change WHERE tenant_id=$1 AND object_id=$2", ""),
+            ("SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id=$2", "state"),
+            ("SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2 UNION SELECT valid_to FROM content WHERE tenant_id=$1 AND object_id=$2", "content"),
+        ] {
+            let rs = c.query(sql, &p).await.map_err(db)?;
+            add(kind, &rs);
+        }
+        for (sql, kind) in [
+            ("SELECT valid_from, type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 UNION SELECT valid_to, type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2", "type"),
+            ("SELECT valid_from, text_type FROM text_part WHERE tenant_id=$1 AND object_id=$2 UNION SELECT valid_to, text_type FROM text_part WHERE tenant_id=$1 AND object_id=$2", "text"),
+        ] {
+            let rs = c.query(sql, &p).await.map_err(db)?;
+            add(kind, &rs);
+        }
+        for t in &tables {
+            let sql = format!("SELECT valid_from, $3::text FROM {} WHERE tenant_id=$1 AND object_id=$2", type_table(self.model.require_type(t)?));
+            let rs = c.query(&sql, &[&ctx.tenant, &id, t]).await.map_err(db)?;
+            add("attributes", &rs);
+        }
+        for r in &self.model.catalog.references {
+            let sql = format!(
+                "SELECT valid_from, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text FROM {t} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) \
+                 UNION SELECT valid_to, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text FROM {t} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2)",
+                t = ref_table(r)
+            );
+            let rs = c.query(&sql, &p).await.map_err(db)?;
+            add("reference", &rs);
+        }
+        // what the caller may see of each change
+        let mut other_readable: BTreeMap<String, bool> = BTreeMap::new();
+        let mut by_txn: BTreeMap<i64, BTreeSet<&'static str>> = BTreeMap::new();
+        for (t, kind, detail) in rows {
+            let e = by_txn.entry(t).or_default();
+            let visible = match kind {
+                "created" | "state" => true,
+                "content" => content_visible,
+                "type" | "attributes" => detail.as_ref().map(|t| self.model.table_types(&[t.clone()].into_iter().collect()).iter().any(|x| readable.contains(x))).unwrap_or(false),
+                "text" => detail.as_ref().and_then(|tt| self.model.text_type(tt)).map(|d| readable.contains(&d.owner)).unwrap_or(false),
+                "reference" => match detail.as_ref().and_then(|o| o.parse::<Uuid>().ok()) {
+                    Some(o) => match other_readable.get(&o.to_string()) {
+                        Some(b) => *b,
+                        None => {
+                            let b = self.readable_on(&**c, ctx, o).await?;
+                            other_readable.insert(o.to_string(), b);
+                            b
+                        }
+                    },
+                    None => false,
+                },
+                _ => false,
+            };
+            if visible && !kind.is_empty() {
+                e.insert(kind);
+            }
+        }
+        let ids: Vec<i64> = by_txn.keys().copied().collect();
+        let meta: BTreeMap<i64, (chrono::DateTime<chrono::Utc>, Option<Uuid>)> = c
+            .query("SELECT id, at, account FROM txn WHERE tenant_id=$1 AND id = ANY($2)", &[&ctx.tenant, &ids])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get::<_, i64>(0), (r.get(1), r.get(2))))
+            .collect();
+        Ok(by_txn
+            .into_iter()
+            .filter_map(|(t, kinds)| {
+                let (at, account) = meta.get(&t)?;
+                Some(if kinds.is_empty() {
+                    serde_json::json!({"version": t, "at": at, "kinds": ["hidden"]})
+                } else {
+                    serde_json::json!({"version": t, "at": at, "account": account, "kinds": kinds})
+                })
+            })
             .collect())
     }
 
@@ -736,18 +853,36 @@ impl Store {
                 let Some(ad) = def.attributes.iter().find(|x| &x.name == a) else {
                     return Err(BaseError::invalid("attribute.unknown", "the type itself does not define this attribute").with("attribute", a.clone()));
                 };
-                // numbers stay numbers, everything else is a quoted literal
-                let numeric = matches!(ad.vt, i3cm_core::catalog::ValueType::Int | i3cm_core::catalog::ValueType::Decimal { .. });
-                let lit = |v: &str| -> String { if numeric && v.parse::<f64>().is_ok() { v.to_string() } else { format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'")) } };
+                // the literal follows the attribute's value type: a number only as digits (no NaN,
+                // inf or exponent, which the filter would read as names), a boolean bare, everything
+                // else quoted
+                let lit = |v: &str| -> Result<String> {
+                    self.filter_param(t, a, v)?;
+                    let bad = |d: &str| BaseError::invalid("value.invalid", d.to_string()).with("attribute", a.clone()).with("value", v.to_string());
+                    let digits = |x: &str, frac: bool| {
+                        let x = x.strip_prefix('-').unwrap_or(x);
+                        let (i, f) = match x.split_once('.') { Some((i, f)) if frac => (i, Some(f)), Some(_) => return false, None => (x, None) };
+                        !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()) && f.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+                    };
+                    match ad.vt {
+                        i3cm_core::catalog::ValueType::Int if digits(v, false) => Ok(v.to_string()),
+                        i3cm_core::catalog::ValueType::Int => Err(bad("integer expected")),
+                        i3cm_core::catalog::ValueType::Decimal { .. } if digits(v, true) => Ok(v.to_string()),
+                        i3cm_core::catalog::ValueType::Decimal { .. } => Err(bad("decimal number expected")),
+                        i3cm_core::catalog::ValueType::Boolean if v == "true" || v == "false" => Ok(v.to_string()),
+                        i3cm_core::catalog::ValueType::Boolean => Err(bad("true or false expected")),
+                        _ => Ok(format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'"))),
+                    }
+                };
                 let mut parts = vec![format!("({w})")];
                 if let Some(eq) = &q.eq {
-                    parts.push(format!("{a} = {}", lit(eq)));
+                    parts.push(format!("{a} = {}", lit(eq)?));
                 }
                 if let Some(f) = &q.from {
-                    parts.push(format!("{a} >= {}", lit(f)));
+                    parts.push(format!("{a} >= {}", lit(f)?));
                 }
                 if let Some(to) = &q.to {
-                    parts.push(format!("{a} <= {}", lit(to)));
+                    parts.push(format!("{a} <= {}", lit(to)?));
                 }
                 combined = parts.join(" and ");
             }

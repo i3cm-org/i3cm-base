@@ -355,9 +355,13 @@ impl Session {
         };
         let (written, new_objects, unlinked) = written;
         // what the order wrote, as the caller may see it (also in a dry run)
-        let report = match &res {
-            Ok(()) => Some(crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked).await?),
-            Err(_) => None,
+        let (res, report) = match res {
+            Ok(()) => match crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked).await {
+                Ok(w) => (Ok(()), Some(w)),
+                // a failed report ends the order like any other error: rolled back, uploads discarded
+                Err(e) => (Err(e), None),
+            },
+            Err(e) => (Err(e), None),
         };
         match res {
             Ok(()) if commit => {

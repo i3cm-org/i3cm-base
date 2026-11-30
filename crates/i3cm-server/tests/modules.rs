@@ -265,6 +265,91 @@ fn operations_write_call_and_impersonate_in_one_order() {
     });
 }
 
+/// Lifecycle hooks: activation runs `on: "activate"` as the module's carrier in the same order; a
+/// new version brought in by the sync runs `on: "upgrade"` with old and new version. The example
+/// sets templates up by purpose: a changed one stays, a missing one comes back, none twice. A failing
+/// hook refuses the sync of the module as a whole.
+#[test]
+fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let by = |purpose: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.get(&format!("/v1/types/example:Template/objects?attr=purpose&eq={purpose}")).await;
+                assert_eq!(code, 200, "{v}");
+                v.as_array().cloned().unwrap_or_default()
+            }
+        };
+        let title = |id: Value| {
+            let e = &e;
+            async move {
+                let (_, v) = e.get(&format!("/v1/objects/{}", id.as_str().unwrap())).await;
+                v["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Template").map(|p| p["attributes"]["title"].clone()).unwrap_or(v)
+            }
+        };
+        let c = e.store.client().await.unwrap();
+        let welcome = by("welcome").await;
+        assert_eq!((welcome.len(), by("guide").await.len()), (1, 1), "set up on activation");
+        let log = by("setup-log").await;
+        assert_eq!(title(log[0]["id"].clone()).await, json!("activate - -> 1.0.0"));
+        // in the order of the activation, as the module's carrier
+        let row = c.query_one("SELECT o.created_txn, o.created_by, m.txn FROM object o JOIN module_active m ON m.tenant_id=o.tenant_id AND m.name='example' WHERE o.tenant_id=$1 AND o.id=$2", &[&e.tenant, &uuid::Uuid::parse_str(welcome[0]["id"].as_str().unwrap()).unwrap()]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), row.get::<_, Option<i64>>(2).unwrap(), "same order as the activation");
+        let sys = e.store.account_by_login(e.tenant, "example:system").await.unwrap();
+        assert_eq!(row.get::<_, Option<uuid::Uuid>>(1), Some(sys), "written by the module's carrier");
+        // a user changes the welcome template and deletes the guide
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": welcome[0]["id"], "types": {"example:Template": {"title": "Our welcome"}}}, {"op": "delete", "id": by("guide").await[0]["id"]}]})).await;
+        assert_eq!(code, 200, "{v}");
+        // a new version reaches the tenant: upgrade from the recorded one
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.changes.iter().any(|x| x == "example: version 1.0.0 after 0.9.0"), "{:?}", s.changes);
+        assert_eq!(title(welcome[0]["id"].clone()).await, json!("Our welcome"), "a changed template stays");
+        assert_eq!(by("guide").await.len(), 1, "a missing one comes back");
+        assert_eq!(title(log[0]["id"].clone()).await, json!("upgrade 0.9.0 -> 1.0.0"), "old and new version");
+        // the same version again: nothing runs
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(!s.changes.iter().any(|x| x.starts_with("example: version")), "{:?}", s.changes);
+        // activate again (no version recorded): nothing twice
+        c.execute("DELETE FROM module_version WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        e.store.sync_modules(e.tenant).await.unwrap();
+        assert_eq!((by("welcome").await.len(), by("guide").await.len(), by("setup-log").await.len()), (1, 1, 1), "idempotent");
+        // a failing hook refuses the sync of the module: nothing of it stays
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Template": {"title": "stop", "purpose": "refuse"}}}, {"op": "delete", "id": by("guide").await[0]["id"]}]})).await;
+        assert_eq!(code, 200, "{v}");
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let err = e.store.sync_modules(e.tenant).await.unwrap_err();
+        assert_eq!(err.error_id, "example.setup_refused", "{err:?}");
+        let v: Option<String> = c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap().get(0);
+        assert_eq!(v.as_deref(), Some("0.9.0"), "the version stays unrecorded");
+        assert!(by("guide").await.is_empty(), "nothing of the failed run stays");
+    });
+}
+
+/// `_written` of an operation names only what the caller may read: objects and links the module
+/// wrote as its carrier count in `hidden` for a caller who cannot read them.
+#[test]
+fn written_hides_what_the_carrier_wrote_for_the_caller() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, tok) = person(&e, "caller", &[]).await;
+        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/stampLinked", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        let w = &v["_written"];
+        assert_eq!(w["created"], json!([]), "{v}");
+        assert_eq!(w["linked"], json!([]), "a link between unreadable notes is not named: {v}");
+        assert_eq!(w["hidden"], json!(3), "two notes and one link: {v}");
+        // the admin reads the notes: the same kind of call names them
+        let (code, v) = e.op("stampLinked", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["_written"]["linked"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(v["_written"]["hidden"], json!(0), "{v}");
+    });
+}
+
 #[test]
 fn hooks_errors_and_timeouts_abort_the_whole_order() {
     rt().block_on(async {
@@ -773,6 +858,7 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
         assert_eq!(profiles, vec!["example:roomReader".to_string(), "example:writer".to_string()]);
         let sys = store.module_carrier(init.tenant, "example", "example:system").await.expect("carrier of the mandatory module");
         assert!(store.module_active(init.tenant, "example").await.unwrap());
+        assert!(init.warnings.iter().any(|w| w == "example: activate hooks wait for a server with module code"), "{:?}", init.warnings);
         assert!(!store.module_active(init.tenant, "fibu").await.unwrap(), "an optional module is not active in a new tenant");
         // an operation that impersonates the carrier runs without any activation
         let rt = i3cm_server::runtime(&store, dir).unwrap();
@@ -782,7 +868,10 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
         let v: Value = r.json().await.unwrap();
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["as"].as_str().unwrap(), sys.to_string());
-        // nothing to do right after the creation
+        // the tenant was created without module code: its lifecycle hooks run at the first sync
+        // with it, then there is nothing to do
+        let s = store.sync_modules(init.tenant).await.unwrap();
+        assert_eq!(s.changes, vec!["example: version 1.0.0 recorded".to_string()], "{s:?}");
         let s = store.sync_modules(init.tenant).await.unwrap();
         assert!(s.changes.is_empty() && s.warnings.is_empty(), "{s:?}");
 
@@ -4116,6 +4205,22 @@ fn a_schedule_runs_on_demand_in_development_tenants_only() {
         assert_eq!(account.to_string(), carrier, "it runs as the module's carrier");
         assert_eq!(tool, format!("schedule run by {}", dev.admin_account), "the audit names who asked");
         assert!(v["result"]["id"].is_string(), "the operation ran and wrote its note: {v}");
+        let row = c.query_one("SELECT identity, target FROM txn_audit WHERE tenant_id=$1 AND action='schedule_run' ORDER BY txn DESC LIMIT 1", &[&dev.tenant]).await.unwrap();
+        assert_eq!((row.get::<_, uuid::Uuid>(0), row.get::<_, Option<String>>(1)), (dev.admin_account, Some(carrier.clone())), "the caller as an account in the audit trail");
+        assert!(v["result"].get("_written").is_none(), "the module's answer, without the kernel's report: {v}");
+        // a run of the same schedule in progress (its generator row held): refused, not run twice
+        e.store.reconcile_module_generators(dev.tenant).await.unwrap();
+        let mut hold = e.store.client().await.unwrap();
+        let tx = hold.transaction().await.unwrap();
+        tx.query_one("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module='example' AND name='schedule:tick' FOR UPDATE", &[&dev.tenant]).await.unwrap();
+        let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), dev.token.clone()).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.schedule_running")), "{v}");
+        tx.rollback().await.unwrap();
+        // a deactivated carrier does not run
+        c.execute("UPDATE t_base_account SET deactivated=true WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&dev.tenant, &account]).await.unwrap();
+        let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), dev.token.clone()).await;
+        assert!(code != 200 && matches!(v["error_id"].as_str(), Some("auth.account_inactive" | "generator.identity_inactive")), "{code} {v}");
+        c.execute("UPDATE t_base_account SET deactivated=false WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&dev.tenant, &account]).await.unwrap();
         // an account that does not administer the tenant may not (the carrier itself here)
         let tok = e.store.create_token_unchecked(dev.tenant, account, Some(1)).await.unwrap().token;
         let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), tok).await;
@@ -4146,5 +4251,8 @@ fn an_activation_dry_run_keeps_nothing_and_the_module_list_names_versions() {
         let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
         assert_eq!(ex["active"], json!(true), "{ex}");
         assert!(ex.get("version").is_some() && ex.get("sha256").is_some() && ex.get("bundled").is_some(), "{ex}");
+        // not installed as a package here: the version the module declares, not the kernel's;
+        // loaded from a modules directory, not from the image's bundle
+        assert_eq!((ex["version"].as_str(), ex["bundled"].as_bool()), (Some("1.0.0"), Some(false)), "{ex}");
     });
 }

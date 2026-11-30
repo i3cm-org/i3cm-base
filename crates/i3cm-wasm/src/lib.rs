@@ -297,10 +297,6 @@ impl Runtime {
         &self.workers
     }
 
-    fn shared(&self, session: Session) -> Arc<Shared> {
-        shared_with(&self.inner, &self.store, session)
-    }
-
     fn declared(&self, module: &str, op: &str) -> bool {
         self.inner.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op))
     }
@@ -320,90 +316,37 @@ impl Runtime {
         }
         let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: tool.map(Into::into) };
         let session = self.store.begin(ctx, &audit).await?;
-        let mut v = self.run_in(session, ctx, module, op, params).await?;
+        let (mut v, written) = self.run_in_reporting(session, ctx, module, op, params).await?;
         // over REST the answer also says what the operation wrote (the kernel's account, not the
         // module's); an object answer gets `_written`, other answers stay as they are
-        if tool != Some("api")
-            && let Value::Object(o) = &mut v
-        {
-            o.remove("_written");
+        if let Value::Object(o) = &mut v {
+            match (tool, written) {
+                (Some("api"), Some(w)) => {
+                    o.insert("_written".into(), serde_json::to_value(w).unwrap_or_default());
+                }
+                // the key is the kernel's: a module's own `_written` never reaches a caller
+                _ => {
+                    o.remove("_written");
+                }
+            }
         }
         Ok(v)
     }
 
     /// Run an operation inside an already open session (scheduler: the claim is part of it).
+    /// The answer is the module's own; what the order wrote stays out of it.
     pub(crate) async fn run_in(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<Value> {
-        let order = self.shared(session);
-        let res = run_frame(self.inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string()).await;
-        // a kernel error keeps its kind (status): it is not passed through the module's error text
-        let mut kernel: Option<BaseError> = None;
-        match &res {
-            Ok(Ok(_)) => {
-                if let Some(e) = order.failure() {
-                    kernel = Some(e);
-                } else {
-                    let mut c = ctx.clone();
-                    let end = async {
-                        settle(&self.inner, &order, &mut c).await?;
-                        run_commit_hooks(&self.inner, &order, &mut c).await
-                    };
-                    // the first failed order or call of the module comes first: a later error
-                    // may only be its consequence (an aborted transaction)
-                    if let Err(e) = end.await {
-                        kernel = Some(order.failure().unwrap_or(e));
-                    } else if let Some(e) = order.failure() {
-                        kernel = Some(e);
-                    }
-                }
-            }
-            // the module passed on the error of a failed order or call: the kernel's own error
-            // keeps its status
-            Ok(Err(e)) => {
-                if let Some(f) = order.failure() {
-                    if module_error(e).error_id == f.error_id {
-                        kernel = Some(f);
-                    }
-                }
-            }
-            Err(_) => {}
-        }
-        let session = order.session.lock().await.take();
-        let Some(session) = session else { return Err(BaseError::internal("order lost its session")) };
-        if let Some(e) = kernel {
-            session.discard_staged(&self.store);
-            session.abort().await;
-            return Err(e.with("module", module).with("op", op));
-        }
-        match res {
-            Ok(Ok(out)) => {
-                let mut c = ctx.clone();
-                let v: Value = serde_json::from_str(&out).unwrap_or(Value::String(out));
-                // the answer is recorded with the data: a repeat after a crash finds it
-                let mut session = session;
-                session.set_answer(v.clone());
-                let done = session.finish(&self.store, &mut c, true).await?;
-                // what the operation wrote (removed again by `run_op` for callers other than REST)
-                let mut v = v;
-                if let (Value::Object(o), Some(w)) = (&mut v, done.written) {
-                    o.insert("_written".into(), serde_json::to_value(w).unwrap_or_default());
-                }
-                Ok(v)
-            }
-            Ok(Err(e)) => {
-                session.discard_staged(&self.store);
-                session.abort().await;
-                Err(module_error(&e).with("module", module).with("op", op))
-            }
-            Err(trap) => {
-                session.discard_staged(&self.store);
-                session.abort().await;
-                let timeout = is_timeout(&trap);
-                Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "module code failed, order aborted")
-                    .with("module", module)
-                    .with("op", op)
-                    .with("detail", format!("{trap:#}")))
-            }
-        }
+        Ok(self.run_in_reporting(session, ctx, module, op, params).await?.0)
+    }
+
+    /// Run an operation inside an already open session; also returns what the order wrote.
+    async fn run_in_reporting(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Value, Option<i3cm_store::order::Written>)> {
+        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params).await?;
+        let mut c = ctx.clone();
+        // the answer is recorded with the data: a repeat after a crash finds it
+        session.set_answer(v.clone());
+        let done = session.finish(&self.store, &mut c, true).await?;
+        Ok((v, done.written))
     }
 
     /// A generic order with hooks: before hooks may reject, after hooks run in the same order.
@@ -419,6 +362,72 @@ impl Runtime {
             return Err(BaseError::invalid("order.empty", "order without operations"));
         }
         execute_session(&self.inner, &self.store, session, ctx, order).await
+    }
+}
+
+/// Run an operation inside an open session and hand the session back, still open (the caller
+/// commits or aborts it); on an error the session is aborted.
+async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Session, Value)> {
+    let order = shared_with(inner, store, session);
+    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string()).await;
+    // a kernel error keeps its kind (status): it is not passed through the module's error text
+    let mut kernel: Option<BaseError> = None;
+    match &res {
+        Ok(Ok(_)) => {
+            if let Some(e) = order.failure() {
+                kernel = Some(e);
+            } else {
+                let mut c = ctx.clone();
+                let end = async {
+                    settle(inner, &order, &mut c).await?;
+                    run_commit_hooks(inner, &order, &mut c).await
+                };
+                // the first failed order or call of the module comes first: a later error
+                // may only be its consequence (an aborted transaction)
+                if let Err(e) = end.await {
+                    kernel = Some(order.failure().unwrap_or(e));
+                } else if let Some(e) = order.failure() {
+                    kernel = Some(e);
+                }
+            }
+        }
+        // the module passed on the error of a failed order or call: the kernel's own error
+        // keeps its status
+        Ok(Err(e)) => {
+            if let Some(f) = order.failure() {
+                if module_error(e).error_id == f.error_id {
+                    kernel = Some(f);
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    let session = order.session.lock().await.take();
+    let Some(session) = session else { return Err(BaseError::internal("order lost its session")) };
+    if let Some(e) = kernel {
+        session.discard_staged(store);
+        session.abort().await;
+        return Err(e.with("module", module).with("op", op));
+    }
+    match res {
+        Ok(Ok(out)) => {
+            let v: Value = serde_json::from_str(&out).unwrap_or(Value::String(out));
+            Ok((session, v))
+        }
+        Ok(Err(e)) => {
+            session.discard_staged(store);
+            session.abort().await;
+            Err(module_error(&e).with("module", module).with("op", op))
+        }
+        Err(trap) => {
+            session.discard_staged(store);
+            session.abort().await;
+            let timeout = is_timeout(&trap);
+            Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "module code failed, order aborted")
+                .with("module", module)
+                .with("op", op)
+                .with("detail", format!("{trap:#}")))
+        }
     }
 }
 
@@ -494,6 +503,43 @@ struct HookRunner {
 impl i3cm_store::OrderRunner for HookRunner {
     fn run<'a>(&'a self, store: &'a Store, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>> {
         Box::pin(execute_with(&self.inner, store, ctx, order))
+    }
+
+    fn lifecycle<'a>(&'a self, store: &'a Store, session: Session, tenant: Uuid, module: &'a str, on: &'a str, params: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Session>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(m) = self.inner.model.catalog.modules.iter().find(|m| m.name == module) else { return Ok(session) };
+            let hooks: Vec<&HookDef> = m.hooks.iter().filter(|h| h.on == on).collect();
+            if hooks.is_empty() {
+                return Ok(session);
+            }
+            if self.inner.changed.contains(module) || !self.inner.pres.contains_key(module) {
+                session.abort().await;
+                return Err(code_changed(module));
+            }
+            // as the module's carrier (the first one), on the order's own connection: the carrier
+            // an activation creates is visible there before the commit
+            let Some(carrier) = m.carriers.first() else {
+                session.abort().await;
+                return Err(BaseError::invalid("module.no_carrier", "a lifecycle hook runs as a carrier of its module, and the module has none").with("module", module));
+            };
+            let ctx = async {
+                let account = store.module_carrier_on(session.client(), tenant, module, &carrier.name).await?;
+                store.ctx_on(session.client(), tenant, account).await
+            }
+            .await;
+            let ctx = match ctx {
+                Ok(c) => c,
+                Err(e) => {
+                    session.abort().await;
+                    return Err(e);
+                }
+            };
+            let mut session = session;
+            for h in hooks {
+                session = run_open(&self.inner, store, session, &ctx, module, &h.op, &params).await?.0;
+            }
+            Ok(session)
+        })
     }
 }
 

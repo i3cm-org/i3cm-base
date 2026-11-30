@@ -55,6 +55,48 @@ impl Guest for Example {
                 let second = if args["second"].is_array() { parse(conn.order(&args["second"].to_string())?)? } else { Value::Null };
                 Ok(json!({ "first": first, "second": second }).to_string())
             }
+            // as the carrier: two notes, the second linked below the first (the caller may read neither)
+            "stampLinked" => {
+                let sys = conn.impersonate("system")?;
+                let ops = json!([
+                    { "op": "create", "ref": "a", "types": { "example:Note": { "title": "linked parent", "author": sys.me() } } },
+                    { "op": "create", "ref": "b", "types": { "example:Note": { "title": "linked child", "author": sys.me() } } },
+                    { "op": "link", "reference": "example:Note.parent", "from": "b", "to": "a" }
+                ]);
+                sys.order(&ops.to_string())?;
+                Ok("{}".into())
+            }
+            // lifecycle hook (activate, upgrade): the templates the module needs, found by
+            // purpose; one that exists is left as it is (a user may have changed it), a missing
+            // one comes back. The last run is noted with its versions (purpose `setup-log`). A
+            // template with purpose `refuse` makes it fail (tests: a failing hook refuses the
+            // activation or sync as a whole).
+            "setup" => {
+                let on = args["on"].as_str().unwrap_or_default();
+                if on != "activate" && on != "upgrade" {
+                    return Err(json!({ "error_id": "example.hook_only", "description": "setup runs as a lifecycle hook", "params": {} }).to_string());
+                }
+                let find = |purpose: &str| -> Result<Vec<Value>, String> {
+                    let raw = conn.query("example:Template", &json!({ "purpose": purpose }).to_string())?;
+                    Ok(serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())?.as_array().cloned().unwrap_or_default())
+                };
+                if !find("refuse")?.is_empty() {
+                    return Err(json!({ "error_id": "example.setup_refused", "description": "a template asks setup to refuse", "params": {} }).to_string());
+                }
+                let mut ops = vec![];
+                for (purpose, title) in [("welcome", "Welcome"), ("guide", "How to use the example")] {
+                    if find(purpose)?.is_empty() {
+                        ops.push(json!({ "op": "create", "ref": purpose, "types": { "example:Template": { "purpose": purpose, "title": title } } }));
+                    }
+                }
+                let log = format!("{on} {} -> {}", args["from"].as_str().unwrap_or("-"), args["to"].as_str().or(args["version"].as_str()).unwrap_or("-"));
+                match find("setup-log")?.first().and_then(|n| n["id"].as_str().map(str::to_string)) {
+                    Some(id) => ops.push(json!({ "op": "update", "id": id, "types": { "example:Template": { "title": log } } })),
+                    None => ops.push(json!({ "op": "create", "ref": "log", "types": { "example:Template": { "purpose": "setup-log", "title": log } } })),
+                }
+                conn.order(&Value::Array(ops).to_string())?;
+                Ok("{}".into())
+            }
             "stampDenied" => {
                 let sys = conn.impersonate("example:system")?;
                 Ok(json!({ "as": sys.me() }).to_string())

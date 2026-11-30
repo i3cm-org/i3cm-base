@@ -172,6 +172,8 @@ pub struct ObjectView {
     pub parts: Vec<Part>,
     pub content: Option<Value>,
     pub texts: Vec<String>,
+    #[serde(rename = "_version", default)]
+    pub version: i64,
 }
 
 impl ObjectView {
@@ -201,7 +203,12 @@ pub struct Summary {
 pub struct Version {
     pub version: i64,
     pub at: String,
+    #[serde(default)]
     pub account: Option<Uuid>,
+    /// What changed: `created`, `state`, `attributes`, `type`, `content`, `text`, `reference`,
+    /// or `hidden` for a change the caller may not see in detail.
+    #[serde(default)]
+    pub kinds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

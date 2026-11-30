@@ -17,7 +17,7 @@ import "./components/object-form.js";
 import "./components/action-result.js";
 import { answerOf } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
-import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
+import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
 
 const PAGE = 50;
@@ -458,8 +458,10 @@ function moduleSummary(aspect, type, detail) {
 function pageTemplates() { return [...$("#module-templates").querySelectorAll("template[data-page]")]; }
 function pageButtons() {
   $("#pages").replaceChildren(...pageTemplates().map((t) =>
-    el("fluent-button", { appearance: "transparent", onclick: () => showPage(t.dataset.page) }, t.dataset.title || t.dataset.page)));
+    el("fluent-button", { appearance: "transparent", onclick: () => showPage(t.dataset.page) }, pageTitle(t))));
 }
+/** The title of a tool page, from the module's texts when the template names a key. */
+function pageTitle(t) { return toolPageTitle(t, textsOf(t.dataset.page)); }
 /** Show a tool page; every element of it with an `api` property gets the authenticated fetch. */
 function showPage(ns) {
   const t = pageTemplates().find((x) => x.dataset.page === ns);

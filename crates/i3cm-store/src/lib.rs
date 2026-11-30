@@ -41,6 +41,14 @@ pub use order::{Op, Order, OrderResult};
 /// hooks as `POST /v1/orders`.
 pub trait OrderRunner: Send + Sync {
     fn run<'a>(&'a self, store: &'a Store, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>>;
+
+    /// Run the lifecycle hooks (`on: "activate"` or `"upgrade"`) of a module inside the open order
+    /// of its activation or sync, as the module's carrier. The session comes back still open; on
+    /// an error it is aborted and the activation or sync fails as a whole.
+    fn lifecycle<'a>(&'a self, store: &'a Store, session: session::Session, tenant: uuid::Uuid, module: &'a str, on: &'a str, params: serde_json::Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<session::Session>> + Send + 'a>> {
+        let _ = (store, tenant, module, on, params);
+        Box::pin(async move { Ok(session) })
+    }
 }
 
 /// Seconds a request waits for a database connection before it fails.

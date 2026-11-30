@@ -306,6 +306,13 @@ fn ui_hashes(dir: &Path, name: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// Whether the module in `dir` is the image's bundle byte for byte (catalog part and files).
+pub fn from_bundle(dir: &Path, bundled: Option<&Path>, name: &str) -> bool {
+    let Some(b) = bundled else { return false };
+    let same_part = matches!((std::fs::read(dir.join(format!("{name}.json"))), std::fs::read(b.join(format!("{name}.json")))), (Ok(x), Ok(y)) if x == y);
+    same_part && matches!((module_hash(dir, name), module_hash(b, name)), (Ok(Some(x)), Ok(Some(y))) if x == y)
+}
+
 /// The trust check of module parts at start, as for workers. A module whose part is byte for
 /// byte the image's bundle (`bundled`), with the same files, is trusted through the image; any
 /// other module needs its kept package, signed by a key trusted now, being the package recorded

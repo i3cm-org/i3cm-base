@@ -35,13 +35,15 @@ impl EffRight {
         // write includes read for a granted right only: a block or minus names exactly what it stops
         // (a sealed object stays readable under `block write`)
         let art_ok = self.arts.contains(&art) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
-        let type_ok = self.types.iter().any(|t| t == type_name || (t == ANY && !(self.cond.is_some() && art != Art::Read && STRUCTURAL.contains(&type_name))));
+        let type_ok = self.types.iter().any(|t| t == type_name || (t == ANY && !(self.sign == Sign::Plus && self.cond.is_some() && art != Art::Read && STRUCTURAL.contains(&type_name))));
         art_ok && type_ok
     }
 }
 
-/// Types that shape rights and rooms. A conditional right on `*` (a `_room` path) reads them but
-/// never changes, creates or deletes them: that needs a right naming the type. Otherwise whoever
+/// Types that shape rights and rooms. A conditional plus right on `*` (a `_room` path) reads them
+/// but never changes, creates or deletes them: that needs a right naming the type. Blocks and
+/// minus rights on `*` still stop them. Modules cannot derive from these types (checker), so the
+/// list is complete. Otherwise whoever
 /// may change "whatever lies in the room" could relink a subroom or a membership and reach
 /// objects the condition was not meant to give.
 pub const STRUCTURAL: &[&str] = &[
@@ -207,6 +209,18 @@ mod tests {
         s.carriers.push(f.b);
         s.rights.insert(f.b, vec![r(Sign::Plus, &[Art::Write], &["*"], f.sub)]);
         assert!(s.may(Art::Write, "x:T", &path));
+    }
+
+    #[test]
+    fn a_conditional_block_on_any_still_stops_structural_types() {
+        let mut b = r(Sign::Block, &[Art::Write], &["*"], Uuid::nil());
+        b.cond = Some("_room.roomProject.members = %me".into());
+        assert!(b.covers(Art::Write, "base:Room"), "a block on * stops rooms too");
+        let mut p = r(Sign::Plus, &[Art::Write], &["*"], Uuid::nil());
+        p.cond = b.cond.clone();
+        assert!(!p.covers(Art::Write, "base:Room"), "a conditional plus on * never writes rooms");
+        assert!(p.covers(Art::Read, "base:Room"), "but reads them");
+        assert!(p.covers(Art::Write, "x:Doc"));
     }
 
     #[test]

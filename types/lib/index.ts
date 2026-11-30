@@ -101,7 +101,13 @@ export type HookDef =
   | { type: string; on: "text"; textType?: string; phase?: "before" | "after" | "commit"; op: string }
   /** A link at end `end` of an object of `type` is made or ended. */
   | { type: string; on: "link" | "unlink"; end: string; phase?: "before" | "after" | "commit"; op: string }
-  | { filter: string; on: "enter" | "leave"; phase?: "after"; op: string };
+  | { filter: string; on: "enter" | "leave"; phase?: "after"; op: string }
+  /** Lifecycle: once per tenant, as the module's (first) carrier, in the order that activates the
+   *  module (`activate`, params `{ on, module, version }`) or brings a new module version into the
+   *  tenant (`upgrade`, params `{ on, module, from, to }`). A failing hook refuses the activation or
+   *  the sync of the module as a whole. Write it idempotent: it may run again (a module active
+   *  before versions were recorded runs `activate` once at the next sync). */
+  | { on: "activate" | "upgrade"; phase?: "after"; op: string };
 /** A scheduled run of operation `op` per tenant, RRULE (RFC 5545), in the module's own identity. */
 export interface ScheduleDef { op: string; rrule: string }
 /** A rights carrier owned by the module (an agent account created on activation); `forTenantGenerators` lets tenant administrators run tenant generators as it. */

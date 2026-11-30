@@ -108,6 +108,7 @@ pub async fn connect_serving(url: &str, catalog: &Path, modules_dir: &Path, bund
     let check = install::trust_check(modules_dir, bundled, trust, &installed);
     let mut model = install::load_model_checked(catalog, Some(modules_dir), &check)?;
     model.checking = !trust.allow_unsigned;
+    model.bundled = model.catalog.modules.iter().map(|m| m.name.clone()).filter(|n| install::from_bundle(modules_dir, bundled, n)).collect();
     Store::connect(url, model, pool).await.map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
 }
 

@@ -35,6 +35,12 @@ export class I3cmElement extends HTMLElement {
 export function parseFtl(text: string): Record<string, string>;
 export function translator(i18n?: Record<string, string>, lang?: string): (key: string, args?: Record<string, unknown>) => string;
 export function wire(root: ParentNode, props: Record<string, unknown>): number;
+/** The stable address of an object in the frame: `#a=_id&n=o:<id>`. */
+export function objectHref(id: string): string;
+/** Open an object in the frame (the view `_id`). */
+export function open(id: string): string;
+/** The title of a tool page template: `data-title-key` from the module's texts, else `data-title`. */
+export function toolPageTitle(template: HTMLElement, t?: (key: string) => string): string;
 
 /** An action on a file of an object, offered by module code next to the file in the frame. */
 export interface FileAction {

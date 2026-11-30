@@ -74,6 +74,28 @@ export function parseFtl(text) {
   return out;
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** The stable address of an object in the frame: `#a=_id&n=o:<id>` (the object in the view `_id`).
+ *  Guaranteed across versions; throws for anything that is not an object id. */
+export function objectHref(id) {
+  if (!UUID.test(String(id))) throw new TypeError(`not an object id: ${id}`);
+  return `#a=_id&n=o:${String(id).toLowerCase()}`;
+}
+/** Open an object in the frame (the view `_id`), e.g. from a calendar entry or a list of a page. */
+export function open(id, loc = globalThis.location) {
+  const h = objectHref(id);
+  if (loc) loc.hash = h;
+  return h;
+}
+
+/** The title of a tool page template: `data-title-key` translated with the module's texts `t`,
+ *  else `data-title`, else the page's name. */
+export function toolPageTitle(template, t = (k) => k) {
+  const { titleKey: key, title, page } = template.dataset ?? {};
+  if (key) { const s = t(key); if (s && s !== key) return s; }
+  return title || page;
+}
+
 /** t(key, args) over a module's i18n ({lang: ftl}) for a language ("de-DE" falls back to "de", then "en"). */
 export function translator(i18n = {}, lang = "en") {
   // key by key: the chosen language over its base language over English (a missing key shows the next one, not its name)

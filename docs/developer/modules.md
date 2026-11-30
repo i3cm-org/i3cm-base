@@ -179,8 +179,8 @@ document); `remove@` and `delete@` hold only for a type of the object itself.
 `module.ts` declares the code:
 
 ```ts
-export const module = { name: "example", requires: ["base"] };      // mandatory: true for kernel-delivered modules,
-                                                                    // developmentOnly: true for tools such as the studio
+export const module = { name: "example", requires: ["base"], version: "1.0.0" };  // mandatory: true for kernel-delivered
+                                                                    // modules, developmentOnly: true for tools such as the studio
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["writer"] } ];
 export const operations: OperationDef[] = [ { name: "greet" }, { name: "stamp", impersonates: ["system"] } ];
 export const hooks: HookDef[] = [
@@ -191,6 +191,8 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "text", textType: "example:summary", op: "onSummary" },
   { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
   { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
+  { on: "activate", op: "setup" },                               // once per tenant, as the carrier
+  { on: "upgrade", op: "setup" },                                // a new module version in the tenant
 ];
 export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];
 export const filters: Record<string, FilterDef> = {
@@ -254,12 +256,25 @@ export const filters: Record<string, FilterDef> = {
   error to refuse the whole order. Parameters `{"phase": "commit", "on", "type", "id", …,
   "triggers"}`: `triggers` lists every event of the order that called the hook for this object
   (`create` and `update` of one object in one order: one call, two triggers).
+* Lifecycle hooks (`on: "activate" | "upgrade"`, nothing else but `op`) run once per tenant as the
+  module's first carrier (a module with such hooks must declare one), inside the order that
+  activates the module or brings a new version into the tenant: all or nothing, a failing hook
+  refuses the activation (or leaves the module's sync of that tenant undone, retried at the next
+  start). `activate` gets `{"on", "module", "version"}`, `upgrade` `{"on", "module", "from", "to"}`
+  (`from` the version the tenant last ran the hooks for). Versions come from `module.version`; the
+  tenant records the one it ran. A mandatory module in a new tenant, and a module that was active
+  before versions were recorded, run `activate` at their first sync, so write the hooks idempotent:
+  find what they set up by an attribute (a purpose), not by id; leave what exists alone and add
+  what is missing. Without module code on the server, an activation of such a module is refused
+  (`module.no_runtime`) and a sync leaves the version unrecorded. The example module sets up
+  `example:Template` objects by `purpose` this way.
 * Schedules are module generators: they run per tenant in the identity of the module's first
   carrier, exactly once per occurrence even with several main containers (rules as for
   [generators](api.md#generators); module generators may run more often than hourly). In a
   development tenant its administrator runs a schedule once on demand with
   `POST /v1/modules/{m}/schedules/{op}/run` (same identity, parameters `scheduled` and
-  `onDemand: true`; audited with who asked).
+  `onDemand: true`; audited with who asked; refused while a run of it is in progress or when the
+  carrier is deactivated).
 * `generator` on a connection manages the module's own generators in the open order:
   `{"action": "create", "rrule": "...", "target": {"op": "ns:op", "params": {}}, "name": "..."}`
   (an operation of this module, running as the handle's identity: the user the code runs for, or a
@@ -321,7 +336,7 @@ differs from the entry or whose signature matches none of the trusted keys (see 
 A tenant has the base and the mandatory modules from its creation. Other installed modules are
 activated by the tenant administrator: `POST /v1/modules/{name}/activate` checks that required
 modules are active, creates the module's rooms, profiles and carriers, applies imprinting rules to
-existing objects, all or nothing, and reports the new rights (`red` where they reach the root room
+existing objects, runs its `activate` hooks, all or nothing, and reports the new rights (`red` where they reach the root room
 or types of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
 modules not active in a tenant do not exist for it.
 
