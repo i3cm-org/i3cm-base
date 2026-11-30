@@ -163,7 +163,7 @@ struct Inner {
     bound: Vec<Bound>,
     /// Tenants and modules whose lifecycle hooks have run for the installed version (installed
     /// versions change only with a restart, so a pair once found here stays).
-    synced: std::sync::Mutex<std::collections::HashSet<(Uuid, String)>>,
+    synced: std::sync::Mutex<HashMap<(Uuid, String), std::time::Instant>>,
 }
 
 /// A named filter bound to filter hooks (`on: enter | leave`).
@@ -375,51 +375,72 @@ impl Runtime {
     }
 }
 
-/// Run an operation inside an open session and hand the session back, still open (the caller
-/// commits or aborts it); on an error the session is aborted.
-/// `module.upgrade_pending` for a module whose lifecycle hooks did not run for its installed
-/// version in the tenant (failed, or waiting for module code): its operations, its hooks in
-/// orders of others and calls to it are refused alike. Once seen synced, a module stays so for
-/// the process (its version cannot change without a restart).
+/// How long a module seen able to run in a tenant is taken as such without asking again (a sync
+/// of another container may hold it meanwhile).
+const GATE_MEMO: Duration = Duration::from_secs(30);
+
+fn gate_memo(inner: &Inner, tenant: Uuid, module: &str) -> bool {
+    inner.synced.lock().unwrap_or_else(|e| e.into_inner()).get(&(tenant, module.to_string())).is_some_and(|t| t.elapsed() < GATE_MEMO)
+}
+
+fn gate_remember(inner: &Inner, tenant: Uuid, module: &str) {
+    let mut m = inner.synced.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 100_000 {
+        m.retain(|_, t| t.elapsed() < GATE_MEMO);
+    }
+    m.insert((tenant, module.to_string()), std::time::Instant::now());
+}
+
+fn upgrade_pending(module: &str) -> BaseError {
+    BaseError::conflict("module.upgrade_pending", "the module's lifecycle hooks have not run for its installed version in this tenant, or its last sync failed").with("module", module)
+}
+
+/// `module.upgrade_pending` for a module that cannot run in the tenant: its lifecycle hooks did
+/// not run for its installed version (failed, or waiting for module code), or the last module
+/// sync left it failed. Its operations, its hooks in orders of others and calls to it are refused
+/// alike. A module seen able to run (active, version recorded) is remembered for a short while.
 async fn module_gate<C: tokio_postgres::GenericClient>(inner: &Inner, store: &Store, c: &C, tenant: Uuid, module: &str) -> IResult<()> {
-    let key = (tenant, module.to_string());
-    if inner.synced.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+    if gate_memo(inner, tenant, module) {
         return Ok(());
     }
-    if store.lifecycle_pending_on(c, tenant, module).await? {
-        return Err(BaseError::conflict("module.upgrade_pending", "the module's lifecycle hooks have not run for its installed version in this tenant").with("module", module));
+    let (blocked, memo) = store.module_blocked_on(c, tenant, module).await?;
+    if blocked {
+        return Err(upgrade_pending(module));
     }
-    inner.synced.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    if memo {
+        gate_remember(inner, tenant, module);
+    }
     Ok(())
 }
 
-/// `module_gate` inside an open order. The committed state decides first (and is remembered);
-/// a module that is pending there may have been brought up to date by this very order (its own
-/// lifecycle hooks writing objects its hooks see): the order's connection decides then, and
-/// that answer is not remembered (the order may still be aborted).
+/// `module_gate` inside an open order, on the order's own connection (no second connection while
+/// the order holds one). An order running lifecycle hooks may have recorded the module's version
+/// itself (its own hooks seeing the objects they write): it decides by what it sees, and that
+/// answer is not remembered (the order may still be aborted).
 async fn module_gate_in(inner: &Inner, shared: &Shared, tenant: Uuid, module: &str) -> IResult<()> {
-    if inner.synced.lock().unwrap_or_else(|e| e.into_inner()).contains(&(tenant, module.to_string())) {
+    if gate_memo(inner, tenant, module) {
         return Ok(());
     }
-    let committed = {
+    let g = shared.session.lock().await;
+    let Some(sess) = g.as_ref() else {
+        drop(g);
         let c = shared.store.client().await?;
-        module_gate(inner, &shared.store, &**c, tenant, module).await
+        return module_gate(inner, &shared.store, &**c, tenant, module).await;
     };
-    match committed {
-        Ok(()) => Ok(()),
-        Err(e) if e.error_id == "module.upgrade_pending" => {
-            let g = shared.session.lock().await;
-            let Some(sess) = g.as_ref() else { return Err(e) };
-            if shared.store.lifecycle_pending_on(sess.client(), tenant, module).await? {
-                Err(e)
-            } else {
-                Ok(())
-            }
-        }
-        Err(e) => Err(e),
+    let (blocked, memo) = shared.store.module_blocked_on(sess.client(), tenant, module).await?;
+    let lifecycle = sess.is_lifecycle();
+    drop(g);
+    if blocked {
+        return Err(upgrade_pending(module));
     }
+    if memo && !lifecycle {
+        gate_remember(inner, tenant, module);
+    }
+    Ok(())
 }
 
+/// Run an operation inside an open session and hand the session back, still open (the caller
+/// commits or aborts it); on an error the session is aborted.
 async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Session, Value)> {
     let order = shared_with(inner, store, session);
     let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string()).await;
@@ -588,6 +609,7 @@ impl i3cm_store::OrderRunner for HookRunner {
                 }
             };
             let mut session = session;
+            session.mark_lifecycle();
             // conditional rights the carrier uses are checked against the carrier, not against
             // the identity of the activation or sync the hooks run in
             let mark = session.deferred_mark();

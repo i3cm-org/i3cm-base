@@ -68,6 +68,9 @@ pub struct Session {
     seq: i32,
     /// Largest base64 content in this order (orders of clients; `None` for module code).
     inline_limit: Option<usize>,
+    /// The order runs lifecycle hooks (activation, module sync): it may record module versions
+    /// itself, so what it sees of them is not yet committed.
+    lifecycle: bool,
 }
 
 /// Seconds an order waits for an object (or the tenant row) another order holds before it gives up
@@ -134,7 +137,7 @@ impl Store {
         client.batch_execute("BEGIN").await.map_err(db)?;
         client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
-        let mut s = Session { client: Some(client), txn: 0, state: State::default(), seq: 0, inline_limit };
+        let mut s = Session { client: Some(client), txn: 0, state: State::default(), seq: 0, inline_limit, lifecycle: false };
         let c = s.client();
         let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
         c.execute(
@@ -160,6 +163,16 @@ impl Session {
 
     /// Hold the tenant's row for the rest of the transaction (module sync, tenant setup: writers of
     /// tenant-wide state that is not versioned per object).
+    /// The order runs lifecycle hooks (see the field).
+    pub fn mark_lifecycle(&mut self) {
+        self.lifecycle = true;
+    }
+
+    /// Whether the order runs lifecycle hooks.
+    pub fn is_lifecycle(&self) -> bool {
+        self.lifecycle
+    }
+
     /// The order wrote rows outside its operations: it gets a sequence number at commit.
     pub fn mark_wrote(&mut self) {
         self.state.marked = true;

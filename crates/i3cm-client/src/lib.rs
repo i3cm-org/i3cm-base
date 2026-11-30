@@ -18,6 +18,38 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+/// How long one call keeps repeating while the server answers 503 with `Retry-After` (a tenant
+/// still brought to the installed module versions after a deploy).
+pub const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Sending with repetition: a 503 with `Retry-After` is repeated after the time it names (at most
+/// [`RETRY_BUDGET`] per call); a request whose body cannot be repeated (a stream) is sent once.
+trait SendRetry {
+    async fn send_retry(self) -> std::result::Result<reqwest::Response, reqwest::Error>;
+}
+
+impl SendRetry for reqwest::RequestBuilder {
+    async fn send_retry(self) -> std::result::Result<reqwest::Response, reqwest::Error> {
+        let start = std::time::Instant::now();
+        let mut rb = self;
+        loop {
+            let again = rb.try_clone();
+            let resp = rb.send().await?;
+            let wait = (resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                .then(|| resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()))
+                .flatten()
+                .map(|s| std::time::Duration::from_secs(s.clamp(1, 30)));
+            match (wait, again) {
+                (Some(w), Some(next)) if start.elapsed() + w <= RETRY_BUDGET => {
+                    tokio::time::sleep(w).await;
+                    rb = next;
+                }
+                _ => return Ok(resp),
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error("{status} {error_id}: {description} {params}")]
@@ -360,15 +392,15 @@ impl Client {
     }
 
     async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
-        Ok(Self::check(self.req(reqwest::Method::GET, path).send().await?).await?.json().await?)
+        Ok(Self::check(self.req(reqwest::Method::GET, path).send_retry().await?).await?.json().await?)
     }
 
     async fn get_q<T: for<'de> Deserialize<'de>, Q: Serialize>(&self, path: &str, q: &Q) -> Result<T> {
-        Ok(Self::check(self.req(reqwest::Method::GET, path).query(q).send().await?).await?.json().await?)
+        Ok(Self::check(self.req(reqwest::Method::GET, path).query(q).send_retry().await?).await?.json().await?)
     }
 
     async fn post<T: for<'de> Deserialize<'de>>(&self, path: &str, body: &Value) -> Result<T> {
-        Ok(Self::check(self.req(reqwest::Method::POST, path).json(body).send().await?).await?.json().await?)
+        Ok(Self::check(self.req(reqwest::Method::POST, path).json(body).send_retry().await?).await?.json().await?)
     }
 
     /// Send an order with a fresh `Idempotency-Key` (a retry after a network error does not
@@ -380,7 +412,7 @@ impl Client {
     /// Send an order with the given `Idempotency-Key`.
     pub async fn order_with_key(&self, o: &Order, key: &str) -> Result<OrderResult> {
         let r = self.req(reqwest::Method::POST, "/orders").header("idempotency-key", key).json(&serde_json::to_value(o).unwrap());
-        Ok(Self::check(r.send().await?).await?.json().await?)
+        Ok(Self::check(r.send_retry().await?).await?.json().await?)
     }
 
     /// Read an object with its version (for [`Client::save`]).
@@ -411,7 +443,7 @@ impl Client {
 
     /// Send part `n` (from 1) of an upload.
     pub async fn upload_part(&self, id: &str, n: i32, data: Vec<u8>) -> Result<Value> {
-        Ok(Self::check(self.req(reqwest::Method::PUT, &format!("/uploads/{id}/parts/{n}")).body(data).send().await?).await?.json().await?)
+        Ok(Self::check(self.req(reqwest::Method::PUT, &format!("/uploads/{id}/parts/{n}")).body(data).send_retry().await?).await?.json().await?)
     }
 
     /// Complete an upload.
@@ -424,7 +456,7 @@ impl Client {
         const PART: usize = 8 << 20;
         if data.len() <= PART {
             let r = self.req(reqwest::Method::POST, "/uploads").query(&[("single", "1")]).body(data.to_vec());
-            let v: Value = Self::check(r.send().await?).await?.json().await?;
+            let v: Value = Self::check(r.send_retry().await?).await?.json().await?;
             return Ok(v["id"].as_str().unwrap_or_default().to_string());
         }
         let v = self.upload_open(None).await?;
@@ -494,22 +526,22 @@ impl Client {
         if let Some(f) = filename {
             r = r.header("x-filename", f);
         }
-        let v: Value = Self::check(r.send().await?).await?.json().await?;
+        let v: Value = Self::check(r.send_retry().await?).await?.json().await?;
         Ok(v["txn"].as_i64().unwrap_or_default())
     }
 
     pub async fn get_content(&self, id: Uuid) -> Result<Vec<u8>> {
-        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/content")).send().await?).await?.bytes().await?.to_vec())
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/content")).send_retry().await?).await?.bytes().await?.to_vec())
     }
 
     pub async fn put_text(&self, id: Uuid, text_type: &str, content: &str) -> Result<i64> {
         let r = self.req(reqwest::Method::PUT, &format!("/objects/{id}/texts/{text_type}")).body(content.to_string());
-        let v: Value = Self::check(r.send().await?).await?.json().await?;
+        let v: Value = Self::check(r.send_retry().await?).await?.json().await?;
         Ok(v["txn"].as_i64().unwrap_or_default())
     }
 
     pub async fn get_text(&self, id: Uuid, text_type: &str) -> Result<String> {
-        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/texts/{text_type}")).send().await?).await?.text().await?)
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/texts/{text_type}")).send_retry().await?).await?.text().await?)
     }
 
     /// Evaluate a path (FHIRPath, profile views) on an object.
@@ -532,25 +564,25 @@ impl Client {
     }
     pub async fn aspect_file(&self, aspect: &str, node: &str, name: &str) -> Result<Vec<u8>> {
         let r = self.req(reqwest::Method::GET, &format!("/aspects/{aspect}/file")).query(&[("node", node), ("name", name)]);
-        Ok(Self::check(r.send().await?).await?.bytes().await?.to_vec())
+        Ok(Self::check(r.send_retry().await?).await?.bytes().await?.to_vec())
     }
 
     /// Write a file of a view node (content or text behind it); one order.
     pub async fn put_aspect_file(&self, aspect: &str, node: &str, name: &str, data: Vec<u8>) -> Result<Value> {
         let r = self.req(reqwest::Method::PUT, &format!("/aspects/{aspect}/file")).query(&[("node", node), ("name", name)]).body(data);
-        Ok(Self::check(r.send().await?).await?.json().await?)
+        Ok(Self::check(r.send_retry().await?).await?.json().await?)
     }
 
     /// Write the index of an object node (attributes in the front matter); one order.
     pub async fn put_aspect_index(&self, aspect: &str, node: &str, text: &str) -> Result<Value> {
         let r = self.req(reqwest::Method::PUT, &format!("/aspects/{aspect}/index")).query(&[("node", node)]).body(text.to_string());
-        Ok(Self::check(r.send().await?).await?.json().await?)
+        Ok(Self::check(r.send_retry().await?).await?.json().await?)
     }
 
     /// Copy a new file into a folder with `dropType`: creates an object.
     pub async fn drop_file(&self, aspect: &str, folder: &str, name: &str, data: Vec<u8>) -> Result<Value> {
         let r = self.req(reqwest::Method::POST, &format!("/aspects/{aspect}/drop")).query(&[("node", folder), ("name", name)]).body(data);
-        Ok(Self::check(r.send().await?).await?.json().await?)
+        Ok(Self::check(r.send_retry().await?).await?.json().await?)
     }
 
     /// One tab of an object node; `query` holds `offset`, `limit`, `sort`, `desc` as needed.
@@ -562,7 +594,7 @@ impl Client {
     /// All rows of a tab as `csv` or `xlsx`: (bytes, content type, content disposition).
     pub async fn aspect_tab_export(&self, aspect: &str, node: &str, tab: &str, format: &str) -> Result<(Vec<u8>, String, String)> {
         let r = self.req(reqwest::Method::GET, &format!("/aspects/{aspect}/tab")).query(&[("node", node), ("tab", tab), ("format", format)]);
-        let r = Self::check(r.send().await?).await?;
+        let r = Self::check(r.send_retry().await?).await?;
         let h = |k: reqwest::header::HeaderName| r.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
         let (ct, cd) = (h(reqwest::header::CONTENT_TYPE), h(reqwest::header::CONTENT_DISPOSITION));
         Ok((r.bytes().await?.to_vec(), ct, cd))
@@ -584,7 +616,7 @@ impl Client {
     }
     /// End a profile assignment.
     pub async fn unassign(&self, id: Uuid) -> Result<()> {
-        Self::check(self.req(reqwest::Method::DELETE, &format!("/assignments/{id}")).send().await?).await?;
+        Self::check(self.req(reqwest::Method::DELETE, &format!("/assignments/{id}")).send_retry().await?).await?;
         Ok(())
     }
     pub async fn create_token(&self, account: Uuid) -> Result<String> {
@@ -599,7 +631,7 @@ impl Client {
         self.get("/tokens").await
     }
     pub async fn revoke_token(&self, id: Uuid) -> Result<()> {
-        Self::check(self.req(reqwest::Method::DELETE, &format!("/tokens/{id}")).send().await?).await?;
+        Self::check(self.req(reqwest::Method::DELETE, &format!("/tokens/{id}")).send_retry().await?).await?;
         Ok(())
     }
     /// Requests served so far by this server process.
@@ -612,7 +644,7 @@ impl Client {
         if let Some(n) = name {
             q.push(("name", n));
         }
-        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/aspects/{aspect}/index")).query(&q).send().await?).await?.text().await?)
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/aspects/{aspect}/index")).query(&q).send_retry().await?).await?.text().await?)
     }
     /// One node with metadata as in a listing.
     pub async fn aspect_entry(&self, aspect: &str, node: &str, name: Option<&str>) -> Result<AspectNode> {

@@ -20,9 +20,13 @@ impl Runtime {
     pub async fn tick(&self, worker: &str) -> Result<usize> {
         let store = self.store();
         for tenant in store.tenant_ids().await? {
-            // a tenant still syncing keeps its module schedules as they are until it is open
+            // a tenant still syncing keeps its module schedules as they are until it is open; one
+            // whose sync failed as a whole and that no request asked for since is synced now and
+            // then (at most every five minutes)
             if store.tenant_synced(tenant).await? {
                 store.reconcile_module_generators(tenant).await?;
+            } else {
+                store.nudge_sync(tenant);
             }
         }
         store.plan_generator_runs(chrono::Utc::now()).await?;

@@ -124,9 +124,24 @@ document.title = config.appName;
 // sees. A pasted token (operators, tests) is kept in memory only, for this page.
 let token = null;
 const authHeaders = () => ({ "X-I3cm-Request": "1", ...(token ? { Authorization: `Bearer ${token}` } : {}) });
+// A tenant still brought to the installed module versions after a deploy answers 503 with
+// Retry-After: the call is repeated after that time, for at most a minute (a body that is a
+// stream cannot be sent twice and is not repeated).
+const RETRY_BUDGET_MS = 60000;
 async function api(path, opts = {}) {
   // only paths of the API: nothing goes to another host
-  const r = await fetch(config.apiBase + apiPath(path), { credentials: "same-origin", ...opts, headers: { ...authHeaders(), "Accept-Language": uiLang, ...(opts.headers || {}) } });
+  const url = config.apiBase + apiPath(path);
+  const init = () => ({ credentials: "same-origin", ...opts, headers: { ...authHeaders(), "Accept-Language": uiLang, ...(opts.headers || {}) } });
+  const started = Date.now();
+  let r = await fetch(url, init());
+  while (r.status === 503 && !(typeof ReadableStream !== "undefined" && opts.body instanceof ReadableStream)) {
+    const raw = parseInt(r.headers.get("Retry-After") || "", 10);
+    if (!(raw > 0)) break;
+    const secs = Math.min(30, raw);
+    if (Date.now() - started + secs * 1000 > RETRY_BUDGET_MS) break;
+    await new Promise((ok) => setTimeout(ok, secs * 1000));
+    r = await fetch(url, init());
+  }
   if (r.status === 401) { resetSession(); throw new ApiError(401, { error_id: "auth.not_signed_in", description: "not signed in" }); }
   // errors carry status, error_id, description, hint and params (module code: instanceof ApiError)
   if (!r.ok) throw await ApiError.from(r);

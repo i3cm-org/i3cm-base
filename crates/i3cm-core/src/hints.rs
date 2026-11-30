@@ -121,7 +121,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("tenant.bad_time_zone", "use an IANA name such as Europe/Berlin"),
     ("module.bad_part", "install the module again; a part is <module>.json holding that module only, and base comes with the kernel"),
     ("module.schedule_running", "wait until the running schedule has finished, then ask again"),
-    ("module.upgrade_pending", "the module's lifecycle hooks failed or did not run for its installed version in this tenant; the operator repeats them with POST /v1/operator/modules/sync once the cause is gone"),
+    ("module.upgrade_pending", "the module's last sync failed in this tenant, or its lifecycle hooks did not run for its installed version there; the operator repeats them with POST /v1/operator/modules/sync once the cause is gone"),
     ("operator.unknown_job", "sync jobs live in the server process that started them (the last 100); ask that container, or start the sync again"),
     ("tenant.syncing", "repeat after Retry-After seconds; the tenant is being brought to the installed module versions"),
     ("module.untrusted", "install the module's package again, signed by a key the server trusts (built-in, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)"),

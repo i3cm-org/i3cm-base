@@ -260,7 +260,8 @@ export const filters: Record<string, FilterDef> = {
   module's first carrier (a module with such hooks must declare one), inside the order that
   activates the module or brings a new version into the tenant: all or nothing, a failing hook
   refuses the activation (or leaves the module's sync of that tenant undone, retried at the next
-  start or by the operator; the other modules are synced). Until the hooks have run for the
+  start or by the operator; the other modules are synced, and a module whose hooks reach another
+  module still waiting for its own upgrade is tried again after it). Until the hooks have run for the
   installed version, the module's operations and schedules in that tenant answer
   `module.upgrade_pending` (409), and so do orders of others that would run its hooks and calls
   of other modules to it; the tenant itself stays open. A module with lifecycle hooks needs

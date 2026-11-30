@@ -4366,6 +4366,9 @@ fn a_tenant_not_yet_synced_answers_503_and_is_synced_first() {
         e.activate().await;
         let c = e.store.client().await.unwrap();
         c.execute("DELETE FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
+        // the sync of the tenant waits for this lock: every request meets the tenant closed
+        let hold = e.store.client().await.unwrap();
+        hold.execute("SELECT pg_advisory_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[&e.tenant]).await.unwrap();
         // a new container: same database and catalog, fresh process state
         let (model, dir) = example();
         let store = Store::connect(&db_url(), i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap().with_files(&e.data).unwrap();
@@ -4380,12 +4383,19 @@ fn a_tenant_not_yet_synced_answers_503_and_is_synced_first() {
         assert_eq!(v["error_id"], "tenant.syncing", "{v}");
         // writes and module operations wait as well
         let r = http.post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&e.token).json(&json!({"name": "x"})).send().await.unwrap();
-        assert!(matches!(r.status().as_u16(), 503 | 200), "{}", r.status());
+        assert_eq!(r.status().as_u16(), 503);
+        let r = http.post(format!("http://{addr}/v1/orders")).bearer_auth(&e.token).json(&json!({"ops": [{"op": "create", "types": {"example:Template": {"title": "t"}}}]})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 503);
         // the self-description answers meanwhile
         for path in ["/v1/catalog", "/v1/types", "/v1/modules", "/v1/me"] {
             let r = get(path).await.unwrap();
             assert_eq!(r.status().as_u16(), 200, "{path}");
         }
+        // who the caller is, nothing read with rights not yet synced
+        let me: Value = get("/v1/me").await.unwrap().json().await.unwrap();
+        assert_eq!(me["_tenant"]["syncing"], json!(true), "{me}");
+        assert!(me.get("parts").is_none() && me.get("displayName").is_none(), "{me}");
+        hold.execute("SELECT pg_advisory_unlock_all()", &[]).await.unwrap();
         // the priority sync opens the tenant
         let mut open = false;
         for _ in 0..300 {
@@ -4429,5 +4439,191 @@ fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
         c.execute("UPDATE module_version SET version='1.0.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
         e.rt.tick("one").await.unwrap();
         assert_eq!(e.notes().await.iter().filter(|n| *n == "held-run").count(), 1);
+    });
+}
+
+/// A catalog with a second module `twin` running the example's code: its lifecycle hooks
+/// write templates of the example, and it has a hook on the example's templates.
+fn twin_catalog() -> (PathBuf, PathBuf) {
+    static TWIN: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    TWIN.get_or_init(|| {
+        let (model, dir) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        let ex = cat["modules"].as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
+        let mut twin = ex.clone();
+        twin["name"] = json!("twin");
+        twin["requires"] = json!(["base", "example"]);
+        twin["rooms"] = json!([]);
+        twin["profiles"] = json!([{ "name": "twin:writer", "rights": [{ "sign": "+", "art": ["read", "write", "create"], "types": ["example:Template"], "room": "root" }], "includes": [], "guardian": false }]);
+        twin["carriers"] = json!([{ "name": "twin:system", "profiles": ["twin:writer"] }]);
+        twin["operations"] = json!([{ "name": "setup", "impersonates": [] }, { "name": "greet", "impersonates": [] }]);
+        twin["hooks"] = json!([
+            { "on": "activate", "op": "setup", "phase": "after" },
+            { "on": "upgrade", "op": "setup", "phase": "after" },
+            { "type": "example:Template", "on": "create", "phase": "before", "op": "greet" }
+        ]);
+        twin["schedules"] = json!([]);
+        twin["i18n"] = json!({});
+        twin["aspects"] = json!([]);
+        twin["mandatory"] = json!(false);
+        if let Some(o) = twin.as_object_mut() {
+            o.remove("filters");
+        }
+        cat["modules"].as_array_mut().unwrap().push(twin);
+        let p = model.with_file_name("catalog-twin.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        let d = dir.with_file_name(format!("{}-twin", dir.file_name().unwrap().to_string_lossy()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::copy(dir.join("example.wasm"), d.join("example.wasm")).unwrap();
+        std::fs::copy(dir.join("example.wasm"), d.join("twin.wasm")).unwrap();
+        (p, d)
+    })
+    .clone()
+}
+
+/// Two modules updated together, the first one's upgrade writing what the second one's hooks see
+/// while the second still waits for its own upgrade: the first is tried again once the second
+/// synced, and both end up on the new version.
+#[test]
+fn a_lifecycle_module_reaching_another_pending_one_is_synced_after_it() {
+    rt().block_on(async {
+        let (cat, dir) = twin_catalog();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/modules/twin/activate", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        // the example's upgrade creates the missing guide; the twin has a hook on new templates
+        let (code, v) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=guide").await;
+        assert_eq!(code, 200, "{v}");
+        let guide = v.as_array().and_then(|a| a.first()).cloned().unwrap_or_else(|| panic!("{v}"));
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": guide["id"]}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name IN ('example', 'twin')", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        let versions: Vec<(String, Option<String>)> = c
+            .query("SELECT name, version FROM module_version WHERE tenant_id=$1 AND name IN ('example', 'twin') ORDER BY name", &[&e.tenant])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert_eq!(versions, vec![("example".to_string(), Some("1.0.0".to_string())), ("twin".to_string(), Some("1.0.0".to_string()))]);
+        let (code, v) = e.op("greet", json!({"name": "x"})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
+/// A module whose sync fails outside its lifecycle hooks (a profile naming a room the tenant does
+/// not have) is held for the catalog: its operations answer `module.upgrade_pending` instead of
+/// running with the rights of before.
+#[test]
+fn a_module_whose_sync_failed_is_held_also_without_a_lifecycle_failure() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (model, dir) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        ex["requires"] = json!(["base", "fibu"]);
+        let writer = ex["profiles"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "example:writer").unwrap();
+        writer["rights"].as_array_mut().unwrap().push(json!({ "sign": "+", "art": ["read"], "types": ["example:Note"], "room": "fibu" }));
+        let p = model.with_file_name("catalog-held.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        // a new container with that catalog
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(&p).unwrap(), 8).await.unwrap().with_files(&e.data).unwrap();
+        let rt2 = i3cm_server::runtime(&store, dir).unwrap();
+        let s = store.sync_modules(e.tenant).await.unwrap();
+        let err = s.failed.iter().find(|x| x.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
+        assert_eq!(err.error_id, "profile.foreign_room", "{err:?}");
+        let (addr, _t) = serve_with(store.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let r = reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&e.token).json(&json!({"name": "x"})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
+        // the tenant itself is open
+        let r = reqwest::Client::new().get(format!("http://{addr}/v1/types/example:Note/objects")).bearer_auth(&e.token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+    });
+}
+
+/// All module syncs of a process share its slots (half the pool): requests to many tenants not
+/// yet synced do not start a sync each at once.
+#[test]
+fn priority_syncs_wait_for_a_free_slot() {
+    rt().block_on(async {
+        let url = db_named("slots_test");
+        let (model, _) = example();
+        let first = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        let mut tenants = vec![];
+        for _ in 0..6 {
+            tenants.push(first.init_tenant(&format!("slots-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant);
+        }
+        // a new process: the tenants are not synced for it, and their syncs wait for these locks
+        let locker = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 2).await.unwrap();
+        let hold = locker.client().await.unwrap();
+        for t in &tenants {
+            hold.execute("DELETE FROM tenant_sync WHERE tenant_id=$1", &[t]).await.unwrap();
+            hold.execute("SELECT pg_advisory_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[t]).await.unwrap();
+        }
+        let store = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        assert_eq!(store.sync_slots().0, 4);
+        for t in &tenants {
+            assert!(!store.tenant_open(*t).await.unwrap());
+        }
+        let waiting = || async {
+            hold.query_one("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        };
+        let mut seen = 0;
+        for _ in 0..200 {
+            seen = waiting().await;
+            if seen >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // give a sync beyond the slots time to show up
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        seen = seen.max(waiting().await);
+        assert_eq!(seen, 4, "only as many syncs as slots run at once");
+        hold.execute("SELECT pg_advisory_unlock_all()", &[]).await.unwrap();
+        for t in &tenants {
+            let mut open = false;
+            for _ in 0..300 {
+                if store.tenant_synced(*t).await.unwrap() {
+                    open = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(open, "every tenant is synced in turn");
+        }
+        assert!(store.sync_slots().1 <= 4, "{:?}", store.sync_slots());
+    });
+}
+
+/// A container of catalog X after one of catalog Y synced the tenant (a rollback X→Y→X, mixed
+/// operation): its own record no longer counts as complete, so its start sync brings the
+/// tenant back to its catalog.
+#[test]
+fn a_sync_of_another_catalog_makes_the_tenant_sync_again() {
+    rt().block_on(async {
+        let url = db_named("rollback_test");
+        let (model, _) = example();
+        let x = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        let t = x.init_tenant(&format!("rb-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        assert!(!x.sync_modules_all_with(1, false).await.unwrap().iter().any(|s| s.tenant == t), "synced for X");
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap()["version"] = json!("1.1.0");
+        let p = model.with_file_name("catalog-rollback-y.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        let y = Store::connect(&url, i3cm_server::load_catalog(&p).unwrap(), 8).await.unwrap();
+        y.sync_modules(t).await.unwrap();
+        let again = x.sync_modules_all_with(1, false).await.unwrap();
+        assert!(again.iter().any(|s| s.tenant == t), "X syncs the tenant again: {again:?}");
     });
 }

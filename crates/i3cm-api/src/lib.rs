@@ -1370,6 +1370,11 @@ async fn release_lock(State(s): State<Store>, h: HeaderMap, Path(id): Path<Strin
 
 async fn me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let r = auth_describe(&s, &h).await?;
+    // a tenant still syncing: who the caller is and where, nothing read with rights not yet synced
+    if !s.tenant_open(r.ctx.tenant).await? {
+        let name = s.tenant_name(r.ctx.tenant).await?;
+        return Ok(Json(json!({ "id": r.ctx.me(), "_tenant": { "id": r.ctx.tenant, "name": name, "syncing": true } })));
+    }
     let mut v = serde_json::to_value(s.get_object(&r.ctx, r.ctx.me(), None, &r.lang).await?).unwrap_or_default();
     let name = s.tenant_name(r.ctx.tenant).await?;
     if let Some(o) = v.as_object_mut() {

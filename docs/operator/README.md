@@ -108,23 +108,42 @@ Checks that became stricter (a module that passed before may be refused on insta
   its `upgrade` hooks at the start that brings it. A failing hook leaves that module's sync of the
   tenant undone (logged, retried at the next start). A module that derives a type from a room,
   group, membership or account type no longer loads (`type.structural_subtype`).
-- **0.11.1:** the module sync runs in the background after the server began serving, at most
-  `I3CM_MODULE_SYNC_PARALLEL` tenants at a time (default 4, at most half the connection pool),
-  without a time budget (`I3CM_MODULE_SYNC_BUDGET` is gone; a start that still sets it logs a
-  warning). A tenant whose sync has not run for the running catalog answers every request with
-  `503 tenant.syncing` and `Retry-After: 5`, except the read-only self-description
-  (`GET /v1/catalog`, `/v1/types`, `/v1/types/{t}`, `/v1/modules`, `/v1/me`) and sign-in; its
-  first such request syncs it ahead of the others. Clients and drones repeat after
-  `Retry-After`. Which tenant was synced for which catalog is stored in `tenant_sync`, so several
-  containers of a rolling deploy each find their own state and no tenant is closed again. The
-  scheduler skips tenants still syncing, and modules waiting for their lifecycle hooks, like a
-  run claimed elsewhere: no failure is counted and nothing rests.
+- **0.11.1:** the module sync runs in the background after the server began serving, without a
+  time budget (`I3CM_MODULE_SYNC_BUDGET` is gone; a start that still sets it logs a warning). All
+  syncs of a container, background and priority alike, share `I3CM_MODULE_SYNC_SLOTS` slots
+  (default half the connection pool); the background pass takes at most
+  `I3CM_MODULE_SYNC_PARALLEL` of them (default 4) and leaves one to priority syncs. A tenant whose
+  sync has not run for the running catalog answers every request with `503 tenant.syncing` and
+  `Retry-After: 5`, redeeming an invitation included. Exceptions: the read-only self-description
+  (`GET /v1/catalog`, `/v1/types`, `/v1/types/{t}`, `/v1/modules`; `/v1/me` answers only the
+  account id and the tenant, with `"syncing": true`) and `POST /v1/session/signout`. Its first
+  such request syncs it ahead of the others. Who repeats after `Retry-After`: the browser UI, the
+  Rust client (`i3cm-client`), the command line and its file system (each call for at most a
+  minute), and the drones. Other clients see the 503: the .NET client, and Collabora or
+  ONLYOFFICE, whose WOPI calls (`PutFile` among them) fail until the tenant is open; plan a deploy
+  outside editing hours, or let the start sync finish first. The running catalog is identified by
+  the kernel version, the build revision (when the image build sets `I3CM_REV`), the catalog and
+  the checked module code (packages and bundle; a module directory without packages is not part of
+  it). Which tenant was synced for which catalog is stored in `tenant_sync`, so several containers
+  of a rolling deploy each find their own state and no tenant is closed again. A sync marks the
+  records of other catalogs incomplete: after a rollback (X, then Y, then X again) the X container
+  syncs the tenant back at its start. Mixing with containers older than 0.11.1 is not supported:
+  they neither write nor read `tenant_sync`; stop them before the new version starts. Containers
+  starting at once serialise per tenant (no lock over all tenants). The scheduler skips tenants
+  still syncing, and blocked modules, like a run claimed elsewhere: no failure is counted and
+  nothing rests; a tenant whose sync failed as a whole and that no request asks for is synced by
+  the scheduler at most every five minutes.
 - **0.11.1:** a module sync that fails is logged per module; the tenant opens all the same and the
-  other modules and tenants go on. A module with lifecycle hooks whose hooks have not run for the
-  installed version in a tenant (they failed, or the server ran without module code) answers
-  `module.upgrade_pending` (409) there: its operations, its schedules, its hooks in orders of
-  others (so such orders are refused) and calls of other modules to it. The next start repeats
-  such an incomplete sync; `POST /v1/operator/modules/sync` repeats it at once (see below).
+  other modules and tenants go on. The failed module is recorded per tenant and catalog
+  (`module_held`) and answers `module.upgrade_pending` (409) there: its operations, its schedules,
+  its hooks in orders of others (so such orders are refused) and calls of other modules to it.
+  The same holds for a module with lifecycle hooks whose hooks have not run for the installed
+  version (the server ran without module code). A module without code whose sync failed keeps its
+  profiles and rights of before; the log names it. A module whose lifecycle hooks reach another
+  module still waiting for its own upgrade is tried again once that one synced. A sync that failed
+  as a whole (no database connection within the pool's wait, a database error) records nothing:
+  the tenant stays closed and is tried again at its next request. The next start repeats an
+  incomplete sync; `POST /v1/operator/modules/sync` repeats it at once (see below).
 - **0.11.1:** rolling deploys: `upgrade` hooks run only for a higher module version. A container
   that still runs an older version finds the newer version recorded, runs no hook, keeps the
   record and logs a warning; the module stays usable.
@@ -239,7 +258,8 @@ These commands bypass versioning; they record who removed what and when in `purg
   `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`.
 * `POST /v1/operator/modules/sync` (`{"tenant": "<name>"}` or no body for all tenants) repeats the
   module sync of the running server, lifecycle hooks included, for every named tenant whether
-  synced already or not, in the background, `I3CM_MODULE_SYNC_PARALLEL` tenants at a time. It
+  synced already or not, in the background, `I3CM_MODULE_SYNC_PARALLEL` tenants at a time (in the
+  slots of the container). It
   answers `202 {"job", "status": "running"}` at once (`404 tenant.not_found` for an unknown
   name). `GET /v1/operator/modules/sync/{job}` answers the status (`running`, `done`, `failed`)
   and, once done, per tenant what changed, what it noticed and which modules failed (`tenants`).

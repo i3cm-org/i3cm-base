@@ -659,9 +659,6 @@ impl Store {
 /// End of the warning for lifecycle hooks that wait for a server with module code.
 const WAIT_FOR_CODE: &str = " hooks wait for a server with module code";
 
-/// Key of the advisory lock that serialises module syncs of several containers.
-const SYNC_LOCK: i64 = 0x6933_636d_7379_6e63;
-
 /// One row of `profile_right`: index, sign, arts, types, room, condition.
 type RightRow = (i32, String, Vec<String>, Vec<String>, Uuid, Option<String>);
 
@@ -733,252 +730,286 @@ impl Store {
             let development: bool = c.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
             (rooms, inactive, development)
         };
-        let root = rooms.root;
-        let mods: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
-        for m in mods {
-            let name = m.name.clone();
-            let mut gctx = Ctx {
-                tenant,
-                subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), guardian: true, drone: false },
-                rooms: rooms.clone(),
-                inactive: inactive.clone(),
-                development,
-                time_zone: None,
-                order: Default::default(),
-            };
-            let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
-            // module rooms, profiles and carriers are tenant-wide state: one sync at a time; an
-            // advisory lock of its own, not the tenant clock (taken last, at commit, after objects)
-            sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
-            // what exists, read with the tenant held
-            let (have_rooms, have_profiles, have_carriers) = {
-                let c = sess.client();
-                let have_rooms: HashMap<String, Uuid> =
-                    c.query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-                let have_profiles: Vec<String> = c
-                    .query("SELECT name FROM profile WHERE tenant_id=$1 AND name LIKE $2", &[&tenant, &format!("{name}:%")])
-                    .await
-                    .map_err(db)?
-                    .iter()
-                    .map(|r| r.get(0))
-                    .collect();
-                let have_carriers: HashMap<String, Uuid> = c
-                    .query("SELECT name, account FROM module_carrier WHERE tenant_id=$1 AND module=$2", &[&tenant, &name])
-                    .await
-                    .map_err(db)?
-                    .iter()
-                    .map(|r| (r.get(0), r.get(1)))
-                    .collect();
-                (have_rooms, have_profiles, have_carriers)
-            };
-            for p in &have_profiles {
-                if !m.profiles.iter().any(|d| &d.name == p) {
-                    out.warnings.push(format!("{name}: profile {p} is no longer defined by the module (kept)"));
+        let mut todo: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
+        // a module whose lifecycle hooks reach a module still waiting for its own (its hooks on
+        // the types written, a call) fails with `module.upgrade_pending`; it is tried again once
+        // another module of the same sync committed, as long as that makes progress
+        let mut failed: Vec<BaseError> = vec![];
+        loop {
+            let mut again = vec![];
+            let mut waiting = vec![];
+            let mut committed = false;
+            for m in todo {
+                match self.sync_module(tenant, &m, &rooms, &inactive, development, &mut out).await {
+                    Ok(c) => committed |= c,
+                    // no connection in time, a database error: the sync failed as a whole; the
+                    // tenant stays closed and is tried again (modules committed so far stay)
+                    Err(e) if crate::sync_gate::whole_sync_failure(&e) => return Err(e.with("module", m.name.clone())),
+                    Err(e) if e.error_id == "module.upgrade_pending" => {
+                        let waits = e.params.get("module").cloned().unwrap_or(Value::Null);
+                        waiting.push(e.with("waitsFor", waits).with("module", m.name.clone()));
+                        again.push(m);
+                    }
+                    Err(e) => failed.push(e.with("module", m.name.clone())),
                 }
             }
-            let mut warnings: Vec<String> = vec![];
-            let res = async {
-                let mut changes = vec![];
-                let mut room_ids = have_rooms.clone();
-                for r in m.rooms.iter().filter(|r| !have_rooms.contains_key(*r)) {
-                    let local = format!("room:{r}");
-                    let id = sess
-                        .apply(self, &mut gctx, &Op::Create { local: Some(local.clone()), room: None, types: [("base:Room".into(), attrs(json!({"name": r})))].into() })
-                        .await?
-                        .ok_or_else(|| BaseError::internal("room not created"))?;
-                    sess.apply(self, &mut gctx, &Op::Link { reference: "base:Room.parent".into(), from: local, to: root.to_string(), rank: None }).await?;
-                    sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, r, &id]).await.map_err(db)?;
-                    room_ids.insert(r.clone(), id);
-                    changes.push(format!("{name}: room {r} created"));
-                }
-                // a room found nowhere refuses the sync instead of landing on root
-                for p in &m.profiles {
-                    for r in &p.rights {
-                        if r.room != "root" && !room_ids.contains_key(&r.room) {
-                            return Err(BaseError::invalid("profile.foreign_room", "a profile names a room that does not exist in the tenant")
-                                .hint("activate the module the room belongs to first (it must be in `requires`)")
-                                .with("profile", p.name.clone())
-                                .with("room", r.room.clone()));
-                        }
-                    }
-                }
-                let room_of = |n: &str| -> Uuid { if n == "root" { root } else { room_ids.get(n).copied().unwrap_or(root) } };
-                for p in &m.profiles {
-                    let c = sess.client();
-                    let want: Vec<RightRow> = p
-                        .rights
-                        .iter()
-                        .enumerate()
-                        .map(|(i, r)| {
-                            let sign = match r.sign {
-                                Sign::Plus => "+",
-                                Sign::Minus => "-",
-                                Sign::Block => "block",
-                            };
-                            (i as i32, sign.to_string(), r.art.iter().map(|a| a.as_str().to_string()).collect(), r.types.clone(), room_of(&r.room), r.when.clone())
-                        })
-                        .collect();
-                    let mut want_inc = p.includes.clone();
-                    want_inc.sort();
-                    if !have_profiles.contains(&p.name) {
-                        c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
-                        changes.push(format!("{name}: profile {} created", p.name));
-                    } else {
-                        let have: Vec<RightRow> = c
-                            .query("SELECT idx, sign, arts, types, room_id, cond FROM profile_right WHERE tenant_id=$1 AND profile=$2 ORDER BY idx", &[&tenant, &p.name])
-                            .await
-                            .map_err(db)?
-                            .iter()
-                            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
-                            .collect();
-                        let mut have_inc: Vec<String> =
-                            c.query("SELECT includes FROM profile_include WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
-                        have_inc.sort();
-                        let guardian: bool = c.query_one("SELECT guardian FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name]).await.map_err(db)?.get(0);
-                        if have == want && have_inc == want_inc && guardian == guardian_of(p) {
-                            continue;
-                        }
-                        c.execute("UPDATE profile SET guardian=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
-                        c.execute("DELETE FROM profile_right WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
-                        c.execute("DELETE FROM profile_include WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
-                        changes.push(format!("{name}: profile {} updated", p.name));
-                    }
-                    for (i, sign, arts, types, room, cond) in &want {
-                        c.execute(
-                            "INSERT INTO profile_right (tenant_id, profile, idx, sign, arts, types, room_id, cond) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
-                            &[&tenant, &p.name, i, sign, arts, types, room, cond],
-                        )
-                        .await
-                        .map_err(db)?;
-                    }
-                    for inc in &want_inc {
-                        c.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1,$2,$3)", &[&tenant, &p.name, inc]).await.map_err(db)?;
-                    }
-                }
-                for cr in &m.carriers {
-                    let owner: Option<String> = sess
-                        .client()
-                        .query_opt("SELECT module FROM module_carrier WHERE tenant_id=$1 AND name=$2", &[&tenant, &cr.name])
-                        .await
-                        .map_err(db)?
-                        .map(|r| r.get(0));
-                    if let Some(o) = owner.filter(|o| o != &name) {
-                        warnings.push(format!("{name}: carrier {} belongs to module {o} (skipped)", cr.name));
-                        continue;
-                    }
-                    let id = match have_carriers.get(&cr.name) {
-                        Some(id) => *id,
-                        None => {
-                            let id = sess
-                                .apply(self, &mut gctx, &Op::Create { local: Some(format!("carrier:{}", cr.name)), room: None, types: [("base:AgentAccount".into(), attrs(json!({"login": cr.name, "purpose": format!("module {name}")})))].into() })
-                                .await?
-                                .ok_or_else(|| BaseError::internal("carrier not created"))?;
-                            sess.client()
-                                .execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1,$2,$3,$4)", &[&tenant, &name, &cr.name, &id])
-                                .await
-                                .map_err(db)?;
-                            changes.push(format!("{name}: carrier {} created", cr.name));
-                            id
-                        }
-                    };
-                    let txn = sess.txn;
-                    for p in &cr.profiles {
-                        let has: bool = sess
-                            .client()
-                            .query_one("SELECT EXISTS (SELECT 1 FROM assignment WHERE tenant_id=$1 AND carrier=$2 AND profile=$3 AND valid_to IS NULL)", &[&tenant, &id, p])
-                            .await
-                            .map_err(db)?
-                            .get(0);
-                        if !has {
-                            sess.client()
-                                .execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &Uuid::new_v4(), p, &id, &txn])
-                                .await
-                                .map_err(db)?;
-                            changes.push(format!("{name}: carrier {} assigned {p}", cr.name));
-                        }
-                    }
-                }
-                // lifecycle: a module first seen here runs its `activate` hooks (a mandatory module
-                // in a new tenant, a module active before versions were recorded), a changed
-                // version its `upgrade` hooks; without module code the version waits unrecorded
-                let had: Option<Option<String>> =
-                    sess.client().query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.map(|r| r.get(0));
-                let life = match &had {
-                    None => Some(("activate", json!({ "on": "activate", "module": name, "version": m.version }))),
-                    Some(v) if *v != m.version => match version_order(v.as_deref(), m.version.as_deref()) {
-                        // a recorded version above the installed one: an older container of a
-                        // rolling deploy; no hook runs and the record stays
-                        Some(std::cmp::Ordering::Greater) => {
-                            warnings.push(format!(
-                                "{name}: recorded version {} is newer than the installed {}: no hook runs, the record stays",
-                                v.as_deref().unwrap_or("-"),
-                                m.version.as_deref().unwrap_or("-")
-                            ));
-                            None
-                        }
-                        Some(std::cmp::Ordering::Equal) => None,
-                        _ => Some(("upgrade", json!({ "on": "upgrade", "module": name, "from": v, "to": m.version }))),
-                    },
-                    Some(_) => None,
-                };
-                let life = match life {
-                    Some((on, _)) if self.has_lifecycle(&name, on) && self.order_runner().is_none() => {
-                        warnings.push(format!("{name}: {on}{WAIT_FOR_CODE}"));
-                        None
-                    }
-                    Some(l) => {
-                        sess.client()
-                            .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
-                            .await
-                            .map_err(db)?;
-                        changes.push(match &had {
-                            Some(v) => format!("{name}: version {} after {}", m.version.as_deref().unwrap_or("-"), v.as_deref().unwrap_or("-")),
-                            None => format!("{name}: version {} recorded", m.version.as_deref().unwrap_or("-")),
-                        });
-                        Some(l)
-                    }
-                    None => None,
-                };
-                Ok::<_, BaseError>((changes, life))
+            if again.is_empty() || !committed {
+                failed.append(&mut waiting);
+                break;
             }
-            .await;
-            out.warnings.append(&mut warnings);
-            // a module that fails is reported and left as it was; the other modules go on
-            match res {
-                Ok((changes, _)) if changes.is_empty() => sess.abort().await,
-                Ok((changes, life)) => {
-                    let sess = match life {
-                        Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await,
-                        None => Ok(sess),
-                    };
-                    let done = match sess {
-                        Ok(mut sess) => {
-                            sess.mark_wrote();
-                            sess.finish(self, &mut gctx, true).await.map(|_| ())
-                        }
-                        Err(e) => Err(e),
-                    };
-                    match done {
-                        Ok(()) => out.changes.extend(changes),
-                        Err(e) => out.failed.push(e.with("module", name)),
-                    }
-                }
-                Err(e) => {
-                    sess.abort().await;
-                    out.failed.push(e.with("module", name));
-                }
-            }
+            todo = again;
         }
+        out.failed = failed;
+        // a warning may be noted again when a module is tried again
+        let mut seen = std::collections::HashSet::new();
+        out.warnings.retain(|w| seen.insert(w.clone()));
         // the tenant opens for the running catalog; a failed module or one waiting for module
         // code stays blocked and makes the record incomplete (repeated at the next start)
         let complete = out.failed.is_empty() && !out.warnings.iter().any(|w| w.ends_with(WAIT_FOR_CODE));
-        self.record_sync(tenant, complete).await?;
+        let held: Vec<(String, String)> =
+            out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone()))).collect();
+        self.record_sync(tenant, &held, complete).await?;
         Ok(out)
     }
 
+    /// Sync one module in a tenant, in a transaction of its own; `Ok(true)` when it changed
+    /// something (committed), `Err` when it failed (nothing of it changed).
+    async fn sync_module(&self, tenant: Uuid, m: &i3cm_core::catalog::Module, rooms: &RoomTree, inactive: &std::collections::BTreeSet<String>, development: bool, out: &mut ModuleSync) -> Result<bool> {
+        let name = m.name.clone();
+        let root = rooms.root;
+        let mut gctx = Ctx {
+            tenant,
+            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), guardian: true, drone: false },
+            rooms: rooms.clone(),
+            inactive: inactive.clone(),
+            development,
+            time_zone: None,
+            order: Default::default(),
+        };
+        let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
+        // module rooms, profiles and carriers are tenant-wide state: one sync at a time; an
+        // advisory lock of its own, not the tenant clock (taken last, at commit, after objects)
+        sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
+        // what exists, read with the tenant held
+        let (have_rooms, have_profiles, have_carriers) = {
+            let c = sess.client();
+            let have_rooms: HashMap<String, Uuid> =
+                c.query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+            let have_profiles: Vec<String> = c
+                .query("SELECT name FROM profile WHERE tenant_id=$1 AND name LIKE $2", &[&tenant, &format!("{name}:%")])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            let have_carriers: HashMap<String, Uuid> = c
+                .query("SELECT name, account FROM module_carrier WHERE tenant_id=$1 AND module=$2", &[&tenant, &name])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect();
+            (have_rooms, have_profiles, have_carriers)
+        };
+        for p in &have_profiles {
+            if !m.profiles.iter().any(|d| &d.name == p) {
+                out.warnings.push(format!("{name}: profile {p} is no longer defined by the module (kept)"));
+            }
+        }
+        let mut warnings: Vec<String> = vec![];
+        let res = async {
+            let mut changes = vec![];
+            let mut room_ids = have_rooms.clone();
+            for r in m.rooms.iter().filter(|r| !have_rooms.contains_key(*r)) {
+                let local = format!("room:{r}");
+                let id = sess
+                    .apply(self, &mut gctx, &Op::Create { local: Some(local.clone()), room: None, types: [("base:Room".into(), attrs(json!({"name": r})))].into() })
+                    .await?
+                    .ok_or_else(|| BaseError::internal("room not created"))?;
+                sess.apply(self, &mut gctx, &Op::Link { reference: "base:Room.parent".into(), from: local, to: root.to_string(), rank: None }).await?;
+                sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, r, &id]).await.map_err(db)?;
+                room_ids.insert(r.clone(), id);
+                changes.push(format!("{name}: room {r} created"));
+            }
+            // a room found nowhere refuses the sync instead of landing on root
+            for p in &m.profiles {
+                for r in &p.rights {
+                    if r.room != "root" && !room_ids.contains_key(&r.room) {
+                        return Err(BaseError::invalid("profile.foreign_room", "a profile names a room that does not exist in the tenant")
+                            .hint("activate the module the room belongs to first (it must be in `requires`)")
+                            .with("profile", p.name.clone())
+                            .with("room", r.room.clone()));
+                    }
+                }
+            }
+            let room_of = |n: &str| -> Uuid { if n == "root" { root } else { room_ids.get(n).copied().unwrap_or(root) } };
+            for p in &m.profiles {
+                let c = sess.client();
+                let want: Vec<RightRow> = p
+                    .rights
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let sign = match r.sign {
+                            Sign::Plus => "+",
+                            Sign::Minus => "-",
+                            Sign::Block => "block",
+                        };
+                        (i as i32, sign.to_string(), r.art.iter().map(|a| a.as_str().to_string()).collect(), r.types.clone(), room_of(&r.room), r.when.clone())
+                    })
+                    .collect();
+                let mut want_inc = p.includes.clone();
+                want_inc.sort();
+                if !have_profiles.contains(&p.name) {
+                    c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
+                    changes.push(format!("{name}: profile {} created", p.name));
+                } else {
+                    let have: Vec<RightRow> = c
+                        .query("SELECT idx, sign, arts, types, room_id, cond FROM profile_right WHERE tenant_id=$1 AND profile=$2 ORDER BY idx", &[&tenant, &p.name])
+                        .await
+                        .map_err(db)?
+                        .iter()
+                        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
+                        .collect();
+                    let mut have_inc: Vec<String> =
+                        c.query("SELECT includes FROM profile_include WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                    have_inc.sort();
+                    let guardian: bool = c.query_one("SELECT guardian FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name]).await.map_err(db)?.get(0);
+                    if have == want && have_inc == want_inc && guardian == guardian_of(p) {
+                        continue;
+                    }
+                    c.execute("UPDATE profile SET guardian=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
+                    c.execute("DELETE FROM profile_right WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
+                    c.execute("DELETE FROM profile_include WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
+                    changes.push(format!("{name}: profile {} updated", p.name));
+                }
+                for (i, sign, arts, types, room, cond) in &want {
+                    c.execute(
+                        "INSERT INTO profile_right (tenant_id, profile, idx, sign, arts, types, room_id, cond) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+                        &[&tenant, &p.name, i, sign, arts, types, room, cond],
+                    )
+                    .await
+                    .map_err(db)?;
+                }
+                for inc in &want_inc {
+                    c.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1,$2,$3)", &[&tenant, &p.name, inc]).await.map_err(db)?;
+                }
+            }
+            for cr in &m.carriers {
+                let owner: Option<String> = sess
+                    .client()
+                    .query_opt("SELECT module FROM module_carrier WHERE tenant_id=$1 AND name=$2", &[&tenant, &cr.name])
+                    .await
+                    .map_err(db)?
+                    .map(|r| r.get(0));
+                if let Some(o) = owner.filter(|o| o != &name) {
+                    warnings.push(format!("{name}: carrier {} belongs to module {o} (skipped)", cr.name));
+                    continue;
+                }
+                let id = match have_carriers.get(&cr.name) {
+                    Some(id) => *id,
+                    None => {
+                        let id = sess
+                            .apply(self, &mut gctx, &Op::Create { local: Some(format!("carrier:{}", cr.name)), room: None, types: [("base:AgentAccount".into(), attrs(json!({"login": cr.name, "purpose": format!("module {name}")})))].into() })
+                            .await?
+                            .ok_or_else(|| BaseError::internal("carrier not created"))?;
+                        sess.client()
+                            .execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1,$2,$3,$4)", &[&tenant, &name, &cr.name, &id])
+                            .await
+                            .map_err(db)?;
+                        changes.push(format!("{name}: carrier {} created", cr.name));
+                        id
+                    }
+                };
+                let txn = sess.txn;
+                for p in &cr.profiles {
+                    let has: bool = sess
+                        .client()
+                        .query_one("SELECT EXISTS (SELECT 1 FROM assignment WHERE tenant_id=$1 AND carrier=$2 AND profile=$3 AND valid_to IS NULL)", &[&tenant, &id, p])
+                        .await
+                        .map_err(db)?
+                        .get(0);
+                    if !has {
+                        sess.client()
+                            .execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &Uuid::new_v4(), p, &id, &txn])
+                            .await
+                            .map_err(db)?;
+                        changes.push(format!("{name}: carrier {} assigned {p}", cr.name));
+                    }
+                }
+            }
+            // lifecycle: a module first seen here runs its `activate` hooks (a mandatory module
+            // in a new tenant, a module active before versions were recorded), a changed
+            // version its `upgrade` hooks; without module code the version waits unrecorded
+            let had: Option<Option<String>> =
+                sess.client().query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.map(|r| r.get(0));
+            let life = match &had {
+                None => Some(("activate", json!({ "on": "activate", "module": name, "version": m.version }))),
+                Some(v) if *v != m.version => match version_order(v.as_deref(), m.version.as_deref()) {
+                    // a recorded version above the installed one: an older container of a
+                    // rolling deploy; no hook runs and the record stays
+                    Some(std::cmp::Ordering::Greater) => {
+                        warnings.push(format!(
+                            "{name}: recorded version {} is newer than the installed {}: no hook runs, the record stays",
+                            v.as_deref().unwrap_or("-"),
+                            m.version.as_deref().unwrap_or("-")
+                        ));
+                        None
+                    }
+                    Some(std::cmp::Ordering::Equal) => None,
+                    _ => Some(("upgrade", json!({ "on": "upgrade", "module": name, "from": v, "to": m.version }))),
+                },
+                Some(_) => None,
+            };
+            let life = match life {
+                Some((on, _)) if self.has_lifecycle(&name, on) && self.order_runner().is_none() => {
+                    warnings.push(format!("{name}: {on}{WAIT_FOR_CODE}"));
+                    None
+                }
+                Some(l) => {
+                    sess.client()
+                        .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
+                        .await
+                        .map_err(db)?;
+                    changes.push(match &had {
+                        Some(v) => format!("{name}: version {} after {}", m.version.as_deref().unwrap_or("-"), v.as_deref().unwrap_or("-")),
+                        None => format!("{name}: version {} recorded", m.version.as_deref().unwrap_or("-")),
+                    });
+                    Some(l)
+                }
+                None => None,
+            };
+            Ok::<_, BaseError>((changes, life))
+        }
+        .await;
+        out.warnings.append(&mut warnings);
+        // a module that fails is reported and left as it was; the other modules go on
+        match res {
+            Ok((changes, _)) if changes.is_empty() => {
+                sess.abort().await;
+                Ok(false)
+            }
+            Ok((changes, life)) => {
+                let sess = match life {
+                    Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await,
+                    None => Ok(sess),
+                };
+                let mut sess = sess?;
+                sess.mark_wrote();
+                sess.finish(self, &mut gctx, true).await?;
+                out.changes.extend(changes);
+                Ok(true)
+            }
+            Err(e) => {
+                sess.abort().await;
+                Err(e)
+            }
+        }
+    }
+
     /// `sync_modules` for every tenant whose sync for the running catalog did not run completely
-    /// yet (server start). Several containers starting at once wait for each other (advisory
-    /// lock), so the second finds nothing left to do.
+    /// yet (server start). Several containers starting at once serialise per tenant, so the
+    /// later one finds nothing left to change.
     pub async fn sync_modules_all(&self) -> Result<Vec<ModuleSync>> {
         self.sync_modules_all_with(1, false).await
     }
@@ -989,43 +1020,32 @@ impl Store {
     /// sync runs in this process already (such a priority sync) is left to it.
     pub async fn sync_modules_all_with(&self, parallel: usize, force: bool) -> Result<Vec<ModuleSync>> {
         use futures_util::StreamExt;
-        // the lock needs a connection of its own besides the ones the sync uses
-        let lock = if self.pool.status().max_size >= 2 {
-            let c = self.client().await?;
-            c.execute("SELECT pg_advisory_lock($1)", &[&SYNC_LOCK]).await.map_err(db)?;
-            Some(c)
-        } else {
-            None
-        };
-        // each tenant's sync needs a connection or two besides the lock's
-        let parallel = parallel.clamp(1, (self.pool.status().max_size / 2).max(1));
-        let res = async {
-            let tenants = self.tenant_ids().await?;
-            // one tenant's failure (a refusing lifecycle hook, say) does not hold up the others
-            let out: Vec<Option<ModuleSync>> = futures_util::stream::iter(tenants)
-                .map(|t| async move {
-                    if !force {
-                        match self.sync_complete(t).await {
-                            Ok(true) => return None,
-                            Ok(false) => {}
-                            Err(e) => return Some(ModuleSync { tenant: t, failed: vec![e], ..Default::default() }),
-                        }
+        // the syncs of this process share the slots of the gate; the background pass leaves one
+        // of them to the priority syncs of tenants asked for meanwhile
+        let slots = self.gate.slot_count;
+        let parallel = parallel.clamp(1, if slots > 1 { slots - 1 } else { 1 });
+        let tenants = self.tenant_ids().await?;
+        // one tenant's failure (a refusing lifecycle hook, say) does not hold up the others;
+        // several containers syncing at once serialise per tenant (the advisory lock of each
+        // module's sync), and the later one finds nothing left to change
+        let out: Vec<Option<ModuleSync>> = futures_util::stream::iter(tenants)
+            .map(|t| async move {
+                if !force {
+                    match self.sync_complete(t).await {
+                        Ok(true) => return None,
+                        Ok(false) => {}
+                        Err(e) => return Some(ModuleSync { tenant: t, failed: vec![e], ..Default::default() }),
                     }
-                    match self.sync_tenant_once(t).await? {
-                        Ok(s) => Some(s),
-                        Err(e) => Some(ModuleSync { tenant: t, failed: vec![e], ..Default::default() }),
-                    }
-                })
-                .buffer_unordered(parallel)
-                .collect()
-                .await;
-            Ok(out.into_iter().flatten().collect())
-        }
-        .await;
-        if let Some(c) = lock {
-            let _ = c.execute("SELECT pg_advisory_unlock($1)", &[&SYNC_LOCK]).await;
-        }
-        res
+                }
+                match self.sync_tenant_once(t).await? {
+                    Ok(s) => Some(s),
+                    Err(e) => Some(ModuleSync { tenant: t, failed: vec![e], ..Default::default() }),
+                }
+            })
+            .buffer_unordered(parallel)
+            .collect()
+            .await;
+        Ok(out.into_iter().flatten().collect())
     }
 
     /// `sync_modules` for one tenant by name (operator: repeat a failed sync).

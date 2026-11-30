@@ -752,7 +752,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 | `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of its installed package (from the installation record); a module without one carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
-| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A module with lifecycle hooks whose hooks have not run for its installed version in the tenant (a failed upgrade, a server without module code) answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds |
+| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
 
 With module code loaded (`--modules-dir`), every write runs the hooks of the modules around each
@@ -808,7 +808,10 @@ See [modules.md](modules.md) and the operator documentation.
 
 After a server start with new module versions, a tenant whose module sync has not run yet
 answers every request with `503 tenant.syncing` and the header `Retry-After` (seconds; the
-error's `params.retryAfter` says the same). Repeat the request after that time. The read-only
-self-description answers meanwhile: `GET /v1/catalog`, `/v1/types`, `/v1/types/{t}`,
-`/v1/modules`, `/v1/me`. The first such request brings the tenant forward, so the wait is short;
-the error comes before anything is read or written.
+error's `params.retryAfter` says the same). Repeat the request after that time; the browser UI,
+`i3cm-client` and the command line (with its file system) do so on their own for up to a minute
+per call. Answered meanwhile: `GET /v1/catalog`, `/v1/types`, `/v1/types/{t}`, `/v1/modules`
+(read-only self-description), `GET /v1/me` with only `id` and `_tenant` (`"syncing": true`), and
+`POST /v1/session/signout`. Every other request waits, `POST /v1/invitations/redeem` included (the
+invitation stays unused). The first such request brings the tenant forward, so the wait is short;
+the error comes before anything of the tenant is read or written.
