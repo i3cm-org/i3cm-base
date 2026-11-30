@@ -16,24 +16,34 @@
 //! take from it. A tenant is queued once; a request moves it to the front. A caller that waits for
 //! a tenant whose sync is already under way gets the result of a fresh sync after it.
 //!
+//! **Serving instances.** A process that serves requests registers as an instance
+//! (`server_instance`): it draws a `generation` from a database sequence (strictly increasing,
+//! unique, independent of any clock) and keeps a heartbeat. An instance counts as live while its
+//! heartbeat is younger than `I3CM_INSTANCE_ALIVE` seconds. Tools and the command line do not
+//! register: what they record carries no generation and counts as oldest.
+//!
 //! **What "synced" means** is stored per tenant and catalog (`tenant_sync`): a `state`
-//! (`complete`; `held_modules`: open, failed modules held in `module_held`; `stale`: a container
-//! of another catalog synced the tenant since) and an `epoch`, the start of the latest container
-//! that recorded a sync for the catalog. **The container started last decides**: a container
-//! finds a tenant open when its own row is `complete` or `held_modules`, or when the latest
-//! record is of another catalog by a container started after it (it is the older version of a
-//! rolling deploy: it serves the tenant as the newer version left it and never syncs it back).
-//! A container started after the latest record (a newer version, or a rollback) brings the
-//! tenant to its own catalog first. What a process saw open is remembered for at most
-//! `OPEN_TTL`, so it sees a row changed by another container within that time.
+//! (`complete`; `held_modules`: open, failed modules held in `module_held`; `stale`: a sync of
+//! another catalog came since) and the `generation` of the latest instance that recorded a sync
+//! for the catalog. **The live instance started last decides**: an instance finds a tenant open
+//! when its own row is `complete` or `held_modules`, or when the latest record is of another
+//! catalog by a later generation and an instance of that catalog with a later generation is
+//! still live (it is the older version of a rolling deploy: it serves the tenant as the newer
+//! version left it and does not sync it back). Once no such instance is live any more, the
+//! tenant is no longer superseded: the instance syncs it to its own catalog (at the next request,
+//! by the scheduler, or by the heartbeat, which queues the tenants it served as superseded). An
+//! instance started after the latest record (a newer version, or a rollback) brings the tenant to
+//! its own catalog first. What a process saw open is remembered for at most `OPEN_TTL`.
 //!
 //! **What fails a sync as a whole** is a fault of the database or the connection, which another
 //! try may not meet: no connection in time, a lost connection, SQLSTATE classes 08, 40, 53, 58,
 //! XX and 57P (shutdown, not a cancelled statement), the tenant's lock not got in time. Nothing
 //! is recorded, the tenant stays closed and is tried again. Everything else (module code,
 //! definitions, any other database error, a cancelled statement, an order to repeat) fails only
-//! the module it happened in. A module named by `STRIKES` whole failures in a row is held, so
-//! that the tenant opens.
+//! the module it happened in. Only faults a module's own statements can cause (classes 40, 58
+//! and XX) count as strikes against the module: one named by `STRIKES` whole failures in a row is
+//! held, so that the tenant opens. A full pool, a lost connection (08), missing resources (53)
+//! and waiting for another instance's sync of the tenant never strike a module.
 
 use crate::context::db;
 use crate::tenant::ModuleSync;
@@ -81,6 +91,15 @@ pub const LOCK_TIMEOUT_SECS: u64 = 30;
 /// The error of a sync that did not get the tenant's lock in time.
 pub const LOCK_TIMEOUT_ID: &str = "module_sync.lock_timeout";
 
+/// Default seconds between heartbeats of a serving instance (`I3CM_INSTANCE_HEARTBEAT`).
+pub const HEARTBEAT_SECS: u64 = 10;
+
+/// Default seconds an instance counts as live after its last heartbeat (`I3CM_INSTANCE_ALIVE`).
+pub const ALIVE_SECS: u64 = 60;
+
+/// Instances not seen for this long are removed from `server_instance`.
+const INSTANCE_KEEP_HOURS: i32 = 24;
+
 /// The advisory lock of a tenant's sync (also taken by tests to hold a sync).
 pub const SYNC_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))";
 
@@ -124,7 +143,12 @@ impl Queue {
 struct Failing {
     at: Instant,
     since: DateTime<Utc>,
+    /// Failures in a row (waiting for another instance's lock not counted).
     count: u32,
+    /// Lock timeouts in a row: waiting for another instance's sync of the tenant.
+    waits: u32,
+    /// Whether the tenant was open when the last sync failed (a retry of held modules).
+    open: bool,
     module: Option<String>,
     module_count: u32,
     error: BaseError,
@@ -133,8 +157,19 @@ struct Failing {
 /// Per process: the catalog's fingerprint, its start, what was seen open, the queue, the slots.
 pub(crate) struct SyncGate {
     pub(crate) catalog: String,
-    started: OnceLock<DateTime<Utc>>,
+    /// This process's generation, once it registered as a serving instance.
+    generation: OnceLock<i64>,
     lock_timeout_secs: AtomicU64,
+    heartbeat_secs: AtomicU64,
+    alive_secs: AtomicU64,
+    /// Set when the instance retires: the heartbeat stops.
+    retired: AtomicBool,
+    /// Live instances per catalog, as of the last heartbeat.
+    live: Mutex<HashMap<String, usize>>,
+    /// Tenants this instance serves as left by a later-started live instance of another catalog.
+    superseded: Mutex<HashSet<Uuid>>,
+    /// Tenants found superseded since the last heartbeat (logged there, once per heartbeat).
+    newly_superseded: AtomicUsize,
     /// Tenants seen open: when, and whether modules were held.
     open: Mutex<HashMap<Uuid, (Instant, bool)>>,
     /// When the scheduler last queued a tenant with held modules.
@@ -157,8 +192,14 @@ impl SyncGate {
         let slots = slots.max(1);
         SyncGate {
             catalog: fingerprint(model),
-            started: OnceLock::new(),
+            generation: OnceLock::new(),
             lock_timeout_secs: AtomicU64::new(lock_timeout_secs.max(1)),
+            heartbeat_secs: AtomicU64::new(env_secs("I3CM_INSTANCE_HEARTBEAT", HEARTBEAT_SECS)),
+            alive_secs: AtomicU64::new(env_secs("I3CM_INSTANCE_ALIVE", ALIVE_SECS)),
+            retired: AtomicBool::new(false),
+            live: Default::default(),
+            superseded: Default::default(),
+            newly_superseded: AtomicUsize::new(0),
             open: Default::default(),
             held_nudged: Default::default(),
             failing: Default::default(),
@@ -173,14 +214,18 @@ impl SyncGate {
         }
     }
 
-    /// The start of this process by the database's clock (set once at connect).
-    pub(crate) fn set_started(&self, at: DateTime<Utc>) {
-        let _ = self.started.set(at);
+    /// This process's generation: `None` for a process that does not serve (tools, the CLI).
+    pub(crate) fn generation(&self) -> Option<i64> {
+        self.generation.get().copied()
     }
 
-    fn started(&self) -> DateTime<Utc> {
-        *self.started.get().unwrap_or(&DateTime::<Utc>::MIN_UTC)
+    fn alive(&self) -> f64 {
+        self.alive_secs.load(Ordering::SeqCst) as f64
     }
+}
+
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(default)
 }
 
 /// How many syncs may run at a time with a pool of `pool_size` connections: a sync holds up to
@@ -247,26 +292,60 @@ pub(crate) fn whole_sync_failure(e: &BaseError) -> bool {
     }
 }
 
-/// One row of `tenant_sync` of a tenant.
+/// Whether a sync failed as a whole counts as a strike against the module it failed in: only
+/// faults the module's own statements can cause (SQLSTATE classes 40, 58 and XX), not a full
+/// pool, a lost connection, missing resources or waiting for another instance's lock.
+pub(crate) fn strikes_module(e: &BaseError) -> bool {
+    whole_sync_failure(e) && e.params.get("sqlstate").and_then(Value::as_str).is_some_and(|s| ["40", "58", "XX"].iter().any(|c| s.starts_with(c)))
+}
+
+/// One row of `tenant_sync` of a tenant, with whether an instance of its catalog with a
+/// generation after the reader's is live.
 #[derive(Clone, Debug)]
 pub(crate) struct SyncRow {
     pub(crate) catalog: String,
     pub(crate) state: String,
-    pub(crate) epoch: Option<DateTime<Utc>>,
+    pub(crate) generation: Option<i64>,
+    pub(crate) live_later: bool,
 }
 
-/// Whether the latest record of a tenant is of another catalog, by a container started after
-/// this one (rows without an epoch count as oldest).
-pub(crate) fn superseded(rows: &[SyncRow], mine: &str, started: DateTime<Utc>) -> bool {
-    rows.iter().max_by_key(|r| r.epoch).is_some_and(|r| r.catalog != mine && r.epoch.is_some_and(|e| e > started))
+/// Whether the latest record of a tenant is of another catalog, by an instance of a later
+/// generation than `mine`, while an instance of that catalog with a later generation is live.
+/// Rows without a generation count as oldest; a process without a generation (not serving) is
+/// never superseded. Generations are unique; rows without one tie, broken by the catalog.
+pub(crate) fn superseded(rows: &[SyncRow], mine: &str, generation: Option<i64>) -> bool {
+    let Some(g) = generation else { return false };
+    rows.iter()
+        .max_by(|a, b| a.generation.cmp(&b.generation).then_with(|| a.catalog.cmp(&b.catalog)))
+        .is_some_and(|r| r.catalog != mine && r.generation.is_some_and(|e| e > g) && r.live_later)
 }
 
-/// Whether a tenant is open for a container (and whether modules are held there).
-pub(crate) fn open_for(rows: &[SyncRow], mine: &str, started: DateTime<Utc>) -> (bool, bool) {
+/// How a tenant stands for an instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// Its own record is complete.
+    Open,
+    /// Its own record left modules held.
+    Held,
+    /// Served as a later-started live instance of another catalog left it.
+    Superseded,
+    /// It has to be synced first.
+    Closed,
+}
+
+impl Standing {
+    fn open(self) -> bool {
+        self != Standing::Closed
+    }
+}
+
+/// How a tenant stands for an instance.
+pub(crate) fn open_for(rows: &[SyncRow], mine: &str, generation: Option<i64>) -> Standing {
     match rows.iter().find(|r| r.catalog == mine).map(|r| r.state.as_str()) {
-        Some("complete") => (true, false),
-        Some("held_modules") => (true, true),
-        _ => (superseded(rows, mine, started), false),
+        Some("complete") => Standing::Open,
+        Some("held_modules") => Standing::Held,
+        _ if superseded(rows, mine, generation) => Standing::Superseded,
+        _ => Standing::Closed,
     }
 }
 
@@ -317,12 +396,18 @@ impl Store {
     }
 
     pub(crate) async fn sync_rows<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Vec<SyncRow>> {
-        Ok(c.query("SELECT catalog, COALESCE(state, CASE WHEN complete THEN 'complete' ELSE 'held_modules' END), epoch FROM tenant_sync WHERE tenant_id=$1", &[&tenant])
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| SyncRow { catalog: r.get(0), state: r.get(1), epoch: r.get(2) })
-            .collect())
+        let generation = self.gate.generation();
+        Ok(c.query(
+            "SELECT s.catalog, s.state, s.generation, EXISTS (SELECT 1 FROM server_instance i WHERE i.catalog = s.catalog \
+             AND i.last_seen > clock_timestamp() - make_interval(secs => $2) AND ($3::bigint IS NULL OR i.generation > $3)) \
+             FROM tenant_sync s WHERE s.tenant_id=$1",
+            &[&tenant, &self.gate.alive(), &generation],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| SyncRow { catalog: r.get(0), state: r.get(1), generation: r.get(2), live_later: r.get(3) })
+        .collect())
     }
 
     /// `tenant_synced` on a given connection.
@@ -331,13 +416,122 @@ impl Store {
             return Ok(true);
         }
         let rows = self.sync_rows(c, tenant).await?;
-        let (open, held) = open_for(&rows, &self.gate.catalog, self.gate.started());
-        if open {
-            self.note_open(tenant, held);
+        let standing = open_for(&rows, &self.gate.catalog, self.gate.generation());
+        if standing == Standing::Superseded {
+            self.note_superseded(tenant);
+        }
+        if standing.open() {
+            self.note_open(tenant, standing == Standing::Held);
         } else {
             self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant);
         }
-        Ok(open)
+        Ok(standing.open())
+    }
+
+    /// The tenant is served as a later-started live instance of another catalog left it.
+    pub(crate) fn note_superseded(&self, tenant: Uuid) {
+        if self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).insert(tenant) {
+            self.gate.newly_superseded.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Register this process as a serving instance: draw its generation, record it as live and
+    /// keep a heartbeat. Only processes that serve requests call it, once, before they serve.
+    pub async fn register_instance(&self) -> Result<i64> {
+        if let Some(g) = self.gate.generation() {
+            return Ok(g);
+        }
+        let c = self.client().await?;
+        let g: i64 = c.query_one("SELECT nextval('server_generation')", &[]).await.map_err(db)?.get(0);
+        let host = std::env::var("HOSTNAME").unwrap_or_default();
+        c.execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3)", &[&g, &self.gate.catalog, &host]).await.map_err(db)?;
+        drop(c);
+        let _ = self.gate.generation.set(g);
+        self.heartbeat_once().await;
+        let store = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(store.gate.heartbeat_secs.load(Ordering::SeqCst))).await;
+                if store.gate.retired.load(Ordering::SeqCst) {
+                    return;
+                }
+                store.heartbeat_once().await;
+            }
+        });
+        tracing::info!(generation = g, catalog = %self.gate.catalog, "registered as a serving instance");
+        Ok(g)
+    }
+
+    /// Retire this instance (shutdown, tests): the heartbeat stops and its row goes, so that other
+    /// instances no longer count it as live.
+    pub async fn retire_instance(&self) -> Result<()> {
+        self.gate.retired.store(true, Ordering::SeqCst);
+        if let Some(g) = self.gate.generation() {
+            let c = self.client().await?;
+            c.execute("DELETE FROM server_instance WHERE generation=$1", &[&g]).await.map_err(db)?;
+        }
+        Ok(())
+    }
+
+    /// Set the heartbeat interval and how long an instance counts as live (seconds; tests).
+    pub fn set_instance_timing(&self, heartbeat_secs: u64, alive_secs: u64) {
+        self.gate.heartbeat_secs.store(heartbeat_secs.max(1), Ordering::SeqCst);
+        self.gate.alive_secs.store(alive_secs.max(1), Ordering::SeqCst);
+    }
+
+    /// One heartbeat: mark this instance live, drop long-gone instances, count the live ones per
+    /// catalog, and look again at the tenants served as superseded: one no longer superseded (no
+    /// live instance of the superseding catalog left) is queued to be synced to this catalog.
+    pub async fn heartbeat_once(&self) {
+        if let Err(e) = self.heartbeat_inner().await {
+            tracing::warn!(error = %e.error_id, description = %e.description, "instance heartbeat failed");
+        }
+    }
+
+    async fn heartbeat_inner(&self) -> Result<()> {
+        let Some(g) = self.gate.generation() else { return Ok(()) };
+        if self.gate.retired.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let c = self.client().await?;
+        let n = c.execute("UPDATE server_instance SET last_seen=clock_timestamp() WHERE generation=$1", &[&g]).await.map_err(db)?;
+        if n == 0 {
+            let host = std::env::var("HOSTNAME").unwrap_or_default();
+            c.execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", &[&g, &self.gate.catalog, &host]).await.map_err(db)?;
+        }
+        c.execute("DELETE FROM server_instance WHERE last_seen < now() - make_interval(hours => $1)", &[&INSTANCE_KEEP_HOURS]).await.map_err(db)?;
+        let live: HashMap<String, usize> = c
+            .query("SELECT catalog, count(*) FROM server_instance WHERE last_seen > clock_timestamp() - make_interval(secs => $1) GROUP BY catalog", &[&self.gate.alive()])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as usize))
+            .collect();
+        *self.gate.live.lock().unwrap_or_else(|e| e.into_inner()) = live;
+        let newly = self.gate.newly_superseded.swap(0, Ordering::SeqCst);
+        if newly > 0 {
+            tracing::warn!(tenants = newly, "tenants served as a later-started live instance of another catalog left them; this instance does not sync them while that instance is live");
+        }
+        let watched: Vec<Uuid> = self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+        let mut back = 0usize;
+        for t in watched {
+            let rows = self.sync_rows(&**c, t).await?;
+            match open_for(&rows, &self.gate.catalog, Some(g)) {
+                Standing::Superseded => {}
+                standing => {
+                    self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
+                    if standing == Standing::Closed {
+                        self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
+                        self.enqueue(t, false, false, None);
+                        back += 1;
+                    }
+                }
+            }
+        }
+        if back > 0 {
+            tracing::warn!(tenants = back, "tenants no longer superseded (no live instance of the later catalog left); syncing them to this instance's catalog");
+        }
+        Ok(())
     }
 
     /// `Ok` for an open tenant, else `tenant.syncing` (and the tenant is queued first).
@@ -538,26 +732,38 @@ impl Store {
         let slot = Slot { gate: &self.gate, _permit: permit };
         let res = self.sync_tenant_locked(tenant, force).await;
         drop(slot);
+        let Err(e) = &res else {
+            self.gate.failing.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant);
+            return res;
+        };
+        // waiting for another instance's sync of the tenant is not a failure of this one
+        let waiting = e.error_id == LOCK_TIMEOUT_ID;
+        // a failed retry of held modules leaves an open tenant open
+        let open = !waiting && self.tenant_synced(tenant).await.unwrap_or(false);
         let mut f = self.gate.failing.lock().unwrap_or_else(|e| e.into_inner());
-        match &res {
-            Ok(_) => {
-                f.remove(&tenant);
-            }
-            Err(e) => {
-                let prev = f.get(&tenant).cloned();
-                let count = prev.as_ref().map(|p| p.count).unwrap_or(0) + 1;
-                let module = e.params.get("module").and_then(Value::as_str).map(str::to_string);
-                let module_count = match &prev {
-                    Some(p) if module.is_some() && p.module == module => p.module_count + 1,
-                    _ if module.is_some() => 1,
-                    _ => 0,
-                };
-                let since = prev.map(|p| p.since).unwrap_or_else(Utc::now);
-                f.insert(tenant, Failing { at: Instant::now(), since, count, module, module_count, error: e.clone() });
-                if count >= ALARM_AFTER {
-                    tracing::error!(alarm = "module_sync.failing", %tenant, failures = count, error = %e.error_id, description = %e.description, "the module sync of a tenant keeps failing as a whole; the tenant stays closed (`GET /v1/operator/modules/sync`)");
-                }
-            }
+        let prev = f.get(&tenant).cloned();
+        let (count, waits) = match &prev {
+            Some(p) if waiting => (p.count, p.waits + 1),
+            Some(p) => (p.count + 1, 0),
+            None if waiting => (0, 1),
+            None => (1, 0),
+        };
+        let module = e.params.get("module").and_then(Value::as_str).map(str::to_string);
+        let module_count = match &prev {
+            _ if module.is_none() => prev.as_ref().map(|p| p.module_count).unwrap_or(0),
+            Some(p) if p.module == module => p.module_count + 1,
+            _ => 1,
+        };
+        let module = module.or_else(|| prev.as_ref().and_then(|p| p.module.clone()));
+        let since = prev.map(|p| p.since).unwrap_or_else(Utc::now);
+        f.insert(tenant, Failing { at: Instant::now(), since, count, waits, open, module, module_count, error: e.clone() });
+        drop(f);
+        if waiting && waits >= ALARM_AFTER {
+            tracing::warn!(alarm = "module_sync.waiting", %tenant, waits, "the module sync of a tenant keeps waiting for another instance's sync of it (its lock is held longer than I3CM_MODULE_SYNC_LOCK_TIMEOUT); the tenant stays closed until that sync ends");
+        } else if !waiting && open && count >= ALARM_AFTER {
+            tracing::warn!(%tenant, failures = count, error = %e.error_id, description = %e.description, "the retry of a tenant's held modules keeps failing as a whole; the tenant stays open, its held modules stay held");
+        } else if !waiting && count >= ALARM_AFTER {
+            tracing::error!(alarm = "module_sync.failing", %tenant, failures = count, error = %e.error_id, description = %e.description, "the module sync of a tenant keeps failing as a whole; the tenant stays closed (`GET /v1/operator/modules/sync`)");
         }
         res
     }
@@ -594,10 +800,9 @@ impl Store {
         self.gate.lock_timeout_secs.store(secs.max(1), Ordering::SeqCst);
     }
 
-    /// Whether the latest record of the tenant is another catalog's, by a container started after
-    /// this one (read under the tenant's lock).
+    /// Whether the tenant is superseded for this instance (read under the tenant's lock).
     pub(crate) fn is_superseded(&self, rows: &[SyncRow]) -> bool {
-        superseded(rows, &self.gate.catalog, self.gate.started())
+        superseded(rows, &self.gate.catalog, self.gate.generation())
     }
 
     /// How many syncs may run at a time in this process, and the most that ran at once so far
@@ -618,11 +823,17 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|(t, f)| json!({ "tenant": t, "failures": f.count, "since": f.since, "module": f.module, "error": f.error, "alarm": f.count >= ALARM_AFTER }))
+            .map(|(t, f)| {
+                json!({ "tenant": t, "failures": f.count, "waits": f.waits, "tenantOpen": f.open, "since": f.since, "module": f.module, "error": f.error,
+                        "alarm": !f.open && (f.count >= ALARM_AFTER || f.waits >= ALARM_AFTER) })
+            })
             .collect();
+        let live: serde_json::Map<String, Value> = self.gate.live.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         json!({
             "catalog": self.gate.catalog,
-            "started": self.gate.started.get(),
+            "generation": self.gate.generation(),
+            "liveInstances": live,
+            "supersededTenants": self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).len(),
             "slots": self.gate.slot_count,
             "peak": self.gate.peak.load(Ordering::SeqCst),
             "running": running,
@@ -634,17 +845,17 @@ impl Store {
     }
 
     /// Record a tenant's sync for the running catalog inside the transaction that holds the
-    /// tenant's sync lock: its state, this process's start as the epoch (never lowered), the
+    /// tenant's sync lock: its state, this process's generation (never lowered; none for a tool), the
     /// modules it left failed (held until a later sync succeeds). The rows of other catalogs
     /// become `stale`; rows of catalogs not synced for `KEEP_DAYS` go.
     pub(crate) async fn record_sync_on<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, failed: &[(String, String)], complete: bool) -> Result<()> {
         let state = if complete { "complete" } else { "held_modules" };
-        let epoch = self.gate.started();
+        let generation = self.gate.generation();
         c.execute(
-            "INSERT INTO tenant_sync (tenant_id, catalog, complete, state, epoch) VALUES ($1,$2,$3,$4,$5) \
+            "INSERT INTO tenant_sync (tenant_id, catalog, complete, state, generation) VALUES ($1,$2,$3,$4,$5) \
              ON CONFLICT (tenant_id, catalog) DO UPDATE SET complete=EXCLUDED.complete, state=EXCLUDED.state, synced_at=now(), \
-             epoch=GREATEST(tenant_sync.epoch, EXCLUDED.epoch)",
-            &[&tenant, &self.gate.catalog, &complete, &state, &epoch],
+             generation=GREATEST(tenant_sync.generation, EXCLUDED.generation)",
+            &[&tenant, &self.gate.catalog, &complete, &state, &generation],
         )
         .await
         .map_err(db)?;
@@ -741,37 +952,49 @@ mod tests {
         assert!(!whole_sync_failure(&syncing(Uuid::nil())), "unavailable from a module path is the module's");
     }
 
-    fn row(catalog: &str, state: &str, epoch: Option<i64>) -> SyncRow {
-        SyncRow { catalog: catalog.into(), state: state.into(), epoch: epoch.map(|s| DateTime::from_timestamp(s, 0).unwrap()) }
-    }
-
-    fn at(s: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(s, 0).unwrap()
+    fn row(catalog: &str, state: &str, generation: Option<i64>, live_later: bool) -> SyncRow {
+        SyncRow { catalog: catalog.into(), state: state.into(), generation, live_later }
     }
 
     #[test]
-    fn the_container_started_last_decides() {
-        // X1 (t=10) synced, Y (t=30) synced after: X's row stale
-        let rows = vec![row("x", "stale", Some(10)), row("y", "held_modules", Some(30))];
-        assert_eq!(open_for(&rows, "x", at(20)), (true, false), "X2, started before Y: superseded, serves as Y left it");
-        assert!(superseded(&rows, "x", at(20)), "and never syncs it back");
-        assert_eq!(open_for(&rows, "x", at(40)), (false, false), "X3, started after Y (a rollback): brings it back");
-        assert!(!superseded(&rows, "x", at(40)));
-        assert_eq!(open_for(&rows, "y", at(30)), (true, true));
-        // after the rollback X3 recorded: Y's row stale, Y (t=30) is older
-        let rows = vec![row("x", "complete", Some(40)), row("y", "stale", Some(30))];
-        assert_eq!(open_for(&rows, "y", at(30)), (true, false), "Y serves as X3 left it, no sync back");
-        assert_eq!(open_for(&rows, "x", at(10)), (true, false));
-        // rows of a version without epochs count as oldest
-        let rows = vec![row("x", "stale", None), row("y", "complete", None)];
-        assert_eq!(open_for(&rows, "x", at(1)), (false, false));
-        // a new tenant created by an older container: a newer one syncs it
-        let rows = vec![row("x", "complete", Some(10))];
-        assert_eq!(open_for(&rows, "y", at(30)), (false, false));
-        assert_eq!(open_for(&[], "y", at(30)), (false, false));
-        // a tenant created by a newer container: an older one serves it
-        let rows = vec![row("y", "complete", Some(30))];
-        assert_eq!(open_for(&rows, "x", at(20)), (true, false));
+    fn only_faults_a_module_can_cause_strike_it() {
+        for s in ["40001", "40P02", "58030", "XX000"] {
+            assert!(strikes_module(&dbe(Some(s))), "{s}");
+        }
+        for s in ["08006", "53300", "57P01"] {
+            assert!(!strikes_module(&dbe(Some(s))), "{s}: not the module's");
+        }
+        assert!(!strikes_module(&dbe(None)), "connection lost");
+        assert!(!strikes_module(&BaseError::internal("pool: Timeout")), "a full pool");
+        assert!(!strikes_module(&lock_timeout(Uuid::nil(), 30)), "waiting for another instance");
+        assert!(!strikes_module(&dbe(Some("23514"))), "not a whole failure at all");
+    }
+
+    #[test]
+    fn the_live_instance_started_last_decides() {
+        use Standing::*;
+        // X (g=1) synced, Y (g=3) synced after and is live: X's row stale
+        let rows = vec![row("x", "stale", Some(1), false), row("y", "held_modules", Some(3), true)];
+        assert_eq!(open_for(&rows, "x", Some(2)), Superseded, "X2, started before Y: serves as Y left it");
+        assert_eq!(open_for(&rows, "x", Some(4)), Closed, "X3, started after Y (a rollback): brings it back");
+        assert_eq!(open_for(&rows, "y", Some(3)), Held);
+        // Y is gone: X2 is no longer superseded and brings the tenant back to X
+        let rows = vec![row("x", "stale", Some(1), false), row("y", "complete", Some(3), false)];
+        assert_eq!(open_for(&rows, "x", Some(2)), Closed, "no live instance of the later catalog");
+        // a process that does not serve is never superseded, and rows without a generation are oldest
+        let rows = vec![row("x", "stale", Some(1), false), row("y", "complete", Some(3), true)];
+        assert_eq!(open_for(&rows, "x", None), Closed);
+        let rows = vec![row("x", "stale", None, false), row("y", "complete", None, true)];
+        assert_eq!(open_for(&rows, "x", Some(1)), Closed);
+        // a new tenant recorded by the command line (no generation): a serving instance syncs it
+        assert_eq!(open_for(&[row("cli", "complete", None, false)], "y", Some(5)), Closed);
+        assert_eq!(open_for(&[], "y", Some(5)), Closed);
+        // a tenant created by a later live instance: an older one serves it
+        assert_eq!(open_for(&[row("y", "complete", Some(7), true)], "x", Some(5)), Superseded);
+        // ties among rows without a generation are broken the same way everywhere
+        let a = vec![row("a", "stale", None, false), row("b", "stale", None, false)];
+        let b = vec![row("b", "stale", None, false), row("a", "stale", None, false)];
+        assert_eq!(superseded(&a, "c", Some(1)), superseded(&b, "c", Some(1)));
     }
 
     #[test]

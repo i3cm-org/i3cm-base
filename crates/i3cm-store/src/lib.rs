@@ -187,12 +187,6 @@ impl Store {
                 .hint("set an IANA name such as Europe/Berlin or a fixed offset such as +01:00")
         })?;
         store.trigram = store.migrate().await?;
-        // the start of this process by the database's clock: the epoch of its sync records
-        {
-            let c = store.client().await?;
-            let at: chrono::DateTime<chrono::Utc> = c.query_one("SELECT clock_timestamp()", &[]).await.map_err(context::db)?.get(0);
-            store.gate.set_started(at);
-        }
         if let Zone::Named(n) = &zone {
             store
                 .check_zone_known(n)

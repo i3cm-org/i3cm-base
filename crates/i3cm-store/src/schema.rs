@@ -106,6 +106,13 @@ ALTER TABLE tenant_sync ALTER COLUMN state SET DEFAULT 'complete';
 UPDATE tenant_sync SET state = CASE WHEN complete THEN 'complete' ELSE 'stale' END WHERE state IS NULL;
 ALTER TABLE tenant_sync ALTER COLUMN state SET NOT NULL;
 ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS epoch timestamptz;
+-- the generation of the latest serving instance that recorded the catalog (NULL: a tool or the
+-- command line, counts as oldest); `epoch` above is no longer read
+ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS generation bigint;
+-- serving instances: a generation from the sequence (strictly increasing, no clock), the catalog
+-- they run, a heartbeat
+CREATE SEQUENCE IF NOT EXISTS server_generation;
+CREATE TABLE IF NOT EXISTS server_instance (generation bigint PRIMARY KEY, catalog text NOT NULL, host text, started_at timestamptz NOT NULL DEFAULT now(), last_seen timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS module_held (tenant_id uuid NOT NULL, catalog text NOT NULL, module text NOT NULL, error_id text NOT NULL, held_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog, module));
 CREATE TABLE IF NOT EXISTS module_carrier (tenant_id uuid NOT NULL, module text NOT NULL, name text NOT NULL, account uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 CREATE TABLE IF NOT EXISTS schedule_run (tenant_id uuid NOT NULL, module text NOT NULL, op text NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, PRIMARY KEY (tenant_id, module, op, due));

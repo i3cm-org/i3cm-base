@@ -4771,37 +4771,49 @@ fn a_statement_error_holds_the_module_and_a_database_fault_keeps_the_tenant_clos
     });
 }
 
-/// The container started last decides. During a rolling deploy X → Y, a container of X started
-/// before Y keeps serving a tenant Y synced (its own row stale) and never syncs it back, also not
-/// on a request; a container of X started after Y (a rollback) brings it back to X first, and Y,
-/// now the older one, serves it as X left it.
+/// The live instance started last decides. During a rolling deploy X → Y, an instance of X
+/// started before Y keeps serving a tenant Y synced (its own row stale) and does not sync it back,
+/// also not on a request; an instance of X started after Y (a rollback) brings it back to X first,
+/// and Y, now the older one, serves it as X left it while that instance is live. Once no instance
+/// of the later catalog is live any more, the older one is no longer superseded: its heartbeat
+/// queues the tenant and syncs it to its own catalog.
 #[test]
-fn the_container_started_last_decides_which_catalog_a_tenant_follows() {
+fn the_live_instance_started_last_decides_which_catalog_a_tenant_follows() {
     rt().block_on(async {
         let url = db_named("stale_test");
         let model = example_catalog_variant("stale-x", |_| {});
-        let x = Store::connect(&url, i3cm_server::load_catalog(&model).unwrap(), 8).await.unwrap();
+        let serving = |m: PathBuf| {
+            let url = url.clone();
+            async move {
+                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8).await.unwrap();
+                s.set_instance_timing(1, 3);
+                s.register_instance().await.unwrap();
+                s
+            }
+        };
+        let x = serving(model.clone()).await;
         let t = x.init_tenant(&format!("stale-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
-        // a second container of X, started before Y
-        let x2 = Store::connect(&url, i3cm_server::load_catalog(&model).unwrap(), 8).await.unwrap();
+        // a second instance of X, started before Y
+        let x2 = serving(model.clone()).await;
         assert!(x2.tenant_synced(t).await.unwrap());
-        let y = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("stale-y", |ex| ex["version"] = json!("1.1.0"))).unwrap(), 8).await.unwrap();
+        let y = serving(example_catalog_variant("stale-y", |ex| ex["version"] = json!("1.1.0"))).await;
+        assert!(x.sync_status()["generation"].as_i64() < y.sync_status()["generation"].as_i64(), "generations increase");
         y.sync_modules(t).await.unwrap();
         tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
         let c = x.client().await.unwrap();
         let (cx, cy) = (x.sync_status()["catalog"].as_str().unwrap().to_string(), y.sync_status()["catalog"].as_str().unwrap().to_string());
         assert_eq!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"));
-        // X2 and X are older than Y: they serve the tenant as Y left it
+        // X2 and X are older than Y, which is live: they serve the tenant as Y left it
         assert!(x2.tenant_open(t).await.unwrap(), "X2, started before Y, keeps serving");
         assert!(x.tenant_synced(t).await.unwrap(), "X too");
-        // a sync of an older container (not an operator's) leaves it as it is
+        // a sync of an older instance (not an operator's) leaves it as it is
         let s = x2.sync_modules(t).await.unwrap();
         assert!(s.changes.is_empty() && s.warnings.iter().any(|w| w.starts_with("superseded")), "{s:?}");
+        assert_eq!(x2.sync_status()["supersededTenants"], json!(1), "{}", x2.sync_status());
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert_ne!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"), "Y's record stands");
-        assert_eq!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"));
-        // a rollback: a container of X started after Y brings the tenant back to X first
-        let x3 = Store::connect(&url, i3cm_server::load_catalog(&model).unwrap(), 8).await.unwrap();
+        // a rollback: an instance of X started after Y brings the tenant back to X first
+        let x3 = serving(model.clone()).await;
         assert!(!x3.tenant_open(t).await.unwrap(), "X3 finds the tenant closed");
         let mut open = false;
         for _ in 0..300 {
@@ -4817,10 +4829,69 @@ fn the_container_started_last_decides_which_catalog_a_tenant_follows() {
         assert!(y.tenant_open(t).await.unwrap(), "Y, now older than X3, serves the tenant as X3 left it");
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert_eq!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"), "Y did not sync it back");
-        // an operator's sync is forced: Y syncs the tenant to its catalog on purpose
-        let s = y.sync_modules_forced(t).await.unwrap();
+        y.heartbeat_once().await;
+        assert_eq!(y.sync_status()["liveInstances"][&cx], json!(3), "{}", y.sync_status());
+        // the instances of X go: Y is no longer superseded and brings the tenant to its catalog
+        for i in [&x, &x2, &x3] {
+            i.retire_instance().await.unwrap();
+        }
+        y.heartbeat_once().await;
+        let mut back = false;
+        for _ in 0..300 {
+            // held_modules: the catalog's lifecycle hooks wait for module code (none here)
+            if matches!(sync_state(&c, t, &cy).await.as_deref(), Some("complete" | "held_modules")) {
+                back = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(back, "Y synced the tenant once no instance of X was live: {:?}", sync_state(&c, t, &cy).await);
+        assert_eq!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"));
+        assert_eq!(y.sync_status()["supersededTenants"], json!(0), "{}", y.sync_status());
+        // an operator's sync is forced: X3, though no longer live, syncs it to its catalog on purpose
+        let s = x3.sync_modules_forced(t).await.unwrap();
         assert!(!s.warnings.iter().any(|w| w.starts_with("superseded")), "{s:?}");
-        assert_ne!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"));
+        assert_ne!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"));
+    });
+}
+
+/// A tenant created on the command line (not a serving instance: its record carries no
+/// generation, and it has no module code) is synced by a running server at the first request:
+/// the lifecycle hooks of the mandatory module run there and its operations answer.
+#[test]
+fn a_tenant_created_on_the_command_line_is_synced_by_the_running_server() {
+    rt().block_on(async {
+        use sha2::Digest;
+        let (_, dir) = example();
+        let url = db_named("cli_init_test");
+        let v = example_catalog_variant("cli-init", |_| {});
+        // the server runs first: the catalog with its checked module code, a serving instance
+        let mut model = i3cm_server::load_catalog(&v).unwrap();
+        let wasm = std::fs::read(dir.join("example.wasm")).unwrap();
+        model.code.insert("example".into(), i3cm_core::catalog::ModuleCode { wasm: Some(hex::encode(sha2::Sha256::digest(&wasm))), ui: Default::default() });
+        let server = Store::connect(&url, model, 8).await.unwrap();
+        server.register_instance().await.unwrap();
+        let rt = i3cm_server::runtime(&server, dir).unwrap();
+        let (addr, _t) = serve_with(server.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        // later, `init-tenant` on the command line: the catalog without module code
+        let cli = Store::connect(&url, i3cm_server::load_catalog(&v).unwrap(), 4).await.unwrap();
+        let init = cli.init_tenant(&format!("cli-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        assert!(init.warnings.iter().any(|w| w == "example: activate hooks wait for a server with module code"), "{:?}", init.warnings);
+        assert!(!server.tenant_synced(init.tenant).await.unwrap(), "the server does not take the command line's record as its own");
+        let stamp = || reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/stamp")).bearer_auth(&init.token).json(&json!({"title": "x"})).send();
+        let mut code = 0;
+        for _ in 0..300 {
+            code = stamp().await.unwrap().status().as_u16();
+            if code == 200 {
+                break;
+            }
+            assert!(code == 503 || code == 409, "{code}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(code, 200, "the server synced the tenant and ran the lifecycle hooks");
+        let c = server.client().await.unwrap();
+        let version: Option<String> = c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name='example'", &[&init.tenant]).await.unwrap().map(|r| r.get(0));
+        assert!(version.is_some(), "the activate hooks ran for the installed version");
     });
 }
 
@@ -4843,15 +4914,18 @@ fn a_sync_that_cannot_get_the_tenant_lock_in_time_fails_as_a_whole() {
         assert_eq!(e.error_id, i3cm_store::sync_gate::LOCK_TIMEOUT_ID, "{e:?}");
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "it did not wait for ever");
         assert!(!y.tenant_synced(t).await.unwrap(), "the tenant stays closed");
-        assert_eq!(y.sync_status()["failing"][0]["failures"], json!(1), "{}", y.sync_status());
+        // waiting for another instance's sync is counted apart: no failure, no strike
+        let st = y.sync_status();
+        assert_eq!((st["failing"][0]["failures"].clone(), st["failing"][0]["waits"].clone(), st["failing"][0]["module"].clone()), (json!(0), json!(1), Value::Null), "{st}");
         hold.rollback().await.unwrap();
         y.sync_modules(t).await.unwrap();
         assert!(y.tenant_synced(t).await.unwrap());
     });
 }
 
-/// A fault the sync counts as passing but that keeps coming in the same module fails the sync as
-/// a whole only `STRIKES` times; then that module is held and the tenant opens. A cancelled
+/// A fault a module's statements can cause (here 40001) that keeps coming in the same module
+/// fails the sync as a whole only `STRIKES` times; then that module is held and the tenant opens.
+/// Missing resources (53300) never strike a module: the tenant stays closed. A cancelled
 /// statement (57014) is the module's own at once.
 #[test]
 fn a_module_that_keeps_failing_the_sync_as_a_whole_is_held_after_three_strikes() {
@@ -4869,7 +4943,7 @@ fn a_module_that_keeps_failing_the_sync_as_a_whole_is_held_after_three_strikes()
                RETURN NEW; END $$;
              DROP TRIGGER IF EXISTS test_refuse_right ON profile_right;
              CREATE TRIGGER test_refuse_right BEFORE INSERT ON profile_right FOR EACH ROW EXECUTE FUNCTION test_refuse_right();
-             DELETE FROM test_refuse; INSERT INTO test_refuse VALUES ('53300');",
+             DELETE FROM test_refuse; INSERT INTO test_refuse VALUES ('40001');",
         )
         .await
         .unwrap();
@@ -4879,10 +4953,22 @@ fn a_module_that_keeps_failing_the_sync_as_a_whole_is_held_after_three_strikes()
                 w["rights"][0]["art"] = json!(["read", art]);
             })
         };
+        // missing resources never strike the module: the sync keeps failing as a whole
+        c.execute("UPDATE test_refuse SET code='53300'", &[]).await.unwrap();
+        let w = Store::connect(&url, i3cm_server::load_catalog(&variant("strikes-w", "write")).unwrap(), 8).await.unwrap();
+        for n in 1..=i3cm_store::sync_gate::STRIKES + 1 {
+            let e = w.sync_modules(t).await.unwrap_err();
+            assert_eq!(e.params.get("sqlstate"), Some(&json!("53300")), "{e:?}");
+            assert_eq!(e.params.get("during"), Some(&json!("example")), "{e:?}");
+            assert_eq!(w.sync_status()["failing"][0]["failures"], json!(n));
+            assert_eq!(w.sync_status()["failing"][0]["module"], Value::Null, "no strike: {}", w.sync_status());
+        }
+        assert!(!w.tenant_synced(t).await.unwrap(), "the tenant stays closed");
+        c.execute("UPDATE test_refuse SET code='40001'", &[]).await.unwrap();
         let y = Store::connect(&url, i3cm_server::load_catalog(&variant("strikes-y", "write")).unwrap(), 8).await.unwrap();
         for n in 1..=i3cm_store::sync_gate::STRIKES {
             let e = y.sync_modules(t).await.unwrap_err();
-            assert_eq!(e.params.get("sqlstate"), Some(&json!("53300")), "{e:?}");
+            assert_eq!(e.params.get("sqlstate"), Some(&json!("40001")), "{e:?}");
             assert_eq!(y.sync_status()["failing"][0]["failures"], json!(n));
             assert_eq!(y.sync_status()["failing"][0]["module"], json!("example"));
         }

@@ -725,8 +725,8 @@ impl Store {
     /// Runs under the tenant's sync lock, taken first and held to the end, the record included
     /// (a transaction of its own that only holds the lock and writes the record): two containers
     /// never interleave their syncs of a tenant. The lock is waited for at most the lock timeout
-    /// (`module_sync.lock_timeout`). A tenant whose latest record is another catalog's, by a
-    /// container started after this one, is left as it is unless `force` (an operator's sync).
+    /// (`module_sync.lock_timeout`). A tenant whose latest record is another catalog's, by a live
+    /// instance started after this one, is left as it is unless `force` (an operator's sync).
     /// Only `sync_modules_with` calls it.
     pub(crate) async fn sync_tenant_locked(&self, tenant: Uuid, force: bool) -> Result<ModuleSync> {
         let mut out = ModuleSync { tenant, ..Default::default() };
@@ -737,7 +737,8 @@ impl Store {
         if !force && self.is_superseded(&rows) {
             drop(lock);
             self.note_open(tenant, false);
-            out.warnings.push("superseded: a container started later recorded the tenant for another catalog; this one serves it as it is and does not sync it".into());
+            self.note_superseded(tenant);
+            out.warnings.push("superseded: a live instance started later recorded the tenant for another catalog; this one serves it as it is and does not sync it while that instance is live".into());
             return Ok(out);
         }
         // what the sync works from, read with the tenant held
@@ -759,10 +760,14 @@ impl Store {
                     // no connection in time, a fault of the database: the sync failed as a whole;
                     // the tenant stays closed and is tried again (modules committed so far stay),
                     // unless the same module failed it so `STRIKES` times in a row: then it is held
-                    Err(e) if crate::sync_gate::whole_sync_failure(&e) && !self.struck_out(tenant, &m.name) => return Err(e.with("module", m.name.clone())),
-                    Err(e) if crate::sync_gate::whole_sync_failure(&e) => {
+                    // a fault the module's statements can cause counts against the module: after
+                    // `STRIKES` in a row it is held; a full pool, a lost connection or missing
+                    // resources never strike it (`during` names where it happened)
+                    Err(e) if crate::sync_gate::strikes_module(&e) && self.struck_out(tenant, &m.name) => {
                         failed.push(e.with("module", m.name.clone()).with("strikes", crate::sync_gate::STRIKES));
                     }
+                    Err(e) if crate::sync_gate::strikes_module(&e) => return Err(e.with("module", m.name.clone())),
+                    Err(e) if crate::sync_gate::whole_sync_failure(&e) => return Err(e.with("during", m.name.clone())),
                     Err(e) if e.error_id == "module.upgrade_pending" => {
                         let waits = e.params.get("module").cloned().unwrap_or(Value::Null);
                         waiting.push(e.with("waitsFor", waits).with("module", m.name.clone()));

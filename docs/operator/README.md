@@ -63,6 +63,11 @@ Without Docker, build with `cargo build --release -p i3cm-server -p i3cm-cli` an
 
 ## Upgrades
 
+> **0.11.0 → 0.11.1 is not a rolling upgrade.** Stop every container of 0.11.0 (and of the 0.11.1
+> pre-releases) before the first container of 0.11.1 starts: older containers neither write nor
+> read the sync records 0.11.1 relies on, so mixed operation can leave tenants with the rights of
+> the other version. From 0.11.1 on, rolling deploys between versions work as described below.
+
 A main container serves one version (several main containers of different versions can share a
 database within one major version). The schema migrates itself on start; migrations run only when the
 schema version changes. Installed modules are in force after the next start.
@@ -123,7 +128,11 @@ Checks that became stricter (a module that passed before may be refused on insta
   once; whoever waits for a tenant whose sync is under way gets a fresh sync after it. The lock
   is held by a transaction that stays idle while the modules sync on other connections: a
   database `idle_in_transaction_session_timeout` shorter than the longest sync (module hooks
-  included) ends it, and the sync fails as a whole; leave it unset or set it well above that.
+  included) ends it, and the sync fails as a whole; leave it unset or set it well above that. A
+  sync that waits for another container's lock longer than the lock timeout is not counted as a
+  failure: `GET /v1/operator/modules/sync` lists it under `failing` with `waits`, and from the
+  third wait in a row the log has `module_sync.waiting` (the tenant stays closed until the other
+  sync ends).
 - **0.11.1:** a tenant whose sync has not run for the running catalog answers every request with
   `503 tenant.syncing` and `Retry-After: 5`, redeeming an invitation included. Exceptions: the
   read-only self-description (`GET /v1/catalog`, `/v1/types`, `/v1/types/{t}`, `/v1/modules`;
@@ -136,26 +145,40 @@ Checks that became stricter (a module that passed before may be refused on insta
   start sync finish first.
 - **0.11.1:** the running catalog is identified by the kernel version, the build revision (when
   the image build sets `I3CM_REV`), the catalog and the checked module code (packages and bundle;
-  a module directory without packages is not part of it). `tenant_sync` stores per tenant and
-  catalog a `state` (`complete`; `held_modules`: open, failed modules held; `stale`: a container
-  of another catalog synced the tenant since) and an `epoch`, the start (by the database's clock)
-  of the latest container that recorded the catalog. **The container started last decides.** A
+  a module directory without packages is not part of it). Every container that serves
+  (`i3cm-server serve`, `dev`) registers as an instance in `server_instance`: it draws a
+  `generation` from a database sequence (strictly increasing, unique, independent of any clock)
+  and keeps a heartbeat every `I3CM_INSTANCE_HEARTBEAT` seconds (default 10); it counts as live
+  while its heartbeat is younger than `I3CM_INSTANCE_ALIVE` seconds (default 60). The command line
+  and tools (`init-tenant` among them) do not register. `tenant_sync` stores per tenant and catalog
+  a `state` (`complete`; `held_modules`: open, failed modules held; `stale`: a sync of another
+  catalog came since) and the `generation` of the latest instance that recorded the catalog (none
+  for the command line: such a record counts as the oldest, and a running server syncs the tenant
+  at its first request, lifecycle hooks included). **The live instance started last decides.** A
   container finds a tenant open when its own row is `complete` or `held_modules`, or when the
-  latest record is of another catalog by a container started after it. **Several containers:**
-  containers of one catalog share the record; the second one finds the tenants open. During a
-  rolling deploy X → Y the X containers started before Y keep serving the tenants Y synced, as Y
-  left them, and never sync them back, also not on a request (mixed operation). A container
-  started after the latest record with another catalog (a newer version, or a rollback X, Y, X)
-  finds the tenant closed and brings it to its catalog before it answers for it; the Y containers,
-  now the older ones, then serve it as X left it. A container of the old version that restarts
-  during a deploy is a later start too and brings tenants back to the old catalog; when the deploy
-  is over, restart the new containers or run `POST /v1/operator/modules/sync` on one of them (an
-  operator's sync always syncs to the container's catalog). A container sees a row changed by
-  another one within 5 seconds. Two containers never interleave the sync of one tenant (the sync
-  lock), whatever their catalogs. Rows of catalogs not synced for 30 days are removed. Mixing with
-  containers older than 0.11.1 is not supported: they neither write nor read `tenant_sync`; nor
-  with the 0.11.1 pre-releases c4 to c6, which write no epoch (their rows count as the oldest);
-  stop them before the new version starts. The scheduler skips tenants still syncing, and blocked modules, like a run claimed elsewhere:
+  latest record is of another catalog by a later generation and an instance of that catalog with
+  a later generation is still live. **Several containers:** containers of one catalog share the
+  record; the second one finds the tenants open. During a rolling deploy X → Y the X containers
+  started before Y keep serving the tenants Y synced, as Y left them, and do not sync them back,
+  also not on a request (mixed operation). A container started after the latest record with
+  another catalog (a newer version, or a rollback X, Y, X) finds the tenant closed and brings it to
+  its catalog before it answers for it; the Y containers, now the older ones, then serve it as X
+  left it **while that X container is live**. Once no live instance of the later catalog is left
+  (the old containers of a deploy are gone, or an old container that restarted during the deploy
+  is stopped again), the tenant is no longer superseded: the remaining containers sync it to their
+  catalog, at the next request, by the scheduler, or by their heartbeat, which queues the tenants
+  it served as superseded (logged). An operator's sync (`POST /v1/operator/modules/sync`) always
+  syncs to the container's catalog; while a later-started live container of another catalog
+  runs, that one brings the tenant back at its next request. A container sees a row changed by
+  another one within 5 seconds and the end of another instance within `I3CM_INSTANCE_ALIVE`
+  seconds. A database whose heartbeats fail (the instance cannot reach it) lets others count the
+  instance as gone; when it is back, it is the later start again. Two containers never interleave
+  the sync of one tenant (the sync lock), whatever their catalogs. Rows of catalogs not synced for
+  30 days and instances not seen for a day are removed. Mixing with containers older than 0.11.1
+  is not supported (see the note at the top of this section): they neither write nor read
+  `tenant_sync`, and the 0.11.1 pre-releases up to c7 write no generation (their rows count as
+  the oldest; a row written by such a container gets `state` `complete` by default, whatever it
+  synced); stop them before the new version starts. The scheduler skips tenants still syncing, and blocked modules, like a run claimed elsewhere:
   no failure is counted and nothing rests; once the background pass is over it queues a tenant
   still closed (after a sync failed as a whole, at most every five minutes) and a tenant with
   held modules (at most every five minutes), so a module held after a passing fault is released
@@ -176,8 +199,14 @@ Checks that became stricter (a module that passed before may be refused on insta
   records nothing: the tenant stays closed and is queued again by its next request (not before
   5 seconds after the failure). From the third such failure in a row the log has an `alarm`
   (`module_sync.failing`) and `GET /v1/operator/modules/sync` lists the tenant under `failing`
-  (with the module it happened in). When the same module failed the sync as a whole three times
-  in a row, the next sync holds that module instead and the tenant opens. Any other error fails
+  (with the module it happened in, when it counts as a strike). Only faults a module's own
+  statements can cause count as strikes against it (SQLSTATE classes 40, 58 and XX): when the
+  same module failed the sync as a whole that way three times in a row, the next sync holds that
+  module instead and the tenant opens. A full pool, a lost connection (08), missing resources (53),
+  a shutdown (57P) and waiting for another container's lock never strike a module; the error
+  names the module it happened during (`during`). A sync of an open tenant (a retry of its held
+  modules) that fails as a whole leaves the tenant open: it is listed with `tenantOpen` and
+  without `alarm`. Any other error fails
   only its module: a database error of a statement, a cancelled statement (57014, such as a
   statement timeout in a slow module), an order to repeat (`order.retry`, a lock timeout or a
   deadlock inside the module's transaction). The next start repeats an incomplete
@@ -304,10 +333,13 @@ These commands bypass versioning; they record who removed what and when in `purg
   and, once done, per tenant what changed, what it noticed and which modules failed (`tenants`).
   Jobs live in the server process that runs them (the last 100); ask the same container.
   `GET /v1/operator/modules/sync` answers the sync state of the container: its catalog
-  fingerprint, its start (`started`, the epoch of its records), slots, the syncs running and
-  queued (`queuedRequested`, `queuedBackground`),
-  whether the background pass is over, and the tenants whose syncs fail as a whole (`failing`,
-  with `alarm` from the third failure in a row).
+  fingerprint, its `generation` (none when it does not serve), the live instances per catalog
+  (`liveInstances`, as of its last heartbeat), how many tenants it serves as a later-started live
+  instance of another catalog left them (`supersededTenants`), slots, the syncs running and
+  queued (`queuedRequested`, `queuedBackground`), whether the background pass is over, and the
+  tenants whose syncs fail as a whole (`failing`: `failures`, `waits` for another container's
+  lock, `tenantOpen`, the struck `module`, and `alarm` from the third failure or wait in a row of
+  a closed tenant).
 * `i3cm-server gc-blobs` (or `POST /v1/operator/gc-blobs`) removes blobs no content version and no
   upload refers to; blobs younger than one hour stay (storing bytes that exist refreshes the
   age). It walks the file store first without holding anything, then removes, under a short
