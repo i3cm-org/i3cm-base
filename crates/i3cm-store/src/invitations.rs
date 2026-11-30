@@ -252,7 +252,7 @@ impl Store {
         };
         let (invitation, tenant, account): (Uuid, Uuid, Uuid) = (row.get(0), row.get(1), row.get(2));
         // a tenant still syncing creates no device yet (the invitation stays unused)
-        if !self.tenant_open(tenant).await? {
+        if !self.tenant_open_on(&*tx, tenant).await? {
             drop(tx);
             return Err(crate::sync_gate::syncing(tenant));
         }

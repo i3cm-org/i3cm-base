@@ -360,12 +360,13 @@ async fn main() -> Result<()> {
             // bring tenants to the installed module versions (new profiles, rights, carriers;
             // lifecycle hooks of module code) in the background, after serving began: a tenant not
             // yet synced answers `tenant.syncing` (503) and is synced ahead at its first request
-            let parallel = std::env::var("I3CM_MODULE_SYNC_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
-            if std::env::var_os("I3CM_MODULE_SYNC_BUDGET").is_some() {
-                tracing::warn!("I3CM_MODULE_SYNC_BUDGET is no longer used: the start sync runs to its end, tenants not yet synced answer 503 and are synced first when asked");
+            for gone in ["I3CM_MODULE_SYNC_BUDGET", "I3CM_MODULE_SYNC_PARALLEL"] {
+                if std::env::var_os(gone).is_some() {
+                    tracing::warn!(variable = gone, "no longer used: syncs run in the slots of I3CM_MODULE_SYNC_SLOTS, tenants asked for first");
+                }
             }
             tokio::spawn(async move {
-                match sync_store.sync_modules_all_with(parallel, false).await {
+                match sync_store.sync_modules_all_with(false).await {
                     Ok(all) => log_syncs(&all),
                     // a failed sync must not keep the instance down; the next start tries again
                     Err(e) => tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed"),

@@ -305,11 +305,10 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                     jobs.insert(job.clone(), json!({"job": job, "status": "running", "tenant": tenant}));
                 }
                 let (store, jobs, id) = (st.store.clone(), st.jobs.clone(), job.clone());
-                let parallel = std::env::var("I3CM_MODULE_SYNC_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
                 tokio::spawn(async move {
                     let res = match &tenant {
                         Some(t) => store.sync_modules_named(t).await.map(|s| vec![s]),
-                        None => store.sync_modules_all_with(parallel, true).await,
+                        None => store.sync_modules_all_with(true).await,
                     };
                     let v = match res {
                         Ok(v) => json!({"job": id, "status": "done", "tenant": tenant, "tenants": v}),
@@ -318,6 +317,15 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                     jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, v);
                 });
                 (StatusCode::ACCEPTED, Json(json!({"job": job, "status": "running"})))
+            }),
+        )
+        .route(
+            "/v1/operator/modules/sync",
+            axum::routing::get(|State(st): State<St>, h: HeaderMap| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                (StatusCode::OK, Json(st.store.sync_status()))
             }),
         )
         .route(

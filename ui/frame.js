@@ -29,6 +29,7 @@ const $ = (s) => document.querySelector(s);
 const uiLang = (navigator.language || "en").toLowerCase().startsWith("de") ? "de" : "en";
 const UI_DE = {
   ...CONSOLE_DE,
+  "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
   "Select an entry in the tree.": "Wähle einen Eintrag im Baum.",
@@ -128,6 +129,13 @@ const authHeaders = () => ({ "X-I3cm-Request": "1", ...(token ? { Authorization:
 // Retry-After: the call is repeated after that time, for at most a minute (a body that is a
 // stream cannot be sent twice and is not repeated).
 const RETRY_BUDGET_MS = 60000;
+// While calls wait for such a retry, a notice says so (shown as long as one call waits).
+let syncingWaits = 0;
+function syncingNotice(d) {
+  syncingWaits = Math.max(0, syncingWaits + d);
+  const n = document.getElementById("syncing");
+  if (n) n.hidden = syncingWaits === 0;
+}
 async function api(path, opts = {}) {
   // only paths of the API: nothing goes to another host
   const url = config.apiBase + apiPath(path);
@@ -139,8 +147,13 @@ async function api(path, opts = {}) {
     if (!(raw > 0)) break;
     const secs = Math.min(30, raw);
     if (Date.now() - started + secs * 1000 > RETRY_BUDGET_MS) break;
-    await new Promise((ok) => setTimeout(ok, secs * 1000));
-    r = await fetch(url, init());
+    syncingNotice(+1);
+    try {
+      await new Promise((ok) => setTimeout(ok, secs * 1000));
+      r = await fetch(url, init());
+    } finally {
+      syncingNotice(-1);
+    }
   }
   if (r.status === 401) { resetSession(); throw new ApiError(401, { error_id: "auth.not_signed_in", description: "not signed in" }); }
   // errors carry status, error_id, description, hint and params (module code: instanceof ApiError)

@@ -814,4 +814,7 @@ per call. Answered meanwhile: `GET /v1/catalog`, `/v1/types`, `/v1/types/{t}`, `
 (read-only self-description), `GET /v1/me` with only `id` and `_tenant` (`"syncing": true`), and
 `POST /v1/session/signout`. Every other request waits, `POST /v1/invitations/redeem` included (the
 invitation stays unused). The first such request brings the tenant forward, so the wait is short;
-the error comes before anything of the tenant is read or written.
+the error comes before anything of the tenant is read or written. A container that already
+serves a tenant keeps serving it while a newer container syncs it (a rolling deploy); one that
+starts after the tenant was synced for another catalog answers 503 again until it brought the
+tenant back to its own.

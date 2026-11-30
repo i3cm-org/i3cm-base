@@ -160,8 +160,9 @@ impl Store {
         cfg.pool = Some(pc);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
-        // module syncs (priority and background) share slots, each holding a connection or two
-        let slots = std::env::var("I3CM_MODULE_SYNC_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(pool_size / 2).clamp(1, pool_size.max(1));
+        // module syncs share slots; each holds up to three connections while it runs (the
+        // tenant's sync lock, the module's transaction, one for module code)
+        let slots = std::env::var("I3CM_MODULE_SYNC_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(pool_size / 3).clamp(1, pool_size.max(1));
         let gate = Arc::new(sync_gate::SyncGate::new(&model, slots));
         let mut store = Store {
             pool,

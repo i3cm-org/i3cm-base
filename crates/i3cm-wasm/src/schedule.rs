@@ -20,9 +20,9 @@ impl Runtime {
     pub async fn tick(&self, worker: &str) -> Result<usize> {
         let store = self.store();
         for tenant in store.tenant_ids().await? {
-            // a tenant still syncing keeps its module schedules as they are until it is open; one
-            // whose sync failed as a whole and that no request asked for since is synced now and
-            // then (at most every five minutes)
+            // a tenant still syncing keeps its module schedules as they are until it is open; once
+            // the background pass of this process is over, a tenant still closed is queued behind
+            // the requested ones (after a failed sync, at most every five minutes)
             if store.tenant_synced(tenant).await? {
                 store.reconcile_module_generators(tenant).await?;
             } else {

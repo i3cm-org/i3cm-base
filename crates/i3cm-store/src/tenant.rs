@@ -721,15 +721,19 @@ impl Store {
     /// created, the rights and includes of the module's profiles are set to the module's, missing
     /// profile assignments of carriers are added. Profiles of the module that the installed
     /// version no longer defines are kept and reported. Idempotent; each module in one transaction.
-    pub async fn sync_modules(&self, tenant: Uuid) -> Result<ModuleSync> {
+    ///
+    /// Runs under the tenant's sync lock, taken first and held to the end, the record included
+    /// (a transaction of its own that only holds the lock and writes the record): two containers
+    /// never interleave their syncs of a tenant. Only `sync_modules` calls it.
+    pub(crate) async fn sync_tenant_locked(&self, tenant: Uuid) -> Result<ModuleSync> {
         let mut out = ModuleSync { tenant, ..Default::default() };
-        let (rooms, inactive, development) = {
-            let c = self.client().await?;
-            let rooms = self.load_rooms(&**c, tenant).await?;
-            let inactive = self.inactive_modules(&**c, tenant).await?;
-            let development: bool = c.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
-            (rooms, inactive, development)
-        };
+        let mut lc = self.client().await?;
+        let lock = lc.transaction().await.map_err(db)?;
+        lock.execute(crate::sync_gate::SYNC_LOCK_SQL, &[&tenant]).await.map_err(db)?;
+        // what the sync works from, read with the tenant held
+        let rooms = self.load_rooms(&*lock, tenant).await?;
+        let inactive = self.inactive_modules(&*lock, tenant).await?;
+        let development: bool = lock.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
         let mut todo: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
         // a module whose lifecycle hooks reach a module still waiting for its own (its hooks on
         // the types written, a call) fails with `module.upgrade_pending`; it is tried again once
@@ -768,7 +772,9 @@ impl Store {
         let complete = out.failed.is_empty() && !out.warnings.iter().any(|w| w.ends_with(WAIT_FOR_CODE));
         let held: Vec<(String, String)> =
             out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone()))).collect();
-        self.record_sync(tenant, &held, complete).await?;
+        self.record_sync_on(&*lock, tenant, &held, complete).await?;
+        lock.commit().await.map_err(db)?;
+        self.note_synced(tenant);
         Ok(out)
     }
 
@@ -787,9 +793,10 @@ impl Store {
             order: Default::default(),
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
-        // module rooms, profiles and carriers are tenant-wide state: one sync at a time; an
-        // advisory lock of its own, not the tenant clock (taken last, at commit, after objects)
-        sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
+        // the tenant's sync lock is held by the caller for the whole sync; a module held after an
+        // earlier failure is released in its own transaction (back with a rollback), so its own
+        // lifecycle hooks are not refused as held, and the release alone is a change to commit
+        let released = self.release_held_on(sess.client(), tenant, &name).await?;
         // what exists, read with the tenant held
         let (have_rooms, have_profiles, have_carriers) = {
             let c = sess.client();
@@ -819,6 +826,9 @@ impl Store {
         let mut warnings: Vec<String> = vec![];
         let res = async {
             let mut changes = vec![];
+            if released {
+                changes.push(format!("{name}: released after an earlier failed sync"));
+            }
             let mut room_ids = have_rooms.clone();
             for r in m.rooms.iter().filter(|r| !have_rooms.contains_key(*r)) {
                 let local = format!("room:{r}");
@@ -1007,45 +1017,10 @@ impl Store {
         }
     }
 
-    /// `sync_modules` for every tenant whose sync for the running catalog did not run completely
-    /// yet (server start). Several containers starting at once serialise per tenant, so the
-    /// later one finds nothing left to change.
+    /// `sync_modules` for every tenant whose sync for the running catalog is not complete (server
+    /// start), through the queue of this process: requested tenants go first.
     pub async fn sync_modules_all(&self) -> Result<Vec<ModuleSync>> {
-        self.sync_modules_all_with(1, false).await
-    }
-
-    /// `sync_modules_all` with at most `parallel` tenants at a time; `force`: every tenant, also
-    /// those already synced (operator). There is no time budget: a tenant not yet synced answers
-    /// `tenant.syncing` and is synced ahead of the others at its first request. A tenant whose
-    /// sync runs in this process already (such a priority sync) is left to it.
-    pub async fn sync_modules_all_with(&self, parallel: usize, force: bool) -> Result<Vec<ModuleSync>> {
-        use futures_util::StreamExt;
-        // the syncs of this process share the slots of the gate; the background pass leaves one
-        // of them to the priority syncs of tenants asked for meanwhile
-        let slots = self.gate.slot_count;
-        let parallel = parallel.clamp(1, if slots > 1 { slots - 1 } else { 1 });
-        let tenants = self.tenant_ids().await?;
-        // one tenant's failure (a refusing lifecycle hook, say) does not hold up the others;
-        // several containers syncing at once serialise per tenant (the advisory lock of each
-        // module's sync), and the later one finds nothing left to change
-        let out: Vec<Option<ModuleSync>> = futures_util::stream::iter(tenants)
-            .map(|t| async move {
-                if !force {
-                    match self.sync_complete(t).await {
-                        Ok(true) => return None,
-                        Ok(false) => {}
-                        Err(e) => return Some(ModuleSync { tenant: t, failed: vec![e], ..Default::default() }),
-                    }
-                }
-                match self.sync_tenant_once(t).await? {
-                    Ok(s) => Some(s),
-                    Err(e) => Some(ModuleSync { tenant: t, failed: vec![e], ..Default::default() }),
-                }
-            })
-            .buffer_unordered(parallel)
-            .collect()
-            .await;
-        Ok(out.into_iter().flatten().collect())
+        self.sync_modules_all_with(false).await
     }
 
     /// `sync_modules` for one tenant by name (operator: repeat a failed sync).

@@ -233,6 +233,7 @@
   .of-options { list-style: none; margin: 4px 0; padding: 0; max-height: 240px; overflow: auto; border: 1px solid var(--colorNeutralStroke2); border-radius: 4px; max-width: 520px; }
   .of-options li { padding: 4px 8px; cursor: pointer; } .of-options li:hover, .of-options li:focus { background: var(--colorNeutralBackground1Hover); outline: none; }
   .of-options li[aria-selected="true"] { font-weight: var(--fontWeightSemibold); }
+  #syncing { position: fixed; top: 0; left: 50%; transform: translateX(-50%); z-index: 100; padding: 4px 12px; border-radius: 0 0 4px 4px; background: var(--colorNeutralBackground3); color: var(--colorNeutralForeground1); border: 1px solid var(--colorNeutralStroke2); }
   @media (max-width: 720px) {
     main { grid-template-columns: 1fr; grid-template-rows: 40% 60%; }
     nav { border-right: 0; border-bottom: 1px solid var(--colorNeutralStroke2); }
@@ -240,6 +241,7 @@
 </style>
 </head>
 <body>
+<div id="syncing" role="status" aria-live="polite" hidden data-t>The workspace is being brought to the installed version; retrying…</div>
 <div id="loading"><fluent-spinner size="large"></fluent-spinner></div>
 
 <div id="login" hidden>

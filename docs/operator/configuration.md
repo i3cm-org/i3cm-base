@@ -10,6 +10,8 @@ Changeable by the operator:
 |---|---|---|
 | unassigned upload expires (`UPLOAD_TTL`) | 24 hours | `I3CM_UPLOAD_TTL` (seconds) |
 | tenant and user generators per tenant (`DEFAULT_TENANT_LIMIT`) | 500 | `I3CM_GENERATORS_PER_TENANT` |
+| a container trusts a tenant it saw open (`OPEN_TTL`) | 5 seconds | — (a row changed by another container is seen within this time) |
+| module syncs at a time per container | a third of `--pool` | `I3CM_MODULE_SYNC_SLOTS` |
 | request body behind the bundled nginx | 200 MiB (`client_max_body_size`) | `deploy/ui/nginx.conf`; uploads send parts of at most 64 MiB |
 
 ## Server (`i3cm-server`)

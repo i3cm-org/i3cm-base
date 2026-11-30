@@ -90,7 +90,8 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
         if dbe.code().code() == "23505" {
             return BaseError::conflict("value.not_unique", "value must be unique").with("constraint", dbe.constraint().unwrap_or("").to_string());
         }
-        return BaseError::internal(format!("database: {}", dbe.message()));
+        // the SQLSTATE tells a fault of the database or connection from one of the statement
+        return BaseError::internal(format!("database: {}", dbe.message())).with("sqlstate", dbe.code().code());
     }
     BaseError::internal(format!("database: {e}"))
 }
