@@ -170,7 +170,7 @@ impl Store {
         // carriers (agent accounts) of the mandatory modules, and anything else their definition needs;
         // a failure here does not undo the tenant: the sync is repeated at every server start
         let mut warnings = vec![];
-        match self.sync_modules(tenant).await {
+        match self.sync_new_tenant(tenant).await {
             Ok(s) => {
                 warnings.extend(s.warnings);
                 warnings.extend(s.failed.iter().map(|e| format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))));
@@ -724,12 +724,22 @@ impl Store {
     ///
     /// Runs under the tenant's sync lock, taken first and held to the end, the record included
     /// (a transaction of its own that only holds the lock and writes the record): two containers
-    /// never interleave their syncs of a tenant. Only `sync_modules` calls it.
-    pub(crate) async fn sync_tenant_locked(&self, tenant: Uuid) -> Result<ModuleSync> {
+    /// never interleave their syncs of a tenant. The lock is waited for at most the lock timeout
+    /// (`module_sync.lock_timeout`). A tenant whose latest record is another catalog's, by a
+    /// container started after this one, is left as it is unless `force` (an operator's sync).
+    /// Only `sync_modules_with` calls it.
+    pub(crate) async fn sync_tenant_locked(&self, tenant: Uuid, force: bool) -> Result<ModuleSync> {
         let mut out = ModuleSync { tenant, ..Default::default() };
         let mut lc = self.client().await?;
         let lock = lc.transaction().await.map_err(db)?;
-        lock.execute(crate::sync_gate::SYNC_LOCK_SQL, &[&tenant]).await.map_err(db)?;
+        self.take_sync_lock(&lock, tenant).await?;
+        let rows = self.sync_rows(&*lock, tenant).await?;
+        if !force && self.is_superseded(&rows) {
+            drop(lock);
+            self.note_open(tenant, false);
+            out.warnings.push("superseded: a container started later recorded the tenant for another catalog; this one serves it as it is and does not sync it".into());
+            return Ok(out);
+        }
         // what the sync works from, read with the tenant held
         let rooms = self.load_rooms(&*lock, tenant).await?;
         let inactive = self.inactive_modules(&*lock, tenant).await?;
@@ -746,9 +756,13 @@ impl Store {
             for m in todo {
                 match self.sync_module(tenant, &m, &rooms, &inactive, development, &mut out).await {
                     Ok(c) => committed |= c,
-                    // no connection in time, a database error: the sync failed as a whole; the
-                    // tenant stays closed and is tried again (modules committed so far stay)
-                    Err(e) if crate::sync_gate::whole_sync_failure(&e) => return Err(e.with("module", m.name.clone())),
+                    // no connection in time, a fault of the database: the sync failed as a whole;
+                    // the tenant stays closed and is tried again (modules committed so far stay),
+                    // unless the same module failed it so `STRIKES` times in a row: then it is held
+                    Err(e) if crate::sync_gate::whole_sync_failure(&e) && !self.struck_out(tenant, &m.name) => return Err(e.with("module", m.name.clone())),
+                    Err(e) if crate::sync_gate::whole_sync_failure(&e) => {
+                        failed.push(e.with("module", m.name.clone()).with("strikes", crate::sync_gate::STRIKES));
+                    }
                     Err(e) if e.error_id == "module.upgrade_pending" => {
                         let waits = e.params.get("module").cloned().unwrap_or(Value::Null);
                         waiting.push(e.with("waitsFor", waits).with("module", m.name.clone()));
@@ -774,7 +788,7 @@ impl Store {
             out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone()))).collect();
         self.record_sync_on(&*lock, tenant, &held, complete).await?;
         lock.commit().await.map_err(db)?;
-        self.note_synced(tenant);
+        self.note_open(tenant, !complete);
         Ok(out)
     }
 
@@ -1023,7 +1037,8 @@ impl Store {
         self.sync_modules_all_with(false).await
     }
 
-    /// `sync_modules` for one tenant by name (operator: repeat a failed sync).
+    /// An operator's sync of one tenant by name (repeat a failed sync): through the queue, at the
+    /// front, forced (also when a container started later recorded another catalog).
     pub async fn sync_modules_named(&self, tenant: &str) -> Result<ModuleSync> {
         let c = self.client().await?;
         let id: Uuid = c
@@ -1033,7 +1048,7 @@ impl Store {
             .map(|r| r.get(0))
             .ok_or_else(|| BaseError::not_found("tenant.not_found", "no such tenant").with("tenant", tenant))?;
         drop(c);
-        self.sync_modules(id).await
+        self.sync_modules_forced(id).await
     }
 }
 

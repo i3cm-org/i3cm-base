@@ -25,6 +25,8 @@ impl Runtime {
             // the requested ones (after a failed sync, at most every five minutes)
             if store.tenant_synced(tenant).await? {
                 store.reconcile_module_generators(tenant).await?;
+                // held modules are tried again (at most every five minutes)
+                store.nudge_held(tenant);
             } else {
                 store.nudge_sync(tenant);
             }

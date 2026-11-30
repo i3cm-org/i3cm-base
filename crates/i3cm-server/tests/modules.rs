@@ -4548,7 +4548,7 @@ fn a_module_whose_sync_failed_is_held_also_without_a_lifecycle_failure() {
     });
 }
 
-/// All module syncs of a process share its slots (a third of the pool): requests to many tenants
+/// All module syncs of a process share its slots ((pool − 3) / 3, a reserve stays for requests): requests to many tenants
 /// not yet synced do not start a sync each at once.
 #[test]
 fn priority_syncs_wait_for_a_free_slot() {
@@ -4568,7 +4568,7 @@ fn priority_syncs_wait_for_a_free_slot() {
             hold.execute("SELECT pg_advisory_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[t]).await.unwrap();
         }
         let store = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 12).await.unwrap();
-        assert_eq!(store.sync_slots().0, 4);
+        assert_eq!(store.sync_slots().0, 3, "a pool of 12 gives (12 − 3) / 3 slots");
         for t in &tenants {
             assert!(!store.tenant_open(*t).await.unwrap());
         }
@@ -4581,7 +4581,7 @@ fn priority_syncs_wait_for_a_free_slot() {
         let mut seen = 0;
         for _ in 0..200 {
             seen = waiting().await;
-            if seen >= 4 {
+            if seen >= 3 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -4589,7 +4589,7 @@ fn priority_syncs_wait_for_a_free_slot() {
         // give a sync beyond the slots time to show up
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         seen = seen.max(waiting().await);
-        assert_eq!(seen, 4, "only as many syncs as slots run at once");
+        assert_eq!(seen, 3, "only as many syncs as slots run at once");
         hold.execute("SELECT pg_advisory_unlock_all()", &[]).await.unwrap();
         for t in &tenants {
             let mut open = false;
@@ -4771,42 +4771,142 @@ fn a_statement_error_holds_the_module_and_a_database_fault_keeps_the_tenant_clos
     });
 }
 
-/// A container of catalog X that did not sync a tenant itself closes it within a few seconds
-/// once a container of catalog Y synced it (its own row became stale), and brings it back to X
-/// first; a container that synced the tenant itself keeps serving it (no back and forth).
+/// The container started last decides. During a rolling deploy X → Y, a container of X started
+/// before Y keeps serving a tenant Y synced (its own row stale) and never syncs it back, also not
+/// on a request; a container of X started after Y (a rollback) brings it back to X first, and Y,
+/// now the older one, serves it as X left it.
 #[test]
-fn a_stale_row_closes_the_tenant_for_a_container_that_did_not_sync_it() {
+fn the_container_started_last_decides_which_catalog_a_tenant_follows() {
     rt().block_on(async {
         let url = db_named("stale_test");
         let model = example_catalog_variant("stale-x", |_| {});
         let x = Store::connect(&url, i3cm_server::load_catalog(&model).unwrap(), 8).await.unwrap();
         let t = x.init_tenant(&format!("stale-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
-        // a second container of X, fresh
+        // a second container of X, started before Y
         let x2 = Store::connect(&url, i3cm_server::load_catalog(&model).unwrap(), 8).await.unwrap();
         assert!(x2.tenant_synced(t).await.unwrap());
         let y = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("stale-y", |ex| ex["version"] = json!("1.1.0"))).unwrap(), 8).await.unwrap();
         y.sync_modules(t).await.unwrap();
         tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
-        assert!(!x2.tenant_synced(t).await.unwrap(), "X2 sees its row stale");
-        assert!(x.tenant_synced(t).await.unwrap(), "X synced the tenant itself and keeps serving it");
-        // the first request brings it back to X
-        assert!(!x2.tenant_open(t).await.unwrap());
+        let c = x.client().await.unwrap();
+        let (cx, cy) = (x.sync_status()["catalog"].as_str().unwrap().to_string(), y.sync_status()["catalog"].as_str().unwrap().to_string());
+        assert_eq!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"));
+        // X2 and X are older than Y: they serve the tenant as Y left it
+        assert!(x2.tenant_open(t).await.unwrap(), "X2, started before Y, keeps serving");
+        assert!(x.tenant_synced(t).await.unwrap(), "X too");
+        // a sync of an older container (not an operator's) leaves it as it is
+        let s = x2.sync_modules(t).await.unwrap();
+        assert!(s.changes.is_empty() && s.warnings.iter().any(|w| w.starts_with("superseded")), "{s:?}");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_ne!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"), "Y's record stands");
+        assert_eq!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"));
+        // a rollback: a container of X started after Y brings the tenant back to X first
+        let x3 = Store::connect(&url, i3cm_server::load_catalog(&model).unwrap(), 8).await.unwrap();
+        assert!(!x3.tenant_open(t).await.unwrap(), "X3 finds the tenant closed");
         let mut open = false;
         for _ in 0..300 {
-            if x2.tenant_synced(t).await.unwrap() {
+            if x3.tenant_synced(t).await.unwrap() {
                 open = true;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(open, "X2 synced the tenant back");
+        assert!(open, "X3 synced the tenant back");
+        assert_eq!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"));
         tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
-        assert!(y.tenant_synced(t).await.unwrap(), "Y synced the tenant itself and keeps serving it");
-        let c = x.client().await.unwrap();
-        let states: Vec<String> = c.query("SELECT state FROM tenant_sync WHERE tenant_id=$1 ORDER BY state", &[&t]).await.unwrap().iter().map(|r| r.get(0)).collect();
-        // without module code the hooks wait: the tenant is open with the module held back
-        assert_eq!(states, vec!["held_modules".to_string(), "stale".to_string()]);
+        assert!(y.tenant_open(t).await.unwrap(), "Y, now older than X3, serves the tenant as X3 left it");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"), "Y did not sync it back");
+        // an operator's sync is forced: Y syncs the tenant to its catalog on purpose
+        let s = y.sync_modules_forced(t).await.unwrap();
+        assert!(!s.warnings.iter().any(|w| w.starts_with("superseded")), "{s:?}");
+        assert_ne!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"));
     });
+}
+
+/// A sync waits for the tenant's lock at most the lock timeout: a sync of another container that
+/// hangs fails this one as a whole with `module_sync.lock_timeout`; the tenant stays closed.
+#[test]
+fn a_sync_that_cannot_get_the_tenant_lock_in_time_fails_as_a_whole() {
+    rt().block_on(async {
+        let url = db_named("locktimeout_test");
+        let x = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-x", |_| {})).unwrap(), 8).await.unwrap();
+        let t = x.init_tenant(&format!("lt-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let y = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-y", |ex| ex["version"] = json!("1.1.0"))).unwrap(), 8).await.unwrap();
+        y.set_sync_lock_timeout(1);
+        // another container's sync, hanging with the tenant's lock
+        let mut hc = x.client().await.unwrap();
+        let hold = hc.transaction().await.unwrap();
+        hold.execute(i3cm_store::sync_gate::SYNC_LOCK_SQL, &[&t]).await.unwrap();
+        let started = std::time::Instant::now();
+        let e = y.sync_modules(t).await.unwrap_err();
+        assert_eq!(e.error_id, i3cm_store::sync_gate::LOCK_TIMEOUT_ID, "{e:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "it did not wait for ever");
+        assert!(!y.tenant_synced(t).await.unwrap(), "the tenant stays closed");
+        assert_eq!(y.sync_status()["failing"][0]["failures"], json!(1), "{}", y.sync_status());
+        hold.rollback().await.unwrap();
+        y.sync_modules(t).await.unwrap();
+        assert!(y.tenant_synced(t).await.unwrap());
+    });
+}
+
+/// A fault the sync counts as passing but that keeps coming in the same module fails the sync as
+/// a whole only `STRIKES` times; then that module is held and the tenant opens. A cancelled
+/// statement (57014) is the module's own at once.
+#[test]
+fn a_module_that_keeps_failing_the_sync_as_a_whole_is_held_after_three_strikes() {
+    rt().block_on(async {
+        let url = db_named("strikes_test");
+        let (model, _) = example();
+        let x = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        let t = x.init_tenant(&format!("strikes-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let c = x.client().await.unwrap();
+        c.batch_execute(
+            "CREATE TABLE IF NOT EXISTS test_refuse (code text);
+             CREATE OR REPLACE FUNCTION test_refuse_right() RETURNS trigger LANGUAGE plpgsql AS $$
+             DECLARE c text; BEGIN SELECT code INTO c FROM test_refuse LIMIT 1;
+               IF c IS NOT NULL AND NEW.profile = 'example:writer' THEN RAISE EXCEPTION 'refused by a test' USING ERRCODE = c; END IF;
+               RETURN NEW; END $$;
+             DROP TRIGGER IF EXISTS test_refuse_right ON profile_right;
+             CREATE TRIGGER test_refuse_right BEFORE INSERT ON profile_right FOR EACH ROW EXECUTE FUNCTION test_refuse_right();
+             DELETE FROM test_refuse; INSERT INTO test_refuse VALUES ('53300');",
+        )
+        .await
+        .unwrap();
+        let variant = |tag: &str, art: &'static str| {
+            example_catalog_variant(tag, move |ex| {
+                let w = ex["profiles"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "example:writer").unwrap();
+                w["rights"][0]["art"] = json!(["read", art]);
+            })
+        };
+        let y = Store::connect(&url, i3cm_server::load_catalog(&variant("strikes-y", "write")).unwrap(), 8).await.unwrap();
+        for n in 1..=i3cm_store::sync_gate::STRIKES {
+            let e = y.sync_modules(t).await.unwrap_err();
+            assert_eq!(e.params.get("sqlstate"), Some(&json!("53300")), "{e:?}");
+            assert_eq!(y.sync_status()["failing"][0]["failures"], json!(n));
+            assert_eq!(y.sync_status()["failing"][0]["module"], json!("example"));
+        }
+        assert!(!y.tenant_synced(t).await.unwrap());
+        let s = y.sync_modules(t).await.unwrap();
+        assert!(s.failed.iter().any(|e| e.params.get("module") == Some(&json!("example"))), "{s:?}");
+        assert!(y.tenant_synced(t).await.unwrap(), "the tenant opens with the module held");
+        let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1 AND module='example'", &[&t]).await.unwrap().get(0);
+        assert_eq!(held, 1);
+        // a cancelled statement is the module's own at once
+        c.execute("UPDATE test_refuse SET code='57014'", &[]).await.unwrap();
+        let z = Store::connect(&url, i3cm_server::load_catalog(&variant("strikes-z", "create")).unwrap(), 8).await.unwrap();
+        let s = z.sync_modules(t).await.unwrap();
+        let err = s.failed.iter().find(|e| e.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
+        assert_eq!(err.params.get("sqlstate"), Some(&json!("57014")), "{err:?}");
+        assert!(z.tenant_synced(t).await.unwrap());
+        c.execute("DELETE FROM test_refuse", &[]).await.unwrap();
+        c.batch_execute("DROP TRIGGER IF EXISTS test_refuse_right ON profile_right").await.unwrap();
+    });
+}
+
+/// The state of a tenant's sync record for a catalog (fingerprint).
+async fn sync_state(c: &tokio_postgres::Client, t: uuid::Uuid, catalog: &str) -> Option<String> {
+    c.query_opt("SELECT state FROM tenant_sync WHERE tenant_id=$1 AND catalog=$2", &[&t, &catalog]).await.unwrap().map(|r| r.get(0))
 }
 
 /// A tenant's sync holds its lock from the start to the record: a sync of another catalog that

@@ -102,7 +102,10 @@ CREATE TABLE IF NOT EXISTS module_version (tenant_id uuid NOT NULL, name text NO
 -- kept for older servers
 CREATE TABLE IF NOT EXISTS tenant_sync (tenant_id uuid NOT NULL, catalog text NOT NULL, complete boolean NOT NULL, synced_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog));
 ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS state text;
+ALTER TABLE tenant_sync ALTER COLUMN state SET DEFAULT 'complete';
 UPDATE tenant_sync SET state = CASE WHEN complete THEN 'complete' ELSE 'stale' END WHERE state IS NULL;
+ALTER TABLE tenant_sync ALTER COLUMN state SET NOT NULL;
+ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS epoch timestamptz;
 CREATE TABLE IF NOT EXISTS module_held (tenant_id uuid NOT NULL, catalog text NOT NULL, module text NOT NULL, error_id text NOT NULL, held_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog, module));
 CREATE TABLE IF NOT EXISTS module_carrier (tenant_id uuid NOT NULL, module text NOT NULL, name text NOT NULL, account uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 CREATE TABLE IF NOT EXISTS schedule_run (tenant_id uuid NOT NULL, module text NOT NULL, op text NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, PRIMARY KEY (tenant_id, module, op, due));

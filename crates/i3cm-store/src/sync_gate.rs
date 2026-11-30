@@ -3,44 +3,47 @@
 //! `tenant.syncing` (503 with `Retry-After`), and the first such request queues a sync of that
 //! tenant ahead of the background sync of all tenants.
 //!
-//! **One entry point.** Every sync, whoever asks for it (the start pass, a request, the
-//! scheduler, the operator, a new tenant), runs through `Store::sync_modules`: it takes one of
-//! the process's slots, then the tenant's sync lock (a PostgreSQL advisory lock held for the
-//! whole sync, record included), reads the tenant's rooms and modules after the lock, syncs
-//! module by module and records the result before it lets go of the lock. Two containers never
-//! interleave their syncs of one tenant, whatever their catalogs.
+//! **One entry point.** Every sync runs through `Store::sync_modules_with`: it takes one of the
+//! process's slots, then the tenant's sync lock (a PostgreSQL advisory lock held for the whole
+//! sync, record included, waited for at most `I3CM_MODULE_SYNC_LOCK_TIMEOUT`), reads the tenant's
+//! rooms, modules and sync records after the lock, syncs module by module and records the result
+//! before it lets go of the lock. Two containers never interleave their syncs of one tenant,
+//! whatever their catalogs.
 //!
-//! **One queue.** The syncs a process starts by itself go through one queue with two lanes:
-//! requested tenants first, then the background pass. As many workers as slots take from it;
-//! nothing waits in line for a slot but the workers themselves (and direct calls). A tenant is
-//! queued once; a request moves it from the background lane to the front.
+//! **One queue.** The syncs a process starts (the start pass, a request, the scheduler, the
+//! operator, a new tenant) go through one queue with two lanes: requested tenants first, then the
+//! background pass, which gets at least every `BACKGROUND_EVERY`-th turn. As many workers as slots
+//! take from it. A tenant is queued once; a request moves it to the front. A caller that waits for
+//! a tenant whose sync is already under way gets the result of a fresh sync after it.
 //!
-//! **What "synced" means** is stored per tenant and catalog (`tenant_sync.state`):
-//! - `complete`: every module synced;
-//! - `held_modules`: the tenant is open, but modules that failed are held (`module_held`) and
-//!   answer `module.upgrade_pending` until a later sync succeeds;
-//! - `stale`: a container of another catalog synced the tenant since.
-//!
-//! A tenant is open for a container when its own row is `complete` or `held_modules`, or when
-//! it is `stale` but this process itself synced the tenant since it started: a container that
-//! already serves a tenant keeps serving it through a rolling deploy (no back and forth between
-//! two catalogs), while a container that starts later (a rollback) brings it back to its own
-//! catalog first. What a process saw open is remembered for at most `OPEN_TTL`, so it sees a
-//! row changed by another container within that time.
+//! **What "synced" means** is stored per tenant and catalog (`tenant_sync`): a `state`
+//! (`complete`; `held_modules`: open, failed modules held in `module_held`; `stale`: a container
+//! of another catalog synced the tenant since) and an `epoch`, the start of the latest container
+//! that recorded a sync for the catalog. **The container started last decides**: a container
+//! finds a tenant open when its own row is `complete` or `held_modules`, or when the latest
+//! record is of another catalog by a container started after it (it is the older version of a
+//! rolling deploy: it serves the tenant as the newer version left it and never syncs it back).
+//! A container started after the latest record (a newer version, or a rollback) brings the
+//! tenant to its own catalog first. What a process saw open is remembered for at most
+//! `OPEN_TTL`, so it sees a row changed by another container within that time.
 //!
 //! **What fails a sync as a whole** is a fault of the database or the connection, which another
-//! try may not meet (SQLSTATE classes 08, 40, 53, 57, a pool timeout): nothing is recorded, the
-//! tenant stays closed and is tried again. Everything else (module code, definitions, any other
-//! database error) fails only the module it happened in.
+//! try may not meet: no connection in time, a lost connection, SQLSTATE classes 08, 40, 53, 58,
+//! XX and 57P (shutdown, not a cancelled statement), the tenant's lock not got in time. Nothing
+//! is recorded, the tenant stays closed and is tried again. Everything else (module code,
+//! definitions, any other database error, a cancelled statement, an order to repeat) fails only
+//! the module it happened in. A module named by `STRIKES` whole failures in a row is held, so
+//! that the tenant opens.
 
 use crate::context::db;
 use crate::tenant::ModuleSync;
 use crate::Store;
+use chrono::{DateTime, Utc};
 use i3cm_core::{BaseError, ErrorKind, Model, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -54,18 +57,34 @@ pub const OPEN_TTL: Duration = Duration::from_secs(5);
 /// from the end of the failed sync.
 const RETRY_PAUSE: Duration = Duration::from_secs(5);
 
-/// The scheduler queues a tenant still closed at most this often, counted from the end of its
-/// last failed sync.
+/// The scheduler queues a tenant still closed, or one with held modules, at most this often.
 const NUDGE_PAUSE: Duration = Duration::from_secs(300);
 
 /// After this many syncs of a tenant failed as a whole in a row, the failure is an alarm.
 const ALARM_AFTER: u32 = 3;
 
+/// After this many whole failures in a row in the same module, that module is held instead.
+pub const STRIKES: u32 = 3;
+
+/// The background lane gets at least every this many turns of the queue.
+pub const BACKGROUND_EVERY: u32 = 4;
+
 /// Rows of catalogs not synced for this long are removed when the tenant is synced.
 const KEEP_DAYS: i32 = 30;
 
+/// Connections of the pool a sync never takes (requests and the gate check keep these).
+pub const SYNC_POOL_RESERVE: usize = 3;
+
+/// Default seconds a sync waits for the tenant's lock (`I3CM_MODULE_SYNC_LOCK_TIMEOUT`).
+pub const LOCK_TIMEOUT_SECS: u64 = 30;
+
+/// The error of a sync that did not get the tenant's lock in time.
+pub const LOCK_TIMEOUT_ID: &str = "module_sync.lock_timeout";
+
 /// The advisory lock of a tenant's sync (also taken by tests to hold a sync).
 pub const SYNC_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))";
+
+type Waiter = tokio::sync::oneshot::Sender<Result<ModuleSync>>;
 
 #[derive(Default)]
 struct Queue {
@@ -73,28 +92,57 @@ struct Queue {
     background: VecDeque<Uuid>,
     queued: HashSet<Uuid>,
     running: HashSet<Uuid>,
-    /// Callers waiting for a queued tenant's result (the background pass, the operator).
-    waiters: HashMap<Uuid, Vec<tokio::sync::oneshot::Sender<Result<ModuleSync>>>>,
+    /// Tenants an operator asked for: synced even when a later container recorded another catalog.
+    forced: HashSet<Uuid>,
+    /// Callers waiting for the next sync of a tenant (taken when it starts).
+    waiters: HashMap<Uuid, Vec<Waiter>>,
+    /// Turns given to the requested lane since the background lane had one.
+    since_background: u32,
 }
 
-/// A tenant whose last syncs failed as a whole: when the last one ended, how many in a row, why.
+impl Queue {
+    /// The next tenant: requested ones first, but the background lane at least every
+    /// `BACKGROUND_EVERY`-th turn.
+    fn pop(&mut self) -> Option<Uuid> {
+        let background = !self.background.is_empty() && (self.priority.is_empty() || self.since_background + 1 >= BACKGROUND_EVERY);
+        let t = if background {
+            self.since_background = 0;
+            self.background.pop_front()
+        } else {
+            self.since_background += 1;
+            self.priority.pop_front()
+        }?;
+        self.queued.remove(&t);
+        self.running.insert(t);
+        Some(t)
+    }
+}
+
+/// A tenant whose last syncs failed as a whole: when the last one ended, how many in a row, why,
+/// and in which module (with how many in a row there).
 #[derive(Clone)]
 struct Failing {
     at: Instant,
-    since: chrono::DateTime<chrono::Utc>,
+    since: DateTime<Utc>,
     count: u32,
+    module: Option<String>,
+    module_count: u32,
     error: BaseError,
 }
 
-/// Per process: the catalog's fingerprint, what was seen open, the queue, the slots.
+/// Per process: the catalog's fingerprint, its start, what was seen open, the queue, the slots.
 pub(crate) struct SyncGate {
     pub(crate) catalog: String,
-    open: Mutex<HashMap<Uuid, Instant>>,
-    /// Tenants this process synced itself since it started.
-    synced_here: Mutex<HashSet<Uuid>>,
+    started: OnceLock<DateTime<Utc>>,
+    lock_timeout_secs: AtomicU64,
+    /// Tenants seen open: when, and whether modules were held.
+    open: Mutex<HashMap<Uuid, (Instant, bool)>>,
+    /// When the scheduler last queued a tenant with held modules.
+    held_nudged: Mutex<HashMap<Uuid, Instant>>,
     failing: Mutex<HashMap<Uuid, Failing>>,
     queue: Mutex<Queue>,
-    wake: tokio::sync::Notify,
+    /// One permit per queued tenant: a worker takes one before it takes a tenant (no lost wake-up).
+    items: Arc<tokio::sync::Semaphore>,
     workers: AtomicBool,
     background_done: AtomicBool,
     slots: Arc<tokio::sync::Semaphore>,
@@ -105,15 +153,17 @@ pub(crate) struct SyncGate {
 
 impl SyncGate {
     /// `slots`: how many syncs run at a time in this process.
-    pub(crate) fn new(model: &Model, slots: usize) -> Self {
+    pub(crate) fn new(model: &Model, slots: usize, lock_timeout_secs: u64) -> Self {
         let slots = slots.max(1);
         SyncGate {
             catalog: fingerprint(model),
+            started: OnceLock::new(),
+            lock_timeout_secs: AtomicU64::new(lock_timeout_secs.max(1)),
             open: Default::default(),
-            synced_here: Default::default(),
+            held_nudged: Default::default(),
             failing: Default::default(),
             queue: Default::default(),
-            wake: tokio::sync::Notify::new(),
+            items: Arc::new(tokio::sync::Semaphore::new(0)),
             workers: AtomicBool::new(false),
             background_done: AtomicBool::new(false),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
@@ -122,6 +172,22 @@ impl SyncGate {
             peak: AtomicUsize::new(0),
         }
     }
+
+    /// The start of this process by the database's clock (set once at connect).
+    pub(crate) fn set_started(&self, at: DateTime<Utc>) {
+        let _ = self.started.set(at);
+    }
+
+    fn started(&self) -> DateTime<Utc> {
+        *self.started.get().unwrap_or(&DateTime::<Utc>::MIN_UTC)
+    }
+}
+
+/// How many syncs may run at a time with a pool of `pool_size` connections: a sync holds up to
+/// three, and `SYNC_POOL_RESERVE` stay for requests. A configured number is capped to that.
+pub(crate) fn slots_for(pool_size: usize, configured: Option<usize>) -> usize {
+    let most = (pool_size.saturating_sub(SYNC_POOL_RESERVE) / 3).max(1);
+    configured.unwrap_or(most).clamp(1, most)
 }
 
 /// The running catalog: kernel version and build revision (when the build names one), every
@@ -150,12 +216,19 @@ pub fn syncing(tenant: Uuid) -> BaseError {
         .with("retryAfter", RETRY_AFTER_SECS)
 }
 
+fn lock_timeout(tenant: Uuid, secs: u64) -> BaseError {
+    BaseError::new(ErrorKind::Unavailable, "module_sync.lock_timeout", "another sync held the tenant's sync lock too long")
+        .with("tenant", tenant.to_string())
+        .with("seconds", secs)
+}
+
 /// Whether an error ends a sync as a whole rather than one module's part of it: no connection in
-/// time, a connection lost, or a database fault another try may not meet (SQLSTATE classes 08
-/// connection, 40 transaction rollback, 53 insufficient resources, 57 operator intervention).
-/// Every other error, also any other database error, is the module's own.
+/// time, a connection lost, the tenant's lock not got in time, or a database fault another try
+/// may not meet (SQLSTATE classes 08 connection, 40 transaction rollback, 53 insufficient
+/// resources, 58 system error, XX internal error, and 57P shutdown). Every other error, a
+/// cancelled statement (57014) and an order to repeat (`order.retry`) included, is the module's.
 pub(crate) fn whole_sync_failure(e: &BaseError) -> bool {
-    if e.kind == ErrorKind::Unavailable || e.error_id == "order.retry" {
+    if e.error_id == LOCK_TIMEOUT_ID {
         return true;
     }
     if e.kind != ErrorKind::Internal || e.error_id != "internal" {
@@ -170,7 +243,30 @@ pub(crate) fn whole_sync_failure(e: &BaseError) -> bool {
     match e.params.get("sqlstate").and_then(Value::as_str) {
         // no SQLSTATE: the connection itself failed
         None => true,
-        Some(s) => ["08", "40", "53", "57"].iter().any(|c| s.starts_with(c)),
+        Some(s) => ["08", "40", "53", "58", "XX", "57P"].iter().any(|c| s.starts_with(c)),
+    }
+}
+
+/// One row of `tenant_sync` of a tenant.
+#[derive(Clone, Debug)]
+pub(crate) struct SyncRow {
+    pub(crate) catalog: String,
+    pub(crate) state: String,
+    pub(crate) epoch: Option<DateTime<Utc>>,
+}
+
+/// Whether the latest record of a tenant is of another catalog, by a container started after
+/// this one (rows without an epoch count as oldest).
+pub(crate) fn superseded(rows: &[SyncRow], mine: &str, started: DateTime<Utc>) -> bool {
+    rows.iter().max_by_key(|r| r.epoch).is_some_and(|r| r.catalog != mine && r.epoch.is_some_and(|e| e > started))
+}
+
+/// Whether a tenant is open for a container (and whether modules are held there).
+pub(crate) fn open_for(rows: &[SyncRow], mine: &str, started: DateTime<Utc>) -> (bool, bool) {
+    match rows.iter().find(|r| r.catalog == mine).map(|r| r.state.as_str()) {
+        Some("complete") => (true, false),
+        Some("held_modules") => (true, true),
+        _ => (superseded(rows, mine, started), false),
     }
 }
 
@@ -186,19 +282,13 @@ impl Drop for Slot<'_> {
     }
 }
 
-/// How a tenant stands for the running catalog, as stored.
-fn open_state(state: Option<&str>, synced_here: bool) -> bool {
-    match state {
-        Some("complete" | "held_modules") => true,
-        Some("stale") => synced_here,
-        _ => false,
-    }
-}
-
 impl Store {
     /// Whether a tenant is open for requests. A tenant not yet open is queued for a sync ahead
     /// of the background pass (unless its last sync failed as a whole a moment ago).
     pub async fn tenant_open(&self, tenant: Uuid) -> Result<bool> {
+        if self.seen_open(tenant).is_some() {
+            return Ok(true);
+        }
         let c = self.client().await?;
         self.tenant_open_on(&**c, tenant).await
     }
@@ -214,31 +304,38 @@ impl Store {
 
     /// Whether a tenant is open, without queueing a sync.
     pub async fn tenant_synced(&self, tenant: Uuid) -> Result<bool> {
-        if self.seen_open(tenant) {
+        if self.seen_open(tenant).is_some() {
             return Ok(true);
         }
         let c = self.client().await?;
         self.tenant_synced_on(&**c, tenant).await
     }
 
-    fn seen_open(&self, tenant: Uuid) -> bool {
-        self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).get(&tenant).is_some_and(|t| t.elapsed() < OPEN_TTL)
+    /// Whether the tenant was seen open within `OPEN_TTL` (and whether modules were held).
+    fn seen_open(&self, tenant: Uuid) -> Option<bool> {
+        self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).get(&tenant).filter(|(t, _)| t.elapsed() < OPEN_TTL).map(|(_, h)| *h)
+    }
+
+    pub(crate) async fn sync_rows<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Vec<SyncRow>> {
+        Ok(c.query("SELECT catalog, COALESCE(state, CASE WHEN complete THEN 'complete' ELSE 'held_modules' END), epoch FROM tenant_sync WHERE tenant_id=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| SyncRow { catalog: r.get(0), state: r.get(1), epoch: r.get(2) })
+            .collect())
     }
 
     /// `tenant_synced` on a given connection.
     pub async fn tenant_synced_on<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid) -> Result<bool> {
-        if self.seen_open(tenant) {
+        if self.seen_open(tenant).is_some() {
             return Ok(true);
         }
-        let state: Option<String> =
-            c.query_opt("SELECT state FROM tenant_sync WHERE tenant_id=$1 AND catalog=$2", &[&tenant, &self.gate.catalog]).await.map_err(db)?.map(|r| r.get(0));
-        let here = self.gate.synced_here.lock().unwrap_or_else(|e| e.into_inner()).contains(&tenant);
-        let open = open_state(state.as_deref(), here);
-        let mut seen = self.gate.open.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = self.sync_rows(c, tenant).await?;
+        let (open, held) = open_for(&rows, &self.gate.catalog, self.gate.started());
         if open {
-            seen.insert(tenant, Instant::now());
+            self.note_open(tenant, held);
         } else {
-            seen.remove(&tenant);
+            self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant);
         }
         Ok(open)
     }
@@ -258,7 +355,7 @@ impl Store {
         if self.failed_within(tenant, RETRY_PAUSE) {
             return;
         }
-        self.enqueue(tenant, true, None);
+        self.enqueue(tenant, true, false, None);
     }
 
     /// The scheduler found a tenant still closed. Once the background pass of this process is
@@ -268,22 +365,44 @@ impl Store {
         if !self.gate.background_done.load(Ordering::SeqCst) || self.failed_within(tenant, NUDGE_PAUSE) {
             return;
         }
-        self.enqueue(tenant, false, None);
+        self.enqueue(tenant, false, false, None);
+    }
+
+    /// The scheduler found a tenant open: one with held modules is queued again (background
+    /// lane) at most every `NUDGE_PAUSE`, so that a module held after a passing fault is
+    /// released without a restart.
+    pub fn nudge_held(&self, tenant: Uuid) {
+        if !self.gate.background_done.load(Ordering::SeqCst) || self.seen_open(tenant) != Some(true) {
+            return;
+        }
+        {
+            let mut n = self.gate.held_nudged.lock().unwrap_or_else(|e| e.into_inner());
+            if n.get(&tenant).is_some_and(|t| t.elapsed() < NUDGE_PAUSE) {
+                return;
+            }
+            n.insert(tenant, Instant::now());
+        }
+        self.enqueue(tenant, false, false, None);
     }
 
     fn failed_within(&self, tenant: Uuid, pause: Duration) -> bool {
         self.gate.failing.lock().unwrap_or_else(|e| e.into_inner()).get(&tenant).is_some_and(|f| f.at.elapsed() < pause)
     }
 
-    /// Queue a tenant (once); `front`: the lane of requested tenants. A waiter gets the result
-    /// of the sync that runs next for the tenant (also one running already).
-    fn enqueue(&self, tenant: Uuid, front: bool, waiter: Option<tokio::sync::oneshot::Sender<Result<ModuleSync>>>) {
+    /// Queue a tenant (once); `front`: the lane of requested tenants; `force`: sync it even when
+    /// a later container recorded another catalog (operator). A waiter gets the result of the
+    /// next sync that starts for the tenant: when one is under way, a fresh one follows it.
+    fn enqueue(&self, tenant: Uuid, front: bool, force: bool, waiter: Option<Waiter>) {
         self.start_workers();
         let mut q = self.gate.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if force {
+            q.forced.insert(tenant);
+        }
         if let Some(w) = waiter {
             q.waiters.entry(tenant).or_default().push(w);
         }
         if q.running.contains(&tenant) {
+            // the worker queues it again when the running sync ends and someone waits
             return;
         }
         if q.queued.contains(&tenant) {
@@ -300,7 +419,14 @@ impl Store {
             q.background.push_back(tenant);
         }
         drop(q);
-        self.gate.wake.notify_one();
+        self.gate.items.add_permits(1);
+    }
+
+    /// Queue a tenant and wait for the result of its next sync.
+    async fn sync_queued(&self, tenant: Uuid, front: bool, force: bool) -> Result<ModuleSync> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.enqueue(tenant, front, force, Some(tx));
+        rx.await.unwrap_or_else(|_| Err(BaseError::internal("the sync worker stopped")))
     }
 
     /// The workers of the queue, one per slot, started at the first use.
@@ -312,20 +438,18 @@ impl Store {
             let store = self.clone();
             tokio::spawn(async move {
                 loop {
-                    let next = {
+                    // one permit per queued tenant: none is missed, however many arrive at once
+                    match store.gate.items.acquire().await {
+                        Ok(p) => p.forget(),
+                        Err(_) => return,
+                    }
+                    let (tenant, force, waiters) = {
                         let mut q = store.gate.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        let t = q.priority.pop_front().or_else(|| q.background.pop_front());
-                        if let Some(t) = t {
-                            q.queued.remove(&t);
-                            q.running.insert(t);
-                        }
-                        t
+                        let Some(t) = q.pop() else { continue };
+                        let force = q.forced.remove(&t);
+                        (t, force, q.waiters.remove(&t).unwrap_or_default())
                     };
-                    let Some(tenant) = next else {
-                        store.gate.wake.notified().await;
-                        continue;
-                    };
-                    let res = store.sync_modules(tenant).await;
+                    let res = store.sync_modules_with(tenant, force).await;
                     match &res {
                         Err(e) => tracing::error!(%tenant, error = %e.error_id, description = %e.description, "module sync failed as a whole; the tenant stays closed and is tried again"),
                         Ok(s) => {
@@ -334,11 +458,20 @@ impl Store {
                             }
                         }
                     }
-                    let waiters = {
+                    let again = {
                         let mut q = store.gate.queue.lock().unwrap_or_else(|e| e.into_inner());
                         q.running.remove(&tenant);
-                        q.waiters.remove(&tenant).unwrap_or_default()
+                        // someone asked while it ran: a fresh sync follows, at the front
+                        let again = q.waiters.get(&tenant).is_some_and(|w| !w.is_empty()) && !q.queued.contains(&tenant);
+                        if again {
+                            q.queued.insert(tenant);
+                            q.priority.push_back(tenant);
+                        }
+                        again
                     };
+                    if again {
+                        store.gate.items.add_permits(1);
+                    }
                     for w in waiters {
                         let _ = w.send(res.clone());
                     }
@@ -348,8 +481,8 @@ impl Store {
     }
 
     /// Queue every tenant whose sync for the running catalog is not complete (`force`: every
-    /// tenant) in the background lane and wait for all of them. Marks the background pass of
-    /// this process as over.
+    /// tenant, also one a later container recorded for another catalog) and wait for all of
+    /// them. Marks the background pass of this process as over.
     pub async fn sync_modules_all_with(&self, force: bool) -> Result<Vec<ModuleSync>> {
         let res = async {
             let tenants = self.tenant_ids().await?;
@@ -362,7 +495,7 @@ impl Store {
             let mut waits = vec![];
             for t in tenants.into_iter().filter(|t| !done.contains(t)) {
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                self.enqueue(t, false, Some(tx));
+                self.enqueue(t, false, force, Some(tx));
                 waits.push((t, rx));
             }
             let mut out = vec![];
@@ -380,15 +513,30 @@ impl Store {
         res
     }
 
+    /// A new tenant's first sync: through the queue, at the front.
+    pub(crate) async fn sync_new_tenant(&self, tenant: Uuid) -> Result<ModuleSync> {
+        self.sync_queued(tenant, true, false).await
+    }
+
+    /// An operator's sync of one tenant: through the queue, at the front, forced.
+    pub async fn sync_modules_forced(&self, tenant: Uuid) -> Result<ModuleSync> {
+        self.sync_queued(tenant, true, true).await
+    }
+
+    /// A tenant's sync right here (tests, tools): `sync_modules_with` without force.
+    pub async fn sync_modules(&self, tenant: Uuid) -> Result<ModuleSync> {
+        self.sync_modules_with(tenant, false).await
+    }
+
     /// The one way into a tenant's sync: a slot of this process, then the tenant's sync lock for
     /// the whole sync (`sync_tenant_locked`). A failure as a whole is counted for the tenant
-    /// (retry pauses, alarm), a success clears it.
-    pub async fn sync_modules(&self, tenant: Uuid) -> Result<ModuleSync> {
+    /// (retry pauses, alarm, strikes of a module), a success clears it.
+    pub async fn sync_modules_with(&self, tenant: Uuid, force: bool) -> Result<ModuleSync> {
         let permit = self.gate.slots.clone().acquire_owned().await.expect("the sync slots are never closed");
         let now = self.gate.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.gate.peak.fetch_max(now, Ordering::SeqCst);
         let slot = Slot { gate: &self.gate, _permit: permit };
-        let res = self.sync_tenant_locked(tenant).await;
+        let res = self.sync_tenant_locked(tenant, force).await;
         drop(slot);
         let mut f = self.gate.failing.lock().unwrap_or_else(|e| e.into_inner());
         match &res {
@@ -398,14 +546,58 @@ impl Store {
             Err(e) => {
                 let prev = f.get(&tenant).cloned();
                 let count = prev.as_ref().map(|p| p.count).unwrap_or(0) + 1;
-                let since = prev.map(|p| p.since).unwrap_or_else(chrono::Utc::now);
-                f.insert(tenant, Failing { at: Instant::now(), since, count, error: e.clone() });
+                let module = e.params.get("module").and_then(Value::as_str).map(str::to_string);
+                let module_count = match &prev {
+                    Some(p) if module.is_some() && p.module == module => p.module_count + 1,
+                    _ if module.is_some() => 1,
+                    _ => 0,
+                };
+                let since = prev.map(|p| p.since).unwrap_or_else(Utc::now);
+                f.insert(tenant, Failing { at: Instant::now(), since, count, module, module_count, error: e.clone() });
                 if count >= ALARM_AFTER {
                     tracing::error!(alarm = "module_sync.failing", %tenant, failures = count, error = %e.error_id, description = %e.description, "the module sync of a tenant keeps failing as a whole; the tenant stays closed (`GET /v1/operator/modules/sync`)");
                 }
             }
         }
         res
+    }
+
+    /// Whether a whole failure in this module has come `STRIKES` times in a row: the next one
+    /// holds the module instead, so that the tenant opens.
+    pub(crate) fn struck_out(&self, tenant: Uuid, module: &str) -> bool {
+        self.gate
+            .failing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tenant)
+            .is_some_and(|f| f.module.as_deref() == Some(module) && f.module_count >= STRIKES)
+    }
+
+    /// Take the tenant's sync lock in the lock transaction, waiting at most the lock timeout.
+    pub(crate) async fn take_sync_lock(&self, lock: &tokio_postgres::Transaction<'_>, tenant: Uuid) -> Result<()> {
+        let secs = self.gate.lock_timeout_secs.load(Ordering::SeqCst);
+        lock.batch_execute(&format!("SET LOCAL lock_timeout = '{secs}s'")).await.map_err(db)?;
+        match lock.execute(SYNC_LOCK_SQL, &[&tenant]).await {
+            Ok(_) => {}
+            Err(e) => {
+                let e = db(e);
+                // a lock timeout is `order.retry` for orders; here it is the sync's own
+                return Err(if e.error_id == "order.retry" { lock_timeout(tenant, secs) } else { e });
+            }
+        }
+        lock.batch_execute("SET LOCAL lock_timeout = DEFAULT").await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Set how long a sync waits for a tenant's lock (seconds, at least 1; tests, tools).
+    pub fn set_sync_lock_timeout(&self, secs: u64) {
+        self.gate.lock_timeout_secs.store(secs.max(1), Ordering::SeqCst);
+    }
+
+    /// Whether the latest record of the tenant is another catalog's, by a container started after
+    /// this one (read under the tenant's lock).
+    pub(crate) fn is_superseded(&self, rows: &[SyncRow]) -> bool {
+        superseded(rows, &self.gate.catalog, self.gate.started())
     }
 
     /// How many syncs may run at a time in this process, and the most that ran at once so far
@@ -426,10 +618,11 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|(t, f)| json!({ "tenant": t, "failures": f.count, "since": f.since, "error": f.error, "alarm": f.count >= ALARM_AFTER }))
+            .map(|(t, f)| json!({ "tenant": t, "failures": f.count, "since": f.since, "module": f.module, "error": f.error, "alarm": f.count >= ALARM_AFTER }))
             .collect();
         json!({
             "catalog": self.gate.catalog,
+            "started": self.gate.started.get(),
             "slots": self.gate.slot_count,
             "peak": self.gate.peak.load(Ordering::SeqCst),
             "running": running,
@@ -441,14 +634,17 @@ impl Store {
     }
 
     /// Record a tenant's sync for the running catalog inside the transaction that holds the
-    /// tenant's sync lock: its state, the modules it left failed (held until a later sync
-    /// succeeds). The rows of other catalogs become `stale`; rows of catalogs not synced for
-    /// `KEEP_DAYS` go.
+    /// tenant's sync lock: its state, this process's start as the epoch (never lowered), the
+    /// modules it left failed (held until a later sync succeeds). The rows of other catalogs
+    /// become `stale`; rows of catalogs not synced for `KEEP_DAYS` go.
     pub(crate) async fn record_sync_on<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, failed: &[(String, String)], complete: bool) -> Result<()> {
         let state = if complete { "complete" } else { "held_modules" };
+        let epoch = self.gate.started();
         c.execute(
-            "INSERT INTO tenant_sync (tenant_id, catalog, complete, state) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, catalog) DO UPDATE SET complete=EXCLUDED.complete, state=EXCLUDED.state, synced_at=now()",
-            &[&tenant, &self.gate.catalog, &complete, &state],
+            "INSERT INTO tenant_sync (tenant_id, catalog, complete, state, epoch) VALUES ($1,$2,$3,$4,$5) \
+             ON CONFLICT (tenant_id, catalog) DO UPDATE SET complete=EXCLUDED.complete, state=EXCLUDED.state, synced_at=now(), \
+             epoch=GREATEST(tenant_sync.epoch, EXCLUDED.epoch)",
+            &[&tenant, &self.gate.catalog, &complete, &state, &epoch],
         )
         .await
         .map_err(db)?;
@@ -471,10 +667,9 @@ impl Store {
         Ok(())
     }
 
-    /// After the record committed: this process synced the tenant and sees it open.
-    pub(crate) fn note_synced(&self, tenant: Uuid) {
-        self.gate.synced_here.lock().unwrap_or_else(|e| e.into_inner()).insert(tenant);
-        self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).insert(tenant, Instant::now());
+    /// This process sees the tenant open (after its record committed, or found so).
+    pub(crate) fn note_open(&self, tenant: Uuid, held: bool) {
+        self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).insert(tenant, (Instant::now(), held));
     }
 
     /// Release a module held for the running catalog, inside that module's own sync transaction
@@ -532,23 +727,79 @@ mod tests {
 
     #[test]
     fn only_faults_of_the_database_or_connection_fail_a_sync_as_a_whole() {
-        for s in ["08006", "40001", "53300", "57P01"] {
+        for s in ["08006", "40001", "53300", "57P01", "57P03", "58030", "XX000"] {
             assert!(whole_sync_failure(&dbe(Some(s))), "{s}");
         }
         assert!(whole_sync_failure(&dbe(None)), "connection lost");
         assert!(whole_sync_failure(&BaseError::internal("pool: Timeout")));
-        for s in ["23514", "23503", "22P02", "P0001", "42P01"] {
+        assert!(whole_sync_failure(&lock_timeout(Uuid::nil(), 30)));
+        for s in ["23514", "23503", "22P02", "P0001", "42P01", "57014"] {
             assert!(!whole_sync_failure(&dbe(Some(s))), "{s}: the module's own");
         }
         assert!(!whole_sync_failure(&BaseError::invalid("profile.foreign_room", "x")));
+        assert!(!whole_sync_failure(&BaseError::conflict("order.retry", "x")), "an order to repeat is the module's");
+        assert!(!whole_sync_failure(&syncing(Uuid::nil())), "unavailable from a module path is the module's");
+    }
+
+    fn row(catalog: &str, state: &str, epoch: Option<i64>) -> SyncRow {
+        SyncRow { catalog: catalog.into(), state: state.into(), epoch: epoch.map(|s| DateTime::from_timestamp(s, 0).unwrap()) }
+    }
+
+    fn at(s: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(s, 0).unwrap()
     }
 
     #[test]
-    fn a_stale_row_opens_only_for_the_process_that_synced_the_tenant() {
-        assert!(open_state(Some("complete"), false));
-        assert!(open_state(Some("held_modules"), false));
-        assert!(!open_state(Some("stale"), false));
-        assert!(open_state(Some("stale"), true));
-        assert!(!open_state(None, true));
+    fn the_container_started_last_decides() {
+        // X1 (t=10) synced, Y (t=30) synced after: X's row stale
+        let rows = vec![row("x", "stale", Some(10)), row("y", "held_modules", Some(30))];
+        assert_eq!(open_for(&rows, "x", at(20)), (true, false), "X2, started before Y: superseded, serves as Y left it");
+        assert!(superseded(&rows, "x", at(20)), "and never syncs it back");
+        assert_eq!(open_for(&rows, "x", at(40)), (false, false), "X3, started after Y (a rollback): brings it back");
+        assert!(!superseded(&rows, "x", at(40)));
+        assert_eq!(open_for(&rows, "y", at(30)), (true, true));
+        // after the rollback X3 recorded: Y's row stale, Y (t=30) is older
+        let rows = vec![row("x", "complete", Some(40)), row("y", "stale", Some(30))];
+        assert_eq!(open_for(&rows, "y", at(30)), (true, false), "Y serves as X3 left it, no sync back");
+        assert_eq!(open_for(&rows, "x", at(10)), (true, false));
+        // rows of a version without epochs count as oldest
+        let rows = vec![row("x", "stale", None), row("y", "complete", None)];
+        assert_eq!(open_for(&rows, "x", at(1)), (false, false));
+        // a new tenant created by an older container: a newer one syncs it
+        let rows = vec![row("x", "complete", Some(10))];
+        assert_eq!(open_for(&rows, "y", at(30)), (false, false));
+        assert_eq!(open_for(&[], "y", at(30)), (false, false));
+        // a tenant created by a newer container: an older one serves it
+        let rows = vec![row("y", "complete", Some(30))];
+        assert_eq!(open_for(&rows, "x", at(20)), (true, false));
+    }
+
+    #[test]
+    fn the_background_lane_gets_every_fourth_turn() {
+        let mut q = Queue::default();
+        let p: Vec<Uuid> = (0..8).map(|_| Uuid::new_v4()).collect();
+        let b: Vec<Uuid> = (0..2).map(|_| Uuid::new_v4()).collect();
+        for t in &p {
+            q.queued.insert(*t);
+            q.priority.push_back(*t);
+        }
+        for t in &b {
+            q.queued.insert(*t);
+            q.background.push_back(*t);
+        }
+        let order: Vec<Uuid> = std::iter::from_fn(|| q.pop()).collect();
+        assert_eq!(order.len(), 10);
+        assert_eq!(order[3], b[0], "{order:?}");
+        assert_eq!(order[7], b[1], "{order:?}");
+        assert_eq!(&order[..3], &p[..3]);
+    }
+
+    #[test]
+    fn slots_leave_a_reserve_of_the_pool() {
+        assert_eq!(slots_for(16, None), 4);
+        assert_eq!(slots_for(9, None), 2);
+        assert_eq!(slots_for(4, None), 1);
+        assert_eq!(slots_for(16, Some(10)), 4, "capped");
+        assert_eq!(slots_for(16, Some(2)), 2);
     }
 }

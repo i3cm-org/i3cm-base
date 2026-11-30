@@ -201,6 +201,7 @@ template-not_found = die Vorlagen des Generators listet GET /v1/generators/{id}
 tenant-busy = wiederhole die Anfrage gleich
 operator-unknown_job = Abgleichsaufträge leben im Serverprozess, der sie gestartet hat (die letzten 100); frage diesen Container oder starte den Abgleich neu
 tenant-syncing = wiederhole die Anfrage nach Retry-After Sekunden; der Mandant wird auf die installierten Modulversionen gebracht
+module_sync-lock_timeout = der Abgleich eines anderen Containers hielt die Sperre des Mandanten zu lange (ein hängender Modul-Hook?); sieh in dessen Log nach oder erhöhe I3CM_MODULE_SYNC_LOCK_TIMEOUT; der Abgleich wird wiederholt
 tenant-exists = wähle einen anderen Mandantennamen
 tenant-last_admin = mache zuerst ein anderes Konto zum Verwalter
 tenant-last_admin--description = danach hätte der Mandant keinen Verwalter mehr, der sich anmelden kann

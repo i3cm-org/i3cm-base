@@ -124,6 +124,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("module.upgrade_pending", "the module's last sync failed in this tenant, or its lifecycle hooks did not run for its installed version there; the operator repeats them with POST /v1/operator/modules/sync once the cause is gone"),
     ("operator.unknown_job", "sync jobs live in the server process that started them (the last 100); ask that container, or start the sync again"),
     ("tenant.syncing", "repeat after Retry-After seconds; the tenant is being brought to the installed module versions"),
+    ("module_sync.lock_timeout", "another container's sync of the tenant held its lock too long (a hanging module hook?); see that container's log, or raise I3CM_MODULE_SYNC_LOCK_TIMEOUT; the sync is tried again"),
     ("module.untrusted", "install the module's package again, signed by a key the server trusts (built-in, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)"),
     ("module.active", "deactivate the module in every tenant first"),
     ("module.bad_art", "ask with read, write, remove, delete or create@ns:Type (write@ns:Type asks for one type)"),

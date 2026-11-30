@@ -161,9 +161,11 @@ impl Store {
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
         // module syncs share slots; each holds up to three connections while it runs (the
-        // tenant's sync lock, the module's transaction, one for module code)
-        let slots = std::env::var("I3CM_MODULE_SYNC_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(pool_size / 3).clamp(1, pool_size.max(1));
-        let gate = Arc::new(sync_gate::SyncGate::new(&model, slots));
+        // tenant's sync lock, the module's transaction, one for module code), and a reserve of
+        // the pool stays for requests
+        let slots = sync_gate::slots_for(pool_size, std::env::var("I3CM_MODULE_SYNC_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()));
+        let lock_secs = std::env::var("I3CM_MODULE_SYNC_LOCK_TIMEOUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(sync_gate::LOCK_TIMEOUT_SECS);
+        let gate = Arc::new(sync_gate::SyncGate::new(&model, slots, lock_secs));
         let mut store = Store {
             pool,
             model: Arc::new(model),
@@ -185,6 +187,12 @@ impl Store {
                 .hint("set an IANA name such as Europe/Berlin or a fixed offset such as +01:00")
         })?;
         store.trigram = store.migrate().await?;
+        // the start of this process by the database's clock: the epoch of its sync records
+        {
+            let c = store.client().await?;
+            let at: chrono::DateTime<chrono::Utc> = c.query_one("SELECT clock_timestamp()", &[]).await.map_err(context::db)?.get(0);
+            store.gate.set_started(at);
+        }
         if let Zone::Named(n) = &zone {
             store
                 .check_zone_known(n)
