@@ -337,12 +337,103 @@ impl Store {
         Ok(serde_json::json!({"objects": objects, "rooms": rooms, "roomsMore": rooms_more, "next": next}))
     }
 
+    /// `art` on type `x` for an object that would be placed in the last room of `at`: allowed
+    /// without condition, or by a condition that starts with `_room` and holds for that room (the
+    /// rest of the path is followed from the room to `me`). Other conditions depend on the object
+    /// an order would write and are not counted; a block with a condition there gives false.
+    async fn may_place<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        x: &str,
+        at: &[Uuid],
+    ) -> Result<bool> {
+        if ctx.subject.may(art, x, at) {
+            return Ok(true);
+        }
+        let Some(room) = at.last().copied() else {
+            return Ok(false);
+        };
+        if !ctx.subject.block_conds(art, x, at).is_empty() {
+            return Ok(false);
+        }
+        for cond in ctx.subject.conds(art, x, at) {
+            let steps = match i3cm_core::paths::rights_cond_in(
+                &self.model,
+                x,
+                &cond,
+                i3cm_core::Model::module_of(x),
+                &ctx.inactive,
+            ) {
+                Ok(i3cm_core::paths::RightsCond::Path(p)) => p.steps,
+                Ok(i3cm_core::paths::RightsCond::Filter(i3cm_core::paths::Filter::RefMe(s))) => s,
+                _ => continue,
+            };
+            if steps.len() < 2 || !steps[0].is_room() || steps[1..].iter().any(|s| s.is_room()) {
+                continue;
+            }
+            let rest = i3cm_core::paths::RightsPath {
+                type_name: "base:Room".into(),
+                steps: steps[1..].to_vec(),
+            };
+            let sql = format!(
+                "SELECT $2::uuid IN ({})",
+                crate::rights::path_ids_sql(&rest, &self.model, 3)
+            );
+            let holds: bool = c
+                .query_one(&sql, &[&ctx.tenant, &room, &ctx.subject.carriers])
+                .await
+                .map_err(db)?
+                .get(0);
+            if holds {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// As an order checks a create: on the type, and on every further table the new rows need
+    /// values for (a supertype or brought type with a required attribute).
+    async fn creates_at<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        t: &str,
+        fresh: &BTreeSet<String>,
+        at: &[Uuid],
+        art_of: impl Fn(&str) -> Art,
+    ) -> Result<bool> {
+        if !self.may_place(c, ctx, art_of(t), t, at).await? {
+            return Ok(false);
+        }
+        for x in fresh.iter().filter(|x| x.as_str() != t) {
+            let required = self
+                .model
+                .type_def(x)
+                .is_some_and(|d| d.attributes.iter().any(|a| a.required));
+            if required && !self.may_place(c, ctx, art_of(x), x, at).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// `create@A+B`: may one object carrying all these types be created at once (in the room
     /// asked for, or beside the object asked for), as an order creating it checks it: create on
     /// each type named, and on every further table the new rows need values for; a type that
-    /// needs a host must find it among the others. A create right under a condition is not
-    /// counted (conservative, as for one type): the order decides at its end state.
-    async fn may_create_together<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, path: &[Uuid], types: &std::collections::BTreeMap<String, bool>, spec: &str) -> Result<bool> {
+    /// needs a host must find it among the others or what they bring along. A create right under
+    /// a `_room` condition counts for the room; under any other condition it is not counted
+    /// (conservative, as for one type): the order decides at its end state.
+    async fn may_create_together<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        path: &[Uuid],
+        types: &std::collections::BTreeMap<String, bool>,
+        spec: &str,
+    ) -> Result<bool> {
         let named: Vec<String> = spec.split('+').map(|x| x.trim().to_string()).collect();
         if named.iter().any(|t| t.is_empty()) {
             return Ok(false);
@@ -370,7 +461,10 @@ impl Store {
             if def.requires.types.is_empty() {
                 continue;
             }
+            // the others with what they bring along: a host brought by one of them counts, as at
+            // the end state of an order
             let others: BTreeSet<String> = explicit.iter().filter(|x| *x != t).cloned().collect();
+            let others = self.model.implied_closure_in(&others, &ctx.inactive);
             let met = match def.requires.mode {
                 RequireMode::Any => def.requires.types.iter().any(|r| self.model.set_is_a(&others, r)),
                 RequireMode::All => def.requires.types.iter().all(|r| self.model.set_is_a(&others, r)),
@@ -387,15 +481,31 @@ impl Store {
         } else {
             path.to_vec()
         };
-        let art_of = |x: &str| if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
-        if !named.iter().all(|t| ctx.subject.may(art_of(t), t, &at)) {
-            return Ok(false);
+        let art_of = |x: &str| {
+            if x == crate::order::GROUP_MEMBERSHIP {
+                Art::Grant
+            } else {
+                Art::Create
+            }
+        };
+        for t in &named {
+            if !self.may_place(c, ctx, art_of(t), t, &at).await? {
+                return Ok(false);
+            }
         }
-        let fresh = self.model.table_types(&self.model.implied_closure_in(&explicit, &ctx.inactive));
-        Ok(fresh.iter().filter(|x| !explicit.contains(*x)).all(|x| {
-            let required = self.model.type_def(x).is_some_and(|d| d.attributes.iter().any(|a| a.required));
-            !required || ctx.subject.may(art_of(x), x, &at)
-        }))
+        let fresh = self
+            .model
+            .table_types(&self.model.implied_closure_in(&explicit, &ctx.inactive));
+        for x in fresh.iter().filter(|x| !explicit.contains(*x)) {
+            let required = self
+                .model
+                .type_def(x)
+                .is_some_and(|d| d.attributes.iter().any(|a| a.required));
+            if required && !self.may_place(c, ctx, art_of(x), x, &at).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
@@ -413,9 +523,9 @@ impl Store {
         // create@ns:Type: on a room, whether an object of the type may be created in it; on an
         // object the type can be attached to (it requires one of the object's types), whether it
         // may be attached (as an order's attach checks it); on any other object, whether an object
-        // of the type may be created in that object's room. A create right that holds only under a
-        // condition depends on the object an order would write, so it is not counted here
-        // (conservative): the order decides.
+        // of the type may be created in that object's room. A create right under a `_room`
+        // condition is followed from that room; one under any other condition depends on the
+        // object an order would write, so it is not counted here (conservative): the order decides.
         if art == Art::Create && only.is_some_and(|t| t.contains('+')) {
             return self.may_create_together(c, ctx, id, &path, &types, only.unwrap_or_default()).await;
         }
@@ -439,15 +549,12 @@ impl Store {
             }
             // as an order checks it: create on the type, and on every further table the new rows
             // need values for (a supertype or brought type with a required attribute)
-            let creates = |fresh: &BTreeSet<String>, at: &[Uuid]| -> bool {
-                let art_of = |x: &str| if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
-                if !ctx.subject.may(art_of(t), t, at) {
-                    return false;
+            let art_of = |x: &str| {
+                if x == crate::order::GROUP_MEMBERSHIP {
+                    Art::Grant
+                } else {
+                    Art::Create
                 }
-                fresh.iter().filter(|x| x.as_str() != t).all(|x| {
-                    let required = self.model.type_def(x).is_some_and(|d| d.attributes.iter().any(|a| a.required));
-                    !required || ctx.subject.may(art_of(x), x, at)
-                })
             };
             if !def.requires.types.is_empty() {
                 // a type that needs a host is only ever attached, to an object that meets its
@@ -464,8 +571,13 @@ impl Store {
                 // what the object carries counts as far as the identity can read it
                 let explicit: BTreeSet<String> = types.iter().filter(|(x, imp)| !**imp && readable.contains(x.as_str())).map(|(x, _)| x.clone()).chain([t.to_string()]).collect();
                 let old = readable.clone();
-                let fresh: BTreeSet<String> = self.model.table_types(&self.model.implied_closure_in(&explicit, &ctx.inactive)).difference(&old).cloned().collect();
-                return Ok(creates(&fresh, &path));
+                let fresh: BTreeSet<String> = self
+                    .model
+                    .table_types(&self.model.implied_closure_in(&explicit, &ctx.inactive))
+                    .difference(&old)
+                    .cloned()
+                    .collect();
+                return self.creates_at(c, ctx, t, &fresh, &path, art_of).await;
             }
             // a type of its own: created in the room (asked on a room) or beside the object
             let at = if readable.contains("base:Room") {
@@ -476,8 +588,12 @@ impl Store {
             } else {
                 path.clone()
             };
-            let fresh = self.model.table_types(&self.model.implied_closure_in(&[t.to_string()].into(), &ctx.inactive));
-            return Ok(creates(&fresh, &at));
+            let fresh = self.model.table_types(
+                &self
+                    .model
+                    .implied_closure_in(&[t.to_string()].into(), &ctx.inactive),
+            );
+            return self.creates_at(c, ctx, t, &fresh, &at, art_of).await;
         }
         // one type asked for: the object must carry it, itself or as the supertype of one of its
         // types (a mail is a document: write@dms:Document asks for its document part, as an

@@ -196,7 +196,17 @@ pub fn check(m: &Model) -> Result<()> {
                     }
                     for t in &right.types {
                         if t == crate::catalog::ANY {
-                            return Err(err("profile.conditional_any", "a rights path needs named types, not *").with("profile", r.name.clone()));
+                            // `*` only with a path that starts at the object's room: it does not
+                            // depend on the object's type (whatever lies in the room)
+                            let room_path = crate::paths::rights_path(m, crate::catalog::ANY, w)
+                                .ok()
+                                .is_some_and(|p| p.steps.len() > 1 && p.steps[0].is_room());
+                            if !room_path {
+                                return Err(err("profile.conditional_any", "a condition on * must be a rights path that starts with _room; other conditions need named types")
+                                    .hint("write the condition as `_room.<reference>… = %me`, or name the types")
+                                    .with("profile", r.name.clone()));
+                            }
+                            continue;
                         }
                         // named filters without namespace are those of the profile's module
                         crate::paths::rights_cond_in(m, t, w, &module.name, &BTreeSet::new()).map_err(|e| e.with("profile", r.name.clone()))?;

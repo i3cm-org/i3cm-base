@@ -866,7 +866,7 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
 }
 
 /// The error of a module whose code changed after the start check.
-fn code_changed(module: &str) -> BaseError {
+pub fn code_changed(module: &str) -> BaseError {
     BaseError::invalid("module.code_changed", "module code differs from the checked package or bundle; the file changed after the start check")
         .with("module", module.to_string())
         .hint("make the modules directory writable only by the server, then restart")
@@ -963,6 +963,18 @@ impl HostState {
                 return Ok(Err(err(e)));
             }
         }
+        // `conflicts` is the key of the look ahead in the answer: no object may be named so
+        if ops
+            .iter()
+            .any(|o| matches!(o, Op::Create { local: Some(l), .. } if l == "conflicts"))
+        {
+            return Ok(Err(err(BaseError::invalid(
+                "order.bad_local",
+                "`conflicts` is reserved in the answer of order()",
+            )
+            .with("ref", "conflicts")
+            .hint("name the object differently"))));
+        }
         let mut created = Map::new();
         // rooms created or moved anywhere in this order (other calls, hooks, other handles)
         self.order.rooms_in(&mut ctx);
@@ -1016,7 +1028,16 @@ impl HostState {
         self.table.get_mut(&s)?.ctx.rooms = ctx.rooms.clone();
         // a look ahead without judgement: values unique per room (`@uniqueIn`) the objects of this
         // call share with an existing object now; the check at the end of the order decides
-        let conflicts = {
+        // without any attribute unique per room in the catalog there is nothing to look for
+        let any_unique = self.rt.model.catalog.types.iter().any(|d| {
+            !d.unique_in_room.is_empty()
+                || d.attributes
+                    .iter()
+                    .any(|a| a.unique_in.as_deref() == Some("room"))
+        });
+        let conflicts = if !any_unique {
+            vec![]
+        } else {
             let g = self.order.session.lock().await;
             let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
             let mut ids: std::collections::BTreeSet<Uuid> = sess.written().difference(&written_before).copied().collect();

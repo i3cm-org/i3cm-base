@@ -69,6 +69,8 @@ pub struct Store {
     pub(crate) queue_cache: Arc<std::sync::Mutex<std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, std::result::Result<i64, (String, String)>)>>>,
     /// A clock set for tests (`today()` is computed from it); `None`: the real time.
     clock: Arc<std::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
+    /// The server's time zone from `I3CM_TIMEZONE`, checked when connecting.
+    zone: Arc<std::sync::RwLock<Zone>>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -80,34 +82,8 @@ pub struct Auth {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// The zone `today()` is the calendar day of: a time zone name (IANA, with summer time), or a
-/// fixed offset from UTC in seconds (no summer time).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Zone {
-    Named(String),
-    Offset(i32),
-}
-
-impl Zone {
-    /// A setting as written: `+01:00` / `-05:30` (fixed offset), or a zone name (`UTC`,
-    /// `Europe/Berlin`).
-    pub fn parse(s: &str) -> Option<Zone> {
-        let s = s.trim();
-        if s.is_empty() {
-            return None;
-        }
-        let signed = s.strip_prefix('+').map(|r| (1, r)).or_else(|| s.strip_prefix('-').map(|r| (-1, r)));
-        if let Some((sign, r)) = signed {
-            let (h, m) = r.split_once(':')?;
-            let (h, m): (i32, i32) = (h.parse().ok()?, m.parse().ok()?);
-            if !(0..=14).contains(&h) || !(0..60).contains(&m) {
-                return None;
-            }
-            return Some(Zone::Offset(sign * (h * 3600 + m * 60)));
-        }
-        Some(Zone::Named(s.to_string()))
-    }
-}
+/// The zone `today()` is the calendar day of (see [`i3cm_core::i18n::Zone`]).
+pub use i3cm_core::i18n::Zone;
 
 impl Store {
     /// The zone of `today()` for a tenant: its `timeZone`; else `I3CM_TIMEZONE` (a zone name, or a
@@ -116,7 +92,14 @@ impl Store {
         ctx.time_zone
             .as_deref()
             .and_then(Zone::parse)
-            .or_else(|| std::env::var("I3CM_TIMEZONE").ok().as_deref().and_then(Zone::parse))
+            .unwrap_or_else(|| self.default_zone())
+    }
+
+    /// The server's zone (`I3CM_TIMEZONE`, checked at start; UTC when unset).
+    pub fn default_zone(&self) -> Zone {
+        self.zone
+            .read()
+            .map(|z| z.clone())
             .unwrap_or(Zone::Offset(0))
     }
 
@@ -125,11 +108,20 @@ impl Store {
         self.clock.read().ok().and_then(|c| *c).unwrap_or_else(chrono::Utc::now)
     }
 
-    /// Set the clock `today()` is computed from (tests); `None` goes back to the real time.
-    #[doc(hidden)]
+    /// Set the clock `today()` is computed from (tests only, feature `test-hooks`); `None` goes
+    /// back to the real time.
+    #[cfg(feature = "test-hooks")]
     pub fn set_test_clock(&self, t: Option<chrono::DateTime<chrono::Utc>>) {
         if let Ok(mut c) = self.clock.write() {
             *c = t;
+        }
+    }
+
+    /// Set the server's zone as if `I3CM_TIMEZONE` said so (tests only, feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_test_default_zone(&self, z: Zone) {
+        if let Ok(mut c) = self.zone.write() {
+            *c = z;
         }
     }
 
@@ -157,8 +149,33 @@ impl Store {
         cfg.pool = Some(pc);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
-        let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default(), streams: Default::default(), queue_cache: Default::default(), workers_info: Default::default(), clock: Default::default() };
+        let mut store = Store {
+            pool,
+            model: Arc::new(model),
+            i18n: Arc::new(i18n),
+            trigram: false,
+            runner: Default::default(),
+            files: None,
+            turns: Default::default(),
+            streams: Default::default(),
+            queue_cache: Default::default(),
+            workers_info: Default::default(),
+            clock: Default::default(),
+            zone: Arc::new(std::sync::RwLock::new(Zone::Offset(0))),
+        };
+        let zone = Zone::from_env().map_err(|m| {
+            BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")
+                .with("detail", m)
+                .hint("set an IANA name such as Europe/Berlin or a fixed offset such as +01:00")
+        })?;
         store.trigram = store.migrate().await?;
+        if let Zone::Named(n) = &zone {
+            store
+                .check_zone_known(n)
+                .await
+                .map_err(|e| e.with("setting", "I3CM_TIMEZONE"))?;
+        }
+        *store.zone.write().unwrap_or_else(|e| e.into_inner()) = zone;
         store.revoke_foreign_guardians().await?;
         Ok(store)
     }
@@ -175,6 +192,29 @@ impl Store {
             tracing::warn!(tenant = %r.get::<_, uuid::Uuid>(0), profile = %r.get::<_, String>(1), "guardian flag removed from a module profile: only the module base brings guardian profiles");
         }
         Ok(())
+    }
+
+    /// A zone name the database knows as well (every IANA name is checked against
+    /// `pg_timezone_names`, so that SQL can convert with it): `tenant.bad_time_zone` otherwise.
+    pub(crate) async fn check_zone_known(&self, name: &str) -> Result<()> {
+        let bad = || {
+            BaseError::invalid("tenant.bad_time_zone", "not a known time zone name")
+                .with("timeZone", name.to_string())
+                .hint("use an IANA name such as Europe/Berlin")
+        };
+        if i3cm_core::i18n::iana_zone(name).is_none() {
+            return Err(bad());
+        }
+        let c = self.client().await?;
+        let known: bool = c
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)",
+                &[&name],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if known { Ok(()) } else { Err(bad()) }
     }
 
     /// Wait for the write turn of a tenant in this process (see `turns`); held until dropped.

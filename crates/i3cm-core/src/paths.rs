@@ -117,6 +117,16 @@ pub fn rights_path(m: &Model, t: &str, src: &str) -> Result<RightsPath> {
     if path.len() > MAX_RIGHTS_STEPS {
         return Err(bad("path.too_long", "a rights path takes at most 3 steps", src).with("steps", path.len().to_string()));
     }
+    if path.last().is_some_and(|n| n == ROOM_STEP) {
+        return Err(bad(
+            "path.bad_room_step",
+            "`_room` leads to a room, which is never %me",
+            src,
+        )
+        .hint(
+            "continue from the room to the people, e.g. `_room.roomProject.projectMembers = %me`",
+        ));
+    }
     let mut cur = t.to_string();
     let mut steps = vec![];
     for n in &path {
@@ -632,6 +642,10 @@ impl Lower<'_> {
                 }
                 if names.len() > MAX_RIGHTS_STEPS {
                     return Err(self.bad("path.too_long", "a path takes at most 3 steps").with("steps", names.len().to_string()));
+                }
+                if names.last().is_some_and(|n| n == ROOM_STEP) {
+                    return Err(self.bad("path.bad_room_step", "`_room` leads to a room, which is never %me")
+                        .hint("continue from the room to the people, e.g. `_room.roomProject.projectMembers = %me`"));
                 }
                 // one step to %me is allowed in queries: it only reaches the caller's own carriers
                 let mut cur = t.to_string();

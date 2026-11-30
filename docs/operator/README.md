@@ -94,6 +94,11 @@ Checks that became stricter (a module that passed before may be refused on insta
   longer served.
 - **0.11.1:** when the database cannot be read for the installed packages, the start stops with that
   cause instead of leaving every packaged module out with a misleading reason.
+- **0.11.1:** `I3CM_TIMEZONE` is checked at start: a value that is neither `±HH:MM` nor an IANA
+  name stops the start (before, a broken offset silently meant UTC). A tenant's `timeZone` must be a
+  canonical IANA name (`posix/…` and other PostgreSQL-only names are refused).
+- **0.11.1:** module code that changed after the start check is listed in `GET /v1/modules` with
+  `loadError` `module.code_changed` (its types stay, its code is refused).
 
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in

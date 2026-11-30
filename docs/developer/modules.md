@@ -121,7 +121,7 @@ writes go in immediately, any error or trap aborts the whole order; every order 
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
 | `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
-| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (so `conflicts` is no local name to use). `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen) |
+| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen) |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
 | `impersonate(carrier)` | a handle acting as a carrier of this module (`system` or `<ns>:system`), for operations marked for it; a hook's handler is such an operation: a hook may impersonate when the operation its `op` names lists the carrier, also when the hook runs inside another operation |
 | `rooms()` | the rooms of this module in the tenant as `{name: id}` |
@@ -168,8 +168,11 @@ object whether it may be created in that object's room (e.g. the next task besid
 one). Both need create on the type and on each further type whose rows get a required attribute
 (a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
-an object it cannot read at all gives `false`. A create right that holds only under a condition
-answers `false`, because it depends on the object the order would write. `may(id,
+an object it cannot read at all gives `false`. A create right under a condition that starts with
+`_room` counts: it is followed from the room the object would lie in (asked on a room: that room). A
+create right under any other condition answers `false`, because it depends on the object the order
+would write; so does a block with a condition there. With `+`, a type needing a host also finds it
+among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
 document); `remove@` and `delete@` hold only for a type of the object itself.
 

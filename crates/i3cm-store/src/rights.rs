@@ -53,6 +53,17 @@ enum Direct {
     Blocked,
 }
 
+/// What a time operand is in SQL (see `Store::time_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeKind {
+    /// A calendar day (`date`).
+    Day,
+    /// A day plus a quantity (`timestamp` without zone).
+    Wall,
+    /// A point in time (`timestamptz`).
+    Instant,
+}
+
 /// The table of a step and its two columns (from the current object, to the next): a reference
 /// table, or for `_room` the object's state with its room.
 pub(crate) fn step_table(m: &i3cm_core::Model, s: &Step) -> (String, &'static str, &'static str) {
@@ -200,7 +211,18 @@ impl Store {
                         params.len()
                     }
                 };
-                format!("x.object_id IN ({})", path_ids_sql(rp, &self.model, n))
+                // `_room.…`: the object's room (the outer state `s`, already joined) is one of the
+                // rooms the rest of the path reaches from `me`; the planner starts from the few
+                // rooms instead of probing every object's state
+                if rp.steps.len() > 1 && rp.steps[0].is_room() {
+                    let rest = RightsPath {
+                        type_name: "base:Room".into(),
+                        steps: rp.steps[1..].to_vec(),
+                    };
+                    format!("s.room_id IN ({})", path_ids_sql(&rest, &self.model, n))
+                } else {
+                    format!("x.object_id IN ({})", path_ids_sql(rp, &self.model, n))
+                }
             }
             RightsCond::Filter(f) => self.filter_sql(f, t, ctx, params)?,
         })
@@ -413,20 +435,76 @@ impl Store {
         (format!("{from} WHERE r0.tenant_id=x.tenant_id AND r0.{}=x.object_id AND r0.valid_to IS NULL", ends(&steps[0]).0), last)
     }
 
-    /// `today()`: the calendar day in the tenant's zone ([`Store::zone_of`]) at the store's clock,
-    /// both bound as parameters; the zone of the database session plays no part.
-    fn today_sql(&self, q: &FilterSql, params: &mut Vec<Param>) -> String {
-        params.push(Box::new(self.now()));
-        let now = params.len();
+    /// The tenant's zone ([`Store::zone_of`]) as an SQL operand of `AT TIME ZONE`, bound as a
+    /// parameter: a zone name, or a fixed offset as an interval. The zone of the database session
+    /// never plays a part.
+    fn zone_sql(&self, q: &FilterSql, params: &mut Vec<Param>) -> String {
         match self.zone_of(q.ctx) {
             crate::Zone::Named(z) => {
                 params.push(Box::new(z));
-                format!("((${now}::timestamptz AT TIME ZONE ${}::text)::date)", params.len())
+                format!("${}::text", params.len())
             }
             crate::Zone::Offset(secs) => {
                 params.push(Box::new(secs as f64));
-                format!("((${now}::timestamptz AT TIME ZONE 'UTC') + make_interval(secs => ${}::float8))::date", params.len())
+                format!("make_interval(secs => ${}::float8)", params.len())
             }
+        }
+    }
+
+    /// `today()`: the calendar day in the tenant's zone at the store's clock.
+    fn today_sql(&self, q: &FilterSql, params: &mut Vec<Param>) -> String {
+        params.push(Box::new(self.now()));
+        let now = params.len();
+        let z = self.zone_sql(q, params);
+        format!("((${now}::timestamptz AT TIME ZONE {z})::date)")
+    }
+
+    /// What a time operand is in SQL: a calendar day, a wall-clock time without zone (a day plus
+    /// a quantity), or a point in time. Dates and wall-clock times are read in the tenant's zone
+    /// when compared with a point in time.
+    fn time_kind(&self, o: &Operand) -> Option<TimeKind> {
+        use i3cm_core::values::Col;
+        match o {
+            Operand::Now | Operand::CreatedAt => Some(TimeKind::Instant),
+            Operand::Today => Some(TimeKind::Day),
+            Operand::Attr(a) => match self.attr_def_of(a).ok().map(|d| Col::of(&d.vt)) {
+                Some(Col::Date) => Some(TimeKind::Day),
+                Some(Col::Ts) => Some(TimeKind::Instant),
+                _ => None,
+            },
+            Operand::Shifted(base, ..) => match self.time_kind(base)? {
+                TimeKind::Instant => Some(TimeKind::Instant),
+                _ => Some(TimeKind::Wall),
+            },
+            _ => None,
+        }
+    }
+
+    /// A literal compared with a calendar day (`today()`, a shifted date) stays a day when written
+    /// as one (`2026-01-31`); otherwise it is a point in time.
+    fn lit_is_day(&self, other: Option<&Operand>, v: &serde_json::Value) -> bool {
+        let day = v
+            .as_str()
+            .is_some_and(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+        day && matches!(other, Some(o @ (Operand::Today | Operand::Shifted(..))) if matches!(self.time_kind(o), Some(TimeKind::Day | TimeKind::Wall)))
+    }
+
+    /// The kind of either side of a comparison, literals included.
+    fn side_kind(&self, o: &Operand, other: &Operand) -> Option<TimeKind> {
+        match o {
+            Operand::Lit(v)
+                if matches!(
+                    other,
+                    Operand::Now | Operand::Today | Operand::CreatedAt | Operand::Shifted(..)
+                ) =>
+            {
+                Some(if self.lit_is_day(Some(other), v) {
+                    TimeKind::Day
+                } else {
+                    TimeKind::Instant
+                })
+            }
+            _ => self.time_kind(o),
         }
     }
 
@@ -454,6 +532,14 @@ impl Store {
     /// A literal as a parameter typed like the operand it is compared with.
     fn lit_param(&self, other: Option<&Operand>, v: &serde_json::Value, params: &mut Vec<Param>) -> Result<String> {
         match other {
+            // a day compared with a calendar day stays a day
+            Some(o @ (Operand::Today | Operand::Shifted(..))) if self.lit_is_day(Some(o), v) => {
+                let d =
+                    chrono::NaiveDate::parse_from_str(v.as_str().unwrap_or_default(), "%Y-%m-%d")
+                        .map_err(|_| BaseError::invalid("path.bad_filter", "not a date"))?;
+                params.push(Box::new(d));
+                return Ok(format!("${}::date", params.len()));
+            }
             // a date compared with a shifted operand: as a point in time
             Some(Operand::Now | Operand::Today | Operand::CreatedAt | Operand::Shifted(..)) => {
                 let s = i3cm_core::paths::point_in_time(v)
@@ -694,9 +780,40 @@ impl Store {
                 let r = self.operand_sql(q, b, Some(a), params)?;
                 let cond = match (self.list_attr(a), self.list_attr(b)) {
                     // `list = v`: the list contains v; `list != v`: it does not
-                    (Some(_), _) => if *op == "=" { format!("({r} = ANY({l}))") } else { format!("(({r} = ANY({l})) IS NOT TRUE)") },
-                    (_, Some(_)) => if *op == "=" { format!("({l} = ANY({r}))") } else { format!("(({l} = ANY({r})) IS NOT TRUE)") },
-                    _ => format!("({l} {} {r})", if *op == "!=" { "<>" } else { op }),
+                    (Some(_), _) => {
+                        if *op == "=" {
+                            format!("({r} = ANY({l}))")
+                        } else {
+                            format!("(({r} = ANY({l})) IS NOT TRUE)")
+                        }
+                    }
+                    (_, Some(_)) => {
+                        if *op == "=" {
+                            format!("({l} = ANY({r}))")
+                        } else {
+                            format!("(({l} = ANY({r})) IS NOT TRUE)")
+                        }
+                    }
+                    _ => {
+                        // a day or wall-clock time against a point in time: read in the tenant's
+                        // zone (midnight local), never in the zone of the database session
+                        let local = |x: String, params: &mut Vec<Param>| {
+                            format!(
+                                "(({x})::timestamp AT TIME ZONE {})",
+                                self.zone_sql(q, params)
+                            )
+                        };
+                        let (l, r) = match (self.side_kind(a, b), self.side_kind(b, a)) {
+                            (Some(TimeKind::Instant), Some(TimeKind::Day | TimeKind::Wall)) => {
+                                (l, local(r, params))
+                            }
+                            (Some(TimeKind::Day | TimeKind::Wall), Some(TimeKind::Instant)) => {
+                                (local(l, params), r)
+                            }
+                            _ => (l, r),
+                        };
+                        format!("({l} {} {r})", if *op == "!=" { "<>" } else { op })
+                    }
                 };
                 match path_attr(a).or_else(|| path_attr(b)) {
                     Some(p) => self.over_path(&p, &cond)?,

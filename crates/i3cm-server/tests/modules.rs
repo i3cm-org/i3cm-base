@@ -3963,6 +3963,12 @@ fn module_packages_are_checked_at_every_start() {
         let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
         let e = rt.run_op(&ctx, "example", "greet", &json!({}), None).await.unwrap_err();
         assert_eq!(e.error_id, "module.code_changed");
+        // and the module list says so (the hint for administrators)
+        let (addr, _t) = serve_with(store.clone(), Some(rt.clone()), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let list: Value = reqwest::Client::new().get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+        let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").expect("listed").clone();
+        assert_eq!((ex["loadError"]["error_id"].as_str(), ex["code"].as_bool()), (Some("module.code_changed"), Some(false)), "{ex}");
+        assert!(ex["loadError"]["hint"].as_str().is_some(), "{ex}");
         std::fs::write(mods.join("example.wasm"), &wasm).unwrap();
         assert!(i3cm_server::runtime_with(&store, &mods, &prod).is_ok(), "the checked code loads");
         // the image's bundle: the part byte for byte and the same files, trusted without a package;

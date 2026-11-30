@@ -45,7 +45,7 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_NODE` | `node` | Node for source checks |
 | — | `I3CM_TYPECAT` | image: `/opt/i3cm/typecat/typecat.mjs` | `typecat` for source checks |
 | — | `I3CM_TYPES_DIR` | image: `/opt/i3cm/types` | type sources of the kernel for source checks |
-| — | `I3CM_TIMEZONE` | UTC | zone of `today()` for tenants without a `timeZone` of their own: a zone name (`Europe/Berlin`, with summer time) or a fixed offset (`+01:00`, no summer time); a fixed offset also sets the clock time `TIME()` in display texts |
+| — | `I3CM_TIMEZONE` | UTC | zone of `today()` for tenants without a `timeZone` of their own and of the clock time `TIME()` in display texts: an IANA name (`Europe/Berlin`, with summer time) or a fixed offset `±HH:MM` (`+01:00`, no summer time). Anything else (`+1`, a misspelt name, names only PostgreSQL knows such as `posix/…`) stops the start (`config.bad_value`) |
 | — | `RUST_LOG` | `info` | log filter; logs go to stderr |
 
 Settings are never dropped silently: a value the server cannot use stops the start with a message that

@@ -46,13 +46,35 @@ impl Store {
 
     /// Like `init_tenant`; `development` marks a development tenant (studio). Whether
     /// the instance allows development tenants is the operator's decision, checked by the caller.
-    pub async fn init_tenant_with(&self, name: &str, admin_login: &str, development: bool) -> Result<TenantInit> {
+    pub async fn init_tenant_with(
+        &self,
+        name: &str,
+        admin_login: &str,
+        development: bool,
+    ) -> Result<TenantInit> {
+        self.init_tenant_zoned(name, admin_login, development, None)
+            .await
+    }
+
+    /// Like `init_tenant_with`, with the tenant's time zone set at creation (an IANA name; `None`:
+    /// the server's `I3CM_TIMEZONE`). An unknown name is `tenant.bad_time_zone` and nothing is created.
+    pub async fn init_tenant_zoned(
+        &self,
+        name: &str,
+        admin_login: &str,
+        development: bool,
+        time_zone: Option<&str>,
+    ) -> Result<TenantInit> {
+        let time_zone = time_zone.map(str::trim).filter(|z| !z.is_empty());
+        if let Some(z) = time_zone {
+            self.check_zone_known(z).await?;
+        }
         let tenant = Uuid::new_v4();
         let root = Uuid::new_v4();
         {
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
-            tx.execute("INSERT INTO tenant (id, name, root_room, development) VALUES ($1,$2,$3,$4)", &[&tenant, &name, &root, &development])
+            tx.execute("INSERT INTO tenant (id, name, root_room, development, time_zone) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &name, &root, &development, &time_zone])
                 .await
                 .map_err(|e| match e.as_db_error().map(|d| d.code().code().to_string()) {
                     Some(code) if code == "23505" => BaseError::conflict("tenant.exists", "tenant name already used").with("name", name),
@@ -77,7 +99,7 @@ impl Store {
             rooms: RoomTree { root, parent: [(root, None)].into() },
             inactive: Default::default(),
             development,
-            time_zone: None,
+            time_zone: time_zone.map(String::from),
             order: Default::default(),
         };
         let mut ops = vec![];
@@ -165,14 +187,26 @@ impl Store {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "timeZone").hint("only a tenant administrator sets the time zone"));
         }
         let zone = zone.map(str::trim).filter(|z| !z.is_empty());
-        let mut sess = self.begin(ctx, &crate::session::Audit { module: None, function: Some("timeZone".into()), tool: None }).await?;
         if let Some(z) = zone {
-            let known: bool = sess.client().query_one("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)", &[&z]).await.map_err(db)?.get(0);
-            if !known {
-                return Err(BaseError::invalid("tenant.bad_time_zone", "not a known time zone name").with("timeZone", z.to_string()).hint("use an IANA name such as Europe/Berlin"));
-            }
+            self.check_zone_known(z).await?;
         }
-        sess.client().execute("UPDATE tenant SET time_zone=$2 WHERE id=$1", &[&ctx.tenant, &zone]).await.map_err(db)?;
+        let mut sess = self
+            .begin(
+                ctx,
+                &crate::session::Audit {
+                    module: None,
+                    function: Some("timeZone".into()),
+                    tool: None,
+                },
+            )
+            .await?;
+        sess.client()
+            .execute(
+                "UPDATE tenant SET time_zone=$2 WHERE id=$1",
+                &[&ctx.tenant, &zone],
+            )
+            .await
+            .map_err(db)?;
         sess.mark_wrote();
         sess.audit(ctx, 0, None, Some("timeZone"), "tenant.time_zone", Some(zone.unwrap_or(""))).await?;
         let mut c = ctx.clone();

@@ -80,6 +80,9 @@ enum Cmd {
         /// Development tenant (studio); only if the operator allows it with I3CM_ALLOW_DEVELOPMENT=true
         #[arg(long)]
         development: bool,
+        /// Time zone of the tenant (IANA name such as Europe/Berlin); default: I3CM_TIMEZONE
+        #[arg(long)]
+        time_zone: Option<String>,
     },
     /// Issue a token for an existing login; prints token and expiry
     CreateToken {
@@ -437,7 +440,12 @@ async fn main() -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::InitTenant { name, admin, development } => {
+        Cmd::InitTenant {
+            name,
+            admin,
+            development,
+            time_zone,
+        } => {
             if development && !development_allowed()? {
                 anyhow::bail!("development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)");
             }
@@ -445,7 +453,10 @@ async fn main() -> Result<()> {
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let init = store.init_tenant_with(&name, &admin, development).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let init = store
+                .init_tenant_zoned(&name, &admin, development, time_zone.as_deref())
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&init)?);
         }
         Cmd::CreateToken { tenant, login, ttl } => {

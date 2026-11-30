@@ -435,7 +435,7 @@ fresh key with every order.
 | `POST /v1/uploads`, `PUT /v1/uploads/{id}/parts/{n}`, `POST /v1/uploads/{id}/complete`, `GET /v1/uploads/{id}` | uploads (see [Uploads](#uploads)) |
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text) |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
-| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone}` |
+| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
 | `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by name and `root` |
@@ -514,6 +514,9 @@ and queries. It translates into SQL; what does not translate is refused when the
   else `I3CM_TIMEZONE`; else UTC), in every query, view, named filter and rights condition alike:
   a right with `due <= today()` changes at midnight local time. `now()` is a point in time and does
   not depend on a zone. Arithmetic goes on the right side (`due < today() - 14 days`);
+  A day (`today()`, a date attribute, a day plus a quantity) compared with a point in time
+  (`now()`, `_createdAt`, a date-time attribute) is read as midnight (or that time) in the same zone,
+  never in the zone of the database session: `_createdAt >= today()` holds from local midnight on.
 * comparisons of attributes with literals, `now()`, `today()` and date arithmetic (`today() + 7 days`,
   `due + 7 days < now()`, one quantity on a date, a date-time, `now()` or `today()`), `=`, `!=`, `<`,
   `<=`, `>`, `>=`; `x in ('a', 'b')` (one term); both sides must be of the same kind (numbers with
@@ -532,8 +535,14 @@ and queries. It translates into SQL; what does not translate is refused when the
   attribute of the object reached (`applicant.team.name = 'a'`, true when some object reached matches);
   `_room` is a step to the room the object lies in directly (a `base:Room`), from there on over
   ordinary references: `_room.roomProject.projectMembers = %me` gives a right on every object in a
-  project's room, of whatever type, and none after it was moved out (checked at reading). It counts
-  as one of the 3 steps; there is no search up the room tree (`_room.parent…` names the parent);
+  project's room, and none after it was moved out (checked at reading). A right on `*` may carry such
+  a condition (a path that starts with `_room`): it then holds for every type in the room; other
+  conditions need named types. It counts as one of the 3 steps; there is no search up the room tree
+  (`_room.parent…` names the parent, so a member list two room levels up takes 4 steps and is
+  refused: keep a reference from the inner room to its project instead). A room is never `%me`
+  (`_room = %me` is `path.bad_room_step`). `_room` in the middle of a path is the room of the object
+  reached. Moving an object out of a room needs `remove` without a condition there; rights that hold
+  only through `_room` do not let anyone take things out;
 * `<path>._createdBy = %me`: the object reached was created by the caller
   (`applicant._createdBy = %me`);
 * texts and content: `_texts.<text type>.exists()` / `.empty()`, `_content.exists()`,

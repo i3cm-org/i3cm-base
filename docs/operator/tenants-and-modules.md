@@ -6,12 +6,13 @@ Many tenants share one database and one main container; every record carries its
 separation is done by the base alone (modules know nothing of tenants).
 
 ```sh
-i3cm-server init-tenant <name> [--admin <login>]
+i3cm-server init-tenant <name> [--admin <login>] [--time-zone <IANA name>]
 ```
 
 creates the root room, the rooms, profiles and carriers (agent accounts) of the base and the mandatory
 modules, a group of administrators, the login (default `admin`) and prints a start token valid for one
-day. The mandatory modules `tasks` and `dms` are active in every tenant from its creation. Run it with
+day. `--time-zone` sets the tenant's zone for `today()` at once (an unknown name creates nothing);
+without it the server's `I3CM_TIMEZONE` applies. The mandatory modules `tasks` and `dms` are active in every tenant from its creation. Run it with
 the same `I3CM_MODULES_DIR` as the server (inside the main container it is set), so that it knows the
 installed modules.
 

@@ -612,6 +612,13 @@ async fn mod_order(State(m): State<Mods>, h: HeaderMap, Json(mut o): Json<Order>
 
 async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
     let r = auth(&m.store, &h).await?;
+    // the hint tells about keys and packages: for tenant administrators only
+    let admin = r.ctx.subject.guardian;
+    // modules whose code changed after the start check: types loaded, code refused
+    let changed: Vec<String> =
+        m.rt.as_ref()
+            .map(|rt| rt.code_changed())
+            .unwrap_or_default();
     let list: Vec<Value> = m
         .store
         .model
@@ -619,11 +626,18 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
         .modules
         .iter()
         .map(|x| {
+            let load_error = if changed.contains(&x.name) {
+                let e = i3cm_wasm::code_changed(&x.name);
+                if admin { json!({ "error_id": e.error_id, "hint": e.hint }) } else { json!({ "error_id": e.error_id }) }
+            } else {
+                Value::Null
+            };
             json!({
                 "name": x.name, "requires": x.requires, "mandatory": x.mandatory || x.name == "base", "developmentOnly": x.development_only,
                 "active": !r.ctx.inactive.contains(&x.name),
                 "operations": x.operations.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
-                "code": m.rt.is_some() && !x.operations.is_empty(),
+                "code": m.rt.is_some() && !x.operations.is_empty() && !changed.contains(&x.name),
+                "loadError": load_error,
                 // browser code: the entry under modules/<name>/ and the texts for t(key)
                 "ui": x.ui,
                 "i18n": if x.ui.is_some() { json!(x.i18n) } else { Value::Null },
@@ -635,8 +649,6 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
         .collect();
     // installed but not loaded, with the reason: nothing is switched off silently
     let mut list = list;
-    // the hint tells about keys and packages: for tenant administrators only
-    let admin = r.ctx.subject.guardian;
     list.extend(m.store.model.not_loaded.iter().map(|n| {
         let err = if admin { json!({ "error_id": n.error_id, "hint": n.hint }) } else { json!({ "error_id": n.error_id }) };
         json!({ "name": n.name, "loaded": false, "active": false, "loadError": err })
@@ -1274,7 +1286,7 @@ async fn me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let mut v = serde_json::to_value(s.get_object(&r.ctx, r.ctx.me(), None, &r.lang).await?).unwrap_or_default();
     let name = s.tenant_name(r.ctx.tenant).await?;
     if let Some(o) = v.as_object_mut() {
-        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development, "timeZone": r.ctx.time_zone }));
+        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development, "timeZone": r.ctx.time_zone, "effectiveTimeZone": s.zone_of(&r.ctx).label() }));
     }
     Ok(Json(v))
 }

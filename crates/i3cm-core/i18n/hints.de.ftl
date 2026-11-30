@@ -142,6 +142,7 @@ object-not_found--description = das Objekt gibt es nicht, oder du darfst es nich
 objects-too_many = frage nach weniger Objekten in einer Anfrage
 operator-bad_request = sende die Felder, die die Betreiber-Anfrage erwartet
 order-bad_expect = nimm Kennung und _version eines vorher gelesenen Objekts
+order-bad_local = gib dem Objekt einen anderen Namen; dieser ist reserviert
 order-bad_ops = sende ops als Liste von Operationen
 order-duplicate_ref = gib jedem angelegten Objekt seine eigene ref
 order-empty = sende mindestens eine Operation
@@ -153,6 +154,7 @@ order-unlink_form = löse eine Verknüpfung über `reference` und ihre `id`, ode
 path-ambiguous = nenne den Typ des Schritts ausdrücklich
 path-arguments = übergib so viele Argumente, wie die Funktion nimmt
 path-bad_filter = schreibe den Filter in der dokumentierten Filtersprache
+path-bad_room_step = führe den Pfad vom Raum weiter zu den Personen, etwa _room.roomProject.projectMembers = %me
 path-function_not_allowed = nimm hier nur erlaubte Funktionen
 path-rights_form = Rechtspfade haben nur die dokumentierten Formen
 path-syntax = prüfe die Pfadsyntax an der Doku der Filtersprache

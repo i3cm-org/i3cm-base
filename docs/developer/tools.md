@@ -36,9 +36,9 @@ The mount (and the tree the tools see) has one directory per aspect, with its in
 ```
 /_id/<uuid>/…            every object by its id (the directory lists nothing)
 /_type/mail:Mail/…        objects by type
-/mail:mailbox/2026-11-24/anna@example.org - Angebot/
-                          mail.eml  mail.md  Anhänge/
-/mail:mailbox/2026-11-24/anna@example.org - Angebot.md     the object file (index)
+/mail:mailbox/2026-11-24/anna@example.org - Offer/
+                          mail.eml  mail.md  attachments/
+/mail:mailbox/2026-11-24/anna@example.org - Offer.md     the object file (index)
 ```
 
 A node of an aspect is a directory `<name>/` with its index `<name>.md` beside it; a file is a
@@ -163,8 +163,8 @@ built with (`wit/module.wit` of the kernel).
 The tools are reachable without the program:
 
 ```
-POST /v1/tools/grep   {"cwd": "/mail:mailbox", "paths": ["."], "options": {"recursive": true, "patterns": ["Rechnung"], "lineNumber": true}}
-POST /v1/tools/exec   {"cwd": "/mail:mailbox", "argv": ["grep", "-rn", "Rechnung", "."]}
+POST /v1/tools/grep   {"cwd": "/mail:mailbox", "paths": ["."], "options": {"recursive": true, "patterns": ["invoice"], "lineNumber": true}}
+POST /v1/tools/exec   {"cwd": "/mail:mailbox", "argv": ["grep", "-rn", "invoice", "."]}
 ```
 
 Both answer `{"status": 0, "records": [...]}` with records such as
