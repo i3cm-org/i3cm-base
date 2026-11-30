@@ -320,11 +320,74 @@ fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Template": {"title": "stop", "purpose": "refuse"}}}, {"op": "delete", "id": by("guide").await[0]["id"]}]})).await;
         assert_eq!(code, 200, "{v}");
         c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
-        let err = e.store.sync_modules(e.tenant).await.unwrap_err();
+        // the sync reports the failed module and goes on (no error for the tenant as a whole)
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        let err = s.failed.iter().find(|x| x.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
         assert_eq!(err.error_id, "example.setup_refused", "{err:?}");
-        let v: Option<String> = c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap().get(0);
-        assert_eq!(v.as_deref(), Some("0.9.0"), "the version stays unrecorded");
+        let version = || {
+            let c = &c;
+            let t = e.tenant;
+            async move { c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='example'", &[&t]).await.unwrap().get::<_, Option<String>>(0) }
+        };
+        assert_eq!(version().await.as_deref(), Some("0.9.0"), "the version stays unrecorded");
         assert!(by("guide").await.is_empty(), "nothing of the failed run stays");
+        // while the upgrade is pending, the module's operations answer 409
+        let (code, v) = e.op("greet", json!({"name": "x"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
+        // the operator repeats the sync once the cause is gone: the module answers again
+        let refuse = by("refuse").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": refuse[0]["id"]}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let name: String = c.query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let s = e.store.sync_modules_named(&name).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        let (code, v) = e.op("greet", json!({"name": "x"})).await;
+        assert_eq!(code, 200, "{v}");
+        // each hook run is audited with the carrier it ran as
+        let sys = e.store.account_by_login(e.tenant, "example:system").await.unwrap();
+        let n: i64 = c
+            .query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='lifecycle' AND module='example' AND function='setup' AND identity=$2", &[&e.tenant, &sys])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(n >= 3, "activate and the upgrades are audited: {n}");
+        // a recorded version above the installed one (older container of a rolling deploy): no
+        // hook, the record stays, the module is not held
+        c.execute("UPDATE module_version SET version='2.0.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let before = title(log[0]["id"].clone()).await;
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.warnings.iter().any(|w| w.contains("newer than the installed")), "{s:?}");
+        assert_eq!(title(log[0]["id"].clone()).await, before, "no hook ran");
+        assert_eq!(version().await.as_deref(), Some("2.0.0"), "the record stays");
+    });
+}
+
+/// Conditional rights a lifecycle hook uses are checked on the end state against the carrier the
+/// hook runs as, not against the identity of the sync: a label the carrier may create only with
+/// `code = 'ok'` refuses the upgrade with any other code.
+#[test]
+fn lifecycle_hooks_conditional_rights_are_the_carriers() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let c = e.store.client().await.unwrap();
+        let probe = |code: &str| json!({"ops": [{"op": "create", "types": {"example:Template": {"title": code, "purpose": "label-probe"}}}]});
+        let (code, v) = e.post("/v1/orders", probe("bad")).await;
+        assert_eq!(code, 200, "{v}");
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        let err = s.failed.first().unwrap_or_else(|| panic!("the carrier may not create the label: {s:?}"));
+        assert_eq!(err.error_id, "rights.denied", "{err:?}");
+        let (_, labels) = e.get("/v1/types/example:Label/objects").await;
+        assert_eq!(labels.as_array().map(Vec::len), Some(0), "{labels}");
+        // with the condition met, the same upgrade goes through
+        let (_, t) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=label-probe").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": t[0]["id"], "types": {"example:Template": {"title": "ok"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        let (_, labels) = e.get("/v1/types/example:Label/objects").await;
+        assert_eq!(labels.as_array().map(Vec::len), Some(1), "{labels}");
     });
 }
 
@@ -860,20 +923,24 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
         assert!(store.module_active(init.tenant, "example").await.unwrap());
         assert!(init.warnings.iter().any(|w| w == "example: activate hooks wait for a server with module code"), "{:?}", init.warnings);
         assert!(!store.module_active(init.tenant, "fibu").await.unwrap(), "an optional module is not active in a new tenant");
-        // an operation that impersonates the carrier runs without any activation
         let rt = i3cm_server::runtime(&store, dir).unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let r = reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/stamp")).bearer_auth(&init.token).json(&json!({"title": "x"})).send().await.unwrap();
-        let code = r.status().as_u16();
-        let v: Value = r.json().await.unwrap();
-        assert_eq!(code, 200, "{v}");
-        assert_eq!(v["as"].as_str().unwrap(), sys.to_string());
-        // the tenant was created without module code: its lifecycle hooks run at the first sync
-        // with it, then there is nothing to do
+        let stamp = || reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/stamp")).bearer_auth(&init.token).json(&json!({"title": "x"})).send();
+        // the tenant was created without module code: until its lifecycle hooks ran, the module
+        // answers module.upgrade_pending
+        let r = stamp().await.unwrap();
+        assert_eq!(r.status().as_u16(), 409);
+        // the hooks run at the first sync with module code, then there is nothing to do
         let s = store.sync_modules(init.tenant).await.unwrap();
         assert_eq!(s.changes, vec!["example: version 1.0.0 recorded".to_string()], "{s:?}");
         let s = store.sync_modules(init.tenant).await.unwrap();
         assert!(s.changes.is_empty() && s.warnings.is_empty(), "{s:?}");
+        // an operation that impersonates the carrier runs without any activation
+        let r = stamp().await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["as"].as_str().unwrap(), sys.to_string());
 
         // a new version: one profile more, one less, changed rights, a second carrier
         let v2 = example_catalog_variant("mand-v2", |ex| {

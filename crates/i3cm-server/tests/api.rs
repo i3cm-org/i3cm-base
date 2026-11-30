@@ -411,6 +411,17 @@ async fn versions_list_every_change_and_hide_unreadable_ones() {
     assert_eq!(last.kinds, vec!["hidden".to_string()]);
     assert_eq!(last.account, None, "no account for a hidden change");
     assert_eq!(own.len(), all.len(), "the same versions, only less detail");
+    // vera reads every type of her object: she sees who created it
+    assert!(own[0].kinds.iter().any(|k| k == "created"), "{:?}", own[0]);
+    // pages: oldest first after a version, or newest first; `next` until the end
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let (p1, next) = env.store.versions_page(&ctx, id, None, 1, false).await.unwrap();
+    assert_eq!((p1.len(), p1[0]["version"].as_i64()), (1, Some(all[0].version)));
+    assert_eq!(next, Some(all[0].version));
+    let (rest, end) = env.store.versions_page(&ctx, id, next, 1000, false).await.unwrap();
+    assert_eq!((rest.len() + 1, end), (all.len(), None));
+    let (newest, _) = env.store.versions_page(&ctx, id, None, 1, true).await.unwrap();
+    assert_eq!(newest[0]["version"].as_i64(), Some(cur));
 }
 
 #[tokio::test]

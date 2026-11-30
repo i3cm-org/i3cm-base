@@ -89,6 +89,12 @@ impl Guest for Example {
                         ops.push(json!({ "op": "create", "ref": purpose, "types": { "example:Template": { "purpose": purpose, "title": title } } }));
                     }
                 }
+                // a label asked for by a template (the carrier may create labels only under a condition)
+                if let Some(code) = find("label-probe")?.first().and_then(|t| {
+                    t["parts"].as_array()?.iter().find(|p| p["type"] == "example:Template")?["attributes"]["title"].as_str().map(str::to_string)
+                }) {
+                    ops.push(json!({ "op": "create", "ref": "probe", "types": { "example:Label": { "code": code } } }));
+                }
                 let log = format!("{on} {} -> {}", args["from"].as_str().unwrap_or("-"), args["to"].as_str().or(args["version"].as_str()).unwrap_or("-"));
                 match find("setup-log")?.first().and_then(|n| n["id"].as_str().map(str::to_string)) {
                     Some(id) => ops.push(json!({ "op": "update", "id": id, "types": { "example:Template": { "title": log } } })),

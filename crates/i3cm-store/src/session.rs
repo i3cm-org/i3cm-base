@@ -206,6 +206,20 @@ impl Session {
             .with("objects", serde_json::Value::Array(objects)))
     }
 
+    /// How many conditional rights this order has recorded so far (see `check_deferred_since`).
+    pub fn deferred_mark(&self) -> usize {
+        self.state.deferred.len()
+    }
+
+    /// Check the conditional rights recorded since `from` against `ctx`, the identity that used
+    /// them (a lifecycle hook runs as a carrier inside an order of someone else), and take them
+    /// out of the end-of-order check, which runs with the order's own identity.
+    pub async fn check_deferred_since(&mut self, store: &Store, ctx: &Ctx, from: usize) -> Result<()> {
+        let tail = self.state.deferred.split_off(from.min(self.state.deferred.len()));
+        let client = self.client.as_ref().expect("session is open");
+        crate::order::check_deferred_list(store, client, ctx, &self.state.new_objects, &tail).await
+    }
+
     pub fn resolve_id(&self, s: &str) -> Option<Uuid> {
         self.state.local.get(s).copied().or_else(|| Uuid::parse_str(s).ok())
     }

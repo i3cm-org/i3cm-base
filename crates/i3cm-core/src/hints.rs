@@ -121,6 +121,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("tenant.bad_time_zone", "use an IANA name such as Europe/Berlin"),
     ("module.bad_part", "install the module again; a part is <module>.json holding that module only, and base comes with the kernel"),
     ("module.schedule_running", "wait until the running schedule has finished, then ask again"),
+    ("module.upgrade_pending", "retry later; the module sync runs at the start and the operator can repeat it"),
     ("module.untrusted", "install the module's package again, signed by a key the server trusts (built-in, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)"),
     ("module.active", "deactivate the module in every tenant first"),
     ("module.bad_art", "ask with read, write, remove, delete or create@ns:Type (write@ns:Type asks for one type)"),

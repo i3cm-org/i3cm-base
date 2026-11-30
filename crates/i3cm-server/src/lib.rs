@@ -226,7 +226,8 @@ pub fn operator_router(op: Operator) -> axum::Router {
 
 /// `POST /v1/operator/purge/object` (`{"tenant", "id"}`): remove an object with its history and
 /// parts for good; recorded without content. `POST /v1/operator/gc-blobs`: remove unreferenced
-/// blobs.
+/// blobs. `POST /v1/operator/modules/sync` (`{"tenant"}` or no body for all tenants): repeat
+/// the module sync, lifecycle hooks included.
 pub fn purge_router(token: String, store: Store) -> axum::Router {
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
@@ -270,6 +271,23 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                 };
                 match st.store.purge_object(t, id, b["confirm"].as_str(), "operator").await {
                     Ok(v) => (StatusCode::OK, Json(v)),
+                    Err(e) => fail(e),
+                }
+            }),
+        )
+        .route(
+            "/v1/operator/modules/sync",
+            post(|State(st): State<St>, h: HeaderMap, b: Option<Json<Value>>| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                let tenant = b.as_ref().and_then(|b| b["tenant"].as_str().map(str::to_string));
+                let res = match tenant {
+                    Some(t) => st.store.sync_modules_named(&t).await.map(|s| vec![s]),
+                    None => st.store.sync_modules_all().await,
+                };
+                match res {
+                    Ok(v) => (StatusCode::OK, Json(json!({ "tenants": v }))),
                     Err(e) => fail(e),
                 }
             }),

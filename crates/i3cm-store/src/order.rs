@@ -137,7 +137,7 @@ pub struct Written {
     pub unlinked: Vec<Uuid>,
     pub txn: i64,
     pub hidden: usize,
-    /// More objects than reported one by one ([`WRITTEN_MAX`]); the lists are cut.
+    /// More objects or links than reported one by one ([`WRITTEN_MAX`] each); the lists are cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -153,6 +153,14 @@ pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i6
     let mut w = Written { txn, ..Default::default() };
     // a link shows by id only to a caller who can read one of its ends (now, or before the order
     // for an end it deleted); otherwise it counts in `hidden`, like an object
+    // like objects, at most WRITTEN_MAX links are judged one by one; the rest cut the lists
+    let (links, unlinked) = if links.len() + unlinked.len() > WRITTEN_MAX {
+        w.truncated = true;
+        let l = links.len().min(WRITTEN_MAX);
+        (&links[..l], &unlinked[..unlinked.len().min(WRITTEN_MAX - l)])
+    } else {
+        (links, unlinked)
+    };
     if !links.is_empty() || !unlinked.is_empty() {
         let ids: Vec<Uuid> = links.iter().chain(unlinked).copied().collect();
         let mut ends: HashMap<Uuid, (Uuid, Uuid)> = HashMap::new();
@@ -261,6 +269,24 @@ pub(crate) struct Exec<'a> {
 
 /// A conditional right to decide on the end state: object, art, type, room path asked for.
 pub(crate) type Deferred = (Uuid, Art, String, Vec<Uuid>);
+
+/// Check conditional rights recorded in an order against the identity `ctx` that used them.
+pub(crate) async fn check_deferred_list(store: &Store, tx: &tokio_postgres::Client, ctx: &Ctx, new_objects: &BTreeSet<Uuid>, list: &[Deferred]) -> Result<()> {
+    for (id, art, t, path) in list {
+        // the condition is evaluated for the room it was asked for, on the object as it is at
+        // the end; an object deleted again in the order cannot show that the condition held
+        let live = matches!(state_of(tx, ctx.tenant, *id, None).await?, Some((_, None)));
+        let mut ok = live && (ctx.subject.may(*art, t, path) || store.may_obj(tx, ctx, *art, t, path, *id).await?);
+        // an object of this order placed under a condition may also be covered by create
+        if live && !ok && *art == Art::Place && new_objects.contains(id) {
+            ok = ctx.subject.may(Art::Create, t, path) || store.may_obj(tx, ctx, Art::Create, t, path, *id).await?;
+        }
+        if !ok {
+            return Err(denied(*art, t).with("id", id.to_string()).hint("the right holds only under its condition, checked on the end state of the order"));
+        }
+    }
+    Ok(())
+}
 
 /// One end of a reference in a rights check: object, its room path, its types.
 type End3<'a> = (Uuid, &'a [Uuid], &'a BTreeMap<String, bool>);
@@ -435,20 +461,7 @@ impl Exec<'_> {
     }
 
     async fn check_deferred(&self) -> Result<()> {
-        for (id, art, t, path) in &self.deferred {
-            // the condition is evaluated for the room it was asked for, on the object as it is at
-            // the end; an object deleted again in the order cannot show that the condition held
-            let live = matches!(state_of(self.tx, self.tenant(), *id, None).await?, Some((_, None)));
-            let mut ok = live && (self.ctx.subject.may(*art, t, path) || self.store.may_obj(self.tx, self.ctx, *art, t, path, *id).await?);
-            // an object of this order placed under a condition may also be covered by create
-            if live && !ok && *art == Art::Place && self.new_objects.contains(id) {
-                ok = self.ctx.subject.may(Art::Create, t, path) || self.store.may_obj(self.tx, self.ctx, Art::Create, t, path, *id).await?;
-            }
-            if !ok {
-                return Err(denied(*art, t).with("id", id.to_string()).hint("the right holds only under its condition, checked on the end state of the order"));
-            }
-        }
-        Ok(())
+        check_deferred_list(self.store, self.tx, self.ctx, &self.new_objects, &self.deferred).await
     }
 
     /// Put an object and its parts (transitively) into room `target`.

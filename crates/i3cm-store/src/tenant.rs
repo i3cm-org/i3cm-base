@@ -171,7 +171,10 @@ impl Store {
         // a failure here does not undo the tenant: the sync is repeated at every server start
         let mut warnings = vec![];
         match self.sync_modules(tenant).await {
-            Ok(s) => warnings.extend(s.warnings),
+            Ok(s) => {
+                warnings.extend(s.warnings);
+                warnings.extend(s.failed.iter().map(|e| format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))));
+            }
             Err(e) => warnings.push(format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))),
         }
         let token = self.create_token_unchecked(tenant, admin, Some(INIT_TOKEN_TTL_DAYS)).await?.token;
@@ -417,7 +420,8 @@ impl Store {
     }
 
     /// Activate a module, or with `dry_run` check and compute the same activation and roll it
-    /// back: the answer is the one a real activation gives, nothing of it stays.
+    /// back: the answer is the one a real activation gives, nothing of it stays. A dry run does
+    /// not run the module's `activate` hooks (module code may reach beyond the transaction).
     pub async fn activate_module_with(&self, ctx: &Ctx, name: &str, dry_run: bool) -> Result<Activation> {
         if !ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[ctx.rooms.root]) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
@@ -579,8 +583,9 @@ impl Store {
         match res {
             Ok((rooms, profiles, carriers, rights, imprinted)) => {
                 let txn = sess.txn;
-                // the module's `on: "activate"` hooks, as its carrier, in this same order
-                let sess = self.run_lifecycle(sess, tenant, name, "activate", json!({ "on": "activate", "module": name, "version": m.version })).await?;
+                // the module's `on: "activate"` hooks, as its carrier, in this same order; not in
+                // a dry run: module code may reach beyond the transaction (workers, uploads)
+                let sess = if dry_run { sess } else { self.run_lifecycle(sess, tenant, name, "activate", json!({ "on": "activate", "module": name, "version": m.version })).await? };
                 sess.finish(self, &mut gctx, !dry_run).await?;
                 Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, dry_run })
             }
@@ -610,6 +615,23 @@ impl Store {
                 Err(BaseError::not_found("module.no_runtime", "this server runs without module code").with("module", module))
             }
         }
+    }
+
+    /// Whether a module with lifecycle hooks still waits for them in a tenant: no version
+    /// recorded yet, or a recorded one below the installed one (a failed or not yet run upgrade).
+    /// A recorded version above the installed one (an older container of a rolling deploy) does
+    /// not hold the module.
+    pub async fn lifecycle_pending_on<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<bool> {
+        let Some(m) = self.model.catalog.modules.iter().find(|m| m.name == module) else { return Ok(false) };
+        if !m.hooks.iter().any(|h| h.on == "activate" || h.on == "upgrade") {
+            return Ok(false);
+        }
+        let had: Option<Option<String>> = c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.map(|r| r.get(0));
+        Ok(match had {
+            None => true,
+            Some(v) if v == m.version => false,
+            Some(v) => !matches!(version_order(v.as_deref(), m.version.as_deref()), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)),
+        })
     }
 
     /// The account of a carrier owned by a module in a tenant (created on activation); only these
@@ -643,6 +665,49 @@ pub struct ModuleSync {
     pub changes: Vec<String>,
     /// Entries like `tasks: profile tasks:old is no longer defined by the module (kept)`.
     pub warnings: Vec<String>,
+    /// Modules whose sync failed (each error names its `module`); nothing of them changed, the
+    /// other modules were synced. A module with lifecycle hooks then answers
+    /// `module.upgrade_pending` until a later sync succeeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<BaseError>,
+}
+
+/// Order of two module versions by semantic versioning (`MAJOR.MINOR.PATCH`, a pre-release
+/// below its release, build metadata ignored); `None` when one is missing or not a version.
+pub fn version_order(a: Option<&str>, b: Option<&str>) -> Option<std::cmp::Ordering> {
+    fn parse(v: &str) -> Option<([u64; 3], Vec<String>)> {
+        let v = v.split('+').next()?;
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, p.split('.').map(str::to_string).collect()),
+            None => (v, vec![]),
+        };
+        let n: Vec<u64> = core.split('.').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+        if n.len() != 3 {
+            return None;
+        }
+        Some(([n[0], n[1], n[2]], pre))
+    }
+    use std::cmp::Ordering::*;
+    let (a, b) = (parse(a?)?, parse(b?)?);
+    Some(a.0.cmp(&b.0).then_with(|| match (a.1.is_empty(), b.1.is_empty()) {
+        (true, true) => Equal,
+        (true, false) => Greater,
+        (false, true) => Less,
+        (false, false) => {
+            for (x, y) in a.1.iter().zip(&b.1) {
+                let o = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    (Ok(_), Err(_)) => Less,
+                    (Err(_), Ok(_)) => Greater,
+                    _ => x.cmp(y),
+                };
+                if o != Equal {
+                    return o;
+                }
+            }
+            a.1.len().cmp(&b.1.len())
+        }
+    }))
 }
 
 impl Store {
@@ -832,7 +897,20 @@ impl Store {
                     sess.client().query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.map(|r| r.get(0));
                 let life = match &had {
                     None => Some(("activate", json!({ "on": "activate", "module": name, "version": m.version }))),
-                    Some(v) if *v != m.version => Some(("upgrade", json!({ "on": "upgrade", "module": name, "from": v, "to": m.version }))),
+                    Some(v) if *v != m.version => match version_order(v.as_deref(), m.version.as_deref()) {
+                        // a recorded version above the installed one: an older container of a
+                        // rolling deploy; no hook runs and the record stays
+                        Some(std::cmp::Ordering::Greater) => {
+                            warnings.push(format!(
+                                "{name}: recorded version {} is newer than the installed {}: no hook runs, the record stays",
+                                v.as_deref().unwrap_or("-"),
+                                m.version.as_deref().unwrap_or("-")
+                            ));
+                            None
+                        }
+                        Some(std::cmp::Ordering::Equal) => None,
+                        _ => Some(("upgrade", json!({ "on": "upgrade", "module": name, "from": v, "to": m.version }))),
+                    },
                     Some(_) => None,
                 };
                 let life = match life {
@@ -857,20 +935,29 @@ impl Store {
             }
             .await;
             out.warnings.append(&mut warnings);
+            // a module that fails is reported and left as it was; the other modules go on
             match res {
                 Ok((changes, _)) if changes.is_empty() => sess.abort().await,
                 Ok((changes, life)) => {
-                    let mut sess = match life {
-                        Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await.map_err(|e| e.with("module", name.clone()))?,
-                        None => sess,
+                    let sess = match life {
+                        Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await,
+                        None => Ok(sess),
                     };
-                    sess.mark_wrote();
-                    sess.finish(self, &mut gctx, true).await?;
-                    out.changes.extend(changes);
+                    let done = match sess {
+                        Ok(mut sess) => {
+                            sess.mark_wrote();
+                            sess.finish(self, &mut gctx, true).await.map(|_| ())
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match done {
+                        Ok(()) => out.changes.extend(changes),
+                        Err(e) => out.failed.push(e.with("module", name)),
+                    }
                 }
                 Err(e) => {
                     sess.abort().await;
-                    return Err(e.with("module", name));
+                    out.failed.push(e.with("module", name));
                 }
             }
         }
@@ -880,6 +967,15 @@ impl Store {
     /// `sync_modules` for every tenant (server start). Several containers starting at once wait
     /// for each other (advisory lock), so the second finds nothing left to do.
     pub async fn sync_modules_all(&self) -> Result<Vec<ModuleSync>> {
+        self.sync_modules_all_with(1, None).await
+    }
+
+    /// `sync_modules_all` with at most `parallel` tenants at a time; after `budget` no further
+    /// tenant starts (those running finish), the ones left are reported with a warning and
+    /// synced at the next start or by the operator. Modules with lifecycle hooks answer
+    /// `module.upgrade_pending` in a tenant until its sync ran.
+    pub async fn sync_modules_all_with(&self, parallel: usize, budget: Option<std::time::Duration>) -> Result<Vec<ModuleSync>> {
+        use futures_util::StreamExt;
         // the lock needs a connection of its own besides the ones the sync uses
         let lock = if self.pool.status().max_size >= 2 {
             let c = self.client().await?;
@@ -888,19 +984,23 @@ impl Store {
         } else {
             None
         };
+        let deadline = budget.map(|b| std::time::Instant::now() + b);
         let res = async {
-            let mut out = vec![];
+            let tenants = self.tenant_ids().await?;
             // one tenant's failure (a refusing lifecycle hook, say) does not hold up the others
-            for t in self.tenant_ids().await? {
-                match self.sync_modules(t).await {
-                    Ok(s) => out.push(s),
-                    Err(e) => out.push(ModuleSync {
-                        tenant: t,
-                        warnings: vec![format!("module sync failed, repeated at the next start: {} {}", e.error_id, Value::Object(e.params.clone()))],
-                        ..Default::default()
-                    }),
-                }
-            }
+            let out: Vec<ModuleSync> = futures_util::stream::iter(tenants)
+                .map(|t| async move {
+                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        return ModuleSync { tenant: t, warnings: vec!["module sync left out: the start's time budget is used up; repeated at the next start or by `POST /v1/operator/modules/sync`".into()], ..Default::default() };
+                    }
+                    match self.sync_modules(t).await {
+                        Ok(s) => s,
+                        Err(e) => ModuleSync { tenant: t, failed: vec![e], ..Default::default() },
+                    }
+                })
+                .buffer_unordered(parallel.max(1))
+                .collect()
+                .await;
             Ok(out)
         }
         .await;
@@ -908,6 +1008,19 @@ impl Store {
             let _ = c.execute("SELECT pg_advisory_unlock($1)", &[&SYNC_LOCK]).await;
         }
         res
+    }
+
+    /// `sync_modules` for one tenant by name (operator: repeat a failed sync).
+    pub async fn sync_modules_named(&self, tenant: &str) -> Result<ModuleSync> {
+        let c = self.client().await?;
+        let id: Uuid = c
+            .query_opt("SELECT id FROM tenant WHERE name=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0))
+            .ok_or_else(|| BaseError::not_found("tenant.not_found", "no such tenant").with("tenant", tenant))?;
+        drop(c);
+        self.sync_modules(id).await
     }
 }
 

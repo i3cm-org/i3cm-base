@@ -98,7 +98,7 @@ kernel checkout:
 
 `typecat` does not read this file; it sets the two names itself.
 
-An example module repo is `tools/typecat/test/fixtures/demo-module`.
+An example module is `examples/example-module` (types, texts, operations, hooks and module code).
 
 ## Importing other modules
 
@@ -260,7 +260,14 @@ export const filters: Record<string, FilterDef> = {
   module's first carrier (a module with such hooks must declare one), inside the order that
   activates the module or brings a new version into the tenant: all or nothing, a failing hook
   refuses the activation (or leaves the module's sync of that tenant undone, retried at the next
-  start). `activate` gets `{"on", "module", "version"}`, `upgrade` `{"on", "module", "from", "to"}`
+  start or by the operator; the other modules are synced). Until the hooks have run for the
+  installed version, the module's operations and schedules in that tenant answer
+  `module.upgrade_pending` (409). The hooks write with the carrier's rights: conditional rights
+  are checked on the end state against the carrier, and each run is in the audit trail (action
+  `lifecycle`, the carrier as identity). `upgrade` runs only for a higher version (semantic
+  versioning; a version that is not one counts as higher when it differs): a recorded version
+  above the installed one, as from an older container during a rolling deploy, runs nothing and
+  stays recorded. A dry run of an activation does not run the hooks. `activate` gets `{"on", "module", "version"}`, `upgrade` `{"on", "module", "from", "to"}`
   (`from` the version the tenant last ran the hooks for). Versions come from `module.version`; the
   tenant records the one it ran. A mandatory module in a new tenant, and a module that was active
   before versions were recorded, run `activate` at their first sync, so write the hooks idempotent:

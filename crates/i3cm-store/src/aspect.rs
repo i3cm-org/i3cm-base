@@ -83,7 +83,7 @@ impl<'a> StoreNav<'a> {
         if let Some(c) = self.changed.lock().unwrap().get(&id) {
             return Ok(*c);
         }
-        let last = self.store.versions(self.ctx, id).await?.pop();
+        let last = self.store.versions_page(self.ctx, id, None, 1, true).await?.0.pop();
         let c = last.map(|v| {
             let at = v["at"].as_str().and_then(|x| DateTime::parse_from_rfc3339(x).ok()).map(|x| x.with_timezone(&Utc)).unwrap_or_default();
             let by = v["account"].as_str().and_then(|x| Uuid::parse_str(x).ok());

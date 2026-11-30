@@ -280,3 +280,4 @@ module-untrusted = installiere das Paket des Moduls neu, signiert mit einem Schl
 profile-guardian_not_allowed = Wächter-Profile bringt nur das Modul base mit; gib dem Profil stattdessen die nötigen Rechte
 type-structural_subtype = hänge einen eigenen Typ mit @requires an den Basistyp, statt von ihm abzuleiten
 module-schedule_running = warte, bis der laufende Zeitplan fertig ist, und frage dann erneut
+module-upgrade_pending = versuche es später erneut; der Modulabgleich läuft beim Start, der Betreiber kann ihn wiederholen

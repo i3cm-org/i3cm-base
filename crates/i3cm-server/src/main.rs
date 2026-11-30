@@ -337,22 +337,6 @@ async fn main() -> Result<()> {
                 Some(d) => Some(runtime(&store, d)?),
                 None => None,
             };
-            // bring tenants to the installed module versions (new profiles, rights, carriers;
-            // lifecycle hooks of module code, so after the runtime is loaded)
-            match store.sync_modules_all().await {
-                Ok(all) => {
-                    for s in all {
-                        for c in &s.changes {
-                            tracing::info!(tenant = %s.tenant, "module sync: {c}");
-                        }
-                        for w in &s.warnings {
-                            tracing::warn!(tenant = %s.tenant, "module sync: {w}");
-                        }
-                    }
-                }
-                // a failed sync must not keep the instance down; the next start tries again
-                Err(e) => tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed"),
-            }
             if let Some(rt) = &rt {
                 let worker = format!("{}-{}", std::env::var("HOSTNAME").unwrap_or_else(|_| "server".into()), std::process::id());
                 spawn_scheduler(rt.clone(), worker, std::time::Duration::from_secs(20));
@@ -370,8 +354,21 @@ async fn main() -> Result<()> {
                 _ => None,
             };
             let operator = op.is_some();
+            let sync_store = store.clone();
             let (addr, task) = serve_full(store, rt, op, listen).await?;
             tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), revision = i3cm_api::REVISION, operator, "ready");
+            // bring tenants to the installed module versions (new profiles, rights, carriers;
+            // lifecycle hooks of module code) in the background, after serving began: a module
+            // with lifecycle hooks answers `module.upgrade_pending` in a tenant until it is synced
+            let parallel = std::env::var("I3CM_MODULE_SYNC_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
+            let budget = std::env::var("I3CM_MODULE_SYNC_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(900u64);
+            tokio::spawn(async move {
+                match sync_store.sync_modules_all_with(parallel, Some(std::time::Duration::from_secs(budget))).await {
+                    Ok(all) => log_syncs(&all),
+                    // a failed sync must not keep the instance down; the next start tries again
+                    Err(e) => tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed"),
+                }
+            });
             task.await?;
         }
         Cmd::PurgeTenant { name, confirm } => {
@@ -531,4 +528,19 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Log what module syncs changed, noticed and could not do.
+fn log_syncs(all: &[i3cm_store::tenant::ModuleSync]) {
+    for s in all {
+        for c in &s.changes {
+            tracing::info!(tenant = %s.tenant, "module sync: {c}");
+        }
+        for w in &s.warnings {
+            tracing::warn!(tenant = %s.tenant, "module sync: {w}");
+        }
+        for e in &s.failed {
+            tracing::error!(tenant = %s.tenant, error = %e.error_id, params = %serde_json::Value::Object(e.params.clone()), "module sync failed, repeated at the next start or by `POST /v1/operator/modules/sync`");
+        }
+    }
 }

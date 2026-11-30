@@ -93,6 +93,10 @@ pub const MAX_BATCH_READ: usize = 200;
 pub const MAX_BATCH_READ_REFS: usize = 50;
 /// Pages of an end that `references_in` scans for ends the caller can read.
 const REFS_SCAN_PAGES: i64 = 5;
+/// Most versions in one page of the version list.
+pub const MAX_VERSIONS_PAGE: i64 = 1000;
+/// Most other ends of references whose readability the version list checks per page.
+const VERSIONS_OTHER_ENDS: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectView {
@@ -563,6 +567,8 @@ impl Store {
     /// The filled reference ends of an object with their readable targets (at most `per_end`
     /// each), and the ends that have more; inside an open order (module code).
     pub async fn references_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, id: Uuid, per_end: i64) -> Result<(BTreeMap<String, Vec<Uuid>>, Vec<String>)> {
+        // at least one per end: with none, every filled end would only be reported as cut
+        let per_end = per_end.max(1);
         let set: BTreeSet<String> = types_of(c, ctx.tenant, id, None).await?.into_keys().collect();
         let mut names: Vec<String> = self
             .model
@@ -669,26 +675,34 @@ impl Store {
         }
     }
 
-    /// Versions (transaction marks) that changed the object, with time and account.
     /// Every order that changed the object (raised `_version`), oldest first, with time and
     /// account and what changed (`kinds`: `created`, `state`, `attributes`, `type`, `content`,
     /// `text`, `reference`). A change the caller may not see in any detail is listed as
     /// `kinds: ["hidden"]`, without account, so the list and `_version` always agree.
     pub async fn versions(&self, ctx: &Ctx, id: Uuid) -> Result<Vec<Value>> {
+        Ok(self.versions_page(ctx, id, None, MAX_VERSIONS_PAGE, false).await?.0)
+    }
+
+    /// One page of [`Store::versions`]: versions after `after` (oldest first), or the newest
+    /// ones first with `newest_first`; the second value is the version to pass as `after` for
+    /// the next page (`None` at the end).
+    pub async fn versions_page(&self, ctx: &Ctx, id: Uuid, after: Option<i64>, limit: i64, newest_first: bool) -> Result<(Vec<Value>, Option<i64>)> {
         use std::collections::{BTreeMap, BTreeSet};
+        let limit = limit.clamp(1, MAX_VERSIONS_PAGE) as usize;
         let c = self.client().await?;
         let v = self.view(&**c, ctx, id, None, "en").await?;
         let path = ctx.rooms.path(v.room).unwrap_or_else(|_| vec![v.room]);
-        // every type the object ever carried (also detached ones), as far as the catalog knows it
-        let ever: BTreeMap<String, bool> = c
+        // every type the object ever carried (also detached ones), as far as the catalog knows
+        // it and its module is active in the tenant
+        let ever: BTreeSet<String> = c
             .query("SELECT DISTINCT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2", &[&ctx.tenant, &id])
             .await
             .map_err(db)?
             .iter()
-            .map(|r| (r.get::<_, String>(0), false))
-            .filter(|(t, _)| self.model.type_def(t).is_some())
+            .map(|r| r.get::<_, String>(0))
+            .filter(|t| self.model.type_def(t).is_some() && !ctx.inactive.contains(i3cm_core::Model::module_of(t)))
             .collect();
-        let tables = self.model.table_types(&ever.keys().cloned().collect());
+        let tables = self.model.table_types(&ever);
         let mut readable: BTreeSet<String> = BTreeSet::new();
         let own = id == ctx.me();
         for t in &tables {
@@ -696,6 +710,10 @@ impl Store {
                 readable.insert(t.clone());
             }
         }
+        // who created or deleted the object is a detail of the whole object: shown only to who
+        // reads every type it carries now
+        let now: BTreeSet<String> = self.model.table_types(&v.types.iter().map(|t| t.type_name.clone()).filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))).collect());
+        let whole = !now.is_empty() && now.iter().all(|t| readable.contains(t));
         let content_visible = tables.iter().any(|t| readable.contains(t) && self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false));
         // (txn, kind, detail): detail names the type, the text type or the other end
         let mut rows: Vec<(i64, &'static str, Option<String>)> = vec![];
@@ -729,31 +747,58 @@ impl Store {
             let rs = c.query(&sql, &[&ctx.tenant, &id, t]).await.map_err(db)?;
             add("attributes", &rs);
         }
-        for r in &self.model.catalog.references {
-            let sql = format!(
-                "SELECT valid_from, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text FROM {t} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) \
-                 UNION SELECT valid_to, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text FROM {t} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2)",
-                t = ref_table(r)
-            );
-            let rs = c.query(&sql, &p).await.map_err(db)?;
+        // only references whose ends fit a type the object ever carried, in one query
+        let mut ref_tables: Vec<String> = self.model.ends_for(&ever).into_iter().map(|(r, _)| ref_table(r)).collect();
+        ref_tables.sort();
+        ref_tables.dedup();
+        if !ref_tables.is_empty() {
+            let sql = ref_tables
+                .iter()
+                .map(|t| {
+                    format!(
+                        "SELECT valid_from AS t, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text AS o FROM {t} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) \
+                         UNION ALL SELECT valid_to, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text FROM {t} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NOT NULL"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" UNION ALL ");
+            let rs = c.query(&format!("SELECT DISTINCT t, o FROM ({sql}) x"), &p).await.map_err(db)?;
             add("reference", &rs);
         }
-        // what the caller may see of each change
-        let mut other_readable: BTreeMap<String, bool> = BTreeMap::new();
-        let mut by_txn: BTreeMap<i64, BTreeSet<&'static str>> = BTreeMap::new();
+        // the page: versions are known from the rows; details are judged only for its versions
+        let mut all: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
+        all.sort_unstable();
+        all.dedup();
+        if newest_first {
+            all.reverse();
+        }
+        let start = match after {
+            Some(a) => all.iter().position(|t| if newest_first { *t < a } else { *t > a }).unwrap_or(all.len()),
+            None => 0,
+        };
+        let window: Vec<i64> = all[start..].iter().take(limit).copied().collect();
+        let next = if start + window.len() < all.len() { window.last().copied() } else { None };
+        let in_window: BTreeSet<i64> = window.iter().copied().collect();
+        // what the caller may see of each change; other ends are checked up to a bound per page,
+        // the rest count as not readable (the change shows as `hidden`)
+        let mut other_readable: BTreeMap<Uuid, bool> = BTreeMap::new();
+        let mut by_txn: BTreeMap<i64, BTreeSet<&'static str>> = window.iter().map(|t| (*t, BTreeSet::new())).collect();
         for (t, kind, detail) in rows {
-            let e = by_txn.entry(t).or_default();
+            if !in_window.contains(&t) {
+                continue;
+            }
             let visible = match kind {
-                "created" | "state" => true,
+                "created" | "state" => whole,
                 "content" => content_visible,
                 "type" | "attributes" => detail.as_ref().map(|t| self.model.table_types(&[t.clone()].into_iter().collect()).iter().any(|x| readable.contains(x))).unwrap_or(false),
                 "text" => detail.as_ref().and_then(|tt| self.model.text_type(tt)).map(|d| readable.contains(&d.owner)).unwrap_or(false),
                 "reference" => match detail.as_ref().and_then(|o| o.parse::<Uuid>().ok()) {
-                    Some(o) => match other_readable.get(&o.to_string()) {
+                    Some(o) => match other_readable.get(&o) {
                         Some(b) => *b,
+                        None if other_readable.len() >= VERSIONS_OTHER_ENDS => false,
                         None => {
                             let b = self.readable_on(&**c, ctx, o).await?;
-                            other_readable.insert(o.to_string(), b);
+                            other_readable.insert(o, b);
                             b
                         }
                     },
@@ -762,28 +807,29 @@ impl Store {
                 _ => false,
             };
             if visible && !kind.is_empty() {
-                e.insert(kind);
+                by_txn.entry(t).or_default().insert(kind);
             }
         }
-        let ids: Vec<i64> = by_txn.keys().copied().collect();
         let meta: BTreeMap<i64, (chrono::DateTime<chrono::Utc>, Option<Uuid>)> = c
-            .query("SELECT id, at, account FROM txn WHERE tenant_id=$1 AND id = ANY($2)", &[&ctx.tenant, &ids])
+            .query("SELECT id, at, account FROM txn WHERE tenant_id=$1 AND id = ANY($2)", &[&ctx.tenant, &window])
             .await
             .map_err(db)?
             .iter()
             .map(|r| (r.get::<_, i64>(0), (r.get(1), r.get(2))))
             .collect();
-        Ok(by_txn
-            .into_iter()
-            .filter_map(|(t, kinds)| {
-                let (at, account) = meta.get(&t)?;
+        let out = window
+            .iter()
+            .filter_map(|t| {
+                let kinds = by_txn.get(t)?;
+                let (at, account) = meta.get(t)?;
                 Some(if kinds.is_empty() {
                     serde_json::json!({"version": t, "at": at, "kinds": ["hidden"]})
                 } else {
                     serde_json::json!({"version": t, "at": at, "account": account, "kinds": kinds})
                 })
             })
-            .collect())
+            .collect();
+        Ok((out, next))
     }
 
     /// Objects at the named end of an object.

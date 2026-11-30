@@ -108,8 +108,8 @@ customElements.define("test-hello", Hello);
 
 **Tests** run with `node --test` without a browser: `ui/lib/testing.js` has `installDom()` (just enough
 DOM for `I3cmElement`), `fakeApi(routes)` (answers like the frame's `api`, `ApiError` for errors, records
-`calls`) and `settle()`; `ui/test/component.test.mjs` is the pattern. The fixture module
-`tools/typecat/test/fixtures/test-module` shows sources, template and texts.
+`calls`) and `settle()`; `ui/test/component.test.mjs` is the pattern. The bundled module `tasks`
+(`deploy/modules/src/tasks/i3cm`) shows sources, template and texts.
 
 **Versioned writes in the browser:** `ui/lib/client.js` (`client.d.ts`) reads objects with their version,
 returns a conflict as a result (`{saved}` or `{conflict}` with the current state, `null` when it

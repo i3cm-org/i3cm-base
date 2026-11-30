@@ -814,9 +814,25 @@ async fn unlink(State(s): State<Store>, h: HeaderMap, Path((reference, id)): Pat
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Unlink { reference: Some(reference), id: id.to_string(), end: None, target: None }], ..Default::default() }).await
 }
 
-async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+#[derive(Deserialize)]
+struct VersionPage {
+    limit: Option<i64>,
+    after: Option<i64>,
+    #[serde(default)]
+    newest: bool,
+}
+
+async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(p): Query<VersionPage>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    Ok(Json(Value::Array(s.versions(&r.ctx, id).await?)))
+    let limit = p.limit.unwrap_or(i3cm_store::read::MAX_VERSIONS_PAGE);
+    let (v, next) = s.versions_page(&r.ctx, id, p.after, limit, p.newest).await?;
+    // the body stays the list; the version to pass as `after` for the next page comes in
+    // `I3cm-Next` (absent at the end)
+    let mut resp = Json(Value::Array(v)).into_response();
+    if let Some(n) = next {
+        resp.headers_mut().insert("i3cm-next", axum::http::HeaderValue::from(n));
+    }
+    Ok(resp)
 }
 
 async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid, String)>, Query(p): Query<Page>) -> R<Response> {

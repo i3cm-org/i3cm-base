@@ -108,7 +108,17 @@ Checks that became stricter (a module that passed before may be refused on insta
   its `upgrade` hooks at the start that brings it. A failing hook leaves that module's sync of the
   tenant undone (logged, retried at the next start). A module that derives a type from a room,
   group, membership or account type no longer loads (`type.structural_subtype`).
-- **0.11.1:** the module sync runs after the module code is loaded (it needs it for lifecycle hooks).
+- **0.11.1:** the module sync runs in the background after the server began serving, at most
+  `I3CM_MODULE_SYNC_PARALLEL` tenants at a time (default 4); after `I3CM_MODULE_SYNC_BUDGET`
+  seconds (default 900) no further tenant starts, the ones left are logged and synced at the next
+  start. A module sync that fails is logged per module, the other modules and tenants go on.
+  Until its lifecycle hooks have run for the installed version in a tenant, a module that has
+  such hooks answers `module.upgrade_pending` (409) there. `POST /v1/operator/modules/sync`
+  (operator secret; body `{"tenant": "<name>"}`, or none for all tenants) repeats the sync and
+  answers what it changed, noticed and could not do (`failed`).
+- **0.11.1:** rolling deploys: `upgrade` hooks run only for a higher module version. A container
+  that still runs an older version finds the newer version recorded, runs no hook, keeps the
+  record and logs a warning; the module stays usable.
 
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in
@@ -218,6 +228,9 @@ These commands bypass versioning; they record who removed what and when in `purg
   idempotent answers with it. Refused: the root room and module rooms, a room that still holds
   objects (`purge.room_in_use`), and the carrier accounts of modules (`purge.carrier_in_use`). With the operator surface:
   `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`.
+* `POST /v1/operator/modules/sync` (`{"tenant": "<name>"}` or no body for all tenants) repeats the
+  module sync of the running server, lifecycle hooks included, and answers per tenant what
+  changed, what it noticed and which modules failed.
 * `i3cm-server gc-blobs` (or `POST /v1/operator/gc-blobs`) removes blobs no content version and no
   upload refers to; blobs younger than one hour stay (storing bytes that exist refreshes the
   age). It walks the file store first without holding anything, then removes, under a short

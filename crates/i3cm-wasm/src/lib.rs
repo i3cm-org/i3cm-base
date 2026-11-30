@@ -161,6 +161,9 @@ struct Inner {
     ticks: Arc<AtomicU64>,
     /// Named filters that hooks are bound to, with those hooks.
     bound: Vec<Bound>,
+    /// Tenants and modules whose lifecycle hooks have run for the installed version (installed
+    /// versions change only with a restart, so a pair once found here stays).
+    synced: std::sync::Mutex<std::collections::HashSet<(Uuid, String)>>,
 }
 
 /// A named filter bound to filter hooks (`on: enter | leave`).
@@ -279,7 +282,7 @@ impl Runtime {
             });
         }
         let bound = bound_filters(&store.model)?;
-        let inner = Arc::new(Inner { engine, pres, changed, model: store.model.clone(), ticks, bound });
+        let inner = Arc::new(Inner { engine, pres, changed, model: store.model.clone(), ticks, bound, synced: Default::default() });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
         store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
         // workers installed next to the modules (`<dir>/workers/<name>/`)
@@ -341,6 +344,27 @@ impl Runtime {
 
     /// Run an operation inside an already open session; also returns what the order wrote.
     async fn run_in_reporting(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Value, Option<i3cm_store::order::Written>)> {
+        // a module whose lifecycle hooks have not run for the installed version (a failed
+        // upgrade, a sync still running after the start) answers nothing until they have
+        let key = (ctx.tenant, module.to_string());
+        let known = self.inner.synced.lock().unwrap_or_else(|e| e.into_inner()).contains(&key);
+        if !known {
+            match self.store.lifecycle_pending_on(session.client(), ctx.tenant, module).await {
+                Ok(false) => {
+                    self.inner.synced.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+                }
+                Ok(true) => {
+                    session.abort().await;
+                    return Err(BaseError::conflict("module.upgrade_pending", "the module's lifecycle hooks have not run for its installed version in this tenant")
+                        .with("module", module)
+                        .with("op", op));
+                }
+                Err(e) => {
+                    session.abort().await;
+                    return Err(e);
+                }
+            }
+        }
         let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params).await?;
         let mut c = ctx.clone();
         // the answer is recorded with the data: a repeat after a crash finds it
@@ -535,8 +559,21 @@ impl i3cm_store::OrderRunner for HookRunner {
                 }
             };
             let mut session = session;
+            // conditional rights the carrier uses are checked against the carrier, not against
+            // the identity of the activation or sync the hooks run in
+            let mark = session.deferred_mark();
             for h in hooks {
+                // the audit names the carrier the hook runs as, beside the order's own identity
+                if let Err(e) = session.audit(&ctx, 0, Some(module), Some(&h.op), "lifecycle", Some(on)).await {
+                    session.abort().await;
+                    return Err(e);
+                }
                 session = run_open(&self.inner, store, session, &ctx, module, &h.op, &params).await?.0;
+            }
+            if let Err(e) = session.check_deferred_since(store, &ctx, mark).await {
+                session.discard_staged(store);
+                session.abort().await;
+                return Err(e.with("module", module));
             }
             Ok(session)
         })
