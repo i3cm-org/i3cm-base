@@ -56,6 +56,10 @@ pub struct OperationDef {
     /// Carriers of the same module the operation may impersonate.
     #[serde(default)]
     pub impersonates: Vec<String>,
+    /// A data source: it only reads, whoever calls it (REST, another module, a schedule); every
+    /// write it or what it calls tries is refused with `module.read_only`.
+    #[serde(rename = "dataSource", default, skip_serializing_if = "std::ops::Not::not")]
+    pub data_source: bool,
 }
 
 /// A named filter: a condition in the filter language on objects of a type (and its subtypes).

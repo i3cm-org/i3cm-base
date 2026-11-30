@@ -121,6 +121,55 @@ pub struct OrderResult {
     /// Notes about the order that did not stop it (deprecated forms).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Value>,
+    /// What the order wrote, as far as the caller may read it (the kernel reports it, not the
+    /// module): a client reloads exactly that.
+    #[serde(rename = "_written", default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<Written>,
+}
+
+/// The objects and links an order wrote, readable ones by id; the rest counted in `hidden`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Written {
+    pub created: Vec<Uuid>,
+    pub updated: Vec<Uuid>,
+    pub deleted: Vec<Uuid>,
+    pub linked: Vec<Uuid>,
+    pub unlinked: Vec<Uuid>,
+    pub txn: i64,
+    pub hidden: usize,
+    /// More objects than reported one by one ([`WRITTEN_MAX`]); the lists are cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Objects reported one by one in `_written`; a larger order reports the first ones.
+pub const WRITTEN_MAX: usize = 1000;
+
+/// `_written` of an order, read inside its transaction before it commits or rolls back.
+/// Links are the caller's own (linking needed read on both ends); objects count as readable
+/// when the caller may read them now, or (deleted ones) just before the order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i64, written: &BTreeSet<Uuid>, new_objects: &BTreeSet<Uuid>, links: &[Uuid], unlinked: &[Uuid]) -> Result<Written> {
+    let mut w = Written { txn, linked: links.to_vec(), unlinked: unlinked.to_vec(), ..Default::default() };
+    for (i, id) in written.iter().enumerate() {
+        if i >= WRITTEN_MAX {
+            w.truncated = true;
+            break;
+        }
+        let deleted = matches!(crate::read::state_of(c, ctx.tenant, *id, None).await?, Some((_, Some(_))) | None);
+        if deleted {
+            if new_objects.contains(id) {
+                // created and deleted in the same order: nothing to reload
+                continue;
+            }
+            if store.view(c, ctx, *id, Some(txn - 1), "en").await.is_ok() { w.deleted.push(*id) } else { w.hidden += 1 }
+        } else if store.view(c, ctx, *id, None, "en").await.is_ok() {
+            if new_objects.contains(id) { w.created.push(*id) } else { w.updated.push(*id) }
+        } else {
+            w.hidden += 1;
+        }
+    }
+    Ok(w)
 }
 
 pub(crate) const GROUP_MEMBERSHIP: &str = "base:GroupMembership";
@@ -151,6 +200,8 @@ pub(crate) struct Exec<'a> {
     pub(crate) touched: BTreeSet<Uuid>,
     pub(crate) detached: BTreeSet<Uuid>,
     pub(crate) links: Vec<Uuid>,
+    /// Links ended in this order.
+    pub(crate) unlinked: Vec<Uuid>,
     /// Largest base64 content (orders of clients; module code keeps the older limit until it
     /// uses handles).
     pub(crate) inline_limit: Option<usize>,
@@ -1238,6 +1289,7 @@ impl Exec<'_> {
                 if def.name == "base:Room.parent" {
                     self.ctx.rooms.parent.insert(a, None);
                 }
+                self.unlinked.push(*id);
                 self.touched.insert(a);
                 self.touched.insert(b);
             }

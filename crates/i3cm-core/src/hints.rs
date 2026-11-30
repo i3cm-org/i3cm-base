@@ -131,19 +131,22 @@ pub const HINTS: &[(&str, &str)] = &[
     ("module.error", "the module rejected the request; see its description"),
     ("module.impersonate_denied", "the operation may act only as the carriers it declares"),
     ("module.inactive", "ask a tenant administrator to activate the module"),
+    ("module.no_carrier", "declare a carrier in the module; schedules run as it"),
     ("module.no_runtime", "the server runs without module code; the operator enables it"),
     ("module.no_sources", "pack the module with its sources and install it again"),
     ("module.not_installed", "install the module package with i3cm-server module install first"),
-    ("module.read_only", "write in an operation or an after hook, not in a before hook"),
+    ("module.read_only", "write in an operation or an after hook, not in a before hook or an operation marked as a data source"),
     ("module.requires_inactive", "activate the modules this one requires first"),
     ("module.too_many_uploads", "split the work into several orders or let a drone upload the files"),
     ("module.trap", "the module code failed; report it to the module's authors"),
     ("module.unknown_carrier", "use a carrier the module declares"),
+    ("module.unknown_schedule", "run a schedule the module declares; GET /v1/catalog lists them"),
     ("module.unknown_operation", "call an operation the module declares; GET /v1/catalog lists them"),
     ("object.bad_id", "pass the object's id (a UUID)"),
     ("object.not_found", "check the id; you may lack read access to the object"),
     ("objects.too_many", "ask for fewer objects in one request"),
     ("operator.bad_request", "send the fields the operator request expects"),
+    ("operator.install_note", "the installation is in force after the next start of the server"),
     ("order.bad_expect", "use the id and _version of an object read earlier"),
     ("order.bad_local", "give the object another ref; this name is reserved"),
     ("order.bad_ops", "send ops as a list of operations"),
@@ -423,6 +426,16 @@ pub fn description_in(error_id: &str, lang: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// The note of a module installation follows Accept-Language like the hints.
+    #[test]
+    fn the_install_note_is_translated() {
+        let none = serde_json::Map::new();
+        let en = hint_in("operator.install_note", pick_language(None), &none).unwrap();
+        let de = hint_in("operator.install_note", pick_language(Some("de-DE,de;q=0.9")), &none).unwrap();
+        assert!(en.contains("next start"), "{en}");
+        assert!(de.contains("nächsten Start"), "{de}");
+    }
 
     fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap().flatten() {

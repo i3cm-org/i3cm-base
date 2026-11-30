@@ -35,10 +35,26 @@ impl EffRight {
         // write includes read for a granted right only: a block or minus names exactly what it stops
         // (a sealed object stays readable under `block write`)
         let art_ok = self.arts.contains(&art) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
-        let type_ok = self.types.iter().any(|t| t == ANY || t == type_name);
+        let type_ok = self.types.iter().any(|t| t == type_name || (t == ANY && !(self.cond.is_some() && art != Art::Read && STRUCTURAL.contains(&type_name))));
         art_ok && type_ok
     }
 }
+
+/// Types that shape rights and rooms. A conditional right on `*` (a `_room` path) reads them but
+/// never changes, creates or deletes them: that needs a right naming the type. Otherwise whoever
+/// may change "whatever lies in the room" could relink a subroom or a membership and reach
+/// objects the condition was not meant to give.
+pub const STRUCTURAL: &[&str] = &[
+    "base:Room",
+    "base:Group",
+    "base:GroupMembership",
+    "base:Carrier",
+    "base:Account",
+    "base:PersonAccount",
+    "base:AgentAccount",
+    "base:DroneAccount",
+    "base:DroneConfig",
+];
 
 /// Everything known about `me` for one request.
 #[derive(Debug, Clone, Default)]

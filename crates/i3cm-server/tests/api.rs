@@ -174,6 +174,7 @@ fn test_model() -> Model {
                     {"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
                 {"name": "t:project-member", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Page", "t:Deadline"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
                 {"name": "t:room-any-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["*"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
+                {"name": "t:room-any-writer", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["*"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
                 {"name": "t:deadline-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Deadline"], "room": "root"}]},
                 {"name": "t:room-deadline-block", "rights": [{"sign": "block", "art": ["read"], "types": ["t:Deadline"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
                 {"name": "t:room-page-creator", "rights": [{"sign": "+", "art": ["create"], "types": ["t:Page"], "room": "root", "when": "_room.roomProject.projectMembers = %me"},
@@ -3700,6 +3701,41 @@ async fn room_step_in_lists_for_any_type_and_not_as_the_end() {
     assert!(i3cm_core::paths::rights_cond(&m, "t:Page", "scan._room.roomProject = %me").is_ok());
 }
 
+/// A conditional right on `*` (a `_room` path) reads the rooms, groups, memberships and accounts
+/// in the room but never changes, creates or deletes them: a member could otherwise relink a
+/// subroom and reach what the condition was not meant to give.
+#[tokio::test]
+async fn room_any_right_leaves_structural_types_alone() {
+    let env = env().await;
+    let (room, _member, cm) = project_room(&env, "t:room-any-writer").await;
+    let root = env.rooms["root"];
+    let mut o = Order::new();
+    o.create("sub", Some(room), json!({"base:Room": {"name": format!("sub-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "sub", root);
+    o.create("page", Some(room), json!({"t:Page": {"n": 1}}));
+    let r = env.admin.order(&o).await.unwrap();
+    // an ordinary object in the room: read and write
+    let mut o = Order::new();
+    o.update(r.created["page"], json!({"t:Page": {"n": 2}}));
+    cm.order(&o).await.expect("writes a page in the room");
+    // the subroom lying in the room: readable, but not changed, relinked or deleted
+    assert!(cm.get_object(r.created["sub"], None).await.is_ok(), "reads the subroom");
+    let mut o = Order::new();
+    o.update(r.created["sub"], json!({"base:Room": {"name": "taken"}}));
+    assert!(cm.order(&o).await.is_err(), "does not rename the subroom");
+    let mut o = Order::new();
+    o.link("base:Room.parent", r.created["sub"], room);
+    assert!(cm.order(&o).await.is_err(), "does not move the subroom under the project room");
+    let mut o = Order::new();
+    o.delete(r.created["sub"]);
+    assert!(cm.order(&o).await.is_err(), "does not delete the subroom");
+    // nor create a room in the project room
+    let mut o = Order::new();
+    o.create("r2", Some(room), json!({"base:Room": {"name": format!("r2-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "r2", room);
+    assert!(cm.order(&o).await.is_err(), "does not create a room");
+}
+
 /// A block whose condition starts with `_room`: a reader of all deadlines does not see those in
 /// rooms of projects they are a member of.
 #[tokio::test]
@@ -4011,4 +4047,58 @@ async fn today_follows_the_time_zone_of_the_tenant() {
     let (code, v) = put(env.admin.token().to_string(), json!({"timeZone": "Mars/Olympus"})).await;
     assert_eq!((code, v["error_id"].as_str()), (400, Some("tenant.bad_time_zone")), "{v}");
     env.store.set_test_clock(None);
+}
+
+/// Orders name what they wrote (`_written`); `objects/batch` brings references on request; a
+/// period on an attribute combines with `where`; an end pages with `I3cm-Next`.
+#[tokio::test]
+async fn written_batch_references_combined_filters_and_end_paging() {
+    let env = env().await;
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let root = env.rooms["root"];
+    let tok = env.init.token.clone();
+    let post = |path: &str, body: Value| http.post(format!("{base}{path}")).bearer_auth(&tok).json(&body).send();
+    let mut ops = vec![json!({"op": "create", "ref": "s", "room": root, "types": {"t:Scan": {"label": "scan"}}})];
+    for n in 1..=3 {
+        ops.push(json!({"op": "create", "ref": format!("p{n}"), "room": root, "types": {"t:Page": {"n": n}}}));
+        ops.push(json!({"op": "link", "reference": "t:Page.scan", "from": format!("p{n}"), "to": "s"}));
+    }
+    let r = post("/v1/orders", json!({"ops": ops})).await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    let w = &v["_written"];
+    assert_eq!(w["created"].as_array().map(Vec::len), Some(4), "{v}");
+    assert_eq!(w["linked"].as_array().map(Vec::len), Some(3), "{v}");
+    assert!(w["txn"].as_i64().is_some_and(|t| t > 0), "{v}");
+    let scan = v["created"]["s"].as_str().unwrap().to_string();
+    let p1 = v["created"]["p1"].as_str().unwrap().to_string();
+    // a dry run names what it would write
+    let r = post("/v1/orders?dryRun=true", json!({"ops": [{"op": "update", "id": p1, "types": {"t:Page": {"n": 7}}}]})).await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["_written"]["updated"], json!([p1]), "{v}");
+    // batch with references
+    let r = post("/v1/objects/batch", json!({"ids": [p1, scan], "references": true})).await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["objects"][0]["references"]["scan"], json!([scan]), "{v}");
+    assert_eq!(v["objects"][1]["references"]["pages"].as_array().map(Vec::len), Some(3), "{v}");
+    let r = post("/v1/objects/batch", json!({"ids": [p1]})).await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert!(v["objects"][0].get("references").is_none(), "only on request: {v}");
+    // a period on an attribute together with a filter
+    let r = http.get(format!("{base}/v1/types/t:Page/objects?attr=n&from=2&to=3&where=n%20%3E%3D%201")).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(2), "n in 2..=3 and n >= 1: {v}");
+    let r = http.get(format!("{base}/v1/types/t:Page/objects?offset=1&where=n%20%3E%3D%201")).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400, "offset still does not combine with where");
+    // an end in pages: the next offset in I3cm-Next, none at the real end
+    let r = http.get(format!("{base}/v1/objects/{scan}/ends/pages?limit=2")).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(r.headers().get("i3cm-next").and_then(|h| h.to_str().ok()), Some("2"));
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(2), "{v}");
+    let r = http.get(format!("{base}/v1/objects/{scan}/ends/pages?limit=2&offset=2")).bearer_auth(&tok).send().await.unwrap();
+    assert!(r.headers().get("i3cm-next").is_none(), "the real end");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
 }

@@ -265,8 +265,42 @@ pub(crate) async fn stream(h: &HeaderMap, info: ContentInfo, disposition: bool) 
         }
     if disposition
         && let Some(f) = info.filename
-        && let Ok(v) = format!("attachment; filename=\"{}\"", f.replace(['"', '\r', '\n'], "")).parse() {
+        && let Ok(v) = content_disposition("attachment", &f).parse() {
             hs.insert(header::CONTENT_DISPOSITION, v);
         }
     Ok(resp)
+}
+
+/// `Content-Disposition` for a file name: an ASCII stand-in in `filename` and, for names outside
+/// ASCII, the exact name in `filename*` (RFC 5987/6266, UTF-8, percent-encoded).
+pub(crate) fn content_disposition(kind: &str, name: &str) -> String {
+    let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+    let ascii: String = clean.chars().map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' }).collect();
+    if clean.is_ascii() && !clean.contains(['"', '\\']) {
+        return format!("{kind}; filename=\"{ascii}\"");
+    }
+    let mut enc = String::new();
+    for b in clean.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(b) {
+            enc.push(*b as char);
+        } else {
+            enc.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{enc}")
+}
+
+#[cfg(test)]
+mod disposition_tests {
+    use super::content_disposition;
+
+    #[test]
+    fn names_outside_ascii_get_filename_star() {
+        assert_eq!(content_disposition("attachment", "a.pdf"), "attachment; filename=\"a.pdf\"");
+        assert_eq!(
+            content_disposition("attachment", "Übersicht März.pdf"),
+            "attachment; filename=\"_bersicht M_rz.pdf\"; filename*=UTF-8''%C3%9Cbersicht%20M%C3%A4rz.pdf"
+        );
+        assert_eq!(content_disposition("inline", "a\"b\r\n.txt"), "inline; filename=\"a_b.txt\"; filename*=UTF-8''a%22b.txt");
+    }
 }

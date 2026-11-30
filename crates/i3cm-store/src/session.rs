@@ -24,6 +24,8 @@ struct State {
     touched: BTreeSet<Uuid>,
     detached: BTreeSet<Uuid>,
     links: Vec<Uuid>,
+    /// Links ended in this order (their ids).
+    unlinked: Vec<Uuid>,
     /// Whether the tenant had an administrator before the first operation that could remove one
     /// (set lazily; `None` while no such operation ran).
     admin_before: Option<bool>,
@@ -233,6 +235,7 @@ impl Session {
             touched: st.touched,
             detached: st.detached,
             links: st.links,
+            unlinked: st.unlinked,
             inline_limit: self.inline_limit,
             warnings: st.warnings,
             promote: st.promote,
@@ -243,7 +246,7 @@ impl Session {
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, deferred: ex.deferred };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, deferred: ex.deferred };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -336,6 +339,7 @@ impl Session {
                 touched: st.touched,
                 detached: st.detached,
                 links: st.links,
+            unlinked: st.unlinked,
                 inline_limit: self.inline_limit,
                 warnings: vec![],
                 promote: vec![],
@@ -347,11 +351,17 @@ impl Session {
                 Err(e) => Err(e),
             };
             let written: BTreeSet<Uuid> = ex.touched.iter().chain(ex.new_objects.iter()).copied().collect();
-            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), written)
+            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), (written, ex.new_objects.clone(), ex.unlinked.clone()))
+        };
+        let (written, new_objects, unlinked) = written;
+        // what the order wrote, as the caller may see it (also in a dry run)
+        let report = match &res {
+            Ok(()) => Some(crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked).await?),
+            Err(_) => None,
         };
         match res {
             Ok(()) if commit => {
-                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings };
+                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report };
                 if let Err(e) = self.before_commit(&client, ctx, wrote, &result, &freed, &events, answer.as_ref(), &written).await {
                     let _ = client.batch_execute("ROLLBACK").await;
                     discard(store, &promote);
@@ -375,7 +385,7 @@ impl Session {
                 client.batch_execute("ROLLBACK").await.map_err(db)?;
                 discard(store, &promote);
                 drop_staged(store);
-                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings })
+                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report })
             }
             Err(e) => {
                 let _ = client.batch_execute("ROLLBACK").await;

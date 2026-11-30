@@ -4061,3 +4061,90 @@ fn unique_in_room_conflicts_are_reported_by_order_and_decided_at_the_end() {
         assert_eq!(count(&e).await, 2);
     });
 }
+
+/// A data source only reads, whoever calls it; what it calls inherits that. The refusal names
+/// the reason.
+#[test]
+fn a_data_source_only_reads_and_what_it_calls_inherits_that() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.op("noteData", json!({})).await;
+        assert_eq!((code, v["read"].as_bool()), (200, Some(true)), "reading works: {v}");
+        let (code, v) = e.op("noteData", json!({"write": true})).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["reason"].as_str()), (400, Some("module.read_only"), Some("data source")), "{v}");
+        let (code, v) = e.op("sourceCallsWriter", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "the callee inherits the read-only handle: {v}");
+        let (code, v) = e.op("callNoteData", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "called from a writing operation, it still only reads: {v}");
+        assert!(!e.notes().await.iter().any(|n| n.contains("data source")), "nothing written");
+        // an ordinary operation still writes
+        let (code, v) = e.op("addNote", json!({"title": "plain"})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
+/// A schedule runs on demand in a development tenant, for its administrator, as the module's
+/// carrier, audited with who asked; elsewhere it is refused.
+#[test]
+fn a_schedule_runs_on_demand_in_development_tenants_only() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/modules/example/schedules/tick/run", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.development_only")), "not a development tenant: {v}");
+        let dev = e.store.init_tenant_with(&format!("dev-{}", uuid::Uuid::new_v4()), "admin", true).await.unwrap();
+        let post = |path: String, token: String| {
+            let http = e.http.clone();
+            let base = e.base.clone();
+            async move {
+                let r = http.post(format!("{base}{path}")).bearer_auth(token).json(&json!({})).send().await.unwrap();
+                let code = r.status().as_u16();
+                (code, r.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+        let (code, v) = post("/v1/modules/example/activate".into(), dev.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = post("/v1/modules/example/schedules/nope/run".into(), dev.token.clone()).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("module.unknown_schedule")), "{v}");
+        let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), dev.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let carrier = v["identity"].as_str().unwrap().to_string();
+        let c = e.store.client().await.unwrap();
+        let row = c.query_one("SELECT account, tool FROM txn WHERE tenant_id=$1 AND tool LIKE 'schedule run by %' ORDER BY id DESC LIMIT 1", &[&dev.tenant]).await.unwrap();
+        let (account, tool): (uuid::Uuid, String) = (row.get(0), row.get(1));
+        assert_eq!(account.to_string(), carrier, "it runs as the module's carrier");
+        assert_eq!(tool, format!("schedule run by {}", dev.admin_account), "the audit names who asked");
+        assert!(v["result"]["id"].is_string(), "the operation ran and wrote its note: {v}");
+        // an account that does not administer the tenant may not (the carrier itself here)
+        let tok = e.store.create_token_unchecked(dev.tenant, account, Some(1)).await.unwrap().token;
+        let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), tok).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    });
+}
+
+/// A dry run of an activation answers as the activation and keeps nothing; the module list
+/// names version and checksum of installed packages.
+#[test]
+fn an_activation_dry_run_keeps_nothing_and_the_module_list_names_versions() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let (code, dry) = e.post("/v1/modules/example/activate?dry_run=true", json!({})).await;
+        assert_eq!((code, dry["dry_run"].as_bool()), (200, Some(true)), "{dry}");
+        let (_, list) = e.get("/v1/modules").await;
+        let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
+        assert_eq!(ex["active"], json!(false), "still inactive: {ex}");
+        assert!(e.store.account_by_login(e.tenant, "example:system").await.is_err(), "no carrier left");
+        let (code, real) = e.post("/v1/modules/example/activate", json!({})).await;
+        assert_eq!(code, 200, "{real}");
+        for k in ["rooms", "profiles", "carriers", "rights", "imprinted"] {
+            assert_eq!(dry[k], real[k], "{k}: the dry run answers as the activation");
+        }
+        assert!(real.get("dry_run").is_none(), "{real}");
+        // the test modules come from the directory, not from an installed package
+        let (_, list) = e.get("/v1/modules").await;
+        let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
+        assert_eq!(ex["active"], json!(true), "{ex}");
+        assert!(ex.get("version").is_some() && ex.get("sha256").is_some() && ex.get("bundled").is_some(), "{ex}");
+    });
+}

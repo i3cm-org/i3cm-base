@@ -205,7 +205,12 @@ pub fn operator_router(op: Operator) -> axum::Router {
                 let Some(src) = &op.registry else { return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into()) };
                 let Some(name) = b["name"].as_str() else { return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into()) };
                 match install::install_from_registry_with(&op.db_url, &op.catalog, &op.modules_dir, src, name, b["version"].as_str(), &op.trust).await {
-                    Ok(r) => (StatusCode::OK, Json(json!({"installed": r, "note": "in force after the next start"}))),
+                    Ok(r) => {
+                        // the note in the caller's language (Accept-Language), English otherwise
+                        let lang = i3cm_core::hints::pick_language(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
+                        let note = i3cm_core::hints::hint_in("operator.install_note", lang, &Default::default()).unwrap_or_else(|| "the installation is in force after the next start of the server".into());
+                        (StatusCode::OK, Json(json!({"installed": r, "note": note})))
+                    }
                     Err(e) => {
                         // refusals with their own error id (`<id>: <text>`) keep it
                         let msg = format!("{e:#}");

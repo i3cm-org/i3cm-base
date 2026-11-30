@@ -105,6 +105,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/modules", "Installed modules, whether active in the tenant, their operations"),
     ("post", "/v1/modules/{m}/activate", "Activate an installed module in the tenant (tenant administrator)"),
     ("post", "/v1/modules/{m}/ops/{op}", "Run an operation of a module as one order"),
+    ("post", "/v1/modules/{m}/schedules/{op}/run", "Run a schedule of a module once now (development tenants, tenant administrators)"),
     ("get", "/v1/modules/{m}/sources", "Sources of an installed module (i3cm/ files), if its package carries them"),
     ("get", "/v1/ui/modules/{*path}", "Files of the installed modules' UI without a token: templates <ns>.html, browser code <ns>/*.js"),
     ("post", "/v1/catalog/check", "Development tenant: check module sources with typecat and the catalog checker; all issues with positions"),

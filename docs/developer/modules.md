@@ -206,6 +206,9 @@ export const filters: Record<string, FilterDef> = {
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
   `impersonate` is allowed only for operations listing the carrier.
+* An operation marked `dataSource: true` only reads, whoever calls it (REST, `call` from other
+  code, a schedule): every write it tries, and every write of an operation it calls, is refused with
+  `module.read_only` (`params.reason`: `"data source"`; a `before` hook gets `"hook"`).
 * Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
   parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
@@ -253,7 +256,10 @@ export const filters: Record<string, FilterDef> = {
   (`create` and `update` of one object in one order: one call, two triggers).
 * Schedules are module generators: they run per tenant in the identity of the module's first
   carrier, exactly once per occurrence even with several main containers (rules as for
-  [generators](api.md#generators); module generators may run more often than hourly).
+  [generators](api.md#generators); module generators may run more often than hourly). In a
+  development tenant its administrator runs a schedule once on demand with
+  `POST /v1/modules/{m}/schedules/{op}/run` (same identity, parameters `scheduled` and
+  `onDemand: true`; audited with who asked).
 * `generator` on a connection manages the module's own generators in the open order:
   `{"action": "create", "rrule": "...", "target": {"op": "ns:op", "params": {}}, "name": "..."}`
   (an operation of this module, running as the handle's identity: the user the code runs for, or a
@@ -316,7 +322,8 @@ A tenant has the base and the mandatory modules from its creation. Other install
 activated by the tenant administrator: `POST /v1/modules/{name}/activate` checks that required
 modules are active, creates the module's rooms, profiles and carriers, applies imprinting rules to
 existing objects, all or nothing, and reports the new rights (`red` where they reach the root room
-or types of other modules). Types of modules not active in a tenant do not exist for it.
+or types of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
+modules not active in a tenant do not exist for it.
 
 ## Installing (operator)
 

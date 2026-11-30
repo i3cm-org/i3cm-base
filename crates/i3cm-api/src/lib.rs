@@ -181,6 +181,7 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .route("/v1/modules", get(modules))
         .route("/v1/modules/{m}/activate", post(activate))
         .route("/v1/modules/{m}/ops/{op}", post(module_op))
+        .route("/v1/modules/{m}/schedules/{op}/run", post(schedule_run))
         .route("/v1/modules/{m}/sources", get(module_sources))
         .route("/v1/catalog/check", post(catalog_check))
         .route("/v1/workers/{name}/preview", post(worker_preview))
@@ -619,6 +620,8 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
         m.rt.as_ref()
             .map(|rt| rt.code_changed())
             .unwrap_or_default();
+    // version and checksum of the installed package (installer), or of the image's bundle
+    let installed = m.store.installed_packages().await?;
     let list: Vec<Value> = m
         .store
         .model
@@ -644,6 +647,11 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 "loaded": true,
                 // development instances load modules whose package is not trusted, marked so
                 "trusted": !m.store.model.untrusted.contains(&x.name),
+                // an installed package: its version and checksum; a module that came with the
+                // image (or its modules directory) carries the image's version
+                "version": installed.get(&x.name).map(|v| v.0.clone()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+                "sha256": installed.get(&x.name).map(|v| v.1.clone()),
+                "bundled": !installed.contains_key(&x.name),
             })
         })
         .collect();
@@ -686,10 +694,18 @@ async fn module_sources(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
     }
 }
 
-async fn activate(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>) -> R<Json<Value>> {
+async fn activate(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>, Query(d): Query<DryRun>) -> R<Json<Value>> {
     let r = auth(&m.store, &h).await?;
-    let a = m.store.activate_module(&r.ctx, &name).await?;
+    // `?dry_run=true`: the same checks and the same answer, rolled back
+    let a = m.store.activate_module_with(&r.ctx, &name, d.dry_run).await?;
     Ok(Json(serde_json::to_value(a).unwrap_or_default()))
+}
+
+/// Run a module's schedule once now: tenant administrators in development tenants.
+async fn schedule_run(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(String, String)>) -> R<Json<Value>> {
+    let r = auth(&m.store, &h).await?;
+    let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("module.no_runtime", "this server runs without module code"))?;
+    Ok(Json(rt.run_schedule_now(&r.ctx, &name, &op).await?))
 }
 
 async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(String, String)>, body: Option<Json<Value>>) -> R<Response> {
@@ -730,12 +746,35 @@ async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Quer
 #[derive(serde::Deserialize)]
 struct BatchBody {
     ids: Vec<Uuid>,
+    /// Also the references of each object (readable ends only, at most [`REFS_PER_END`] per end).
+    #[serde(default)]
+    references: bool,
 }
+
+/// References per end that `objects/batch` with `references: true` returns (as module queries).
+const REFS_PER_END: i64 = 100;
 
 async fn objects_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<BatchBody>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     let (objects, missing) = s.get_objects(&r.ctx, &b.ids, &r.lang).await?;
-    Ok(Json(json!({ "objects": objects, "missing": missing })))
+    if !b.references {
+        return Ok(Json(json!({ "objects": objects, "missing": missing })));
+    }
+    // one call instead of one per object: each object with its readable references
+    let c = s.client().await?;
+    let mut out = Vec::with_capacity(objects.len());
+    for v in &objects {
+        let mut o = serde_json::to_value(v).unwrap_or(Value::Null);
+        let (refs, truncated) = s.references_in(&c, &r.ctx, v.id, REFS_PER_END).await?;
+        if let Some(m) = o.as_object_mut() {
+            m.insert("references".into(), json!(refs));
+            if !truncated.is_empty() {
+                m.insert("referencesTruncated".into(), json!(truncated));
+            }
+        }
+        out.push(o);
+    }
+    Ok(Json(json!({ "objects": out, "missing": missing })))
 }
 
 async fn update(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<UpdateBody>) -> R<Json<Value>> {
@@ -772,10 +811,16 @@ async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) ->
     Ok(Json(Value::Array(s.versions(&r.ctx, id).await?)))
 }
 
-async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid, String)>, Query(p): Query<Page>) -> R<Json<Value>> {
+async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid, String)>, Query(p): Query<Page>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let v = s.ends(&r.ctx, id, &end, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
-    Ok(Json(serde_json::to_value(v).unwrap_or_default()))
+    let (v, next) = s.ends_page(&r.ctx, id, &end, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
+    // real end): unreadable targets are left out after paging, so a short page is not the end
+    let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
+    if let Some(n) = next {
+        resp.headers_mut().insert("i3cm-next", axum::http::HeaderValue::from(n));
+    }
+    Ok(resp)
 }
 
 async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Response> {
@@ -801,7 +846,9 @@ async fn put_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>,
 async fn get_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>) -> R<Response> {
     let r = auth(&s, &h).await?;
     let (content, media) = s.get_text(&r.ctx, id, &tt).await?;
-    Ok((StatusCode::OK, [(header::CONTENT_TYPE, format!("{media}; charset=utf-8"))], content).into_response())
+    // a name for saving it: `<id>.<text type>.md`
+    let name = format!("{id}.{}.md", tt.replace([':', '/'], "-"));
+    Ok((StatusCode::OK, [(header::CONTENT_TYPE, format!("{media}; charset=utf-8")), (header::CONTENT_DISPOSITION, files::content_disposition("inline", &name))], content).into_response())
 }
 
 async fn put_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>, body: String) -> R<Json<Value>> {
@@ -1516,7 +1563,7 @@ async fn aspect_tab(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>,
     };
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, media.to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file}.{format}\""))],
+        [(header::CONTENT_TYPE, media.to_string()), (header::CONTENT_DISPOSITION, files::content_disposition("attachment", &format!("{file}.{format}")))],
         body,
     )
         .into_response())

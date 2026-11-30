@@ -58,6 +58,9 @@ pub struct ConnRep {
     op: String,
     depth: u32,
     writable: bool,
+    /// Why the handle may only read: a hook before the write, or a data source (or a frame it
+    /// called).
+    read_only: &'static str,
 }
 
 /// The order shared by all frames.
@@ -317,13 +320,21 @@ impl Runtime {
         }
         let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: tool.map(Into::into) };
         let session = self.store.begin(ctx, &audit).await?;
-        self.run_in(session, ctx, module, op, params).await
+        let mut v = self.run_in(session, ctx, module, op, params).await?;
+        // over REST the answer also says what the operation wrote (the kernel's account, not the
+        // module's); an object answer gets `_written`, other answers stay as they are
+        if tool != Some("api")
+            && let Value::Object(o) = &mut v
+        {
+            o.remove("_written");
+        }
+        Ok(v)
     }
 
     /// Run an operation inside an already open session (scheduler: the claim is part of it).
     pub(crate) async fn run_in(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<Value> {
         let order = self.shared(session);
-        let res = run_frame(self.inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, params.to_string()).await;
+        let res = run_frame(self.inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string()).await;
         // a kernel error keeps its kind (status): it is not passed through the module's error text
         let mut kernel: Option<BaseError> = None;
         match &res {
@@ -370,7 +381,12 @@ impl Runtime {
                 // the answer is recorded with the data: a repeat after a crash finds it
                 let mut session = session;
                 session.set_answer(v.clone());
-                session.finish(&self.store, &mut c, true).await?;
+                let done = session.finish(&self.store, &mut c, true).await?;
+                // what the operation wrote (removed again by `run_op` for callers other than REST)
+                let mut v = v;
+                if let (Value::Object(o), Some(w)) = (&mut v, done.written) {
+                    o.insert("_written".into(), serde_json::to_value(w).unwrap_or_default());
+                }
                 Ok(v)
             }
             Ok(Err(e)) => {
@@ -881,7 +897,7 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
     if depth + 1 >= MAX_DEPTH {
         return Err(BaseError::invalid("module.depth", "call depth limit").with("hook", format!("{module}:{op}")));
     }
-    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, params.to_string())).await {
+    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string())).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
         Err(trap) => Err(BaseError::invalid("module.trap", "hook failed, order aborted").with("hook", format!("{module}:{op}")).with("detail", format!("{trap:#}"))),
@@ -890,7 +906,7 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
 
 /// One frame: fresh store and instance of the module, a new handle, call `run`.
 #[allow(clippy::too_many_arguments)]
-async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
     let pre = rt.pres.get(&module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
     let mut store = wasmtime::Store::new(&rt.engine, HostState { table: ResourceTable::new(), wasi: WasiCtx::builder().build(), rt: rt.clone(), order: order.clone() });
     let now = rt.ticks.load(Ordering::SeqCst);
@@ -903,7 +919,11 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
             let _ = s.audit(&ctx, depth as i32, Some(&module), Some(&op), "run", None).await;
         }
     }
-    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable })?;
+    // a data source only reads, whoever called it; what it calls inherits that
+    let source = rt.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.data_source));
+    let read_only = if source { "data source" } else { reason };
+    let writable = writable && !source;
+    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only })?;
     inst.call_run(&mut store, conn, &op, &params).await
 }
 
@@ -913,7 +933,7 @@ impl HostState {
     async fn order_inner(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if !c.writable {
-            return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
+            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
         }
         let (mut ctx, depth, module, op_name) = (c.ctx.clone(), c.depth, c.module.clone(), c.op.clone());
         // a list of operations, or {"ops": [...], "expectVersions": {"<id>": n}} (0.6.5)
@@ -1067,10 +1087,10 @@ impl HostState {
         if c.depth + 1 >= MAX_DEPTH {
             return Ok(Err(err(BaseError::invalid("module.depth", "call depth limit"))));
         }
-        let (ctx, depth, writable) = (c.ctx.clone(), c.depth + 1, c.writable);
+        let (ctx, depth, writable, reason) = (c.ctx.clone(), c.depth + 1, c.writable, c.read_only);
         // a trap in the callee aborts the whole order (no savepoints); an error it returns does
         // too, even if the caller goes on (what the callee wrote stays in the transaction)
-        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, params)).await
+        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, reason, params)).await
     }
 
     /// The handle, with the order's current room tree (rooms created by other frames, hooks or
@@ -1264,7 +1284,8 @@ impl HostConnection for HostState {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }
         drop(g);
-        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable })?))
+        let read_only = c.read_only;
+        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only })?))
     }
 
     async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -1303,7 +1324,7 @@ impl HostConnection for HostState {
     async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if !c.writable {
-            return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
+            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
         }
         if self.order.puts.fetch_add(1, Ordering::SeqCst) >= MAX_ORDER_PUT_UPLOADS {
             return Ok(Err(err(BaseError::invalid("module.too_many_uploads", "too many uploads from module code in one order")
@@ -1328,7 +1349,7 @@ impl HostConnection for HostState {
         };
         let reads = req.get("action").and_then(Value::as_str) == Some("list");
         if !c.writable && !reads {
-            return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
+            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
         }
         let mut g = self.order.session.lock().await;
         let Some(sess) = g.as_mut() else { return Ok(Err("order lost its session".into())) };

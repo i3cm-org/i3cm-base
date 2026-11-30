@@ -18,6 +18,10 @@ export const operations: OperationDef[] = [
   { name: "stamp", impersonates: ["system"] },
   { name: "stampDenied" },
   { name: "callGreet" },
+  // a data source: reads only, whoever calls it (writes are refused with module.read_only)
+  { name: "noteData", dataSource: true },
+  { name: "sourceCallsWriter", dataSource: true },
+  { name: "callNoteData" },
   { name: "checkNote" },
   { name: "tick" },
   { name: "crash" },

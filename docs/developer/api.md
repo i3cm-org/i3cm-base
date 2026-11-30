@@ -190,8 +190,14 @@ The content comes from a
 completed upload (`upload`, see [Uploads](#uploads)); `base64` instead of `upload` is still accepted
 for small contents (see [Limits](#limits)) and answered with the warning `content.inline_deprecated`.
 
-Response: `{"txn": 123, "dry_run": false, "created": {"e": "<id>", ...}, "links": [...], "warnings": [...]}`
-(`warnings` only when there are any).
+Response: `{"txn": 123, "dry_run": false, "created": {"e": "<id>", ...}, "links": [...], "warnings": [...], "_written": {...}}`
+(`warnings` only when there are any). `_written` names what the order wrote, in a dry run what it
+would write: `created`, `updated`, `deleted` (object ids), `linked`, `unlinked` (link ids), `txn`,
+and `hidden`, the number of written objects the caller cannot read (they are left out of the lists;
+an object created and deleted in the same order is in none). The lists stop at 1000 ids
+(`"truncated": true`). Answers of module operations (`POST /v1/modules/{m}/ops/{op}`) carry
+`_written` at the top of an object answer; it is not part of an idempotent answer recorded for a
+repeat.
 Integrity violations (preconditions, cardinalities, references needing a detached type) come
 back as `integrity.violated` with a list of violations.
 
@@ -427,13 +433,13 @@ fresh key with every order.
 | `POST`/`DELETE /v1/objects/{id}/types/{type}` | attach / detach a type |
 | `POST /v1/objects/{id}/move` | move to a room |
 | `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for history |
-| `POST /v1/objects/batch` | `{"ids": [...]}` (at most 200, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing` |
+| `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated` (the ends cut off) |
 | `GET /v1/objects/{id}/versions` | versions with time and account |
-| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`) |
-| `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256 |
+| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next` |
+| `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename` |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use uploads |
 | `POST /v1/uploads`, `PUT /v1/uploads/{id}/parts/{n}`, `POST /v1/uploads/{id}/complete`, `GET /v1/uploads/{id}` | uploads (see [Uploads](#uploads)) |
-| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text) |
+| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
 | `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
@@ -443,7 +449,7 @@ fresh key with every order.
 | `GET /v1/types` | types of the active modules: `[{"type", "abstract", "extends", "required": [...], "attributes": {"name": "kind"}}]` |
 | `GET /v1/types/{type}` | one type in full and the references that end at it (`type.unknown` for a type of no active module) |
 | `GET /v1/locks` | the caller's locks (see [Locks](#locks)) |
-| `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), not combinable with `attr`/`desc`/`offset` (`list.where_combined`) |
+| `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), combinable with `attr` together with `eq` or `from`/`to` (the intersection of both, one query), not with `attr` alone, `desc` or `offset` (`list.where_combined`); an invalid `where` gives the error of the filter language |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
 | `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles |
 | `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>"}` |
@@ -536,8 +542,12 @@ and queries. It translates into SQL; what does not translate is refused when the
   `_room` is a step to the room the object lies in directly (a `base:Room`), from there on over
   ordinary references: `_room.roomProject.projectMembers = %me` gives a right on every object in a
   project's room, and none after it was moved out (checked at reading). A right on `*` may carry such
-  a condition (a path that starts with `_room`): it then holds for every type in the room; other
-  conditions need named types. It counts as one of the 3 steps; there is no search up the room tree
+  a condition (a path that starts with `_room`): it then holds for every type in the room, except
+  that it only reads the structural types `base:Room`, `base:Group`, `base:GroupMembership`,
+  `base:Carrier` and the account types (`base:Account`, `base:PersonAccount`, `base:AgentAccount`,
+  `base:DroneAccount`, `base:DroneConfig`): writing, creating or deleting those needs a right that
+  names them (otherwise a room member could move a subroom, and the rights that hang on it, by
+  relinking `parent` or the reference the path runs over); other conditions need named types. It counts as one of the 3 steps; there is no search up the room tree
   (`_room.parent…` names the parent, so a member list two room levels up takes 4 steps and is
   refused: keep a reference from the inner room to its project instead). A room is never `%me`
   (`_room = %me` is `path.bad_room_step`). `_room` in the middle of a path is the room of the object
@@ -731,7 +741,9 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 |---|---|
 | `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`; `hint` for tenant administrators only) |
 | `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
-| `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root) |
+| `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of its installed package (from the installation record); a module that came with the image or its modules directory has `"bundled": true`, the image's `version` and no `sha256` |
+| `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error |
+| `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; the audit names who asked. Answer: `{"result": ..., "identity": "<carrier>"}` |
 | `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
 

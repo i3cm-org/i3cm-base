@@ -671,12 +671,21 @@ impl Store {
 
     /// Objects at the named end of an object.
     pub async fn ends(&self, ctx: &Ctx, id: Uuid, end: &str, limit: i64, offset: i64, lang: &str) -> Result<Vec<Summary>> {
+        Ok(self.ends_page(ctx, id, end, limit, offset, lang).await?.0)
+    }
+
+    /// One page of an end and the offset of the next page (`None` at the real end). Unreadable
+    /// targets are left out after paging, so a short or empty page is not the end; the offset
+    /// counts the links read, readable or not.
+    pub async fn ends_page(&self, ctx: &Ctx, id: Uuid, end: &str, limit: i64, offset: i64, lang: &str) -> Result<(Vec<Summary>, Option<i64>)> {
         let c = self.client().await?;
         self.view(&**c, ctx, id, None, lang).await?;
-        let rows = self
-            .end_rows(&**c, ctx, id, end, limit, offset)
+        // one more row than asked tells whether there is a next page
+        let mut rows = self
+            .end_rows(&**c, ctx, id, end, limit + 1, offset)
             .await?
             .ok_or_else(|| BaseError::invalid("reference.unknown_end", "the object has no such end").with("end", end))?;
+        let next = if rows.len() as i64 > limit { rows.truncate(limit as usize); Some(offset + limit) } else { None };
         let mut out = vec![];
         for (other, link) in rows {
             if let Some(mut s) = self.summary(&**c, ctx, other, lang).await? {
@@ -684,7 +693,7 @@ impl Store {
                 out.push(s);
             }
         }
-        Ok(out)
+        Ok((out, next))
     }
 
     fn filter_param(&self, t: &str, attr: &str, raw: &str) -> Result<Param> {
@@ -712,14 +721,37 @@ impl Store {
     /// one attribute of the type itself, ordered by that attribute.
     pub async fn list(&self, ctx: &Ctx, t: &str, q: &ListQuery, lang: &str) -> Result<Vec<Summary>> {
         if let Some(w) = q.where_.as_deref().filter(|w| !w.trim().is_empty()) {
-            if q.attr.is_some() || q.eq.is_some() || q.from.is_some() || q.to.is_some() || q.desc || q.offset.is_some() {
+            if q.desc || q.offset.is_some() || (q.attr.is_none() != (q.eq.is_none() && q.from.is_none() && q.to.is_none())) {
                 return Err(BaseError::invalid("list.where_combined", "`where` is ordered by id and pages with `after`")
                     .hint("put the conditions on attributes into `where` and page with `after` and `limit`"));
             }
-            self.model.require_type(t)?;
+            let def = self.model.require_type(t)?;
             let c = self.client().await?;
             // a named filter alone is checked as in the catalog (it may follow references)
             let w = w.trim();
+            // `attr` with `eq`, `from`, `to` joins the filter: one query for a period and a filter
+            // (`attr` alone would order, and `where` is ordered by id)
+            let mut combined = String::new();
+            if let Some(a) = &q.attr {
+                let Some(ad) = def.attributes.iter().find(|x| &x.name == a) else {
+                    return Err(BaseError::invalid("attribute.unknown", "the type itself does not define this attribute").with("attribute", a.clone()));
+                };
+                // numbers stay numbers, everything else is a quoted literal
+                let numeric = matches!(ad.vt, i3cm_core::catalog::ValueType::Int | i3cm_core::catalog::ValueType::Decimal { .. });
+                let lit = |v: &str| -> String { if numeric && v.parse::<f64>().is_ok() { v.to_string() } else { format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'")) } };
+                let mut parts = vec![format!("({w})")];
+                if let Some(eq) = &q.eq {
+                    parts.push(format!("{a} = {}", lit(eq)));
+                }
+                if let Some(f) = &q.from {
+                    parts.push(format!("{a} >= {}", lit(f)));
+                }
+                if let Some(to) = &q.to {
+                    parts.push(format!("{a} <= {}", lit(to)));
+                }
+                combined = parts.join(" and ");
+            }
+            let w = if combined.is_empty() { w } else { combined.as_str() };
             let origin = if w.len() > 1 && w.starts_with('@') && w[1..].chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '.' | '-')) { i3cm_core::paths::Origin::Catalog } else { i3cm_core::paths::Origin::Query };
             let (views, _) = self.query_origin(&c, ctx, t, w, origin, q.after, q.limit.unwrap_or(100), lang).await?;
             return Ok(views

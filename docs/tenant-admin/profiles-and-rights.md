@@ -37,7 +37,10 @@ the caller turn business roles into rights without a separate mechanism:
 
 A condition may start at the object's room: `_room.roomProject.projectMembers = %me` gives the members
 of a project a right on everything that lies in the project's room; moved out, the right is gone. With
-`*` as the type such a right covers every type in the room; any other condition needs named types. A
+`*` as the type such a right covers every type in the room, but for rooms, groups, group memberships
+and accounts it only reads: changing, creating or deleting those needs a right that names them, so
+a member cannot move a subroom (and the rights that hang on it) elsewhere. Any other condition needs
+named types. A
 block may carry a `_room` condition as well (a reader of all deadlines who is member of a project does
 not see those in the project's room). Two room levels up take four steps and are refused: a module
 keeps a reference from the inner room to its project. Putting an object into such a room shares it. `applicant._createdBy = %me` holds for

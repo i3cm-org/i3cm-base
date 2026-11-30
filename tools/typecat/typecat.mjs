@@ -371,7 +371,7 @@ export function buildCatalog(typesDir, opts = {}) {
         for (const c of imp)
           if (!mod.carriers.some((x) => x.name === c))
             throw new CatError("typecat.foreign_carrier", "an operation may only impersonate carriers of its own module", { module: mod.name, operation: o.name, carrier: c });
-        return { name: o.name, impersonates: imp };
+        return o.dataSource === true ? { name: o.name, impersonates: imp, dataSource: true } : { name: o.name, impersonates: imp };
       });
       mod.hooks = mod.hooks.map((h) => ({ ...h, phase: h.phase ?? "after" }));
       for (const h of mod.hooks) {

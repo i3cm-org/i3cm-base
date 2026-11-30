@@ -155,3 +155,33 @@ impl Runtime {
         }
     }
 }
+
+impl Runtime {
+    /// Run a module's schedule once now (`POST /v1/modules/{m}/schedules/{op}/run`): for the
+    /// tenant administrator, in development tenants only. It runs as the scheduler would, as the
+    /// module's carrier, with no parameters but the time; the audit names who asked.
+    pub async fn run_schedule_now(&self, caller: &i3cm_store::context::Ctx, module: &str, op: &str) -> Result<Value> {
+        if !caller.subject.guardian {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
+        }
+        if !caller.development {
+            return Err(BaseError::invalid("module.development_only", "running a schedule on demand is only possible in a development tenant").with("module", module));
+        }
+        if caller.inactive.contains(module) {
+            return Err(BaseError::not_found("module.inactive", "module is not active in the tenant").with("module", module));
+        }
+        let store = self.store();
+        let m = store.model.catalog.modules.iter().find(|x| x.name == module).ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", module))?;
+        if !m.schedules.iter().any(|s| s.op == op) {
+            return Err(BaseError::not_found("module.unknown_schedule", "the module declares no schedule for this operation").with("module", module).with("op", op));
+        }
+        let carrier = m.carriers.first().ok_or_else(|| BaseError::invalid("module.no_carrier", "a schedule runs as a carrier of its module, and the module has none").with("module", module))?;
+        let identity = store.module_carrier(caller.tenant, module, &carrier.name).await?;
+        let ctx = store.ctx(caller.tenant, identity).await?;
+        let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: Some(format!("schedule run by {}", caller.me())) };
+        let session = store.begin(&ctx, &audit).await?;
+        let params = json!({ "scheduled": chrono::Utc::now().to_rfc3339(), "onDemand": true });
+        let out = self.run_in(session, &ctx, module, op, &params).await?;
+        Ok(json!({ "result": out, "identity": identity }))
+    }
+}

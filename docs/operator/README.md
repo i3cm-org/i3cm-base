@@ -99,6 +99,10 @@ Checks that became stricter (a module that passed before may be refused on insta
   canonical IANA name (`posix/…` and other PostgreSQL-only names are refused).
 - **0.11.1:** module code that changed after the start check is listed in `GET /v1/modules` with
   `loadError` `module.code_changed` (its types stay, its code is refused).
+- **0.11.1:** a right on `*` with a `_room` condition no longer writes, creates or deletes rooms,
+  groups, group memberships or accounts in the room (reading stays). A profile that relied on it
+  names those types explicitly.
+- **0.11.1:** the `note` of `POST /v1/operator/modules/install` follows `Accept-Language`.
 
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in

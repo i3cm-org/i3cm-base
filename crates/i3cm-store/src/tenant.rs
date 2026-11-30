@@ -392,6 +392,9 @@ pub struct Activation {
     pub rights: Vec<serde_json::Value>,
     /// Objects that received imprinted types (catch-up).
     pub imprinted: i64,
+    /// A dry run: everything was checked and computed, nothing was kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
 }
 
 impl Store {
@@ -399,6 +402,23 @@ impl Store {
     /// carriers of the module are created; imprinting rules are applied to existing objects. All
     /// or nothing.
     pub async fn activate_module(&self, ctx: &Ctx, name: &str) -> Result<Activation> {
+        self.activate_module_with(ctx, name, false).await
+    }
+
+    /// Installed packages as the installer recorded them (`module_install`): name → (version,
+    /// SHA-256 of the package file). Empty when nothing was installed through the installer.
+    pub async fn installed_packages(&self) -> Result<std::collections::BTreeMap<String, (String, String)>> {
+        let c = self.client().await?;
+        let exists: bool = c.query_one("SELECT to_regclass('module_install') IS NOT NULL", &[]).await.map_err(db)?.get(0);
+        if !exists {
+            return Ok(Default::default());
+        }
+        Ok(c.query("SELECT name, version, sha256 FROM module_install", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), (r.get(1), r.get(2)))).collect())
+    }
+
+    /// Activate a module, or with `dry_run` check and compute the same activation and roll it
+    /// back: the answer is the one a real activation gives, nothing of it stays.
+    pub async fn activate_module_with(&self, ctx: &Ctx, name: &str, dry_run: bool) -> Result<Activation> {
         if !ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[ctx.rooms.root]) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
@@ -547,8 +567,8 @@ impl Store {
         match res {
             Ok((rooms, profiles, carriers, rights, imprinted)) => {
                 let txn = sess.txn;
-                sess.finish(self, &mut gctx, true).await?;
-                Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted })
+                sess.finish(self, &mut gctx, !dry_run).await?;
+                Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, dry_run })
             }
             Err(e) => {
                 sess.abort().await;

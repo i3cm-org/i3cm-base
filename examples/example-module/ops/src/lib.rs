@@ -60,6 +60,17 @@ impl Guest for Example {
                 Ok(json!({ "as": sys.me() }).to_string())
             }
             "callGreet" => conn.call("example:greet", &json!({ "name": "nested" }).to_string()),
+            // data source: reading works; with `write: true` it tries to write and is refused
+            "noteData" => {
+                if args["write"].as_bool() == Some(true) {
+                    note(conn, "written by a data source")?;
+                }
+                Ok(json!({ "me": conn.me(), "read": true }).to_string())
+            }
+            // a data source calling a writing operation: the callee inherits the read-only handle
+            "sourceCallsWriter" => conn.call("example:addNote", &json!({ "title": "via a data source" }).to_string()),
+            // an ordinary operation calling the data source (which still may not write)
+            "callNoteData" => conn.call("example:noteData", &json!({ "write": true }).to_string()),
             "checkNote" => {
                 let title = args["op"]["types"]["example:Note"]["title"].as_str().unwrap_or("");
                 if title.contains("forbidden") {
