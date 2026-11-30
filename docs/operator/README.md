@@ -86,6 +86,14 @@ Checks that became stricter (a module that passed before may be refused on insta
 - **0.11.1:** modules are checked at every start like workers (see below). On a production
   instance a module installed with 0.11.0 or earlier has no kept package yet: it stays out until its
   package is fetched (see "Module packages after an upgrade from 0.11.0").
+- **0.11.1:** `I3CM_REGISTRY_TOKEN` goes only to the registry's own host. A private registry whose
+  packages or signatures are served from another host (release assets, a CDN) needs that host in
+  `I3CM_REGISTRY_TOKEN_HOSTS`, or fetching and installing from it fail after the upgrade.
+- **0.11.1:** on a production instance browser files (`ui/…`) on the modules volume are served only
+  for modules with a checked package or bundle; files of other modules (also `ui/base.html`) are no
+  longer served.
+- **0.11.1:** when the database cannot be read for the installed packages, the start stops with that
+  cause instead of leaving every packaged module out with a misleading reason.
 
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in
@@ -110,12 +118,15 @@ named `base` (which comes only with the kernel), is left out (`module.bad_part`)
 may not be or include a guardian profile, and its carriers may not hold one
 (`profile.guardian_not_allowed`). Rows of an earlier version are made harmless at every start: a
 module profile still marked as guardian loses the mark (logged as `guardian flag removed`), profiles of
-modules not loaded give no rights, and a module's carrier never acts as a guardian.
+modules not loaded give no rights, and a module's carrier never acts as a guardian, neither through its own assignments nor through a group it is a member of.
 
 The checked files are the ones used: the server reads a module's code once, compares it with the
 checksum taken from the kept package (or the bundle) and compiles exactly those bytes; a file changed
-after the check stops the start (`module.code_changed`). Browser files (`ui/…`) are served only for
-loaded modules and, for a checked module, only while they are byte for byte the package's. Keep the
+after the check is not compiled: that module's operations and hooks answer `module.code_changed`
+(orders touching its hooked types are refused), the log names it, and the other modules run. Browser
+files (`ui/…`) are served only for loaded modules and, for a checked module, only while they are byte
+for byte the package's; on a production instance a module without a checked package or bundle serves
+no browser files at all. Keep the
 modules directory writable by the server user only: a process that can write there could still
 replace a file before the server reads it, and the checks above then refuse it rather than run it.
 The hint of `loadError` in `GET /v1/modules` (it names keys and packages) is shown to tenant

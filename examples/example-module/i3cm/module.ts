@@ -3,7 +3,7 @@ import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, Filter
 export const module = { name: "example", requires: ["base"] };
 export const rooms: string[] = ["example"];
 export const profiles: ProfileDef[] = [
-  { name: "writer", rights: [ { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc"], room: "root" } ] },
+  { name: "writer", rights: [ { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc", "example:Label"], room: "root" } ] },
   { name: "roomReader", rights: [ { sign: "+", art: ["read"], types: ["example:Note"], room: "example" } ] },
 ];
 /** The module's own identity (`system`) and a carrier tenant administrators may let tenant
@@ -46,6 +46,8 @@ export const operations: OperationDef[] = [
   /** A hook handler writing as the module's carrier, and an operation that triggers it. */
   { name: "stampHook", impersonates: ["system"] },
   { name: "stampMe" },
+  /** Two orders in one operation, answering what each returned (`conflicts`). */
+  { name: "uniqueProbe" },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {

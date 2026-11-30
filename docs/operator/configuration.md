@@ -45,7 +45,7 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_NODE` | `node` | Node for source checks |
 | — | `I3CM_TYPECAT` | image: `/opt/i3cm/typecat/typecat.mjs` | `typecat` for source checks |
 | — | `I3CM_TYPES_DIR` | image: `/opt/i3cm/types` | type sources of the kernel for source checks |
-| — | `I3CM_TIMEZONE` | UTC | fixed offset for `TIME()` in display texts, e.g. `+01:00` |
+| — | `I3CM_TIMEZONE` | UTC | zone of `today()` for tenants without a `timeZone` of their own: a zone name (`Europe/Berlin`, with summer time) or a fixed offset (`+01:00`, no summer time); a fixed offset also sets the clock time `TIME()` in display texts |
 | — | `RUST_LOG` | `info` | log filter; logs go to stderr |
 
 Settings are never dropped silently: a value the server cannot use stops the start with a message that

@@ -26,6 +26,26 @@ fn bad(code: &str, msg: &str, src: &str) -> BaseError {
     BaseError::invalid(code, msg.to_string()).with("expr", src)
 }
 
+/// The step to the room an object lies in directly (`_room`): no reference of the catalog but
+/// the room assignment (`object_state.room_id`), reaching the `base:Room` object. Only in rights
+/// paths and filters; there is no search up the room tree (`_room.parent` names the parent).
+pub const ROOM_STEP: &str = "_room";
+
+impl Step {
+    /// The step to the object's room (`_room`), not over a reference table.
+    pub fn is_room(&self) -> bool {
+        self.reference == ROOM_STEP
+    }
+}
+
+/// A step of a rights path or filter: `_room`, or a reference end as in [`step`].
+pub fn path_step(m: &Model, cur: &str, name: &str) -> Result<Step> {
+    if name == ROOM_STEP {
+        return Ok(Step { reference: ROOM_STEP.to_string(), from_holder: true, to: "base:Room".to_string() });
+    }
+    step(m, cur, name)
+}
+
 /// Resolve the reference end `name` seen from an object of type `cur`.
 pub fn step(m: &Model, cur: &str, name: &str) -> Result<Step> {
     let mut all = vec![];
@@ -100,7 +120,7 @@ pub fn rights_path(m: &Model, t: &str, src: &str) -> Result<RightsPath> {
     let mut cur = t.to_string();
     let mut steps = vec![];
     for n in &path {
-        let s = step(m, &cur, n).map_err(|e| e.with("expr", src))?;
+        let s = path_step(m, &cur, n).map_err(|e| e.with("expr", src))?;
         cur = s.to.clone();
         steps.push(s);
     }
@@ -191,6 +211,8 @@ pub enum Filter {
     /// The object itself is `me` (`_id = %me`: the caller's account or one of its groups), or
     /// was created by the caller (`_createdBy = %me`).
     Me(MeField),
+    /// The object reached over the path was created by the caller (`entry._createdBy = %me`).
+    CreatedByOver(Vec<Step>),
     /// Attribute is set (`exists()`) or not (`empty()`); over a path: some object has it set.
     AttrExists(AttrRef, bool),
     /// The path over reference ends reaches some object (`exists()`) or none (`empty()`).
@@ -221,7 +243,7 @@ impl Filter {
             Filter::Not(a) => a.joins(),
             Filter::Cmp(a, _, b) => op(a) + op(b),
             Filter::In(a, _) => op(a),
-            Filter::RefMe(s) | Filter::RefExists(s, _) => s.len(),
+            Filter::RefMe(s) | Filter::RefExists(s, _) | Filter::CreatedByOver(s) => s.len(),
             Filter::AttrExists(a, _) => a.steps.len(),
             _ => 0,
         }
@@ -236,7 +258,7 @@ impl Filter {
             Filter::Not(a) => a.steps(),
             Filter::Cmp(a, _, b) => op(a).into_iter().chain(op(b)).collect(),
             Filter::In(a, _) => op(a),
-            Filter::RefMe(s) | Filter::RefExists(s, _) => s.iter().collect(),
+            Filter::RefMe(s) | Filter::RefExists(s, _) | Filter::CreatedByOver(s) => s.iter().collect(),
             Filter::AttrExists(a, _) => a.steps.iter().collect(),
             _ => vec![],
         }
@@ -255,7 +277,7 @@ impl Filter {
         match self {
             Filter::And(a, b) | Filter::Or(a, b) => a.not_bindable().or_else(|| b.not_bindable()),
             Filter::Not(a) => a.not_bindable(),
-            Filter::RefMe(_) | Filter::Me(_) => Some("%me"),
+            Filter::RefMe(_) | Filter::Me(_) | Filter::CreatedByOver(_) => Some("%me"),
             Filter::RefExists(..) => Some("path"),
             Filter::Cmp(a, _, b) if timed(a) || timed(b) => Some("time"),
             _ if self.joins() > 0 => Some("path"),
@@ -268,7 +290,7 @@ impl Filter {
         match self {
             Filter::And(a, b) | Filter::Or(a, b) => a.uses_me() || b.uses_me(),
             Filter::Not(a) => a.uses_me(),
-            Filter::RefMe(_) | Filter::Me(_) => true,
+            Filter::RefMe(_) | Filter::Me(_) | Filter::CreatedByOver(_) => true,
             _ => false,
         }
     }
@@ -407,7 +429,7 @@ impl Lower<'_> {
         let mut cur = t.to_string();
         let mut steps = vec![];
         for n in names {
-            let s = step(self.m, &cur, n).map_err(|e| e.with("expr", self.src))?;
+            let s = path_step(self.m, &cur, n).map_err(|e| e.with("expr", self.src))?;
             cur = s.to.clone();
             steps.push(s);
         }
@@ -602,6 +624,12 @@ impl Lower<'_> {
                     _ => {}
                 }
                 let names = chain(other).ok_or_else(|| self.bad("path.bad_filter", "%me is compared with a reference path, `_id` or `_createdBy`"))?;
+                // `<path>._createdBy = %me`: the object reached was created by the caller
+                if names.len() > 1 && names.last().is_some_and(|n| n == "_createdBy") {
+                    let path = &names[..names.len() - 1];
+                    let (steps, _) = self.walk(t, path)?;
+                    return Ok(Filter::CreatedByOver(steps));
+                }
                 if names.len() > MAX_RIGHTS_STEPS {
                     return Err(self.bad("path.too_long", "a path takes at most 3 steps").with("steps", names.len().to_string()));
                 }
@@ -609,7 +637,7 @@ impl Lower<'_> {
                 let mut cur = t.to_string();
                 let mut steps = vec![];
                 for n in &names {
-                    let s = step(self.m, &cur, n).map_err(|e| e.with("expr", self.src))?;
+                    let s = path_step(self.m, &cur, n).map_err(|e| e.with("expr", self.src))?;
                     cur = s.to.clone();
                     steps.push(s);
                 }

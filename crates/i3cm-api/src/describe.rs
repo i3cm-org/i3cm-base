@@ -77,6 +77,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/references", "Link two objects"),
     ("delete", "/v1/references/{reference}/{id}", "Unlink"),
     ("get", "/v1/me", "The caller"),
+    ("put", "/v1/tenant/time-zone", "The tenant's time zone for today() (tenant administrators)"),
     ("get", "/v1/me/groups", "The caller's groups"),
     ("get", "/v1/groups/{id}/members", "Members of a group"),
     ("get", "/v1/rooms", "Rooms"),

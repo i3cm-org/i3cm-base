@@ -337,6 +337,67 @@ impl Store {
         Ok(serde_json::json!({"objects": objects, "rooms": rooms, "roomsMore": rooms_more, "next": next}))
     }
 
+    /// `create@A+B`: may one object carrying all these types be created at once (in the room
+    /// asked for, or beside the object asked for), as an order creating it checks it: create on
+    /// each type named, and on every further table the new rows need values for; a type that
+    /// needs a host must find it among the others. A create right under a condition is not
+    /// counted (conservative, as for one type): the order decides at its end state.
+    async fn may_create_together<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, path: &[Uuid], types: &std::collections::BTreeMap<String, bool>, spec: &str) -> Result<bool> {
+        let named: Vec<String> = spec.split('+').map(|x| x.trim().to_string()).collect();
+        if named.iter().any(|t| t.is_empty()) {
+            return Ok(false);
+        }
+        for t in &named {
+            let Some(def) = self.model.type_def(t) else { return Ok(false) };
+            if def.is_abstract || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+                return Ok(false);
+            }
+        }
+        // what the identity can read of the object asked for: an object it cannot see gives false
+        let mut readable: BTreeSet<String> = BTreeSet::new();
+        for x in self.model.table_types(&types.keys().cloned().collect()) {
+            if !ctx.inactive.contains(i3cm_core::Model::module_of(&x)) && self.may_obj(c, ctx, Art::Read, &x, path, id).await? {
+                readable.insert(x);
+            }
+        }
+        if readable.is_empty() {
+            return Ok(false);
+        }
+        let explicit: BTreeSet<String> = named.iter().cloned().collect();
+        // every type needing a host finds it among the others named (one object carries them all)
+        for t in &named {
+            let def = self.model.type_def(t).expect("checked above");
+            if def.requires.types.is_empty() {
+                continue;
+            }
+            let others: BTreeSet<String> = explicit.iter().filter(|x| *x != t).cloned().collect();
+            let met = match def.requires.mode {
+                RequireMode::Any => def.requires.types.iter().any(|r| self.model.set_is_a(&others, r)),
+                RequireMode::All => def.requires.types.iter().all(|r| self.model.set_is_a(&others, r)),
+            };
+            if !met {
+                return Ok(false);
+            }
+        }
+        let at = if readable.contains("base:Room") {
+            match ctx.rooms.path(id) {
+                Ok(p) => p,
+                Err(_) => return Ok(false),
+            }
+        } else {
+            path.to_vec()
+        };
+        let art_of = |x: &str| if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
+        if !named.iter().all(|t| ctx.subject.may(art_of(t), t, &at)) {
+            return Ok(false);
+        }
+        let fresh = self.model.table_types(&self.model.implied_closure_in(&explicit, &ctx.inactive));
+        Ok(fresh.iter().filter(|x| !explicit.contains(*x)).all(|x| {
+            let required = self.model.type_def(x).is_some_and(|d| d.attributes.iter().any(|a| a.required));
+            !required || ctx.subject.may(art_of(x), x, &at)
+        }))
+    }
+
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
     /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
     /// it (each explicit type of the object and its parts, no block); `delete`: on all types
@@ -355,6 +416,9 @@ impl Store {
         // of the type may be created in that object's room. A create right that holds only under a
         // condition depends on the object an order would write, so it is not counted here
         // (conservative): the order decides.
+        if art == Art::Create && only.is_some_and(|t| t.contains('+')) {
+            return self.may_create_together(c, ctx, id, &path, &types, only.unwrap_or_default()).await;
+        }
         if art == Art::Create {
             let Some(t) = only else { return Ok(false) };
             let Some(def) = self.model.type_def(t) else { return Ok(false) };

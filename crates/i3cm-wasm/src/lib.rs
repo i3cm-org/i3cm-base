@@ -151,6 +151,9 @@ impl WasiView for HostState {
 struct Inner {
     engine: Engine,
     pres: HashMap<String, ModulePre<HostState>>,
+    /// Modules whose code changed after the start check: not compiled; their operations and hooks
+    /// answer `module.code_changed`, the other modules run.
+    changed: std::collections::BTreeSet<String>,
     model: Arc<Model>,
     ticks: Arc<AtomicU64>,
     /// Named filters that hooks are bound to, with those hooks.
@@ -238,6 +241,7 @@ impl Runtime {
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
         Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker: {e}")))?;
         let mut pres = HashMap::new();
+        let mut changed = std::collections::BTreeSet::new();
         for m in &store.model.catalog.modules {
             if m.operations.is_empty() {
                 continue;
@@ -251,9 +255,10 @@ impl Runtime {
             if let Some(code) = store.model.code.get(&m.name) {
                 let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
                 if code.wasm.as_deref() != Some(got.as_str()) {
-                    return Err(BaseError::invalid("module.code_changed", "module code differs from the checked package or bundle; the file changed after the start check")
-                        .with("module", m.name.clone())
-                        .hint("make the modules directory writable only by the server, then restart"));
+                    // only this module is left without code; the start goes on (partial failure)
+                    tracing::error!(module = %m.name, "module code differs from the checked package or bundle; the file changed after the start check; its operations and hooks are refused");
+                    changed.insert(m.name.clone());
+                    continue;
                 }
             }
             let comp = Component::new(&engine, &bytes).map_err(|e| BaseError::internal(format!("module code invalid: {e}")).with("module", m.name.clone()))?;
@@ -271,7 +276,7 @@ impl Runtime {
             });
         }
         let bound = bound_filters(&store.model)?;
-        let inner = Arc::new(Inner { engine, pres, model: store.model.clone(), ticks, bound });
+        let inner = Arc::new(Inner { engine, pres, changed, model: store.model.clone(), ticks, bound });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
         store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
         // workers installed next to the modules (`<dir>/workers/<name>/`)
@@ -297,8 +302,16 @@ impl Runtime {
         self.inner.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op))
     }
 
+    /// Modules whose code changed after the start check (not compiled, refused).
+    pub fn code_changed(&self) -> Vec<String> {
+        self.inner.changed.iter().cloned().collect()
+    }
+
     /// Run an operation of a module as one order in the caller's identity.
     pub async fn run_op(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>) -> IResult<Value> {
+        if self.inner.changed.contains(module) {
+            return Err(code_changed(module));
+        }
         if !self.declared(module, op) || !self.inner.pres.contains_key(module) {
             return Err(BaseError::not_found("module.unknown_operation", "no such operation").with("module", module).with("op", op));
         }
@@ -852,8 +865,19 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     Ok(created)
 }
 
+/// The error of a module whose code changed after the start check.
+fn code_changed(module: &str) -> BaseError {
+    BaseError::invalid("module.code_changed", "module code differs from the checked package or bundle; the file changed after the start check")
+        .with("module", module.to_string())
+        .hint("make the modules directory writable only by the server, then restart")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &str, op: &str, depth: u32, writable: bool, params: Value) -> IResult<()> {
+    // a hook of a module without its checked code fails closed: the order is refused
+    if rt.changed.contains(module) {
+        return Err(code_changed(module).with("hook", format!("{module}:{op}")));
+    }
     if depth + 1 >= MAX_DEPTH {
         return Err(BaseError::invalid("module.depth", "call depth limit").with("hook", format!("{module}:{op}")));
     }
@@ -963,6 +987,10 @@ impl HostState {
         } else {
             ops
         };
+        let written_before = {
+            let g = self.order.session.lock().await;
+            g.as_ref().map(|sess| sess.written()).unwrap_or_default()
+        };
         for (i, op) in ops.iter().enumerate() {
             match apply_with_hooks(&self.rt, &self.order, &mut ctx, op, depth).await {
                 Ok(Some(id)) => {
@@ -986,12 +1014,32 @@ impl HostState {
         }
         // rooms created or moved by this call stay known to later calls of the same operation
         self.table.get_mut(&s)?.ctx.rooms = ctx.rooms.clone();
+        // a look ahead without judgement: values unique per room (`@uniqueIn`) the objects of this
+        // call share with an existing object now; the check at the end of the order decides
+        let conflicts = {
+            let g = self.order.session.lock().await;
+            let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+            let mut ids: std::collections::BTreeSet<Uuid> = sess.written().difference(&written_before).copied().collect();
+            for op in &ops {
+                if let Some(id) = serde_json::to_value(op).ok().and_then(|v| v.get("id").and_then(|x| x.as_str()).map(String::from)).and_then(|x| sess.resolve_id(&x)) {
+                    ids.insert(id);
+                }
+            }
+            match i3cm_store::order::unique_conflicts(&self.order.store, sess.client(), &ctx, &ids).await {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(err(e))),
+            }
+        };
+        created.insert("conflicts".into(), Value::Array(conflicts));
         Ok(Ok(Value::Object(created).to_string()))
     }
 
     async fn call_inner(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         let Some((module, name)) = op.split_once(':') else { return Ok(Err(err(BaseError::invalid("module.bad_op", "operation must be ns:op")))) };
+        if self.rt.changed.contains(module) {
+            return Ok(Err(err(code_changed(module))));
+        }
         if !self.rt.pres.contains_key(module) || !self.rt.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == name)) {
             return Ok(Err(err(BaseError::not_found("module.unknown_operation", "no such operation").with("op", op.clone()))));
         }

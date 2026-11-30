@@ -435,7 +435,8 @@ fresh key with every order.
 | `POST /v1/uploads`, `PUT /v1/uploads/{id}/parts/{n}`, `POST /v1/uploads/{id}/complete`, `GET /v1/uploads/{id}` | uploads (see [Uploads](#uploads)) |
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text) |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
-| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development}` |
+| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone}` |
+| `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by name and `root` |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree |
@@ -509,6 +510,10 @@ Built-in views need no definition and are listed before the module aspects:
 One filter language serves the condition `when` of a right, the `where` of an aspect, named filters
 and queries. It translates into SQL; what does not translate is refused when the catalog is loaded.
 
+* `today()` is the calendar day in the tenant's time zone (`timeZone`, see `PUT /v1/tenant/time-zone`;
+  else `I3CM_TIMEZONE`; else UTC), in every query, view, named filter and rights condition alike:
+  a right with `due <= today()` changes at midnight local time. `now()` is a point in time and does
+  not depend on a zone. Arithmetic goes on the right side (`due < today() - 14 days`);
 * comparisons of attributes with literals, `now()`, `today()` and date arithmetic (`today() + 7 days`,
   `due + 7 days < now()`, one quantity on a date, a date-time, `now()` or `today()`), `=`, `!=`, `<`,
   `<=`, `>`, `>=`; `x in ('a', 'b')` (one term); both sides must be of the same kind (numbers with
@@ -525,6 +530,12 @@ and queries. It translates into SQL; what does not translate is refused when the
   This holds in rights conditions as well;
 * paths over reference ends with at most 3 steps, to `%me` (`applicant.team.leader = %me`) or to an
   attribute of the object reached (`applicant.team.name = 'a'`, true when some object reached matches);
+  `_room` is a step to the room the object lies in directly (a `base:Room`), from there on over
+  ordinary references: `_room.roomProject.projectMembers = %me` gives a right on every object in a
+  project's room, of whatever type, and none after it was moved out (checked at reading). It counts
+  as one of the 3 steps; there is no search up the room tree (`_room.parent…` names the parent);
+* `<path>._createdBy = %me`: the object reached was created by the caller
+  (`applicant._createdBy = %me`);
 * texts and content: `_texts.<text type>.exists()` / `.empty()`, `_content.exists()`,
   `_content.mediaType in (…)`, `_content.size > n`, `_content.sha256 = '…'`; media types are stored
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so

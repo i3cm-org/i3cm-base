@@ -266,14 +266,21 @@ pub fn kept_package(dir: &Path, module: &str) -> (PathBuf, PathBuf) {
 pub const FETCHING: &str = "no kept package; it is fetched from the registry (I3CM_REGISTRY) and the module loads after the next start";
 
 /// The checksums of installed packages (`module_install`: name → SHA-256); empty when the
-/// database has none (or cannot be read: then no kept package matches, which keeps modules out).
-pub async fn installed_packages(db_url: &str) -> BTreeMap<String, String> {
-    let Ok((client, conn)) = tokio_postgres::connect(db_url, tokio_postgres::NoTls).await else { return BTreeMap::new() };
+/// database has none yet (a new database without the table). A database that cannot be read is
+/// an error: the start stops with the cause instead of leaving every packaged module out with a
+/// misleading reason.
+pub async fn installed_packages(db_url: &str) -> Result<BTreeMap<String, String>> {
+    let (client, conn) = tokio_postgres::connect(db_url, tokio_postgres::NoTls).await.context("cannot connect to the database to read the installed packages")?;
     let task = tokio::spawn(conn);
-    let rows = client.query("SELECT name, sha256 FROM module_install", &[]).await.map(|r| r.iter().map(|r| (r.get::<_, String>(0), r.get::<_, String>(1))).collect()).unwrap_or_default();
+    let exists: bool = client.query_one("SELECT to_regclass('module_install') IS NOT NULL", &[]).await.context("cannot read the installed packages")?.get(0);
+    let rows = if exists {
+        client.query("SELECT name, sha256 FROM module_install", &[]).await.context("cannot read the installed packages (module_install)")?.iter().map(|r| (r.get::<_, String>(0), r.get::<_, String>(1))).collect()
+    } else {
+        BTreeMap::new()
+    };
     drop(client);
     let _ = task.await;
-    rows
+    Ok(rows)
 }
 
 /// Browser files of a module below `<dir>/ui` (`<module>.html`, `<module>/…`), by their path
@@ -1085,6 +1092,14 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod bundle_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unreadable_database_stops_the_start_instead_of_leaving_modules_out() {
+        // nothing listens on port 1: an error, not an empty list that would keep every packaged
+        // module out with the wrong reason
+        let e = installed_packages("postgresql://u:p@127.0.0.1:1/none").await.unwrap_err();
+        assert!(format!("{e:#}").contains("installed packages"), "{e:#}");
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("i3cm-bundle-{tag}-{}", std::process::id()));

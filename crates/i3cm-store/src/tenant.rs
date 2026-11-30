@@ -77,6 +77,7 @@ impl Store {
             rooms: RoomTree { root, parent: [(root, None)].into() },
             inactive: Default::default(),
             development,
+            time_zone: None,
             order: Default::default(),
         };
         let mut ops = vec![];
@@ -156,6 +157,29 @@ impl Store {
     }
 
     /// Name of a tenant (`GET /v1/me` reports it so that tools can check where they write).
+    /// Set the tenant's time zone (`timeZone`: an IANA name such as `Europe/Berlin`, or `None` to
+    /// fall back to `I3CM_TIMEZONE`). Only a guardian of the tenant may (`rights.denied`); an
+    /// unknown name is `tenant.bad_time_zone`. In force from the next query; audited.
+    pub async fn set_time_zone(&self, ctx: &Ctx, zone: Option<&str>) -> Result<Option<String>> {
+        if !ctx.subject.guardian {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "timeZone").hint("only a tenant administrator sets the time zone"));
+        }
+        let zone = zone.map(str::trim).filter(|z| !z.is_empty());
+        let mut sess = self.begin(ctx, &crate::session::Audit { module: None, function: Some("timeZone".into()), tool: None }).await?;
+        if let Some(z) = zone {
+            let known: bool = sess.client().query_one("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)", &[&z]).await.map_err(db)?.get(0);
+            if !known {
+                return Err(BaseError::invalid("tenant.bad_time_zone", "not a known time zone name").with("timeZone", z.to_string()).hint("use an IANA name such as Europe/Berlin"));
+            }
+        }
+        sess.client().execute("UPDATE tenant SET time_zone=$2 WHERE id=$1", &[&ctx.tenant, &zone]).await.map_err(db)?;
+        sess.mark_wrote();
+        sess.audit(ctx, 0, None, Some("timeZone"), "tenant.time_zone", Some(zone.unwrap_or(""))).await?;
+        let mut c = ctx.clone();
+        sess.finish(self, &mut c, true).await?;
+        Ok(zone.map(String::from))
+    }
+
     pub async fn tenant_name(&self, tenant: Uuid) -> Result<String> {
         let c = self.client().await?;
         c.query_opt("SELECT name FROM tenant WHERE id=$1", &[&tenant])
@@ -559,6 +583,7 @@ impl Store {
                 rooms: rooms.clone(),
                 inactive: inactive.clone(),
                 development,
+                time_zone: None,
                 order: Default::default(),
             };
             let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;

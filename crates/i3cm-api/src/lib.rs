@@ -355,6 +355,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/references", post(link))
         .route("/v1/references/{reference}/{id}", delete(unlink))
         .route("/v1/me", get(me))
+        .route("/v1/tenant/time-zone", axum::routing::put(set_time_zone))
         .route("/v1/me/groups", get(my_groups))
         .route("/v1/groups/{id}/members", get(members))
         .route("/v1/rooms", get(rooms))
@@ -438,7 +439,15 @@ fn ui_file_allowed(model: &i3cm_core::Model, path: &str, data: &[u8]) -> bool {
         return false;
     }
     match model.code.get(module) {
-        None => true,
+        // unchecked files only where nothing is checked (development, tests); on a checking
+        // instance a module without checked code (also base, which brings no browser files of its
+        // own on the modules volume) serves nothing
+        None => {
+            if model.checking {
+                tracing::error!(module = %module, file = %path, "module UI file without a checked package; not served");
+            }
+            !model.checking
+        }
         Some(code) => {
             let ok = code.ui.get(path).is_some_and(|want| *want == hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data)));
             if !ok {
@@ -471,6 +480,13 @@ mod ui_file_tests {
         assert!(ui_file_allowed(&m, "crm/a.js", b"x"));
         assert!(!ui_file_allowed(&m, "crm/a.js", b"changed"), "a file changed after the check");
         assert!(!ui_file_allowed(&m, "crm/b.js", b"x"), "a file the package does not carry");
+        // a checking instance serves no file of a module without checked code, base included
+        m.checking = true;
+        assert!(ui_file_allowed(&m, "crm/a.js", b"x"), "checked files still served");
+        assert!(!ui_file_allowed(&m, "base.html", b"x"), "base brings no checked browser files");
+        assert!(!ui_file_allowed(&m, "base/a.js", b"x"));
+        m.code.remove("crm");
+        assert!(!ui_file_allowed(&m, "crm/a.js", b"x"), "unchecked module on a checking instance");
     }
 }
 
@@ -1258,9 +1274,22 @@ async fn me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let mut v = serde_json::to_value(s.get_object(&r.ctx, r.ctx.me(), None, &r.lang).await?).unwrap_or_default();
     let name = s.tenant_name(r.ctx.tenant).await?;
     if let Some(o) = v.as_object_mut() {
-        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development }));
+        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development, "timeZone": r.ctx.time_zone }));
     }
     Ok(Json(v))
+}
+
+/// `PUT /v1/tenant/time-zone {"timeZone": "Europe/Berlin" | null}`: the zone `today()` is the
+/// calendar day of in this tenant (tenant administrators only).
+async fn set_time_zone(State(s): State<Store>, h: HeaderMap, Json(body): Json<Value>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let zone = match body.get("timeZone") {
+        Some(Value::String(z)) => Some(z.clone()),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err(BaseError::invalid("tenant.bad_time_zone", "timeZone is a time zone name or null").hint("send {\"timeZone\": \"Europe/Berlin\"}").into()),
+    };
+    let set = s.set_time_zone(&r.ctx, zone.as_deref()).await?;
+    Ok(Json(json!({ "timeZone": set })))
 }
 
 async fn my_groups(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {

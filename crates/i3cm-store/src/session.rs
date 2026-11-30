@@ -151,6 +151,11 @@ impl Session {
         self.client.as_ref().expect("session is open")
     }
 
+    /// Objects created or changed so far in this session.
+    pub fn written(&self) -> BTreeSet<Uuid> {
+        self.state.touched.iter().chain(self.state.new_objects.iter()).copied().collect()
+    }
+
     /// Hold the tenant's row for the rest of the transaction (module sync, tenant setup: writers of
     /// tenant-wide state that is not versioned per object).
     /// The order wrote rows outside its operations: it gets a sequence number at commit.

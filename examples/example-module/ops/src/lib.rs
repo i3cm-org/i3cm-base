@@ -43,6 +43,18 @@ impl Guest for Example {
                 note(conn, "stamp me")?;
                 Ok("{}".into())
             }
+            // "first" and, when given, "second" as two order() calls; with "refuse" an own error
+            // when the first one reports conflicts (values unique per room taken already)
+            "uniqueProbe" => {
+                let parse = |r: String| serde_json::from_str::<Value>(&r).map_err(|e| e.to_string());
+                let first = parse(conn.order(&args["first"].to_string())?)?;
+                let taken = first["conflicts"].as_array().is_some_and(|c| !c.is_empty());
+                if taken && args["refuse"] == true {
+                    return Err(json!({ "error_id": "example.duplicate", "description": "the value is taken in this room", "params": {}, "status": 409 }).to_string());
+                }
+                let second = if args["second"].is_array() { parse(conn.order(&args["second"].to_string())?)? } else { Value::Null };
+                Ok(json!({ "first": first, "second": second }).to_string())
+            }
             "stampDenied" => {
                 let sys = conn.impersonate("example:system")?;
                 Ok(json!({ "as": sys.me() }).to_string())

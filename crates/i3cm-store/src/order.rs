@@ -14,7 +14,7 @@ use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use tokio_postgres::Client;
+use tokio_postgres::{Client, GenericClient};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -314,59 +314,20 @@ impl Exec<'_> {
         // first everything to check; then one lock per (type, attribute, room) in key order, so
         // orders checking several objects never wait for each other crosswise, and values that
         // are equal in SQL but differ in text (1.0 and 1.00) meet at the same lock
-        let mut checks: Vec<(String, Uuid, String, String, Uuid, Option<String>)> = vec![];
-        for id in &self.touched {
-            let Some((room, None)) = state_of(self.tx, tenant, *id, None).await? else { continue };
-            let set: BTreeSet<String> = types_of(self.tx, tenant, *id, None).await?.into_keys().collect();
-            for t in self.m.table_types(&set) {
-                let def = self.m.require_type(&t)?;
-                for a in def.attributes.iter().filter(|a| a.unique_in.as_deref() == Some("room") && !a.list) {
-                    checks.push((format!("{tenant}|{t}|{}|{room}", a.name), *id, t.clone(), a.name.clone(), room, None));
-                }
-                // declared on the class: among the objects carrying this type only
-                for a in &def.unique_in_room {
-                    let Some(owner) = self.m.defining_type(&t, a) else { continue };
-                    checks.push((format!("{tenant}|{t}|{a}|{room}"), *id, owner.name.clone(), a.clone(), room, Some(t.clone())));
-                }
-            }
-        }
-        checks.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)));
+        let mut checks = unique_checks(self.m, self.tx, tenant, &self.touched).await?;
+        checks.sort_by(|x, y| x.key.cmp(&y.key).then(x.id.cmp(&y.id)));
         let mut held = BTreeSet::new();
-        for (key, ..) in &checks {
-            if held.insert(key.clone()) {
-                self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[key]).await.map_err(db)?;
+        for u in &checks {
+            if held.insert(u.key.clone()) {
+                self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&u.key]).await.map_err(db)?;
             }
         }
-        for (_, id, t, attr, room, carrier) in &checks {
-            let def = self.m.require_type(t)?;
-            let tb = type_table(def);
-            let c = crate::schema::col(attr);
-            // with a carrier type: only the other objects that carry it count
-            let only = match carrier {
-                Some(ct) => {
-                    let ctb = type_table(self.m.require_type(ct)?);
-                    format!(" AND EXISTS (SELECT 1 FROM {ctb} z WHERE z.tenant_id=x.tenant_id AND z.object_id=x.object_id AND z.valid_to IS NULL AND z.deleted_at IS NULL)")
-                }
-                None => String::new(),
-            };
-            let other: Option<Uuid> = self
-                .tx
-                .query_opt(
-                    &format!(
-                        "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                         WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3{only} \
-                         AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) LIMIT 1"
-                    ),
-                    &[&tenant, id, room],
-                )
-                .await
-                .map_err(db)?
-                .map(|r| r.get(0));
-            if let Some(o) = other {
+        for u in &checks {
+            if let Some(o) = unique_other(self.m, self.tx, tenant, u).await? {
                 let mut e = BaseError::conflict("integrity.not_unique", "another object in this room has the value")
-                    .with("type", carrier.clone().unwrap_or_else(|| t.clone()))
-                    .with("attribute", attr.clone())
-                    .with("id", id.to_string())
+                    .with("type", u.carrier.clone().unwrap_or_else(|| u.t.clone()))
+                    .with("attribute", u.attr.clone())
+                    .with("id", u.id.to_string())
                     .hint("choose another value, or use the existing object");
                 // the existing object is named only to who may read it
                 if self.store.readable_on(self.tx, self.ctx, o).await? {
@@ -1494,4 +1455,80 @@ mod media_type_tests {
         assert_eq!(super::normalize_media_type(" application/PDF "), "application/pdf");
         assert_eq!(super::normalize_media_type(""), "application/octet-stream");
     }
+}
+
+/// One uniqueness check (`@uniqueIn("room")`): object `id`, attribute `attr` of table type `t`
+/// in `room`; with `carrier` among the objects carrying that type only. `key` is the lock key.
+pub(crate) struct UniqueCheck {
+    key: String,
+    id: Uuid,
+    t: String,
+    attr: String,
+    room: Uuid,
+    carrier: Option<String>,
+}
+
+/// The uniqueness checks the objects `ids` are subject to.
+pub(crate) async fn unique_checks<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, ids: &BTreeSet<Uuid>) -> Result<Vec<UniqueCheck>> {
+    let mut checks = vec![];
+    for id in ids {
+        let Some((room, None)) = state_of(tx, tenant, *id, None).await? else { continue };
+        let set: BTreeSet<String> = types_of(tx, tenant, *id, None).await?.into_keys().collect();
+        for t in m.table_types(&set) {
+            let def = m.require_type(&t)?;
+            for a in def.attributes.iter().filter(|a| a.unique_in.as_deref() == Some("room") && !a.list) {
+                checks.push(UniqueCheck { key: format!("{tenant}|{t}|{}|{room}", a.name), id: *id, t: t.clone(), attr: a.name.clone(), room, carrier: None });
+            }
+            // declared on the class: among the objects carrying this type only
+            for a in &def.unique_in_room {
+                let Some(owner) = m.defining_type(&t, a) else { continue };
+                checks.push(UniqueCheck { key: format!("{tenant}|{t}|{a}|{room}"), id: *id, t: owner.name.clone(), attr: a.clone(), room, carrier: Some(t.clone()) });
+            }
+        }
+    }
+    Ok(checks)
+}
+
+/// Another current object in the room with the same value, if any.
+async fn unique_other<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, u: &UniqueCheck) -> Result<Option<Uuid>> {
+    let tb = type_table(m.require_type(&u.t)?);
+    let c = crate::schema::col(&u.attr);
+    // with a carrier type: only the other objects that carry it count
+    let only = match &u.carrier {
+        Some(ct) => {
+            let ctb = type_table(m.require_type(ct)?);
+            format!(" AND EXISTS (SELECT 1 FROM {ctb} z WHERE z.tenant_id=x.tenant_id AND z.object_id=x.object_id AND z.valid_to IS NULL AND z.deleted_at IS NULL)")
+        }
+        None => String::new(),
+    };
+    Ok(tx
+        .query_opt(
+            &format!(
+                "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3{only} \
+                 AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) LIMIT 1"
+            ),
+            &[&tenant, &u.id, &u.room],
+        )
+        .await
+        .map_err(db)?
+        .map(|r| r.get(0)))
+}
+
+/// Conflicts with `@uniqueIn("room")` the objects `ids` have now, without judgement and without a
+/// lock (a concurrent order is not seen): `error_id`, the existing object `id` (only if `ctx` may
+/// read it), `object` (the object checked), `type`, `attribute`, `room`. The check at the end of
+/// the order stays the one that decides.
+pub async fn unique_conflicts<C: GenericClient>(store: &crate::Store, tx: &C, ctx: &Ctx, ids: &BTreeSet<Uuid>) -> Result<Vec<Value>> {
+    let mut out = vec![];
+    for u in unique_checks(&store.model, tx, ctx.tenant, ids).await? {
+        if let Some(o) = unique_other(&store.model, tx, ctx.tenant, &u).await? {
+            let mut v = serde_json::json!({"error_id": "integrity.not_unique", "object": u.id.to_string(), "type": u.carrier.clone().unwrap_or_else(|| u.t.clone()), "attribute": u.attr, "room": u.room.to_string()});
+            if store.readable_on(tx, ctx, o).await? {
+                v["id"] = Value::String(o.to_string());
+            }
+            out.push(v);
+        }
+    }
+    Ok(out)
 }

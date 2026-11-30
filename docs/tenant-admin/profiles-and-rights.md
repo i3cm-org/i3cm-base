@@ -35,6 +35,11 @@ the caller turn business roles into rights without a separate mechanism:
 | assignee | `read`, `write` on `tasks:Task` | `assignees = %me` |
 | approval step | `write` on `hr:LeaveRequest` | `status = 'submitted' and applicant.team.leader = %me` |
 
+A condition may start at the object's room: `_room.roomProject.projectMembers = %me` gives the members
+of a project a right on everything that lies in the project's room, whatever its type; moved out, the
+right is gone. Putting an object into such a room shares it. `applicant._createdBy = %me` holds for
+objects whose applicant the caller created.
+
 `%me` is the calling account and every group it belongs to. A path has at most three steps and may run
 over any reference; conditions give `read`, `write` and `delete` on existing objects, and `create`
 and `place` on the end state of the order: a conditional `create` is decided after all operations of

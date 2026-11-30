@@ -53,12 +53,25 @@ enum Direct {
     Blocked,
 }
 
+/// The table of a step and its two columns (from the current object, to the next): a reference
+/// table, or for `_room` the object's state with its room.
+pub(crate) fn step_table(m: &i3cm_core::Model, s: &Step) -> (String, &'static str, &'static str) {
+    if s.is_room() {
+        return ("object_state".to_string(), "object_id", "room_id");
+    }
+    let (a, b) = if s.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
+    (ref_table(m.ref_def(&s.reference).expect("checked reference")), a, b)
+}
+
 /// `SELECT <object id> FROM …` for the objects a rights path reaches from `me`. `$1` is the
 /// tenant, `$me` the parameter number of the carrier array.
 pub fn path_ids_sql(rp: &RightsPath, m: &i3cm_core::Model, me: usize) -> String {
     let n = rp.steps.len();
-    let tab = |i: usize| ref_table(m.ref_def(&rp.steps[i].reference).expect("checked reference"));
-    let ends = |i: usize| -> (&'static str, &'static str) { if rp.steps[i].from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") } };
+    let tab = |i: usize| step_table(m, &rp.steps[i]).0;
+    let ends = |i: usize| -> (&'static str, &'static str) {
+        let (_, a, b) = step_table(m, &rp.steps[i]);
+        (a, b)
+    };
     let cur = |i: usize| ends(i).0;
     let next = |i: usize| ends(i).1;
     // r0 is the first step from the object; the last step must reach one of me's carriers
@@ -381,8 +394,11 @@ impl Store {
         if steps.is_empty() {
             return ("FROM (SELECT 1) r0 WHERE false".to_string(), "NULL".to_string());
         }
-        let ends = |s: &Step| -> (&'static str, &'static str) { if s.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") } };
-        let tab = |s: &Step| ref_table(self.model.ref_def(&s.reference).expect("checked reference"));
+        let ends = |s: &Step| -> (&'static str, &'static str) {
+            let (_, a, b) = step_table(&self.model, s);
+            (a, b)
+        };
+        let tab = |s: &Step| step_table(&self.model, s).0;
         let mut from = format!("FROM {} r0", tab(&steps[0]));
         for (i, s) in steps.iter().enumerate().skip(1) {
             from.push_str(&format!(
@@ -395,6 +411,23 @@ impl Store {
         }
         let last = format!("r{}.{}", steps.len() - 1, ends(&steps[steps.len() - 1]).1);
         (format!("{from} WHERE r0.tenant_id=x.tenant_id AND r0.{}=x.object_id AND r0.valid_to IS NULL", ends(&steps[0]).0), last)
+    }
+
+    /// `today()`: the calendar day in the tenant's zone ([`Store::zone_of`]) at the store's clock,
+    /// both bound as parameters; the zone of the database session plays no part.
+    fn today_sql(&self, q: &FilterSql, params: &mut Vec<Param>) -> String {
+        params.push(Box::new(self.now()));
+        let now = params.len();
+        match self.zone_of(q.ctx) {
+            crate::Zone::Named(z) => {
+                params.push(Box::new(z));
+                format!("((${now}::timestamptz AT TIME ZONE ${}::text)::date)", params.len())
+            }
+            crate::Zone::Offset(secs) => {
+                params.push(Box::new(secs as f64));
+                format!("((${now}::timestamptz AT TIME ZONE 'UTC') + make_interval(secs => ${}::float8))::date", params.len())
+            }
+        }
     }
 
     fn attr_def_of(&self, a: &AttrRef) -> Result<i3cm_core::catalog::AttrDef> {
@@ -463,13 +496,13 @@ impl Store {
                 None => Self::content_sql(f),
             },
             Operand::Now => "now()".into(),
-            Operand::Today => "current_date".into(),
+            Operand::Today => self.today_sql(q, params),
             Operand::CreatedAt => CREATED_AT.into(),
             Operand::Shifted(base, op, n, unit) => {
                 let b = match base.as_ref() {
                     Operand::Now => "now()".to_string(),
                     Operand::CreatedAt => CREATED_AT.to_string(),
-                    Operand::Today => "current_date".to_string(),
+                    Operand::Today => self.today_sql(q, params),
                     Operand::Attr(a) if a.steps.is_empty() => self.entry_attr(q, a, params)?,
                     Operand::Attr(a) => format!("o.{}", col(&a.name)),
                     _ => return Err(BaseError::invalid("path.bad_filter", "a quantity is added to now(), today() or a date attribute")),
@@ -595,6 +628,12 @@ impl Store {
                         "EXISTS (SELECT 1 FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id=x.object_id AND ob.created_by = ANY(${me}))"
                     ),
                 }
+            }
+            Filter::CreatedByOver(steps) => {
+                params.push(Box::new(q.ctx.subject.carriers.clone()));
+                let me = params.len();
+                let (from, last) = self.path_sql(steps);
+                format!("(EXISTS (SELECT 1 {from} AND EXISTS (SELECT 1 FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id={last} AND ob.created_by = ANY(${me}))))")
             }
             Filter::RefExists(steps, yes) => {
                 let (from, _) = self.path_sql(steps);

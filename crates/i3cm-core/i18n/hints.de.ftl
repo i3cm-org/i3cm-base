@@ -269,6 +269,7 @@ worker-unknown = liste die installierten Worker mit GET /v1/workers; Worker inst
 write-unchanged = nichts zu schreiben: die Werte sind schon gesetzt
 attribute-type_changed = gib dem Attribut einen neuen Namen: eine frühere Version hat es mit einem anderen Typ gespeichert
 module-code_changed = lass das Modulverzeichnis nur vom Server beschreiben und starte neu
+tenant-bad_time_zone = nimm einen IANA-Namen wie Europe/Berlin
 module-bad_part = installiere das Modul neu; ein Teil ist <module>.json mit nur diesem Modul, base kommt mit dem Kern
 module-untrusted = installiere das Paket des Moduls neu, signiert mit einem Schlüssel, dem der Server vertraut (eingebaut, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)
 profile-guardian_not_allowed = Wächter-Profile bringt nur das Modul base mit; gib dem Profil stattdessen die nötigen Rechte

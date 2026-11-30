@@ -76,6 +76,9 @@ fn test_model() -> Model {
     c.types.push(serde_json::from_value(receipt).unwrap());
     c.types.push(ty("t:Stamp", json!([at("ink", "string")]), &["t:Scan"]));
     c.types.push(ty("t:Page", json!([at("n", "int")]), &[]));
+    // a project with a room of its own and members; deadlines with a due date (today())
+    c.types.push(ty("t:Project", json!([at("name", "string")]), &[]));
+    c.types.push(ty("t:Deadline", json!([at("label", "string"), at("due", "date")]), &[]));
     let rf = |name: &str, h: &str, he: &str, t: &str, te: &str| {
         serde_json::from_value(json!({"name": name, "holder": {"type": h, "end": he, "min": 0, "max": 1}, "target": {"type": t, "end": te, "min": 0, "max": null},
             "partOf": false, "ordered": false, "rightsRelevant": true})).unwrap()
@@ -95,6 +98,10 @@ fn test_model() -> Model {
     // a scan filed into a team (part of it: linking moves the scan into the team's room)
     c.references.push(serde_json::from_value(json!({"name": "t:Scan.team", "holder": {"type": "t:Scan", "end": "filedIn", "min": 0, "max": 1}, "target": {"type": "t:Team", "end": "scans", "min": 0, "max": null},
         "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
+    c.references.push(serde_json::from_value(json!({"name": "t:Project.room", "holder": {"type": "t:Project", "end": "room", "min": 0, "max": 1}, "target": {"type": "base:Room", "end": "roomProject", "min": 0, "max": 1},
+        "partOf": false, "ordered": false, "rightsRelevant": true})).unwrap());
+    c.references.push(serde_json::from_value(json!({"name": "t:Project.members", "holder": {"type": "t:Project", "end": "projectMembers", "min": 0, "max": null}, "target": {"type": "base:Person", "end": "memberOfProjects", "min": 0, "max": null},
+        "partOf": false, "ordered": false, "rightsRelevant": true})).unwrap());
     // a reference to any object, with a back end usable in `%me` terms
     c.references.push(rf("t:Watch.on", "base:Person", "watches", "*", "watchers"));
     c.modules.push(
@@ -156,6 +163,10 @@ fn test_model() -> Model {
                     {"sign": "+", "art": ["read"], "types": ["base:Group", "base:Person"], "room": "root"}]},
                 {"name": "t:task-worker", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sample:Task"], "room": "root", "when": "assignees = %me"},
                     {"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
+                {"name": "t:project-member", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Page", "t:Deadline"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
+                {"name": "t:own-applicant", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root", "when": "applicant._createdBy = %me"}]},
+                {"name": "t:person-creator", "rights": [{"sign": "+", "art": ["create", "read"], "types": ["base:Person"], "room": "root"}]},
+                {"name": "t:due-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Deadline"], "room": "root", "when": "due <= today()"}]},
                 {"name": "t:person-writer", "rights": [{"sign": "+", "art": ["write"], "types": ["base:Person"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["t:Team"], "room": "root"}]}
             ]
@@ -3513,4 +3524,122 @@ async fn the_last_admin_needs_a_way_in_and_inactive_accounts_are_not_invited() {
     o.update(admin, json!({"base:PersonAccount": {"deactivated": true}}));
     env.admin.order(&o).await.unwrap();
     let _ = t;
+}
+
+/// `_room` as a path step (rights): members of a project read every object of the listed types
+/// lying in the project's room, and no longer after it was moved out.
+#[tokio::test]
+async fn room_step_gives_project_members_what_lies_in_the_project_room() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let (member, cm) = env.person(&format!("member{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign("t:project-member", member).await.unwrap();
+    let mut o = Order::new();
+    o.create("room", None, json!({"base:Room": {"name": "project-a"}}));
+    o.link("base:Room.parent", "room", root);
+    o.create("p", None, json!({"t:Project": {"name": "A"}}));
+    o.link("t:Project.room", "p", "room").link("t:Project.members", "p", member);
+    let r = env.admin.order(&o).await.unwrap();
+    let room = r.created["room"];
+    let mut o = Order::new();
+    o.create("page", Some(room), json!({"t:Page": {"n": 1}}));
+    o.create("elsewhere", None, json!({"t:Page": {"n": 2}}));
+    let r = env.admin.order(&o).await.unwrap();
+    let (page, elsewhere) = (r.created["page"], r.created["elsewhere"]);
+    assert!(cm.get_object(page, None).await.is_ok(), "an object in the project room");
+    assert_eq!(cm.get_object(elsewhere, None).await.unwrap_err().status(), Some(404), "an object elsewhere");
+    // moved out of the room: the right is gone at the next read
+    let mut o = Order::new();
+    o.move_to(page, root);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(cm.get_object(page, None).await.unwrap_err().status(), Some(404), "moved out");
+    // a path of four steps over the room is refused when the catalog loads
+    let m = test_model();
+    let e = i3cm_core::paths::rights_cond(&m, "t:Page", "_room.roomProject.projectMembers.leads = %me").unwrap_err();
+    assert_eq!(e.error_id, "path.too_long");
+    // and the room step counts as a step of its own
+    assert!(i3cm_core::paths::rights_cond(&m, "t:Page", "_room.roomProject.projectMembers = %me").is_ok());
+}
+
+/// `_createdBy` as the last step of a path: the leave requests whose applicant the caller created.
+#[tokio::test]
+async fn created_by_at_the_end_of_a_path() {
+    let m = test_model();
+    let e = i3cm_core::paths::rights_cond(&m, "t:LeaveRequest", "applicant._createdBy = %me");
+    assert!(e.is_ok(), "{e:?}");
+    let env = env().await;
+    let (u, cu) = env.person(&format!("creator{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign("t:person-creator", u).await.unwrap();
+    env.admin.assign("t:own-applicant", u).await.unwrap();
+    let mut o = Order::new();
+    o.create("mine", None, json!({"base:Person": {"firstName": "Kim", "lastName": "Own"}}));
+    let mine = cu.order(&o).await.unwrap().created["mine"];
+    let mut o = Order::new();
+    o.create("theirs", None, json!({"base:Person": {"firstName": "Kim", "lastName": "Other"}}));
+    o.create("a", None, json!({"t:LeaveRequest": {"days": 1, "status": "open"}}));
+    o.link("t:LeaveRequest.applicant", "a", mine);
+    o.create("b", None, json!({"t:LeaveRequest": {"days": 2, "status": "open"}}));
+    o.link("t:LeaveRequest.applicant", "b", "theirs");
+    let r = env.admin.order(&o).await.unwrap();
+    assert!(cu.get_object(r.created["a"], None).await.is_ok(), "applicant created by the caller");
+    assert_eq!(cu.get_object(r.created["b"], None).await.unwrap_err().status(), Some(404), "applicant created by someone else");
+}
+
+/// `today()` is the calendar day in the tenant's time zone (summer time included), at the
+/// store's clock, in queries and in rights conditions alike; only administrators set the zone.
+#[tokio::test]
+async fn today_follows_the_time_zone_of_the_tenant() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("d15", None, json!({"t:Deadline": {"label": "fifteenth", "due": "2026-01-15"}}));
+    o.create("d16", None, json!({"t:Deadline": {"label": "sixteenth", "due": "2026-01-16"}}));
+    o.create("s15", None, json!({"t:Deadline": {"label": "summer fifteenth", "due": "2026-07-15"}}));
+    o.create("s16", None, json!({"t:Deadline": {"label": "summer sixteenth", "due": "2026-07-16"}}));
+    let r = env.admin.order(&o).await.unwrap();
+    let id = |k: &str| r.created[k].to_string();
+    let today = |c: Client| async move {
+        let v = c.get_q_value("/types/t:Deadline/objects", &[("where", "due = today()")]).await.unwrap();
+        let mut ids: Vec<String> = v.as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect();
+        ids.sort();
+        ids
+    };
+    let put = |token: String, body: Value| {
+        let base = env.admin.base_url().to_string();
+        async move {
+            let r = reqwest::Client::new().put(format!("{base}/v1/tenant/time-zone")).bearer_auth(token).json(&body).send().await.unwrap();
+            let code = r.status().as_u16();
+            (code, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+    // 23:30 UTC on the 15th is 00:30 on the 16th in Berlin (winter)
+    env.store.set_test_clock(Some(at("2026-01-15T23:30:00Z")));
+    assert_eq!(today(env.admin.clone()).await, vec![id("d15")], "UTC: still the 15th");
+    let (code, v) = put(env.admin.token().to_string(), json!({"timeZone": "Europe/Berlin"})).await;
+    assert_eq!((code, v["timeZone"].as_str()), (200, Some("Europe/Berlin")), "{v}");
+    assert_eq!(today(env.admin.clone()).await, vec![id("d16")], "Berlin: the 16th");
+    // summer: 22:30 UTC is 00:30 the next day in Berlin
+    env.store.set_test_clock(Some(at("2026-07-15T22:30:00Z")));
+    assert_eq!(today(env.admin.clone()).await, vec![id("s16")], "Berlin in summer: the 16th");
+    // rights condition: a reader of deadlines due up to today sees the 16th at 00:30 local time
+    let (reader, cr) = env.person(&format!("due{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign("t:due-reader", reader).await.unwrap();
+    assert!(cr.get_object(r.created["s16"], None).await.is_ok(), "due today in Berlin");
+    env.store.set_test_clock(Some(at("2026-07-14T21:30:00Z")));
+    assert_eq!(cr.get_object(r.created["s16"], None).await.unwrap_err().status(), Some(404), "23:30 the day before");
+    // without a zone of its own the server's setting counts: a fixed offset has no summer time
+    let (code, _) = put(env.admin.token().to_string(), json!({"timeZone": null})).await;
+    assert_eq!(code, 200);
+    unsafe { std::env::set_var("I3CM_TIMEZONE", "+01:00") };
+    env.store.set_test_clock(Some(at("2026-07-15T22:30:00Z")));
+    let fixed = today(env.admin.clone()).await;
+    unsafe { std::env::remove_var("I3CM_TIMEZONE") };
+    assert_eq!(fixed, vec![id("s15")], "+01:00 without summer time: still the 15th");
+    // only administrators set it; unknown names are refused
+    let (_, cu) = env.person(&format!("plain{}", Uuid::new_v4().simple()), &[]).await;
+    let (code, v) = put(cu.token().to_string(), json!({"timeZone": "Europe/Berlin"})).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    let (code, v) = put(env.admin.token().to_string(), json!({"timeZone": "Mars/Olympus"})).await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("tenant.bad_time_zone")), "{v}");
+    env.store.set_test_clock(None);
 }

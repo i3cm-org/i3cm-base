@@ -67,6 +67,8 @@ pub struct Store {
     /// Installed workers as the runtime loaded them (for the control panel).
     pub(crate) workers_info: Arc<std::sync::RwLock<Vec<serde_json::Value>>>,
     pub(crate) queue_cache: Arc<std::sync::Mutex<std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, std::result::Result<i64, (String, String)>)>>>,
+    /// A clock set for tests (`today()` is computed from it); `None`: the real time.
+    clock: Arc<std::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -78,7 +80,59 @@ pub struct Auth {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// The zone `today()` is the calendar day of: a time zone name (IANA, with summer time), or a
+/// fixed offset from UTC in seconds (no summer time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Zone {
+    Named(String),
+    Offset(i32),
+}
+
+impl Zone {
+    /// A setting as written: `+01:00` / `-05:30` (fixed offset), or a zone name (`UTC`,
+    /// `Europe/Berlin`).
+    pub fn parse(s: &str) -> Option<Zone> {
+        let s = s.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let signed = s.strip_prefix('+').map(|r| (1, r)).or_else(|| s.strip_prefix('-').map(|r| (-1, r)));
+        if let Some((sign, r)) = signed {
+            let (h, m) = r.split_once(':')?;
+            let (h, m): (i32, i32) = (h.parse().ok()?, m.parse().ok()?);
+            if !(0..=14).contains(&h) || !(0..60).contains(&m) {
+                return None;
+            }
+            return Some(Zone::Offset(sign * (h * 3600 + m * 60)));
+        }
+        Some(Zone::Named(s.to_string()))
+    }
+}
+
 impl Store {
+    /// The zone of `today()` for a tenant: its `timeZone`; else `I3CM_TIMEZONE` (a zone name, or a
+    /// fixed offset such as `+01:00`); else UTC. The zone of the database session plays no part.
+    pub fn zone_of(&self, ctx: &Ctx) -> Zone {
+        ctx.time_zone
+            .as_deref()
+            .and_then(Zone::parse)
+            .or_else(|| std::env::var("I3CM_TIMEZONE").ok().as_deref().and_then(Zone::parse))
+            .unwrap_or(Zone::Offset(0))
+    }
+
+    /// Now, or the clock set for a test.
+    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.clock.read().ok().and_then(|c| *c).unwrap_or_else(chrono::Utc::now)
+    }
+
+    /// Set the clock `today()` is computed from (tests); `None` goes back to the real time.
+    #[doc(hidden)]
+    pub fn set_test_clock(&self, t: Option<chrono::DateTime<chrono::Utc>>) {
+        if let Ok(mut c) = self.clock.write() {
+            *c = t;
+        }
+    }
+
     /// Register the runner that adds the hooks of module code to every order (module runtime).
     /// Tell the store which workers are installed (the runtime does at start).
     pub fn set_workers_info(&self, list: Vec<serde_json::Value>) {
@@ -103,7 +157,7 @@ impl Store {
         cfg.pool = Some(pc);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
-        let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default(), streams: Default::default(), queue_cache: Default::default(), workers_info: Default::default() };
+        let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default(), streams: Default::default(), queue_cache: Default::default(), workers_info: Default::default(), clock: Default::default() };
         store.trigram = store.migrate().await?;
         store.revoke_foreign_guardians().await?;
         Ok(store)

@@ -416,6 +416,9 @@ pub struct Model {
     /// what the code and browser files must be when they are read for use (a file changed after
     /// the check is refused). Modules without an entry were loaded unchecked.
     pub code: BTreeMap<String, ModuleCode>,
+    /// The module parts were checked for production (no unsigned packages): browser files are
+    /// then served only for modules in [`Model::code`], never unchecked ones.
+    pub checking: bool,
 }
 
 /// The checksums (SHA-256, hex) a module's files had when its package or bundle was checked.
@@ -508,7 +511,7 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), not_loaded: vec![], untrusted: vec![], code: BTreeMap::new() };
+        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), not_loaded: vec![], untrusted: vec![], code: BTreeMap::new(), checking: false };
         crate::checker::check(&m)?;
         let mut relevant: HashSet<String> = HashSet::new();
         for p in m.profiles() {
@@ -517,7 +520,8 @@ impl Model {
                 for t in &r.types {
                     // the checker accepted every condition; an error here must not be swallowed
                     let rc = crate::paths::rights_cond_in(&m, t, w, Model::module_of(&p.name), &std::collections::BTreeSet::new()).map_err(|e| e.with("profile", p.name.clone()))?;
-                    relevant.extend(rc.steps().iter().map(|st| st.reference.clone()));
+                    // `_room` is the room assignment, not a reference
+                    relevant.extend(rc.steps().iter().filter(|st| !st.is_room()).map(|st| st.reference.clone()));
                 }
             }
         }

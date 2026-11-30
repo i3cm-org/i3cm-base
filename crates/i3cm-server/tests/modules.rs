@@ -2196,6 +2196,13 @@ fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_
         assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
         let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "create@example:Doc"}))).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
+        // create@A+B: one object carrying both types, created at once
+        let (code, v) = e.op("may", json!({"id": root, "art": "create@example:Note+example:Doc"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
+        let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": root, "art": "create@example:Note+example:Doc"}))).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
+        let (code, v) = e.op("may", json!({"id": root, "art": "create@example:Note+example:Nothing"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "an unknown type: {v}");
         let (code, v) = e.op("may", json!({"id": a, "art": "create"})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_art")), "create names its type: {v}");
         let (code, v) = e.op("may", json!({"id": a, "art": "fly"})).await;
@@ -3853,8 +3860,14 @@ fn guardian_profiles_cannot_be_reached_by_detours() {
         let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let http = reqwest::Client::new();
         let order = |body: Value| http.post(format!("http://{addr}/v1/orders")).bearer_auth(&init.token).json(&body).send();
-        let r: Value = order(json!({"ops": [{"op": "create", "ref": "a", "types": {"base:AgentAccount": {"login": "legacy-agent", "purpose": "test"}}}, {"op": "create", "ref": "b", "types": {"base:AgentAccount": {"login": "legacy-carrier", "purpose": "test"}}}]})).await.unwrap().json().await.unwrap();
-        let ids: Vec<uuid::Uuid> = ["a", "b"].iter().map(|k| r["created"][k].as_str().or_else(|| r["ids"][k].as_str()).map(|s| s.parse().unwrap()).unwrap_or_else(|| panic!("{r}"))).collect();
+        let r: Value = order(json!({"ops": [{"op": "create", "ref": "a", "types": {"base:AgentAccount": {"login": "legacy-agent", "purpose": "test"}}}, {"op": "create", "ref": "b", "types": {"base:AgentAccount": {"login": "legacy-carrier", "purpose": "test"}}},
+            {"op": "create", "ref": "c", "types": {"base:AgentAccount": {"login": "group-carrier", "purpose": "test"}}},
+            {"op": "create", "ref": "g", "types": {"base:Group": {"name": "admins-of-old"}}},
+            {"op": "create", "ref": "m", "types": {"base:GroupMembership": {}}},
+            {"op": "link", "reference": "base:GroupMembership.group", "from": "m", "to": "g"},
+            {"op": "link", "reference": "base:GroupMembership.member", "from": "m", "to": "c"}]})).await.unwrap().json().await.unwrap();
+        let gid: uuid::Uuid = r["created"]["g"].as_str().or_else(|| r["ids"]["g"].as_str()).map(|s| s.parse().unwrap()).unwrap_or_else(|| panic!("{r}"));
+        let ids: Vec<uuid::Uuid> = ["a", "b", "c"].iter().map(|k| r["created"][k].as_str().or_else(|| r["ids"][k].as_str()).map(|s| s.parse().unwrap()).unwrap_or_else(|| panic!("{r}"))).collect();
         let (client, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(conn);
         let t = init.tenant;
@@ -3865,6 +3878,10 @@ fn guardian_profiles_cannot_be_reached_by_detours() {
         // the second agent a carrier of the loaded module ok, assigned base:admin
         client.execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'ok', 'ok:agent', $2)", &[&t, &ids[1]]).await.unwrap();
         client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'base:admin', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &ids[1]]).await.unwrap();
+        // the third agent a carrier of the module ok, member of a group assigned base:admin: the
+        // group does not make the module carrier a guardian
+        client.execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'ok', 'ok:helper', $2)", &[&t, &ids[2]]).await.unwrap();
+        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'base:admin', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &gid]).await.unwrap();
         // the hint of a module not loaded is shown to guardians only
         let guardian = |tok: String| {
             let http = http.clone();
@@ -3905,7 +3922,7 @@ fn module_packages_are_checked_at_every_start() {
         let base = i3cm_server::default_catalog();
         let prod = Trust { keys: vec![key.clone()], allow_unsigned: false };
         install_with(&db, &base, &mods, &pkg, &prod).await.unwrap();
-        let installed = installed_packages(&db).await;
+        let installed = installed_packages(&db).await.unwrap();
         let (kp, ks) = kept_package(&mods, "example");
         assert!(kp.exists() && ks.exists(), "package and signature are kept");
         let p = mods.join("example.json");
@@ -3939,8 +3956,13 @@ fn module_packages_are_checked_at_every_start() {
         assert!(model.code.get("example").and_then(|c| c.wasm.clone()).is_some(), "the checked code's checksum is kept");
         let store = Store::connect(&db, model, 4).await.unwrap();
         std::fs::write(mods.join("example.wasm"), b"swapped after the check").unwrap();
-        let e = i3cm_server::runtime_with(&store, &mods, &prod).map(|_| ()).unwrap_err();
-        assert!(format!("{e:#}").contains("module.code_changed"), "{e:#}");
+        // only that module is refused; the runtime (and the server) starts with the others
+        let rt = i3cm_server::runtime_with(&store, &mods, &prod).expect("the start goes on");
+        assert_eq!(rt.code_changed(), vec!["example".to_string()]);
+        let init = store.init_tenant(&format!("cc-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
+        let e = rt.run_op(&ctx, "example", "greet", &json!({}), None).await.unwrap_err();
+        assert_eq!(e.error_id, "module.code_changed");
         std::fs::write(mods.join("example.wasm"), &wasm).unwrap();
         assert!(i3cm_server::runtime_with(&store, &mods, &prod).is_ok(), "the checked code loads");
         // the image's bundle: the part byte for byte and the same files, trusted without a package;
@@ -3991,5 +4013,45 @@ fn module_packages_are_checked_at_every_start() {
         let lines = fetch_missing_packages(&db, &mods, None, &prod, &["example".to_string()], per, per * 3).await;
         assert!(lines[0].contains("no registry"), "{lines:?}");
         drop(hang);
+    });
+}
+
+/// `@uniqueIn("room")` seen in `order()`: the call answers the conflicts of its objects without
+/// judgement; the end of the order decides (end-state principle): resolved in a second call it
+/// passes, refused by the module the module's error comes back, left alone it fails at the end.
+#[test]
+fn unique_in_room_conflicts_are_reported_by_order_and_decided_at_the_end() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let tag = |local: &str, code: &str| json!({"op": "create", "ref": local, "room": "example", "types": {"example:Label": {"code": code}}});
+        // A with w; an order without a conflict answers an empty list
+        let (code, v) = e.op("uniqueProbe", json!({"first": [tag("a", "w")]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["first"]["conflicts"], json!([]), "{v}");
+        let a = v["first"]["a"].as_str().unwrap().to_string();
+        let count = |e: &Env| {
+            let (base, token) = (e.base.clone(), e.token.clone());
+            async move {
+                let v: Value = reqwest::Client::new().get(format!("{base}/v1/types/example:Label/objects?limit=50")).bearer_auth(token).send().await.unwrap().json().await.unwrap();
+                v.as_array().unwrap().len()
+            }
+        };
+        assert_eq!(count(&e).await, 1);
+        // B with w, then A changed in a second call: the first call names A, the order passes
+        let (code, v) = e.op("uniqueProbe", json!({"first": [tag("b", "w")], "second": [{"op": "update", "id": a, "types": {"example:Label": {"code": "w2"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = &v["first"]["conflicts"][0];
+        assert_eq!((c["error_id"].as_str(), c["id"].as_str(), c["type"].as_str(), c["attribute"].as_str()), (Some("integrity.not_unique"), Some(a.as_str()), Some("example:Label"), Some("code")), "{v}");
+        assert!(c["room"].is_string(), "{v}");
+        assert_eq!(count(&e).await, 2, "both objects stand");
+        // C with w (taken by B now): the module refuses with its own error, nothing written
+        let (code, v) = e.op("uniqueProbe", json!({"first": [tag("c", "w")], "refuse": true})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("example.duplicate")), "{v}");
+        assert_eq!(count(&e).await, 2);
+        // left alone: the order fails at its end, nothing written
+        let (code, v) = e.op("uniqueProbe", json!({"first": [tag("d", "w")]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("integrity.not_unique")), "{v}");
+        assert_eq!(count(&e).await, 2);
     });
 }

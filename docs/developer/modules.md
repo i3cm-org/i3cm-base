@@ -121,7 +121,7 @@ writes go in immediately, any error or trap aborts the whole order; every order 
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
 | `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
-| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id}` |
+| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (so `conflicts` is no local name to use). `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen) |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
 | `impersonate(carrier)` | a handle acting as a carrier of this module (`system` or `<ns>:system`), for operations marked for it; a hook's handler is such an operation: a hook may impersonate when the operation its `op` names lists the carrier, also when the hook runs inside another operation |
 | `rooms()` | the rooms of this module in the tenant as `{name: id}` |
@@ -157,7 +157,10 @@ clears and deletes rooms it no longer needs). Since 0.6.5 `may(id, "write")` ask
 every explicit type of the object (`"write@ns:Type"` for one of them) and `may(id, "remove")`
 checks what a move checks, the object's parts included.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
-schedule) with its code in Rust (`wit-bindgen`). `may(id, "create@ns:Type")` answers what an order would: a type that needs a host (`@requires`,
+schedule) with its code in Rust (`wit-bindgen`). `may(id, "create@ns:A+ns:B")` asks whether one object
+carrying all the types named may be created at once, in the room asked for or beside the object asked
+for: create on each type, a type needing a host finds it among the others, as for one type below.
+`may(id, "create@ns:Type")` answers what an order would: a type that needs a host (`@requires`,
 `@requiresAll`) is only ever attached, so on an object that meets the requirement it asks whether
 the type may be attached there (`false` if it is attached already), and on any other object or
 room `false`; a type of its own asks, on a room, whether it may be created in it, and on another
