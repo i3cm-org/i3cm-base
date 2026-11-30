@@ -303,8 +303,9 @@ Known limits:
 * Each state is fetched once and kept in the component for as long as it shows the same object,
   so a comparison is two requests at most; the cache is not shared between components and is
   gone when the tab is built again.
-* The server does not page the version list: the component receives all versions in one answer
-  and only shows them 50 at a time with "Load more".
+* The server pages the version list: the component asks for the newest page (`?newest=true`, up
+  to 1000 versions) and shows it 50 at a time with "Load more"; older versions of an object with
+  more than 1000 are not listed (open them with `?at=`).
 
 ### Object forms
 

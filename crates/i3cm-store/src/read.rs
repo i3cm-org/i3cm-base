@@ -712,11 +712,22 @@ impl Store {
         }
         // who created or deleted the object is a detail of the whole object: shown only to who
         // reads every type it carries now
-        let now: BTreeSet<String> = self.model.table_types(&v.types.iter().map(|t| t.type_name.clone()).filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))).collect());
+        // the types it carries now as stored, not as the caller's view shows them (that view
+        // holds only the parts the caller reads)
+        let current: BTreeSet<String> = c
+            .query("SELECT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&ctx.tenant, &id])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .filter(|t| self.model.type_def(t).is_some() && !ctx.inactive.contains(i3cm_core::Model::module_of(t)))
+            .collect();
+        let now: BTreeSet<String> = self.model.table_types(&current);
         let whole = !now.is_empty() && now.iter().all(|t| readable.contains(t));
         let content_visible = tables.iter().any(|t| readable.contains(t) && self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false));
         // (txn, kind, detail): detail names the type, the text type or the other end
         let mut rows: Vec<(i64, &'static str, Option<String>)> = vec![];
+        let mut created_txn: Option<i64> = None;
         let mut add = |kind: &'static str, rs: &[tokio_postgres::Row]| {
             for r in rs {
                 let t: Option<i64> = r.get(0);
@@ -733,6 +744,9 @@ impl Store {
             ("SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2 UNION SELECT valid_to FROM content WHERE tenant_id=$1 AND object_id=$2", "content"),
         ] {
             let rs = c.query(sql, &p).await.map_err(db)?;
+            if kind == "created" {
+                created_txn = rs.first().and_then(|r| r.get::<_, Option<i64>>(0));
+            }
             add(kind, &rs);
         }
         for (sql, kind) in [
@@ -762,7 +776,8 @@ impl Store {
                 })
                 .collect::<Vec<_>>()
                 .join(" UNION ALL ");
-            let rs = c.query(&format!("SELECT DISTINCT t, o FROM ({sql}) x"), &p).await.map_err(db)?;
+            // ordered: which other ends fall under the bound per page does not change between calls
+            let rs = c.query(&format!("SELECT DISTINCT t, o FROM ({sql}) x ORDER BY t, o"), &p).await.map_err(db)?;
             add("reference", &rs);
         }
         // the page: versions are known from the rows; details are judged only for its versions
@@ -824,6 +839,10 @@ impl Store {
                 let (at, account) = meta.get(t)?;
                 Some(if kinds.is_empty() {
                     serde_json::json!({"version": t, "at": at, "kinds": ["hidden"]})
+                } else if Some(*t) == created_txn && !whole {
+                    // who created the object is a detail of the whole object, also when the
+                    // creation shows through a part the caller reads
+                    serde_json::json!({"version": t, "at": at, "kinds": kinds})
                 } else {
                     serde_json::json!({"version": t, "at": at, "account": account, "kinds": kinds})
                 })

@@ -97,6 +97,8 @@ CREATE TABLE IF NOT EXISTS module_install (name text PRIMARY KEY, version text N
 CREATE TABLE IF NOT EXISTS module_active (tenant_id uuid NOT NULL, name text NOT NULL, activated_at timestamptz NOT NULL DEFAULT now(), txn bigint, PRIMARY KEY (tenant_id, name));
 -- the module version a tenant last ran its lifecycle hooks for (`on: activate`, `on: upgrade`)
 CREATE TABLE IF NOT EXISTS module_version (tenant_id uuid NOT NULL, name text NOT NULL, version text, PRIMARY KEY (tenant_id, name));
+-- the tenants whose module sync ran for a catalog (fingerprint); `complete`: no module failed
+CREATE TABLE IF NOT EXISTS tenant_sync (tenant_id uuid NOT NULL, catalog text NOT NULL, complete boolean NOT NULL, synced_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog));
 CREATE TABLE IF NOT EXISTS module_carrier (tenant_id uuid NOT NULL, module text NOT NULL, name text NOT NULL, account uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 CREATE TABLE IF NOT EXISTS schedule_run (tenant_id uuid NOT NULL, module text NOT NULL, op text NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, PRIMARY KEY (tenant_id, module, op, due));
 CREATE INDEX IF NOT EXISTS schedule_run_open ON schedule_run (due) WHERE done_at IS NULL;

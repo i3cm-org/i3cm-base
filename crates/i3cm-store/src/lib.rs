@@ -21,6 +21,7 @@ pub mod purge;
 pub mod schema;
 pub mod session;
 pub mod sql;
+pub mod sync_gate;
 pub mod tenant;
 pub mod uploads;
 pub mod write;
@@ -79,6 +80,8 @@ pub struct Store {
     clock: Arc<std::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
     /// The server's time zone from `I3CM_TIMEZONE`, checked when connecting.
     zone: Arc<std::sync::RwLock<Zone>>,
+    /// The tenant sync gate of this process (see [`sync_gate`]).
+    pub(crate) gate: Arc<sync_gate::SyncGate>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -157,6 +160,7 @@ impl Store {
         cfg.pool = Some(pc);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
+        let gate = Arc::new(sync_gate::SyncGate::new(&model));
         let mut store = Store {
             pool,
             model: Arc::new(model),
@@ -170,6 +174,7 @@ impl Store {
             workers_info: Default::default(),
             clock: Default::default(),
             zone: Arc::new(std::sync::RwLock::new(Zone::Offset(0))),
+            gate,
         };
         let zone = Zone::from_env().map_err(|m| {
             BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")

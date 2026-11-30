@@ -109,13 +109,22 @@ Checks that became stricter (a module that passed before may be refused on insta
   tenant undone (logged, retried at the next start). A module that derives a type from a room,
   group, membership or account type no longer loads (`type.structural_subtype`).
 - **0.11.1:** the module sync runs in the background after the server began serving, at most
-  `I3CM_MODULE_SYNC_PARALLEL` tenants at a time (default 4); after `I3CM_MODULE_SYNC_BUDGET`
-  seconds (default 900) no further tenant starts, the ones left are logged and synced at the next
-  start. A module sync that fails is logged per module, the other modules and tenants go on.
-  Until its lifecycle hooks have run for the installed version in a tenant, a module that has
-  such hooks answers `module.upgrade_pending` (409) there. `POST /v1/operator/modules/sync`
-  (operator secret; body `{"tenant": "<name>"}`, or none for all tenants) repeats the sync and
-  answers what it changed, noticed and could not do (`failed`).
+  `I3CM_MODULE_SYNC_PARALLEL` tenants at a time (default 4, at most half the connection pool),
+  without a time budget (`I3CM_MODULE_SYNC_BUDGET` is gone; a start that still sets it logs a
+  warning). A tenant whose sync has not run for the running catalog answers every request with
+  `503 tenant.syncing` and `Retry-After: 5`, except the read-only self-description
+  (`GET /v1/catalog`, `/v1/types`, `/v1/types/{t}`, `/v1/modules`, `/v1/me`) and sign-in; its
+  first such request syncs it ahead of the others. Clients and drones repeat after
+  `Retry-After`. Which tenant was synced for which catalog is stored in `tenant_sync`, so several
+  containers of a rolling deploy each find their own state and no tenant is closed again. The
+  scheduler skips tenants still syncing, and modules waiting for their lifecycle hooks, like a
+  run claimed elsewhere: no failure is counted and nothing rests.
+- **0.11.1:** a module sync that fails is logged per module; the tenant opens all the same and the
+  other modules and tenants go on. A module with lifecycle hooks whose hooks have not run for the
+  installed version in a tenant (they failed, or the server ran without module code) answers
+  `module.upgrade_pending` (409) there: its operations, its schedules, its hooks in orders of
+  others (so such orders are refused) and calls of other modules to it. The next start repeats
+  such an incomplete sync; `POST /v1/operator/modules/sync` repeats it at once (see below).
 - **0.11.1:** rolling deploys: `upgrade` hooks run only for a higher module version. A container
   that still runs an older version finds the newer version recorded, runs no hook, keeps the
   record and logs a warning; the module stays usable.
@@ -229,8 +238,12 @@ These commands bypass versioning; they record who removed what and when in `purg
   objects (`purge.room_in_use`), and the carrier accounts of modules (`purge.carrier_in_use`). With the operator surface:
   `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`.
 * `POST /v1/operator/modules/sync` (`{"tenant": "<name>"}` or no body for all tenants) repeats the
-  module sync of the running server, lifecycle hooks included, and answers per tenant what
-  changed, what it noticed and which modules failed.
+  module sync of the running server, lifecycle hooks included, for every named tenant whether
+  synced already or not, in the background, `I3CM_MODULE_SYNC_PARALLEL` tenants at a time. It
+  answers `202 {"job", "status": "running"}` at once (`404 tenant.not_found` for an unknown
+  name). `GET /v1/operator/modules/sync/{job}` answers the status (`running`, `done`, `failed`)
+  and, once done, per tenant what changed, what it noticed and which modules failed (`tenants`).
+  Jobs live in the server process that runs them (the last 100); ask the same container.
 * `i3cm-server gc-blobs` (or `POST /v1/operator/gc-blobs`) removes blobs no content version and no
   upload refers to; blobs younger than one hour stay (storing bytes that exist refreshes the
   age). It walks the file store first without holding anything, then removes, under a short

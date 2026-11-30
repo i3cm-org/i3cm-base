@@ -325,6 +325,15 @@ test("hooks on filters, contents and texts are accepted, malformed hooks refused
   assert.throws(() => buildCatalog(base(`[{ type: "m:A", on: "update", textType: "m:sum", op: "h" }]`)), (e) => e.id === "typecat.bad_hook");
 });
 
+test("lifecycle hooks need a semantic version of the module", () => {
+  const base = (version) => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[]${version} };\nexport const rooms: string[] = [];\nexport const profiles = [{ name: "w", rights: [] }];\nexport const carriers = [{ name: "system", profiles: ["w"] }];\nexport const operations = [{ name: "h" }];\nexport const hooks = [{ on: "upgrade", op: "h" }];\n`,
+    "modules/m/t.ts": `import { ns } from "../../lib";\n@ns("m") export class A { s?: string; }\n`,
+  });
+  assert.equal(buildCatalog(base(`, version: "1.2.0-rc.1"`)).modules.find((m) => m.name === "m").version, "1.2.0-rc.1");
+  assert.throws(() => buildCatalog(base("")), (e) => e.id === "typecat.lifecycle_version", "no version");
+});
+
 test("hooks on links (with end) and in phase commit; @uniqueIn(\"room\")", () => {
   const base = (hooks, attr = "@uniqueIn(\"room\") s?: string;") => tmpTypes({
     "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = [{ name: "h" }];\nexport const hooks = ${hooks};\n`,

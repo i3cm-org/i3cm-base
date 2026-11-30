@@ -20,7 +20,10 @@ impl Runtime {
     pub async fn tick(&self, worker: &str) -> Result<usize> {
         let store = self.store();
         for tenant in store.tenant_ids().await? {
-            store.reconcile_module_generators(tenant).await?;
+            // a tenant still syncing keeps its module schedules as they are until it is open
+            if store.tenant_synced(tenant).await? {
+                store.reconcile_module_generators(tenant).await?;
+            }
         }
         store.plan_generator_runs(chrono::Utc::now()).await?;
         let mut ran = 0;
@@ -35,6 +38,16 @@ impl Runtime {
     /// Execute one occurrence; true if it ran successfully here.
     async fn run_generator(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>, worker: &str) -> bool {
         let store = self.store();
+        // a tenant still syncing, or a module waiting for its lifecycle hooks: skipped like a run
+        // claimed elsewhere, without a failure counted and without resting; a later pass runs it
+        match held(store, g).await {
+            Ok(false) => {}
+            Ok(true) => return false,
+            Err(e) => {
+                tracing::warn!(error = %e.description, "generator sync check failed");
+                return false;
+            }
+        }
         // an identity that can no longer act: user generators rest silently, others with a notice
         match store.identity_active(g.tenant, g.identity).await {
             Ok(true) => {}
@@ -73,6 +86,9 @@ impl Runtime {
                 }
                 false
             }
+            // held between the check above and the run (a hook of a module waiting for its
+            // lifecycle hooks, say): skipped as above
+            Err(e) if e.error_id == "module.upgrade_pending" || e.error_id == "tenant.syncing" => false,
             Err(e) => {
                 tracing::warn!(generator = %g.id, error = %e.description, "generator run failed");
                 // a few attempts; if the database stays away, the run is retried on a later pass
@@ -153,6 +169,18 @@ impl Runtime {
             }
             (None, None) => Err(BaseError::internal("generator without target")),
         }
+    }
+}
+
+/// Whether a generator's tenant or the module of its operation cannot run yet.
+async fn held(store: &i3cm_store::Store, g: &Generator) -> Result<bool> {
+    let module = match g.target.get("op").and_then(Value::as_str) {
+        Some(op) => Some(op.split_once(':').map(|(m, _)| m).unwrap_or(op).to_string()),
+        None => g.module.clone(),
+    };
+    match module {
+        Some(m) => store.module_held(g.tenant, &m).await,
+        None => Ok(!store.tenant_synced(g.tenant).await?),
     }
 }
 

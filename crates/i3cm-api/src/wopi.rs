@@ -309,13 +309,18 @@ fn wopi_error(e: BaseError) -> Response {
         (ErrorKind::NotFound, _) => StatusCode::NOT_FOUND,
         (ErrorKind::Conflict, _) => StatusCode::CONFLICT,
         (ErrorKind::Internal, _) => StatusCode::INTERNAL_SERVER_ERROR,
+        (ErrorKind::Unavailable, _) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     };
     let mut e = e;
     if e.hint.is_none() {
         e.hint = i3cm_core::hints::hint_for(&e.error_id).map(str::to_string);
     }
-    (status, Json(e)).into_response()
+    let mut r = (status, Json(e)).into_response();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        r.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from(i3cm_store::sync_gate::RETRY_AFTER_SECS));
+    }
+    r
 }
 
 /// Resolve the pass and check the proof. The access token never goes to a log.
@@ -323,6 +328,8 @@ async fn open(s: &Store, h: &HeaderMap, uri: &axum::http::Uri, id: Uuid, q: &Tok
     let token = q.access_token.clone().unwrap_or_default();
     let cfg = config().map_err(wopi_error)?;
     let (pass, ctx) = s.wopi_pass(&token, id).await.map_err(wopi_error)?;
+    // a tenant still syncing answers 503 with Retry-After, as the API does
+    s.tenant_gate(ctx.tenant).await.map_err(wopi_error)?;
     let pq = uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
     if let Err(why) = check_proof(&cfg, h, &token, &pq) {
         // the office may have rotated its keys: read the discovery again (throttled there)

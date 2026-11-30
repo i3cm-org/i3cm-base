@@ -617,8 +617,8 @@ impl Store {
         }
     }
 
-    /// Whether a module with lifecycle hooks still waits for them in a tenant: no version
-    /// recorded yet, or a recorded one below the installed one (a failed or not yet run upgrade).
+    /// Whether a module with lifecycle hooks still waits for them in a tenant: active there with no
+    /// version recorded yet, or a recorded one below the installed one (a failed or not yet run upgrade).
     /// A recorded version above the installed one (an older container of a rolling deploy) does
     /// not hold the module.
     pub async fn lifecycle_pending_on<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<bool> {
@@ -628,7 +628,12 @@ impl Store {
         }
         let had: Option<Option<String>> = c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.map(|r| r.get(0));
         Ok(match had {
-            None => true,
+            // nothing recorded: pending only for a module active in the tenant (a module not
+            // active waits for nothing; its activation runs the hooks)
+            None => {
+                self.model.is_default_module(module)
+                    || c.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.is_some()
+            }
             Some(v) if v == m.version => false,
             Some(v) => !matches!(version_order(v.as_deref(), m.version.as_deref()), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)),
         })
@@ -650,6 +655,9 @@ impl Store {
             .ok_or_else(|| BaseError::not_found("module.unknown_carrier", "the module has no such carrier in this tenant").with("module", module).with("carrier", carrier))
     }
 }
+
+/// End of the warning for lifecycle hooks that wait for a server with module code.
+const WAIT_FOR_CODE: &str = " hooks wait for a server with module code";
 
 /// Key of the advisory lock that serialises module syncs of several containers.
 const SYNC_LOCK: i64 = 0x6933_636d_7379_6e63;
@@ -915,7 +923,7 @@ impl Store {
                 };
                 let life = match life {
                     Some((on, _)) if self.has_lifecycle(&name, on) && self.order_runner().is_none() => {
-                        warnings.push(format!("{name}: {on} hooks wait for a server with module code"));
+                        warnings.push(format!("{name}: {on}{WAIT_FOR_CODE}"));
                         None
                     }
                     Some(l) => {
@@ -961,20 +969,25 @@ impl Store {
                 }
             }
         }
+        // the tenant opens for the running catalog; a failed module or one waiting for module
+        // code stays blocked and makes the record incomplete (repeated at the next start)
+        let complete = out.failed.is_empty() && !out.warnings.iter().any(|w| w.ends_with(WAIT_FOR_CODE));
+        self.record_sync(tenant, complete).await?;
         Ok(out)
     }
 
-    /// `sync_modules` for every tenant (server start). Several containers starting at once wait
-    /// for each other (advisory lock), so the second finds nothing left to do.
+    /// `sync_modules` for every tenant whose sync for the running catalog did not run completely
+    /// yet (server start). Several containers starting at once wait for each other (advisory
+    /// lock), so the second finds nothing left to do.
     pub async fn sync_modules_all(&self) -> Result<Vec<ModuleSync>> {
-        self.sync_modules_all_with(1, None).await
+        self.sync_modules_all_with(1, false).await
     }
 
-    /// `sync_modules_all` with at most `parallel` tenants at a time; after `budget` no further
-    /// tenant starts (those running finish), the ones left are reported with a warning and
-    /// synced at the next start or by the operator. Modules with lifecycle hooks answer
-    /// `module.upgrade_pending` in a tenant until its sync ran.
-    pub async fn sync_modules_all_with(&self, parallel: usize, budget: Option<std::time::Duration>) -> Result<Vec<ModuleSync>> {
+    /// `sync_modules_all` with at most `parallel` tenants at a time; `force`: every tenant, also
+    /// those already synced (operator). There is no time budget: a tenant not yet synced answers
+    /// `tenant.syncing` and is synced ahead of the others at its first request. A tenant whose
+    /// sync runs in this process already (such a priority sync) is left to it.
+    pub async fn sync_modules_all_with(&self, parallel: usize, force: bool) -> Result<Vec<ModuleSync>> {
         use futures_util::StreamExt;
         // the lock needs a connection of its own besides the ones the sync uses
         let lock = if self.pool.status().max_size >= 2 {
@@ -984,24 +997,29 @@ impl Store {
         } else {
             None
         };
-        let deadline = budget.map(|b| std::time::Instant::now() + b);
+        // each tenant's sync needs a connection or two besides the lock's
+        let parallel = parallel.clamp(1, (self.pool.status().max_size / 2).max(1));
         let res = async {
             let tenants = self.tenant_ids().await?;
             // one tenant's failure (a refusing lifecycle hook, say) does not hold up the others
-            let out: Vec<ModuleSync> = futures_util::stream::iter(tenants)
+            let out: Vec<Option<ModuleSync>> = futures_util::stream::iter(tenants)
                 .map(|t| async move {
-                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                        return ModuleSync { tenant: t, warnings: vec!["module sync left out: the start's time budget is used up; repeated at the next start or by `POST /v1/operator/modules/sync`".into()], ..Default::default() };
+                    if !force {
+                        match self.sync_complete(t).await {
+                            Ok(true) => return None,
+                            Ok(false) => {}
+                            Err(e) => return Some(ModuleSync { tenant: t, failed: vec![e], ..Default::default() }),
+                        }
                     }
-                    match self.sync_modules(t).await {
-                        Ok(s) => s,
-                        Err(e) => ModuleSync { tenant: t, failed: vec![e], ..Default::default() },
+                    match self.sync_tenant_once(t).await? {
+                        Ok(s) => Some(s),
+                        Err(e) => Some(ModuleSync { tenant: t, failed: vec![e], ..Default::default() }),
                     }
                 })
-                .buffer_unordered(parallel.max(1))
+                .buffer_unordered(parallel)
                 .collect()
                 .await;
-            Ok(out)
+            Ok(out.into_iter().flatten().collect())
         }
         .await;
         if let Some(c) = lock {

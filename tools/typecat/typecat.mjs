@@ -385,6 +385,10 @@ export function buildCatalog(typesDir, opts = {}) {
             "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier)",
             { module: mod.name, op: h.op });
       }
+      // lifecycle hooks run when the version changes: the kernel orders versions by semantic
+      // versioning, so a module with such hooks needs a version it can order
+      if (mod.hooks.some((h) => h.on === "activate" || h.on === "upgrade") && !(typeof mod.version === "string" && /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(mod.version)))
+        throw new CatError("typecat.lifecycle_version", "a module with activate or upgrade hooks needs module.version as MAJOR.MINOR.PATCH (semantic versioning)", { module: mod.name, version: mod.version ?? null });
       for (const sc of mod.schedules) {
         if (!opNames.has(sc.op)) throw new CatError("typecat.unknown_operation", "schedule names an operation the module does not declare", { module: mod.name, op: sc.op });
         if (!/^FREQ=/.test(sc.rrule)) throw new CatError("typecat.bad_rrule", "schedule needs an RRULE starting with FREQ=", { module: mod.name, op: sc.op });

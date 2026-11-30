@@ -334,7 +334,14 @@ fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
         // while the upgrade is pending, the module's operations answer 409
         let (code, v) = e.op("greet", json!({"name": "x"})).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
-        // the operator repeats the sync once the cause is gone: the module answers again
+        // the tenant itself is open: reads and orders without the module's hooks go through
+        let (code, v) = e.get("/v1/types/example:Template/objects").await;
+        assert_eq!(code, 200, "{v}");
+        // an order of another caller that would run the module's hooks is refused as well
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "hooked", "status": "open"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
+        // the scheduler leaves it alone, the operator repeats the sync once the cause is gone:
+        // the module answers again
         let refuse = by("refuse").await;
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": refuse[0]["id"]}]})).await;
         assert_eq!(code, 200, "{v}");
@@ -410,6 +417,31 @@ fn written_hides_what_the_carrier_wrote_for_the_caller() {
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["_written"]["linked"].as_array().map(Vec::len), Some(1), "{v}");
         assert_eq!(v["_written"]["hidden"], json!(0), "{v}");
+    });
+}
+
+/// `_written` judges at most 1000 links one by one; beyond that the lists are cut and the report
+/// says `truncated`.
+#[test]
+fn written_cuts_more_than_1000_links() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let admin = e.store.account_by_login(e.tenant, "admin").await.unwrap().to_string();
+        let mut ops = vec![json!({"op": "create", "ref": "g", "types": {"base:Group": {"name": "many"}}})];
+        for i in 0..501 {
+            let m = format!("m{i}");
+            ops.push(json!({"op": "create", "ref": m, "types": {"base:GroupMembership": {}}}));
+            ops.push(json!({"op": "link", "reference": "base:GroupMembership.group", "from": m, "to": "g"}));
+            ops.push(json!({"op": "link", "reference": "base:GroupMembership.member", "from": m, "to": admin}));
+        }
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": ops}})).await;
+        assert_eq!(code, 200, "{}", v.to_string().chars().take(400).collect::<String>());
+        let w = &v["_written"];
+        assert_eq!(w["truncated"], json!(true), "1002 links");
+        let named = w["linked"].as_array().map(Vec::len).unwrap_or(0);
+        assert!(named <= 1000, "{named}");
+        assert_eq!(named + w["hidden"].as_u64().unwrap_or(0) as usize, 1000, "only 1000 links judged");
     });
 }
 
@@ -4321,5 +4353,81 @@ fn an_activation_dry_run_keeps_nothing_and_the_module_list_names_versions() {
         // not installed as a package here: the version the module declares, not the kernel's;
         // loaded from a modules directory, not from the image's bundle
         assert_eq!((ex["version"].as_str(), ex["bundled"].as_bool()), (Some("1.0.0"), Some(false)), "{ex}");
+    });
+}
+
+/// A tenant whose module sync has not run for the running catalog (a new container after an
+/// upgrade) answers every tenant request with `tenant.syncing` (503, `Retry-After`) but its
+/// read-only self-description; the first request syncs it ahead of the others, then it answers.
+#[test]
+fn a_tenant_not_yet_synced_answers_503_and_is_synced_first() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let c = e.store.client().await.unwrap();
+        c.execute("DELETE FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
+        // a new container: same database and catalog, fresh process state
+        let (model, dir) = example();
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap().with_files(&e.data).unwrap();
+        let rt2 = i3cm_server::runtime(&store, dir).unwrap();
+        let (addr, _t) = serve_with(store.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let http = reqwest::Client::new();
+        let get = |path: &str| http.get(format!("http://{addr}{path}")).bearer_auth(&e.token).send();
+        let r = get("/v1/types/example:Note/objects").await.unwrap();
+        assert_eq!(r.status().as_u16(), 503);
+        assert_eq!(r.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error_id"], "tenant.syncing", "{v}");
+        // writes and module operations wait as well
+        let r = http.post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&e.token).json(&json!({"name": "x"})).send().await.unwrap();
+        assert!(matches!(r.status().as_u16(), 503 | 200), "{}", r.status());
+        // the self-description answers meanwhile
+        for path in ["/v1/catalog", "/v1/types", "/v1/modules", "/v1/me"] {
+            let r = get(path).await.unwrap();
+            assert_eq!(r.status().as_u16(), 200, "{path}");
+        }
+        // the priority sync opens the tenant
+        let mut open = false;
+        for _ in 0..300 {
+            if get("/v1/types/example:Note/objects").await.unwrap().status().as_u16() == 200 {
+                open = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(open, "the first request synced the tenant");
+        let complete: bool = c.query_one("SELECT complete FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
+        assert!(complete);
+        // the start sync finds nothing left to do for it
+        let all = store.sync_modules_all_with(4, false).await.unwrap();
+        assert!(!all.iter().any(|s| s.tenant == e.tenant), "{all:?}");
+    });
+}
+
+/// The scheduler skips a module waiting for its lifecycle hooks like a run claimed elsewhere: no
+/// failure counted, no resting; once the module is synced, the run happens.
+#[test]
+fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "held-run"}}})).await;
+        assert_eq!(code, 200, "{g}");
+        let gid = uuid::Uuid::parse_str(g["id"].as_str().unwrap()).unwrap();
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.unwrap();
+        // the module's upgrade did not run in this tenant
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        for _ in 0..4 {
+            e.rt.tick("one").await.unwrap();
+        }
+        let (code, g2) = e.get(&format!("/v1/generators/{gid}")).await;
+        assert_eq!(code, 200, "{g2}");
+        assert_eq!((g2["state"].as_str(), g2["failures"].as_i64().unwrap_or(0)), (Some("active"), 0), "{g2}");
+        assert!(!e.notes().await.iter().any(|n| n == "held-run"));
+        // synced: the run happens
+        c.execute("UPDATE module_version SET version='1.0.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        e.rt.tick("one").await.unwrap();
+        assert_eq!(e.notes().await.iter().filter(|n| *n == "held-run").count(), 1);
     });
 }

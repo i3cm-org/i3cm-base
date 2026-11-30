@@ -54,7 +54,7 @@ const { BaseVersionHistory } = await import("../components/version-history.js");
 function history(extra = {}) {
   const h = document.createElement("base-version-history");
   h.api = fakeApi({
-    "GET /v1/objects/o1/versions": { body: [{ version: 18, at: "2026-11-29T19:30:42Z", account: "acc" }, { version: 21, at: "2026-11-29T19:31:00Z", account: "acc" }] },
+    "GET /v1/objects/o1/versions?newest=true": { body: [{ version: 18, at: "2026-11-29T19:30:42Z", account: "acc" }, { version: 21, at: "2026-11-29T19:31:00Z", account: "acc" }] },
     "POST /v1/objects/batch": { body: { objects: [{ id: "acc", types: [{ displayName: "Admin" }] }], missing: [] } },
     "GET /v1/objects/o1?at=18": { body: v18 },
     "GET /v1/objects/o1?at=21": { body: v21 },
@@ -108,7 +108,7 @@ test("a newer current version than the list knows is shown on top; a stale answe
 });
 
 test("an error while loading is not shown as an empty history", async () => {
-  const h = history({ "GET /v1/objects/o1/versions": { status: 404, body: { error_id: "rights.denied", description: "not allowed or not found" } } });
+  const h = history({ "GET /v1/objects/o1/versions?newest=true": { status: 404, body: { error_id: "rights.denied", description: "not allowed or not found" } } });
   await settle(); await settle();
   assert.ok(h.textContent.includes("not allowed or not found"));
   assert.ok(!h.textContent.includes("No versions."));

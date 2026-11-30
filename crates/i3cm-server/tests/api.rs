@@ -411,8 +411,10 @@ async fn versions_list_every_change_and_hide_unreadable_ones() {
     assert_eq!(last.kinds, vec!["hidden".to_string()]);
     assert_eq!(last.account, None, "no account for a hidden change");
     assert_eq!(own.len(), all.len(), "the same versions, only less detail");
-    // vera reads every type of her object: she sees who created it
-    assert!(own[0].kinds.iter().any(|k| k == "created"), "{:?}", own[0]);
+    // vera reads her account, not her person data (that needs a right): who created the object
+    // is not hers to see
+    assert!(!own[0].kinds.iter().any(|k| k == "created"), "{:?}", own[0]);
+    assert_eq!(own[0].account, None, "{:?}", own[0]);
     // pages: oldest first after a version, or newest first; `next` until the end
     let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
     let (p1, next) = env.store.versions_page(&ctx, id, None, 1, false).await.unwrap();
@@ -422,6 +424,26 @@ async fn versions_list_every_change_and_hide_unreadable_ones() {
     assert_eq!((rest.len() + 1, end), (all.len(), None));
     let (newest, _) = env.store.versions_page(&ctx, id, None, 1, true).await.unwrap();
     assert_eq!(newest[0]["version"].as_i64(), Some(cur));
+}
+
+/// A caller who reads only a part of an object sees no account on its first version: who created
+/// it is a detail of the whole object, also when the creation shows through a readable part.
+#[tokio::test]
+async fn versions_hide_the_creator_from_a_partial_reader() {
+    let env = env().await;
+    // a leave request with a note: pia reads the note part, not the request
+    let mut o = Order::new();
+    o.create("r", None, json!({"t:LeaveRequest": {"days": 2}, "t:LeaveNote": {"mark": "x"}}));
+    let id = env.admin.order(&o).await.unwrap().created["r"];
+    let (pia, pc) = env.person("pia", &[]).await;
+    env.admin.assign("t:read-notes", pia).await.unwrap();
+    let all = env.admin.versions(id).await.unwrap();
+    assert_eq!(all[0].account, Some(env.init.admin_account));
+    let part = pc.versions(id).await.unwrap();
+    assert_eq!(part[0].version, all[0].version);
+    assert!(part[0].kinds.iter().any(|k| k == "attributes"), "the note part shows: {:?}", part[0]);
+    assert!(!part[0].kinds.iter().any(|k| k == "created"), "{:?}", part[0]);
+    assert_eq!(part[0].account, None, "no account for a partial reader");
 }
 
 #[tokio::test]

@@ -44,6 +44,7 @@ impl IntoResponse for ApiError {
             ErrorKind::Conflict => StatusCode::CONFLICT,
             ErrorKind::Unprocessable => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         };
         let mut e = self.0;
         // every error names the next step: the kernel's table fills what the code left open
@@ -53,7 +54,12 @@ impl IntoResponse for ApiError {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %e, "internal error");
         }
-        (status, Json(e)).into_response()
+        let retry = (status == StatusCode::SERVICE_UNAVAILABLE).then(|| e.params.get("retryAfter").and_then(Value::as_u64).unwrap_or(i3cm_store::sync_gate::RETRY_AFTER_SECS));
+        let mut r = (status, Json(e)).into_response();
+        if let Some(secs) = retry {
+            r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
+        }
+        r
     }
 }
 
@@ -65,7 +71,17 @@ struct Req {
     auth: Auth,
 }
 
+/// Authenticate a tenant request: a tenant whose module sync for the running catalog has not
+/// run yet answers `tenant.syncing` (503, `Retry-After`) and is synced ahead of the others.
 async fn auth(s: &Store, h: &HeaderMap) -> R<Req> {
+    let r = auth_describe(s, h).await?;
+    s.tenant_gate(r.ctx.tenant).await?;
+    Ok(r)
+}
+
+/// Authenticate a read-only self-description (`/v1/catalog`, `/v1/types`, `/v1/modules`,
+/// `/v1/me`): answered while the tenant is still syncing.
+async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
     // a bearer token (machines, agents) or the device cookie (people)
     let token = match h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) {
         Some(t) => t.trim().to_string(),
@@ -492,7 +508,7 @@ mod ui_file_tests {
 }
 
 async fn catalog(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
-    auth(&s, &h).await?;
+    auth_describe(&s, &h).await?;
     Ok(Json(serde_json::to_value(&s.model.catalog).unwrap_or_default()))
 }
 
@@ -612,7 +628,7 @@ async fn mod_order(State(m): State<Mods>, h: HeaderMap, Json(mut o): Json<Order>
 }
 
 async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
-    let r = auth(&m.store, &h).await?;
+    let r = auth_describe(&m.store, &h).await?;
     // the hint tells about keys and packages: for tenant administrators only
     let admin = r.ctx.subject.guardian;
     // modules whose code changed after the start check: types loaded, code refused
@@ -1353,7 +1369,7 @@ async fn release_lock(State(s): State<Store>, h: HeaderMap, Path(id): Path<Strin
 }
 
 async fn me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
-    let r = auth(&s, &h).await?;
+    let r = auth_describe(&s, &h).await?;
     let mut v = serde_json::to_value(s.get_object(&r.ctx, r.ctx.me(), None, &r.lang).await?).unwrap_or_default();
     let name = s.tenant_name(r.ctx.tenant).await?;
     if let Some(o) = v.as_object_mut() {
@@ -1409,7 +1425,7 @@ async fn room_path(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -
 /// The types of the modules active in the tenant, in short: what a newcomer needs to write a first
 /// object (required attributes, value kinds). `GET /v1/types/{t}` gives one type in full.
 async fn types(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
-    let r = auth(&s, &h).await?;
+    let r = auth_describe(&s, &h).await?;
     let out: Vec<Value> = s
         .model
         .catalog
@@ -1432,7 +1448,7 @@ fn attr_kind(vt: &i3cm_core::catalog::ValueType) -> String {
 /// One type of an active module in full (attributes with their value types, requires, content,
 /// texts) and the references that end at it.
 async fn type_info(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>) -> R<Json<Value>> {
-    let r = auth(&s, &h).await?;
+    let r = auth_describe(&s, &h).await?;
     let cat = &s.model.catalog;
     let Some(def) = cat.types.iter().find(|d| d.name == t && !r.ctx.inactive.contains(&d.ns)) else {
         return Err(BaseError::not_found("type.unknown", "no such type in an active module").with("type", t).hint("GET /v1/types lists the types of the active modules").into());

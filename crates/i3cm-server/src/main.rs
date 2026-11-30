@@ -358,12 +358,14 @@ async fn main() -> Result<()> {
             let (addr, task) = serve_full(store, rt, op, listen).await?;
             tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), revision = i3cm_api::REVISION, operator, "ready");
             // bring tenants to the installed module versions (new profiles, rights, carriers;
-            // lifecycle hooks of module code) in the background, after serving began: a module
-            // with lifecycle hooks answers `module.upgrade_pending` in a tenant until it is synced
+            // lifecycle hooks of module code) in the background, after serving began: a tenant not
+            // yet synced answers `tenant.syncing` (503) and is synced ahead at its first request
             let parallel = std::env::var("I3CM_MODULE_SYNC_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
-            let budget = std::env::var("I3CM_MODULE_SYNC_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(900u64);
+            if std::env::var_os("I3CM_MODULE_SYNC_BUDGET").is_some() {
+                tracing::warn!("I3CM_MODULE_SYNC_BUDGET is no longer used: the start sync runs to its end, tenants not yet synced answer 503 and are synced first when asked");
+            }
             tokio::spawn(async move {
-                match sync_store.sync_modules_all_with(parallel, Some(std::time::Duration::from_secs(budget))).await {
+                match sync_store.sync_modules_all_with(parallel, false).await {
                     Ok(all) => log_syncs(&all),
                     // a failed sync must not keep the instance down; the next start tries again
                     Err(e) => tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed"),
@@ -540,7 +542,7 @@ fn log_syncs(all: &[i3cm_store::tenant::ModuleSync]) {
             tracing::warn!(tenant = %s.tenant, "module sync: {w}");
         }
         for e in &s.failed {
-            tracing::error!(tenant = %s.tenant, error = %e.error_id, params = %serde_json::Value::Object(e.params.clone()), "module sync failed, repeated at the next start or by `POST /v1/operator/modules/sync`");
+            tracing::error!(tenant = %s.tenant, error = %e.error_id, params = %serde_json::Value::Object(e.params.clone()), "module sync failed; the module stays blocked (module.upgrade_pending), repeated at the next start or by `POST /v1/operator/modules/sync`");
         }
     }
 }

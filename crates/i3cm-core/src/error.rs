@@ -28,6 +28,8 @@ pub enum ErrorKind {
     /// Well-formed but not acceptable to the domain rules of a module (422).
     Unprocessable,
     Internal,
+    /// Not answerable yet, repeat later (503 with `Retry-After`): a tenant still syncing.
+    Unavailable,
 }
 
 impl BaseError {

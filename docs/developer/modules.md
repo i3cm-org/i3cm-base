@@ -262,7 +262,9 @@ export const filters: Record<string, FilterDef> = {
   refuses the activation (or leaves the module's sync of that tenant undone, retried at the next
   start or by the operator; the other modules are synced). Until the hooks have run for the
   installed version, the module's operations and schedules in that tenant answer
-  `module.upgrade_pending` (409). The hooks write with the carrier's rights: conditional rights
+  `module.upgrade_pending` (409), and so do orders of others that would run its hooks and calls
+  of other modules to it; the tenant itself stays open. A module with lifecycle hooks needs
+  `module.version` as `MAJOR.MINOR.PATCH` (typecat: `typecat.lifecycle_version`). The hooks write with the carrier's rights: conditional rights
   are checked on the end state against the carrier, and each run is in the audit trail (action
   `lifecycle`, the carrier as identity). `upgrade` runs only for a higher version (semantic
   versioning; a version that is not one counts as higher when it differs): a recorded version

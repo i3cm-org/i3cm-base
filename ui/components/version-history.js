@@ -39,7 +39,8 @@ export class BaseVersionHistory extends HTMLElement {
     this.#error = null; this.render();
     try {
       const [list, cur] = await Promise.all([
-        this.api(`/v1/objects/${encodeURIComponent(id)}/versions`).then((r) => r.json()),
+        // the server pages the list: the newest page (up to 1000 versions) is the one shown
+        this.api(`/v1/objects/${encodeURIComponent(id)}/versions?newest=true`).then((r) => r.json()),
         this.api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()),
       ]);
       const vs = versionList(list);

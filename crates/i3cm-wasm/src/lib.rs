@@ -228,6 +228,7 @@ fn err(e: BaseError) -> String {
         i3cm_core::ErrorKind::Conflict => 409,
         i3cm_core::ErrorKind::Unprocessable => 422,
         i3cm_core::ErrorKind::Internal => 500,
+        i3cm_core::ErrorKind::Unavailable => 503,
     };
     let mut v = serde_json::to_value(&e).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {
@@ -345,25 +346,10 @@ impl Runtime {
     /// Run an operation inside an already open session; also returns what the order wrote.
     async fn run_in_reporting(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Value, Option<i3cm_store::order::Written>)> {
         // a module whose lifecycle hooks have not run for the installed version (a failed
-        // upgrade, a sync still running after the start) answers nothing until they have
-        let key = (ctx.tenant, module.to_string());
-        let known = self.inner.synced.lock().unwrap_or_else(|e| e.into_inner()).contains(&key);
-        if !known {
-            match self.store.lifecycle_pending_on(session.client(), ctx.tenant, module).await {
-                Ok(false) => {
-                    self.inner.synced.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
-                }
-                Ok(true) => {
-                    session.abort().await;
-                    return Err(BaseError::conflict("module.upgrade_pending", "the module's lifecycle hooks have not run for its installed version in this tenant")
-                        .with("module", module)
-                        .with("op", op));
-                }
-                Err(e) => {
-                    session.abort().await;
-                    return Err(e);
-                }
-            }
+        // upgrade) answers nothing until they have
+        if let Err(e) = module_gate(&self.inner, &self.store, session.client(), ctx.tenant, module).await {
+            session.abort().await;
+            return Err(e.with("op", op));
         }
         let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params).await?;
         let mut c = ctx.clone();
@@ -391,6 +377,49 @@ impl Runtime {
 
 /// Run an operation inside an open session and hand the session back, still open (the caller
 /// commits or aborts it); on an error the session is aborted.
+/// `module.upgrade_pending` for a module whose lifecycle hooks did not run for its installed
+/// version in the tenant (failed, or waiting for module code): its operations, its hooks in
+/// orders of others and calls to it are refused alike. Once seen synced, a module stays so for
+/// the process (its version cannot change without a restart).
+async fn module_gate<C: tokio_postgres::GenericClient>(inner: &Inner, store: &Store, c: &C, tenant: Uuid, module: &str) -> IResult<()> {
+    let key = (tenant, module.to_string());
+    if inner.synced.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        return Ok(());
+    }
+    if store.lifecycle_pending_on(c, tenant, module).await? {
+        return Err(BaseError::conflict("module.upgrade_pending", "the module's lifecycle hooks have not run for its installed version in this tenant").with("module", module));
+    }
+    inner.synced.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    Ok(())
+}
+
+/// `module_gate` inside an open order. The committed state decides first (and is remembered);
+/// a module that is pending there may have been brought up to date by this very order (its own
+/// lifecycle hooks writing objects its hooks see): the order's connection decides then, and
+/// that answer is not remembered (the order may still be aborted).
+async fn module_gate_in(inner: &Inner, shared: &Shared, tenant: Uuid, module: &str) -> IResult<()> {
+    if inner.synced.lock().unwrap_or_else(|e| e.into_inner()).contains(&(tenant, module.to_string())) {
+        return Ok(());
+    }
+    let committed = {
+        let c = shared.store.client().await?;
+        module_gate(inner, &shared.store, &**c, tenant, module).await
+    };
+    match committed {
+        Ok(()) => Ok(()),
+        Err(e) if e.error_id == "module.upgrade_pending" => {
+            let g = shared.session.lock().await;
+            let Some(sess) = g.as_ref() else { return Err(e) };
+            if shared.store.lifecycle_pending_on(sess.client(), tenant, module).await? {
+                Err(e)
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Session, Value)> {
     let order = shared_with(inner, store, session);
     let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string()).await;
@@ -980,6 +1009,8 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
     if depth + 1 >= MAX_DEPTH {
         return Err(BaseError::invalid("module.depth", "call depth limit").with("hook", format!("{module}:{op}")));
     }
+    // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
+    module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
     match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string())).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
@@ -1169,6 +1200,9 @@ impl HostState {
         }
         if c.depth + 1 >= MAX_DEPTH {
             return Ok(Err(err(BaseError::invalid("module.depth", "call depth limit"))));
+        }
+        if let Err(e) = module_gate_in(&self.rt, &self.order, c.ctx.tenant, module).await {
+            return Ok(Err(err(e.with("op", op.clone()))));
         }
         let (ctx, depth, writable, reason) = (c.ctx.clone(), c.depth + 1, c.writable, c.read_only);
         // a trap in the callee aborts the whole order (no savepoints); an error it returns does

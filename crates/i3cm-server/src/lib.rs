@@ -227,7 +227,8 @@ pub fn operator_router(op: Operator) -> axum::Router {
 /// `POST /v1/operator/purge/object` (`{"tenant", "id"}`): remove an object with its history and
 /// parts for good; recorded without content. `POST /v1/operator/gc-blobs`: remove unreferenced
 /// blobs. `POST /v1/operator/modules/sync` (`{"tenant"}` or no body for all tenants): repeat
-/// the module sync, lifecycle hooks included.
+/// the module sync, lifecycle hooks included, in the background (`202` with a job id);
+/// `GET /v1/operator/modules/sync/{job}` tells its status and, once done, the result.
 pub fn purge_router(token: String, store: Store) -> axum::Router {
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
@@ -238,7 +239,11 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
     struct St {
         token: String,
         store: Store,
+        /// Sync jobs of this process: id → status (`running`, `done`, `failed`) and result.
+        jobs: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Value>>>,
     }
+    /// Jobs kept for their status; the oldest finished ones go first.
+    const JOBS_KEPT: usize = 100;
     fn ok(st: &St, h: &HeaderMap) -> bool {
         h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| {
             t.len() == st.token.len() && t.bytes().zip(st.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
@@ -252,6 +257,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
             i3cm_core::ErrorKind::NotFound => StatusCode::NOT_FOUND,
             i3cm_core::ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             i3cm_core::ErrorKind::Conflict => StatusCode::CONFLICT,
+            i3cm_core::ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_REQUEST,
         };
         (code, Json(serde_json::to_value(&e).unwrap_or_default()))
@@ -282,13 +288,47 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                     return denied();
                 }
                 let tenant = b.as_ref().and_then(|b| b["tenant"].as_str().map(str::to_string));
-                let res = match tenant {
-                    Some(t) => st.store.sync_modules_named(&t).await.map(|s| vec![s]),
-                    None => st.store.sync_modules_all().await,
-                };
-                match res {
-                    Ok(v) => (StatusCode::OK, Json(json!({ "tenants": v }))),
-                    Err(e) => fail(e),
+                // a named tenant must exist: refused at once, not in the job
+                if let Some(t) = &tenant {
+                    if let Err(e) = st.store.tenant_by_name(t).await {
+                        return fail(e);
+                    }
+                }
+                // ids sort by time: the oldest finished jobs are dropped first
+                let job = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%.6f"), uuid::Uuid::new_v4().simple());
+                {
+                    let mut jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    while jobs.len() >= JOBS_KEPT {
+                        let Some(old) = jobs.iter().find(|(_, v)| v["status"] != "running").map(|(k, _)| k.clone()) else { break };
+                        jobs.remove(&old);
+                    }
+                    jobs.insert(job.clone(), json!({"job": job, "status": "running", "tenant": tenant}));
+                }
+                let (store, jobs, id) = (st.store.clone(), st.jobs.clone(), job.clone());
+                let parallel = std::env::var("I3CM_MODULE_SYNC_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
+                tokio::spawn(async move {
+                    let res = match &tenant {
+                        Some(t) => store.sync_modules_named(t).await.map(|s| vec![s]),
+                        None => store.sync_modules_all_with(parallel, true).await,
+                    };
+                    let v = match res {
+                        Ok(v) => json!({"job": id, "status": "done", "tenant": tenant, "tenants": v}),
+                        Err(e) => json!({"job": id, "status": "failed", "tenant": tenant, "error": e}),
+                    };
+                    jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, v);
+                });
+                (StatusCode::ACCEPTED, Json(json!({"job": job, "status": "running"})))
+            }),
+        )
+        .route(
+            "/v1/operator/modules/sync/{job}",
+            axum::routing::get(|State(st): State<St>, h: HeaderMap, axum::extract::Path(job): axum::extract::Path<String>| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                match st.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(&job) {
+                    Some(v) => (StatusCode::OK, Json(v.clone())),
+                    None => fail(i3cm_core::BaseError::not_found("operator.unknown_job", "no such sync job in this server process").with("job", job)),
                 }
             }),
         )
@@ -304,7 +344,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                 }
             }),
         )
-        .with_state(St { token, store })
+        .with_state(St { token, store, jobs: Default::default() })
 }
 
 /// Serve the API with optional module code and optional operator surface.
