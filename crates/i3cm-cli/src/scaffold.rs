@@ -429,13 +429,25 @@ pub fn component_tag(module: &str) -> String {
     format!("{module}-summary")
 }
 
+/// Text for an HTML attribute value in double quotes.
+fn html_attr(s: &str) -> String {
+    s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&#39;")
+}
+
+/// A CSS class for a type: `lend:Loan` becomes `lend-loan`; anything but letters, digits, `_` and `-`
+/// becomes `-`.
+fn type_class(t: &str) -> String {
+    t.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect()
+}
+
 pub fn ui(module: &str, aspects: &[(String, Vec<String>)], code: bool) -> Files {
     let tag = component_tag(module);
     let mut html = String::new();
     let mut first = true;
     for (aspect, types) in aspects {
         for t in types {
-            let class = t.replace(':', "-").to_lowercase();
+            let class = type_class(t);
+            let (aspect, t) = (html_attr(aspect), html_attr(t));
             let component = if code && first { format!("    <{tag}></{tag}>\n") } else { String::new() };
             first = false;
             html.push_str(&format!(
@@ -518,6 +530,39 @@ pub fn judge(input: &[u8]) -> (&'static str, u64) {{
     if input.is_empty() {{ ("empty", 0) }} else {{ ("ok", input.len() as u64) }}
 }}
 
+/// Most bytes of one input the worker reads; a larger input is refused.
+pub const MAX_INPUT: u64 = 64 << 20;
+/// Most calls to read one input.
+pub const MAX_READS: u32 = 4096;
+/// Bytes asked for per call (the host gives at most 4 MiB per call).
+pub const PIECE: u32 = 1 << 20;
+
+/// Why reading an input stopped.
+#[derive(Debug, PartialEq)]
+pub enum ReadError<E> {{
+    Host(E),
+    TooLarge,
+    TooManyReads,
+}}
+
+/// The whole input, read piece by piece with `read(offset, length)` until an empty piece. Stops at
+/// [`MAX_INPUT`] bytes or [`MAX_READS`] calls, so a host that ignores the offset cannot keep the
+/// worker reading or growing.
+pub fn read_all<E>(mut read: impl FnMut(u64, u32) -> Result<Vec<u8>, E>) -> Result<Vec<u8>, ReadError<E>> {{
+    let mut out = Vec::new();
+    for _ in 0..MAX_READS {{
+        let piece = read(out.len() as u64, PIECE).map_err(ReadError::Host)?;
+        if piece.is_empty() {{
+            return Ok(out);
+        }}
+        if (out.len() + piece.len()) as u64 > MAX_INPUT {{
+            return Err(ReadError::TooLarge);
+        }}
+        out.extend_from_slice(&piece);
+    }}
+    Err(ReadError::TooManyReads)
+}}
+
 #[cfg(target_arch = "wasm32")]
 mod component {{
     wit_bindgen::generate!({{ path: "wit", world: "worker" }});
@@ -531,16 +576,13 @@ mod component {{
         Error {{ error_id: id.into(), description: description.into(), hint: Some(hint.into()) }}
     }}
 
-    /// The whole input, read in pieces of 1 MiB (the host gives at most 4 MiB per call).
-    fn read_all(name: &str) -> Result<Vec<u8>, Error> {{
-        let mut out = vec![];
-        loop {{
-            let b = host::read_input(name, out.len() as u64, 1 << 20)?;
-            if b.is_empty() {{
-                return Ok(out);
-            }}
-            out.extend_from_slice(&b);
-        }}
+    /// The whole input `name` (see [`super::read_all`] for the limits).
+    fn read_input(name: &str) -> Result<Vec<u8>, Error> {{
+        super::read_all(|offset, len| host::read_input(name, offset, len)).map_err(|e| match e {{
+            super::ReadError::Host(e) => e,
+            super::ReadError::TooLarge => err("worker.input_too_large", "the input is larger than the worker reads", "raise MAX_INPUT in src/lib.rs if larger inputs are expected"),
+            super::ReadError::TooManyReads => err("worker.input_unreadable", "the input did not end within the most reads", "the host answered without reaching the end of the input"),
+        }})
     }}
 
     impl Guest for Worker {{
@@ -548,7 +590,7 @@ mod component {{
             if !inputs.iter().any(|i| i.name == "content") {{
                 return Err(err("worker.bad_input", "the input `content` is missing", "hand the object's content as input `content`"));
             }}
-            let (grade, size) = super::judge(&read_all("content")?);
+            let (grade, size) = super::judge(&read_input("content")?);
             host::log(&format!("{name}: {{size}} bytes"));
             Ok(Output {{
                 verdict: if grade == "ok" {{ Verdict::Ok }} else {{ Verdict::Empty }},
@@ -570,6 +612,21 @@ mod tests {{
     fn judges_empty_and_filled_inputs() {{
         assert_eq!(super::judge(b""), ("empty", 0));
         assert_eq!(super::judge(b"abc"), ("ok", 3));
+    }}
+
+    #[test]
+    fn reads_an_input_in_pieces() {{
+        let data = vec![7u8; 3 * super::PIECE as usize + 5];
+        let got = super::read_all::<()>(|o, n| Ok(data.iter().skip(o as usize).take(n as usize).copied().collect()));
+        assert_eq!(got.unwrap().len(), data.len());
+    }}
+
+    #[test]
+    fn a_host_that_ignores_the_offset_cannot_keep_it_reading() {{
+        // whole pieces: the size limit ends it
+        assert_eq!(super::read_all::<()>(|_, n| Ok(vec![1; n as usize])), Err(super::ReadError::TooLarge));
+        // one byte at a time: the limit of reads ends it
+        assert_eq!(super::read_all::<()>(|_, _| Ok(vec![1])), Err(super::ReadError::TooManyReads));
     }}
 }}
 "#
@@ -891,6 +948,24 @@ export const schedules = [ { op: "b", rrule: "FREQ=DAILY\nINJECTED" } ];
         assert!(a("ops --lang rust --code").unwrap_err().contains("unknown option"));
         assert!(a("ui name").unwrap_err().contains("unknown option"));
         assert!(a("").is_err() && a("other").is_err());
+    }
+
+    #[test]
+    fn ui_scaffold_escapes_names_in_html() {
+        let html = &ui("lend", &[("x\"><script>a</script>".into(), vec!["lend:Lo\"an<b>".into()])], false)[0].1;
+        assert!(!html.contains("<script>") && !html.contains("<b>"), "{html}");
+        assert!(html.contains("data-aspect=\"x&quot;&gt;&lt;script&gt;a&lt;/script&gt;\""), "{html}");
+        assert!(html.contains("data-type=\"lend:Lo&quot;an&lt;b&gt;\""), "{html}");
+        assert!(html.contains("<div class=\"lend-lo-an-b-\">"), "{html}");
+    }
+
+    #[test]
+    fn worker_reads_its_input_within_limits() {
+        let src = &worker_rust("count")[2].1;
+        for needle in ["pub const MAX_INPUT", "pub const MAX_READS", "pub fn read_all", "ReadError::TooLarge", "ReadError::TooManyReads",
+                       "fn a_host_that_ignores_the_offset_cannot_keep_it_reading"] {
+            assert!(src.contains(needle), "{needle}");
+        }
     }
 
     #[test]

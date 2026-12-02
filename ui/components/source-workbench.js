@@ -2,7 +2,7 @@ import { el } from "../lib/dom.js";
 import { packages } from "../lib/catalog.js";
 import { fromCheckApi, modeOf, positionOf } from "../lib/issues.js";
 import { languageOf } from "../lib/highlight.js";
-import { locate, contentOp } from "../lib/sources.js";
+import { locate, contentOp, moduleNameOk, moduleTs } from "../lib/sources.js";
 import { referenceSnippet } from "../lib/diagram.js";
 import "./code-editor.js";
 import "./diagram.js";
@@ -299,6 +299,10 @@ export class BaseSourceWorkbench extends HTMLElement {
   async newModule() {
     const name = prompt("Name of the module (as in module.ts):");
     if (!name) return;
+    if (!moduleNameOk(name)) {
+      this.state.textContent = `${name}: a module name starts with a letter, then letters, digits, _ and -, at most 64 characters`;
+      return;
+    }
     try {
       const rooms = await this.json("/v1/rooms");
       const room = rooms[this.a("room") || "root"];
@@ -306,7 +310,7 @@ export class BaseSourceWorkbench extends HTMLElement {
       this.select.append(el("option", { value: r.created.m }, name));
       this.select.value = r.created.m;
       await this.open(r.created.m);
-      await this.createFile("module.ts", `import type { ProfileDef } from "@i3cm/lib";\n\nexport const module = { name: "${name}", requires: ["base"] };\nexport const rooms: string[] = ["${name}"];\nexport const profiles: ProfileDef[] = [];\n`);
+      await this.createFile("module.ts", moduleTs(name));
     } catch (e) { this.state.textContent = e.message; }
   }
 

@@ -101,3 +101,12 @@ test("content operation with UTF-8 text", () => {
   const big = "ä".repeat(100000);
   assert.equal(Buffer.from(base64Text(big), "base64").toString("utf8"), big);
 });
+
+test("a new module's name is checked and quoted safely", async () => {
+  const { moduleNameOk, moduleTs } = await import("../lib/sources.js");
+  for (const ok of ["lend", "my_club", "a-b", "Tasks2"]) assert.ok(moduleNameOk(ok), ok);
+  for (const bad of ["", "1x", "a b", 'x"; alert(1); "', "../x", "a".repeat(65)]) assert.ok(!moduleNameOk(bad), bad);
+  const ts = moduleTs("lend");
+  assert.match(ts, /export const module = \{ name: "lend", requires: \["base"\] \};/);
+  assert.match(ts, /export const rooms: string\[\] = \["lend"\];/);
+});

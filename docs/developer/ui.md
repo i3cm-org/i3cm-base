@@ -632,7 +632,9 @@ offered when its module has at least one aspect in the tenant (inactive modules 
   filter and operation, a schedule as operation and rule, and each entry opens at its own
   declaration, also when several run the same operation. Modules and the files of a module are
   read in pages of 500, each object once by its id; a page without a new id ends the list, and
-  after 500 pages reading stops with an error.
+  after 500 pages reading stops with an error. "New module" takes a name by the rule of
+  `i3cm scaffold` (a letter, then letters, digits, `_` or `-`, at most 64 characters), refuses
+  any other, and writes the first `module.ts` with the name as a string literal.
 
 The logic without DOM (catalog index, diagram model, layout, highlighting, issue conversion,
 finding declarations) lives in `ui/lib/` and has unit tests: `node --test ui/test/*.test.mjs` (Node's test runner,

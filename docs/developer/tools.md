@@ -202,16 +202,23 @@ scaffold keeps one example operation `hello`. The crate is named `i3cm-<module>`
 in `ops/` holds the build commands.
 
 `ui` reads the aspects in `i3cm/aspects/` and writes one `<template data-aspect data-type>` per
-node type. With `--code` it also writes `i3cm/ui/<module>.ts`, the entry of the module's browser
-code (see ui.md), with one component `<module>-summary` on `I3cmElement` that shows the display
-name of the object; the first template uses it.
+node type. Aspect and type names are escaped in the attributes; the class of the element inside
+comes from the type name in lower case, with every character other than letters, digits, `_` and
+`-` replaced by `-` (`lend:Loan` becomes `lend-loan`). With `--code` it also writes
+`i3cm/ui/<module>.ts`, the entry of the module's browser code (see ui.md), with one component
+`<module>-summary` on `I3cmElement` that shows the display name of the object; the first template
+uses it.
 
 `worker` writes `workers/NAME/` with `Cargo.toml`, `worker.json`, `src/lib.rs`, `wit/worker.wit`,
 `README.md` and `.gitignore`. The name has lower case letters, digits and `-`, starts with a
 letter and has at most 64 characters. The worker declares one input `content` and no tools; its
-`run` reads the input in pieces and answers the size as the metric `bytes`. The rule itself is a
-plain function with a unit test (`cargo test`). The README holds the build and pack commands;
-workers.md describes the interface.
+`run` reads the input in pieces and answers the size as the metric `bytes`. The generated
+`read_all` asks for `PIECE` bytes (1 MiB) per call until an empty piece and stops at `MAX_INPUT`
+(64 MiB) or after `MAX_READS` (4096) calls, so a host that does not reach the end of the input
+cannot keep the worker reading: a larger input is answered with `worker.input_too_large`, an
+input that does not end within the calls with `worker.input_unreadable`. The limits are constants
+in `src/lib.rs`. The rule itself and `read_all` are plain functions with unit tests
+(`cargo test`). The README holds the build and pack commands; workers.md describes the interface.
 
 ## API
 
@@ -240,3 +247,6 @@ the content sent is what the file holds when one of them closes it.
 A directory cannot be a hard link in Linux: directories of the same object
 in different places have different inodes; their files share them. Loops in a view (an object
 below itself, possible in `_type`) are reported by `find` and skipped by `grep -r` and `ls -R`.
+
+A worker from `i3cm scaffold worker` reads one input up to `MAX_INPUT` (64 MiB) in at most
+`MAX_READS` (4096) calls; both are constants of the generated crate and can be changed there.

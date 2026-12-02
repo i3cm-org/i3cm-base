@@ -124,3 +124,17 @@ export function base64Text(text) {
 export function contentOp(id, path, text) {
   return { op: "content", id, mediaType: "text/plain", filename: baseName(path), base64: base64Text(text) };
 }
+
+/**
+ * Whether `name` can name a new module: a letter, then letters, digits, `_` or `-`, at most 64
+ * characters (the rule of `i3cm scaffold`).
+ */
+export function moduleNameOk(name) {
+  return /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name);
+}
+
+/** The first `module.ts` of a new module; the name is written as a JSON string literal. */
+export function moduleTs(name) {
+  const q = JSON.stringify(name);
+  return `import type { ProfileDef } from "@i3cm/lib";\n\nexport const module = { name: ${q}, requires: ["base"] };\nexport const rooms: string[] = [${q}];\nexport const profiles: ProfileDef[] = [];\n`;
+}
