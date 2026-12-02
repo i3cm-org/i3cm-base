@@ -5465,6 +5465,44 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     age(&unused, 2 * 3600);
     drop(load(&with_key(&trusted)));
     assert!(!files(&cache).contains(&unused), "unused for an hour: removed: {:?}", files(&cache));
+    let engine = cwasm()[0].split_once('-').unwrap().1.to_string();
+    let md_sha = serde_json::from_slice::<Value>(&std::fs::read(mods.join("workers/mdplain/installed.json")).unwrap()).unwrap()["sha256"].as_str().unwrap().to_string();
+    let md_file = format!("{md_sha}-{engine}");
+    // a hit marks the file as used: a file another live process loaded survives this process's
+    // prune although this process does not use it (here: mdplain set aside for the second load)
+    age(&md_file, 2 * 3600);
+    assert_eq!(load(&with_key(&trusted)).compiled(), 0, "hit");
+    let fresh = std::fs::metadata(cache.join(&md_file)).unwrap().modified().unwrap().elapsed().unwrap();
+    assert!(fresh < std::time::Duration::from_secs(600), "the hit refreshed the file: {fresh:?}");
+    let aside = mods.join("mdplain-aside");
+    std::fs::rename(mods.join("workers/mdplain"), &aside).unwrap();
+    drop(load(&with_key(&trusted)));
+    assert!(files(&cache).contains(&md_file), "the file in use elsewhere survives the prune: {:?}", files(&cache));
+    std::fs::rename(&aside, mods.join("workers/mdplain")).unwrap();
+    // `.cache` replaced by a link to another directory: neither the drop of an untrusted package
+    // nor the prune reads or removes anything there
+    #[cfg(unix)]
+    {
+        let real = mods.join("cache-elsewhere");
+        std::fs::create_dir_all(&real).unwrap();
+        let victims = [format!("{md_sha}-x.cwasm"), format!("{}-{engine}", "cd".repeat(32)), ".tmp-old".to_string()];
+        for v in &victims {
+            std::fs::write(real.join(v), b"not ours").unwrap();
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+            std::fs::File::options().write(true).open(real.join(v)).unwrap().set_modified(t).unwrap();
+        }
+        let saved = mods.join("cache-saved");
+        std::fs::rename(&cache, &saved).unwrap();
+        std::os::unix::fs::symlink(&real, &cache).unwrap();
+        let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
+        drop(load(&with_key(&prod)));
+        drop(load(&with_key(&trusted)));
+        for v in &victims {
+            assert!(real.join(v).exists(), "{v} kept behind the link");
+        }
+        std::fs::remove_file(&cache).unwrap();
+        std::fs::rename(&saved, &cache).unwrap();
+    }
     // the key withdrawn on a production instance: the signed worker does not load and its file
     // goes at once (also the unsigned one's, which production refuses); the other engine's stays
     let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };

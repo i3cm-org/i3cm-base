@@ -705,6 +705,14 @@ struct Cache {
     key: Option<[u8; 32]>,
 }
 
+/// State of the cache directory.
+#[derive(PartialEq, Eq)]
+enum DirState {
+    Missing,
+    Ok,
+    Bad,
+}
+
 /// Bytes of a cache file read at most.
 const MAX_CACHE_FILE: u64 = 1 << 30;
 /// Temporary files of the cache older than this are removed.
@@ -715,7 +723,7 @@ const CACHE_UNUSED_AGE: Duration = Duration::from_secs(3600);
 /// Cache files of other engines (wasmtime versions) are removed after this long unchanged.
 const CACHE_FOREIGN_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Domain marker of the tag of a cache file (version 1 of the format).
-const CACHE_MAC_DOMAIN: &[u8] = b"i3cm-cwasm-v1";
+const CACHE_MAC_DOMAIN: &[u8] = b"i3cm-cwasm-v2";
 
 /// HMAC-SHA256 (RFC 2104).
 fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
@@ -745,13 +753,44 @@ impl Cache {
         format!("{sha}-{}.cwasm", self.hash)
     }
 
+    /// The cache directory: missing, the server's own (a real directory, not a link, of this
+    /// process's user, not writable by group or others), or anything else.
+    fn dir_state(&self) -> DirState {
+        match std::fs::symlink_metadata(&self.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirState::Missing,
+            Err(_) => DirState::Bad,
+            #[cfg(unix)]
+            Ok(m) => {
+                use std::os::unix::fs::MetadataExt;
+                let uid = unsafe { libc::geteuid() };
+                if m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0 { DirState::Ok } else { DirState::Bad }
+            }
+            #[cfg(not(unix))]
+            Ok(m) => {
+                if m.is_dir() { DirState::Ok } else { DirState::Bad }
+            }
+        }
+    }
+
+    /// Cleanup reads and removes only in the server's own directory; otherwise it is skipped
+    /// (logged).
+    fn cleanup_allowed(&self) -> bool {
+        match self.dir_state() {
+            DirState::Ok => true,
+            DirState::Missing => false,
+            DirState::Bad => {
+                tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled workers is not the server's own (a link, another owner or writable by others); not cleaned up");
+                false
+            }
+        }
+    }
+
     /// The tag of a cache file: HMAC over a domain marker, the package's sha256 and the engine
     /// hash (each with its length) and the code, so that a file is valid only for the package
     /// and engine it was made for (a valid file of package A renamed to B's name is refused).
     fn mac(&self, key: &[u8; 32], sha: &str, code: &[u8]) -> [u8; 32] {
         let mut m = Vec::with_capacity(code.len() + 128);
-        m.extend_from_slice(CACHE_MAC_DOMAIN);
-        for part in [sha.as_bytes(), self.hash.as_bytes()] {
+        for part in [CACHE_MAC_DOMAIN, sha.as_bytes(), self.hash.as_bytes()] {
             m.extend_from_slice(&(part.len() as u64).to_be_bytes());
             m.extend_from_slice(part);
         }
@@ -763,14 +802,26 @@ impl Cache {
     fn component(&self, sha: &str, wasm: &[u8]) -> wasmtime::Result<(Component, bool)> {
         let Some(key) = &self.key else { return Ok((Component::new(&self.engine, wasm)?, true)) };
         let path = self.dir.join(self.file_name(sha));
-        if let Some(bytes) = self.read_own(&path) {
+        let dir = self.dir_state();
+        if dir == DirState::Bad {
+            // not our own directory (a link, another owner, writable by others): neither read nor
+            // write anything there
+            tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled workers is not the server's own; compiling without the cache");
+            return Ok((Component::new(&self.engine, wasm)?, true));
+        }
+        if let Some((bytes, file)) = if dir == DirState::Ok { self.read_own(&path) } else { None } {
             let (tag, code) = bytes.split_at(bytes.len().min(32));
             if tag.len() == 32 && same_tag(tag, &self.mac(key, sha, code)) {
                 // SAFETY: the bytes carry the instance's HMAC over this package's sha256, this
                 // engine's hash and the code: this server made them with `precompile_component`
                 // for this package and engine
                 match unsafe { Component::deserialize(&self.engine, code) } {
-                    Ok(c) => return Ok((c, false)),
+                    Ok(c) => {
+                        // a hit marks the file as used (best effort): other processes of this
+                        // engine prune only files unchanged for an hour
+                        let _ = file.set_modified(std::time::SystemTime::now());
+                        return Ok((c, false));
+                    }
                     Err(e) => tracing::warn!(file = %path.display(), "precompiled worker not usable, compiling again: {e:#}"),
                 }
             } else {
@@ -792,13 +843,12 @@ impl Cache {
     /// The bytes of a cache file, read through one descriptor: not a link, a regular file of this
     /// process's user that nobody else may write, in a directory of the same kind. `None`: not
     /// there or not acceptable (logged).
-    fn read_own(&self, path: &Path) -> Option<Vec<u8>> {
+    fn read_own(&self, path: &Path) -> Option<(Vec<u8>, std::fs::File)> {
         use std::io::Read;
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             let uid = unsafe { libc::geteuid() };
-            let dir_ok = std::fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0);
             let mut f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -809,31 +859,45 @@ impl Cache {
                 }
             };
             let m = f.metadata().ok()?;
-            if !dir_ok || !m.is_file() || m.uid() != uid || m.mode() & 0o022 != 0 || m.len() > MAX_CACHE_FILE {
+            if !m.is_file() || m.uid() != uid || m.mode() & 0o022 != 0 || m.len() > MAX_CACHE_FILE {
                 tracing::warn!(file = %path.display(), "precompiled worker not of this server or writable by others; removed, compiling again");
                 let _ = std::fs::remove_file(path);
                 return None;
             }
             let mut b = Vec::with_capacity(m.len() as usize);
             f.by_ref().take(MAX_CACHE_FILE).read_to_end(&mut b).ok()?;
-            Some(b)
+            Some((b, f))
         }
         #[cfg(not(unix))]
         {
             let mut b = vec![];
-            std::fs::File::open(path).ok()?.take(MAX_CACHE_FILE).read_to_end(&mut b).ok()?;
-            Some(b)
+            let mut f = std::fs::File::open(path).ok()?;
+            f.by_ref().take(MAX_CACHE_FILE).read_to_end(&mut b).ok()?;
+            Some((b, f))
         }
     }
 
     fn store(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
-        std::fs::create_dir_all(&self.dir)?;
+        if self.dir_state() == DirState::Missing {
+            // created with mode 0700 whatever the umask (an existing directory is never changed:
+            // changing it could follow a link)
+            let mut db = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut db, 0o700);
+            match db.create(&self.dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if self.dir_state() != DirState::Ok {
+            return Err(std::io::Error::other("the cache directory is not the server's own"));
+        }
         let tmp = self.dir.join(format!(".tmp-{}", uuid::Uuid::new_v4().simple()));
         #[cfg(unix)]
         let mut f = {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
+            use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?
         };
         #[cfg(not(unix))]
@@ -846,6 +910,9 @@ impl Cache {
     /// Remove the cache files of a package (every engine) at once: its signature check failed or
     /// it is no longer trusted. A file a worker of this process loaded (`keep`) stays.
     fn drop_package(&self, sha: &str, keep: &std::collections::BTreeSet<String>) {
+        if !self.cleanup_allowed() {
+            return;
+        }
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
         let prefix = format!("{sha}-");
         for e in rd.flatten() {
@@ -862,6 +929,9 @@ impl Cache {
     /// use a younger one), temporary files older than an hour, and files of other engines unchanged
     /// for 30 days (a rolling deploy keeps the other version's cache meanwhile).
     fn prune(&self, keep: &std::collections::BTreeSet<String>) {
+        if !self.cleanup_allowed() {
+            return;
+        }
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
         let ours = format!("-{}.cwasm", self.hash);
         for e in rd.flatten() {

@@ -31,10 +31,13 @@ this is removed and the worker compiled again. The cache is used only after the 
 signature check. At the start, the files of a package whose signature check fails or that is no
 longer trusted are removed at once; other files of this wasmtime that no worker of the process
 uses (a package replaced) go once they are unchanged for an hour (another live container of the
-same version may still use a younger one), temporary files after an hour, and
+same version may still use a younger one; every hit refreshes a file's time), temporary files
+after an hour, and
 files of other wasmtime versions after 30 days unchanged, so containers of two versions can share
 the volume. `I3CM_WORKER_CACHE=off`
-turns the cache off (every start compiles).
+turns the cache off (every start compiles). If `.cache` is not the server's own directory (a link,
+another owner, writable by group or others), the kernel neither reads, writes nor cleans up there
+and compiles every worker (logged).
 
 ## The world
 
