@@ -256,7 +256,8 @@ async function refreshItem(item) {
     // an entry gone is removed, unless the node shown is it or lies below it
     const shown = current?.entry;
     const holdsShown = (c) => !!shown && [c, ...c.querySelectorAll("fluent-tree-item")].some((x) => info.get(x)?.entry === shown);
-    const m = matchEntries([...byKey.keys()], page.map(entryKey), new Set([...byKey].filter(([, c]) => holdsShown(c)).map(([k]) => k)));
+    const keys = page.map(entryKey), listed = new Set(keys);
+    const m = matchEntries([...byKey.keys()], keys, new Set([...byKey].filter(([k, c]) => !listed.has(k) && holdsShown(c)).map(([k]) => k)));
     for (const k of m.remove) byKey.get(k).remove();
     item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
     const more = item.querySelector(":scope > .more");
@@ -291,7 +292,8 @@ async function refreshItem(item) {
 function moreItem(item) {
   const i = info.get(item);
   const more = el("fluent-tree-item", { slot: "item", class: "more" }, `Load more (${i.loadedTo} shown)…`);
-  more.addEventListener("click", (ev) => { ev.stopPropagation(); more.textContent = "Loading…"; expand(item, i.loadedTo); });
+  // not while the item loads or is matched: the offset is only known after that
+  more.addEventListener("click", (ev) => { ev.stopPropagation(); if (i.busy) return; more.textContent = "Loading…"; expand(item, i.loadedTo); });
   info.set(more, { more: true });
   return more;
 }
@@ -304,8 +306,10 @@ async function expand(item, offset = 0) {
   try {
     const page = await children(i.aspect, i.entry.node, offset);
     item.querySelectorAll(":scope > .placeholder, :scope > .more").forEach((x) => x.remove());
-    for (const c of page) item.append(Object.assign(treeItem(i.aspect, c, i.entry.name), { slot: "item" }));
-    i.loadedTo = offset + page.length;
+    // an entry already shown (the list moved meanwhile) is not added twice
+    const shownKeys = new Set([...item.children].map((c) => info.get(c)?.entry).filter(Boolean).map(entryKey));
+    for (const c of page) if (!shownKeys.has(entryKey(c))) item.append(Object.assign(treeItem(i.aspect, c, i.entry.name), { slot: "item" }));
+    i.loadedTo = Math.max(i.loadedTo ?? 0, offset + page.length);
     if (page.length === PAGE) item.append(moreItem(item));
     if (offset === 0 && page.length === 0) {
       item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
