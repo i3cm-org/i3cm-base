@@ -311,26 +311,24 @@ test("after a conflict the text format follows theirs unless my text stays; an u
   assert.ok(g.errors.fields["a:A.n"], "the field that cannot be read is marked");
 });
 
-test("a reference with exactly as many targets as the form reads is not reported as cut", async () => {
-  const page = (o) => Array.from({ length: 200 }, (_, i) => ({ id: `t${o + i}`, link: `l${o + i}`, displayName: `T${o + i}` }));
+test("references are read by I3cm-Next: short pages are not the end, the hint says when the form stopped", async () => {
+  const page = (o, n) => Array.from({ length: n }, (_, i) => ({ id: `t${o + i}`, link: `l${o + i}`, displayName: `T${o + i}` }));
   const routes = { "GET /v1/objects/o": { body: obj(7) }, "GET /v1/types/tasks%3ATask": { body: taskDef }, "GET /v1/objects/o/ends/parent?limit=200&offset=0": { body: [] }, "GET /v1/objects/o/locks": { body: { locks: [] } } };
-  for (let o = 0; o < 2000; o += 200) routes[`GET /v1/objects/o/ends/editor?limit=200&offset=${o}`] = { body: page(o) };
-  routes["GET /v1/objects/o/ends/editor?limit=200&offset=2000"] = { body: [] };
+  // the server leaves out unreadable targets after paging: an empty page in the middle is not the end
+  for (let o = 0; o < 2000; o += 200) routes[`GET /v1/objects/o/ends/editor?limit=200&offset=${o}`] = { body: o === 400 ? [] : page(o, o === 200 ? 150 : 200), headers: o + 200 < 2000 ? { "I3cm-Next": String(o + 200) } : {} };
   const f = document.createElement("base-object-form");
   f.api = fakeApi(routes);
   document.connect(f);
   await f.edit("o");
-  assert.ok(!f.textContent.includes("Only the first"), "2000 targets and none beyond: not cut");
-  // the text of the test DOM is collected below the fields
   const text = (e) => (e?.children ?? []).map((c) => (typeof c === "string" ? c : c?.children?.length ? text(c) : c?.textContent ?? "")).join("");
-  routes["GET /v1/objects/o/ends/editor?limit=200&offset=2000"] = { body: [{ id: "x" }] };
+  assert.equal(f.api.calls.filter((c) => c.path.startsWith("/v1/objects/o/ends/editor")).length, 10, "on past the empty page");
+  assert.ok(!text(f).includes("Only the first"), "2000 links and no next page: not cut");
+  // a next page beyond what the form reads: cut, and nothing more is read
+  routes["GET /v1/objects/o/ends/editor?limit=200&offset=1800"] = { body: page(1800, 200), headers: { "I3cm-Next": "2000" } };
   f.api = fakeApi(routes);
   await f.edit("o");
-  assert.ok(text(f).includes("Only the first"), "a target beyond: cut");
-  routes["GET /v1/objects/o/ends/editor?limit=200&offset=2000"] = { status: 500, body: { error_id: "internal" } };
-  f.api = fakeApi(routes);
-  await f.edit("o");
-  assert.ok(text(f).includes("Only the first"), "a failed probe counts as cut, and the form still loads");
+  assert.ok(text(f).includes("Only the first"), "more links than the form reads: cut");
+  assert.ok(!f.api.calls.some((c) => c.path.includes("offset=2000")));
   assert.equal(f.errors.general.length, 0);
 });
 

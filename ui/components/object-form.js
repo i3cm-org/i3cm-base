@@ -148,20 +148,17 @@ export class BaseObjectForm extends HTMLElement {
     this.#truncated = new Set();
     for (const f of this.#fields.filter((x) => x.kind === "ref")) {
       const list = [];
-      for (let offset = 0; offset < ENDS_MAX; offset += ENDS_PAGE) {
-        const page = await (await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=${ENDS_PAGE}&offset=${offset}`)).json();
+      // the server pages by links (unreadable ones counted, then left out): a short or empty page
+      // is not the end, only a missing I3cm-Next is; at ENDS_MAX links the form stops reading
+      for (let offset = 0; ;) {
+        const r = await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=${ENDS_PAGE}&offset=${offset}`);
+        const page = await r.json();
         if (gen !== this.#gen) return null;
         list.push(...page);
-        // the server leaves out what the caller may not read after paging: only an empty page ends the list
-        if (page.length === 0) break;
-        if (offset + ENDS_PAGE >= ENDS_MAX) {
-          // read as much as the form keeps: only a target beyond it means the list is cut
-          // a failed probe only decides the hint: then the list counts as cut (the safe side);
-          // a whole page, because the server leaves out unreadable targets after paging
-          const beyond = await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=${ENDS_PAGE}&offset=${ENDS_MAX}`).then((r) => r.json()).catch(() => [null]);
-          if (gen !== this.#gen) return null;
-          if (beyond.length) this.#truncated.add(f.key);
-        }
+        const next = Number.parseInt(r.headers?.get?.("I3cm-Next") ?? "", 10);
+        if (!Number.isFinite(next) || next <= offset) break;
+        if (next >= ENDS_MAX) { this.#truncated.add(f.key); break; }
+        offset = next;
       }
       for (const s of list) this.#names.set(s.id, s.displayName || s.id);
       out[f.key] = list.map((s) => ({ id: s.id, link: s.link }));
