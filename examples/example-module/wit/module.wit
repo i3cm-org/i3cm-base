@@ -114,7 +114,8 @@ interface host {
     /// The data of an aspect node as JSON (0.7.0), raw values with the rights of the view:
     /// `{"aspect", "node", "id", "types", "attributes": {key: [values]}, "tabs": {key: [{"node",
     /// "id", "cells": {key: [values]}}]}}`, keys as the aspect names them. What the identity
-    /// cannot read is absent. Reads what is committed, not what the open order wrote so far.
+    /// cannot read is absent. Reads on the order's connection: what the open order wrote so far
+    /// is seen.
     aspect-data: func(aspect: string, node: string) -> result<string, string>;
   }
 }

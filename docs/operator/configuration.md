@@ -16,6 +16,7 @@ Changeable by the operator:
 | heartbeat of a serving instance | 10 seconds | `I3CM_INSTANCE_HEARTBEAT` (seconds) |
 | a serving instance counts as live after its last heartbeat | 60 seconds | `I3CM_INSTANCE_ALIVE` (seconds; keep it several heartbeats long) |
 | a stopped instance still supersedes tenants after it stopped counting as live | 300 seconds | `I3CM_INSTANCE_GRACE` (seconds) |
+| precompiled workers kept on the modules volume (HMAC with the instance's secret) | on | `I3CM_WORKER_CACHE=off` turns it off |
 | request body behind the bundled nginx | 200 MiB (`client_max_body_size`) | `deploy/ui/nginx.conf`; uploads send parts of at most 64 MiB |
 
 ## Server (`i3cm-server`)

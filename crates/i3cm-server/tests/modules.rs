@@ -4653,22 +4653,28 @@ fn a_held_module_whose_upgrade_reaches_its_own_hooks_recovers() {
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": guide["id"]}]})).await;
         assert_eq!(code, 200, "{v}");
         let c = e.store.client().await.unwrap();
+        // no sync of this process is running or queued any more (the syncs the activations
+        // queued): nothing but this test's own sync releases the twin (the
+        // test runs no scheduler, which would retry held modules)
+        let mut idle = false;
+        for _ in 0..600 {
+            let st = e.store.sync_status();
+            if st["running"] == json!(0) && st["queuedBackground"] == json!(0) && st["queuedRequested"] == json!(0) {
+                idle = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(idle, "{}", e.store.sync_status());
         c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='twin'", &[&e.tenant]).await.unwrap();
         // held after an earlier failed sync of this catalog
         let catalog: String = c.query_one("SELECT catalog FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
         c.execute("INSERT INTO module_held (tenant_id, catalog, module, error_id) VALUES ($1,$2,'twin','example.setup_refused')", &[&e.tenant, &catalog]).await.unwrap();
-        // the scheduler retries tenants with held modules in the background: under load it may
-        // release the twin before this test's own sync does; either way the twin recovers
         let (code, v) = e.post("/v1/modules/twin/ops/greet", json!({"name": "x"})).await;
-        let early = code == 200;
-        if !early {
-            assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
-        }
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
         let s = e.store.sync_modules(e.tenant).await.unwrap();
         assert!(s.failed.is_empty(), "{s:?}");
-        let released_here = s.changes.iter().any(|c| c == "twin: released after an earlier failed sync");
-        let still_held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
-        assert!(released_here || (still_held == 0 && !s.changes.iter().any(|c| c.starts_with("twin: held"))), "{s:?}");
+        assert!(s.changes.iter().any(|c| c == "twin: released after an earlier failed sync"), "{s:?}");
         let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
         assert_eq!(held, 0);
         let version: Option<String> = c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='twin'", &[&e.tenant]).await.unwrap().get(0);
@@ -5024,6 +5030,15 @@ fn instances_register_with_distinct_generations_after_a_restored_sequence() {
         // the database ran migrations already; record instances far ahead of the sequence
         c.execute("INSERT INTO server_instance (generation, catalog, host) SELECT g, 'old', 'old' FROM generate_series(1, 400) g ON CONFLICT DO NOTHING", &[]).await.unwrap();
         c.execute("SELECT setval('server_generation', 1)", &[]).await.unwrap();
+        // every insert waits a moment (this test's own database): two fallbacks that move the
+        // sequence and insert without serializing take the same generation and one fails
+        c.batch_execute(
+            "CREATE OR REPLACE FUNCTION slow_instance() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$; \
+             DROP TRIGGER IF EXISTS slow_instance ON server_instance; \
+             CREATE TRIGGER slow_instance BEFORE INSERT ON server_instance FOR EACH ROW EXECUTE FUNCTION slow_instance();",
+        )
+        .await
+        .unwrap();
         // all connected first, then all register at once
         let mut stores = vec![];
         for _ in 0..8 {
@@ -5044,6 +5059,7 @@ fn instances_register_with_distinct_generations_after_a_restored_sequence() {
             assert!(g > 400, "past the recorded instances: {g}");
             assert!(gens.insert(g), "distinct generations: {g} twice");
         }
+        c.batch_execute("DROP TRIGGER IF EXISTS slow_instance ON server_instance").await.unwrap();
     });
 }
 
@@ -5095,6 +5111,31 @@ fn a_carrier_assigns_an_upload_its_caller_passed_in() {
             let (code, v) = e.op("storeUpload", json!({"upload": h})).await;
             assert_eq!(code, 200, "call {i}: {v}");
         }
+    });
+}
+
+/// The upload grant belongs to the operation a request started only: a hook whose parameters
+/// carry the caller's handle (here in `op`), and an operation called by another one with the
+/// handle, both acting as the carrier, get `upload.not_found`; the upload stays unassigned.
+#[test]
+fn hooks_and_called_operations_get_no_upload_grant() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        // an after-hook on labels finds the handle in params.op and tries it as the carrier
+        let h = upload_small(&e, b"%PDF-1.4 hook").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": h}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
+        let (_, info) = e.get(&format!("/v1/uploads/{h}")).await;
+        assert_eq!(info["state"].as_str(), Some("complete"), "{info}");
+        // a called operation with `impersonates`, handed the caller's upload by its caller
+        let (code, v) = e.op("callStore", json!({"upload": h})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
+        let (_, info) = e.get(&format!("/v1/uploads/{h}")).await;
+        assert_eq!(info["state"].as_str(), Some("complete"), "{info}");
+        // the operation the request started still may
+        let (code, v) = e.op("storeUpload", json!({"upload": h})).await;
+        assert_eq!(code, 200, "{v}");
     });
 }
 
@@ -5239,8 +5280,18 @@ fn module_code_runs_a_worker_in_the_order() {
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped by the deadline");
         let (code, v) = e.op("makeDoc", json!({"inputs": input, "task": {"probe": {"allocMiB": 300}}})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("worker.out_of_memory")), "{v}");
+        // oversize output: refused, and nothing of it is stored (no upload, no document)
+        let db = e.store.client().await.unwrap();
+        let count = |sql: &'static str| {
+            let (db, t) = (&db, e.tenant);
+            async move { db.query_one(sql, &[&t]).await.unwrap().get::<_, i64>(0) }
+        };
+        let uploads = "SELECT count(*) FROM upload WHERE tenant_id=$1";
+        let docs = "SELECT count(*) FROM object WHERE tenant_id=$1";
+        let (u0, d0) = (count(uploads).await, count(docs).await);
         let (code, v) = e.op("makeDoc", json!({"inputs": input, "task": {"probe": {"outputMiB": 17}}})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("worker.too_large")), "{v}");
+        assert_eq!((count(uploads).await, count(docs).await), (u0, d0), "nothing stored");
         let (code, v) = e.op("makeDoc", json!({"worker": "ocr-probe", "inputs": input, "task": {}})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("worker.needs_tools")), "{v}");
         // an input the caller cannot read: another tenant's object
@@ -5318,51 +5369,95 @@ fn aspect_data_are_the_raw_values_of_the_view() {
         assert_eq!(code, 404);
         let (code, x) = e.get("/v1/aspects/example:tree/data?node=g:x").await;
         assert_eq!((code, x["error_id"].as_str()), (400, Some("aspect.bad_node")), "{x}");
+        // module code reads on its order's connection: a child written earlier in the same order
+        // is there
+        let (code, m) = e.op("aspectDataAfterWrite", json!({"aspect": "example:tree", "parent": p})).await;
+        assert_eq!(code, 200, "{m}");
+        let titles: Vec<&Value> = m["tabs"]["children"].as_array().unwrap().iter().map(|r| &r["cells"]["title"]).collect();
+        assert!(titles.contains(&&json!(["written in the order"])), "{m}");
+        assert_eq!(titles.len(), 3, "{m}");
     });
 }
 
-/// Precompiled workers: compiled once per package and wasmtime, kept on the modules volume and
-/// taken from there at the next start; gone when the trust is withdrawn. A package over the
-/// size limit is refused at install.
+/// Precompiled workers: compiled once per package and wasmtime, kept on the modules volume with
+/// the instance's HMAC and taken from there at the next start; gone when the trust is withdrawn.
+/// A file with a wrong tag, a link, or a file others may write is not loaded (compiled again);
+/// files of another engine stay. A package over the size limit is refused at install.
 #[test]
 fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     use i3cm_server::install::Trust;
     let mods = modules_with_workers("cache");
     let (_, key, _, _) = worker_packages().clone();
+    let with_key = |t: &Trust| {
+        let mut w = t.for_workers();
+        w.cache_key = Some([7u8; 32]);
+        w
+    };
     let trusted = Trust { keys: vec![key.clone()], allow_unsigned: true };
+    let load = |t: &i3cm_wasm::worker::WorkerTrust| i3cm_wasm::worker::Workers::load(&mods.join("workers"), t).unwrap();
     let cache = mods.join("workers/.cache");
+    let files = |d: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+    let cwasm = || files(&cache).into_iter().filter(|f| f.ends_with(".cwasm") && !f.starts_with("other-")).collect::<Vec<_>>();
     let started = std::time::Instant::now();
-    let w = i3cm_wasm::worker::Workers::load(&mods.join("workers"), &trusted.for_workers()).unwrap();
+    let w = load(&with_key(&trusted));
     let first = started.elapsed();
     assert_eq!(w.compiled(), 2, "both workers compiled at the first load");
-    let files = |d: &Path| std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()).unwrap_or_default();
-    assert_eq!(files(&cache).iter().filter(|f| f.ends_with(".cwasm")).count(), 2, "{:?}", files(&cache));
+    assert_eq!(cwasm().len(), 2, "{:?}", files(&cache));
     drop(w);
+    // a file of another engine (another wasmtime on the same volume) is left alone
+    std::fs::write(cache.join("other-0000000000000000.cwasm"), b"other engine").unwrap();
     let started = std::time::Instant::now();
-    let w = i3cm_wasm::worker::Workers::load(&mods.join("workers"), &trusted.for_workers()).unwrap();
+    let w = load(&with_key(&trusted));
     let again = started.elapsed();
     assert_eq!(w.compiled(), 0, "a restart takes the precompiled workers");
     eprintln!("worker load: compiled {first:?}, precompiled {again:?}");
     drop(w);
-    // the key withdrawn on a production instance: the signed worker does not load, its file goes
-    let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
-    let w = i3cm_wasm::worker::Workers::load(&mods.join("workers"), &prod.for_workers()).unwrap();
-    assert!(w.list().iter().all(|x| !x["loadError"].is_null()), "{:?}", w.list());
-    assert!(files(&cache).iter().all(|f| !f.ends_with(".cwasm")), "{:?}", files(&cache));
-    drop(w);
-    // trusted again: compiled again
-    let w = i3cm_wasm::worker::Workers::load(&mods.join("workers"), &trusted.for_workers()).unwrap();
-    assert_eq!(w.compiled(), 2);
-    drop(w);
-    // a file another user could have written is not used
+    // another instance's key: the tag does not match, both compile again (and are rewritten)
+    let mut foreign = trusted.for_workers();
+    foreign.cache_key = Some([8u8; 32]);
+    assert_eq!(load(&foreign).compiled(), 2, "a file signed with another key is not loaded");
+    assert_eq!(load(&foreign).compiled(), 0);
+    // a forged file (code changed, tag kept) is not loaded
+    let f = cwasm()[0].clone();
+    let mut b = std::fs::read(cache.join(&f)).unwrap();
+    let n = b.len();
+    b[n - 1] ^= 0xff;
+    std::fs::write(cache.join(&f), &b).unwrap();
+    assert_eq!(load(&foreign).compiled(), 1, "the changed file is compiled again");
+    // a link in place of the file is not followed
+    #[cfg(unix)]
+    {
+        let f = cwasm()[0].clone();
+        let real = mods.join("elsewhere.cwasm");
+        std::fs::rename(cache.join(&f), &real).unwrap();
+        std::os::unix::fs::symlink(&real, cache.join(&f)).unwrap();
+        assert_eq!(load(&foreign).compiled(), 1, "a link is refused");
+        assert!(!std::fs::symlink_metadata(cache.join(&f)).unwrap().file_type().is_symlink(), "replaced by a file of its own");
+    }
+    // a file others may write is not used
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let f = files(&cache).into_iter().find(|f| f.ends_with(".cwasm")).unwrap();
+        let f = cwasm()[0].clone();
         std::fs::set_permissions(cache.join(&f), std::fs::Permissions::from_mode(0o666)).unwrap();
-        let w = i3cm_wasm::worker::Workers::load(&mods.join("workers"), &trusted.for_workers()).unwrap();
-        assert_eq!(w.compiled(), 1, "the writable file is compiled again");
+        assert_eq!(load(&foreign).compiled(), 1, "the writable file is compiled again");
     }
+    // the key withdrawn on a production instance: the signed worker does not load, its file goes
+    let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
+    let w = load(&with_key(&prod));
+    assert!(w.list().iter().all(|x| !x["loadError"].is_null()), "{:?}", w.list());
+    assert!(cwasm().is_empty(), "{:?}", files(&cache));
+    assert!(files(&cache).contains(&"other-0000000000000000.cwasm".to_string()), "the other engine's file stays");
+    drop(w);
+    // without a key (I3CM_WORKER_CACHE=off): nothing is written
+    let w = load(&trusted.for_workers());
+    assert_eq!(w.compiled(), 2);
+    assert!(cwasm().is_empty());
+    drop(w);
     // 83b: a package over 32 MiB is refused with the limit named
     let big = mods.join("big.tar.gz");
     std::fs::write(&big, vec![0u8; (32 << 20) + 1]).unwrap();

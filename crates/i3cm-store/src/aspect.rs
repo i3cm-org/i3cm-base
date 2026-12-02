@@ -56,20 +56,32 @@ type Change = (DateTime<Utc>, Option<Uuid>);
 pub struct StoreNav<'a> {
     store: &'a Store,
     ctx: &'a Ctx,
+    /// Read on this connection (module code: the open order's, which sees what the order wrote
+    /// so far); `None`: a connection of the pool per read.
+    client: Option<&'a tokio_postgres::Client>,
     cache: Mutex<HashMap<Uuid, Option<Arc<ObjectView>>>>,
     changed: Mutex<HashMap<Uuid, Option<Change>>>,
 }
 
 impl<'a> StoreNav<'a> {
     pub fn new(store: &'a Store, ctx: &'a Ctx) -> Self {
-        StoreNav { store, ctx, cache: Mutex::new(HashMap::new()), changed: Mutex::new(HashMap::new()) }
+        StoreNav { store, ctx, client: None, cache: Mutex::new(HashMap::new()), changed: Mutex::new(HashMap::new()) }
+    }
+
+    /// A navigator reading on the given connection.
+    pub fn on(store: &'a Store, ctx: &'a Ctx, client: &'a tokio_postgres::Client) -> Self {
+        StoreNav { client: Some(client), ..StoreNav::new(store, ctx) }
     }
 
     pub(crate) async fn view(&self, id: Uuid) -> Result<Option<Arc<ObjectView>>> {
         if let Some(v) = self.cache.lock().unwrap().get(&id) {
             return Ok(v.clone());
         }
-        let v = match self.store.get_object(self.ctx, id, None, "en").await {
+        let got = match self.client {
+            Some(c) => self.store.view(c, self.ctx, id, None, "en").await,
+            None => self.store.get_object(self.ctx, id, None, "en").await,
+        };
+        let v = match got {
             Ok(v) => Some(Arc::new(v)),
             Err(e) if e.kind == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -83,7 +95,10 @@ impl<'a> StoreNav<'a> {
         if let Some(c) = self.changed.lock().unwrap().get(&id) {
             return Ok(*c);
         }
-        let last = self.store.versions_page(self.ctx, id, None, 1, true).await?.0.pop();
+        let last = match self.client {
+            Some(c) => self.store.versions_page_on(c, self.ctx, id, None, 1, true).await?.0.pop(),
+            None => self.store.versions_page(self.ctx, id, None, 1, true).await?.0.pop(),
+        };
         let c = last.map(|v| {
             let at = v["at"].as_str().and_then(|x| DateTime::parse_from_rfc3339(x).ok()).map(|x| x.with_timezone(&Utc)).unwrap_or_default();
             let by = v["account"].as_str().and_then(|x| Uuid::parse_str(x).ok());
@@ -141,8 +156,12 @@ impl Nav for StoreNav<'_> {
                             if let Some(x) = attrs.get(name) {
                                 push(&mut out, x);
                             } else {
-                                match self.store.ends(self.ctx, *id, name, MAX_LIST, 0, "en").await {
-                                    Ok(list) => out.extend(list.into_iter().map(|s| Item::Obj(s.id))),
+                                let ids = match self.client {
+                                    Some(c) => self.store.end_ids_in(c, self.ctx, *id, name, 0, MAX_LIST).await,
+                                    None => self.store.ends(self.ctx, *id, name, MAX_LIST, 0, "en").await.map(|l| l.into_iter().map(|s| s.id).collect()),
+                                };
+                                match ids {
+                                    Ok(list) => out.extend(list.into_iter().map(Item::Obj)),
                                     Err(e) if e.error_id == "reference.unknown_end" => {}
                                     Err(e) => return Err(e),
                                 }
@@ -930,12 +949,25 @@ impl Store {
     /// "id", "cells": {key: [values]}}]}}`, keys as the aspect names them. Rows of objects the
     /// caller cannot read are left out, as in the view; group nodes have no data.
     pub async fn aspect_data(&self, ctx: &Ctx, aspect: &str, node: &str) -> Result<Value> {
+        self.aspect_data_with(ctx, aspect, node, None).await
+    }
+
+    /// `aspect_data` on a given connection: module code reads on its order's connection and sees
+    /// what the order wrote so far.
+    pub async fn aspect_data_on(&self, c: &tokio_postgres::Client, ctx: &Ctx, aspect: &str, node: &str) -> Result<Value> {
+        self.aspect_data_with(ctx, aspect, node, Some(c)).await
+    }
+
+    async fn aspect_data_with(&self, ctx: &Ctx, aspect: &str, node: &str, client: Option<&tokio_postgres::Client>) -> Result<Value> {
         Self::visible(ctx, aspect)?;
         if is_builtin(aspect) {
             return Err(BaseError::invalid("aspect.bad_node", "data exist for object nodes of declared aspects").with("aspect", aspect));
         }
         let a = self.aspect_def(aspect)?;
-        let nav = StoreNav::new(self, ctx);
+        let nav = match client {
+            Some(c) => StoreNav::on(self, ctx, c),
+            None => StoreNav::new(self, ctx),
+        };
         let id = match parse_node(node)? {
             NodeRef::Object(id) => id,
             _ => return Err(BaseError::invalid("aspect.bad_node", "data exist for object nodes (o:<id>)").with("node", node)),

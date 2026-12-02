@@ -417,10 +417,12 @@ characters is `upload.bad_checksum`; one that does not match the bytes is `uploa
   `complete` the list is empty).
 * A handle belongs to the account that opened it; others get `upload.not_found`. It is used up by its
   first assignment (`upload.consumed`) and expires unassigned after the time in [Limits](#limits)
-  (`upload.expired`). One exception: a module operation's carrier (`impersonate`) may assign an
-  upload of the operation's caller when the caller passed the handle unchanged in the operation's
-  parameters (a drone hands a file to `POST /v1/modules/{name}/ops/{op}` with `"upload": "upl_…"`);
-  any other handle stays `upload.not_found` for it.
+  (`upload.expired`). One exception: in the operation a request starts
+  (`POST /v1/modules/{name}/ops/{op}`), a carrier handle (`impersonate`) may assign an upload of
+  the caller whose handle stands anywhere in the request's parameters as a string `upl_…` (a drone
+  hands a file over with `"upload": "upl_…"`). Hooks and operations called from module code never
+  get this, whatever their parameters hold; any other handle stays `upload.not_found`, and an
+  upload of another account stays `upload.not_found` also when its handle is in the parameters.
 * `DELETE /v1/uploads/{id}` deletes an own completed upload that was never assigned (`204`); it no
   longer counts against the open uploads. An open upload gives `upload.incomplete`, an assigned
   one `upload.consumed` (409), an expired one `upload.expired`, another account's `upload.not_found`.

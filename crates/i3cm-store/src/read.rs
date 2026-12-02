@@ -687,10 +687,15 @@ impl Store {
     /// ones first with `newest_first`; the second value is the version to pass as `after` for
     /// the next page (`None` at the end).
     pub async fn versions_page(&self, ctx: &Ctx, id: Uuid, after: Option<i64>, limit: i64, newest_first: bool) -> Result<(Vec<Value>, Option<i64>)> {
+        let c = self.client().await?;
+        self.versions_page_on(&**c, ctx, id, after, limit, newest_first).await
+    }
+
+    /// `versions_page` on a given connection (module code: the open order's).
+    pub async fn versions_page_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, after: Option<i64>, limit: i64, newest_first: bool) -> Result<(Vec<Value>, Option<i64>)> {
         use std::collections::{BTreeMap, BTreeSet};
         let limit = limit.clamp(1, MAX_VERSIONS_PAGE) as usize;
-        let c = self.client().await?;
-        let v = self.view(&**c, ctx, id, None, "en").await?;
+        let v = self.view(c, ctx, id, None, "en").await?;
         let path = ctx.rooms.path(v.room).unwrap_or_else(|_| vec![v.room]);
         // every type the object ever carried (also detached ones), as far as the catalog knows
         // it and its module is active in the tenant
@@ -706,7 +711,7 @@ impl Store {
         let mut readable: BTreeSet<String> = BTreeSet::new();
         let own = id == ctx.me();
         for t in &tables {
-            if (own && self.model.is_a(t, "base:Carrier")) || self.may_obj(&**c, ctx, Art::Read, t, &path, id).await? {
+            if (own && self.model.is_a(t, "base:Carrier")) || self.may_obj(c, ctx, Art::Read, t, &path, id).await? {
                 readable.insert(t.clone());
             }
         }
@@ -812,7 +817,7 @@ impl Store {
                         Some(b) => *b,
                         None if other_readable.len() >= VERSIONS_OTHER_ENDS => false,
                         None => {
-                            let b = self.readable_on(&**c, ctx, o).await?;
+                            let b = self.readable_on(c, ctx, o).await?;
                             other_readable.insert(o, b);
                             b
                         }

@@ -22,10 +22,15 @@ export const operations: OperationDef[] = [
   { name: "stampLinked", impersonates: ["system"] },
   /** As the carrier, assigns an upload its caller passed in (`upload`). */
   { name: "storeUpload", impersonates: ["system"] },
+  /** Calls storeUpload (a called operation gets no upload grant). */
+  { name: "callStore" },
+  /** After-hook on labels: as the carrier, tries an upload handle found in its parameters. */
+  { name: "grabUpload", impersonates: ["system"] },
   /** 0.7: call-data, run-worker, aspect-data. */
   { name: "dataCall" },
   { name: "makeDoc" },
   { name: "aspectData" },
+  { name: "aspectDataAfterWrite" },
   { name: "setup" },
   { name: "stampDenied" },
   { name: "callGreet" },
@@ -95,5 +100,7 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "delete", phase: "before", op: "onDocDelete" },
   /** A hook handler may impersonate a carrier its operation lists. */
   { filter: "@stampMe", on: "enter", op: "stampHook" },
+  /** Tries an upload handle that reached the hook in its parameters (refused: hooks get no grant). */
+  { type: "example:Label", on: "create", phase: "after", op: "grabUpload" },
 ];
 export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];

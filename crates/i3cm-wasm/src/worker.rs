@@ -177,6 +177,8 @@ pub type VerifyFn = dyn Fn(&[u8], &str) -> Option<String> + Send + Sync;
 pub struct WorkerTrust {
     pub verify: Arc<VerifyFn>,
     pub allow_untrusted: bool,
+    /// HMAC key of the cache of precompiled workers (the instance's secret); `None`: no cache.
+    pub cache_key: Option<[u8; 32]>,
 }
 
 /// Bytes a worker package may unpack to.
@@ -310,6 +312,10 @@ impl wit::i3cm::worker::host::Host for State {
     }
 
     async fn write_output(&mut self, name: String, media_type: String, bytes: Vec<u8>) -> wasmtime::Result<Result<(), WError>> {
+        // `bytes` is already copied out of the guest when this runs: the size of one buffer is only
+        // known after the copy. What bounds that copy is the guest's memory (at most
+        // MAX_MEMORY_BYTES, 256 MiB, through `PreviewLimits`); everything beyond the output limit
+        // is refused here and never kept or stored.
         if name.is_empty() || name.len() > 200 || name.contains('/') || name.contains('\\') || name == "." || name == ".." || name.chars().any(char::is_control) {
             return Ok(Err(werr("worker.bad_output", "an output name is a plain file name", None)));
         }
@@ -395,7 +401,7 @@ impl Workers {
         let linker = linker(&engine)?;
         let mut loaded = BTreeMap::new();
         let mut broken = BTreeMap::new();
-        let cache = Cache::new(dir, &engine);
+        let cache = Cache::new(dir, &engine, trust.cache_key);
         let mut compiled = 0u64;
         // cache files of the workers that load (any other goes: another package, another
         // wasmtime, a worker no longer trusted or installed)
@@ -676,20 +682,47 @@ impl Drop for Workers {
 
 /// Precompiled workers (`<workers dir>/.cache/<package sha256>-<engine hash>.cwasm`). The engine
 /// hash stands for the wasmtime version and its settings: another one compiles again. Native
-/// code is loaded from here, so the files must be the server's own: written by it with mode
-/// 0600 in a directory of mode 0700; a file of another owner or writable by others is not used.
+/// code is loaded from here, so a file only counts when it carries a valid HMAC-SHA256 under the
+/// instance's secret (`instance_secret` in the database): a file is the 32-byte tag followed by the
+/// precompiled code. It is read once, through a descriptor opened without following links, its
+/// owner and mode checked on that descriptor, the tag checked over the bytes read, and the code
+/// deserialized from those same bytes (no second open). A file with a bad tag is removed and the
+/// worker compiled again.
 struct Cache {
     dir: PathBuf,
     engine: Engine,
     hash: String,
+    /// The HMAC key; `None`: no cache (every start compiles).
+    key: Option<[u8; 32]>,
+}
+
+/// Bytes of a cache file read at most.
+const MAX_CACHE_FILE: u64 = 1 << 30;
+/// Temporary files of the cache older than this are removed.
+const CACHE_TMP_AGE: Duration = Duration::from_secs(3600);
+
+/// HMAC-SHA256 (RFC 2104).
+fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut k = [0u8; 64];
+    k[..32].copy_from_slice(key);
+    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    let inner = sha2::Sha256::new().chain_update(&ipad).chain_update(data).finalize();
+    sha2::Sha256::new().chain_update(&opad).chain_update(inner).finalize().into()
+}
+
+/// Equal without an early exit.
+fn same_tag(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 impl Cache {
-    fn new(workers: &Path, engine: &Engine) -> Cache {
+    fn new(workers: &Path, engine: &Engine, key: Option<[u8; 32]>) -> Cache {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         engine.precompile_compatibility_hash().hash(&mut h);
-        Cache { dir: workers.join(".cache"), engine: engine.clone(), hash: format!("{:016x}", h.finish()) }
+        Cache { dir: workers.join(".cache"), engine: engine.clone(), hash: format!("{:016x}", h.finish()), key }
     }
 
     fn file_name(&self, sha: &str) -> String {
@@ -698,87 +731,101 @@ impl Cache {
 
     /// The component of a package: from the cache, or compiled (and kept). `true`: compiled.
     fn component(&self, sha: &str, wasm: &[u8]) -> wasmtime::Result<(Component, bool)> {
+        let Some(key) = &self.key else { return Ok((Component::new(&self.engine, wasm)?, true)) };
         let path = self.dir.join(self.file_name(sha));
-        if self.own(&path) {
-            // SAFETY: the file was written by this server with `precompile_component` for this
-            // engine (the name carries its hash) and nobody else can write it (checked above)
-            match unsafe { Component::deserialize_file(&self.engine, &path) } {
-                Ok(c) => return Ok((c, false)),
-                Err(e) => {
-                    tracing::warn!(file = %path.display(), "precompiled worker not usable, compiling again: {e:#}");
-                    let _ = std::fs::remove_file(&path);
+        if let Some(bytes) = self.read_own(&path) {
+            let (tag, code) = bytes.split_at(bytes.len().min(32));
+            if tag.len() == 32 && same_tag(tag, &hmac_sha256(key, code)) {
+                // SAFETY: the bytes carry the instance's HMAC: this server made them with
+                // `precompile_component` for this engine (the name carries its hash)
+                match unsafe { Component::deserialize(&self.engine, code) } {
+                    Ok(c) => return Ok((c, false)),
+                    Err(e) => tracing::warn!(file = %path.display(), "precompiled worker not usable, compiling again: {e:#}"),
                 }
+            } else {
+                tracing::warn!(file = %path.display(), "precompiled worker without a valid signature of this instance; removed, compiling again");
             }
+            let _ = std::fs::remove_file(&path);
         }
-        let bytes = self.engine.precompile_component(wasm)?;
+        let code = self.engine.precompile_component(wasm)?;
         // SAFETY: just made by this engine
-        let comp = unsafe { Component::deserialize(&self.engine, &bytes)? };
-        if let Err(e) = self.store(&path, &bytes) {
+        let comp = unsafe { Component::deserialize(&self.engine, &code)? };
+        let mut file = hmac_sha256(key, &code).to_vec();
+        file.extend_from_slice(&code);
+        if let Err(e) = self.store(&path, &file) {
             tracing::warn!(file = %path.display(), "precompiled worker not kept: {e}");
         }
         Ok((comp, true))
     }
 
-    /// The file exists, belongs to this process's user and only it may write it and its directory.
-    fn own(&self, path: &Path) -> bool {
+    /// The bytes of a cache file, read through one descriptor: not a link, a regular file of this
+    /// process's user that nobody else may write, in a directory of the same kind. `None`: not
+    /// there or not acceptable (logged).
+    fn read_own(&self, path: &Path) -> Option<Vec<u8>> {
+        use std::io::Read;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            let uid = unsafe { libc_geteuid() };
-            let ok = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.uid() == uid && m.mode() & 0o022 == 0);
-            ok(&self.dir) && ok(path)
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let uid = unsafe { libc::geteuid() };
+            let dir_ok = std::fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0);
+            let mut f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => {
+                    tracing::warn!(file = %path.display(), "precompiled worker not opened (a link?), compiling again: {e}");
+                    let _ = std::fs::remove_file(path);
+                    return None;
+                }
+            };
+            let m = f.metadata().ok()?;
+            if !dir_ok || !m.is_file() || m.uid() != uid || m.mode() & 0o022 != 0 || m.len() > MAX_CACHE_FILE {
+                tracing::warn!(file = %path.display(), "precompiled worker not of this server or writable by others; removed, compiling again");
+                let _ = std::fs::remove_file(path);
+                return None;
+            }
+            let mut b = Vec::with_capacity(m.len() as usize);
+            f.by_ref().take(MAX_CACHE_FILE).read_to_end(&mut b).ok()?;
+            Some(b)
         }
         #[cfg(not(unix))]
         {
-            path.is_file()
+            let mut b = vec![];
+            std::fs::File::open(path).ok()?.take(MAX_CACHE_FILE).read_to_end(&mut b).ok()?;
+            Some(b)
         }
     }
 
     fn store(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         std::fs::create_dir_all(&self.dir)?;
+        let tmp = self.dir.join(format!(".tmp-{}", uuid::Uuid::new_v4().simple()));
         #[cfg(unix)]
-        {
+        let mut f = {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
-            let tmp = self.dir.join(format!(".tmp-{}", uuid_like()));
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, path)
-        }
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?
+        };
         #[cfg(not(unix))]
-        {
-            let tmp = self.dir.join(format!(".tmp-{}", uuid_like()));
-            std::fs::File::create(&tmp)?.write_all(bytes)?;
-            std::fs::rename(&tmp, path)
-        }
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
     }
 
-    /// Remove every cache file but those named in `keep`.
+    /// Remove this engine's cache files not named in `keep`, and temporary files older than an
+    /// hour. Files of other engines stay: another wasmtime version may share the volume (rolling
+    /// deploy) and keeps its own cache.
     fn prune(&self, keep: &std::collections::BTreeSet<String>) {
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
+        let ours = format!("-{}.cwasm", self.hash);
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if !keep.contains(&n) {
+            let old_tmp = n.starts_with(".tmp-") && e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|a| a > CACHE_TMP_AGE);
+            if (n.ends_with(&ours) && !keep.contains(&n)) || old_tmp {
                 let _ = std::fs::remove_file(e.path());
             }
         }
     }
-}
-
-/// The effective user id of this process.
-#[cfg(unix)]
-unsafe fn libc_geteuid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    unsafe { geteuid() }
-}
-
-/// A name for a temporary file.
-fn uuid_like() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
 }
 
 fn verdict_name(v: Verdict) -> &'static str {

@@ -82,6 +82,8 @@ pub struct Store {
     zone: Arc<std::sync::RwLock<Zone>>,
     /// The tenant sync gate of this process (see [`sync_gate`]).
     pub(crate) gate: Arc<sync_gate::SyncGate>,
+    /// The instance's key for precompiled workers (`instance_secret`), loaded when connecting.
+    worker_cache_key: [u8; 32],
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -180,6 +182,7 @@ impl Store {
             clock: Default::default(),
             zone: Arc::new(std::sync::RwLock::new(Zone::Offset(0))),
             gate,
+            worker_cache_key: [0; 32],
         };
         let zone = Zone::from_env().map_err(|m| {
             BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")
@@ -187,6 +190,7 @@ impl Store {
                 .hint("set an IANA name such as Europe/Berlin or a fixed offset such as +01:00")
         })?;
         store.trigram = store.migrate().await?;
+        store.worker_cache_key = store.instance_secret("worker_cache").await?;
         if let Zone::Named(n) = &zone {
             store
                 .check_zone_known(n)
@@ -196,6 +200,22 @@ impl Store {
         *store.zone.write().unwrap_or_else(|e| e.into_inner()) = zone;
         store.revoke_foreign_guardians().await?;
         Ok(store)
+    }
+
+    /// A random 32-byte secret of the instance (all containers on the database share it), created
+    /// on first use.
+    async fn instance_secret(&self, name: &str) -> Result<[u8; 32]> {
+        let mut fresh = [0u8; 32];
+        getrandom::fill(&mut fresh).map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
+        let c = self.client().await?;
+        c.execute("INSERT INTO instance_secret (name, value) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING", &[&name, &fresh.as_slice()]).await.map_err(db)?;
+        let v: Vec<u8> = c.query_one("SELECT value FROM instance_secret WHERE name=$1", &[&name]).await.map_err(db)?.get(0);
+        v.try_into().map_err(|_| BaseError::internal("instance secret has the wrong length").with("name", name.to_string()))
+    }
+
+    /// The HMAC key the runtime signs and checks precompiled workers with.
+    pub fn worker_cache_key(&self) -> [u8; 32] {
+        self.worker_cache_key
     }
 
     /// Guardian profiles come only from `base`: rows of an earlier version marking a module's

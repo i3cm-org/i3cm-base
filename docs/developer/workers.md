@@ -21,9 +21,16 @@ process (`worker.busy`).
 
 The kernel compiles a worker once per package and wasmtime version and keeps the native code on
 the modules volume (`workers/.cache/<package sha256>-<engine>.cwasm`, mode 0600 in a directory of
-mode 0700); the next start loads it from there in milliseconds instead of compiling again. A
-cache file of another owner or writable by others is not used; files of packages that no longer
-load (trust withdrawn, package replaced, other wasmtime) are removed at the start.
+mode 0700); the next start loads it from there in milliseconds instead of compiling again. Each
+file carries an HMAC-SHA256 under a random secret of the instance kept in the database (created
+on first use, shared by all containers on the database). The kernel reads a file once, without
+following links and only when it belongs to the server's user and nobody else may write it,
+checks the HMAC over the bytes read and loads the code from those bytes; a file that fails any of
+this is removed and the worker compiled again. The cache is used only after the package's
+signature check. Files of this wasmtime whose worker no longer loads (trust withdrawn, package
+replaced) are removed at the start, as are temporary files older than an hour; files of other
+wasmtime versions stay, so containers of two versions can share the volume. `I3CM_WORKER_CACHE=off`
+turns the cache off (every start compiles).
 
 ## The world
 

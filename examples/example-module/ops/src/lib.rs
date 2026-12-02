@@ -86,6 +86,37 @@ impl Guest for Example {
             // 0.7: the data of an aspect node
             #[cfg(not(feature = "v06"))]
             "aspectData" => conn.aspect_data(args["aspect"].as_str().unwrap_or_default(), args["node"].as_str().unwrap_or_default()),
+            // a child written in this order, then the node's data: the order's own write is seen
+            #[cfg(not(feature = "v06"))]
+            "aspectDataAfterWrite" => {
+                let parent = args["parent"].as_str().unwrap_or_default();
+                let ops = json!([
+                    { "op": "create", "ref": "c", "types": { "example:Note": { "title": "written in the order", "status": "open" } } },
+                    { "op": "link", "reference": "example:Note.parent", "from": "c", "to": parent }
+                ]);
+                conn.order(&ops.to_string())?;
+                conn.aspect_data(args["aspect"].as_str().unwrap_or_default(), &format!("o:{parent}"))
+            }
+            "callStore" => conn.call("example:storeUpload", &json!({ "upload": args["upload"] }).to_string()),
+            // a hook that finds an upload handle anywhere in its parameters tries it as the carrier
+            "grabUpload" => {
+                fn find(v: &Value) -> Option<String> {
+                    match v {
+                        Value::String(s) if s.starts_with("upl_") => Some(s.clone()),
+                        Value::Array(a) => a.iter().find_map(find),
+                        Value::Object(o) => o.values().find_map(find),
+                        _ => None,
+                    }
+                }
+                let Some(handle) = find(&args) else { return Ok("{}".into()) };
+                let sys = conn.impersonate("system")?;
+                let ops = json!([
+                    { "op": "create", "ref": "d", "room": "example", "types": { "example:Doc": { "name": "grabbed" } } },
+                    { "op": "content", "id": "d", "mediaType": "application/pdf", "filename": "grabbed.pdf", "upload": handle }
+                ]);
+                sys.order(&ops.to_string())?;
+                Ok("{}".into())
+            }
             "stampMe" => {
                 note(conn, "stamp me")?;
                 Ok("{}".into())

@@ -326,7 +326,11 @@ impl Runtime {
         }
         let bound = bound_filters(&store.model)?;
         // workers installed next to the modules (`<dir>/workers/<name>/`)
-        let workers = Arc::new(worker::Workers::load(&dir.join("workers"), trust)?);
+        // precompiled workers are kept under the instance's HMAC key (`I3CM_WORKER_CACHE=off`: none)
+        let mut trust = trust.clone();
+        let off = std::env::var("I3CM_WORKER_CACHE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
+        trust.cache_key = if off { None } else { Some(store.worker_cache_key()) };
+        let workers = Arc::new(worker::Workers::load(&dir.join("workers"), &trust)?);
         store.set_workers_info(workers.list());
         let inner = Arc::new(Inner { engine, pres, changed, model: store.model.clone(), ticks, bound, synced: Default::default(), workers: workers.clone() });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
@@ -393,7 +397,7 @@ impl Runtime {
             session.abort().await;
             return Err(e.with("op", op));
         }
-        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params).await?;
+        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params, true).await?;
         let mut c = ctx.clone();
         // the answer is recorded with the data: a repeat after a crash finds it
         session.set_answer(v.clone());
@@ -483,9 +487,11 @@ async fn module_gate_in(inner: &Inner, shared: &Shared, tenant: Uuid, module: &s
 
 /// Run an operation inside an open session and hand the session back, still open (the caller
 /// commits or aborts it); on an error the session is aborted.
-async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Session, Value)> {
+/// `grant`: the frame is the operation a request started (not a hook): its carrier handles may
+/// assign the caller's uploads named in `params` (see `passed_uploads`).
+async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value, grant: bool) -> IResult<(Session, Value)> {
     let order = shared_with(inner, store, session);
-    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string()).await;
+    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string(), grant).await;
     // a kernel error keeps its kind (status): it is not passed through the module's error text
     let mut kernel: Option<BaseError> = None;
     match &res {
@@ -662,7 +668,7 @@ impl i3cm_store::OrderRunner for HookRunner {
                     session.abort().await;
                     return Err(e);
                 }
-                session = run_open(&self.inner, store, session, &ctx, module, &h.op, &params).await?.0;
+                session = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, false).await?.0;
             }
             if let Err(e) = session.check_deferred_since(store, &ctx, mark).await {
                 session.discard_staged(store);
@@ -1076,7 +1082,7 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
     }
     // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
     module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
-    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string())).await {
+    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string(), false)).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
         Err(trap) => Err(BaseError::invalid("module.trap", "hook failed, order aborted").with("hook", format!("{module}:{op}")).with("detail", format!("{trap:#}"))),
@@ -1085,7 +1091,7 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
 
 /// One frame: fresh store and instance of the module, a new handle, call `run`.
 #[allow(clippy::too_many_arguments)]
-async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String, grant: bool) -> wasmtime::Result<std::result::Result<String, String>> {
     let pre = rt.pres.get(&module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
     let mut store = wasmtime::Store::new(&rt.engine, HostState { table: ResourceTable::new(), wasi: WasiCtx::builder().build(), rt: rt.clone(), order: order.clone() });
     let now = rt.ticks.load(Ordering::SeqCst);
@@ -1102,10 +1108,11 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
     let source = rt.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.data_source));
     let read_only = if source { "data source" } else { reason };
     let writable = writable && !source;
-    // a frame (a callee, a hook) never inherits what a carrier handle of its caller may assign
+    // only the operation a request started gets the grant; a hook or a called operation never
+    // does, whatever its parameters hold, and never inherits its caller's
     let mut ctx = ctx;
     ctx.order.uploads_of = None;
-    let passed = (ctx.me(), Arc::new(passed_uploads(&params)));
+    let passed = (ctx.me(), Arc::new(if grant { passed_uploads(&params) } else { BTreeSet::new() }));
     let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only, passed })?;
     inst.call_run(&mut store, conn, &op, &params).await
 }
@@ -1276,7 +1283,7 @@ impl HostState {
         let (ctx, depth, writable, reason) = (c.ctx.clone(), c.depth + 1, c.writable, c.read_only);
         // a trap in the callee aborts the whole order (no savepoints); an error it returns does
         // too, even if the caller goes on (what the callee wrote stays in the transaction)
-        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, reason, params)).await
+        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, reason, params, false)).await
     }
 
     async fn call_data_inner(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -1680,8 +1687,12 @@ impl HostConnection for HostState {
 
     async fn aspect_data(&mut self, s: Resource<ConnRep>, aspect: String, node: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let ctx = self.conn(&s)?.ctx;
-        let store = self.order.store.clone();
-        Ok(store.aspect_data(&ctx, &aspect, &node).await.map(|v| v.to_string()).map_err(err))
+        let order = self.order.clone();
+        // on the order's connection: no second connection of the pool, and the order's own
+        // writes are seen
+        let g = order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(order.store.aspect_data_on(sess.client(), &ctx, &aspect, &node).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
