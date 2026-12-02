@@ -263,7 +263,7 @@ fn scaffold_cmd(args: &[String], here: &Path) -> i32 {
         scaffold::Kind::Ops => {
             let code = scaffold::module_code(&source);
             if let Some(bad) = code.operations.iter().find(|o| !scaffold::operation_name_ok(o)) {
-                return fail("i3cm scaffold", &format!("operation {bad:?}: names for scaffolds have letters, digits, _ and -, at most 64 characters"));
+                return fail("i3cm scaffold", &format!("operation {bad:?}: an operation name for scaffolds starts with a letter or _, then letters, digits, _ and -, at most 64 characters"));
             }
             scaffold::ops_rust(&module, &code)
         }

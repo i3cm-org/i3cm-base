@@ -146,8 +146,15 @@ come from. In a repository with `.i3cm/studio.toml`, `i3cm config` shows these v
 There is no merging; versions, branches and merges are git's. `load` stops (exit code 3) when it
 would throw away changes made in the tenant since the last load or save, `save` when it would
 throw away changes made on disk; `--force` goes on. Hidden files and `node_modules` are not
-copied. `load` writes structure, contents and hashes in one order (all or nothing). The files of a
-module in the tenant are read in pages of 500.
+copied. `load` writes structure, contents and hashes in one order (all or nothing). `save` refuses
+to write or delete through a symbolic link: if the repository directory, `i3cm/` or anything below
+it on the way to a file, the file itself included, is one, it stops with
+`<path>: is a symbolic link; not written through it` before it changes anything.
+
+The files of a module in the tenant are read in pages of 500, each file once by its id. The server
+leaves out files the caller cannot read, so a short page is not the last: reading ends at an empty
+page or at a page that brings no new id. After 500 pages the command stops with
+`more than 500 pages of files; the server may ignore offset`.
 
 ## Scaffolds
 
@@ -162,6 +169,25 @@ i3cm scaffold worker --lang rust NAME    # workers/NAME/: a worker against the k
 Existing files are not overwritten without `--force`; the command then names them and writes
 nothing. The WIT files are the ones the program was built with (`wit/module.wit` and
 `wit/worker/worker.wit` of the kernel).
+
+Names are checked before anything is generated, because they end up in paths, tags and code. The
+module name (`name` in `i3cm/module.ts`) starts with a letter, continues with letters, digits, `_`
+or `-` (ASCII) and has at most 64 characters; otherwise every scaffold stops with
+`"<name>": a module name for scaffolds has letters, digits, _ and -, starts with a letter, at most
+64 characters`. For `ops`, each operation name starts with a letter or `_`, continues with letters,
+digits, `_` or `-` and has at most 64 characters; otherwise the command stops with
+`operation "<name>": an operation name for scaffolds starts with a letter or _, then letters,
+digits, _ and -, at most 64 characters`. Nothing is written in either case.
+
+Files are written only inside the repository and never through a symbolic link. If the repository
+directory or an existing part of the way to a file, the file itself included, is a symbolic link,
+the command stops with `<path>: is a symbolic link; not written through it`, also with `--force`,
+and writes nothing.
+
+`i3cm/module.ts` is read by nesting level, after comments are removed: only `export const` at the
+top level starts a declaration, only the entries directly in a list count, and only an entry's own
+keys are read. `export` inside a string and keys of nested objects (`meta: { name: "…" }`) are
+ignored.
 
 `ops` writes `ops/Cargo.toml`, `ops/src/lib.rs`, `ops/wit/module.wit`, `ops/README.md` and
 `ops/.gitignore`. It reads `i3cm/module.ts`: `run` gets one branch per operation declared in

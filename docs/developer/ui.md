@@ -631,7 +631,8 @@ offered when its module has at least one aspect in the tenant (inactive modules 
   carrier opens `module.ts` at its declaration; a hook is listed as phase, event, watched type or
   filter and operation, a schedule as operation and rule, and each entry opens at its own
   declaration, also when several run the same operation. Modules and the files of a module are
-  read in pages of 500.
+  read in pages of 500, each object once by its id; a page without a new id ends the list, and
+  after 500 pages reading stops with an error.
 
 The logic without DOM (catalog index, diagram model, layout, highlighting, issue conversion,
 finding declarations) lives in `ui/lib/` and has unit tests: `node --test ui/test/*.test.mjs` (Node's test runner,
