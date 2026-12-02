@@ -117,6 +117,7 @@ export class BaseVersionHistory extends HTMLElement {
     const id = this.#id, versions = this.#versions;
     if (!versions || this.#loadingMore === id) return;
     this.#loadingMore = id; this.#error = null;
+    if (this.#shown >= versions.length && this.#next != null) this.render();
     const before = Math.min(this.#shown, versions.length);
     try {
       if (this.#shown >= versions.length && this.#next != null) {
@@ -170,7 +171,7 @@ export class BaseVersionHistory extends HTMLElement {
         el("label", {}, el("input", { type: "checkbox", "data-focus": "only", checked: this.#onlyChanges, onchange: (ev) => { this.#onlyChanges = !!ev.target.checked; this.render(); } }), " ", t("only changes"))) : this.#error ? null : el("p", { class: "empty" }, t("No versions.")),
       this.#error ? errLine(this.#error) : null,
       vs.length ? list : null,
-      vs.length > this.#shown || this.#next != null ? el("fluent-button", { size: "small", "data-focus": "more", onclick: () => this.more() }, t("Load more")) : null,
+      vs.length > this.#shown || this.#next != null ? el("fluent-button", { size: "small", "data-focus": "more", "aria-busy": this.#loadingMore === this.#id ? "true" : null, onclick: () => this.more() }, t("Load more")) : null,
       this.#view ? (this.#view.diff ? this.#renderDiff() : this.#renderState()) : null));
   }
 
