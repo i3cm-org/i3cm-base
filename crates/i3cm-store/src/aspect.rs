@@ -521,6 +521,7 @@ impl Store {
     /// The chain of nodes from the top of a view down to `node` (for opening a tree at a node).
     /// An object reached only through a folder of another object has no known chain above it.
     pub async fn aspect_path(&self, ctx: &Ctx, aspect: &str, node: &str, lang: &str) -> Result<Vec<NodeOut>> {
+        self.group_exists(ctx, aspect, node).await?;
         let nav = StoreNav::new(self, ctx);
         let grp = |keys: &[String]| -> Vec<NodeOut> {
             (1..=keys.len())
@@ -788,6 +789,7 @@ impl Store {
     /// Children of a node, one page; every entry carries name, size, change time and inode.
     pub async fn aspect_children_paged(&self, ctx: &Ctx, aspect: &str, node: &str, lang: &str, page: Page) -> Result<Vec<NodeOut>> {
         Self::visible(ctx, aspect)?;
+        self.group_exists(ctx, aspect, node).await?;
         let nav = StoreNav::new(self, ctx);
         let (offset, limit, after) = (page.offset, page.limit, page.after.clone());
         let (mut out, paged) = if is_builtin(aspect) { self.builtin_children(ctx, &nav, aspect, node, lang, page).await? } else { self.children_raw(ctx, &nav, aspect, node, lang, page).await? };
@@ -1047,6 +1049,23 @@ impl Store {
             total,
             rows,
         })
+    }
+
+    /// A group node of a declared aspect exists for the caller only with a readable object below
+    /// it; otherwise every route that takes the node answers `404 aspect.no_group` (details,
+    /// tabs, path, entry, index, children alike). Other nodes pass.
+    async fn group_exists(&self, ctx: &Ctx, aspect: &str, node: &str) -> Result<()> {
+        if is_builtin(aspect) {
+            return Ok(());
+        }
+        let NodeRef::Group(keys) = parse_node(node)? else { return Ok(()) };
+        Self::visible(ctx, aspect)?;
+        let a = self.aspect_def(aspect)?;
+        if self.group_readable(ctx, a, &keys).await? {
+            Ok(())
+        } else {
+            Err(Self::no_group(&keys))
+        }
     }
 
     /// The error for a group the caller cannot see: no readable object below it, or no such key.
@@ -1582,6 +1601,7 @@ impl Store {
 
     /// One entry with metadata as in a listing; `name` overrides the directory name.
     pub async fn aspect_entry(&self, ctx: &Ctx, aspect: &str, node: &str, name: Option<&str>, lang: &str) -> Result<NodeOut> {
+        self.group_exists(ctx, aspect, node).await?;
         let nav = StoreNav::new(self, ctx);
         let mut n = self.node_out_for(&nav, aspect, node, lang).await?;
         n.name = name.map(String::from).or_else(|| fixed_name(&n.node)).unwrap_or_else(|| fs_name(&n.display_name));
@@ -1591,6 +1611,7 @@ impl Store {
 
     /// The index of a node (FUSE: `<name>.md` beside the directory `<name>/`).
     pub async fn aspect_index(&self, ctx: &Ctx, aspect: &str, node: &str, name: Option<&str>, lang: &str) -> Result<String> {
+        self.group_exists(ctx, aspect, node).await?;
         let nav = StoreNav::new(self, ctx);
         let n = self.node_out_for(&nav, aspect, node, lang).await?;
         let dir = name.map(String::from).or_else(|| fixed_name(&n.node)).unwrap_or_else(|| fs_name(&n.display_name));

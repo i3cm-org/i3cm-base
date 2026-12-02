@@ -1,17 +1,31 @@
 # Offer: ONLYOFFICE Docs Community Edition (the official image unchanged) with its WOPI interface
 # as the online office. Written by `i3cm-server offers enable onlyoffice`; start with
-#   docker compose -f compose.ui.yaml -f offers/office/onlyoffice.yaml --env-file offers/office.env up -d
+#   docker compose -f compose.ui.yaml -f offers/office/onlyoffice.yaml -f offers/office.local.yaml \
+#     --env-file offers/office.env --env-file offers/office.local.env up -d
+# offers/office.local.yaml and offers/office.local.env are the operator's (image, tag, memory, …):
+# offers enable creates them once and never changes them.
 # The office has its own network and no published port: the browser reaches it through the web
 # proxy (I3CM_OFFICE_BIND), the office calls the WOPI host at the public base URL.
+# ONLYOFFICE 10 calls a WOPI host on a private address only when its IP filter names that address
+# (`wopi.requireIpFilterRule`); host names and wildcards do not count. The proxy therefore has a
+# fixed address in a fixed office subnet, and the office's filter names exactly that address. The
+# protection against requests to other private addresses stays on (no ALLOW_PRIVATE_IP_ADDRESS).
 services:
   office:
-    image: onlyoffice/documentserver:${I3CM_OFFICE_TAG:-latest}
+    # the version offers enable pinned (I3CM_OFFICE_TAG in offers/office.env); never "latest"
+    image: onlyoffice/documentserver:${I3CM_OFFICE_TAG:?set I3CM_OFFICE_TAG (written by i3cm-server offers enable)}
     environment:
       WOPI_ENABLED: "true"
       # the editor API (conversion, commands) answers only requests signed with this secret;
       # the WOPI interface itself is protected by the kernel's session pass and proof keys
       JWT_ENABLED: "true"
       JWT_SECRET: ${I3CM_OFFICE_JWT:?set I3CM_OFFICE_JWT (written by i3cm-server offers enable onlyoffice)}
+      # the WOPI host is reached through the proxy's fixed address; "allow all" keeps public hosts
+      IP_FILTER_RULES: "allow ${I3CM_OFFICE_PROXY_IP:-172.31.250.2}; allow all"
+    volumes:
+      # periodic save (forcesave every 5 minutes while a document has changes): without it ONLYOFFICE
+      # saves only when the last editor closes; read after local.json, which the image rewrites
+      - ./offers/office/onlyoffice.local.json:/etc/onlyoffice/documentserver/local-production-linux.json:ro
     networks: [office]
     restart: unless-stopped
     deploy:
@@ -34,6 +48,12 @@ services:
     ports: ["${I3CM_OFFICE_BIND:-127.0.0.1:9980}:9980"]
     volumes:
       - ./offers/office/onlyoffice.nginx.conf:/etc/nginx/templates/office.conf.template:ro
-    networks: [default, office]
+    networks:
+      default: {}
+      office:
+        ipv4_address: ${I3CM_OFFICE_PROXY_IP:-172.31.250.2}
 networks:
-  office: {}
+  office:
+    ipam:
+      config:
+        - subnet: ${I3CM_OFFICE_SUBNET:-172.31.250.0/24}

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wasmtime::component::{Component, Linker, ResourceTable};
@@ -42,8 +42,17 @@ pub const MAX_OUTPUT_BYTES: usize = 64 << 20;
 /// Bytes of all outputs of one run from module code (`run-worker`): each file becomes an
 /// upload module code can assign, as with `put-upload`.
 pub const MAX_MODULE_OUTPUT_BYTES: usize = 16 << 20;
-/// Workers module code runs at the same time in one process.
-pub const MODULE_RUNS: usize = 4;
+/// Workers that run at the same time in one process (previews and module code together), unless
+/// `I3CM_WORKER_SLOTS` says otherwise. Each runs on a thread of its own, never on a thread that
+/// serves requests.
+pub const WORKER_SLOTS: usize = 4;
+/// How long a preview waits for a slot before `worker.busy`.
+pub const SLOT_WAIT: Duration = Duration::from_secs(30);
+
+/// The slots of this process: `I3CM_WORKER_SLOTS` (at least 1), else [`WORKER_SLOTS`].
+fn worker_slots() -> usize {
+    std::env::var("I3CM_WORKER_SLOTS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(WORKER_SLOTS)
+}
 /// Output files of one preview.
 pub const MAX_OUTPUT_FILES: usize = 32;
 /// Bytes of the log of one preview.
@@ -262,14 +271,13 @@ struct Loaded {
 /// The installed workers of an instance.
 pub struct Workers {
     engine: Engine,
-    ticks: Arc<AtomicU64>,
     /// Ends the epoch thread when the workers go.
     stop: Arc<std::sync::atomic::AtomicBool>,
     loaded: BTreeMap<String, Loaded>,
     /// Workers that could not be loaded, with the reason.
     broken: BTreeMap<String, String>,
-    /// Runs from module code at the same time.
-    runs: tokio::sync::Semaphore,
+    /// Worker runs at the same time (previews and module code).
+    slots: tokio::sync::Semaphore,
     /// Workers compiled at load (not taken from the cache).
     compiled: u64,
 }
@@ -385,11 +393,10 @@ impl Workers {
     pub fn none() -> Workers {
         Workers {
             engine: engine().expect("wasm engine"),
-            ticks: Arc::new(AtomicU64::new(0)),
             stop: Default::default(),
             loaded: BTreeMap::new(),
             broken: BTreeMap::new(),
-            runs: tokio::sync::Semaphore::new(MODULE_RUNS),
+            slots: tokio::sync::Semaphore::new(worker_slots()),
             compiled: 0,
         }
     }
@@ -482,21 +489,18 @@ impl Workers {
             cache.drop_package(sha, &keep);
         }
         cache.prune(&keep);
-        let ticks = Arc::new(AtomicU64::new(0));
         let stop: Arc<std::sync::atomic::AtomicBool> = Default::default();
         if !loaded.is_empty() {
             let engine = engine.clone();
-            let ticks = ticks.clone();
             let stop = stop.clone();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(TICK_MS));
-                    ticks.fetch_add(1, Ordering::SeqCst);
                     engine.increment_epoch();
                 }
             });
         }
-        Ok(Workers { engine, ticks, stop, loaded, broken, runs: tokio::sync::Semaphore::new(MODULE_RUNS), compiled })
+        Ok(Workers { engine, stop, loaded, broken, slots: tokio::sync::Semaphore::new(worker_slots()), compiled })
     }
 
     /// The installed workers: name, version, description, tools, signature, and the ones that
@@ -546,7 +550,12 @@ impl Workers {
     }
 
     /// Run a worker on the inputs, without tools; nothing is stored. Outputs as base64.
+    /// Previews over the number of slots wait up to [`SLOT_WAIT`], then `worker.busy`.
     pub async fn preview(&self, name: &str, task: &str, inputs: Vec<Input>) -> IResult<Value> {
+        let _permit = match tokio::time::timeout(SLOT_WAIT, self.slots.acquire()).await {
+            Ok(Ok(p)) => p,
+            _ => return Err(busy(name)),
+        };
         let out = self.run(name, task, inputs, RunLimits { timeout: PREVIEW_TIMEOUT, max_output: MAX_OUTPUT_BYTES }).await?;
         use base64::Engine as _;
         let mut v = out.value;
@@ -559,13 +568,13 @@ impl Workers {
         Ok(v)
     }
 
-    /// Run a worker for module code (`run-worker`): one of [`MODULE_RUNS`] at a time in the
-    /// process, waiting at most until the deadline; outputs as bytes for the caller to store.
+    /// Run a worker for module code (`run-worker`) in one of the process's slots, waiting at most
+    /// until the deadline; outputs as bytes for the caller to store.
     pub async fn run_for_module(&self, name: &str, task: &str, inputs: Vec<Input>, timeout: Duration) -> IResult<RunOut> {
         let started = Instant::now();
-        let _permit = match tokio::time::timeout(timeout, self.runs.acquire()).await {
+        let _permit = match tokio::time::timeout(timeout, self.slots.acquire()).await {
             Ok(Ok(p)) => p,
-            _ => return Err(BaseError::new(i3cm_core::ErrorKind::Unavailable, "worker.busy", "too many workers run at the same time").with("worker", name.to_string())),
+            _ => return Err(busy(name)),
         };
         let left = timeout.saturating_sub(started.elapsed());
         self.run(name, task, inputs, RunLimits { timeout: left.min(PREVIEW_TIMEOUT), max_output: MAX_MODULE_OUTPUT_BYTES }).await
@@ -593,26 +602,36 @@ impl Workers {
             too_large: None,
         };
         let timeout = limits.timeout.max(Duration::from_millis(TICK_MS));
-        let mut store = wasmtime::Store::new(&self.engine, state);
-        store.limiter(|s| &mut s.limits);
-        store.set_epoch_deadline((timeout.as_millis() as u64 / TICK_MS).max(1));
-        store.epoch_deadline_trap();
-        let started = Instant::now();
-        let _ = self.ticks.load(Ordering::SeqCst);
         let timed_out = || BaseError::invalid("worker.timeout", "the worker ran out of time").with("seconds", timeout.as_secs_f64());
-        // the epoch deadline stops running code; the outer limit also ends a worker that waits in
-        // the host (a sleep through the WASI clocks)
-        let res = match tokio::time::timeout(timeout + Duration::from_millis(500), async {
-            let inst = l.pre.instantiate_async(&mut store).await?;
-            inst.call_run(&mut store, task, &refs).await
+        // the worker computes on a thread of the blocking pool with a runtime of its own: it never
+        // holds a thread that serves requests (the caller holds a slot meanwhile)
+        let (engine, pre, task) = (self.engine.clone(), l.pre.clone(), task.to_string());
+        let started = Instant::now();
+        let joined = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| BaseError::internal(format!("worker runtime: {e}")))?;
+            let mut store = wasmtime::Store::new(&engine, state);
+            store.limiter(|s| &mut s.limits);
+            store.set_epoch_deadline((timeout.as_millis() as u64 / TICK_MS).max(1));
+            store.epoch_deadline_trap();
+            // the epoch deadline stops running code; the outer limit also ends a worker that waits
+            // in the host (a sleep through the WASI clocks)
+            let res = rt.block_on(async {
+                tokio::time::timeout(timeout + Duration::from_millis(500), async {
+                    let inst = pre.instantiate_async(&mut store).await?;
+                    inst.call_run(&mut store, &task, &refs).await
+                })
+                .await
+            });
+            Ok::<_, BaseError>((res, store.into_data()))
         })
         .await
-        {
+        .map_err(|e| BaseError::internal(format!("worker thread: {e}")))??;
+        let (res, st) = joined;
+        let res = match res {
             Ok(r) => r,
             Err(_) => return Err(timed_out()),
         };
         let ms = started.elapsed().as_millis() as u64;
-        let st = store.into_data();
         if let Some(t) = &st.wanted_tool {
             return Err(needs_tools(name, t));
         }
@@ -693,10 +712,11 @@ impl Drop for Workers {
 /// hash stands for the wasmtime version and its settings: another one compiles again. Native
 /// code is loaded from here, so a file only counts when it carries a valid HMAC-SHA256 under the
 /// instance's secret (`instance_secret` in the database): a file is the 32-byte tag followed by the
-/// precompiled code. It is read once, through a descriptor opened without following links, its
-/// owner and mode checked on that descriptor, the tag checked over the bytes read, and the code
-/// deserialized from those same bytes (no second open). A file with a bad tag is removed and the
-/// worker compiled again.
+/// precompiled code. The directory is opened once and checked on its descriptor; every file step
+/// (open, stat, unlink, rename, listing) is relative to that descriptor. A file is read once,
+/// through a descriptor opened without following links, its owner and mode checked on that
+/// descriptor, the tag checked over the bytes read, and the code deserialized from those same
+/// bytes (no second open). A file with a bad tag is removed and the worker compiled again.
 struct Cache {
     dir: PathBuf,
     engine: Engine,
@@ -705,11 +725,11 @@ struct Cache {
     key: Option<[u8; 32]>,
 }
 
-/// State of the cache directory.
-#[derive(PartialEq, Eq)]
+/// The cache directory: missing, the server's own (opened, its descriptor), or anything else.
+#[cfg(unix)]
 enum DirState {
     Missing,
-    Ok,
+    Ok(rustix::fd::OwnedFd),
     Bad,
 }
 
@@ -753,38 +773,6 @@ impl Cache {
         format!("{sha}-{}.cwasm", self.hash)
     }
 
-    /// The cache directory: missing, the server's own (a real directory, not a link, of this
-    /// process's user, not writable by group or others), or anything else.
-    fn dir_state(&self) -> DirState {
-        match std::fs::symlink_metadata(&self.dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirState::Missing,
-            Err(_) => DirState::Bad,
-            #[cfg(unix)]
-            Ok(m) => {
-                use std::os::unix::fs::MetadataExt;
-                let uid = unsafe { libc::geteuid() };
-                if m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0 { DirState::Ok } else { DirState::Bad }
-            }
-            #[cfg(not(unix))]
-            Ok(m) => {
-                if m.is_dir() { DirState::Ok } else { DirState::Bad }
-            }
-        }
-    }
-
-    /// Cleanup reads and removes only in the server's own directory; otherwise it is skipped
-    /// (logged).
-    fn cleanup_allowed(&self) -> bool {
-        match self.dir_state() {
-            DirState::Ok => true,
-            DirState::Missing => false,
-            DirState::Bad => {
-                tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled workers is not the server's own (a link, another owner or writable by others); not cleaned up");
-                false
-            }
-        }
-    }
-
     /// The tag of a cache file: HMAC over a domain marker, the package's sha256 and the engine
     /// hash (each with its length) and the code, so that a file is valid only for the package
     /// and engine it was made for (a valid file of package A renamed to B's name is refused).
@@ -798,18 +786,63 @@ impl Cache {
         hmac_sha256(key, &m)
     }
 
+    /// The cache directory, opened once and checked on its descriptor: a real directory (the last
+    /// path step is not followed if it is a link), of this process's user, not writable by group
+    /// or others. Every later step works relative to this descriptor, so swapping the path
+    /// afterwards changes nothing. `create`: a missing directory is made with mode 0700.
+    #[cfg(unix)]
+    fn open_dir(&self, create: bool) -> DirState {
+        use rustix::fs::{fstat, mkdirat, openat, FileType, Mode, OFlags, CWD};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = match openat(CWD, &self.dir, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) if create => {
+                match mkdirat(CWD, &self.dir, Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(_) => return DirState::Bad,
+                }
+                match openat(CWD, &self.dir, flags, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(_) => return DirState::Bad,
+                }
+            }
+            Err(rustix::io::Errno::NOENT) => return DirState::Missing,
+            Err(_) => return DirState::Bad,
+        };
+        let Ok(st) = fstat(&fd) else { return DirState::Bad };
+        let uid = unsafe { libc::geteuid() };
+        if FileType::from_raw_mode(st.st_mode) == FileType::Directory && st.st_uid == uid && st.st_mode & 0o022 == 0 {
+            DirState::Ok(fd)
+        } else {
+            DirState::Bad
+        }
+    }
+
     /// The component of a package: from the cache, or compiled (and kept). `true`: compiled.
     fn component(&self, sha: &str, wasm: &[u8]) -> wasmtime::Result<(Component, bool)> {
-        let Some(key) = &self.key else { return Ok((Component::new(&self.engine, wasm)?, true)) };
-        let path = self.dir.join(self.file_name(sha));
-        let dir = self.dir_state();
-        if dir == DirState::Bad {
-            // not our own directory (a link, another owner, writable by others): neither read nor
-            // write anything there
-            tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled workers is not the server's own; compiling without the cache");
-            return Ok((Component::new(&self.engine, wasm)?, true));
+        #[cfg(unix)]
+        if let Some(key) = &self.key {
+            return self.component_cached(key, sha, wasm);
         }
-        if let Some((bytes, file)) = if dir == DirState::Ok { self.read_own(&path) } else { None } {
+        Ok((Component::new(&self.engine, wasm)?, true))
+    }
+
+    #[cfg(unix)]
+    fn component_cached(&self, key: &[u8; 32], sha: &str, wasm: &[u8]) -> wasmtime::Result<(Component, bool)> {
+        let name = self.file_name(sha);
+        let dir = match self.open_dir(false) {
+            DirState::Bad => {
+                // not our own directory (a link, another owner, writable by others): neither read
+                // nor write anything there
+                tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled workers is not the server's own; compiling without the cache");
+                return Ok((Component::new(&self.engine, wasm)?, true));
+            }
+            DirState::Missing => None,
+            DirState::Ok(fd) => Some(fd),
+        };
+        if let Some(fd) = &dir
+            && let Some((bytes, file)) = Self::read_at(fd, &name)
+        {
             let (tag, code) = bytes.split_at(bytes.len().min(32));
             if tag.len() == 32 && same_tag(tag, &self.mac(key, sha, code)) {
                 // SAFETY: the bytes carry the instance's HMAC over this package's sha256, this
@@ -822,134 +855,145 @@ impl Cache {
                         let _ = file.set_modified(std::time::SystemTime::now());
                         return Ok((c, false));
                     }
-                    Err(e) => tracing::warn!(file = %path.display(), "precompiled worker not usable, compiling again: {e:#}"),
+                    Err(e) => tracing::warn!(file = %name, "precompiled worker not usable, compiling again: {e:#}"),
                 }
             } else {
-                tracing::warn!(file = %path.display(), "precompiled worker without a valid signature of this instance; removed, compiling again");
+                tracing::warn!(file = %name, "precompiled worker without a valid signature of this instance (or too short); removed, compiling again");
             }
-            let _ = std::fs::remove_file(&path);
+            let _ = rustix::fs::unlinkat(fd, name.as_str(), rustix::fs::AtFlags::empty());
         }
         let code = self.engine.precompile_component(wasm)?;
         // SAFETY: just made by this engine
         let comp = unsafe { Component::deserialize(&self.engine, &code)? };
         let mut file = self.mac(key, sha, &code).to_vec();
         file.extend_from_slice(&code);
-        if let Err(e) = self.store(&path, &file) {
-            tracing::warn!(file = %path.display(), "precompiled worker not kept: {e}");
+        let stored = match dir {
+            Some(fd) => Self::store_at(&fd, &name, &file),
+            None => match self.open_dir(true) {
+                DirState::Ok(fd) => Self::store_at(&fd, &name, &file),
+                _ => Err(std::io::Error::other("the cache directory is not the server's own")),
+            },
+        };
+        if let Err(e) = stored {
+            tracing::warn!(file = %name, "precompiled worker not kept: {e}");
         }
         Ok((comp, true))
     }
 
-    /// The bytes of a cache file, read through one descriptor: not a link, a regular file of this
-    /// process's user that nobody else may write, in a directory of the same kind. `None`: not
-    /// there or not acceptable (logged).
-    fn read_own(&self, path: &Path) -> Option<(Vec<u8>, std::fs::File)> {
+    /// The bytes of a cache file in the directory `dir`, read through one descriptor: not a link,
+    /// a regular file of this process's user that nobody else may write. `None`: not there or not
+    /// acceptable (removed, logged).
+    #[cfg(unix)]
+    fn read_at(dir: &rustix::fd::OwnedFd, name: &str) -> Option<(Vec<u8>, std::fs::File)> {
+        use rustix::fs::{openat, AtFlags, Mode, OFlags};
         use std::io::Read;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-            let uid = unsafe { libc::geteuid() };
-            let mut f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-                Err(e) => {
-                    tracing::warn!(file = %path.display(), "precompiled worker not opened (a link?), compiling again: {e}");
-                    let _ = std::fs::remove_file(path);
-                    return None;
-                }
-            };
-            let m = f.metadata().ok()?;
-            if !m.is_file() || m.uid() != uid || m.mode() & 0o022 != 0 || m.len() > MAX_CACHE_FILE {
-                tracing::warn!(file = %path.display(), "precompiled worker not of this server or writable by others; removed, compiling again");
-                let _ = std::fs::remove_file(path);
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::geteuid() };
+        let fd = match openat(dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return None,
+            Err(e) => {
+                tracing::warn!(file = %name, "precompiled worker not opened (a link?), compiling again: {e}");
+                let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
                 return None;
             }
-            let mut b = Vec::with_capacity(m.len() as usize);
-            f.by_ref().take(MAX_CACHE_FILE).read_to_end(&mut b).ok()?;
-            Some((b, f))
+        };
+        let mut f = std::fs::File::from(fd);
+        let m = f.metadata().ok()?;
+        if !m.is_file() || m.uid() != uid || m.mode() & 0o022 != 0 || m.len() > MAX_CACHE_FILE {
+            tracing::warn!(file = %name, "precompiled worker not of this server or writable by others; removed, compiling again");
+            let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
+            return None;
         }
-        #[cfg(not(unix))]
-        {
-            let mut b = vec![];
-            let mut f = std::fs::File::open(path).ok()?;
-            f.by_ref().take(MAX_CACHE_FILE).read_to_end(&mut b).ok()?;
-            Some((b, f))
-        }
+        let mut b = Vec::with_capacity(m.len() as usize);
+        f.by_ref().take(MAX_CACHE_FILE).read_to_end(&mut b).ok()?;
+        Some((b, f))
     }
 
-    fn store(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    /// Write a cache file in `dir`: a new temporary file (mode 0600, never an existing one or a
+    /// link), then renamed in the same directory.
+    #[cfg(unix)]
+    fn store_at(dir: &rustix::fd::OwnedFd, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        use rustix::fs::{openat, renameat, Mode, OFlags};
         use std::io::Write;
-        if self.dir_state() == DirState::Missing {
-            // created with mode 0700 whatever the umask (an existing directory is never changed:
-            // changing it could follow a link)
-            let mut db = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut db, 0o700);
-            match db.create(&self.dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
-        }
-        if self.dir_state() != DirState::Ok {
-            return Err(std::io::Error::other("the cache directory is not the server's own"));
-        }
-        let tmp = self.dir.join(format!(".tmp-{}", uuid::Uuid::new_v4().simple()));
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?
-        };
-        #[cfg(not(unix))]
-        let mut f = std::fs::File::create(&tmp)?;
+        let tmp = format!(".tmp-{}", uuid::Uuid::new_v4().simple());
+        let fd = openat(dir, tmp.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))?;
+        let mut f = std::fs::File::from(fd);
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        renameat(dir, tmp.as_str(), dir, name)?;
+        Ok(())
+    }
+
+    /// The names in the cache directory with their age (not following links), for cleanup; only
+    /// in the server's own directory, otherwise nothing (logged).
+    #[cfg(unix)]
+    fn entries(&self) -> Option<(rustix::fd::OwnedFd, Vec<(String, Duration)>)> {
+        let fd = match self.open_dir(false) {
+            DirState::Ok(fd) => fd,
+            DirState::Missing => return None,
+            DirState::Bad => {
+                tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled workers is not the server's own (a link, another owner or writable by others); not cleaned up");
+                return None;
+            }
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let mut out = vec![];
+        for e in rustix::fs::Dir::read_from(&fd).ok()?.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n == "." || n == ".." {
+                continue;
+            }
+            let age = rustix::fs::statat(&fd, n.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW).map(|st| Duration::from_secs((now - i64::from(st.st_mtime)).max(0) as u64)).unwrap_or_default();
+            out.push((n, age));
+        }
+        Some((fd, out))
     }
 
     /// Remove the cache files of a package (every engine) at once: its signature check failed or
     /// it is no longer trusted. A file a worker of this process loaded (`keep`) stays.
     fn drop_package(&self, sha: &str, keep: &std::collections::BTreeSet<String>) {
-        if !self.cleanup_allowed() {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
-        let prefix = format!("{sha}-");
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with(&prefix) && n.ends_with(".cwasm") && !keep.contains(&n) {
-                tracing::info!(file = %n, "precompiled worker of a package no longer trusted removed");
-                let _ = std::fs::remove_file(e.path());
+        #[cfg(unix)]
+        {
+            let Some((fd, names)) = self.entries() else { return };
+            let prefix = format!("{sha}-");
+            for (n, _) in names {
+                if n.starts_with(&prefix) && n.ends_with(".cwasm") && !keep.contains(&n) {
+                    tracing::info!(file = %n, "precompiled worker of a package no longer trusted removed");
+                    let _ = rustix::fs::unlinkat(&fd, n.as_str(), rustix::fs::AtFlags::empty());
+                }
             }
         }
+        #[cfg(not(unix))]
+        let _ = (sha, keep);
     }
 
     /// Remove what nobody uses any more: this engine's cache files not named in `keep` once they
     /// are unchanged for an hour (another live process of the same engine on the volume may still
-    /// use a younger one), temporary files older than an hour, and files of other engines unchanged
-    /// for 30 days (a rolling deploy keeps the other version's cache meanwhile).
+    /// use a younger one; a hit refreshes the time), temporary files older than an hour, and files
+    /// of other engines unchanged for 30 days (a rolling deploy keeps the other version's cache).
     fn prune(&self, keep: &std::collections::BTreeSet<String>) {
-        if !self.cleanup_allowed() {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
-        let ours = format!("-{}.cwasm", self.hash);
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            let age = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).unwrap_or_default();
-            let remove = if n.starts_with(".tmp-") {
-                age > CACHE_TMP_AGE
-            } else if n.ends_with(&ours) {
-                !keep.contains(&n) && age > CACHE_UNUSED_AGE
-            } else if n.ends_with(".cwasm") {
-                age > CACHE_FOREIGN_AGE
-            } else {
-                false
-            };
-            if remove {
-                let _ = std::fs::remove_file(e.path());
+        #[cfg(unix)]
+        {
+            let Some((fd, names)) = self.entries() else { return };
+            let ours = format!("-{}.cwasm", self.hash);
+            for (n, age) in names {
+                let remove = if n.starts_with(".tmp-") {
+                    age > CACHE_TMP_AGE
+                } else if n.ends_with(&ours) {
+                    !keep.contains(&n) && age > CACHE_UNUSED_AGE
+                } else if n.ends_with(".cwasm") {
+                    age > CACHE_FOREIGN_AGE
+                } else {
+                    false
+                };
+                if remove {
+                    let _ = rustix::fs::unlinkat(&fd, n.as_str(), rustix::fs::AtFlags::empty());
+                }
             }
         }
+        #[cfg(not(unix))]
+        let _ = keep;
     }
 }
 
@@ -961,6 +1005,10 @@ fn verdict_name(v: Verdict) -> &'static str {
         Verdict::Skipped => "skipped",
         Verdict::Failed => "failed",
     }
+}
+
+fn busy(name: &str) -> BaseError {
+    BaseError::new(i3cm_core::ErrorKind::Unavailable, "worker.busy", "too many workers run at the same time").with("worker", name.to_string())
 }
 
 fn unknown(name: &str) -> BaseError {

@@ -10,7 +10,7 @@ mod engine;
 mod parse;
 mod render;
 
-pub use engine::{run, Fut, Node, Tree};
+pub use engine::{run, run_limited, Fut, Limits, Node, Tree};
 pub use parse::{check, parse, supported};
 pub use render::render;
 
@@ -262,6 +262,19 @@ pub enum Rec {
 pub struct Response {
     pub status: i32,
     pub records: Vec<Rec>,
+    /// The call stopped at a limit (nodes or time) before it was complete; the caller answers
+    /// `tools.too_large` instead of a partial result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub too_large: Option<TooLarge>,
+}
+
+/// Which limit a call reached.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TooLarge {
+    /// `nodes` or `time`.
+    pub limit: String,
+    pub max_nodes: usize,
+    pub max_seconds: u64,
 }
 
 /// A rejected call (unknown option, missing operand).

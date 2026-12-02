@@ -1048,6 +1048,13 @@ async fn group_tabs_list_the_objects_below_the_group() {
     // an invented group key is not found either, for everyone
     assert_eq!(env.admin.aspect_tab("sample:mailbox", "g:1999-01-01", "mails", &[]).await.unwrap_err().error_id(), Some("aspect.no_group"));
     assert_eq!(env.admin.aspect_node("sample:mailbox", "g:1999-01-01").await.unwrap_err().status(), Some(404));
+    // and on every other route that takes a node: path, entry, index, children
+    for route in ["path", "entry", "index", "children"] {
+        let e = env.admin.get_q_value(&format!("/aspects/sample:mailbox/{route}"), &[("node", "g:1999-01-01")]).await.unwrap_err();
+        assert_eq!((e.status(), e.error_id()), (Some(404), Some("aspect.no_group")), "{route}: {e:?}");
+        let e = nobody.get_q_value(&format!("/aspects/sample:mailbox/{route}"), &[("node", "g:2026-11-24")]).await.unwrap_err();
+        assert_eq!((e.status(), e.error_id()), (Some(404), Some("aspect.no_group")), "{route} without a readable object: {e:?}");
+    }
 }
 
 #[tokio::test]
@@ -1123,6 +1130,38 @@ async fn group_tab_sort_in_memory_has_a_limit() {
     let e = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "3")]).await.unwrap_err();
     assert_eq!(e.error_id(), Some("aspect.sort_too_large"));
     assert_eq!(e.status(), Some(400));
+}
+
+/// Exporting a group tab has a limit (`MAX_GROUP_TAB_ROWS`): beyond it `aspect.tab_too_large`,
+/// while pages still answer with the total. The rows are copies of one mail made in SQL.
+#[tokio::test]
+async fn group_tab_export_has_a_limit() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("m", None, json!({"sample:Mail": {"receivedAt": "2031-03-03T08:00:00+01:00", "sender": "bulk@example.org", "subject": "copy"}}));
+    let m = env.admin.order(&o).await.unwrap().created["m"];
+    let c = env.store.client().await.unwrap();
+    let copies = i3cm_store::aspect::MAX_GROUP_TAB_ROWS;
+    c.execute("CREATE TEMP TABLE copies AS SELECT gen_random_uuid() AS nid FROM generate_series(1, $1::bigint)", &[&copies]).await.unwrap();
+    c.execute("INSERT INTO object SELECT o.tenant_id, n.nid, o.created_by, o.created_at, o.created_txn FROM object o, copies n WHERE o.tenant_id=$1 AND o.id=$2", &[&env.init.tenant, &m]).await.unwrap();
+    // every row of the mail keyed by object_id (state, types, change, the type's own table)
+    let tables: Vec<String> = c
+        .query("SELECT table_name FROM information_schema.columns WHERE table_schema = current_schema() AND column_name = 'object_id' AND table_name NOT IN ('lease', 'wopi_session', 'wopi_buffer', 'filter_event')", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    for t in tables {
+        let cols: Vec<String> = c.query("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position", &[&t]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        let sel: Vec<String> = cols.iter().map(|k| if k == "object_id" { "n.nid".to_string() } else { format!("x.\"{k}\"") }).collect();
+        let list: Vec<String> = cols.iter().map(|k| format!("\"{k}\"")).collect();
+        c.execute(&format!("INSERT INTO \"{t}\" ({}) SELECT {} FROM \"{t}\" x, copies n WHERE x.tenant_id=$1 AND x.object_id=$2", list.join(", "), sel.join(", ")), &[&env.init.tenant, &m]).await.unwrap();
+    }
+    let page = env.admin.aspect_tab("sample:mailbox", "g:2031-03-03", "mails", &[("limit", "5")]).await.unwrap();
+    assert_eq!(page["total"].as_i64(), Some(copies + 1), "{}", page["total"]);
+    let e = env.admin.aspect_tab_export("sample:mailbox", "g:2031-03-03", "mails", "csv").await.unwrap_err();
+    assert_eq!((e.status(), e.error_id()), (Some(400), Some("aspect.tab_too_large")), "{e:?}");
 }
 
 #[tokio::test]

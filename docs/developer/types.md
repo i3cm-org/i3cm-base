@@ -130,7 +130,8 @@ A column that is a plain attribute of the entry type itself sorts in the databas
 amounts by value and every other value as lower-case text, with empty cells last; a text attribute
 holding "10" and "9" sorts as text. An export (CSV, XLSX) holds at most 20,000
 rows; open a deeper group for more. A group the caller cannot read any object of does not exist for
-them (`aspect.no_group`). Each level of `groupTabs` is a record; tab names must not be empty, and the
+them: every route that takes the node (details, tabs, `path`, `entry`, `index`, `children`)
+answers `404 aspect.no_group`, the same as for a group key that does not exist. Each level of `groupTabs` is a record; tab names must not be empty, and the
 column labels of a tab must be distinct.
 
 A file may name a list of sources, `"mail.md": ["_texts.md", "_texts.txt"]`: the first one present

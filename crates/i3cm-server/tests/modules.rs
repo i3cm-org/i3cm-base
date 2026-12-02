@@ -571,6 +571,21 @@ fn module_queries_page_through_filter_expressions_and_read_references() {
     });
 }
 
+/// Wait until the tenant is open for this process and no sync of it is running or queued: a
+/// scheduler pass skips a tenant that is still syncing, so a test ticks only after this event.
+async fn ready(e: &Env) {
+    for _ in 0..600 {
+        if e.store.tenant_open(e.tenant).await.unwrap_or(false) {
+            let st = e.store.sync_status();
+            if st["running"] == json!(0) && st["queuedBackground"] == json!(0) && st["queuedRequested"] == json!(0) {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("tenant not ready: {}", e.store.sync_status());
+}
+
 #[test]
 fn the_scheduler_runs_a_due_operation_exactly_once_with_two_containers() {
     rt().block_on(async {
@@ -585,6 +600,7 @@ fn the_scheduler_runs_a_due_operation_exactly_once_with_two_containers() {
         if secs > 50 {
             tokio::time::sleep(std::time::Duration::from_secs(61 - secs)).await;
         }
+        ready(&e).await;
         let (a, b) = tokio::join!(e.rt.tick("one"), rt2.tick("two"));
         let _ = (a.unwrap(), b.unwrap());
         let ticks = e.notes().await.into_iter().filter(|n| n.starts_with("tick")).count();
@@ -1958,6 +1974,7 @@ fn module_and_tenant_generators_follow_their_origin() {
             (me["id"].as_str().or(me["account"].as_str()).unwrap().to_string(), ())
         };
         // the module's schedules are module generators under its carrier
+        ready(&e).await;
         e.rt.tick("one").await.unwrap();
         let (_, all) = e.get("/v1/generators").await;
         let sched = all.as_array().unwrap().iter().find(|g| g["name"] == "schedule:tick").cloned().expect("schedule as module generator");
@@ -2001,6 +2018,7 @@ fn module_and_tenant_generators_follow_their_origin() {
             let c = e.store.client().await.unwrap();
             c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&tid).unwrap()]).await.unwrap();
         }
+        ready(&e).await;
         e.rt.tick("one").await.unwrap();
         assert_eq!(e.notes().await.into_iter().filter(|n| n == "routine").count(), 1, "the tenant generator ran once, as its carrier");
         let c = e.store.client().await.unwrap();
@@ -4488,7 +4506,9 @@ fn twin_catalog() -> (PathBuf, PathBuf) {
 fn a_lifecycle_module_reaching_another_pending_one_is_synced_after_it() {
     rt().block_on(async {
         let (cat, dir) = twin_catalog();
-        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        // a database of its own: the twin catalog differs from the example catalog of the shared
+        // database, whose syncs (other tests, operator passes over all tenants) would reach this tenant
+        let e = Env::with_dir(&cat, &db_named("twin_pending_test"), &dir).await;
         e.activate().await;
         let (code, v) = e.post("/v1/modules/twin/activate", json!({})).await;
         assert_eq!(code, 200, "{v}");
@@ -4642,7 +4662,9 @@ const TENANT_SYNC_KEY: &str = "hashtextextended('i3cm-sync:' || ($1::uuid)::text
 fn a_held_module_whose_upgrade_reaches_its_own_hooks_recovers() {
     rt().block_on(async {
         let (cat, dir) = twin_catalog();
-        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        // a database of its own: the twin catalog differs from the example catalog of the shared
+        // database, whose syncs (other tests, operator passes over all tenants) would reach this tenant
+        let e = Env::with_dir(&cat, &db_named("twin_held_test"), &dir).await;
         e.activate().await;
         let (code, v) = e.post("/v1/modules/twin/activate", json!({})).await;
         assert_eq!(code, 200, "{v}");
@@ -4805,7 +4827,8 @@ fn the_live_instance_started_last_decides_which_catalog_a_tenant_follows() {
             }
         };
         let x = serving(model.clone()).await;
-        let t = x.init_tenant(&format!("stale-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let init = x.init_tenant(&format!("stale-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let t = init.tenant;
         // a second instance of X, started before Y
         let x2 = serving(model.clone()).await;
         assert!(x2.tenant_synced(t).await.unwrap());
@@ -4823,6 +4846,19 @@ fn the_live_instance_started_last_decides_which_catalog_a_tenant_follows() {
         let s = x2.sync_modules(t).await.unwrap();
         assert!(s.changes.is_empty() && s.warnings.iter().any(|w| w.starts_with("superseded")), "{s:?}");
         assert_eq!(x2.sync_status()["supersededTenants"], json!(1), "{}", x2.sync_status());
+        // the older container reports module.stale (control panel, operator status) and changes
+        // no profiles; the later one does not
+        let profiles = "SELECT md5(coalesce((SELECT string_agg(p::text, ',' ORDER BY p::text) FROM profile p WHERE p.tenant_id=$1), '') || coalesce((SELECT string_agg(r::text, ',' ORDER BY r::text) FROM profile_right r WHERE r.tenant_id=$1), ''))";
+        let before: String = c.query_one(profiles, &[&t]).await.unwrap().get(0);
+        x2.sync_modules(t).await.unwrap();
+        let after: String = c.query_one(profiles, &[&t]).await.unwrap().get(0);
+        assert_eq!(after, before, "the older container writes no profiles");
+        assert_eq!(x2.sync_status()["stale"], json!(true), "{}", x2.sync_status());
+        assert_eq!(y.sync_status()["stale"], json!(false), "{}", y.sync_status());
+        let (addr, _srv) = serve_with(x2.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let mods: Value = reqwest::Client::new().get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+        let example = mods.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
+        assert_eq!(example["stale"]["error_id"], json!("module.stale"), "{example}");
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert_ne!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"), "Y's record stands");
         // a rollback: an instance of X started after Y brings the tenant back to X first
@@ -5225,6 +5261,42 @@ fn modules_with_workers(tag: &str) -> PathBuf {
     mods
 }
 
+/// Previews run on threads of their own: a server with 2 request threads and 20 previews of a
+/// worker computing 2 s each still answers `/health` within 100 ms every time; previews over the
+/// number of slots wait, and all 20 end.
+#[test]
+fn previews_leave_the_request_threads_free() {
+    let two = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    two.block_on(async {
+        let mods = modules_with_workers("threads");
+        let e = Env::with_dir(&example().0, &db_url(), &mods).await;
+        let h = upload_small(&e, b"# Title\n\nsome text\n").await;
+        let mut runs = vec![];
+        for _ in 0..20 {
+            let (http, url, tok, h) = (e.http.clone(), format!("{}/v1/workers/mdplain/preview", e.base), e.token.clone(), h.clone());
+            runs.push(tokio::spawn(async move {
+                let r = http.post(url).bearer_auth(tok).json(&json!({"task": {"probe": {"spinMs": 2000}}, "inputs": [{"name": "md", "upload": h, "mediaType": "text/markdown"}]})).send().await.unwrap();
+                r.status().as_u16()
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut slowest = std::time::Duration::ZERO;
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            let r = e.http.get(format!("{}/health", e.base)).send().await.unwrap();
+            assert!(r.status().is_success());
+            slowest = slowest.max(t.elapsed());
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let mut codes = vec![];
+        for r in runs {
+            codes.push(r.await.unwrap());
+        }
+        assert!(codes.iter().all(|c| *c == 200), "all previews end: {codes:?}");
+        assert!(slowest < std::time::Duration::from_millis(100), "/health answered in {slowest:?}");
+    });
+}
+
 /// `call-data` (WIT 0.7) runs only operations marked `dataSource`: another one is refused with
 /// `module.not_data_source` before it runs; a data source called so still cannot write.
 #[test]
@@ -5434,6 +5506,11 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     b[n - 1] ^= 0xff;
     std::fs::write(cache.join(&f), &b).unwrap();
     assert_eq!(load(&foreign).compiled(), 1, "the changed file is compiled again");
+    // a file shorter than the tag is refused and replaced
+    let f = cwasm()[0].clone();
+    std::fs::write(cache.join(&f), b"too short").unwrap();
+    assert_eq!(load(&foreign).compiled(), 1, "the short file is compiled again");
+    assert!(std::fs::metadata(cache.join(&f)).unwrap().len() > 32, "replaced by a full file");
     // a link in place of the file is not followed
     #[cfg(unix)]
     {

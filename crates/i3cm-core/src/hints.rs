@@ -141,6 +141,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ("module.no_sources", "pack the module with its sources and install it again"),
     ("module.not_installed", "install the module package with i3cm-server module install first"),
     ("module.read_only", "write in an operation or an after hook, not in a before hook or an operation marked as a data source"),
+    ("module.stale", "nothing to do while the rollout runs; once the containers run the same module state the tenant is synced to it"),
+    ("tools.too_large", "narrow the call: -maxdepth N, a deeper working directory or path, or a more specific aspect"),
     ("module.not_data_source", "mark the operation `dataSource: true` in its module, or call it with call()"),
     ("instance.no_generation", "start the instance again; if it keeps failing, check the server_generation sequence of the database"),
     ("worker.out_of_memory", "give the worker smaller inputs; work that needs more memory belongs in a drone"),

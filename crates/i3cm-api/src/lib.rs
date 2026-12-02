@@ -639,6 +639,12 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
             .unwrap_or_default();
     // version and checksum of the installed package (installer), or of the image's bundle
     let installed = m.store.installed_packages().await?;
+    // this container serves the tenant with an older module state than a live container started
+    // later: it shows the tenant as that one left it and writes no profiles
+    let stale = m.store.serves_superseded(r.ctx.tenant).then(|| {
+        let e = BaseError::conflict("module.stale", "this container runs an older module state than a live container; it serves the tenant as that one left it and changes no profiles");
+        json!({ "error_id": e.error_id, "description": e.description, "hint": i3cm_core::hints::hint_for("module.stale") })
+    });
     let list: Vec<Value> = m
         .store
         .model
@@ -658,6 +664,7 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 "operations": x.operations.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
                 "code": m.rt.is_some() && !x.operations.is_empty() && !changed.contains(&x.name),
                 "loadError": load_error,
+                "stale": stale,
                 // browser code: the entry under modules/<name>/ and the texts for t(key)
                 "ui": x.ui,
                 "i18n": if x.ui.is_some() { json!(x.i18n) } else { Value::Null },
@@ -999,9 +1006,6 @@ struct PreviewBody {
 /// Run an installed worker on inputs the caller may read (tenant administrators); nothing is
 /// stored. Inputs are object ids (content read with the caller's rights) or the caller's own
 /// completed uploads, never checksums.
-/// Previews running at the same time (each may hold up to 64 MiB of inputs and 256 MiB of memory).
-static PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-
 async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>, Json(b): Json<PreviewBody>) -> R<Response> {
     use i3cm_wasm::worker::{Input, MAX_INPUTS, MAX_INPUT_BYTES};
     let r = auth(&m.store, &h).await?;
@@ -1014,16 +1018,8 @@ async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
     if b.inputs.len() > MAX_INPUTS {
         return Err(BaseError::invalid("worker.too_large", "too many inputs").with("what", "inputs").with("max", MAX_INPUTS).into());
     }
-    let _permit = match tokio::time::timeout(std::time::Duration::from_secs(10), PREVIEWS.acquire()).await {
-        Ok(Ok(p)) => p,
-        _ => {
-            return Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error_id": "worker.busy", "description": "too many previews at the same time", "params": {}, "hint": i3cm_core::hints::hint_for("worker.busy")})),
-            )
-                .into_response())
-        }
-    };
+    // the worker runs in one of the process's slots (`I3CM_WORKER_SLOTS`), on a thread of its own;
+    // a preview over the slots waits up to 30 s, then `503 worker.busy`
     let bad = |d: &str| BaseError::invalid("worker.bad_input", d.to_string());
     let too_large = || BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES);
     let read = |path: std::path::PathBuf| async move { tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}"))) };
@@ -1760,7 +1756,22 @@ async fn tool_call(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>, 
     }
     i3cm_tools::check(&call).map_err(tool_error)?;
     let tree = FsTree::new(&s, &r.ctx, &r.lang);
-    Ok(Json(serde_json::to_value(i3cm_tools::run(&tree, &call).await).unwrap_or_default()))
+    let res = limited(i3cm_tools::run(&tree, &call).await)?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+/// A tool call that reached its limit (nodes or time) answers `tools.too_large`, never a partial
+/// result.
+fn limited(res: i3cm_tools::Response) -> Result<i3cm_tools::Response, ApiError> {
+    match &res.too_large {
+        None => Ok(res),
+        Some(t) => Err(BaseError::invalid("tools.too_large", "the call goes through more of the tree than one call may")
+            .with("limit", t.limit.clone())
+            .with("maxNodes", t.max_nodes)
+            .with("maxSeconds", t.max_seconds)
+            .hint("narrow it: -maxdepth N, a deeper working directory or path, or a more specific aspect")
+            .into()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1777,7 +1788,7 @@ async fn tool_exec(State(s): State<Store>, h: HeaderMap, Json(b): Json<ExecBody>
     let mut call = i3cm_tools::parse(&b.argv).map_err(tool_error)?;
     call.req.cwd = if b.cwd.is_empty() { "/".into() } else { b.cwd };
     let tree = FsTree::new(&s, &r.ctx, &r.lang);
-    let res = i3cm_tools::run(&tree, &call).await;
+    let res = limited(i3cm_tools::run(&tree, &call).await)?;
     let (out, err) = i3cm_tools::render(&res);
     Ok(Json(json!({"status": res.status, "records": res.records, "stdout": String::from_utf8_lossy(&out), "stderr": err})))
 }

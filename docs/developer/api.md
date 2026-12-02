@@ -63,7 +63,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | events per answer (`EVENT_BATCH`) | 500 | | — (`next` continues) |
 | content module code reads or hands over (`content`, `text`, `upload`, `put-upload`) (`MAX_MODULE_CONTENT`) | 16 MiB | memory of an order in module code; larger files go through uploads of a client | `module.content_too_large` |
 | uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (not counted against `MAX_OPEN_UPLOADS`) | | `module.too_many_uploads` |
-| outputs of a worker run from module code (`MAX_MODULE_OUTPUT_BYTES`), runs at the same time per process (`MODULE_RUNS`) | 16 MiB; 4, one per order | each file becomes an upload module code assigns | `worker.too_large`, `worker.busy` |
+| outputs of a worker run from module code (`MAX_MODULE_OUTPUT_BYTES`), workers at the same time per process (`WORKER_SLOTS`, `I3CM_WORKER_SLOTS`) | 16 MiB; 4 (previews and module code together), one per order | each file becomes an upload module code assigns | `worker.too_large`, `worker.busy` |
 | objects per batch read (`MAX_BATCH_READ`) | 200 | size of the answer | `objects.too_many` |
 | objects per batch read with `references` (`MAX_BATCH_READ_REFS`) | 50 | references are read per end of each object | `objects.too_many` |
 | versions per page of the version list (`MAX_VERSIONS_PAGE`) | 1000 | details are judged per version of the page | next page with `?after=` (`I3cm-Next`) |
@@ -297,8 +297,10 @@ Inputs are object ids (read with the caller's rights: `404` otherwise) or the ca
 completed uploads, never checksums or bytes (`worker.bad_input`). When the worker declares its
 inputs (`inputs` in `GET /v1/workers`), an object input named `content` is the object's content and
 any other name one of its texts (`md` reads the text `md`); undeclared names are refused. Module
-code runs a worker inside its order with `run-worker` (see `docs/developer/modules.md`). At most 4
-previews run at the same time; a fifth waits up to 10 s, then `503 worker.busy`. Limits: 16 inputs,
+code runs a worker inside its order with `run-worker` (see `docs/developer/modules.md`). Workers run
+on threads of their own, never on the threads that serve requests: at most `I3CM_WORKER_SLOTS` (4)
+at the same time in a process, previews and module code together; a preview over that waits up to
+30 s, then `503 worker.busy`. Limits: 16 inputs,
 64 MiB of inputs, 32 output files and 64 MiB of outputs, 1 MiB of log, 256 MiB of memory, 10 s.
 Errors: `worker.unknown`, `worker.busy`, `worker.changed` (package replaced since the start; restart),
 `worker.needs_tools` (the worker runs tools, see its `tools`),
@@ -758,7 +760,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`; `hint` for tenant administrators only) |
+| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
 | `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
 | `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of its installed package (from the installation record); a module without one carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |

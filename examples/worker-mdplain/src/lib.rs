@@ -37,11 +37,18 @@ mod component {
         fn run(task: String, inputs: Vec<InputRef>) -> Result<Output, Error> {
             let t: serde_json::Value = if task.trim().is_empty() { serde_json::json!({}) } else { serde_json::from_str(&task).map_err(|e| err("worker.bad_task", &format!("the task is not JSON: {e}"), Some("send the task as a JSON object, e.g. {\"pages\": 1}")))? };
             // `probe` (tests of the host's limits, ignored otherwise): `{"spin": true}` runs
-            // until stopped, `{"allocMiB": n}` takes memory, `{"outputMiB": n}` writes a file of
+            // until stopped, `{"spinMs": n}` computes for n ms, `{"allocMiB": n}` takes memory, `{"outputMiB": n}` writes a file of
             // n MiB, `{"file": "text"}` writes `probe.txt`
             if let Some(p) = t.get("probe") {
                 if p["spin"].as_bool() == Some(true) {
                     loop {
+                        std::hint::spin_loop();
+                    }
+                }
+                if let Some(ms) = p["spinMs"].as_u64() {
+                    // compute for that long (tests of the host's threads)
+                    let t = std::time::Instant::now();
+                    while t.elapsed().as_millis() < ms as u128 {
                         std::hint::spin_loop();
                     }
                 }

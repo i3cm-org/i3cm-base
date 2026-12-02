@@ -494,6 +494,13 @@ impl Store {
         Ok(standing.open())
     }
 
+    /// Whether this process serves the tenant with an older module state than a live container
+    /// started later: it serves the tenant as that one left it and writes no profiles
+    /// (`module.stale` in the control panel).
+    pub fn serves_superseded(&self, tenant: Uuid) -> bool {
+        self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).contains(&tenant)
+    }
+
     /// The tenant is served as a later-started live instance of another catalog left it.
     pub(crate) fn note_superseded(&self, tenant: Uuid) {
         if self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).insert(tenant) {
@@ -1030,6 +1037,8 @@ impl Store {
             "generation": self.gate.generation(),
             "liveInstances": live,
             "supersededTenants": self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            // this container runs an older module state than a live one for some tenants
+            "stale": !self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
             "graceSeconds": self.gate.grace_secs.load(Ordering::SeqCst),
             "reclaiming": reclaiming.len(),
             "slots": self.gate.slot_count,

@@ -16,8 +16,9 @@ network or the file system; everything goes through its host.
 Limits in the kernel: 256 MiB of memory (`worker.out_of_memory` when the worker needs more), 16
 inputs and 64 MiB of inputs, 32 output files, 1 MiB of log; outputs 64 MiB in the preview and 16 MiB
 from module code (`worker.too_large`); 10 s in the preview, the rest of the order's deadline from
-module code (`worker.timeout`). Module code runs one worker at a time per order and at most 4 in a
-process (`worker.busy`).
+module code (`worker.timeout`). Workers compute on threads of their own, never on the threads that
+serve requests: at most `I3CM_WORKER_SLOTS` (4) at the same time in a process, previews and module
+code together; module code runs one worker at a time per order (`worker.busy`).
 
 The kernel compiles a worker once per package and wasmtime version and keeps the native code on
 the modules volume (`workers/.cache/<package sha256>-<engine>.cwasm`, mode 0600 in a directory of

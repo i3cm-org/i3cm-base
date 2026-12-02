@@ -1,11 +1,15 @@
 # Offer: Collabora Online (CODE, the official image unchanged) as the online office.
 # Written by `i3cm-server offers enable collabora`; start with
-#   docker compose -f compose.ui.yaml -f offers/office/collabora.yaml --env-file offers/office.env up -d
+#   docker compose -f compose.ui.yaml -f offers/office/collabora.yaml -f offers/office.local.yaml \
+#     --env-file offers/office.env --env-file offers/office.local.env up -d
+# offers/office.local.yaml and offers/office.local.env are the operator's (image, tag, memory, …):
+# offers enable creates them once and never changes them.
 # The office has its own network and no published port: the browser reaches it through the web
 # proxy (I3CM_OFFICE_BIND), the office calls the WOPI host at the public base URL.
 services:
   office:
-    image: collabora/code:${I3CM_OFFICE_TAG:-latest}
+    # the version offers enable pinned (I3CM_OFFICE_TAG in offers/office.env); never "latest"
+    image: collabora/code:${I3CM_OFFICE_TAG:?set I3CM_OFFICE_TAG (written by i3cm-server offers enable)}
     environment:
       # only this WOPI host may open files (no "first host wins")
       aliasgroup1: ${I3CM_PUBLIC_URL:?set I3CM_PUBLIC_URL}

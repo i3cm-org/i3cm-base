@@ -27,6 +27,7 @@ pub const OFFERS: &[Offer] = &[
         files: &[
             ("office/onlyoffice.yaml", include_str!("../../../deploy/offers/office/onlyoffice.yaml")),
             ("office/onlyoffice.nginx.conf", include_str!("../../../deploy/offers/office/onlyoffice.nginx.conf")),
+            ("office/onlyoffice.local.json", include_str!("../../../deploy/offers/office/onlyoffice.local.json")),
         ],
     },
 ];
@@ -50,6 +51,23 @@ pub const TOOLS: &[Offer] = &[
         files: &[("tools/converter.yaml", include_str!("../../../deploy/offers/tools/converter.yaml"))],
     },
 ];
+
+/// The office image versions `offers enable` pins (`I3CM_OFFICE_TAG`): checked releases, never
+/// `latest`. The operator chooses another one in `offers/office.local.env`.
+pub const OFFICE_TAGS: &[(&str, &str)] = &[("onlyoffice", "10.0.0.1"), ("collabora", "26.04.6.2.1")];
+
+/// The operator's own settings next to the generated ones: created once, never changed by
+/// `offers enable` (later files win: `--env-file` and `-f` in this order).
+const LOCAL_ENV: &str = "# Operator settings for the online office; i3cm-server offers enable never changes this file.\n\
+# Values here win over offers/office.env, e.g.\n\
+# I3CM_OFFICE_TAG=10.0.0.1\n\
+# I3CM_OFFICE_MEMORY=6g\n";
+const LOCAL_YAML: &str = "# Operator overrides for the online office (Compose); i3cm-server offers enable never changes\n\
+# this file. Example: another image (a subscription build) or a CPU limit:\n\
+#   services:\n\
+#     office:\n\
+#       image: registry.example.com/office:1.2.3\n\
+services: {}\n";
 
 /// Offers without an overlay: named so the operator knows they exist.
 pub const NOTES: &[(&str, &str)] = &[
@@ -84,10 +102,13 @@ fn env_file(public_url: &str, office_url: &str) -> Result<String> {
     let (_, _, _) = check_url("--public-url", public_url)?;
     let (scheme, host, port) = check_url("office URL", office_url)?;
     // the files of this instance as the office's WOPISrc names them, plain and URL-encoded, as
-    // regular expressions for the proxy (ONLYOFFICE has no host list of its own)
+    // regular expressions for the proxy (ONLYOFFICE has no host list of its own): the base, then
+    // exactly one object id and at most the WOPI suffix `/contents`; the proxy anchors both ends,
+    // so `../` (also encoded) and anything after the id are refused
     let wopi = format!("{}/wopi/files/", public_url.trim().trim_end_matches('/'));
     let enc: String = wopi.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     let rx = |s: &str| s.chars().map(|c| if ".+*?()[]{}|^$\\".contains(c) { format!("\\{c}") } else { c.to_string() }).collect::<String>();
+    let id = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
     let bind = match port {
         Some(p) if scheme == "http" && p != 80 => p.to_string(),
         _ => "127.0.0.1:9980".to_string(),
@@ -99,8 +120,11 @@ fn env_file(public_url: &str, office_url: &str) -> Result<String> {
          I3CM_OFFICE_HOST={host}\n\
          I3CM_OFFICE_BIND={bind}\n\
          I3CM_OFFICE_TLS={}\n\
-         I3CM_WOPI_SRC_RX={}\n\
-         I3CM_WOPI_SRC_RX_ENC={}\n",
+         I3CM_WOPI_SRC_RX={}{id}(/contents)?\n\
+         I3CM_WOPI_SRC_RX_ENC={}{id}(%2Fcontents)?\n\
+         # the office network: the proxy's fixed address there is the one address ONLYOFFICE may call\n\
+         I3CM_OFFICE_SUBNET=172.31.250.0/24\n\
+         I3CM_OFFICE_PROXY_IP=172.31.250.2\n",
         public_url.trim().trim_end_matches('/'),
         office_url.trim().trim_end_matches('/'),
         scheme == "https",
@@ -211,9 +235,16 @@ pub fn enable(dir: &Path, name: &str, public_url: &str, office_url: &str) -> Res
         bail!("no offer {name}; `i3cm-server offers list` names them");
     };
     let mut env = env_file(public_url, office_url)?;
+    let tag = OFFICE_TAGS.iter().find(|(n, _)| *n == name).map(|(_, t)| *t).unwrap_or_default();
+    env.push_str(&format!("# the checked office version (another one goes into offers/office.local.env)\nI3CM_OFFICE_TAG={tag}\n"));
     if name == "onlyoffice" {
-        // the editor API (conversion, commands) answers only signed requests
-        env.push_str(&format!("I3CM_OFFICE_JWT={}\n", secret()?));
+        // the editor API (conversion, commands) answers only signed requests; a secret written
+        // by an earlier run stays (a new one would cut the running office off)
+        let old = std::fs::read_to_string(dir.join("offers/office.env")).ok().and_then(|e| e.lines().find_map(|l| l.strip_prefix("I3CM_OFFICE_JWT=").map(str::to_string))).filter(|j| !j.is_empty());
+        env.push_str(&format!("I3CM_OFFICE_JWT={}\n", match old {
+            Some(j) => j,
+            None => secret()?,
+        }));
     }
     for (rel, content) in o.files {
         write(dir, rel, content)?;
@@ -227,7 +258,21 @@ pub fn enable(dir: &Path, name: &str, public_url: &str, office_url: &str) -> Res
     if name == "collabora" {
         proof_key(dir)?;
     }
-    println!("start: docker compose -f compose.ui.yaml -f offers/office/{name}.yaml --env-file offers/office.env up -d");
+    local_files(dir)?;
+    println!("start: docker compose -f compose.ui.yaml -f offers/office/{name}.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env up -d");
+    Ok(())
+}
+
+/// The operator's files, created once when missing; existing ones are left exactly as they are.
+fn local_files(dir: &Path) -> Result<()> {
+    for (rel, content) in [("office.local.env", LOCAL_ENV), ("office.local.yaml", LOCAL_YAML)] {
+        let p = dir.join("offers").join(rel);
+        if p.exists() {
+            println!("kept {} (the operator's)", p.display());
+        } else {
+            write(dir, rel, content)?;
+        }
+    }
     Ok(())
 }
 
@@ -270,7 +315,8 @@ pub fn external(dir: &Path, office_url: &str, public_url: &str) -> Result<()> {
     let env = env_file(public_url, office_url)?;
     write(dir, "office/external.yaml", include_str!("../../../deploy/offers/office/external.yaml"))?;
     write(dir, "office.env", &env)?;
-    println!("start: docker compose -f compose.ui.yaml -f offers/office/external.yaml --env-file offers/office.env up -d");
+    local_files(dir)?;
+    println!("start: docker compose -f compose.ui.yaml -f offers/office/external.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env up -d");
     Ok(())
 }
 
@@ -284,8 +330,9 @@ mod tests {
         // TLS ends in front: the plain office port only on the loopback address, never on 443
         assert!(e.contains("I3CM_OFFICE_HOST=office.example.com\n") && e.contains("I3CM_OFFICE_BIND=127.0.0.1:9980\n") && e.contains("I3CM_OFFICE_TLS=true\n"), "{e}");
         assert!(!e.contains("443"), "{e}");
-        assert!(e.contains("I3CM_WOPI_SRC_RX=https://erp\\.example\\.com/wopi/files/\n"), "{e}");
-        assert!(e.contains("I3CM_WOPI_SRC_RX_ENC=https%3A%2F%2Ferp\\.example\\.com%2Fwopi%2Ffiles%2F\n"), "{e}");
+        assert!(e.contains("I3CM_WOPI_SRC_RX=https://erp\\.example\\.com/wopi/files/[0-9a-f]{8}-"), "{e}");
+        assert!(e.contains("I3CM_WOPI_SRC_RX_ENC=https%3A%2F%2Ferp\\.example\\.com%2Fwopi%2Ffiles%2F[0-9a-f]{8}-"), "{e}");
+        assert!(e.contains("I3CM_OFFICE_PROXY_IP=172.31.250.2\n") && e.contains("I3CM_OFFICE_SUBNET=172.31.250.0/24\n"), "{e}");
         let e = env_file("http://10.0.0.5:8090", "http://10.0.0.5:9980").unwrap();
         assert!(e.contains("I3CM_OFFICE_HOST=10.0.0.5:9980\n") && e.contains("I3CM_OFFICE_BIND=9980\n"), "{e}");
         assert!(env_file("https://erp", "https://o;rm -rf").is_err());
@@ -377,6 +424,84 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `offers enable` keeps what the operator set: the local files stay untouched, the tag is
+    /// pinned (never `latest`), the office's secret survives a second run.
+    #[test]
+    fn enable_keeps_the_operators_settings_and_pins_the_version() {
+        let dir = std::env::temp_dir().join(format!("i3cm-offers-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        enable(&dir, "onlyoffice", "https://erp.example.com", "https://office.example.com").unwrap();
+        let env1 = std::fs::read_to_string(dir.join("offers/office.env")).unwrap();
+        assert!(env1.contains("I3CM_OFFICE_TAG=10.0.0.1\n"), "{env1}");
+        let jwt = |e: &str| e.lines().find_map(|l| l.strip_prefix("I3CM_OFFICE_JWT=").map(str::to_string)).unwrap();
+        std::fs::write(dir.join("offers/office.local.env"), "I3CM_OFFICE_TAG=9.3.0.1\nI3CM_OFFICE_MEMORY=6g\n").unwrap();
+        std::fs::write(dir.join("offers/office.local.yaml"), "services:\n  office:\n    image: registry.example.com/office:1\n").unwrap();
+        enable(&dir, "onlyoffice", "https://erp.example.com", "https://office.example.com").unwrap();
+        let env2 = std::fs::read_to_string(dir.join("offers/office.env")).unwrap();
+        assert_eq!(jwt(&env1), jwt(&env2), "the secret stays");
+        assert_eq!(std::fs::read_to_string(dir.join("offers/office.local.env")).unwrap(), "I3CM_OFFICE_TAG=9.3.0.1\nI3CM_OFFICE_MEMORY=6g\n");
+        assert!(std::fs::read_to_string(dir.join("offers/office.local.yaml")).unwrap().contains("registry.example.com/office:1"));
+        for o in OFFERS {
+            let (_, yaml) = o.files.iter().find(|(p, _)| p.ends_with(".yaml")).unwrap();
+            assert!(!yaml.contains(":-latest") && yaml.contains("${I3CM_OFFICE_TAG:?"), "{}: no silent latest", o.name);
+            assert!(OFFICE_TAGS.iter().any(|(n, t)| *n == o.name && !t.is_empty() && *t != "latest"), "{}: a pinned tag", o.name);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The office's unauthenticated services are closed at the proxy, and its access log keeps
+    /// no query strings (the access token travels in them).
+    #[test]
+    fn office_proxies_close_unauthenticated_services_and_log_without_query() {
+        for o in OFFERS {
+            let (_, conf) = o.files.iter().find(|(p, _)| p.ends_with(".conf")).unwrap();
+            assert!(conf.contains("access_log /var/log/nginx/access.log office_noquery;") && conf.contains("\"$request_method $uri $server_protocol\""), "{}", o.name);
+            assert!(!conf.contains("$request_uri") && !conf.contains("$args") && !conf.contains("\"$request\""), "{}", o.name);
+        }
+        let c = OFFERS.iter().find(|o| o.name == "collabora").unwrap().files.iter().find(|(p, _)| p.ends_with(".conf")).unwrap().1;
+        for p in ["convert-to", "get-thumbnail", "render-search-result", "extract-link-targets", "extract-document-structure", "transform-document-structure"] {
+            assert!(c.contains(p), "collabora: {p} closed");
+        }
+    }
+
+    /// The WOPISrc filter of the proxy, as nginx applies it (`~*`, anchored in the template):
+    /// only this instance's `/wopi/files/<id>` (and `/contents`), plain or URL-encoded.
+    #[test]
+    fn the_proxy_accepts_only_wopi_files_of_this_instance() {
+        let o = OFFERS.iter().find(|o| o.name == "onlyoffice").unwrap();
+        let (_, conf) = o.files.iter().find(|(p, _)| p.ends_with(".conf")).unwrap();
+        let e = env_file("http://web", "http://web:9980").unwrap();
+        let var = |k: &str| e.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap().to_string();
+        let filters: Vec<regex::Regex> = ["I3CM_WOPI_SRC_RX", "I3CM_WOPI_SRC_RX_ENC"]
+            .iter()
+            .map(|k| {
+                // the pattern exactly as the template writes it, with the variable filled in
+                let line = conf.lines().find(|l| l.contains(&format!("${{{k}}}")) && l.contains("$arg_wopisrc")).unwrap();
+                let pat = line.split('"').nth(1).unwrap().replace(&format!("${{{k}}}"), &var(k));
+                regex::Regex::new(&format!("(?i){pat}")).unwrap()
+            })
+            .collect();
+        let ok = |v: &str| filters.iter().any(|r| r.is_match(v));
+        let id = "0b9f3c2e-5a41-4c7e-9d2a-7f1e8b6c4d30";
+        let enc = |s: &str| s.replace(':', "%3A").replace('/', "%2F");
+        for good in [format!("http://web/wopi/files/{id}"), format!("http://web/wopi/files/{id}/contents"), enc(&format!("http://web/wopi/files/{id}"))] {
+            assert!(ok(&good), "{good} is a file of this instance");
+        }
+        for bad in [
+            "http://web/wopi/files/../../v1/me".to_string(),
+            enc("http://web/wopi/files/../../v1/me"),
+            "http://web/wopi/files/%2E%2E/%2E%2E/v1/me".to_string(),
+            format!("http://web/wopi/files/{id}/../../v1/me"),
+            format!("http://web/wopi/files/{id}x"),
+            format!("http://web/wopi/files/{id}/contents/x"),
+            format!("http://web.evil.example/wopi/files/{id}"),
+            format!("http://evil/?u=http://web/wopi/files/{id}"),
+            "http://web/v1/me".to_string(),
+        ] {
+            assert!(!ok(&bad), "{bad} must be refused");
+        }
+    }
+
     #[test]
     fn onlyoffice_api_is_closed_and_tls_aware() {
         let o = OFFERS.iter().find(|o| o.name == "onlyoffice").unwrap();
@@ -385,7 +510,17 @@ mod tests {
         assert!(yaml.contains("JWT_ENABLED: \"true\"") && yaml.contains("JWT_SECRET: ${I3CM_OFFICE_JWT:?"), "JWT on");
         assert!(conf.contains("ConvertService") && conf.contains("return 403"), "native API closed at the proxy");
         assert!(!conf.contains("X-Forwarded-Proto $scheme"), "the forwarded scheme of a TLS proxy is kept");
-        assert!(conf.contains("frame-ancestors ${I3CM_PUBLIC_URL}"), "only the WOPI host frames the office");
+        assert!(conf.contains("frame-ancestors 'self' ${I3CM_PUBLIC_URL}"), "the office frames its own editor, otherwise only the WOPI host");
+        // ONLYOFFICE 10 calls the WOPI host (a private address) only when its IP filter names it:
+        // the proxy's fixed address in a fixed subnet, nothing broader
+        assert!(yaml.contains("IP_FILTER_RULES: \"allow ${I3CM_OFFICE_PROXY_IP:-172.31.250.2}; allow all\""), "{yaml}");
+        assert!(yaml.contains("ipv4_address: ${I3CM_OFFICE_PROXY_IP:-172.31.250.2}") && yaml.contains("subnet: ${I3CM_OFFICE_SUBNET:-172.31.250.0/24}"), "{yaml}");
+        let settings: String = yaml.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
+        assert!(!settings.contains("ALLOW_PRIVATE_IP_ADDRESS") && !settings.contains("requireIpFilterRule"), "the private-address protection stays on");
+        // periodic save: the offer's config layer, read after the image's local.json
+        assert!(yaml.contains("onlyoffice.local.json:/etc/onlyoffice/documentserver/local-production-linux.json:ro"), "{yaml}");
+        let local: serde_json::Value = serde_json::from_str(o.files.iter().find(|(p, _)| p.ends_with(".json")).unwrap().1).unwrap();
+        assert_eq!(local["services"]["CoAuthoring"]["autoAssembly"]["enable"], serde_json::json!(true));
         assert!(conf.contains("${I3CM_WOPI_SRC_RX}") && conf.contains("${I3CM_WOPI_SRC_RX_ENC}") && conf.contains("$arg_wopisrc"), "only this instance's files are opened");
         assert!(yaml.contains("I3CM_WOPI_SRC_RX: ${I3CM_WOPI_SRC_RX:?"), "the proxy gets the allowed WOPI host");
     }

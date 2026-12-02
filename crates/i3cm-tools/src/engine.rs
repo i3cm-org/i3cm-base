@@ -1,6 +1,6 @@
 //! The engine: runs a call against a tree (the server's view of the data) and produces records.
 
-use crate::{glob, join, parse, Call, Entry, FindTest, Rec, Response, Tool};
+use crate::{glob, join, parse, Call, Entry, FindTest, Rec, Response, Tool, TooLarge};
 use regex::bytes::Regex;
 use std::collections::HashSet;
 use std::future::Future;
@@ -40,11 +40,29 @@ pub trait Tree: Send + Sync {
     }
 }
 
+/// How far one call may go through the tree: directory entries listed, and time.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_nodes: usize,
+    pub max_time: std::time::Duration,
+}
+
+impl Default for Limits {
+    /// 20,000 nodes, 30 s.
+    fn default() -> Limits {
+        Limits { max_nodes: 20_000, max_time: std::time::Duration::from_secs(30) }
+    }
+}
+
 struct Run<'a> {
     tree: &'a dyn Tree,
     call: &'a Call,
     out: Vec<Rec>,
     status: i32,
+    limits: Limits,
+    started: std::time::Instant,
+    nodes: usize,
+    too_large: Option<&'static str>,
 }
 
 fn child_display(parent: &str, name: &str) -> String {
@@ -63,10 +81,17 @@ fn basename(p: &str) -> String {
     t.rsplit('/').next().unwrap_or(t).to_string()
 }
 
-/// Run a call. The paths of `call.req` are relative to `call.req.cwd`.
+/// Run a call with the default limits. The paths of `call.req` are relative to `call.req.cwd`.
 pub fn run<'a>(tree: &'a dyn Tree, call: &'a Call) -> Fut<'a, Response> {
+    run_limited(tree, call, Limits::default())
+}
+
+/// Run a call; a walk through the tree (`find`, `grep -r`, `tree`, `-exec`) stops when it has
+/// listed more than `max_nodes` entries or taken longer than `max_time`, and the response says so
+/// (`too_large`) instead of carrying a partial result.
+pub fn run_limited<'a>(tree: &'a dyn Tree, call: &'a Call, limits: Limits) -> Fut<'a, Response> {
     Box::pin(async move {
-        let mut r = Run { tree, call, out: vec![], status: 0 };
+        let mut r = Run { tree, call, out: vec![], status: 0, limits, started: std::time::Instant::now(), nodes: 0, too_large: None };
         match call.tool {
             Tool::Ls => r.ls().await,
             Tool::Cat | Tool::Head | Tool::Tail => r.bytes().await,
@@ -77,7 +102,12 @@ pub fn run<'a>(tree: &'a dyn Tree, call: &'a Call) -> Fut<'a, Response> {
             Tool::Tree => r.tree().await,
             Tool::Sed => r.sed().await,
         }
-        Response { status: r.status, records: r.out }
+        let too_large = r.too_large.map(|l| TooLarge { limit: l.to_string(), max_nodes: limits.max_nodes, max_seconds: limits.max_time.as_secs() });
+        if too_large.is_some() {
+            // no partial answer
+            return Response { status: 2, records: vec![], too_large };
+        }
+        Response { status: r.status, records: r.out, too_large: None }
     })
 }
 
@@ -121,9 +151,29 @@ impl<'a> Run<'a> {
         out
     }
 
+    /// The entries of a directory, counted against the limits; `None` once a limit is reached
+    /// (the walk then stops everywhere).
     async fn list(&mut self, n: &Node, disp: &str) -> Option<Vec<Node>> {
+        if self.too_large.is_some() {
+            return None;
+        }
+        if self.started.elapsed() > self.limits.max_time {
+            self.too_large = Some("time");
+            return None;
+        }
         match self.tree.list(n).await {
-            Ok(l) => Some(l),
+            Ok(l) => {
+                self.nodes += l.len();
+                if self.nodes > self.limits.max_nodes {
+                    self.too_large = Some("nodes");
+                    return None;
+                }
+                if self.started.elapsed() > self.limits.max_time {
+                    self.too_large = Some("time");
+                    return None;
+                }
+                Some(l)
+            }
             Err(e) => {
                 self.err(format!("{disp}: {e}"), 2);
                 None
@@ -489,6 +539,9 @@ impl<'a> Run<'a> {
         for (d, n) in ops {
             self.visit(&n, &d, &basename(&d), 0, &mut found, &mut vec![]).await;
         }
+        if self.too_large.is_some() {
+            return;
+        }
         let Some(exec) = self.call.req.options.exec.clone() else {
             self.out.extend(found.into_iter().map(|p| Rec::Name { path: p.0 }));
             return;
@@ -512,7 +565,13 @@ impl<'a> Run<'a> {
                 Ok(mut sub) => {
                     sub.req.cwd = self.call.req.cwd.clone();
                     sub.req.display = sub.req.paths.iter().map(|p| found.iter().find(|f| &f.1 == p).map(|f| f.0.clone()).unwrap_or_else(|| p.clone())).collect();
-                    let res = run(self.tree, &sub).await;
+                    // the sub-call shares what is left of this call's limits
+                    let left = Limits { max_nodes: self.limits.max_nodes.saturating_sub(self.nodes), max_time: self.limits.max_time.saturating_sub(self.started.elapsed()) };
+                    let res = run_limited(self.tree, &sub, left).await;
+                    if res.too_large.is_some() {
+                        self.too_large = Some(if res.too_large.as_ref().is_some_and(|t| t.limit == "time") { "time" } else { "nodes" });
+                        return;
+                    }
                     self.out.extend(res.records);
                     if exec.batch && res.status != 0 {
                         self.status = self.status.max(1);
@@ -733,6 +792,71 @@ mod tests {
 
     fn tree() -> MapTree {
         MapTree::new(&[("/m/a/mail.md", "Hallo\nRechnung 42\n"), ("/m/a/x.bin", "Rechnung\0"), ("/m/b/mail.md", "rechnung\nende"), ("/m/top.md", "eins\nzwei\ndrei\n")])
+    }
+
+    /// A wide tree: `dirs` directories with `files` files each below `/big`; listing a directory
+    /// waits `delay`.
+    struct WideTree {
+        dirs: usize,
+        files: usize,
+        delay: std::time::Duration,
+    }
+
+    impl Tree for WideTree {
+        fn lookup<'a>(&'a self, path: &'a str) -> Fut<'a, Result<Option<Node>, String>> {
+            Box::pin(async move {
+                let dir = path == "/" || path == "/big" || path.matches('/').count() == 2 && !path.ends_with(".md");
+                Ok(Some(Node { path: path.into(), entry: Entry { name: path.rsplit('/').next().unwrap_or("").into(), dir, size: 1, nlink: 1, mtime: Some(0), ino: None }, handle: path.into(), grep: true, key: None }))
+            })
+        }
+        fn list<'a>(&'a self, dir: &'a Node) -> Fut<'a, Result<Vec<Node>, String>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                let node = |p: String, dir: bool| Node { entry: Entry { name: p.rsplit('/').next().unwrap_or("").into(), dir, size: 1, nlink: 1, mtime: Some(0), ino: None }, handle: p.clone(), path: p, grep: true, key: None };
+                Ok(match dir.path.as_str() {
+                    "/" => vec![node("/big".into(), true)],
+                    "/big" => (0..self.dirs).map(|d| node(format!("/big/d{d}"), true)).collect(),
+                    p => (0..self.files).map(|f| node(format!("{p}/f{f}.md"), false)).collect(),
+                })
+            })
+        }
+        fn read<'a>(&'a self, _file: &'a Node) -> Fut<'a, Result<Vec<u8>, String>> {
+            Box::pin(async move { Ok(b"x\n".to_vec()) })
+        }
+    }
+
+    /// `find` and `grep -r` stop at the node limit (20,000 by default) and at the time limit:
+    /// no partial result, `too_large` names the limit; within the limits they answer as before.
+    #[tokio::test]
+    async fn walks_stop_at_the_limits() {
+        let wide = WideTree { dirs: 30, files: 1000, delay: std::time::Duration::ZERO };
+        let call = |cmd: &str| {
+            let mut c = parse(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap();
+            c.req.cwd = "/".into();
+            c
+        };
+        let started = std::time::Instant::now();
+        let r = run(&wide, &call("find /big -name *.md")).await;
+        assert_eq!(r.too_large.as_ref().map(|t| t.limit.as_str()), Some("nodes"), "{:?}", r.too_large);
+        assert!(r.records.is_empty(), "no partial result");
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        let r = run(&wide, &call("grep -r x /big")).await;
+        assert_eq!(r.too_large.as_ref().map(|t| t.limit.as_str()), Some("nodes"));
+        let r = run(&wide, &call("find /big -name *.md -exec cat {} +")).await;
+        assert!(r.too_large.is_some(), "-exec shares the limit");
+        // narrowed: within the limit
+        let r = run(&wide, &call("find /big -maxdepth 1")).await;
+        assert!(r.too_large.is_none());
+        assert_eq!(r.records.len(), 31);
+        let r = run(&wide, &call("find /big/d3")).await;
+        assert!(r.too_large.is_none());
+        assert_eq!(r.records.len(), 1001);
+        // time: a slow tree stops at the time limit
+        let slow = WideTree { dirs: 50, files: 2, delay: std::time::Duration::from_millis(40) };
+        let started = std::time::Instant::now();
+        let r = run_limited(&slow, &call("find /big"), Limits { max_nodes: 20_000, max_time: std::time::Duration::from_millis(300) }).await;
+        assert_eq!(r.too_large.as_ref().map(|t| t.limit.as_str()), Some("time"), "{:?}", r.too_large);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[tokio::test]

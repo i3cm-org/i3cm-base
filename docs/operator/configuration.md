@@ -17,6 +17,8 @@ Changeable by the operator:
 | a serving instance counts as live after its last heartbeat | 60 seconds | `I3CM_INSTANCE_ALIVE` (seconds; keep it several heartbeats long) |
 | a stopped instance still supersedes tenants after it stopped counting as live | 300 seconds | `I3CM_INSTANCE_GRACE` (seconds) |
 | precompiled workers kept on the modules volume (HMAC with the instance's secret) | on | `I3CM_WORKER_CACHE=off` turns it off |
+| workers running at the same time (previews and module code), each on a thread of its own | 4 | `I3CM_WORKER_SLOTS` |
+| a tool call that walks the tree (`find`, `grep -r`, `tree`) | 20,000 entries, 30 s (then `tools.too_large`) | — |
 | request body behind the bundled nginx | 200 MiB (`client_max_body_size`) | `deploy/ui/nginx.conf`; uploads send parts of at most 64 MiB |
 
 ## Server (`i3cm-server`)
@@ -94,7 +96,21 @@ one; `I3CM_TEST_CATALOG` selects the catalog for them.
 writes the overlay `offers/office/<name>.yaml` (with its proxy configuration) and the settings
 `offers/office.env`; `offers external <office origin>` does the same for an office run elsewhere. The
 command starts nothing; the operator runs
-`docker compose -f compose.ui.yaml -f offers/office/<name>.yaml --env-file offers/office.env up -d`.
+`docker compose -f compose.ui.yaml -f offers/office/<name>.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env up -d`.
+
+> **Plain `http://` office URL with a port:** `offers enable` then publishes that port on **all
+> addresses** of the host (`I3CM_OFFICE_BIND=<port>`). That is meant for a test without a TLS proxy;
+> anywhere else set `I3CM_OFFICE_BIND=127.0.0.1:<port>` in `offers/office.local.env` (or use an
+> `https://` office URL, which binds to the loopback address only).
+
+* **Your settings stay yours.** `offers enable` rewrites `offers/office/*` and `offers/office.env`
+  every time, but never `offers/office.local.env` and `offers/office.local.yaml`: it creates them
+  once and leaves them as they are. Put every change there (image tag `I3CM_OFFICE_TAG`, memory
+  `I3CM_OFFICE_MEMORY`, `I3CM_OFFICE_BIND`; another image or limits in the YAML); later files win.
+  The ONLYOFFICE secret `I3CM_OFFICE_JWT` survives a new `offers enable`.
+* **Pinned versions.** `offers enable` writes a checked version into `I3CM_OFFICE_TAG` (ONLYOFFICE
+  `10.0.0.1`, Collabora `26.04.6.2.1`); the overlays have no fallback to `latest` and refuse to start
+  without a tag.
 
 * The office (official image, unchanged) runs in its own network without a published port; the web
   proxy serves it on plain HTTP on its own port (container port 9980), so the office has its own
@@ -110,11 +126,34 @@ command starts nothing; the operator runs
 * Tenants activate the module `office` to get "Open in office" next to files the office opens.
 * Behind TLS the outer proxy terminates it; the overlay then tells the office (`I3CM_OFFICE_TLS`).
 * ONLYOFFICE: `offers enable onlyoffice` writes a random secret (`I3CM_OFFICE_JWT`) into
-  `offers/office.env` (mode 0600); the editor's own conversion and command interfaces answer only
-  signed requests and are closed at the proxy. The proxy keeps the scheme a TLS proxy in front
-  forwards (`X-Forwarded-Proto`) and lets only `I3CM_PUBLIC_URL` frame the office. ONLYOFFICE has no
-  list of WOPI hosts of its own: the proxy refuses (403) every request whose `WOPISrc` does not name a
-  file of this instance (`I3CM_WOPI_SRC_RX`, `I3CM_WOPI_SRC_RX_ENC`, written by `offers enable`).
+  `offers/office.env` (mode 0600); the editor's own conversion, command and builder interfaces
+  answer only signed requests and are closed at the proxy (403). The proxy keeps the scheme a TLS
+  proxy in front forwards (`X-Forwarded-Proto`) and lets the office and `I3CM_PUBLIC_URL` frame it
+  (`frame-ancestors 'self' <public URL>`: ONLYOFFICE frames its own editor page). ONLYOFFICE has no
+  list of WOPI hosts of its own: the proxy refuses (403) every request whose `WOPISrc` is not exactly
+  `<public URL>/wopi/files/<object id>` (or with `/contents`), plain or URL-encoded
+  (`I3CM_WOPI_SRC_RX`, `I3CM_WOPI_SRC_RX_ENC`, written by `offers enable`); `../`, encoded or not,
+  and anything after the id are refused.
+* ONLYOFFICE 10 calls a WOPI host on a private address only when its IP filter names exactly that
+  address. The office network therefore has a fixed subnet (`I3CM_OFFICE_SUBNET`, default
+  `172.31.250.0/24`) and the proxy a fixed address in it (`I3CM_OFFICE_PROXY_IP`, `172.31.250.2`);
+  the office gets `IP_FILTER_RULES="allow <that address>; allow all"`. Change both together if the
+  subnet collides with one of yours. Do not switch the protection off (`ALLOW_PRIVATE_IP_ADDRESS`,
+  `wopi.requireIpFilterRule=false`): that lets the office reach every private address.
+* **Saving with ONLYOFFICE.** ONLYOFFICE sends no autosave; on its own it saves only when the last
+  editor closes the document. The offer therefore turns on its periodic save (forcesave every
+  5 minutes while a document has changes, `offers/office/onlyoffice.local.json`, read by the image
+  after its own `local.json`). A save the kernel refuses (the lease was broken, another writer came
+  first) is kept by ONLYOFFICE as a "forgotten file" inside its container; i3cm has no copy and the
+  user is not told. Recover it from the office's data volume (`/var/lib/onlyoffice`) if needed.
+* **The ONLYOFFICE log holds access tokens.** When a WOPI call fails, ONLYOFFICE writes the URL with
+  its `access_token` (valid up to 10 hours) into `/var/log/onlyoffice` and offers no masking. Keep
+  that log on a local volume only, with a short retention, and never ship it to a log service.
+* The proxies of both offers close the office's services that answer without a WOPI session
+  (Collabora: `convert-to`, `get-thumbnail`, `render-search-result`, link targets and document
+  structure; ONLYOFFICE: conversion, commands, builder, info) with 403, and write their access log
+  without query strings (the editing connection carries the token there).
+  `sh tools/office-proxy-check.sh <path of the server binary>` checks these rules live with Docker.
 * `offers enable collabora` needs `openssl` (installed in the server image).
 
 ## Tools for drones (offers)
