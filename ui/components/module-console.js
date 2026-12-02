@@ -1,6 +1,13 @@
 import { el } from "../lib/dom.js";
 import { ApiError } from "../lib/api-error.js";
-import { rightsPreview, activationPlan, activationOrder, registryView, compareRights } from "../lib/modules.js";
+import { rightsPreview, activationPlan, activationOrder, registryView, compareRights, mergeRights, versionOf, compareVersions } from "../lib/modules.js";
+
+/** The well-formed rights rows of a server answer (an answer that is not shaped as expected shows none). */
+const rightsOf = (a) => (Array.isArray(a?.rights) ? a.rights : [])
+  .filter((r) => r && typeof r === "object" && Array.isArray(r.art ?? []) && Array.isArray(r.types ?? []))
+  .map((r) => ({ ...r, art: r.art ?? [], types: r.types ?? [] }));
+/** A value for an attribute selector (CSS.escape where there is one). */
+const esc = (v) => (globalThis.CSS?.escape ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
 
 const T0 = (s) => s;
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
@@ -11,6 +18,14 @@ const errLine = (e) => {
   if (fresh) announced.add(e);
   return el("div", { class: "error", role: fresh ? "alert" : null }, e?.message ?? String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
 };
+/** The red rights of rows as a count per right (a right twice counts twice). */
+const redCount = (rows, prefix = "") => {
+  const m = new Map();
+  for (const r of rows) if (r.color === "red") { const k = `${prefix}${r.profile}|${[...(r.art ?? [])].sort()}|${[...(r.types ?? [])].sort()}|${r.room}`; m.set(k, (m.get(k) ?? 0) + 1); }
+  return m;
+};
+/** Whether `now` has a red right more often than `before`. */
+const moreRed = (before, now) => [...now].some(([k, n]) => n > (before.get(k) ?? 0));
 const th = (h) => el("th", { scope: "col" }, h);
 const caption = (text) => el("caption", { class: "sr-only" }, text);
 
@@ -22,10 +37,11 @@ const caption = (text) => el("caption", { class: "sr-only" }, text);
  *                operator surface (GET /v1/operator/registry, POST /v1/operator/modules/install);
  *                only in operator mode, on a page that loads no module code (operator.html)
  *   t            texts of the frame (English is the key)
- * Lists installed modules (GET /v1/modules); "Activate…" shows what the activation creates and the
- * rights it brings, read from the catalog (green: within the module, red: beyond it), and asks for
- * the red ones to be accepted; the activation itself (POST /v1/modules/{m}/activate) answers with
- * the rights the server granted, compared with the preview. With the operator secret, the registry
+ * Lists installed modules (GET /v1/modules) with the version loaded; "Activate…" shows what the
+ * activation creates and the rights it brings, read from the catalog (green: within the module,
+ * red: beyond it) and checked by the server in a dry run (POST /v1/modules/{m}/activate?dry_run=true)
+ * for each module whose requirements are active already; it asks for the red ones to be accepted.
+ * The activation itself answers with the rights the server granted, compared with what was shown. With the operator secret, the registry
  * is listed and a module installed; an installation takes effect after the next start of the server.
  * Events: `activated` (detail: an array, one server answer per activated module), `installed`
  * (detail: the server's answer).
@@ -61,20 +77,84 @@ export class BaseModuleConsole extends HTMLElement {
     this.render();
   }
 
-  /** Show what activating `name` (and the inactive modules it requires) would create and grant. */
+  /**
+   * Show what activating `name` (and the inactive modules it requires) would create and grant.
+   * The preview from the catalog is shown at once; `prepared.checked` settles when the server's
+   * dry runs are in (each step's `check`: "pending", "server", "catalog" or "failed").
+   */
   prepare(name) {
+    if (this.#busy) return this.#prepared;
     this.#error = null;
     const order = activationOrder(this.#modules, name);
-    const steps = order.order.map((n) => ({ name: n, plan: activationPlan(this.#catalog, n), rights: rightsPreview(this.#catalog, n) ?? [] }));
-    this.#prepared = { name, order, steps, accepted: false };
+    const active = new Set((this.#modules ?? []).filter((m) => m.active).map((m) => m.name));
+    const steps = order.order.map((n) => {
+      const plan = activationPlan(this.#catalog, n), rights = rightsPreview(this.#catalog, n) ?? [];
+      // a dry run needs the requirements active: later steps of a chain keep the catalog's preview
+      const runnable = this.dryRuns && !!plan && !order.missing.length && !order.cycle && (plan.requires ?? []).every((r) => active.has(r));
+      return { name: n, plan, catalogRights: rights, rights, check: runnable ? "pending" : "catalog", server: null, checkError: null };
+    });
+    const p = { name, order, steps, accepted: false, checked: null };
+    this.#prepared = p;
     this.#result = null;
+    p.checked = this.#dryRun(p);
     this.render();
-    return this.#prepared;
+    return p;
   }
-  cancel() { this.#prepared = null; this.#error = null; this.render(); }
+  /** The server's dry run per runnable step; a refusal blocks the activation, its error is shown. */
+  async #dryRun(p) {
+    const redKeys = () => new Map(p.steps.flatMap((s) => [...redCount(s.rights, `${s.name}|`)]));
+    for (const s of p.steps.filter((x) => x.check === "pending")) {
+      // compared per step: what an earlier step showed has been seen
+      const before = redKeys();
+      try {
+        const res = await this.api(`/v1/modules/${encodeURIComponent(s.name)}/activate?dry_run=true`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        const answer = await res.json().catch(() => ({ unreadable: true }));
+        if (this.#prepared !== p) return p;
+        // a server without dry runs has activated the module: say so, never assume it did not
+        if (answer?.dry_run !== true) { await this.#activatedByCheck(p, s, answer); return p; }
+        s.server = answer; s.check = "server";
+        s.rights = mergeRights(s.catalogRights, rightsOf(answer));
+        // red rights the person had not seen yet must be accepted again
+        if (moreRed(before, redKeys()) && p.accepted) { p.accepted = false; p.reaccept = true; }
+      } catch (e) {
+        if (this.#prepared !== p) return p;
+        s.check = "failed"; s.checkError = e;
+        // the activation is blocked: the remaining steps are not asked
+        for (const x of p.steps) if (x.check === "pending") x.check = "catalog";
+        break;
+      }
+      // each step is shown as its answer arrives (outside the try: a render error is no refusal)
+      if (this.#prepared === p) this.render();
+    }
+    if (this.#prepared === p) this.render();
+    return p;
+  }
+  /** A dry run answered as an activation (a server without dry runs): report it as done. */
+  async #activatedByCheck(p, s, answer) {
+    const a = answer && typeof answer === "object" ? answer : {};
+    const done = [{ ...a, module: s.name, notDry: true, differences: Array.isArray(a.rights) ? compareRights(s.rights, rightsOf(a)) : [] }];
+    this.#prepared = null;
+    this.#error = new Error(this.t("The server did not answer with a dry run; reload the page before activating."));
+    const result = this.#result = { done, failed: null };
+    this.dispatchEvent(new CustomEvent("activated", { detail: done, bubbles: true }));
+    await this.load();
+    if (this.#result === result) this.querySelector?.(".mc-result h3")?.focus?.();
+  }
+
+  /** Drop the prepared activation (not while it runs: what the server did counts). */
+  cancel() { if (this.#busy) return; this.#prepared = null; this.#error = null; this.render(); }
   /** Accept the red rights of the prepared activation (a click on the box, or a test). */
-  accept(yes = true) { if (this.#prepared) { this.#prepared.accepted = yes; this.render(); } }
+  accept(yes = true) { if (this.#prepared && !this.#busy) { this.#prepared.accepted = yes; this.#prepared.reaccept = false; this.render(); } }
   get prepared() { return this.#prepared; }
+  /**
+   * Whether the server knows dry runs of an activation (from 0.11.1, named by the version of
+   * `base`): a server that does not would take the dry run for an activation, so none is sent.
+   */
+  get dryRuns() {
+    const base = (this.#modules ?? []).find((m) => m.name === "base");
+    // the first build that knows them is 0.11.1-c1; earlier pre-releases of 0.11.1 do not
+    return typeof base?.version === "string" && compareVersions(base.version, "0.11.1-c1") >= 0;
+  }
   get result() { return this.#result; }
 
   /** Activate the prepared module, its inactive requirements first; stops at the first refusal. */
@@ -83,11 +163,21 @@ export class BaseModuleConsole extends HTMLElement {
     if (!p || this.#busy) return null;
     const red = p.steps.some((s) => s.rights.some((r) => r.color === "red"));
     if (red && !p.accepted) { this.#error = new Error(this.t("Accept the rights marked red first.")); this.render(); return null; }
-    if (p.order.missing.length || p.order.cycle || p.steps.some((s) => !s.plan)) { this.#error = new Error(this.t("This module cannot be activated: see above.")); this.render(); return null; }
+    if (p.order.missing.length || p.order.cycle || p.steps.some((s) => !s.plan || s.check === "failed")) { this.#error = new Error(this.t("This module cannot be activated: see above.")); this.render(); return null; }
+    if (p.steps.some((s) => s.check === "pending")) { this.#error = new Error(this.t("The server is still checking the activation.")); this.render(); return null; }
     this.#busy = true; this.#error = null; this.render();
     const done = [];
+    let recheck = false;
     try {
       for (const s of p.steps) {
+        // right before each step the server checks it again: rights it would grant now that were
+        // not shown (another administrator, a step before it, a later step of the chain) stop the
+        // chain until they are accepted
+        const fresh = this.dryRuns ? await this.#recheck(s) : "ok";
+        if (fresh === "active") { done.push({ module: s.name, already: true, differences: [] }); continue; }
+        // a server that ignored dry_run may have activated the step: say so, and go no further
+        if (fresh?.notDry) { done.push({ ...fresh.answer, module: s.name, notDry: true, differences: Array.isArray(fresh.answer.rights) ? compareRights(s.rights, rightsOf(fresh.answer)) : [] }); throw new Error(this.t("The server did not answer with a dry run; reload the page before activating.")); }
+        if (fresh === "changed") { recheck = true; break; }
         let answer;
         try {
           const res = await this.api(`/v1/modules/${encodeURIComponent(s.name)}/activate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
@@ -98,19 +188,48 @@ export class BaseModuleConsole extends HTMLElement {
           if (e instanceof ApiError && e.error_id === "module.active") answer = { module: s.name, already: true };
           else throw e;
         }
-        done.push({ ...answer, module: answer.module ?? s.name, differences: answer.rights ? compareRights(s.rights, answer.rights) : [] });
+        done.push({ ...answer, module: answer.module ?? s.name, differences: Array.isArray(answer.rights) ? compareRights(s.rights, rightsOf(answer)) : [] });
       }
     } catch (e) { this.#error = e; }
     this.#busy = false;
-    this.#result = { done, failed: this.#error ? p.steps[done.length]?.name ?? null : null };
-    this.#prepared = null;
+    const failed = this.#error && !done.at(-1)?.notDry ? p.steps[done.length]?.name ?? null : null;
+    this.#result = done.length || failed ? { done, failed } : null;
+    if (recheck) {
+      // the steps not done stay prepared, with the rights the server reports now
+      this.#error = new Error(this.t("The server now reports rights that were not shown: check them and accept again."));
+      this.#prepared = { ...p, steps: p.steps.slice(done.length), accepted: false, reaccept: false };
+    } else this.#prepared = null;
     // what the server answered counts even if reading the list again fails
-    for (const a of done) { const m = this.#modules?.find((x) => x.name === a.module); if (m) m.active = true; }
+    for (const a of done) { if (a.notDry) continue; const m = this.#modules?.find((x) => x.name === a.module); if (m) m.active = true; }
     if (done.length) this.dispatchEvent(new CustomEvent("activated", { detail: done, bubbles: true }));
     await this.load();
-    // the focus goes to the result, not to the start of the page
-    this.querySelector?.(".mc-result h3, .mc-result .mc-failed")?.focus?.();
+    // the focus goes to the result, or to the rights to accept again
+    const last = done.at(-1);
+    if (recheck) this.querySelector?.(".mc-prepare h3")?.focus?.();
+    else if (last?.notDry) this.querySelector?.(`[data-activated="${esc(last.module)}"] h3`)?.focus?.();
+    else this.querySelector?.(".mc-result h3, .mc-result .mc-failed")?.focus?.();
     return this.#result;
+  }
+
+  /**
+   * The dry run right before step `s` is activated: "ok" (s.rights updated), "changed" (red rights
+   * that were not shown), "active" (active already). A refusal is thrown: the activation would fail.
+   */
+  async #recheck(s) {
+    let answer;
+    try {
+      const res = await this.api(`/v1/modules/${encodeURIComponent(s.name)}/activate?dry_run=true`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      // an ok answer that cannot be read is no dry run either
+      answer = await res.json().catch(() => ({ unreadable: true }));
+    } catch (e) {
+      if (e instanceof ApiError && e.error_id === "module.active") return "active";
+      throw e;
+    }
+    if (answer?.dry_run !== true) return { notDry: true, answer: answer && typeof answer === "object" ? answer : {} };
+    const now = mergeRights(s.catalogRights, rightsOf(answer));
+    const added = moreRed(redCount(s.rights), redCount(now));
+    s.server = answer; s.check = "server"; s.rights = now;
+    return added ? "changed" : "ok";
   }
 
   // ---- operator: registry and installation ----
@@ -153,24 +272,32 @@ export class BaseModuleConsole extends HTMLElement {
     const active = globalThis.document?.activeElement;
     const focus = active && this.contains?.(active) ? active.getAttribute?.("data-focus") : null;
     this.#render();
-    if (focus) this.querySelector?.(`[data-focus="${CSS.escape(focus)}"]`)?.focus();
+    // the line about a renewed acceptance is announced once, not on every render
+    if (this.#prepared?.reaccept === true) this.#prepared.reaccept = "told";
+    if (focus) this.querySelector?.(`[data-focus="${esc(focus)}"]`)?.focus();
   }
   #render() {
     if (this.operatorMode) return this.replaceChildren(el("div", { class: "mc", "aria-busy": this.#busy ? "true" : "false" }, this.#renderOperator()));
     const t = this.t;
     const mods = this.#modules ?? [];
-    const rows = mods.map((m) => el("tr", { "data-module": m.name },
+    const rows = mods.map((m) => { const v = versionOf(m); return el("tr", { "data-module": m.name },
       el("td", {}, m.name),
-      el("td", { class: m.active ? "mc-active" : "mc-inactive" }, m.active ? t("active") : t("not active")),
+      el("td", { title: v.sha256 ?? "" }, v.version ?? "—", v.bundled ? ` (${t("bundled")})` : "",
+        v.pending ? el("div", { class: "error-hint" }, fill(t("{version} installed, in force after the next start"), { version: v.pending })) : null),
+      el("td", { class: m.loaded === false ? "mc-inactive" : m.active ? "mc-active" : "mc-inactive" },
+        m.loaded === false ? t("not loaded") : m.active ? t("active") : t("not active"),
+        m.loaded === false && m.loadError ? el("div", { class: "error-hint" }, typeof m.loadError === "string" ? m.loadError : m.loadError.description ?? m.loadError.error_id ?? "", m.loadError?.hint ? ` ${m.loadError.hint}` : "") : null),
       el("td", {}, [m.mandatory ? t("mandatory") : null, m.developmentOnly ? t("development only") : null, m.code ? t("with code") : null].filter(Boolean).join(", ")),
       el("td", {}, (m.requires ?? []).join(", ") || "—"),
-      el("td", {}, m.active ? "" : el("fluent-button", { size: "small", "data-focus": `activate-${m.name}`, onclick: () => this.prepare(m.name), disabled: this.#busy }, t("Activate…")))));
+      el("td", {}, m.active || m.loaded === false ? "" : el("fluent-button", { size: "small", "data-focus": `activate-${m.name}`, onclick: () => this.prepare(m.name), disabled: this.#busy }, t("Activate…")))); });
+    const stale = mods.find((m) => m.stale)?.stale;
     this.replaceChildren(el("div", { class: "mc", "aria-busy": this.#busy ? "true" : "false" },
       el("h2", {}, t("Modules")),
       this.#loadError ? errLine(this.#loadError) : null,
       this.#error ? errLine(this.#error) : null,
+      stale ? el("p", { class: "error-hint mc-stale" }, stale.description ?? t("This server runs an older module state than another one started later."), stale.hint ? ` ${stale.hint}` : "") : null,
       this.#modules == null ? el("fluent-spinner", { size: "tiny" }) :
-        mods.length ? el("table", { class: "mc-modules" }, caption(t("Modules of this tenant")), el("thead", {}, el("tr", {}, ...[t("Module"), t("State"), t("Kind"), t("Requires"), t("Action")].map(th))), el("tbody", {}, rows))
+        mods.length ? el("table", { class: "mc-modules" }, caption(t("Modules of this tenant")), el("thead", {}, el("tr", {}, ...[t("Module"), t("Version"), t("State"), t("Kind"), t("Requires"), t("Action")].map(th))), el("tbody", {}, rows))
           : el("p", { class: "empty" }, t("No modules.")),
       this.#prepared ? this.#renderPrepared() : null,
       this.#result ? this.#renderResult() : null,
@@ -183,20 +310,22 @@ export class BaseModuleConsole extends HTMLElement {
   #renderPrepared() {
     const t = this.t, p = this.#prepared;
     const red = p.steps.some((s) => s.rights.some((r) => r.color === "red"));
-    const blocked = p.order.missing.length || p.order.cycle || p.steps.some((s) => !s.plan);
+    const blocked = p.order.missing.length || p.order.cycle || p.steps.some((s) => !s.plan || s.check === "failed");
+    const checking = p.steps.some((s) => s.check === "pending");
     return el("section", { class: "panel mc-prepare", "data-module": p.name },
-      el("h3", {}, fill(t("Activate {name}"), { name: p.name })),
+      el("h3", { tabindex: "-1" }, fill(t("Activate {name}"), { name: p.name })),
       p.order.missing.length ? el("p", { class: "error" }, fill(t("Required modules are not installed: {list}"), { list: p.order.missing.join(", ") })) : null,
       p.order.cycle ? el("p", { class: "error" }, fill(t("The modules require each other: {list}"), { list: p.order.cycle.join(" → ") })) : null,
       p.steps.some((s) => s.plan?.developmentOnly) ? el("p", { class: "error-hint" }, fill(t("Only a development tenant can activate: {list}"), { list: p.steps.filter((s) => s.plan?.developmentOnly).map((s) => s.name).join(", ") })) : null,
       p.steps.length > 1 ? el("p", {}, fill(t("Activated in this order: {list}"), { list: p.steps.map((s) => s.name).join(" → ") })) : null,
       ...p.steps.map((s) => this.#renderStep(s)),
+      p.reaccept ? el("p", { class: "error", role: p.reaccept === "told" ? null : "alert" }, t("The server reports red rights that were not shown before: accept them again.")) : null,
       red ? el("label", { class: "mc-accept" },
-        el("input", { type: "checkbox", "data-focus": "accept", checked: p.accepted, onchange: (ev) => this.accept(!!ev.target.checked) }),
+        el("input", { type: "checkbox", "data-focus": "accept", checked: p.accepted, disabled: this.#busy, onchange: (ev) => this.accept(!!ev.target.checked) }),
         " ", t("I accept the rights marked red: they reach beyond the module's own rooms or types.")) : null,
       el("div", { class: "mc-bar" },
-        el("fluent-button", { appearance: "primary", "data-focus": "activate", disabled: !!blocked || (red && !p.accepted) || this.#busy, onclick: () => this.activate() }, t("Activate")),
-        el("fluent-button", { "data-focus": "cancel", onclick: () => this.cancel() }, t("Cancel"))));
+        el("fluent-button", { appearance: "primary", "data-focus": "activate", disabled: !!blocked || checking || (red && !p.accepted) || this.#busy, onclick: () => this.activate() }, t("Activate")),
+        el("fluent-button", { "data-focus": "cancel", disabled: this.#busy, onclick: () => this.cancel() }, t("Cancel"))));
   }
 
   #renderStep(s) {
@@ -209,6 +338,12 @@ export class BaseModuleConsole extends HTMLElement {
       list(t("Profiles"), plan.profiles.map((p) => p.includes.length ? `${p.name} (+ ${p.includes.join(", ")})` : p.name)),
       list(t("Carriers"), plan.carriers.map((c) => `${c.name}${c.profiles.length ? ` [${c.profiles.join(", ")}]` : ""}`)),
       plan.imprints.length ? el("p", {}, `${t("Attached to existing objects")}: `, plan.imprints.map((i) => `${i.type} → ${i.on.join(", ")}`).join("; ")) : null,
+      s.check === "server" && s.server?.imprinted ? el("p", {}, fill(t("{n} existing objects would receive imprinted types"), { n: s.server.imprinted })) : null,
+      s.check === "pending" ? el("p", { class: "mc-check", role: "status" }, el("fluent-spinner", { size: "tiny" }), " ", t("The server is checking the activation…"))
+        : s.check === "server" ? el("p", { class: "mc-check", role: "status" }, t("Checked by the server in a dry run: these are the rights it would grant."))
+        : s.check === "failed" ? el("div", { class: "mc-check" }, el("p", {}, t("The server would refuse this activation:")), errLine(s.checkError))
+        : el("p", { class: "mc-check" }, this.dryRuns ? t("Preview from the catalog: the server checks this module once the modules before it are active.")
+          : t("Preview from the catalog only: this server cannot check an activation in advance.")),
       this.#rightsTable(s.rights));
   }
 
@@ -216,12 +351,12 @@ export class BaseModuleConsole extends HTMLElement {
     const t = this.t;
     if (!rights.length) return el("p", { class: "empty" }, t("The module brings no rights."));
     const why = { root: t("root room"), room: t("room of another module"), "any-type": t("all types"), "foreign-type": t("types of other modules"),
-      guardian: t("guardian: may do everything"), "foreign-include": t("includes a profile of another module"), "foreign-carrier-profile": t("a carrier of the module gets a profile of another module") };
+      guardian: t("guardian: may do everything"), server: t("the server marks it as beyond the module"), "foreign-include": t("includes a profile of another module"), "foreign-carrier-profile": t("a carrier of the module gets a profile of another module") };
     return el("table", { class: "mc-rights" }, caption(t("Rights")),
       el("thead", {}, el("tr", {}, ...[t("Reach"), t("Profile"), t("Sign"), t("Rights"), t("Types"), t("Room"), t("Condition")].map(th))),
       el("tbody", {}, rights.map((r) => el("tr", { class: `mc-${r.color}`, "data-color": r.color },
         el("td", { class: "mc-mark" }, r.color === "red" ? `▲ ${t("beyond")}` : `● ${t("within")}`, r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why[x]).join(", ")) : null),
-        el("td", {}, r.profile), el("td", {}, r.sign ?? ""), el("td", {}, r.art.map((a) => (["guardian", "includes", "assigned"].includes(a) ? t(a) : a)).join(", ")), el("td", {}, r.types.join(", ")),
+        el("td", {}, r.profile), el("td", {}, r.sign ?? "—"), el("td", {}, r.art.map((a) => (["guardian", "includes", "assigned"].includes(a) ? t(a) : a)).join(", ")), el("td", {}, r.types.join(", ")),
         el("td", {}, r.room), el("td", {}, r.when ?? "")))));
   }
 
@@ -229,13 +364,14 @@ export class BaseModuleConsole extends HTMLElement {
     const t = this.t, res = this.#result;
     return el("section", { class: "panel mc-result", role: "status" },
       ...res.done.map((a) => el("div", { "data-activated": a.module },
-        el("h3", { tabindex: "-1" }, fill(t(a.already ? "{name} was active already" : "{name} is active"), { name: a.module })),
+        el("h3", { tabindex: "-1" }, fill(t(a.already ? "{name} was active already" : a.notDry ? "{name} may be active" : "{name} is active"), { name: a.module })),
         a.unreadable ? el("p", { class: "error-hint" }, t("The server activated the module, but its answer could not be read.")) : null,
-        el("p", {}, [a.txn != null ? `${t("Transaction")} ${a.txn}` : null, a.rooms?.length ? `${t("Rooms")}: ${a.rooms.join(", ")}` : null,
-          a.carriers?.length ? `${t("Carriers")}: ${a.carriers.join(", ")}` : null, a.imprinted ? fill(t("{n} objects received imprinted types"), { n: a.imprinted }) : null].filter(Boolean).join(" · ")),
+        a.notDry ? el("p", { class: "error" }, t("The server answered a dry run as an activation: the module may be active now.")) : null,
+        el("p", {}, [a.txn != null ? `${t("Transaction")} ${a.txn}` : null, Array.isArray(a.rooms) && a.rooms.length ? `${t("Rooms")}: ${a.rooms.join(", ")}` : null,
+          Array.isArray(a.carriers) && a.carriers.length ? `${t("Carriers")}: ${a.carriers.join(", ")}` : null, a.imprinted ? fill(t("{n} objects received imprinted types"), { n: a.imprinted }) : null].filter(Boolean).join(" · ")),
         a.differences.length ? el("div", { class: "error mc-diff", role: "alert" }, t("The server granted other rights than the preview showed:"),
           el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${d.preview} → ${d.server}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${d.right.room}`)))) : null,
-        this.#rightsTable((a.rights ?? []).map((r) => ({ ...r, art: r.art ?? [], types: r.types ?? [], reasons: [] }))))),
+        this.#rightsTable(rightsOf(a).map((r) => ({ ...r, reasons: [] }))))),
       res.failed ? el("p", { class: "error mc-failed", tabindex: "-1" }, fill(t("{name} was not activated."), { name: res.failed })) : null,
       res.done.length ? el("p", {}, t("Reload the page to see the views of the new modules."), " ",
         el("fluent-button", { size: "small", "data-focus": "reload", onclick: () => globalThis.location?.reload() }, t("Reload"))) : null);
