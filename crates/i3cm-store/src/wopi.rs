@@ -323,7 +323,7 @@ impl Store {
                 && cur == lock
                 && let Err(e) = self.wopi_adopt_lease_buffer(ctx.tenant, pass.object, &lid, Some(ctx)).await
             {
-                tracing::warn!(object = %pass.object, error = %e.error_id, "the office's autosave was not taken as a version at unlock; it stays in the buffer");
+                warn_adopt_failed(pass.object, &e, "the office's autosave was not taken as a version at unlock; it stays in the buffer");
             }
         }
         let mut c = self.client().await?;
@@ -573,62 +573,76 @@ impl Store {
     }
 
     /// Take the buffer written under the lease `lease` as a new version when it differs from the
-    /// stored content (the end of that lock). `ctx`: the caller at Unlock (the lease is presented,
-    /// it still runs); without it the buffer's account, the lease having expired. One adoption per
-    /// object at a time over all containers; answers the new version, or `None` when there was
-    /// nothing to take.
+    /// stored content (the end of that lock). The version is the buffer writer's when that account
+    /// is active and may still write the content; otherwise, at Unlock, the unlocking caller's
+    /// (`ctx`); at expiry (`ctx` none) the buffer then stays. The write is one order that, under
+    /// the object's row lock (the lock of saves, autosaves and Lock), checks the buffer is still
+    /// this one, the version unchanged since it was read and, at expiry, no lock running; else
+    /// nothing is taken (`None`), the concurrent save or lock wins.
     pub async fn wopi_adopt_lease_buffer(&self, tenant: Uuid, id: Uuid, lease: &str, ctx: Option<&Ctx>) -> Result<Option<i64>> {
-        let mut guard = self.client().await?;
-        let g = guard.transaction().await.map_err(db)?;
-        let mine: bool = g.query_one("SELECT pg_try_advisory_xact_lock(hashtextextended('i3cm-wopi-adopt:' || $1, 0))", &[&id.to_string()]).await.map_err(db)?.get(0);
-        if !mine {
-            return Ok(None);
-        }
-        let Some(b) = g
-            .query_opt("SELECT sha256, size, media_type, account FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND lease_id=$3", &[&tenant, &id, &lease])
-            .await
-            .map_err(db)?
-        else {
-            return Ok(None);
-        };
-        let (sha, size, media, account): (String, i64, String, Uuid) = (b.get(0), b.get(1), b.get(2), b.get(3));
-        let cur = g.query_opt("SELECT sha256, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id]).await.map_err(db)?;
-        let filename: Option<String> = cur.as_ref().and_then(|r| r.get(1));
-        let drop_buffer = "DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND lease_id=$3 AND sha256=$4";
-        if cur.as_ref().is_some_and(|r| r.get::<_, String>(0) == sha) {
-            // already the stored content (a save after it with the same bytes)
-            g.execute(drop_buffer, &[&tenant, &id, &lease, &sha]).await.map_err(db)?;
-            g.commit().await.map_err(db)?;
-            return Ok(None);
-        }
-        let mut c = match ctx {
-            Some(ctx) => {
-                let mut c = ctx.clone();
-                c.order.wopi = Some(lease.to_string());
-                c
+        let (sha, size, media, writer, filename, version) = {
+            let c = self.client().await?;
+            let Some(b) = c
+                .query_opt("SELECT sha256, size, media_type, account FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND lease_id=$3", &[&tenant, &id, &lease])
+                .await
+                .map_err(db)?
+            else {
+                return Ok(None);
+            };
+            let (sha, size, media, writer): (String, i64, String, Uuid) = (b.get(0), b.get(1), b.get(2), b.get(3));
+            let cur = c.query_opt("SELECT sha256, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id]).await.map_err(db)?;
+            let version: i64 = c.query_one("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.get(0);
+            if cur.as_ref().is_some_and(|r| r.get::<_, String>(0) == sha) {
+                // already the stored content: the buffer goes, under the object's row lock
+                drop(c);
+                let mut cl = self.client().await?;
+                let tx = cl.transaction().await.map_err(db)?;
+                tx.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &id]).await.map_err(db)?;
+                tx.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND lease_id=$3 AND sha256=$4", &[&tenant, &id, &lease, &sha]).await.map_err(db)?;
+                tx.commit().await.map_err(db)?;
+                return Ok(None);
             }
-            None => {
-                if !self.account_active(&*g, tenant, account).await? {
-                    return Err(BaseError::conflict("auth.account_inactive", "the account that wrote the buffer is deactivated"));
-                }
-                self.ctx_on(&*g, tenant, account).await?
+            (sha, size, media, writer, cur.and_then(|r| r.get::<_, Option<String>>(1)), version)
+        };
+        // the author: the buffer's writer if still active and allowed to write, else the caller
+        let by_writer = {
+            let c = self.client().await?;
+            if self.account_active(&**c, tenant, writer).await? {
+                let w = self.ctx_on(&**c, tenant, writer).await?;
+                self.may_write_part(&**c, &w, id, has_content(self)).await.ok().map(|_| w)
+            } else {
+                None
             }
         };
-        let op = Op::SetContent { id: id.to_string(), sha256: sha.clone(), media_type: media, size, filename, staged: None };
-        let res = self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await?;
-        g.execute(drop_buffer, &[&tenant, &id, &lease, &sha]).await.map_err(db)?;
-        g.commit().await.map_err(db)?;
-        Ok(Some(res.txn))
+        let mut c = match (by_writer, ctx) {
+            (Some(w), _) => w,
+            (None, Some(ctx)) => ctx.clone(),
+            (None, None) => return Err(BaseError::conflict("wopi.writer_gone", "the account that wrote the buffer is deactivated or may no longer write the file")),
+        };
+        // at Unlock the lease still runs and is presented; at expiry none may run
+        c.order.wopi = ctx.map(|_| lease.to_string());
+        c.order.expect.insert(id, version);
+        c.order.wopi_adopt = Some((id, lease.to_string(), sha.clone()));
+        let op = Op::SetContent { id: id.to_string(), sha256: sha, media_type: media, size, filename, staged: None };
+        match self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await {
+            Ok(res) => Ok(Some(res.txn)),
+            // a save, an autosave or a lock came first: nothing to take
+            Err(e) if matches!(e.error_id.as_str(), "wopi.buffer_gone" | "version.changed" | "lock.held" | "wopi.not_locked") => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Buffers of WOPI locks whose lease expired (the office went away without Unlock): taken as
     /// versions as at Unlock, by the account that wrote them. Expired leases stay an hour before
-    /// they are removed, so a sweep every minute sees each. Answers the number of versions.
+    /// they are removed, so a sweep every minute sees each. Tenants not synced to this
+    /// container's catalog are left for a later sweep. Answers the number of versions.
     pub async fn wopi_adopt_expired(&self) -> Result<u64> {
         let rows = {
             let c = self.client().await?;
             c.query(
-                "SELECT b.tenant_id, b.object_id, b.lease_id FROM wopi_buffer b JOIN lease l ON l.tenant_id=b.tenant_id AND l.id=b.lease_id AND l.object_id=b.object_id                  WHERE l.scope='content' AND l.wopi_lock_id IS NOT NULL AND l.expires_at <= now()                  AND NOT EXISTS (SELECT 1 FROM lease o WHERE o.tenant_id=b.tenant_id AND o.object_id=b.object_id AND o.scope IN ('all','content') AND o.expires_at > now())",
+                "SELECT b.tenant_id, b.object_id, b.lease_id FROM wopi_buffer b JOIN lease l ON l.tenant_id=b.tenant_id AND l.id=b.lease_id AND l.object_id=b.object_id \
+                 WHERE l.scope='content' AND l.wopi_lock_id IS NOT NULL AND l.expires_at <= now() \
+                 AND NOT EXISTS (SELECT 1 FROM lease o WHERE o.tenant_id=b.tenant_id AND o.object_id=b.object_id AND o.scope IN ('all','content') AND o.expires_at > now())",
                 &[],
             )
             .await
@@ -637,10 +651,13 @@ impl Store {
         let mut n = 0;
         for r in rows {
             let (tenant, id, lease): (Uuid, Uuid, String) = (r.get(0), r.get(1), r.get(2));
+            if !self.tenant_synced(tenant).await? {
+                continue;
+            }
             match self.wopi_adopt_lease_buffer(tenant, id, &lease, None).await {
                 Ok(Some(_)) => n += 1,
                 Ok(None) => {}
-                Err(e) => tracing::warn!(object = %id, error = %e.error_id, "the autosave of an expired office lock was not taken as a version; it stays in the buffer"),
+                Err(e) => warn_adopt_failed(id, &e, "the autosave of an expired office lock was not taken as a version; it stays in the buffer"),
             }
         }
         Ok(n)
@@ -664,6 +681,19 @@ impl Store {
         c.commit().await.map_err(db)?;
         Ok(())
     }
+}
+
+/// Log a failed adoption at most once per object and hour (the expiry sweep retries every minute).
+fn warn_adopt_failed(id: Uuid, e: &BaseError, what: &str) {
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<Uuid, std::time::Instant>>> = std::sync::Mutex::new(None);
+    let mut g = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    m.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(3600));
+    if m.contains_key(&id) {
+        return;
+    }
+    m.insert(id, std::time::Instant::now());
+    tracing::warn!(object = %id, error = %e.error_id, "{what}");
 }
 
 /// A buffer is live while its lock runs and for [`BUFFER_DAYS`] after its last write.

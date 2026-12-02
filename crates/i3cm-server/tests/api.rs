@@ -3384,6 +3384,112 @@ async fn wopi_lock_end_takes_the_autosave() {
     assert_eq!(versions().await, before + 3, "the older buffer is not taken");
 }
 
+/// Wait until a statement of another connection waits for a row lock on objects.
+async fn waits_for_object_lock(env: &Env) {
+    let c = env.store.client().await.unwrap();
+    for _ in 0..200 {
+        let n: i64 = c
+            .query_one("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%FROM object WHERE tenant_id%FOR UPDATE%'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("no statement waits for the object's row lock");
+}
+
+/// Taking the buffer at the end of a lock races neither a save nor a new lock: forced
+/// interleavings, the other side holding the object's row lock while the adoption waits for it.
+/// A save that commits first (it drops the buffer) leaves nothing to take; a lock taken first
+/// keeps the buffer for its own session.
+#[tokio::test]
+async fn wopi_buffer_adoption_loses_to_a_save_or_a_lock() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let t = token(&env.admin, doc, "edit").await;
+    let auto = [("X-COOL-WOPI-IsAutosave", "true")];
+    let versions = || async { env.admin.versions(doc).await.unwrap().len() };
+    let before = versions().await;
+    // Unlock takes the buffer while a regular save holds the row lock and then drops the buffer
+    office.post(doc, &t, "LOCK", "R", &[]).await;
+    office.put(doc, &t, "R", b"race draft", &auto).await;
+    let mut save = env.store.client().await.unwrap();
+    let tx = save.transaction().await.unwrap();
+    tx.query_one("SELECT 1 FROM object WHERE id=$1 FOR UPDATE", &[&doc]).await.unwrap();
+    let unlock = {
+        let (office, t) = (wopi_on(env.admin.base_url()), t.clone());
+        tokio::spawn(async move { office.post(doc, &t, "UNLOCK", "R", &[]).await.status().as_u16() })
+    };
+    waits_for_object_lock(&env).await;
+    // what the save does last, under the row lock: the buffer before it goes
+    tx.execute("DELETE FROM wopi_buffer WHERE object_id=$1", &[&doc]).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(unlock.await.unwrap(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1", "the dropped buffer is not taken");
+    assert_eq!(versions().await, before);
+    // the sweep takes an expired lock's buffer while a new Lock holds the row lock
+    office.post(doc, &t, "LOCK", "X", &[]).await;
+    office.put(doc, &t, "X", b"expired draft", &auto).await;
+    let c = env.store.client().await.unwrap();
+    c.execute("UPDATE lease SET expires_at = now() - interval '1 second' WHERE object_id=$1 AND scope='content'", &[&doc]).await.unwrap();
+    let mut lock = env.store.client().await.unwrap();
+    let tx = lock.transaction().await.unwrap();
+    tx.query_one("SELECT 1 FROM object WHERE id=$1 FOR UPDATE", &[&doc]).await.unwrap();
+    let sweep = {
+        let store = env.store.clone();
+        tokio::spawn(async move { store.wopi_adopt_expired().await })
+    };
+    waits_for_object_lock(&env).await;
+    let tenant: Uuid = tx.query_one("SELECT tenant_id FROM object WHERE id=$1", &[&doc]).await.unwrap().get(0);
+    let holder: Uuid = tx.query_one("SELECT holder FROM lease WHERE object_id=$1 LIMIT 1", &[&doc]).await.unwrap().get(0);
+    tx.execute(
+        "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, scope, wopi_lock_id) VALUES ($1, 'wopi-new', $2, 'write', $3, now() + interval '30 minutes', 'content', 'Y')",
+        &[&tenant, &doc, &holder],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    sweep.await.unwrap().unwrap();
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1", "the new lock keeps the buffer");
+    assert_eq!(versions().await, before);
+    let left: i64 = c.query_one("SELECT count(*) FROM wopi_buffer WHERE object_id=$1", &[&doc]).await.unwrap().get(0);
+    assert_eq!(left, 1, "the buffer stays for the manual adopt");
+}
+
+/// The version taken from a buffer is by the account that wrote the buffer, also when another
+/// session ends the lock; without the writer's right it is the unlocking caller's.
+#[tokio::test]
+async fn wopi_buffer_version_is_by_its_writer() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let (pid, person) = env.person("wopi-writer", &[]).await;
+    let asg = env.admin.assign("t:scan-editor", pid).await.unwrap();
+    let a = token(&person, doc, "edit").await;
+    let b = token(&env.admin, doc, "edit").await;
+    let auto = [("X-COOL-WOPI-IsAutosave", "true")];
+    let last_by = || async { env.admin.versions(doc).await.unwrap().into_iter().max_by_key(|v| v.version).unwrap().account };
+    // A writes the buffer, B (co-editing with the lock id) unlocks: the version is A's
+    office.post(doc, &a, "LOCK", "W", &[]).await;
+    assert_eq!(office.put(doc, &a, "W", b"by a", &auto).await.status().as_u16(), 200);
+    assert_eq!(office.post(doc, &b, "UNLOCK", "W", &[]).await.status().as_u16(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"by a");
+    assert_eq!(last_by().await, Some(pid), "by the buffer's writer");
+    // A lost the right to write: the unlocking B's
+    office.post(doc, &a, "LOCK", "W2", &[]).await;
+    office.put(doc, &a, "W2", b"by a, later", &auto).await;
+    env.admin.unassign(asg).await.unwrap();
+    assert_eq!(office.post(doc, &b, "UNLOCK", "W2", &[]).await.status().as_u16(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"by a, later");
+    assert_ne!(last_by().await, Some(pid), "the writer may no longer write: the unlocking caller's");
+}
+
 /// Acceptance 44: the lock works in both directions; co-editing by lock id.
 #[tokio::test]
 async fn wopi_lock_both_ways_and_co_editing() {

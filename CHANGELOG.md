@@ -9,8 +9,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 ### Security and correctness
 
 - Online office: when a lock ends (Unlock, or its lease expires), an autosave written under it that
-  differs from the stored content becomes the new version. Before, Collabora's idle save (an
-  autosave) followed by a close without changes left the edits only in the buffer.
+  differs from the stored content becomes the new version, by the account that wrote the buffer
+  (if it may still write). A save or a new lock that comes first wins. Before, Collabora's idle
+  save (an autosave) followed by a close without changes left the edits only in the buffer.
 - Online office: the discovery is checked every 5 minutes and taken over when it changed; after
   switching offers the server no longer keeps the old office for up to 12 hours.
 - A container whose modules volume keeps an earlier installed package of a module no longer leaves

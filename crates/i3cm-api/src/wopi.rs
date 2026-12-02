@@ -739,6 +739,19 @@ mod tests {
     /// read configures, an unchanged one changes nothing, another office's replaces the actions.
     #[tokio::test]
     async fn a_changed_discovery_replaces_the_settings() {
+        // the WOPI settings are global to the process: one test at a time changes them, and the
+        // previous settings come back afterwards (also when the test fails)
+        static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _turn = TURN.lock().await;
+        struct Restore(Option<WopiConfig>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Ok(mut g) = CONFIG.write() {
+                    *g = self.0.take();
+                }
+            }
+        }
+        let _restore = Restore(CONFIG.read().ok().and_then(|g| g.clone()));
         let doc = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

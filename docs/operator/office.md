@@ -587,9 +587,22 @@ server's log shows no regular save (PutFile without autosave) for it. Seen live 
 change: an idle pause of about 30 s before closing left the edits only in the buffer; with one
 session and with two sessions on the same document.
 
-If that order fails (the account lost its right to write, a content hook refuses), the lock still
-ends and the buffer stays for the manual adopt; the server logs a warning. A buffer of an earlier
-lock is never taken by a later one.
+The version is by the account that wrote the buffer (the last autosave), if that account is still
+active and may write the file; otherwise by the account whose session ends the lock. When a lease
+expires and the writer may no longer write, the buffer stays. If the order fails (the account lost
+its right to write, a content hook refuses), the lock still ends and the buffer stays for the
+manual adopt; the server logs a warning, at most once an hour per object. A buffer of an earlier
+lock is never taken by a later one, and a save or a new lock that comes first always wins.
+
+Limits:
+
+* **One buffer per object.** Co-editing sessions share it: the autosave of one replaces the
+  other's. What is taken at the end of the lock is the last autosave of any session.
+* **A gap after expiry.** An expired lease is swept every minute and its row is kept for an hour.
+  If a new lock is taken within that minute and held for more than an hour, the expired lock's
+  buffer is no longer taken automatically: it stays for 7 days for the manual adopt
+  (`POST /v1/objects/{id}/wopi-buffer/adopt`), unless an autosave of the new session replaces it.
+* **Tenants being synced** after a deploy are taken by a later sweep, once they are open.
 
 ## ONLYOFFICE
 

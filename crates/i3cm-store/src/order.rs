@@ -863,6 +863,19 @@ impl Exec<'_> {
         let id = self.resolve(id)?;
         self.lock(&[id]).await?;
         self.check_content_lease(&[id]).await?;
+        // an autosave buffer taken as the version: still the same buffer, now under the row lock
+        // that saves and autosaves take too; it goes in this transaction
+        if let Some((obj, lease, sha)) = self.ctx.order.wopi_adopt.clone()
+            && obj == id
+            && self
+                .tx
+                .execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND lease_id=$3 AND sha256=$4", &[&tenant, &id, &lease, &sha])
+                .await
+                .map_err(db)?
+                == 0
+        {
+            return Err(BaseError::conflict("wopi.buffer_gone", "the autosave buffer changed or went before it was taken"));
+        }
         let (_, path) = self.live(id).await?;
         let set = types_of(self.tx, tenant, id, None).await?;
         let tables = self.m.table_types(&set.keys().cloned().collect());

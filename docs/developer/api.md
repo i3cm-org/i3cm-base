@@ -759,9 +759,14 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   `X-LOOL-WOPI-IsAutosave: true` and therefore fills the buffer too). A regular save drops the
   buffer. When the lock ends (Unlock, or its lease expires: checked every minute), a buffer
   written under that lock that differs from the stored content becomes the new version, as with
-  the adopt below and by the account that wrote it (expiry) or that unlocks; a regular save before
-  the end leaves only its own version, a buffer of an earlier lock is not taken. If that order
-  fails (rights withdrawn, a hook refuses), the lock still ends and the buffer stays.
+  the adopt below. The version is by the account that wrote the buffer when it is still active and
+  may write the content; otherwise by the account that unlocks (at expiry the buffer then stays).
+  The order checks under the object's lock that the buffer is still the same, the object
+  unchanged since and, at expiry, no new lock running: a save or a lock that comes first wins and
+  nothing is taken. A buffer of an earlier lock is not taken; tenants not yet synced to the
+  container's catalog are taken by a later sweep. If the order fails (rights withdrawn, a hook
+  refuses), the lock still ends and the buffer stays (logged at most once an hour per object).
+  There is one buffer per object: an autosave of a co-editing session replaces it.
   `GET /v1/objects/{id}/wopi-buffer` (right to write) returns the buffer's bytes while the
   lock runs and for 7 days after the buffer's last write, with `X-I3cm-Buffer-Updated` (UTC) and
   `X-I3cm-Buffer-Locked` (`true` while the lock runs); 404 `wopi.no_buffer` without one. When a

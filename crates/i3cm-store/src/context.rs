@@ -75,6 +75,11 @@ pub struct OrderCtx {
     /// The WOPI lock (lease id) a save of an online office presents: content writes and the
     /// object's lock with `scope = content` let it through.
     pub wopi: Option<String>,
+    /// Taking an office's autosave buffer as the version: (object, lease id, SHA-256). Under the
+    /// object's row lock the order removes exactly this buffer row with the content write and
+    /// refuses (`wopi.buffer_gone`) when it is no longer there (a save or another autosave came
+    /// first).
+    pub wopi_adopt: Option<(Uuid, String, String)>,
 }
 
 /// Uploads of another account a handle may assign: the caller of a module operation whose
