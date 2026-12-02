@@ -91,7 +91,8 @@ test("_written: read from the answer, not shown under the details", async () => 
   assert.deepEqual(r.written.updated, ["o1"]);
   assert.equal(writtenOf({ x: 1 }), null);
   assert.equal(writtenOf({ _written: [1] }), null);
-  assert.deepEqual(writtenOf({ _written: { updated: ["a", 3], hidden: 2, truncated: true } }), { created: [], updated: ["a"], deleted: [], linked: [], unlinked: [], hidden: 2, truncated: true });
+  assert.deepEqual(writtenOf({ _written: { updated: ["A"], hidden: 2, truncated: true } }), { created: [], updated: ["a"], deleted: [], linked: [], unlinked: [], hidden: 2, truncated: true });
+  assert.equal(writtenOf({ _written: { updated: ["a", 3] } }), null, "an id that is not a string: nothing is known");
 });
 
 test("what is shown again after an operation", async () => {
@@ -124,4 +125,19 @@ test("what is shown again after an operation", async () => {
   const r = readResult({ _written: null, n: 1 });
   assert.equal(r.written, null);
   assert.deepEqual(r.rest, { n: 1 });
+});
+
+test("the entry of the node the operation ran on is found by its object; counts one level up", async () => {
+  const { refreshPlan, writtenOf } = await import("../lib/action-result.js");
+  const w = (x) => writtenOf({ _written: x });
+  const items = [
+    { key: "c", id: "C", childIds: ["k1"], current: false, parentKey: "p" },
+    { key: "p", id: "P", childIds: ["c"], current: false, parentKey: null },
+  ];
+  // opened from elsewhere (no entry marked): its entry is found by the object, its parent for the count
+  assert.deepEqual(refreshPlan(w({ created: ["n"] }), "c", items), { node: true, reload: ["c", "p"] });
+  // an update changes no count
+  assert.deepEqual(refreshPlan(w({ updated: ["k1"] }), null, items), { node: true, reload: ["c"] });
+  assert.equal(writtenOf({ _written: { hidden: 2.5 } }), null);
+  assert.equal(writtenOf({ _written: { hidden: -1 } }).hidden, 0);
 });
