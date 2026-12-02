@@ -312,10 +312,11 @@ impl wit::i3cm::worker::host::Host for State {
     }
 
     async fn write_output(&mut self, name: String, media_type: String, bytes: Vec<u8>) -> wasmtime::Result<Result<(), WError>> {
-        // `bytes` is already copied out of the guest when this runs: the size of one buffer is only
-        // known after the copy. What bounds that copy is the guest's memory (at most
-        // MAX_MEMORY_BYTES, 256 MiB, through `PreviewLimits`); everything beyond the output limit
-        // is refused here and never kept or stored.
+        // Accepted as is (review of 0.11.1-d): `bytes` is already copied out of the guest into
+        // host memory when this runs, so one buffer is materialised before its size can be
+        // checked; there is no check before the copy. What caps it is the guest's memory: at most
+        // MAX_MEMORY_BYTES (256 MiB) through `PreviewLimits`, so one call copies at most that much.
+        // Everything beyond the output limit is refused here and never kept or stored.
         if name.is_empty() || name.len() > 200 || name.contains('/') || name.contains('\\') || name == "." || name == ".." || name.chars().any(char::is_control) {
             return Ok(Err(werr("worker.bad_output", "an output name is a plain file name", None)));
         }
@@ -700,6 +701,13 @@ struct Cache {
 const MAX_CACHE_FILE: u64 = 1 << 30;
 /// Temporary files of the cache older than this are removed.
 const CACHE_TMP_AGE: Duration = Duration::from_secs(3600);
+/// This engine's cache files no worker of this process uses are removed after this age: another
+/// live process of the same engine on the volume may still use them.
+const CACHE_UNUSED_AGE: Duration = Duration::from_secs(3600);
+/// Cache files of other engines (wasmtime versions) are removed after this long unchanged.
+const CACHE_FOREIGN_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Domain marker of the tag of a cache file (version 1 of the format).
+const CACHE_MAC_DOMAIN: &[u8] = b"i3cm-cwasm-v1";
 
 /// HMAC-SHA256 (RFC 2104).
 fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
@@ -729,15 +737,30 @@ impl Cache {
         format!("{sha}-{}.cwasm", self.hash)
     }
 
+    /// The tag of a cache file: HMAC over a domain marker, the package's sha256 and the engine
+    /// hash (each with its length) and the code, so that a file is valid only for the package
+    /// and engine it was made for (a valid file of package A renamed to B's name is refused).
+    fn mac(&self, key: &[u8; 32], sha: &str, code: &[u8]) -> [u8; 32] {
+        let mut m = Vec::with_capacity(code.len() + 128);
+        m.extend_from_slice(CACHE_MAC_DOMAIN);
+        for part in [sha.as_bytes(), self.hash.as_bytes()] {
+            m.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            m.extend_from_slice(part);
+        }
+        m.extend_from_slice(code);
+        hmac_sha256(key, &m)
+    }
+
     /// The component of a package: from the cache, or compiled (and kept). `true`: compiled.
     fn component(&self, sha: &str, wasm: &[u8]) -> wasmtime::Result<(Component, bool)> {
         let Some(key) = &self.key else { return Ok((Component::new(&self.engine, wasm)?, true)) };
         let path = self.dir.join(self.file_name(sha));
         if let Some(bytes) = self.read_own(&path) {
             let (tag, code) = bytes.split_at(bytes.len().min(32));
-            if tag.len() == 32 && same_tag(tag, &hmac_sha256(key, code)) {
-                // SAFETY: the bytes carry the instance's HMAC: this server made them with
-                // `precompile_component` for this engine (the name carries its hash)
+            if tag.len() == 32 && same_tag(tag, &self.mac(key, sha, code)) {
+                // SAFETY: the bytes carry the instance's HMAC over this package's sha256, this
+                // engine's hash and the code: this server made them with `precompile_component`
+                // for this package and engine
                 match unsafe { Component::deserialize(&self.engine, code) } {
                     Ok(c) => return Ok((c, false)),
                     Err(e) => tracing::warn!(file = %path.display(), "precompiled worker not usable, compiling again: {e:#}"),
@@ -750,7 +773,7 @@ impl Cache {
         let code = self.engine.precompile_component(wasm)?;
         // SAFETY: just made by this engine
         let comp = unsafe { Component::deserialize(&self.engine, &code)? };
-        let mut file = hmac_sha256(key, &code).to_vec();
+        let mut file = self.mac(key, sha, &code).to_vec();
         file.extend_from_slice(&code);
         if let Err(e) = self.store(&path, &file) {
             tracing::warn!(file = %path.display(), "precompiled worker not kept: {e}");
@@ -812,16 +835,26 @@ impl Cache {
         std::fs::rename(&tmp, path)
     }
 
-    /// Remove this engine's cache files not named in `keep`, and temporary files older than an
-    /// hour. Files of other engines stay: another wasmtime version may share the volume (rolling
-    /// deploy) and keeps its own cache.
+    /// Remove what nobody uses any more: this engine's cache files not named in `keep` once they
+    /// are unchanged for an hour (another live process of the same engine on the volume may still
+    /// use a younger one), temporary files older than an hour, and files of other engines unchanged
+    /// for 30 days (a rolling deploy keeps the other version's cache meanwhile).
     fn prune(&self, keep: &std::collections::BTreeSet<String>) {
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
         let ours = format!("-{}.cwasm", self.hash);
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            let old_tmp = n.starts_with(".tmp-") && e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|a| a > CACHE_TMP_AGE);
-            if (n.ends_with(&ours) && !keep.contains(&n)) || old_tmp {
+            let age = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).unwrap_or_default();
+            let remove = if n.starts_with(".tmp-") {
+                age > CACHE_TMP_AGE
+            } else if n.ends_with(&ours) {
+                !keep.contains(&n) && age > CACHE_UNUSED_AGE
+            } else if n.ends_with(".cwasm") {
+                age > CACHE_FOREIGN_AGE
+            } else {
+                false
+            };
+            if remove {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -867,6 +900,15 @@ pub fn check_inputs(inputs: &[Input]) -> IResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 4231, test case 1: key 0x0b × 20 (zero-padded to 32 bytes, which HMAC does anyway up
+    /// to the block size), data "Hi There".
+    #[test]
+    fn hmac_sha256_known_answer() {
+        let mut key = [0u8; 32];
+        key[..20].fill(0x0b);
+        assert_eq!(hex::encode(hmac_sha256(&key, b"Hi There")), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    }
 
     #[test]
     fn manifests_are_checked() {

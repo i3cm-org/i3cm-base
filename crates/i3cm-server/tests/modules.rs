@@ -5416,6 +5416,12 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     assert_eq!(w.compiled(), 0, "a restart takes the precompiled workers");
     eprintln!("worker load: compiled {first:?}, precompiled {again:?}");
     drop(w);
+    // a valid file of one package under another package's name is refused (the tag covers the
+    // package and the engine, not only the code)
+    let names = cwasm();
+    std::fs::copy(cache.join(&names[0]), cache.join(&names[1])).unwrap();
+    assert_eq!(load(&with_key(&trusted)).compiled(), 1, "the renamed file is compiled again");
+    assert_eq!(load(&with_key(&trusted)).compiled(), 0);
     // another instance's key: the tag does not match, both compile again (and are rewritten)
     let mut foreign = trusted.for_workers();
     foreign.cache_key = Some([8u8; 32]);
@@ -5446,13 +5452,28 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
         std::fs::set_permissions(cache.join(&f), std::fs::Permissions::from_mode(0o666)).unwrap();
         assert_eq!(load(&foreign).compiled(), 1, "the writable file is compiled again");
     }
-    // the key withdrawn on a production instance: the signed worker does not load, its file goes
+    // the key withdrawn on a production instance: the signed worker does not load; its file
+    // stays for an hour (another live process of the engine may still use it), then goes
     let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
     let w = load(&with_key(&prod));
     assert!(w.list().iter().all(|x| !x["loadError"].is_null()), "{:?}", w.list());
-    assert!(cwasm().is_empty(), "{:?}", files(&cache));
+    assert_eq!(cwasm().len(), 2, "young files stay: {:?}", files(&cache));
+    drop(w);
+    let age = |f: &str, secs: u64| {
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        std::fs::File::options().write(true).open(cache.join(f)).unwrap().set_modified(t).unwrap();
+    };
+    for f in cwasm() {
+        age(&f, 2 * 3600);
+    }
+    let w = load(&with_key(&prod));
+    assert!(cwasm().is_empty(), "unused for an hour: removed: {:?}", files(&cache));
     assert!(files(&cache).contains(&"other-0000000000000000.cwasm".to_string()), "the other engine's file stays");
     drop(w);
+    // another engine's file goes after 30 days unchanged
+    age("other-0000000000000000.cwasm", 31 * 24 * 3600);
+    drop(load(&with_key(&prod)));
+    assert!(!files(&cache).contains(&"other-0000000000000000.cwasm".to_string()), "{:?}", files(&cache));
     // without a key (I3CM_WORKER_CACHE=off): nothing is written
     let w = load(&trusted.for_workers());
     assert_eq!(w.compiled(), 2);

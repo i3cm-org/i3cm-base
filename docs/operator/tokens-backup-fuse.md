@@ -22,6 +22,14 @@ modules directory (installed packages and their sources). The staging area (`sta
 unassigned uploads and need not be saved. Restore the modules directory and `blobs/` first, then the
 database, then start the server with the same catalog and modules.
 
+The database holds the instance's secrets (table `instance_secret`), among them the key that
+signs precompiled workers on the modules volume (`workers/.cache`). Every database dump contains
+it: whoever has a dump and write access to the modules volume can make cache files the server
+loads as native code. Keep dumps as protected as the server itself. If the key is missing after a
+restore (a dump without it, a new database), the server creates a new one at the start; every cache
+file then fails its check, is removed and its worker compiled again once.
+`I3CM_WORKER_CACHE=off` runs without the cache.
+
 ## FUSE and containers
 
 The program `i3cm` mounts the data as a file system (`i3cm-mount <dir>`). That needs `/dev/fuse`:
