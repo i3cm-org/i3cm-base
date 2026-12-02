@@ -112,8 +112,8 @@ function compareIds(pa, pb, core) {
 
 /**
  * The registry (GET /v1/operator/registry: [{name, version, requires, …}]) by module, newest
- * version first, with whether the module is installed (GET /v1/modules). The installed version is
- * not reported by the server, so `installed` says only that a module of that name is there.
+ * version first, with whether the module is installed (GET /v1/modules). `installed` says only that
+ * a module of that name is there; the operator page has no tenant session to ask for versions.
  */
 export function registryView(registry, installed) {
   const have = new Set((installed ?? []).map((m) => m.name));
@@ -144,10 +144,11 @@ export function mergeRights(preview, answered) {
   for (const r of preview ?? []) {
     if (r.extra) { out.push({ ...r, source: "catalog" }); continue; }
     const y = left.get(key(r))?.shift();
-    if (y) out.push({ ...r, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? r.reasons : [], source: "server" });
+    // red by the server's judgement: the catalog's reasons, or that the server says so
+    if (y) out.push({ ...r, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? (r.reasons?.length ? r.reasons : ["server"]) : [], source: "server" });
   }
   for (const list of left.values()) for (const y of list)
-    out.push({ profile: y.profile, sign: null, art: y.art ?? [], types: y.types ?? [], room: y.room, when: null, color: y.color === "red" ? "red" : "green", reasons: [], source: "server" });
+    out.push({ profile: y.profile, sign: null, art: y.art ?? [], types: y.types ?? [], room: y.room, when: null, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? ["server"] : [], source: "server" });
   return out;
 }
 

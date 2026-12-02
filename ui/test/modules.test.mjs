@@ -86,7 +86,7 @@ const dry = (name, change = (x) => x) => { const a = activation(name).body; retu
 function consoleWith(routes, operator = null) {
   const c = document.createElement("base-module-console");
   if (operator) c.setAttribute("mode", "operator");
-  c.api = fakeApi({ "GET /v1/modules": { body: modules }, "GET /v1/catalog": { body: catalog }, "POST /v1/modules/crm/activate?dry_run=true": dry("crm"), ...routes });
+  c.api = fakeApi({ "GET /v1/modules": { body: modules }, "GET /v1/catalog": { body: catalog }, "POST /v1/modules/crm/activate?dry_run=true": dry("crm"), "POST /v1/modules/sales/activate?dry_run=true": dry("sales"), ...routes });
   c.operatorApi = fakeOperator(operator ?? {});
   return c;
 }
@@ -275,4 +275,46 @@ test("the list shows the version, a pending one, modules not loaded and a stale 
   assert.ok(all.includes("older module state"));
   const buttons = (e) => (e?.children ?? []).flatMap((x) => (x instanceof HTMLElement ? [...(x.getAttribute("data-focus")?.startsWith("activate-") ? [x.getAttribute("data-focus")] : []), ...buttons(x)] : []));
   assert.deepEqual(buttons(c), ["activate-crm"], "a module not loaded cannot be activated");
+});
+
+test("right before each step the server checks again: new red rights stop the chain until accepted", async () => {
+  const c = consoleWith({
+    "POST /v1/modules/crm/activate": activation("crm"),
+    "POST /v1/modules/sales/activate?dry_run=true": dry("sales", (a) => ({ ...a, rights: [{ profile: "sales:x", art: ["write"], types: ["*"], room: "root", color: "red" }] })),
+    "POST /v1/modules/sales/activate": activation("sales"),
+  });
+  document.connect(c);
+  await settle();
+  await c.prepare("sales").checked;
+  c.accept();
+  const r = await c.activate();
+  assert.deepEqual(r.done.map((a) => a.module), ["crm"]);
+  assert.ok(!c.api.calls.some((x) => x.path === "/v1/modules/sales/activate"), "sales is not sent with rights nobody accepted");
+  assert.deepEqual(c.prepared.steps.map((s) => [s.name, s.check]), [["sales", "server"]]);
+  assert.equal(c.prepared.accepted, false);
+  c.accept();
+  const again = await c.activate();
+  assert.deepEqual(again.done.map((a) => a.module), ["sales"], "accepted now: sent");
+});
+
+test("a step that became active meanwhile counts as done; cancel does nothing while the activation runs", async () => {
+  let release;
+  const c = consoleWith({
+    "POST /v1/modules/crm/activate?dry_run=true": ({ body }) => (release ? { status: 409, body: { error_id: "module.active", description: "active" } } : dry("crm")),
+    "POST /v1/modules/sales/activate": () => new Promise((r) => { release = () => r(activation("sales")); }),
+  });
+  document.connect(c);
+  await settle();
+  await c.prepare("sales").checked;
+  release = null;
+  c.accept();
+  // the recheck before crm answers module.active once the activation has begun
+  release = () => {};
+  const running = c.activate();
+  await settle(); await settle();
+  c.cancel();
+  assert.ok(c.prepared, "cancel is ignored while the activation runs");
+  release();
+  const r = await running;
+  assert.deepEqual(r.done.map((a) => [a.module, !!a.already]), [["crm", true], ["sales", false]]);
 });
