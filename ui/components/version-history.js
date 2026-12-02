@@ -123,7 +123,7 @@ export class BaseVersionHistory extends HTMLElement {
       if (this.#shown >= versions.length && this.#next != null) {
         const { list, next } = await this.#page(id, this.#next);
         // only another object (or a reload) makes the answer void (an open or compare meanwhile does not)
-        if (id !== this.#id || versions !== this.#versions) return;
+        if (id !== this.#id || versions !== this.#versions) { this.#loadingMore = null; if (id === this.#id) this.render(); return; }
         const known = new Set(versions.map((v) => v.version));
         this.#versions = versionList([...versions, ...list.filter((v) => !known.has(v.version))]);
         this.#next = next;
@@ -134,10 +134,13 @@ export class BaseVersionHistory extends HTMLElement {
     } catch (e) { if (id === this.#id) this.#error = e; }
     finally { if (this.#loadingMore === id) this.#loadingMore = null; }
     if (id !== this.#id) return;
+    // the focus moves only if it is still on "Load more" (or was lost with it), not if the user went elsewhere
+    const active = globalThis.document?.activeElement;
+    const onMore = !active || active === globalThis.document?.body || active.getAttribute?.("data-focus") === "more";
     this.render();
     // the focus goes to the first row shown now, so the new rows are read out from there
     const first = this.#versions?.[before]?.version;
-    if (Number.isInteger(first)) this.querySelector?.(`[data-focus="show-${first}"]`)?.focus?.();
+    if (onMore && Number.isInteger(first)) this.querySelector?.(`[data-focus="show-${first}"]`)?.focus?.();
   }
   #loadingMore = null;    // the object whose next versions are being read
 
