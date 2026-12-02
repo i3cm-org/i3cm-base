@@ -30,6 +30,7 @@ export class BaseVersionHistory extends HTMLElement {
   #a = null; #b = null;
   #onlyChanges = true;
   #states = new Map();
+  #loads = 0;             // counts loads of the list: a reload during more() keeps the focus where it is
   #seq = 0;               // a newer load, open or compare makes older answers void
   #uid = ++instances;     // radio groups per instance
   #current = null;        // the newest version: the current state
@@ -41,6 +42,7 @@ export class BaseVersionHistory extends HTMLElement {
 
   async load() {
     const seq = ++this.#seq, id = this.#id;
+    this.#loads++;
     this.#error = null; this.render();
     try {
       // every version the object had, newest first; the first page holds the current one
@@ -114,7 +116,7 @@ export class BaseVersionHistory extends HTMLElement {
 
   /** Show more versions: of the page read, then the next page of the server. */
   async more() {
-    const id = this.#id, versions = this.#versions;
+    const id = this.#id, versions = this.#versions, loads = this.#loads;
     if (!versions || this.#loadingMore === id) return;
     this.#loadingMore = id; this.#error = null;
     if (this.#shown >= versions.length && this.#next != null) this.render();
@@ -123,7 +125,7 @@ export class BaseVersionHistory extends HTMLElement {
       if (this.#shown >= versions.length && this.#next != null) {
         const { list, next } = await this.#page(id, this.#next);
         // only another object (or a reload) makes the answer void (an open or compare meanwhile does not)
-        if (id !== this.#id || versions !== this.#versions) { this.#loadingMore = null; if (id === this.#id) this.render(); return; }
+        if (id !== this.#id || versions !== this.#versions) { if (this.#loadingMore === id) this.#loadingMore = null; if (id === this.#id) this.render(); return; }
         const known = new Set(versions.map((v) => v.version));
         this.#versions = versionList([...versions, ...list.filter((v) => !known.has(v.version))]);
         this.#next = next;
@@ -134,13 +136,14 @@ export class BaseVersionHistory extends HTMLElement {
     } catch (e) { if (id === this.#id) this.#error = e; }
     finally { if (this.#loadingMore === id) this.#loadingMore = null; }
     if (id !== this.#id) return;
+    const same = loads === this.#loads;
     // the focus moves only if it is still on "Load more" (or was lost with it), not if the user went elsewhere
     const active = globalThis.document?.activeElement;
-    const onMore = !active || active === globalThis.document?.body || active.getAttribute?.("data-focus") === "more";
+    const onMore = !active || active === globalThis.document?.body || (this.contains?.(active) && active.getAttribute?.("data-focus") === "more");
     this.render();
     // the focus goes to the first row shown now, so the new rows are read out from there
     const first = this.#versions?.[before]?.version;
-    if (onMore && Number.isInteger(first)) this.querySelector?.(`[data-focus="show-${first}"]`)?.focus?.();
+    if (onMore && same && Number.isInteger(first)) this.querySelector?.(`[data-focus="show-${first}"]`)?.focus?.();
   }
   #loadingMore = null;    // the object whose next versions are being read
 
