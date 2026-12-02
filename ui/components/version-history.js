@@ -115,8 +115,9 @@ export class BaseVersionHistory extends HTMLElement {
   /** Show more versions: of the page read, then the next page of the server. */
   async more() {
     const id = this.#id, versions = this.#versions;
-    if (!versions || this.#loadingMore) return;
-    this.#loadingMore = true;
+    if (!versions || this.#loadingMore === id) return;
+    this.#loadingMore = id; this.#error = null;
+    const before = Math.min(this.#shown, versions.length);
     try {
       if (this.#shown >= versions.length && this.#next != null) {
         const { list, next } = await this.#page(id, this.#next);
@@ -130,10 +131,14 @@ export class BaseVersionHistory extends HTMLElement {
       await this.#loadNames(this.#versions.slice(0, this.#shown));
       if (id !== this.#id) return;
     } catch (e) { if (id === this.#id) this.#error = e; }
-    finally { this.#loadingMore = false; }
+    finally { if (this.#loadingMore === id) this.#loadingMore = null; }
+    if (id !== this.#id) return;
     this.render();
+    // the focus goes to the first row shown now, so the new rows are read out from there
+    const first = this.#versions?.[before]?.version;
+    if (Number.isInteger(first)) this.querySelector?.(`[data-focus="show-${first}"]`)?.focus?.();
   }
-  #loadingMore = false;
+  #loadingMore = null;    // the object whose next versions are being read
 
   render() {
     const active = globalThis.document?.activeElement;
@@ -154,7 +159,7 @@ export class BaseVersionHistory extends HTMLElement {
       el("tbody", {}, vs.slice(0, this.#shown).map((v, i) => el("tr", { "data-version": v.version, class: this.#view?.version === v.version ? "vh-open" : "" },
         el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : ""),
         el("td", {}, when(v.at)), el("td", {}, who(v.account)),
-        el("td", { class: "vh-kinds" }, (v.kinds ?? []).map((k) => t(KIND[k] ?? k)).join(", ")),
+        el("td", { class: "vh-kinds" }, (v.kinds ?? []).map((k) => t(Object.hasOwn(KIND, k) ? KIND[k] : String(k))).join(", ")),
         el("td", {}, radio("a", v)), el("td", {}, radio("b", v)),
         el("td", {}, el("fluent-button", { size: "small", "data-focus": `show-${v.version}`, onclick: () => this.#reveal(this.open(v.version)) }, t("Show")), " ",
           v.previous != null ? el("fluent-button", { size: "small", "data-focus": `changes-${v.version}`, onclick: () => this.#reveal(this.compare(v.previous, v.version)) }, t("Changes")) : null)))));

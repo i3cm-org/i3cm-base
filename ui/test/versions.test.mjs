@@ -140,3 +140,25 @@ test("more versions: first of the page read, then the server's next page", async
   const oldest = h.querySelector(".vh-list").children[1].children.at(-1);
   assert.equal(oldest.getAttribute("data-version"), "1");
 });
+
+test("a failed next page is shown and a retry clears it; overlapping pages are merged once; unknown kinds stay text", async () => {
+  const page = (from, n) => Array.from({ length: n }, (_, i) => ({ version: from - i, at: null, account: null, kinds: ["constructor"] }));
+  let fail = true;
+  const h = history({
+    "GET /v1/objects/o1/versions?newest=true": { body: page(30, 10), headers: { "I3cm-Next": "21" } },
+    // the next page overlaps the first by one version
+    "GET /v1/objects/o1/versions?newest=true&after=21": () => (fail ? { status: 500, body: { error_id: "internal", description: "try again" } } : { body: page(21, 21), headers: { "I3cm-Next": "" } }),
+  });
+  h.pageSize = 10;
+  await settle(); await settle();
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  assert.ok(text(h).includes("constructor"), "a kind the page does not know is shown as it is");
+  await h.more();
+  assert.ok(text(h).includes("try again"));
+  fail = false;
+  await h.more();
+  assert.ok(!text(h).includes("try again"), "the error of the failed try is gone");
+  const versions = (h.querySelector(".vh-list")?.children?.[1]?.children ?? []).map((r) => r.getAttribute("data-version"));
+  assert.equal(new Set(versions).size, versions.length, "no version twice");
+  assert.ok(text(h).includes("30 versions") && !text(h).includes("+"), "an empty I3cm-Next is the end");
+});
