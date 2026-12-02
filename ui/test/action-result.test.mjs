@@ -95,41 +95,31 @@ test("_written: read from the answer, not shown under the details", async () => 
 });
 
 test("what is shown again after an operation", async () => {
-  const { refreshPlan, writtenOf } = await import("../lib/action-result.js");
+  const { refreshPlan, writtenOf, readResult } = await import("../lib/action-result.js");
   const w = (x) => writtenOf({ _written: x });
   const items = [
     { key: "root", id: null, childIds: ["p1", "p2"], current: false },
     { key: "p1", id: "p1", childIds: ["c1", "c2"], current: true },
-    { key: "other", id: "x", childIds: ["y"], current: false },
+    { key: "other", id: "x", childIds: ["Y"], current: false },
+    { key: "done", id: null, childIds: [], current: false },
   ];
   // no _written: the node, as before
   assert.deepEqual(refreshPlan(null, "p1", items), { node: true, reload: [] });
-  // nothing written: nothing reloaded
+  // nothing written: nothing
   assert.deepEqual(refreshPlan(w({}), "p1", items), { node: false, reload: [] });
-  // the object shown changed: it and the entries that list it
-  assert.deepEqual(refreshPlan(w({ updated: ["p1"] }), "p1", items), { node: true, reload: ["root", "p1"] });
-  // a child of the node shown deleted: the node (its contents) and its item
-  assert.deepEqual(refreshPlan(w({ deleted: ["c2"] }), "p1", items), { node: true, reload: ["p1"] });
-  // an object elsewhere changed: only the item that lists it
-  assert.deepEqual(refreshPlan(w({ updated: ["y"] }), "p1", items), { node: false, reload: ["other"] });
-  // something new or linked, or written out of sight: the node shown and its item
-  for (const x of [{ created: ["n"] }, { linked: ["l"] }, { hidden: 1 }, { truncated: true }])
-    assert.deepEqual(refreshPlan(w(x), "p1", items), { node: true, reload: ["p1"] }, JSON.stringify(x));
-});
-
-test("the node shown is kept only when what changed is known to lie elsewhere; malformed _written counts as unknown", async () => {
-  const { refreshPlan, writtenOf, readResult } = await import("../lib/action-result.js");
-  const w = (x) => writtenOf({ _written: x });
-  const items = [{ key: "other", id: "x", childIds: ["Y"], current: false }];
-  // the current entry has not loaded its children: an object the tree does not list may be shown
-  assert.deepEqual(refreshPlan(w({ updated: ["z"] }), "p1", items), { node: true, reload: [] });
-  // ids compare without case
-  assert.deepEqual(refreshPlan(w({ updated: ["y"] }), "P1", items), { node: false, reload: ["other"] });
-  assert.equal(refreshPlan(w({ deleted: ["P1"] }), "p1", []).node, true);
+  // the object shown changed: the node, the entries that list it, views and roots, its own entry
+  assert.deepEqual(refreshPlan(w({ updated: ["p1"] }), "p1", items), { node: true, reload: ["root", "p1", "done"] });
+  // an object elsewhere: the node too (it may show it), the entry that lists it (ids without case), views
+  assert.deepEqual(refreshPlan(w({ updated: ["y"] }), "p1", items), { node: true, reload: ["root", "other", "done"] });
+  // a link as the server answers it: both ends updated, the link id in linked
+  assert.deepEqual(refreshPlan(w({ updated: ["c1", "z"], linked: ["l1"] }), "p1", items), { node: true, reload: ["root", "p1", "done"] });
+  for (const x of [{ created: ["n"] }, { hidden: 1 }, { truncated: true }])
+    assert.deepEqual(refreshPlan(w(x), "p1", items), { node: true, reload: ["root", "p1", "done"] }, JSON.stringify(x));
+  // a node without object, and no entry marked as shown
+  assert.deepEqual(refreshPlan(w({ deleted: ["c2"] }), null, items.map((it) => ({ ...it, current: false }))), { node: true, reload: ["root", "p1", "done"] });
   // a key of the wrong type: nothing is known
   assert.equal(w({ updated: "o1" }), null);
   assert.equal(w({ hidden: "2" }), null);
-  assert.deepEqual(refreshPlan(w({ updated: "o1" }), "p1", items), { node: true, reload: [] });
   // the other fields stay details
   const r = readResult({ _written: null, n: 1 });
   assert.equal(r.written, null);

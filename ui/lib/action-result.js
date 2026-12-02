@@ -51,13 +51,13 @@ export function writtenOf(answer) {
  *   currentId the object shown (null for a node without object)
  *   items     the tree items whose children are loaded: [{key, id, childIds, current}]
  * Returns `{node, reload}`: whether the node shown is read again, and the keys of the tree items
- * whose children are read again (those that list an updated or deleted object; the item of the
- * node shown also when its object or something not named by id changed).
+ * whose children are matched again.
  *
- * The node shown is read again unless what was written is known to lie elsewhere: an answer that
- * wrote nothing, or only updated or deleted objects that the tree lists under other entries and
- * not under the node shown. Its object, new objects, links and writes the caller cannot see
- * always read it again, as does an object the tree does not list at all (the node may show it).
+ * The node shown is read again whenever something was written: what it shows (its children, tabs,
+ * grids, referenced values) is not known here. An answer that wrote nothing shows nothing again.
+ * In the tree, after any write: the entries that list an updated or deleted object, the entries
+ * without an object (views and aspect roots, whose members may have changed), and the entry of
+ * the node shown when its object or something not named by id changed.
  */
 export function refreshPlan(written, currentId, items = []) {
   if (!written) return { node: true, reload: [] };
@@ -65,13 +65,12 @@ export function refreshPlan(written, currentId, items = []) {
   const cur = low(currentId);
   const changed = new Set([...written.updated, ...written.deleted]);
   const below = written.created.length > 0 || written.linked.length > 0 || written.unlinked.length > 0 || written.hidden > 0 || written.truncated;
+  const any = below || changed.size > 0;
   const own = cur != null && (changed.has(cur) || written.created.includes(cur));
-  const kids = (it) => (it.childIds ?? []).map(low);
-  const under = new Set(items.filter((it) => it.current).flatMap(kids));
-  const elsewhere = new Set(items.filter((it) => !it.current).flatMap(kids));
-  const node = own || below || [...changed].some((id) => under.has(id) || !elsewhere.has(id));
-  const reload = items.filter((it) => kids(it).some((id) => changed.has(id)) || (it.current && (below || own))).map((it) => it.key);
-  return { node, reload };
+  const reload = !any ? [] : items.filter((it) => (it.childIds ?? []).some((id) => changed.has(low(id)))
+    || it.id == null
+    || (it.current && (below || own))).map((it) => it.key);
+  return { node: any, reload };
 }
 
 /** Read an operation's answer: { message, messageKey, messageArgs, files, open, written, rest } (rest: the other fields). */

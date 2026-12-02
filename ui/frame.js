@@ -625,10 +625,11 @@ async function select(aspect, entry, parentName) {
     // what the operation wrote (`_written`) says what to show again: the node shown if it or what
     // is below it changed, and the tree entries that list changed objects; without it, the node
     b.addEventListener("done", (ev) => {
-      if (current?.entry !== entry) return;
+      // the tree is matched also when another node is shown by now; the node only if it still is
+      const shown = current?.entry === entry;
       const plan = refreshPlan(writtenOf(ev.detail), detail.node?.id ?? entry.id ?? null, loadedItems());
       for (const item of plan.reload) refreshItem(item);
-      if (plan.node && !formOpen()) { lastAction = { key, answer: ev.detail }; select(aspect, entry, parentName); }
+      if (shown && plan.node && !formOpen()) { lastAction = { key, answer: ev.detail }; select(aspect, entry, parentName); }
     });
   });
   tabs([
