@@ -214,37 +214,57 @@ function treeItem(aspect, entry, parentName) {
   return item;
 }
 
-/** The tree items whose children are loaded: what an operation may have changed below them. */
+/** The tree items whose children are loaded (and not being loaded): what an operation may have changed below them. */
 function loadedItems() {
   const out = [];
   for (const item of $("#tree").querySelectorAll("fluent-tree-item")) {
     const i = info.get(item);
-    if (!i || i.more || !i.loaded) continue;
+    if (!i || i.more || !i.loaded || i.busy) continue;
     const childIds = [...item.children].map((c) => info.get(c)?.entry?.id).filter(Boolean);
     out.push({ key: item, id: i.entry.id ?? null, childIds, current: current?.entry === i.entry });
   }
   return out;
 }
-/** Read the children of a tree item again; the item shown stays selected. */
-async function reloadItem(item) {
+const entryKey = (e) => (e.id ? `id:${String(e.id).toLowerCase()}` : `n:${e.node ?? e.name ?? e.displayName}`);
+/**
+ * Read the first page of a tree item's children again and match it with the items there: labels
+ * and counts are updated in place (the entries keep their identity, so expanded children, the
+ * selection and the node shown stay), new entries are added, and entries gone are removed when
+ * the list fits one page. Children on later pages ("Load more") are left as they are.
+ */
+async function refreshItem(item) {
   const i = info.get(item);
-  if (!i || i.more) return;
-  item.querySelectorAll(":scope > fluent-tree-item").forEach((x) => x.remove());
-  i.loaded = false;
-  item.append(el("fluent-tree-item", { slot: "item", class: "placeholder" }, "Loading…"));
-  await expand(item);
-  const shown = current?.entry;
-  if (!shown) return;
-  for (const c of item.querySelectorAll(":scope > fluent-tree-item")) {
-    const e = info.get(c)?.entry;
-    if (e && ((shown.id && e.id === shown.id) || (shown.node && e.node === shown.node))) { info.get(c).entry = shown; c.selected = true; break; }
-  }
+  if (!i || i.more || !i.loaded || i.busy) return;
+  i.busy = true;
+  try {
+    const page = await children(i.aspect, i.entry.node, 0);
+    if (!item.isConnected) return;
+    const kids = [...item.children].filter((c) => info.get(c)?.entry);
+    const have = new Map(kids.map((c) => [entryKey(info.get(c).entry), c]));
+    const seen = new Set();
+    for (const e of page) {
+      const k = entryKey(e); seen.add(k);
+      const c = have.get(k);
+      if (c) {
+        Object.assign(info.get(c).entry, e);
+        const text = [...c.childNodes].find((n) => n.nodeType === 3);
+        if (text) text.data = e.displayName;
+        const count = c.querySelector(":scope > .count");
+        if (count && e.count != null) count.textContent = e.count;
+      } else item.insertBefore(Object.assign(treeItem(i.aspect, e, i.entry.name), { slot: "item" }), item.querySelector(":scope > .more"));
+    }
+    if (page.length < PAGE) for (const [k, c] of have) if (!seen.has(k) && info.get(c).entry !== current?.entry) c.remove();
+    item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
+    if (!item.querySelector(":scope > fluent-tree-item")) item.append(el("fluent-tree-item", { slot: "item", class: "placeholder empty" }, "(empty)"));
+  } catch { /* the tree stays as it was */ }
+  finally { i.busy = false; }
 }
 
 async function expand(item, offset = 0) {
   const i = info.get(item);
   if (i.loaded && offset === 0) return;
   i.loaded = true;
+  i.busy = true;
   try {
     const page = await children(i.aspect, i.entry.node, offset);
     item.querySelectorAll(":scope > .placeholder, :scope > .more").forEach((x) => x.remove());
@@ -262,7 +282,7 @@ async function expand(item, offset = 0) {
   } catch (e) {
     i.loaded = false;
     item.querySelectorAll(":scope > .placeholder").forEach((x) => (x.textContent = `Error: ${e.message}`));
-  }
+  } finally { i.busy = false; }
 }
 
 $("#tree").addEventListener("change", (ev) => {
@@ -607,7 +627,7 @@ async function select(aspect, entry, parentName) {
     b.addEventListener("done", (ev) => {
       if (current?.entry !== entry) return;
       const plan = refreshPlan(writtenOf(ev.detail), detail.node?.id ?? entry.id ?? null, loadedItems());
-      for (const item of plan.reload) reloadItem(item);
+      for (const item of plan.reload) refreshItem(item);
       if (plan.node && !formOpen()) { lastAction = { key, answer: ev.detail }; select(aspect, entry, parentName); }
     });
   });

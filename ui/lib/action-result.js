@@ -32,14 +32,17 @@ export function answerOf(text) {
 /**
  * What an order or operation wrote, from `_written` of its answer (the server fills it, as far as
  * the caller may read): `{created, updated, deleted, linked, unlinked, hidden, truncated}`, ids as
- * strings; null when the answer carries none (then nothing is known about what changed).
+ * lower-case strings; null when the answer carries none or one not shaped as expected (then
+ * nothing is known about what changed).
  */
 export function writtenOf(answer) {
   const w = answer && typeof answer === "object" && !Array.isArray(answer) ? answer._written : null;
   if (!w || typeof w !== "object" || Array.isArray(w)) return null;
-  const ids = (x) => (Array.isArray(x) ? x.filter((v) => typeof v === "string") : []);
-  return { created: ids(w.created), updated: ids(w.updated), deleted: ids(w.deleted), linked: ids(w.linked), unlinked: ids(w.unlinked),
-    hidden: Number.isSafeInteger(w.hidden) && w.hidden > 0 ? w.hidden : 0, truncated: w.truncated === true };
+  const lists = ["created", "updated", "deleted", "linked", "unlinked"];
+  if (lists.some((k) => w[k] != null && !Array.isArray(w[k]))) return null;
+  if (w.hidden != null && !Number.isSafeInteger(w.hidden)) return null;
+  const out = Object.fromEntries(lists.map((k) => [k, (w[k] ?? []).filter((v) => typeof v === "string").map((v) => v.toLowerCase())]));
+  return { ...out, hidden: w.hidden > 0 ? w.hidden : 0, truncated: w.truncated === true };
 }
 
 /**
@@ -48,22 +51,26 @@ export function writtenOf(answer) {
  *   currentId the object shown (null for a node without object)
  *   items     the tree items whose children are loaded: [{key, id, childIds, current}]
  * Returns `{node, reload}`: whether the node shown is read again, and the keys of the tree items
- * whose children are read again. Changed or deleted objects reload the items that list them;
- * new objects, links made or ended and writes the caller cannot see reload the item of the node
- * shown, as do writes to its object itself (they can change what is below it). The node shown is
- * read again when its object, its children (as far as the tree has read them) or anything not
- * named by id (new objects, links, hidden writes) changed. An answer that wrote nothing reloads
- * nothing.
+ * whose children are read again (those that list an updated or deleted object; the item of the
+ * node shown also when its object or something not named by id changed).
+ *
+ * The node shown is read again unless what was written is known to lie elsewhere: an answer that
+ * wrote nothing, or only updated or deleted objects that the tree lists under other entries and
+ * not under the node shown. Its object, new objects, links and writes the caller cannot see
+ * always read it again, as does an object the tree does not list at all (the node may show it).
  */
 export function refreshPlan(written, currentId, items = []) {
   if (!written) return { node: true, reload: [] };
+  const low = (v) => (v == null ? null : String(v).toLowerCase());
+  const cur = low(currentId);
   const changed = new Set([...written.updated, ...written.deleted]);
   const below = written.created.length > 0 || written.linked.length > 0 || written.unlinked.length > 0 || written.hidden > 0 || written.truncated;
-  const own = currentId != null && (changed.has(currentId) || written.created.includes(currentId));
-  const lists = (it) => (it.childIds ?? []).some((id) => changed.has(id));
-  // the node shown lists its children too (Contents): a changed child shows it again
-  const node = own || below || items.some((it) => it.current && lists(it));
-  const reload = items.filter((it) => lists(it) || (it.current && (below || own))).map((it) => it.key);
+  const own = cur != null && (changed.has(cur) || written.created.includes(cur));
+  const kids = (it) => (it.childIds ?? []).map(low);
+  const under = new Set(items.filter((it) => it.current).flatMap(kids));
+  const elsewhere = new Set(items.filter((it) => !it.current).flatMap(kids));
+  const node = own || below || [...changed].some((id) => under.has(id) || !elsewhere.has(id));
+  const reload = items.filter((it) => kids(it).some((id) => changed.has(id)) || (it.current && (below || own))).map((it) => it.key);
   return { node, reload };
 }
 
