@@ -318,8 +318,11 @@ impl Runtime {
         {
             let engine = engine.clone();
             let ticks = ticks.clone();
+            // a weak handle: the thread ends once the runtime (and with it the engine) is gone
+            let engine = engine.weak();
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(TICK_MS));
+                let Some(engine) = engine.upgrade() else { return };
                 ticks.fetch_add(1, Ordering::SeqCst);
                 engine.increment_epoch();
             });

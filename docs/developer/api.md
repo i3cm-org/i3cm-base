@@ -300,7 +300,9 @@ any other name one of its texts (`md` reads the text `md`); undeclared names are
 code runs a worker inside its order with `run-worker` (see `docs/developer/modules.md`). Workers run
 on threads of their own, never on the threads that serve requests: at most `I3CM_WORKER_SLOTS` (4)
 at the same time in a process, previews and module code together; a preview over that waits up to
-30 s, then `503 worker.busy`. Limits: 16 inputs,
+30 s, then `503 worker.busy` (`run-worker` in module code waits until the order's deadline, then the
+same error): try again a few seconds later. A slot is held until the worker has really ended, also
+when the client gave up on the request. Limits: 16 inputs,
 64 MiB of inputs, 32 output files and 64 MiB of outputs, 1 MiB of log, 256 MiB of memory, 10 s.
 Errors: `worker.unknown`, `worker.busy`, `worker.changed` (package replaced since the start; restart),
 `worker.needs_tools` (the worker runs tools, see its `tools`),

@@ -69,6 +69,18 @@ const LOCAL_YAML: &str = "# Operator overrides for the online office (Compose); 
 #       image: registry.example.com/office:1.2.3\n\
 services: {}\n";
 
+/// The user Collabora's image runs as (`collabora/code`, user 1001).
+const COLLABORA_UID: u32 = 1001;
+
+/// The effective user id of this process.
+#[cfg(unix)]
+unsafe fn libc_geteuid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
 /// Offers without an overlay: named so the operator knows they exist.
 pub const NOTES: &[(&str, &str)] = &[
     ("external", "an online office run elsewhere: `offers external <office-url>`"),
@@ -109,6 +121,10 @@ fn env_file(public_url: &str, office_url: &str) -> Result<String> {
     let enc: String = wopi.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     let rx = |s: &str| s.chars().map(|c| if ".+*?()[]{}|^$\\".contains(c) { format!("\\{c}") } else { c.to_string() }).collect::<String>();
     let id = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+    // the same file as it stands decoded in a Collabora document path (/cool/<document URL>/…):
+    // nginx decodes the path and merges slashes, so `scheme://host` reads `scheme:/host`
+    let (pscheme, prest) = public_url.trim().trim_end_matches('/').split_once("://").unwrap_or(("https", ""));
+    let path_rx = format!("{pscheme}:/+{}/wopi/files/{id}", rx(prest));
     let bind = match port {
         Some(p) if scheme == "http" && p != 80 => p.to_string(),
         _ => "127.0.0.1:9980".to_string(),
@@ -120,10 +136,15 @@ fn env_file(public_url: &str, office_url: &str) -> Result<String> {
          I3CM_OFFICE_HOST={host}\n\
          I3CM_OFFICE_BIND={bind}\n\
          I3CM_OFFICE_TLS={}\n\
+         I3CM_OFFICE_SCHEME={scheme}\n\
          I3CM_WOPI_SRC_RX={}{id}(/contents)?\n\
          I3CM_WOPI_SRC_RX_ENC={}{id}(%2Fcontents)?\n\
+         I3CM_WOPI_PATH_RX={path_rx}\n\
          # the office network: the proxy's fixed address there is the one address ONLYOFFICE may call\n\
+         # (dynamic addresses only from the upper half; on AWS, 172.31.0.0/16 is the default VPC: choose\n\
+         # another subnet in offers/office.local.env)\n\
          I3CM_OFFICE_SUBNET=172.31.250.0/24\n\
+         I3CM_OFFICE_DYNAMIC_RANGE=172.31.250.128/25\n\
          I3CM_OFFICE_PROXY_IP=172.31.250.2\n",
         public_url.trim().trim_end_matches('/'),
         office_url.trim().trim_end_matches('/'),
@@ -147,6 +168,29 @@ fn write(dir: &Path, rel: &str, content: &str) -> Result<()> {
     }
     std::fs::write(&p, content).with_context(|| format!("cannot write {}", p.display()))?;
     println!("wrote {}", p.display());
+    Ok(())
+}
+
+/// Write a file with secrets: created with mode 0600 (no moment with a wider mode); an existing
+/// file is set to 0600 through its open handle before anything is written.
+fn write_private(dir: &Path, rel: &str, content: &str) -> Result<()> {
+    use std::io::Write;
+    let p = dir.join("offers").join(rel);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("cannot create {}", d.display()))?;
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&p).with_context(|| format!("cannot write {}", p.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(content.as_bytes()).with_context(|| format!("cannot write {}", p.display()))?;
+    println!("wrote {} (mode 0600)", p.display());
     Ok(())
 }
 
@@ -249,12 +293,8 @@ pub fn enable(dir: &Path, name: &str, public_url: &str, office_url: &str) -> Res
     for (rel, content) in o.files {
         write(dir, rel, content)?;
     }
-    write(dir, "office.env", &env)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.join("offers/office.env"), std::fs::Permissions::from_mode(0o600))?;
-    }
+    // the settings hold the office's secret: 0600 from the start
+    write_private(dir, "office.env", &env)?;
     if name == "collabora" {
         proof_key(dir)?;
     }
@@ -265,12 +305,22 @@ pub fn enable(dir: &Path, name: &str, public_url: &str, office_url: &str) -> Res
 
 /// The operator's files, created once when missing; existing ones are left exactly as they are.
 fn local_files(dir: &Path) -> Result<()> {
+    use std::io::Write;
     for (rel, content) in [("office.local.env", LOCAL_ENV), ("office.local.yaml", LOCAL_YAML)] {
         let p = dir.join("offers").join(rel);
-        if p.exists() {
-            println!("kept {} (the operator's)", p.display());
-        } else {
-            write(dir, rel, content)?;
+        std::fs::create_dir_all(dir.join("offers"))?;
+        // created only if absent, in one step: an existing file is never touched
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        match o.open(&p) {
+            Ok(mut f) => {
+                f.write_all(content.as_bytes()).with_context(|| format!("cannot write {}", p.display()))?;
+                println!("wrote {} (the operator's; never changed again)", p.display());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => println!("kept {} (the operator's)", p.display()),
+            Err(e) => return Err(e).with_context(|| format!("cannot create {}", p.display())),
         }
     }
     Ok(())
@@ -286,25 +336,46 @@ fn proof_key(dir: &Path) -> Result<()> {
         println!("kept {}", key.display());
         return Ok(());
     }
-    std::fs::create_dir_all(&keys).with_context(|| format!("cannot create {}", keys.display()))?;
+    // the directory for the operator only (0700 from the start), the key created empty with 0600
+    // before openssl fills it (openssl keeps the mode of an existing file)
+    let mut db = std::fs::DirBuilder::new();
+    db.recursive(true);
     #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut db, 0o700);
+    db.create(&keys).with_context(|| format!("cannot create {}", keys.display()))?;
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700))?;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(&key).with_context(|| format!("cannot create {}", key.display()))?;
     }
     let st = std::process::Command::new("openssl")
         .args(["genrsa", "-traditional", "-out"])
         .arg(&key)
         .arg("2048")
         .output()
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&key);
+        })
         .context("openssl is needed to create the office's proof key (or create offers/office/keys/proof_key yourself: openssl genrsa -traditional 2048)")?;
     if !st.status.success() {
+        // no empty key left behind (a later run would keep it)
+        let _ = std::fs::remove_file(&key);
         bail!("openssl could not create {}: {}", key.display(), String::from_utf8_lossy(&st.stderr).trim());
     }
+    // the office reads the key as its own user (Collabora: uid 1001) through a bind mount: as root
+    // the key goes to that user with 0600; otherwise it must stay readable (0644), protected by the
+    // directory (0700)
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
+        if unsafe { libc_geteuid() } == 0 {
+            std::os::unix::fs::chown(&key, Some(COLLABORA_UID), Some(COLLABORA_UID))?;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
+        } else {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
+        }
     }
     println!("wrote {} (proof key of the office)", key.display());
     Ok(())
@@ -449,22 +520,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The office's unauthenticated services are closed at the proxy, and its access log keeps
-    /// no query strings (the access token travels in them).
+    /// Both office proxies deny by default: one catch-all location answers 403; the office sees the
+    /// configured host; parameter names are guarded; the error log is critical-only; the access
+    /// log line holds neither the query nor (Collabora) the document path; the kernel's discovery
+    /// is on a port of its own.
     #[test]
-    fn office_proxies_close_unauthenticated_services_and_log_without_query() {
+    fn office_proxies_deny_by_default_and_log_without_tokens() {
         for o in OFFERS {
             let (_, conf) = o.files.iter().find(|(p, _)| p.ends_with(".conf")).unwrap();
-            assert!(conf.contains("access_log /var/log/nginx/access.log office_noquery;") && conf.contains("\"$request_method $uri $server_protocol\""), "{}", o.name);
-            assert!(!conf.contains("$request_uri") && !conf.contains("$args") && !conf.contains("\"$request\""), "{}", o.name);
+            let (_, yaml) = o.files.iter().find(|(p, _)| p.ends_with(".yaml")).unwrap();
+            let main = conf.split("listen 9981;").next().unwrap();
+            assert!(main.contains("location / {\n        set $office_denied denied;\n        return 403;"), "{}: deny by default", o.name);
+            assert!(main.contains("error_log /var/log/nginx/error.log crit;") && main.contains("access_log /var/log/nginx/access.log office_noquery;"), "{}", o.name);
+            assert!(main.contains("proxy_set_header Host ${I3CM_OFFICE_HOST};") && main.contains("proxy_set_header X-Forwarded-Host ${I3CM_OFFICE_HOST};") && !conf.contains("$http_host"), "{}: the configured host", o.name);
+            assert!(main.contains(r#"if ($args ~ "(^|&)[A-Za-z0-9_-]*[^A-Za-z0-9_=&-]")"#) && main.contains(r#"if ($args ~* "(^|&)wopisrc=.*&wopisrc=")"#), "{}: parameter names guarded", o.name);
+            assert!(!main.contains("hosting/discovery"), "{}: discovery not from outside", o.name);
+            assert!(conf.contains("listen 9981;") && yaml.contains("I3CM_WOPI_DISCOVERY: http://web:9981/hosting/discovery"), "{}: the kernel's port", o.name);
+            assert!(!yaml.contains("9981:"), "{}: the kernel's port is not published", o.name);
+            let log = conf.lines().find(|l| l.starts_with("log_format office_noquery")).unwrap();
+            assert!(!log.contains("$request_uri") && !log.contains("$args") && !log.contains("$query_string") && !log.contains("\"$request\""), "{}: {log}", o.name);
         }
         let c = OFFERS.iter().find(|o| o.name == "collabora").unwrap().files.iter().find(|(p, _)| p.ends_with(".conf")).unwrap().1;
-        for p in ["convert-to", "get-thumbnail", "render-search-result", "extract-link-targets", "extract-document-structure", "transform-document-structure"] {
-            assert!(c.contains(p), "collabora: {p} closed");
-        }
+        assert!(c.contains("$office_log_path") && c.contains("~^/cool/ /cool/-;"), "collabora: the document path (with its token) is not logged");
+        assert!(c.contains("^/(cool|lool)/${I3CM_WOPI_PATH_RX}"), "collabora: document paths of this instance only");
+        assert!(c.contains(r#"location ~ "^/browser/[^/]+/(?!admin/)""#) && !c.contains("location ^~ /browser/"), "collabora: the editor's assets, not the admin console");
     }
 
-    /// The WOPISrc filter of the proxy, as nginx applies it (`~*`, anchored in the template):
+    /// The WOPISrc filter of the proxy, as nginx applies it (`~`, case-sensitive, anchored in the template):
     /// only this instance's `/wopi/files/<id>` (and `/contents`), plain or URL-encoded.
     #[test]
     fn the_proxy_accepts_only_wopi_files_of_this_instance() {
@@ -478,7 +560,7 @@ mod tests {
                 // the pattern exactly as the template writes it, with the variable filled in
                 let line = conf.lines().find(|l| l.contains(&format!("${{{k}}}")) && l.contains("$arg_wopisrc")).unwrap();
                 let pat = line.split('"').nth(1).unwrap().replace(&format!("${{{k}}}"), &var(k));
-                regex::Regex::new(&format!("(?i){pat}")).unwrap()
+                regex::Regex::new(&pat).unwrap()
             })
             .collect();
         let ok = |v: &str| filters.iter().any(|r| r.is_match(v));
@@ -497,6 +579,11 @@ mod tests {
             format!("http://web.evil.example/wopi/files/{id}"),
             format!("http://evil/?u=http://web/wopi/files/{id}"),
             "http://web/v1/me".to_string(),
+            format!("http://web//wopi/files/{id}"),
+            format!("http://web/wopi/files/{}", id.to_uppercase()),
+            format!("HTTP://WEB/WOPI/FILES/{id}"),
+            format!("http%3A%2F%2Fweb%2Fwopi%2Ffiles%2F%2e%2e%2F{id}"),
+            format!("http%3a%2f%2fweb%2fwopi%2ffiles%2f{id}"),
         ] {
             assert!(!ok(&bad), "{bad} must be refused");
         }
@@ -508,7 +595,6 @@ mod tests {
         let (_, yaml) = o.files.iter().find(|(p, _)| p.ends_with(".yaml")).unwrap();
         let (_, conf) = o.files.iter().find(|(p, _)| p.ends_with(".conf")).unwrap();
         assert!(yaml.contains("JWT_ENABLED: \"true\"") && yaml.contains("JWT_SECRET: ${I3CM_OFFICE_JWT:?"), "JWT on");
-        assert!(conf.contains("ConvertService") && conf.contains("return 403"), "native API closed at the proxy");
         assert!(!conf.contains("X-Forwarded-Proto $scheme"), "the forwarded scheme of a TLS proxy is kept");
         assert!(conf.contains("frame-ancestors 'self' ${I3CM_PUBLIC_URL}"), "the office frames its own editor, otherwise only the WOPI host");
         // ONLYOFFICE 10 calls the WOPI host (a private address) only when its IP filter names it:

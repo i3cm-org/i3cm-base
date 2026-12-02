@@ -5297,6 +5297,40 @@ fn previews_leave_the_request_threads_free() {
     });
 }
 
+/// A preview the client gives up on keeps its slot until the worker really ends: cancelling
+/// requests never lets more workers compute at once than there are slots.
+#[test]
+fn a_cancelled_preview_holds_its_slot_until_the_worker_ends() {
+    rt().block_on(async {
+        let mods = modules_with_workers("cancel");
+        let e = Env::with_dir(&example().0, &db_url(), &mods).await;
+        let h = upload_small(&e, b"# Title\n\nsome text\n").await;
+        let (free, total) = e.rt.workers().free_slots();
+        assert_eq!(free, total);
+        // the client gives up after 500 ms; the worker computes 3 s
+        let r = e
+            .http
+            .post(format!("{}/v1/workers/mdplain/preview", e.base))
+            .bearer_auth(&e.token)
+            .timeout(std::time::Duration::from_millis(500))
+            .json(&json!({"task": {"probe": {"spinMs": 3000}}, "inputs": [{"name": "md", "upload": h, "mediaType": "text/markdown"}]}))
+            .send()
+            .await;
+        assert!(r.is_err(), "the client gave up");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(e.rt.workers().free_slots().0, total - 1, "the worker still computes and holds its slot");
+        let mut back = false;
+        for _ in 0..100 {
+            if e.rt.workers().free_slots().0 == total {
+                back = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(back, "the slot is free once the worker ended");
+    });
+}
+
 /// `call-data` (WIT 0.7) runs only operations marked `dataSource`: another one is refused with
 /// `module.not_data_source` before it runs; a data source called so still cannot write.
 #[test]
@@ -5811,8 +5845,25 @@ fn syncs_of_two_catalogs_do_not_interleave_in_a_tenant() {
             }
         }
         assert!(held, "the sync holds the tenant's lock while it works");
-        let waiting: i64 = probe.query_one("SELECT count(*) FROM pg_locks WHERE locktype='transactionid' AND NOT granted", &[]).await.unwrap().get(0);
-        assert!(waiting >= 1, "X waits at its record");
+        // X's record (the INSERT into tenant_sync of this database) waits on the held row lock;
+        // other databases of the cluster do not count
+        let mut waiting = false;
+        for _ in 0..200 {
+            let n: i64 = probe
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%INSERT INTO tenant_sync%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n >= 1 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(waiting, "X waits at its record");
         let ys = y.clone();
         let ya = tokio::spawn(async move { ys.sync_modules(t).await });
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;

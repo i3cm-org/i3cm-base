@@ -6,6 +6,11 @@
 # offers enable creates them once and never changes them.
 # The office has its own network and no published port: the browser reaches it through the web
 # proxy (I3CM_OFFICE_BIND), the office calls the WOPI host at the public base URL.
+# The office network (both office offers declare it the same way, so switching between them
+# keeps it): a fixed subnet (I3CM_OFFICE_SUBNET), dynamic addresses only from its upper half
+# (I3CM_OFFICE_DYNAMIC_RANGE), so the proxy's fixed address (I3CM_OFFICE_PROXY_IP) is never handed to
+# another container. A network of an earlier version without this subnet must be removed once
+# (`docker network rm <project>_office`); Compose refuses to start until then.
 services:
   office:
     # the version offers enable pinned (I3CM_OFFICE_TAG in offers/office.env); never "latest"
@@ -34,14 +39,28 @@ services:
   server:
     environment:
       I3CM_PUBLIC_URL: ${I3CM_PUBLIC_URL}
-      I3CM_WOPI_DISCOVERY: ${I3CM_OFFICE_URL:?set I3CM_OFFICE_URL}/hosting/discovery
+      # the discovery on the proxy's port for the kernel (not published); closed from outside
+      I3CM_WOPI_DISCOVERY: http://web:9981/hosting/discovery
   web:
     environment:
       I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}
+      # filled into the proxy template: the office's host, and the files of this instance
+      # (WOPISrc plain and URL-encoded, and as it stands in a document path)
+      I3CM_OFFICE_HOST: ${I3CM_OFFICE_HOST:?set I3CM_OFFICE_HOST}
+      I3CM_WOPI_SRC_RX: ${I3CM_WOPI_SRC_RX:?set I3CM_WOPI_SRC_RX (written by i3cm-server offers enable collabora)}
+      I3CM_WOPI_SRC_RX_ENC: ${I3CM_WOPI_SRC_RX_ENC:?set I3CM_WOPI_SRC_RX_ENC}
+      I3CM_WOPI_PATH_RX: ${I3CM_WOPI_PATH_RX:?set I3CM_WOPI_PATH_RX}
     # plain HTTP: TLS ends at a proxy in front (then bound to the loopback address)
     ports: ["${I3CM_OFFICE_BIND:-127.0.0.1:9980}:9980"]
     volumes:
-      - ./offers/office/collabora.nginx.conf:/etc/nginx/conf.d/office.conf:ro
-    networks: [default, office]
+      - ./offers/office/collabora.nginx.conf:/etc/nginx/templates/office.conf.template:ro
+    networks:
+      default: {}
+      office:
+        ipv4_address: ${I3CM_OFFICE_PROXY_IP:-172.31.250.2}
 networks:
-  office: {}
+  office:
+    ipam:
+      config:
+        - subnet: ${I3CM_OFFICE_SUBNET:-172.31.250.0/24}
+          ip_range: ${I3CM_OFFICE_DYNAMIC_RANGE:-172.31.250.128/25}

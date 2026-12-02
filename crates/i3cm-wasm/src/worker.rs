@@ -277,7 +277,9 @@ pub struct Workers {
     /// Workers that could not be loaded, with the reason.
     broken: BTreeMap<String, String>,
     /// Worker runs at the same time (previews and module code).
-    slots: tokio::sync::Semaphore,
+    slots: Arc<tokio::sync::Semaphore>,
+    /// The number of slots.
+    slot_count: usize,
     /// Workers compiled at load (not taken from the cache).
     compiled: u64,
 }
@@ -396,7 +398,8 @@ impl Workers {
             stop: Default::default(),
             loaded: BTreeMap::new(),
             broken: BTreeMap::new(),
-            slots: tokio::sync::Semaphore::new(worker_slots()),
+            slots: Arc::new(tokio::sync::Semaphore::new(worker_slots())),
+            slot_count: worker_slots(),
             compiled: 0,
         }
     }
@@ -500,7 +503,8 @@ impl Workers {
                 }
             });
         }
-        Ok(Workers { engine, stop, loaded, broken, slots: tokio::sync::Semaphore::new(worker_slots()), compiled })
+        let slot_count = worker_slots();
+        Ok(Workers { engine, stop, loaded, broken, slots: Arc::new(tokio::sync::Semaphore::new(slot_count)), slot_count, compiled })
     }
 
     /// The installed workers: name, version, description, tools, signature, and the ones that
@@ -552,11 +556,11 @@ impl Workers {
     /// Run a worker on the inputs, without tools; nothing is stored. Outputs as base64.
     /// Previews over the number of slots wait up to [`SLOT_WAIT`], then `worker.busy`.
     pub async fn preview(&self, name: &str, task: &str, inputs: Vec<Input>) -> IResult<Value> {
-        let _permit = match tokio::time::timeout(SLOT_WAIT, self.slots.acquire()).await {
+        let permit = match tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await {
             Ok(Ok(p)) => p,
             _ => return Err(busy(name)),
         };
-        let out = self.run(name, task, inputs, RunLimits { timeout: PREVIEW_TIMEOUT, max_output: MAX_OUTPUT_BYTES }).await?;
+        let out = self.run(name, task, inputs, RunLimits { timeout: PREVIEW_TIMEOUT, max_output: MAX_OUTPUT_BYTES }, permit).await?;
         use base64::Engine as _;
         let mut v = out.value;
         let blobs: Vec<Value> = out
@@ -572,16 +576,18 @@ impl Workers {
     /// until the deadline; outputs as bytes for the caller to store.
     pub async fn run_for_module(&self, name: &str, task: &str, inputs: Vec<Input>, timeout: Duration) -> IResult<RunOut> {
         let started = Instant::now();
-        let _permit = match tokio::time::timeout(timeout, self.slots.acquire()).await {
+        let permit = match tokio::time::timeout(timeout, self.slots.clone().acquire_owned()).await {
             Ok(Ok(p)) => p,
             _ => return Err(busy(name)),
         };
         let left = timeout.saturating_sub(started.elapsed());
-        self.run(name, task, inputs, RunLimits { timeout: left.min(PREVIEW_TIMEOUT), max_output: MAX_MODULE_OUTPUT_BYTES }).await
+        self.run(name, task, inputs, RunLimits { timeout: left.min(PREVIEW_TIMEOUT), max_output: MAX_MODULE_OUTPUT_BYTES }, permit).await
     }
 
     /// Run a worker without tools within `limits`.
-    async fn run(&self, name: &str, task: &str, inputs: Vec<Input>, limits: RunLimits) -> IResult<RunOut> {
+    /// `permit`: the slot; it moves into the worker's thread and is given back only when that
+    /// thread ends, also when the caller went away meanwhile (a cancelled request).
+    async fn run(&self, name: &str, task: &str, inputs: Vec<Input>, limits: RunLimits, permit: tokio::sync::OwnedSemaphorePermit) -> IResult<RunOut> {
         let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
         if !l.manifest.tools.is_empty() {
             return Err(needs_tools(name, &l.manifest.tools.join(", ")));
@@ -608,6 +614,8 @@ impl Workers {
         let (engine, pre, task) = (self.engine.clone(), l.pre.clone(), task.to_string());
         let started = Instant::now();
         let joined = tokio::task::spawn_blocking(move || {
+            // held by this thread until it ends
+            let _slot = permit;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| BaseError::internal(format!("worker runtime: {e}")))?;
             let mut store = wasmtime::Store::new(&engine, state);
             store.limiter(|s| &mut s.limits);
@@ -679,6 +687,12 @@ impl Workers {
             files: st.outputs,
             declared: out.blobs,
         })
+    }
+
+    /// Slots free right now (tests, operators): workers still computing hold theirs, also for a
+    /// request that was cancelled.
+    pub fn free_slots(&self) -> (usize, usize) {
+        (self.slots.available_permits(), self.slot_count)
     }
 
     /// How many workers this instance compiled at load (the others came from the cache of
@@ -919,10 +933,12 @@ impl Cache {
         let tmp = format!(".tmp-{}", uuid::Uuid::new_v4().simple());
         let fd = openat(dir, tmp.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))?;
         let mut f = std::fs::File::from(fd);
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        renameat(dir, tmp.as_str(), dir, name)?;
-        Ok(())
+        let written = f.write_all(bytes).and_then(|_| f.sync_all()).and_then(|_| renameat(dir, tmp.as_str(), dir, name).map_err(std::io::Error::from));
+        if written.is_err() {
+            // a failed write leaves no temporary file behind
+            let _ = rustix::fs::unlinkat(dir, tmp.as_str(), rustix::fs::AtFlags::empty());
+        }
+        written
     }
 
     /// The names in the cache directory with their age (not following links), for cleanup; only

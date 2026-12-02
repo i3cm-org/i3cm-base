@@ -103,11 +103,13 @@ command starts nothing; the operator runs
 > anywhere else set `I3CM_OFFICE_BIND=127.0.0.1:<port>` in `offers/office.local.env` (or use an
 > `https://` office URL, which binds to the loopback address only).
 
-* **Your settings stay yours.** `offers enable` rewrites `offers/office/*` and `offers/office.env`
-  every time, but never `offers/office.local.env` and `offers/office.local.yaml`: it creates them
-  once and leaves them as they are. Put every change there (image tag `I3CM_OFFICE_TAG`, memory
-  `I3CM_OFFICE_MEMORY`, `I3CM_OFFICE_BIND`; another image or limits in the YAML); later files win.
-  The ONLYOFFICE secret `I3CM_OFFICE_JWT` survives a new `offers enable`.
+* **Your settings stay yours.** `offers enable` regenerates the overlay (`offers/office/*`) and
+  `offers/office.env` every time: do not edit them, your edits would be lost. It never touches
+  `offers/office.local.env` and `offers/office.local.yaml`: it creates them once (if absent, in one
+  step) and leaves them as they are. Put every change there (image tag `I3CM_OFFICE_TAG`, memory
+  `I3CM_OFFICE_MEMORY`, `I3CM_OFFICE_BIND`, the office subnet; another image or limits in the
+  YAML); later files win. `offers/office.env` holds the ONLYOFFICE secret `I3CM_OFFICE_JWT`: it is
+  written with mode 0600 from the start, and the secret survives a new `offers enable`.
 * **Pinned versions.** `offers enable` writes a checked version into `I3CM_OFFICE_TAG` (ONLYOFFICE
   `10.0.0.1`, Collabora `26.04.6.2.1`); the overlays have no fallback to `latest` and refuse to start
   without a tag.
@@ -119,27 +121,58 @@ command starts nothing; the operator runs
   for the TLS proxy in front, which forwards the office origin to it. Port 443 is never bound to plain
   HTTP.
 * The office URL may only contain a host name or address and a port; anything else is refused.
-* The office calls the WOPI host at `I3CM_PUBLIC_URL`; the server reads the discovery through the
-  office URL, so the pages it names are the ones the browser reaches.
+* The office calls the WOPI host at `I3CM_PUBLIC_URL`. The server reads the discovery (actions and
+  proof keys) on a second port of the proxy, `web:9981`, which is not published; the proxy sends the
+  configured office host there, so the pages the discovery names are the ones the browser reaches.
+  From outside, the discovery is closed.
 * Collabora signs its calls with a proof key the image does not generate: `offers enable collabora`
-  writes one with `openssl` into `offers/office/keys/` (kept on later runs).
+  writes one with `openssl` into `offers/office/keys/` (kept on later runs; the directory 0700 from
+  the start). Collabora reads the key as its own user (uid 1001) through a bind mount, so the key must
+  be readable for that user: run as root, `offers enable` gives it to uid 1001 with mode 0600;
+  otherwise it stays 0644, protected only by its directory.
 * Tenants activate the module `office` to get "Open in office" next to files the office opens.
 * Behind TLS the outer proxy terminates it; the overlay then tells the office (`I3CM_OFFICE_TLS`).
-* ONLYOFFICE: `offers enable onlyoffice` writes a random secret (`I3CM_OFFICE_JWT`) into
-  `offers/office.env` (mode 0600); the editor's own conversion, command and builder interfaces
-  answer only signed requests and are closed at the proxy (403). The proxy keeps the scheme a TLS
-  proxy in front forwards (`X-Forwarded-Proto`) and lets the office and `I3CM_PUBLIC_URL` frame it
-  (`frame-ancestors 'self' <public URL>`: ONLYOFFICE frames its own editor page). ONLYOFFICE has no
-  list of WOPI hosts of its own: the proxy refuses (403) every request whose `WOPISrc` is not exactly
-  `<public URL>/wopi/files/<object id>` (or with `/contents`), plain or URL-encoded
-  (`I3CM_WOPI_SRC_RX`, `I3CM_WOPI_SRC_RX_ENC`, written by `offers enable`); `../`, encoded or not,
-  and anything after the id are refused.
+* **The office proxies deny by default.** Only what the editor needs passes; everything else
+  answers 403 with the header `X-I3cm-Proxy: denied`:
+  * ONLYOFFICE: the editor pages `/hosting/wopi/<app>/<action>` for a file of this instance, the
+    static assets (`web-apps`, `sdkjs`, `sdkjs-plugins`, `fonts`, `dictionaries`, the service worker,
+    `plugins.json`, `themes.json`, `meta/formats`), the editor's WebSocket `/doc/<id>/c/`, its calls
+    while editing (`downloadas`, `savefile`, `upload`, `printfile`, `downloadfile`) and signed files
+    under `/cache/files/`, each also behind the office's version prefix. Closed among others:
+    conversion, commands, the builder, info, the welcome page, discovery, capabilities and the
+    WOPI access check.
+  * Collabora: `/browser/` (the editor page and its assets), document paths `/cool/<document URL>/…`
+    (and `/lool/…`) whose document URL is a file of this instance (`I3CM_WOPI_PATH_RX`; the
+    WebSocket and downloads) and `/cool/clipboard` with such a WOPISrc. Closed among others:
+    conversion, thumbnails, search rendering, link targets, document structure, the admin console
+    and its WebSocket, configuration, metrics, discovery and capabilities.
+* **Only this instance's files.** Neither office has a list of WOPI hosts of its own. The proxy
+  refuses (403) a query with an encoded, bracketed or otherwise unusual parameter name
+  (`WOPISr%63=…`, `wopisrc[]=…`) and a query with `wopisrc` twice in any case; the one WOPISrc
+  left must be exactly `<public URL>/wopi/files/<object id>` (or with `/contents`), plain or
+  URL-encoded with upper-case escapes, compared case-sensitively (`I3CM_WOPI_SRC_RX`,
+  `I3CM_WOPI_SRC_RX_ENC`, written by `offers enable`): `../`, `%2e%2e`, a doubled slash, another
+  case or anything after the id are refused.
+* The proxies send the configured office host (`I3CM_OFFICE_HOST`) as `Host` and
+  `X-Forwarded-Host`, never the client's, keep the scheme a TLS proxy in front forwards
+  (`X-Forwarded-Proto`), and let the office and `I3CM_PUBLIC_URL` frame it (`frame-ancestors 'self'
+  <public URL>`: ONLYOFFICE frames its own editor page). Their error log is critical-only (an error
+  line could quote a request with its token). ONLYOFFICE: `offers enable onlyoffice` writes a
+  random secret (`I3CM_OFFICE_JWT`); the editor API answers only signed requests.
 * ONLYOFFICE 10 calls a WOPI host on a private address only when its IP filter names exactly that
   address. The office network therefore has a fixed subnet (`I3CM_OFFICE_SUBNET`, default
   `172.31.250.0/24`) and the proxy a fixed address in it (`I3CM_OFFICE_PROXY_IP`, `172.31.250.2`);
-  the office gets `IP_FILTER_RULES="allow <that address>; allow all"`. Change both together if the
-  subnet collides with one of yours. Do not switch the protection off (`ALLOW_PRIVATE_IP_ADDRESS`,
-  `wopi.requireIpFilterRule=false`): that lets the office reach every private address.
+  other containers get addresses only from the upper half (`I3CM_OFFICE_DYNAMIC_RANGE`,
+  `172.31.250.128/25`), so none can take the proxy's address. The office gets
+  `IP_FILTER_RULES="allow <that address>; allow all"`. Change subnet, range and address together
+  in `offers/office.local.env` if the subnet collides with one of yours; on AWS, `172.31.0.0/16` is
+  the default VPC, so choose another range there (for example `10.250.0.0/24`). Do not switch the
+  protection off (`ALLOW_PRIVATE_IP_ADDRESS`, `wopi.requireIpFilterRule=false`): that lets the office
+  reach every private address.
+* Both office overlays declare the office network the same way, so switching between them keeps it.
+  A network created by an earlier version (without this subnet) is not changed by Compose: it
+  refuses to start the proxy with its fixed address. Remove that network once
+  (`docker compose … down`, or `docker network rm <project>_office`) and start again.
 * **Saving with ONLYOFFICE.** ONLYOFFICE sends no autosave; on its own it saves only when the last
   editor closes the document. The offer therefore turns on its periodic save (forcesave every
   5 minutes while a document has changes, `offers/office/onlyoffice.local.json`, read by the image
@@ -149,11 +182,10 @@ command starts nothing; the operator runs
 * **The ONLYOFFICE log holds access tokens.** When a WOPI call fails, ONLYOFFICE writes the URL with
   its `access_token` (valid up to 10 hours) into `/var/log/onlyoffice` and offers no masking. Keep
   that log on a local volume only, with a short retention, and never ship it to a log service.
-* The proxies of both offers close the office's services that answer without a WOPI session
-  (Collabora: `convert-to`, `get-thumbnail`, `render-search-result`, link targets and document
-  structure; ONLYOFFICE: conversion, commands, builder, info) with 403, and write their access log
-  without query strings (the editing connection carries the token there).
-  `sh tools/office-proxy-check.sh <path of the server binary>` checks these rules live with Docker.
+* The proxies write their access log without query strings, and for Collabora without the
+  document path (`/cool/-`): the editing connection carries the token there.
+  `sh tools/office-proxy-check.sh <path of the server binary>` starts the generated overlays with
+  the pinned office images and checks these rules live (needs Docker).
 * `offers enable collabora` needs `openssl` (installed in the server image).
 
 ## Tools for drones (offers)

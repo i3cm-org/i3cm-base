@@ -129,10 +129,17 @@ impl<'a> FsTree<'a> {
         out
     }
 
-    async fn list_dir(&self, parent: &str, aspect: &str, node: &str) -> Result<Vec<Node>, String> {
+    /// The entries of a node, page by page; once more than `limit` are read the rest is not (the
+    /// caller refuses the call as too large). Answers the entries and whether they are complete.
+    async fn list_dir(&self, parent: &str, aspect: &str, node: &str, limit: usize) -> Result<(Vec<Node>, bool), String> {
         let mut all = vec![];
         let mut offset = 0;
+        let mut complete = true;
         loop {
+            if all.len() > limit {
+                complete = false;
+                break;
+            }
             // keyset where the listing supports it (group levels), offset otherwise
             let after = all.last().map(|c: &crate::aspect::NodeOut| c.node.clone());
             let page = self.store.aspect_children_paged(self.ctx, aspect, node, &self.lang, Page { offset, limit: Some(PAGE), after }).await.map_err(|e| e.description)?;
@@ -156,7 +163,7 @@ impl<'a> FsTree<'a> {
                 }
             }
         }
-        Ok(self.nodes(parent, aspect, &all, &renamed))
+        Ok((self.nodes(parent, aspect, &all, &renamed), complete))
     }
 
     /// `/_id/<id>` and `/_id/<id>.md` (the entry of `_id` lists nothing).
@@ -211,7 +218,7 @@ impl Tree for FsTree<'_> {
                             None => return Ok(None),
                         }
                     }
-                let list = self.list(&cur).await?;
+                let list = self.list(&cur, usize::MAX).await?;
                 match list.into_iter().find(|n| n.entry.name == seg) {
                     Some(n) => cur = n,
                     None => return Ok(None),
@@ -221,17 +228,20 @@ impl Tree for FsTree<'_> {
         })
     }
 
-    fn list<'b>(&'b self, dir: &'b Node) -> Fut<'b, Result<Vec<Node>, String>> {
+    fn list<'b>(&'b self, dir: &'b Node, limit: usize) -> Fut<'b, Result<Vec<Node>, String>> {
         Box::pin(async move {
             if let Some(l) = self.cache.lock().unwrap().get(&dir.path) {
                 return Ok(l.clone());
             }
-            let l = match serde_json::from_str::<H>(&dir.handle).map_err(|e| e.to_string())? {
-                H::Root => self.list_root(),
-                H::Dir { aspect, node } => self.list_dir(&dir.path, &aspect, &node).await?,
+            let (l, complete) = match serde_json::from_str::<H>(&dir.handle).map_err(|e| e.to_string())? {
+                H::Root => (self.list_root(), true),
+                H::Dir { aspect, node } => self.list_dir(&dir.path, &aspect, &node, limit).await?,
                 _ => return Err("Not a directory".into()),
             };
-            self.cache.lock().unwrap().insert(dir.path.clone(), l.clone());
+            // only a complete listing is kept for later calls
+            if complete {
+                self.cache.lock().unwrap().insert(dir.path.clone(), l.clone());
+            }
             Ok(l)
         })
     }

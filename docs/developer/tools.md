@@ -107,7 +107,9 @@ per file, `+` once); another program runs locally per file through the mount. St
 is not supported; `grep` without files hands over to the system tool.
 
 A call that walks the tree (`find`, `grep -r`, `ls -R`, `tree`, and what `find -exec` runs) lists
-at most 20,000 entries and takes at most 30 s; beyond either it answers `tools.too_large`
+at most 20,000 entries (a directory is read only up to what is left of that) and takes at most
+30 s (checked before every listing, lookup and read, and a slow read is cut off at the deadline);
+beyond either it answers `tools.too_large`
 (`params.limit`: `nodes` or `time`) instead of a partial result. Narrow it: `-maxdepth N`, a deeper
 working directory or path (a group of a view), or a more specific view. Groups of a view are listed
 by the database, not object by object.

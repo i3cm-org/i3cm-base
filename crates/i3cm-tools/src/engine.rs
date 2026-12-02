@@ -26,8 +26,10 @@ pub struct Node {
 pub trait Tree: Send + Sync {
     /// The node at an absolute tree path, or `None`.
     fn lookup<'a>(&'a self, path: &'a str) -> Fut<'a, Result<Option<Node>, String>>;
-    /// All entries of a directory (complete, in display order).
-    fn list<'a>(&'a self, dir: &'a Node) -> Fut<'a, Result<Vec<Node>, String>>;
+    /// The entries of a directory, in display order: all of them, or (with more than `limit`)
+    /// any number above `limit` (an implementation stops reading once it has more than `limit`;
+    /// the caller then refuses the call as too large). `usize::MAX`: complete.
+    fn list<'a>(&'a self, dir: &'a Node, limit: usize) -> Fut<'a, Result<Vec<Node>, String>>;
     /// The bytes of a file.
     fn read<'a>(&'a self, file: &'a Node) -> Fut<'a, Result<Vec<u8>, String>>;
     /// Keys of files that may contain `literal` (prefilter), `None` if unknown.
@@ -134,7 +136,17 @@ impl<'a> Run<'a> {
         for (i, p) in paths.iter().enumerate() {
             let disp = display.get(i).cloned().unwrap_or_else(|| p.clone());
             let cwd = if req.cwd.is_empty() { "/" } else { req.cwd.as_str() };
-            match self.tree.lookup(&join(cwd, p)).await {
+            if self.out_of_time() {
+                return vec![];
+            }
+            let looked = match tokio::time::timeout(self.time_left(), self.tree.lookup(&join(cwd, p))).await {
+                Ok(r) => r,
+                Err(_) => {
+                    self.too_large = Some("time");
+                    return vec![];
+                }
+            };
+            match looked {
                 Ok(Some(n)) => out.push((disp, n)),
                 Ok(None) => {
                     let msg = match self.call.tool {
@@ -154,14 +166,20 @@ impl<'a> Run<'a> {
     /// The entries of a directory, counted against the limits; `None` once a limit is reached
     /// (the walk then stops everywhere).
     async fn list(&mut self, n: &Node, disp: &str) -> Option<Vec<Node>> {
-        if self.too_large.is_some() {
+        if self.out_of_time() {
             return None;
         }
-        if self.started.elapsed() > self.limits.max_time {
-            self.too_large = Some("time");
-            return None;
-        }
-        match self.tree.list(n).await {
+        // the tree stops reading once it has more than the budget left: a huge directory is never
+        // read as a whole
+        let left = self.limits.max_nodes.saturating_sub(self.nodes);
+        let listed = match tokio::time::timeout(self.time_left(), self.tree.list(n, left)).await {
+            Ok(r) => r,
+            Err(_) => {
+                self.too_large = Some("time");
+                return None;
+            }
+        };
+        match listed {
             Ok(l) => {
                 self.nodes += l.len();
                 if self.nodes > self.limits.max_nodes {
@@ -181,8 +199,35 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// A limit was reached already, or the time is up now (then it is noted).
+    fn out_of_time(&mut self) -> bool {
+        if self.too_large.is_some() {
+            return true;
+        }
+        if self.started.elapsed() > self.limits.max_time {
+            self.too_large = Some("time");
+            return true;
+        }
+        false
+    }
+
+    fn time_left(&self) -> std::time::Duration {
+        self.limits.max_time.saturating_sub(self.started.elapsed())
+    }
+
+    /// The bytes of a file, within the time left (a slow read is cut off at the deadline).
     async fn read(&mut self, n: &Node, disp: &str) -> Option<Vec<u8>> {
-        match self.tree.read(n).await {
+        if self.out_of_time() {
+            return None;
+        }
+        let read = match tokio::time::timeout(self.time_left(), self.tree.read(n)).await {
+            Ok(r) => r,
+            Err(_) => {
+                self.too_large = Some("time");
+                return None;
+            }
+        };
+        match read {
             Ok(d) => Some(d),
             Err(e) => {
                 self.err(format!("{disp}: {e}"), 2);
@@ -767,7 +812,7 @@ mod tests {
         fn lookup<'a>(&'a self, path: &'a str) -> Fut<'a, Result<Option<Node>, String>> {
             Box::pin(async move { Ok(self.node(path)) })
         }
-        fn list<'a>(&'a self, dir: &'a Node) -> Fut<'a, Result<Vec<Node>, String>> {
+        fn list<'a>(&'a self, dir: &'a Node, _limit: usize) -> Fut<'a, Result<Vec<Node>, String>> {
             Box::pin(async move {
                 let pre = if dir.path == "/" { "/".to_string() } else { format!("{}/", dir.path) };
                 Ok(self.0.keys().filter(|k| k.starts_with(&pre) && k.len() > pre.len() && !k[pre.len()..].contains('/')).filter_map(|k| self.node(k)).collect())
@@ -795,11 +840,20 @@ mod tests {
     }
 
     /// A wide tree: `dirs` directories with `files` files each below `/big`; listing a directory
-    /// waits `delay`.
+    /// waits `delay`, reading a file `read_delay`. `made` counts the entries it produced: a listing
+    /// stops once it has more than the limit asked for.
     struct WideTree {
         dirs: usize,
         files: usize,
         delay: std::time::Duration,
+        read_delay: std::time::Duration,
+        made: std::sync::atomic::AtomicUsize,
+    }
+
+    impl WideTree {
+        fn new(dirs: usize, files: usize, delay: std::time::Duration) -> WideTree {
+            WideTree { dirs, files, delay, read_delay: std::time::Duration::ZERO, made: Default::default() }
+        }
     }
 
     impl Tree for WideTree {
@@ -809,19 +863,25 @@ mod tests {
                 Ok(Some(Node { path: path.into(), entry: Entry { name: path.rsplit('/').next().unwrap_or("").into(), dir, size: 1, nlink: 1, mtime: Some(0), ino: None }, handle: path.into(), grep: true, key: None }))
             })
         }
-        fn list<'a>(&'a self, dir: &'a Node) -> Fut<'a, Result<Vec<Node>, String>> {
+        fn list<'a>(&'a self, dir: &'a Node, limit: usize) -> Fut<'a, Result<Vec<Node>, String>> {
             Box::pin(async move {
                 tokio::time::sleep(self.delay).await;
+                let take = limit.saturating_add(1);
                 let node = |p: String, dir: bool| Node { entry: Entry { name: p.rsplit('/').next().unwrap_or("").into(), dir, size: 1, nlink: 1, mtime: Some(0), ino: None }, handle: p.clone(), path: p, grep: true, key: None };
-                Ok(match dir.path.as_str() {
+                let out: Vec<Node> = match dir.path.as_str() {
                     "/" => vec![node("/big".into(), true)],
-                    "/big" => (0..self.dirs).map(|d| node(format!("/big/d{d}"), true)).collect(),
-                    p => (0..self.files).map(|f| node(format!("{p}/f{f}.md"), false)).collect(),
-                })
+                    "/big" => (0..self.dirs).take(take).map(|d| node(format!("/big/d{d}"), true)).collect(),
+                    p => (0..self.files).take(take).map(|f| node(format!("{p}/f{f}.md"), false)).collect(),
+                };
+                self.made.fetch_add(out.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok(out)
             })
         }
         fn read<'a>(&'a self, _file: &'a Node) -> Fut<'a, Result<Vec<u8>, String>> {
-            Box::pin(async move { Ok(b"x\n".to_vec()) })
+            Box::pin(async move {
+                tokio::time::sleep(self.read_delay).await;
+                Ok(b"x\n".to_vec())
+            })
         }
     }
 
@@ -829,7 +889,7 @@ mod tests {
     /// no partial result, `too_large` names the limit; within the limits they answer as before.
     #[tokio::test]
     async fn walks_stop_at_the_limits() {
-        let wide = WideTree { dirs: 30, files: 1000, delay: std::time::Duration::ZERO };
+        let wide = WideTree::new(30, 1000, std::time::Duration::ZERO);
         let call = |cmd: &str| {
             let mut c = parse(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap();
             c.req.cwd = "/".into();
@@ -852,11 +912,26 @@ mod tests {
         assert!(r.too_large.is_none());
         assert_eq!(r.records.len(), 1001);
         // time: a slow tree stops at the time limit
-        let slow = WideTree { dirs: 50, files: 2, delay: std::time::Duration::from_millis(40) };
+        let slow = WideTree::new(50, 2, std::time::Duration::from_millis(40));
         let started = std::time::Instant::now();
         let r = run_limited(&slow, &call("find /big"), Limits { max_nodes: 20_000, max_time: std::time::Duration::from_millis(300) }).await;
         assert_eq!(r.too_large.as_ref().map(|t| t.limit.as_str()), Some("time"), "{:?}", r.too_large);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // a huge directory is never read as a whole: the listing stops past the budget
+        let huge = WideTree::new(1, 300_000, std::time::Duration::ZERO);
+        let r = run(&huge, &call("find /big")).await;
+        assert_eq!(r.too_large.as_ref().map(|t| t.limit.as_str()), Some("nodes"));
+        let made = huge.made.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(made <= Limits::default().max_nodes + 3, "entries produced: {made}");
+        // a slow read is cut off at the deadline
+        let mut slow_read = WideTree::new(1, 3, std::time::Duration::ZERO);
+        slow_read.read_delay = std::time::Duration::from_secs(5);
+        let started = std::time::Instant::now();
+        let r = run_limited(&slow_read, &call("grep -r x /big"), Limits { max_nodes: 20_000, max_time: std::time::Duration::from_millis(300) }).await;
+        assert_eq!(r.too_large.as_ref().map(|t| t.limit.as_str()), Some("time"), "{:?}", r.too_large);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        let r = run_limited(&slow_read, &call("cat /big/d0/f0.md"), Limits { max_nodes: 20_000, max_time: std::time::Duration::from_millis(300) }).await;
+        assert_eq!(r.too_large.as_ref().map(|t| t.limit.as_str()), Some("time"), "a single read too: {:?}", r.too_large);
     }
 
     #[tokio::test]
@@ -956,7 +1031,7 @@ mod new_tool_tests {
                 })
             })
         }
-        fn list<'a>(&'a self, dir: &'a Node) -> Fut<'a, Result<Vec<Node>, String>> {
+        fn list<'a>(&'a self, dir: &'a Node, _limit: usize) -> Fut<'a, Result<Vec<Node>, String>> {
             Box::pin(async move { Ok(if dir.path == "/d" || dir.path == "/" { vec![Node { path: "/d/f.txt".into(), entry: crate::Entry { name: "f.txt".into(), ..Default::default() }, grep: true, ..Default::default() }] } else { vec![] }) })
         }
         fn read<'a>(&'a self, _f: &'a Node) -> Fut<'a, Result<Vec<u8>, String>> {
