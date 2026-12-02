@@ -352,9 +352,10 @@ checks everything again.
   options arrows, Enter or Space, Escape; in the filter Escape closes the picker and arrow down
   goes to the options). A reference to any type (`*`) has a field for an object id instead. An end
   that allows one target replaces the choice; others collect. For an edit the current targets
-  are read from `GET /v1/objects/{id}/ends/{end}` (`limit` 200, `offset`), page by page until
-  an empty one: the server leaves out targets the caller may not read after paging, so a short
-  page is not the end.
+  are read from `GET /v1/objects/{id}/ends/{end}` (`limit` 200, `offset`), page by page: the
+  header `I3cm-Next` gives the offset of the next page. The server leaves out targets the
+  caller may not read after paging, so a short or empty page is not the end. The end is a missing
+  `I3cm-Next`, or one that is not a plain number greater than the current offset.
 * **Implied parts:** types the object carries as implied, and types that only implied types
   extend, are shown in a disabled group. Their attributes and their references are never sent.
 * **Check and Save:** both build the same order. "Check" sends it with `"dry_run": true` and
@@ -472,11 +473,11 @@ Known limits:
 * Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
 * The filter of the picker looks only at the entries already loaded; there is no search on the
   server. A far entry is reached with "Load more".
-* At most 2000 targets of a reference are read (10 pages of 200, counted before the server
-  leaves out unreadable ones). Further ones are not shown and not touched; the field says so.
-  The form asks for one more page (200) beyond them to find out: a list that ends exactly at
-  2000 is not shown as cut, and an unreadable target right behind the 2000 does not hide
-  readable ones after it. If that request fails, the list counts as cut.
+* At most 2000 links of a reference are read, counted as the server counts them, targets the
+  caller may not read included: the form stops when `I3cm-Next` names an offset of 2000 or
+  more. Further targets are not shown and not touched, and only then the field says "Only the
+  first 2000 targets are shown and kept."; a list that ends within the 2000 is not shown as
+  cut. No extra request is made to find out. A server that does not send `I3cm-Next` shows only the first page (200 links), without that hint.
 * There is no warning before unsaved edits are discarded: selecting another node in the tree
   or following a link drops the form.
 * One type per new object: the page does not offer to combine types, and types are not attached
