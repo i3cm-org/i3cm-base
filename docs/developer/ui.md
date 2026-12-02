@@ -500,11 +500,12 @@ Known limits:
 the aspect node) are filled in; a string that is exactly one placeholder keeps the value's type.
 The button calls `POST /v1/modules/{module}/ops/{op}`; the server checks the operation as any
 order. An error is shown next to the button with its hint. After success the answer of the
-operation is shown under the button and the node is loaded again; the answer is shown once more
-under the same button (events `started`, `done` and `failed`). While a form is open in the detail
-pane, the node is not loaded again and the answer stays under the button; it is not kept for a
-later reload, so it does not reappear after the form is saved or cancelled. `confirm` (optional)
-asks first, `appearance` sets the button style.
+operation is shown under the button (events `started`, `done` and `failed`), and the frame reads
+again what the operation changed (see "Shown again after an operation"). When that includes the
+node, it is loaded again and the answer is shown once more under the same button. While a form
+is open in the detail pane, the node is not loaded again and the answer stays under the button;
+it is not kept for a later reload, so it does not reappear after the form is saved or cancelled.
+`confirm` (optional) asks first, `appearance` sets the button style.
 
 ### Answer of an operation
 
@@ -544,6 +545,9 @@ convention of the browser UI: the frame gives them a meaning, other clients may 
 * `open` (string): an object id. An "Open" button goes to that object in the `_id` view through
   the address (`#a=_id&n=o:<id>`), so Back returns to the node. The visible label is just
   "Open"; its accessible name and tooltip carry the object id.
+* `_written` (object): what the operation wrote. The server adds it; a module does not set it.
+  It is not shown; the frame reads from it what to show again (see "Shown again after an
+  operation").
 * Every other field is shown as JSON under "Details". An answer that is not a JSON object (an
   array, a string, a number) is shown there as a whole, and an answer that is not JSON as text.
 
@@ -570,7 +574,8 @@ Rules of reading:
 * The frame keeps the answer for one reload: when it has loaded the node again, it shows the
   answer under the button that ran the operation (found by its position in the template, `op`
   and `params`) and moves the focus to it. The answer is forgotten when another node is shown
-  or the operation runs again; going back to the node does not show it.
+  or the operation runs again; going back to the node does not show it. When the node is not
+  loaded again, the answer stays under the button as it is.
 
 The answer is shown by `<base-action-result>` (`ui/components/action-result.js`), which
 `<base-action>` creates under its button. Properties: `api`, `t` (texts of the frame), `mt` (texts
@@ -581,7 +586,57 @@ last; `null` shows nothing). The frame's `save` always offers the file; a `save`
 download does not count as done. Method: `focusResult()` moves the focus to the answer. Events:
 `open` (detail: the object id) and `downloaded` (detail: the file name). The reading itself is in
 `ui/lib/action-result.js` (`readResult`, `fileOf`, `fileName`, `sanitizeName`, `bytesOf`) and does
-not fetch; its tests are in `ui/test/action-result.test.mjs`.
+not fetch; `writtenOf`, `refreshPlan` and `matchEntries` there decide what is shown again. Its
+tests are in `ui/test/action-result.test.mjs`.
+
+### Shown again after an operation
+
+After success the frame reads `_written` of the answer (see [api.md](api.md#orders)): `created`,
+`updated`, `deleted` (object ids), `linked`, `unlinked` (link ids), `hidden` (the number of
+written objects and links the caller cannot read) and `truncated` (the lists are cut). From it
+the frame decides what to read again. A change the tree cannot place by id is called an
+*unplaced change* below: an object was created, a link was made or ended, `hidden` is above 0
+or `truncated` is set.
+
+* **The node shown:** it is loaded again whenever anything was written: it may show children,
+  tabs, grids or referenced values that the frame cannot match with what was written. This
+  needs the node of the button to be still the one shown when the operation answers.
+* **Tree entries:** after any write, these entries are refreshed, each only if it has loaded
+  its children (it was expanded):
+  * an entry whose children list an object that was updated or deleted;
+  * an entry without an object (views and aspect roots, whose members may have changed);
+  * the entry of the node the operation ran on (found by identity, by aspect and node, or by
+    its object id), when the object of that node was written or there was an unplaced change;
+  * the entry above each of these, for its count: above an entry without an object always,
+    above the others when an object was deleted or there was an unplaced change.
+
+  The tree is refreshed even when another node is shown by the time the operation answers.
+* **Refreshing a tree entry:** its children are read again, as many pages as were loaded
+  ("Load more" included), and matched with the entries there:
+  * entries are matched by object id; entries without one by node, else name;
+  * labels and counts are updated in place (a count can appear or go), new entries are added;
+  * entries that are gone are removed, unless the node shown is that entry or lies below it;
+  * the entries follow the server's order; an entry is moved only when it is out of place and
+    keeps what is below it;
+  * "Load more" goes when the list ends, appears when the list grew past a page, and shows the
+    number loaded; it reads on from what is loaded at the time of the click (a click while the
+    entry loads or is matched does nothing, and an entry already shown is not added twice);
+  * expanded children and the selection stay;
+  * an entry that is still loading is marked and refreshed once more when its load ends.
+* **No `_written`:** nothing is known about what changed. The node shown is loaded again, as
+  before; no tree entries are refreshed. The same holds for a `_written` that is not an object
+  or has a key of the wrong type (a list that is not an array of strings, a `hidden` that is
+  not an integer).
+* **Nothing written:** a `_written` that names nothing shows nothing again; the answer stays
+  under the button.
+
+Ids are compared without regard to case. While a form is open in the detail pane, the tree
+entries are still refreshed; the node is not loaded again.
+
+Known limit:
+
+* Links are named by link id only; the objects at their ends are refreshed where the server
+  lists them as updated (not when they are hidden from the caller).
 
 ## Tool pages
 
