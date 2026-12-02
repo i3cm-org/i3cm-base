@@ -14,7 +14,8 @@
 //!   development tenant (no merging; refuses to throw away changes of the other side).
 //!   `i3cm studio register --tenant NAME`: server and tenant of this repository in
 //!   `.i3cm/studio.toml`. `i3cm -C <path> studio|scaffold …` starts in `<path>` (as git does).
-//! * `i3cm scaffold ops --lang rust | ui [--force]`: frames for the IDE in the module repository.
+//! * `i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]`: frames for
+//!   the IDE in the module repository.
 
 use i3cm_cli::{api, config, fuse, scaffold, studio};
 use i3cm_tools::{join, parse, render, Call, Tool, TOOLS};
@@ -50,7 +51,7 @@ fn usage() -> i32 {
          i3cm mount <mountpoint> [--ttl SECONDS]\n       \
          i3cm [-C PATH] studio load|save|status [--force]   module repository <-> development tenant\n       \
          i3cm [-C PATH] studio register --tenant NAME [--server URL] [--token-file FILE]\n       \
-         i3cm [-C PATH] scaffold ops --lang rust | ui [--force]\n       \
+         i3cm [-C PATH] scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]\n       \
          i3cm <tool> args…                 tool on tree paths (tools: {})",
         TOOLS.join(" ")
     );
@@ -240,34 +241,34 @@ fn register(args: &[String], here: &Path) -> i32 {
     0
 }
 
-/// `i3cm scaffold ops --lang rust | ui [--force]` in the module repository.
+/// `i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]` in the
+/// module repository.
 fn scaffold_cmd(args: &[String], here: &Path) -> i32 {
-    let mut rest = args.iter().skip(1);
-    while let Some(a) = rest.next() {
-        match a.as_str() {
-            "--force" => {}
-            "--lang" => {
-                rest.next();
-            }
-            bad => return fail("i3cm scaffold", &format!("unknown option {bad} (supported: --lang, --force)")),
-        }
-    }
-    let force = args.iter().any(|a| a == "--force");
+    let a = match scaffold::parse_args(args) {
+        Ok(a) => a,
+        Err(e) => return fail("i3cm scaffold", &e),
+    };
     let Some(repo) = studio::find_repo(here) else {
         return fail("i3cm scaffold", "no i3cm/module.ts here or above");
     };
-    let module = std::fs::read_to_string(repo.join("i3cm/module.ts")).ok().and_then(|s| studio::module_name(&s));
-    let Some(module) = module else {
+    let source = std::fs::read_to_string(repo.join("i3cm/module.ts")).unwrap_or_default();
+    let Some(module) = studio::module_name(&source) else {
         return fail("i3cm scaffold", "module.ts names no module");
     };
-    let files = match args.first().map(|s| s.as_str()) {
-        Some("ops") => match flag(args, "--lang") {
-            Some("rust") => scaffold::ops_rust(&module),
-            Some(l) => return fail("i3cm scaffold", &format!("unknown language {l} (known: {})", scaffold::LANGUAGES.join(" "))),
-            None => return fail("i3cm scaffold", &format!("--lang is required (known: {})", scaffold::LANGUAGES.join(" "))),
-        },
-        Some("ui") => scaffold::ui(&module, &scaffold::aspects_in(&scaffold::aspect_sources(&repo))),
-        _ => return fail("i3cm scaffold", "usage: i3cm scaffold ops --lang rust | ui [--force]"),
+    if !scaffold::module_name_ok(&module) {
+        return fail("i3cm scaffold", &format!("{module:?}: a module name for scaffolds has letters, digits, _ and -, starts with a letter, at most 64 characters"));
+    }
+    let force = a.force;
+    let files = match a.kind {
+        scaffold::Kind::Ops => {
+            let code = scaffold::module_code(&source);
+            if let Some(bad) = code.operations.iter().find(|o| !scaffold::operation_name_ok(o)) {
+                return fail("i3cm scaffold", &format!("operation {bad:?}: an operation name for scaffolds starts with a letter or _, then letters, digits, _ and -, at most 64 characters"));
+            }
+            scaffold::ops_rust(&module, &code)
+        }
+        scaffold::Kind::Ui { code } => scaffold::ui(&module, &scaffold::aspects_in(&scaffold::aspect_sources(&repo)), code),
+        scaffold::Kind::Worker { name } => scaffold::worker_rust(&name),
     };
     match scaffold::write(&repo, &files, force) {
         Ok(written) => {

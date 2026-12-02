@@ -50,8 +50,10 @@ function push(map, key, value) {
 }
 
 /**
- * Packages for the left column: one per module, with its types, aspects, profiles and rooms.
- * `editable` names the module under development; all others are read-only.
+ * Packages for the left column: one per module, with its types, aspects, profiles and rooms (names)
+ * and its module code: operations, named filters and carriers (names), hooks and schedules
+ * (`{name, label, nth}`, `name` the operation they run, `nth` its count among entries naming it). `editable` names the module under development;
+ * all others are read-only.
  */
 export function packages(catalog, editable) {
   const byNs = new Map();
@@ -64,7 +66,24 @@ export function packages(catalog, editable) {
     aspects: (m.aspects ?? []).map((a) => a.name).sort(),
     profiles: (m.profiles ?? []).map((p) => p.name).sort(),
     rooms: (m.rooms ?? []).slice().sort(),
+    operations: (m.operations ?? []).map((o) => o.name).sort(),
+    hooks: nthPerName((m.hooks ?? []).map((h) => ({ name: h.op, label: hookLabel(h) }))),
+    schedules: nthPerName((m.schedules ?? []).map((x) => ({ name: x.op, label: `${x.op} ${x.rrule}` }))),
+    filters: (m.filters ?? []).map((f) => f.name).sort(),
+    carriers: (m.carriers ?? []).map((c) => c.name).sort(),
   })).sort((a, b) => (b.editable - a.editable) || a.name.localeCompare(b.name));
+}
+
+/** Numbers entries of the same name in their order (`nth` from 0), as `locate` counts them. */
+function nthPerName(list) {
+  const seen = new Map();
+  return list.map((x) => { const nth = seen.get(x.name) ?? 0; seen.set(x.name, nth + 1); return { ...x, nth }; });
+}
+
+/** A hook as one line: phase, event, what it watches, the operation it runs. */
+export function hookLabel(h) {
+  const on = h.filter ?? (h.end ? `${h.type}.${h.end}` : h.type);
+  return `${h.phase ?? "after"} ${h.on} ${on}${h.textType ? ` ${h.textType}` : ""} → ${h.op}`;
 }
 
 /** Types the given type points to: reference targets, supertype, required, brought and imprinted types. */

@@ -2,11 +2,18 @@ import { el } from "../lib/dom.js";
 import { packages } from "../lib/catalog.js";
 import { fromCheckApi, modeOf, positionOf } from "../lib/issues.js";
 import { languageOf } from "../lib/highlight.js";
-import { locate, contentOp } from "../lib/sources.js";
+import { locate, contentOp, moduleNameOk, moduleTs } from "../lib/sources.js";
 import { referenceSnippet } from "../lib/diagram.js";
 import "./code-editor.js";
 import "./diagram.js";
 import "./issue-list.js";
+
+/** Page size for lists read from the API (within the limits the server allows). */
+const PAGE = 500;
+/** At most this many pages per list: a server that ignored `after` or `offset` would repeat a page. */
+const MAX_PAGES = 500;
+/** Files loaded at the same time when a module is opened. */
+const BATCH = 20;
 
 /** A random key for `Idempotency-Key` (crypto.randomUUID needs a secure context). */
 function idempotencyKey() {
@@ -80,13 +87,34 @@ export class BaseSourceWorkbench extends HTMLElement {
   get api() { return this._api; }
 
   async json(path, opts) { return (await this._api(path, opts)).json(); }
+
+  /**
+   * All pages of a list, `size` items per request, each id once. `next(page, pages)` gives the
+   * query of the next page (`pages`: requests made so far). By key (`after`) a short page is the
+   * last; by offset (`byOffset`) the server may leave out items the caller cannot read, so only an
+   * empty page is. A page without a new id also ends the list, and after `MAX_PAGES` it stops with
+   * an error, so a server that ignores `after` or `offset` cannot keep it reading forever.
+   */
+  async all(path, next, { size = PAGE, byOffset = false } = {}) {
+    const out = [];
+    const seen = new Set();
+    for (let query = `limit=${size}`, pages = 1; pages <= MAX_PAGES; pages++) {
+      const page = await this.json(`${path}?${query}`);
+      const fresh = page.filter((x) => !seen.has(x.id));
+      for (const x of fresh) { seen.add(x.id); out.push(x); }
+      if (!fresh.length || (!byOffset && page.length < size)) return out;
+      query = `limit=${size}&${next(page, pages)}`;
+    }
+    throw new Error(`${path}: more than ${MAX_PAGES} pages`);
+  }
   // a fresh Idempotency-Key per save: a retry of the same request does not write twice
   order(ops) { return this.json("/v1/orders", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey() }, body: JSON.stringify({ ops }) }); }
 
   async start() {
     this.started = true;
     try {
-      const list = await this.json(`/v1/types/${encodeURIComponent(this.a("container-type"))}/objects?limit=200`);
+      const list = await this.all(`/v1/types/${encodeURIComponent(this.a("container-type"))}/objects`,
+        (page) => `after=${encodeURIComponent(page[page.length - 1].id)}`);
       this.select.replaceChildren(...list.map((o) => el("option", { value: o.id }, o.displayName)));
       if (list.length) await this.open(list[0].id);
       else { this.state.textContent = "No module yet: create one with New module."; await this.check(); }
@@ -103,11 +131,13 @@ export class BaseSourceWorkbench extends HTMLElement {
     this.container = { id, name: this.attr(obj, this.a("container-type"), this.a("name-attr")), room: obj.room };
     this.diagram.setAttribute("storage-key", `wb:${this.container.name}`);
     this.diagram.restore();
-    const ends = await this.json(`/v1/objects/${id}/ends/${encodeURIComponent(this.a("file-end"))}?limit=1000`);
-    this.files = await Promise.all(ends.map(async (s) => {
+    const ends = await this.all(`/v1/objects/${id}/ends/${encodeURIComponent(this.a("file-end"))}`, (_, pages) => `offset=${pages * PAGE}`, { byOffset: true });
+    const load = async (s) => {
       const [o, text] = await Promise.all([this.json(`/v1/objects/${s.id}`), this._api(`/v1/objects/${s.id}/content`).then((r) => r.text()).catch(() => "")]);
       return { id: s.id, path: this.attr(o, this.a("file-type"), this.a("path-attr")) || s.displayName, text, saved: text };
-    }));
+    };
+    this.files = [];
+    for (let i = 0; i < ends.length; i += BATCH) this.files.push(...await Promise.all(ends.slice(i, i + BATCH).map(load)));
     this.files.sort((x, y) => x.path.localeCompare(y.path));
     this.edit(this.files.find((f) => f.path === "module.ts") || this.files[0] || null);
     this.state.textContent = "";
@@ -194,37 +224,42 @@ export class BaseSourceWorkbench extends HTMLElement {
   }
 
   renderPackages() {
-    const groups = [["Types", "types", "type"], ["Aspects", "aspects", "aspect"], ["Profiles", "profiles", "profile"], ["Rooms", "rooms", "room"]];
+    const groups = [["Types", "types", "type"], ["Aspects", "aspects", "aspect"], ["Profiles", "profiles", "profile"], ["Rooms", "rooms", "room"],
+      ["Operations", "operations", "operation"], ["Hooks", "hooks", "hook"], ["Schedules", "schedules", "schedule"],
+      ["Filters", "filters", "filter"], ["Carriers", "carriers", "carrier"]];
+    const short = (name) => (name.includes(":") ? name.split(":")[1] : name);
     this.packagesBox.replaceChildren(...packages(this.catalog || {}, this.container?.name).map((p) => {
       const d = el("details", { class: "wb-pkg", open: p.editable });
       d.append(el("summary", {}, p.name, p.editable ? el("span", { class: "count" }, "editing") : el("span", { class: "count", title: "read only" }, "🔒")));
       for (const [label, key, kind] of groups) {
-        if (!p[key].length) continue;
-        d.append(el("div", { class: "wb-group" }, label), el("ul", { class: "wb-items" }, p[key].map((name) =>
-          el("li", {}, el("a", { class: "link", onclick: () => this.goTo(kind, name, p.editable) }, name.includes(":") ? name.split(":")[1] : name)))));
+        if (!p[key]?.length) continue;
+        d.append(el("div", { class: "wb-group" }, label), el("ul", { class: "wb-items" }, p[key].map((item) => {
+          const { name, label: text, nth = 0 } = typeof item === "string" ? { name: item, label: short(item) } : item;
+          return el("li", {}, el("a", { class: "link", onclick: () => this.goTo(kind, name, p.editable, p.name, nth) }, text));
+        })));
       }
       return d;
     }));
   }
 
   /** Open the file of a catalog element at its declaration and show a type in the diagram. */
-  async goTo(kind, name, editable = true) {
+  async goTo(kind, name, editable = true, pkg = null, nth = 0) {
     if (kind === "type") this.diagram.show(name);
-    const module = name.includes(":") ? name.split(":")[0] : null;
-    if (!editable && module && module !== this.container?.name) return this.showInstalled(module, kind, name);
-    const pos = positionOf(this.positions, kind, name, this.container?.name) || locate(this.files, kind, name);
+    const module = name.includes(":") ? name.split(":")[0] : pkg;
+    if (!editable && module && module !== this.container?.name) return this.showInstalled(module, kind, name, nth);
+    const pos = positionOf(this.positions, kind, name, this.container?.name) || locate(this.files, kind, name, nth);
     if (!pos) { this.state.textContent = `${name}: not in the sources of this module`; return; }
     this.reveal(pos);
   }
 
   /** Sources of an installed module (`GET /v1/modules/{name}/sources`), shown read only. */
-  async showInstalled(module, kind, name) {
+  async showInstalled(module, kind, name, nth = 0) {
     this.installed ??= {};
     try {
       this.installed[module] ??= (await this.json(`/v1/modules/${encodeURIComponent(module)}/sources`)).files
         .map((f) => ({ path: f.path.replace(/^i3cm\//, ""), text: f.text }));
     } catch (e) { this.state.textContent = `${module}: no sources (${e.message})`; return; }
-    const pos = locate(this.installed[module], kind, name);
+    const pos = locate(this.installed[module], kind, name, nth);
     const f = pos && this.installed[module].find((x) => x.path === pos.file);
     if (!f) { this.state.textContent = `${name}: not found in the sources of ${module}`; return; }
     this.capture();
@@ -264,6 +299,10 @@ export class BaseSourceWorkbench extends HTMLElement {
   async newModule() {
     const name = prompt("Name of the module (as in module.ts):");
     if (!name) return;
+    if (!moduleNameOk(name)) {
+      this.state.textContent = `${name}: a module name starts with a letter, then letters, digits, _ and -, at most 64 characters`;
+      return;
+    }
     try {
       const rooms = await this.json("/v1/rooms");
       const room = rooms[this.a("room") || "root"];
@@ -271,7 +310,7 @@ export class BaseSourceWorkbench extends HTMLElement {
       this.select.append(el("option", { value: r.created.m }, name));
       this.select.value = r.created.m;
       await this.open(r.created.m);
-      await this.createFile("module.ts", `import type { ProfileDef } from "@i3cm/lib";\n\nexport const module = { name: "${name}", requires: ["base"] };\nexport const rooms: string[] = ["${name}"];\nexport const profiles: ProfileDef[] = [];\n`);
+      await this.createFile("module.ts", moduleTs(name));
     } catch (e) { this.state.textContent = e.message; }
   }
 

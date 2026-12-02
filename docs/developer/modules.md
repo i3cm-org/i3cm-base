@@ -116,6 +116,9 @@ directory against the kernel's WIT world `i3cm:module` (`wit/module.wit`): the m
 writes go in immediately, any error or trap aborts the whole order; every order has a deadline of
 10 s. Everything a handle reads or writes is checked against the rights of its identity.
 
+`i3cm scaffold ops --lang rust` writes a frame for `ops/` with one branch per operation declared
+in `i3cm/module.ts` (see tools.md, Scaffolds).
+
 | Function | What it does |
 |---|---|
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
