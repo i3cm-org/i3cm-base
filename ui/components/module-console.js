@@ -364,7 +364,7 @@ export class BaseModuleConsole extends HTMLElement {
           Array.isArray(a.carriers) && a.carriers.length ? `${t("Carriers")}: ${a.carriers.join(", ")}` : null, a.imprinted ? fill(t("{n} objects received imprinted types"), { n: a.imprinted }) : null].filter(Boolean).join(" · ")),
         a.differences.length ? el("div", { class: "error mc-diff", role: "alert" }, t("The server granted other rights than the preview showed:"),
           el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${d.preview} → ${d.server}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${d.right.room}`)))) : null,
-        this.#rightsTable((Array.isArray(a.rights) ? a.rights : []).map((r) => ({ ...r, art: r.art ?? [], types: r.types ?? [], reasons: [] }))))),
+        this.#rightsTable((Array.isArray(a.rights) ? a.rights : []).filter((r) => r && typeof r === "object").map((r) => ({ ...r, art: Array.isArray(r.art) ? r.art : [], types: Array.isArray(r.types) ? r.types : [], reasons: [] }))))),
       res.failed ? el("p", { class: "error mc-failed", tabindex: "-1" }, fill(t("{name} was not activated."), { name: res.failed })) : null,
       res.done.length ? el("p", {}, t("Reload the page to see the views of the new modules."), " ",
         el("fluent-button", { size: "small", "data-focus": "reload", onclick: () => globalThis.location?.reload() }, t("Reload"))) : null);
