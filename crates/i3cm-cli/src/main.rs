@@ -241,27 +241,13 @@ fn register(args: &[String], here: &Path) -> i32 {
     0
 }
 
-const SCAFFOLD_USAGE: &str = "usage: i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]";
-
 /// `i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]` in the
 /// module repository.
 fn scaffold_cmd(args: &[String], here: &Path) -> i32 {
-    let kind = args.first().map(|s| s.as_str());
-    let mut names = vec![];
-    let mut rest = args.iter().skip(1);
-    while let Some(a) = rest.next() {
-        match a.as_str() {
-            "--force" => {}
-            "--code" if kind == Some("ui") => {}
-            "--lang" => {
-                rest.next();
-            }
-            name if kind == Some("worker") && !name.starts_with('-') => names.push(name.to_string()),
-            bad => return fail("i3cm scaffold", &format!("unknown option {bad}; {SCAFFOLD_USAGE}")),
-        }
-    }
-    let force = args.iter().any(|a| a == "--force");
-    let code = args.iter().any(|a| a == "--code");
+    let a = match scaffold::parse_args(args) {
+        Ok(a) => a,
+        Err(e) => return fail("i3cm scaffold", &e),
+    };
     let Some(repo) = studio::find_repo(here) else {
         return fail("i3cm scaffold", "no i3cm/module.ts here or above");
     };
@@ -269,28 +255,20 @@ fn scaffold_cmd(args: &[String], here: &Path) -> i32 {
     let Some(module) = studio::module_name(&source) else {
         return fail("i3cm scaffold", "module.ts names no module");
     };
-    let lang = |what: &str| match flag(args, "--lang") {
-        Some("rust") => Ok(()),
-        Some(l) => Err(format!("unknown language {l} for {what} (known: {})", scaffold::LANGUAGES.join(" "))),
-        None => Err(format!("--lang is required (known: {})", scaffold::LANGUAGES.join(" "))),
-    };
-    let files = match kind {
-        Some("ops") => match lang("ops") {
-            Ok(()) => scaffold::ops_rust(&module, &scaffold::module_code(&source)),
-            Err(e) => return fail("i3cm scaffold", &e),
-        },
-        Some("ui") => scaffold::ui(&module, &scaffold::aspects_in(&scaffold::aspect_sources(&repo)), code),
-        Some("worker") => {
-            if let Err(e) = lang("worker") {
-                return fail("i3cm scaffold", &e);
+    if !scaffold::module_name_ok(&module) {
+        return fail("i3cm scaffold", &format!("{module:?}: a module name for scaffolds has letters, digits, _ and -, starts with a letter, at most 64 characters"));
+    }
+    let force = a.force;
+    let files = match a.kind {
+        scaffold::Kind::Ops => {
+            let code = scaffold::module_code(&source);
+            if let Some(bad) = code.operations.iter().find(|o| !scaffold::operation_name_ok(o)) {
+                return fail("i3cm scaffold", &format!("operation {bad:?}: names for scaffolds have letters, digits, _ and -, at most 64 characters"));
             }
-            let [name] = names.as_slice() else { return fail("i3cm scaffold", SCAFFOLD_USAGE) };
-            if !scaffold::worker_name_ok(name) {
-                return fail("i3cm scaffold", &format!("{name}: a worker name has lower case letters, digits and -, and starts with a letter"));
-            }
-            scaffold::worker_rust(name)
+            scaffold::ops_rust(&module, &code)
         }
-        _ => return fail("i3cm scaffold", SCAFFOLD_USAGE),
+        scaffold::Kind::Ui { code } => scaffold::ui(&module, &scaffold::aspects_in(&scaffold::aspect_sources(&repo)), code),
+        scaffold::Kind::Worker { name } => scaffold::worker_rust(&name),
     };
     match scaffold::write(&repo, &files, force) {
         Ok(written) => {

@@ -40,21 +40,52 @@ const LISTS = {
   filter: { list: "filters", item: (n) => `(?<=^|[\\s{,])["'\`]?${n}["'\`]?\\s*:\\s*\\{|\\bname\\s*:\\s*["'\`]${n}["'\`]` },
 };
 
+// Entries are counted across the files in the order searched (module.ts first), so `nth` picks the
+// same entry as the catalog lists; comments are blanked first, so commented-out entries do not count.
 function locateInList(files, { list, item }, esc, nth) {
   const head = new RegExp(`\\bexport\\s+const\\s+${list}\\b`);
   const order = (f) => (f.path.endsWith("module.ts") ? 0 : 1);
+  let left = nth;
   for (const f of [...files].sort((a, b) => order(a) - order(b))) {
-    const h = head.exec(f.text);
+    const text = blankComments(f.text);
+    const h = head.exec(text);
     if (!h) continue;
     const next = /\bexport\s+const\s+\w+/g;
     next.lastIndex = h.index + h[0].length;
-    const end = next.exec(f.text)?.index ?? f.text.length;
-    const m = [...f.text.slice(h.index, end).matchAll(new RegExp(item(esc), "gm"))][nth];
-    if (!m) continue;
-    const at = h.index + m.index;
-    return { file: f.path, ...lineColumn(f.text, at) };
+    const end = next.exec(text)?.index ?? text.length;
+    const found = [...text.slice(h.index, end).matchAll(new RegExp(item(esc), "gm"))];
+    if (left >= found.length) { left -= found.length; continue; }
+    return { file: f.path, ...lineColumn(f.text, h.index + found[left].index) };
   }
   return null;
+}
+
+/**
+ * The text with `//` and `/* *\/` comments replaced by spaces (line breaks kept), strings untouched:
+ * offsets, lines and columns stay those of the original.
+ */
+export function blankComments(text) {
+  let out = "";
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === "/" && text[i + 1] === "/") {
+      const j = text.indexOf("\n", i);
+      const stop = j < 0 ? text.length : j;
+      out += " ".repeat(stop - i);
+      i = stop;
+    } else if (c === "/" && text[i + 1] === "*") {
+      const j = text.indexOf("*/", i + 2);
+      const stop = j < 0 ? text.length : j + 2;
+      out += text.slice(i, stop).replace(/[^\n]/g, " ");
+      i = stop;
+    } else { out += c; i++; }
+  }
+  return out;
 }
 
 /** 1-based line and column of a character offset. */

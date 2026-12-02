@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { locate, lineColumn, offsetOf, baseName, base64Text, contentOp } from "../lib/sources.js";
+import { locate, blankComments, lineColumn, offsetOf, baseName, base64Text, contentOp } from "../lib/sources.js";
 import { highlight, highlightTs, languageOf, escapeHtml } from "../lib/highlight.js";
 
 const files = [
@@ -53,6 +53,17 @@ test("locating module code in module.ts", () => {
   ];
   assert.deepEqual(locate(two, "operation", "b"), { file: "more/module.ts", line: 3, column: 5 });
   assert.deepEqual(locate(two, "operation", "a"), { file: "module.ts", line: 1, column: 31 });
+});
+
+test("comments do not count, and entries are counted across files", () => {
+  assert.equal(blankComments('a // x "y"\nb /* c\nd */ e "//no" \'/*\''), 'a         \nb     \n     e "//no" \'/*\'');
+  const files = [
+    { path: "module.ts", text: 'export const hooks = [\n  // { op: "check" },\n  { op: "check" },\n];\n' },
+    { path: "extra/module.ts", text: 'export const hooks = [ /* { op: "check" } */ { op: "check" } ];\n' },
+  ];
+  assert.deepEqual(locate(files, "hook", "check", 0), { file: "module.ts", line: 3, column: 5 });
+  assert.deepEqual(locate(files, "hook", "check", 1), { file: "extra/module.ts", line: 1, column: 48 });
+  assert.equal(locate(files, "hook", "check", 2), null);
 });
 
 test("offsets, lines and columns", () => {

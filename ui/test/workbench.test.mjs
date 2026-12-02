@@ -26,3 +26,15 @@ test("lists are read page by page: by key for objects, by offset for reference e
   assert.equal(ends.length, 519);
   assert.equal(wb._api.calls.length, 6);
 });
+
+test("paging stops when a server ignores the cursor, and keeps each id once", async () => {
+  const wb = new BaseSourceWorkbench();
+  const same = ids(0, 500);
+  wb._api = fakeApi({ "GET /v1/x?limit=500": { body: same }, "GET /v1/x?limit=500&offset=500": { body: same } });
+  const got = await wb.all("/v1/x", (_, pages) => `offset=${pages * 500}`, { byOffset: true });
+  assert.equal(got.length, 500);
+  assert.equal(wb._api.calls.length, 2);
+  let n = 0;
+  wb._api = async () => ({ json: async () => [{ id: `n${n++}` }] });
+  await assert.rejects(wb.all("/v1/y", (_, pages) => `offset=${pages}`, { size: 1, byOffset: true }), /more than 500 pages/);
+});

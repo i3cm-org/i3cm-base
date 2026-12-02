@@ -86,30 +86,11 @@ pub fn strip_comments(source: &str) -> String {
     out
 }
 
-/// The source of one `export const <name>` up to the next `export` (or the end).
-fn export_block<'a>(source: &'a str, name: &str) -> Option<&'a str> {
-    let mut from = 0;
-    while let Some(i) = source[from..].find("export const ") {
-        let at = from + i + "export const ".len();
-        let rest = &source[at..];
-        let ident: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-        if ident == name {
-            let end = rest[ident.len()..].find("export ").map(|j| at + ident.len() + j).unwrap_or(source.len());
-            return Some(&source[at..end]);
-        }
-        from = at;
-    }
-    None
-}
-
-/// The `{ … }` items of a list (outermost braces after the first `[` behind `=`), strings skipped.
-fn items(block: &str) -> Vec<&str> {
-    let Some(eq) = block.find('=') else { return vec![] };
-    let Some(open) = block[eq..].find('[').map(|i| eq + i) else { return vec![] };
-    let mut out = vec![];
-    let (mut depth, mut start, mut quote) = (0usize, 0usize, None::<char>);
-    let mut escaped = false;
-    for (i, c) in block[open..].char_indices().map(|(i, c)| (open + i, c)) {
+/// Characters of `src` outside string literals, each with its byte offset and the nesting depth of
+/// `()`, `[]` and `{}` (for an opening bracket the depth outside it, for a closing one as well).
+fn outside_strings(src: &str) -> Vec<(usize, char, usize)> {
+    let (mut out, mut depth, mut quote, mut escaped) = (vec![], 0usize, None::<char>, false);
+    for (i, c) in src.char_indices() {
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
@@ -118,42 +99,127 @@ fn items(block: &str) -> Vec<&str> {
             } else if c == q {
                 quote = None;
             }
-        } else if matches!(c, '"' | '\'' | '`') {
-            quote = Some(c);
-        } else if c == '{' {
-            if depth == 0 {
-                start = i;
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => quote = Some(c),
+            '(' | '[' | '{' => {
+                out.push((i, c, depth));
+                depth += 1;
             }
-            depth += 1;
-        } else if c == '}' && depth > 0 {
-            depth -= 1;
-            if depth == 0 {
-                out.push(&block[start..=i]);
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                out.push((i, c, depth));
             }
-        } else if c == ']' && depth == 0 {
-            break;
+            _ => out.push((i, c, depth)),
         }
     }
     out
 }
 
-/// The string value of `key: "…"` in an item (any of the three quotes).
-fn field(item: &str, key: &str) -> Option<String> {
-    let mut from = 0;
-    while let Some(i) = item[from..].find(key) {
-        let at = from + i;
-        from = at + key.len();
-        let before = item[..at].chars().next_back();
-        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+fn ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The source of one `export const <name>` up to the next `export` at the top level (or the end);
+/// `export` inside strings or nested code does not count. Comments must be stripped first.
+fn export_block<'a>(source: &'a str, name: &str) -> Option<&'a str> {
+    let starts: Vec<usize> = outside_strings(source).into_iter()
+        .filter(|&(i, c, d)| d == 0 && c == 'e' && source[i..].starts_with("export")
+            && !source[..i].chars().next_back().is_some_and(ident_char)
+            && !source[i + 6..].chars().next().is_some_and(ident_char))
+        .map(|(i, _, _)| i)
+        .collect();
+    for (k, &at) in starts.iter().enumerate() {
+        let rest = source[at + 6..].trim_start();
+        let Some(rest) = rest.strip_prefix("const") else { continue };
+        if !rest.starts_with(char::is_whitespace) {
             continue;
         }
-        let rest = item[from..].trim_start();
-        let Some(rest) = rest.strip_prefix(':') else { continue };
-        let rest = rest.trim_start();
-        let Some(q) = rest.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) else { continue };
-        return rest[1..].find(q).map(|end| rest[1..1 + end].to_string());
+        let ident: String = rest.trim_start().chars().take_while(|&c| ident_char(c)).collect();
+        if ident == name {
+            let end = starts.get(k + 1).copied().unwrap_or(source.len());
+            return Some(&source[at..end]);
+        }
     }
     None
+}
+
+/// The `{ … }` items of the list a block assigns (`= [ … ]`), at the list's own level only.
+fn items(block: &str) -> Vec<&str> {
+    let scan = outside_strings(block);
+    let Some(eq) = scan.iter().position(|&(_, c, d)| c == '=' && d == 0) else { return vec![] };
+    let Some(open) = scan[eq..].iter().position(|&(_, c, d)| c == '[' && d == 0).map(|k| eq + k) else { return vec![] };
+    let mut out = vec![];
+    let mut start = None;
+    for &(i, c, d) in &scan[open + 1..] {
+        match (c, d) {
+            (']', 0) => break,
+            ('{', 1) => start = Some(i),
+            ('}', 1) => {
+                if let Some(s) = start.take() {
+                    out.push(&block[s..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A string literal at the start of `s` (any of the three quotes), with escapes decoded.
+fn string_literal(s: &str) -> Option<String> {
+    let mut cs = s.chars();
+    let q = cs.next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+    let mut out = String::new();
+    while let Some(c) = cs.next() {
+        match c {
+            '\\' => match cs.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                x => out.push(x),
+            },
+            c if c == q => return Some(out),
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// The string value of `key: "…"` among the item's own keys (not those of nested objects).
+fn field(item: &str, key: &str) -> Option<String> {
+    for (i, c, d) in outside_strings(item) {
+        if d != 1 || !c.is_ascii_alphabetic() || !item[i..].starts_with(key) {
+            continue;
+        }
+        if item[..i].chars().next_back().is_some_and(ident_char) || item[i + key.len()..].chars().next().is_some_and(ident_char) {
+            continue;
+        }
+        let Some(rest) = item[i + key.len()..].trim_start().strip_prefix(':') else { continue };
+        return string_literal(rest.trim_start());
+    }
+    None
+}
+
+/// Whether `name` can name a module in a scaffold: a letter, then letters, digits, `_` or `-`, at
+/// most 64 characters; so it is safe in paths, tags and generated code.
+pub fn module_name_ok(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && name.len() <= 64
+}
+
+/// Whether `op` can name an operation in generated code: a letter or `_`, then letters, digits,
+/// `_` or `-`, at most 64 characters.
+pub fn operation_name_ok(op: &str) -> bool {
+    op.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && op.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && op.len() <= 64
+}
+
+/// Text for a `///` comment: control characters (line breaks included) become spaces.
+fn comment_text(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 /// Operations, hooks and schedules of `i3cm/module.ts`.
@@ -218,10 +284,10 @@ pub fn ops_rust(module: &str, code: &ModuleCode) -> Files {
             f = format!("{base}_{n}");
             n += 1;
         }
-        arms.push_str(&format!("            \"{op}\" => {f}(conn, &p),\n"));
-        let mut doc = format!("/// Operation `{op}`.");
+        arms.push_str(&format!("            {op:?} => {f}(conn, &p),\n"));
+        let mut doc = format!("/// Operation `{}`.", comment_text(op));
         for c in code.callers.get(op).into_iter().flatten() {
-            doc.push_str(&format!("\n/// Run by {c}."));
+            doc.push_str(&format!("\n/// Run by {}.", comment_text(c)));
         }
         let body = if code.operations.is_empty() {
             "Ok(json!({ \"hello\": p[\"name\"].as_str().unwrap_or(\"world\"), \"me\": conn.me() }).to_string())".to_string()
@@ -511,6 +577,9 @@ mod tests {{
     let readme = format!(
         r#"# Worker `{name}`
 
+`$KERNEL` is a checkout of the i3cm kernel (`i3cm-org/i3cm-base`) with `npm ci` run once in
+`tools/typecat`.
+
 ```sh
 rustup target add wasm32-wasip2          # once
 cargo test                                # unit tests on the host
@@ -533,8 +602,73 @@ kernel's interface; see the kernel's docs/developer/workers.md.
     ]
 }
 
+pub const USAGE: &str = "usage: i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]";
+
+/// What `i3cm scaffold` is asked to write.
+#[derive(Debug, PartialEq)]
+pub enum Kind {
+    Ops,
+    Ui { code: bool },
+    Worker { name: String },
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Args {
+    pub kind: Kind,
+    pub force: bool,
+}
+
+/// The arguments after `scaffold`: the kind first, then `--lang L` (ops and worker), `--code` (ui),
+/// one `NAME` (worker) and `--force`, in any order.
+pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    let kind = args.first().map(String::as_str);
+    let (mut lang, mut code, mut force, mut names) = (None, false, false, vec![]);
+    let mut rest = args.iter().skip(1);
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--force" => force = true,
+            "--code" if kind == Some("ui") => code = true,
+            "--lang" if matches!(kind, Some("ops" | "worker")) => match rest.next() {
+                Some(l) if !l.starts_with('-') => lang = Some(l.clone()),
+                _ => return Err(format!("--lang needs a language (known: {})", LANGUAGES.join(" "))),
+            },
+            name if kind == Some("worker") && !name.starts_with('-') => names.push(name.to_string()),
+            bad => return Err(format!("unknown option {bad}; {USAGE}")),
+        }
+    }
+    let check_lang = |what: &str| match lang.as_deref() {
+        Some(l) if LANGUAGES.contains(&l) => Ok(()),
+        Some(l) => Err(format!("unknown language {l} for {what} (known: {})", LANGUAGES.join(" "))),
+        None => Err(format!("--lang is required (known: {})", LANGUAGES.join(" "))),
+    };
+    let kind = match kind {
+        Some("ops") => {
+            check_lang("ops")?;
+            Kind::Ops
+        }
+        Some("ui") => Kind::Ui { code },
+        Some("worker") => {
+            check_lang("worker")?;
+            let [name] = names.as_slice() else { return Err(USAGE.into()) };
+            if !worker_name_ok(name) {
+                return Err(format!("{name}: a worker name has lower case letters, digits and -, and starts with a letter"));
+            }
+            Kind::Worker { name: name.clone() }
+        }
+        _ => return Err(USAGE.into()),
+    };
+    Ok(Args { kind, force })
+}
+
 /// Write files below `root`; refuses existing files unless `force`. Returns the written paths.
 pub fn write(root: &Path, files: &Files, force: bool) -> Result<Vec<PathBuf>, String> {
+    for (p, _) in files {
+        let inside = !p.is_empty() && !p.starts_with('/') && !p.contains('\\') && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..");
+        if !inside {
+            return Err(format!("{p}: not a path inside the repository"));
+        }
+        crate::studio::no_symlinks(root, p)?;
+    }
     if !force {
         let existing: Vec<String> = files.iter().filter(|(p, _)| root.join(p).exists()).map(|(p, _)| p.clone()).collect();
         if !existing.is_empty() {
@@ -625,7 +759,7 @@ export const operations: OperationDef[] = [
 export const hooks = [ { type: "x:Y", on: "create", op: "a" } ]; // "export const hooks"
 "#;
         let code = module_code(commented);
-        assert_eq!(code.operations, ["a", "d\\\\", "e"]);
+        assert_eq!(code.operations, ["a", "d\\", "e"]);
         assert_eq!(code.callers["a"], ["hook: after create x:Y"]);
         assert_eq!(strip_comments("a // b\nc /* d\ne */ f \"//x\""), "a     \nc     \n     f \"//x\"");
         assert_eq!(op_fn("checkLoan"), "op_check_loan");
@@ -682,7 +816,7 @@ export const people = aspect('people', { entry: { type: "base:Person" }, nodes: 
         assert_eq!(files[0].1.matches("<lend-summary></lend-summary>").count(), 1);
         assert!(files[1].1.contains("customElements.define(\"lend-summary\", LendSummary);"));
         assert!(files[1].1.contains("from \"@i3cm/ui\""));
-        assert_eq!(component_tag("mein_verein"), "mein_verein-summary");
+        assert_eq!(component_tag("my_club"), "my_club-summary");
         assert!(ui("2do", &[], true)[1].1.contains("class M2doSummary extends I3cmElement"));
     }
 
@@ -691,6 +825,72 @@ export const people = aspect('people', { entry: { type: "base:Person" }, nodes: 
         let src = r#"export const a = aspect("loans", { entry: { type: "lend:Loan", groupBy: ["status"],
           groupTabs: { open: { path: "items", columns: { "due": "due" } } } }, nodes: { "lend:Loan": {} } });"#;
         assert_eq!(aspects_in(src), vec![("loans".to_string(), vec!["lend:Loan".to_string()])]);
+    }
+
+    #[test]
+    fn module_ts_parser_keeps_to_its_level() {
+        let src = r#"
+export const module = { name: "lend", note: "export const operations = [ { name: 'fake' } ]" };
+export const operations: OperationDef[] = [
+  { name: "a", meta: { name: "nested" } },
+  { impersonates: ["system"], name: "b" },
+  { name: "c\"d" },
+];
+export const hooks = [ { type: "x:Y", on: "create", op: "a", extra: { op: "b" } } ];
+export const schedules = [ { op: "b", rrule: "FREQ=DAILY\nINJECTED" } ];
+"#;
+        let code = module_code(src);
+        assert_eq!(code.operations, ["a", "b", "c\"d"]);
+        assert_eq!(code.callers["a"], ["hook: after create x:Y"]);
+        assert_eq!(code.callers["b"], ["schedule: FREQ=DAILY\nINJECTED"]);
+        // line breaks never leave a doc comment; literals are escaped
+        let lib = &ops_rust("lend", &ModuleCode { operations: vec!["b".into()], callers: code.callers.clone() })[1].1;
+        assert!(lib.contains("/// Run by schedule: FREQ=DAILY INJECTED."));
+        assert!(!lib.contains("\nINJECTED"));
+    }
+
+    #[test]
+    fn names_for_generated_code() {
+        for ok in ["lend", "my_club", "a-b", "Tasks2"] {
+            assert!(module_name_ok(ok), "{ok}");
+        }
+        for bad in ["", "../../x", "a/b", "a b", "1x", "x\"y", "a\nb", &"a".repeat(65)] {
+            assert!(!module_name_ok(bad), "{bad:?}");
+        }
+        assert!(operation_name_ok("checkPath") && operation_name_ok("_x") && operation_name_ok("a-b"));
+        for bad in ["", "a\"); evil(); (\"", "a b", "a\nb", "1x"] {
+            assert!(!operation_name_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn write_stays_inside_the_repository() {
+        let root = std::env::temp_dir().join(format!("i3cm-scaffold-inside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for bad in ["../x", "/etc/x", "a//b", "./a", "a\\b", ""] {
+            assert!(write(&root, &vec![(bad.to_string(), "1".into())], true).unwrap_err().contains("inside"), "{bad}");
+        }
+        assert!(write(&root, &vec![("ops/.gitignore".into(), "/target\n".into())], false).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn arguments() {
+        let a = |s: &str| parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(a("ops --lang rust").unwrap(), Args { kind: Kind::Ops, force: false });
+        assert_eq!(a("ops --force --lang rust").unwrap(), Args { kind: Kind::Ops, force: true });
+        assert_eq!(a("ui --code").unwrap(), Args { kind: Kind::Ui { code: true }, force: false });
+        assert_eq!(a("ui").unwrap(), Args { kind: Kind::Ui { code: false }, force: false });
+        assert_eq!(a("worker count --lang rust --force").unwrap(), Args { kind: Kind::Worker { name: "count".into() }, force: true });
+        assert!(a("ops").unwrap_err().contains("--lang is required"));
+        assert!(a("ops --lang go").unwrap_err().contains("unknown language"));
+        assert!(a("worker --lang --force x").unwrap_err().contains("needs a language"));
+        assert!(a("worker --lang rust").is_err() && a("worker --lang rust a b").is_err());
+        assert!(a("worker --lang rust ../x").unwrap_err().contains("worker name"));
+        assert!(a("ops --lang rust --code").unwrap_err().contains("unknown option"));
+        assert!(a("ui name").unwrap_err().contains("unknown option"));
+        assert!(a("").is_err() && a("other").is_err());
     }
 
     #[test]

@@ -8,8 +8,12 @@ import "./code-editor.js";
 import "./diagram.js";
 import "./issue-list.js";
 
-/** Page size for lists read from the API (the maximum of `GET /v1/types/{t}/objects`). */
+/** Page size for lists read from the API (within the limits the server allows). */
 const PAGE = 500;
+/** At most this many pages per list: a server that ignored `after` or `offset` would repeat a page. */
+const MAX_PAGES = 500;
+/** Files loaded at the same time when a module is opened. */
+const BATCH = 20;
 
 /** A random key for `Idempotency-Key` (crypto.randomUUID needs a secure context). */
 function idempotencyKey() {
@@ -85,18 +89,23 @@ export class BaseSourceWorkbench extends HTMLElement {
   async json(path, opts) { return (await this._api(path, opts)).json(); }
 
   /**
-   * All pages of a list, `size` items per request. `next(page, pages)` gives the query of the next
-   * page (`pages`: requests made so far). By key (`after`) a short page is the last; by offset
-   * (`byOffset`) the server may leave out items the caller cannot read, so only an empty page is.
+   * All pages of a list, `size` items per request, each id once. `next(page, pages)` gives the
+   * query of the next page (`pages`: requests made so far). By key (`after`) a short page is the
+   * last; by offset (`byOffset`) the server may leave out items the caller cannot read, so only an
+   * empty page is. A page without a new id also ends the list, and after `MAX_PAGES` it stops with
+   * an error, so a server that ignores `after` or `offset` cannot keep it reading forever.
    */
   async all(path, next, { size = PAGE, byOffset = false } = {}) {
     const out = [];
-    for (let query = `limit=${size}`, pages = 1; ; pages++) {
+    const seen = new Set();
+    for (let query = `limit=${size}`, pages = 1; pages <= MAX_PAGES; pages++) {
       const page = await this.json(`${path}?${query}`);
-      out.push(...page);
-      if (!page.length || (!byOffset && page.length < size)) return out;
+      const fresh = page.filter((x) => !seen.has(x.id));
+      for (const x of fresh) { seen.add(x.id); out.push(x); }
+      if (!fresh.length || (!byOffset && page.length < size)) return out;
       query = `limit=${size}&${next(page, pages)}`;
     }
+    throw new Error(`${path}: more than ${MAX_PAGES} pages`);
   }
   // a fresh Idempotency-Key per save: a retry of the same request does not write twice
   order(ops) { return this.json("/v1/orders", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey() }, body: JSON.stringify({ ops }) }); }
@@ -123,10 +132,12 @@ export class BaseSourceWorkbench extends HTMLElement {
     this.diagram.setAttribute("storage-key", `wb:${this.container.name}`);
     this.diagram.restore();
     const ends = await this.all(`/v1/objects/${id}/ends/${encodeURIComponent(this.a("file-end"))}`, (_, pages) => `offset=${pages * PAGE}`, { byOffset: true });
-    this.files = await Promise.all(ends.map(async (s) => {
+    const load = async (s) => {
       const [o, text] = await Promise.all([this.json(`/v1/objects/${s.id}`), this._api(`/v1/objects/${s.id}/content`).then((r) => r.text()).catch(() => "")]);
       return { id: s.id, path: this.attr(o, this.a("file-type"), this.a("path-attr")) || s.displayName, text, saved: text };
-    }));
+    };
+    this.files = [];
+    for (let i = 0; i < ends.length; i += BATCH) this.files.push(...await Promise.all(ends.slice(i, i + BATCH).map(load)));
     this.files.sort((x, y) => x.path.localeCompare(y.path));
     this.edit(this.files.find((f) => f.path === "module.ts") || this.files[0] || null);
     this.state.textContent = "";

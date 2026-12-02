@@ -207,6 +207,22 @@ pub fn safe_path(path: &str) -> bool {
     !path.is_empty() && !path.starts_with('/') && !path.contains('\\') && path.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.starts_with('.'))
 }
 
+/// Refuses to write `rel` below `root` when `root` or any existing part of the way, the file itself
+/// included, is a symbolic link: a link could lead the write outside the repository.
+pub fn no_symlinks(root: &Path, rel: &str) -> Result<(), String> {
+    let mut at = root.to_path_buf();
+    let check = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{}: is a symbolic link; not written through it", p.display())),
+        _ => Ok(()),
+    };
+    check(&at)?;
+    for part in rel.split('/') {
+        at.push(part);
+        check(&at)?;
+    }
+    Ok(())
+}
+
 /// UTC time as RFC 3339 (seconds), from seconds since the Unix epoch.
 pub fn rfc3339(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
@@ -247,23 +263,43 @@ pub struct Remote {
 /// Page size when reading the files of a module (reference ends are read by offset).
 const PAGE: usize = 500;
 const PAGE_STR: &str = "500";
+/// At most this many pages (250,000 files): a server that ignored `offset` would answer the same
+/// page forever.
+const MAX_PAGES: usize = 500;
+
+/// All items of a list read by offset, `page(offset)` giving one page of up to [`PAGE`] items.
+/// The server leaves out items the caller cannot read, so a short page is not the last: reading
+/// ends at an empty page, at a page that brings no new id, or after [`MAX_PAGES`] (an error).
+/// Items are kept once per id.
+pub fn read_pages(mut page: impl FnMut(usize) -> Result<Vec<Value>, String>) -> Result<Vec<Value>, String> {
+    let mut seen = BTreeSet::new();
+    let mut out = vec![];
+    for n in 0..MAX_PAGES {
+        let items = page(n * PAGE)?;
+        let before = out.len();
+        for item in items {
+            let id = item["id"].as_str().unwrap_or_default().to_string();
+            if seen.insert(id) {
+                out.push(item);
+            }
+        }
+        if out.len() == before {
+            return Ok(out);
+        }
+    }
+    Err(format!("more than {MAX_PAGES} pages of files; the server may ignore offset"))
+}
 
 fn fetch(api: &Api, name: &str) -> Result<Remote, String> {
     let list = api.get_json(&format!("/types/{CONTAINER_TYPE}/objects"), &[("attr", "name"), ("eq", name), ("limit", "2")])?;
     let Some(id) = list.as_array().and_then(|a| a.first()).and_then(|o| o["id"].as_str()).map(String::from) else {
         return Ok(Remote { container: None, files: vec![] });
     };
-    // by offset: the server leaves out ends the caller cannot read, so only an empty page ends it
-    let mut ends = vec![];
-    for n in 0.. {
-        let offset = (n * PAGE).to_string();
+    let ends = read_pages(|offset| {
+        let offset = offset.to_string();
         let page = api.get_json(&format!("/objects/{id}/ends/{FILE_END}"), &[("limit", PAGE_STR), ("offset", &offset)])?;
-        let page = page.as_array().cloned().unwrap_or_default();
-        if page.is_empty() {
-            break;
-        }
-        ends.extend(page);
-    }
+        Ok(page.as_array().cloned().unwrap_or_default())
+    })?;
     let mut files = vec![];
     for e in ends {
         let fid = e["id"].as_str().unwrap_or_default().to_string();
@@ -440,6 +476,9 @@ pub fn save(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
         let tmp = target.with_file_name(format!(".{}.i3cm-save", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
         (tmp, target)
     }).collect();
+    for p in plan.write.iter().chain(plan.delete.iter()) {
+        no_symlinks(&repo, &format!("{SOURCE_DIR}/{p}"))?;
+    }
     let written = (|| -> Result<(), String> {
         for ((tmp, target), p) in staged.iter().zip(&plan.write) {
             if let Some(dir) = target.parent() {
@@ -553,6 +592,36 @@ mod tests {
         assert_eq!(base64::engine::general_purpose::STANDARD.decode(ops[4]["base64"].as_str().unwrap()).unwrap(), b"y");
         assert_eq!(ops[6]["types"][FILE_TYPE]["diskHash"], hash(b"y"));
         assert_eq!(ops[8]["types"][CONTAINER_TYPE]["revision"], "v1-2-gabc");
+    }
+
+    #[test]
+    fn pages_end_on_empty_or_repeated_pages_and_keep_each_id_once() {
+        use serde_json::json;
+        let item = |i: usize| json!({ "id": format!("f{i}") });
+        // short pages (unreadable ends left out) do not end reading; the empty page does
+        let mut asked = vec![];
+        let got = read_pages(|o| { asked.push(o); Ok(match o { 0 => (0..499).map(item).collect(), 500 => (500..520).map(item).collect(), _ => vec![] }) }).unwrap();
+        assert_eq!((got.len(), asked), (519, vec![0, 500, 1000]));
+        // a server that ignores offset: the second page brings nothing new
+        let got = read_pages(|_| Ok((0..500).map(item).collect())).unwrap();
+        assert_eq!(got.len(), 500);
+        // overlapping pages: each id once
+        let got = read_pages(|o| Ok(match o { 0 => (0..500).map(item).collect(), 500 => (499..600).map(item).collect(), _ => vec![] })).unwrap();
+        assert_eq!(got.len(), 600);
+        // a server that answers new ids forever stops at the limit
+        assert!(read_pages(|o| Ok(vec![item(o)])).unwrap_err().contains("pages"));
+    }
+
+    #[test]
+    fn writes_refuse_symbolic_links() {
+        let base = std::env::temp_dir().join(format!("i3cm-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("repo/i3cm")).unwrap();
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("repo/i3cm/types")).unwrap();
+        assert!(no_symlinks(&base.join("repo"), "i3cm/module.ts").is_ok());
+        assert!(no_symlinks(&base.join("repo"), "i3cm/types/a.ts").unwrap_err().contains("symbolic link"));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
