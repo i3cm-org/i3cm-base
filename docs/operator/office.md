@@ -657,7 +657,29 @@ container on the Compose network:
 * Collabora: the discovery announces a proof key; whether it is still announced with mode 0600
   owned by the calling user is reported as a note, not as a failure;
 * switching from one offer to the other on the same project, and that Compose refuses an office
-  network of an earlier version without the subnet.
+  network of an earlier version without the subnet;
+* with an `https://` office URL (ONLYOFFICE): `GET /v1/office` answers `"configured": true` with
+  the origin `https://<host>` (no `:443`). This checks the generated configuration and the origin
+  only; the check runs without TLS. TLS termination in front of the office is checked by hand
+  ([TLS by hand](#tls-by-hand)).
+
+### TLS by hand
+
+The live check never terminates TLS. Before the first production use behind your TLS proxy:
+
+1. `offers/office.env` has `I3CM_OFFICE_SCHEME=https` and `I3CM_OFFICE_TLS=true` (written by
+   `offers enable` from an `https://` office URL; run it again if the URL changed).
+2. Collabora: `dc config` shows the office command with `--o:ssl.enable=false
+   --o:ssl.termination=true`. Collabora then serves plain HTTP behind the proxy and writes
+   `https://` URLs. In the browser's developer tools (network tab), the editor's WebSocket is
+   `wss://<office host>/cool/…` and no request goes to `http://`.
+3. ONLYOFFICE: the web proxy passes `X-Forwarded-Proto: https` (from `I3CM_OFFICE_SCHEME`, never
+   from the client). In the developer tools, the editor's scripts and its WebSocket load from
+   `https://` and `wss://<office host>/`; mixed-content warnings in the console mean the scheme is
+   wrong.
+4. `GET /v1/office` answers `"configured": true` with `"origin": "https://<office host>"`.
+5. Open, change and close a document (step 5 of the [manual checks](#manual-checks)): a new version
+   exists.
 
 It ends with `office proxies: all checks passed` or with `office proxies: checks failed` and
 status 1. It opens no document: editing in a browser stays a manual check. It is not part of

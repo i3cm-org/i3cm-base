@@ -83,7 +83,23 @@ volume keeps an earlier installed package (blue/green deployments, a volume rest
 database) still loads it, provided its signature verifies under the trust it has now; a package
 never installed on the instance, or one whose key is no longer trusted, stays out
 (`module.untrusted`). Rolling a module back means installing the old package again
-(`module install <package>`); it then is the latest again.
+(`module install <package>`); it then is the latest again. `GET /v1/modules` reports the version
+and checksum of the package the container actually loaded and, when another package is the latest
+installed one, that one under `latest`: a container on an earlier version shows up there.
+
+Because of this history, anyone who can write the modules volume can bring back any earlier
+installed version whose signing key is still trusted (the package and its signature are all it
+takes). Keep the modules volume writable by the server's user only. To withdraw one version, remove
+its key from the trusted keys, or delete its row from the history (the module's other versions stay
+accepted):
+
+```sql
+-- the checksum is that of the package file (sha256sum example-1.0.0.tar.gz)
+DELETE FROM module_install_history WHERE name = 'example' AND sha256 = '<sha256 of the package>';
+```
+
+This does not withdraw the latest version: it stays accepted through `module_install`. Install
+another version first, then delete the row of the one to withdraw.
 
 **Modules with lifecycle hooks need a semantic version.** A module that declares `activate` or
 `upgrade` hooks must give `module.version` as `MAJOR.MINOR.PATCH` (optionally `-pre-release` and

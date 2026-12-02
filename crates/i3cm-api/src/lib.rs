@@ -494,7 +494,7 @@ mod ui_file_tests {
         assert!(!ui_file_allowed(&m, "gone.html", b"x"));
         // checked: only the file with the checked bytes
         let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"x"));
-        m.code.insert("crm".into(), ModuleCode { wasm: None, ui: [("crm/a.js".to_string(), sha)].into() });
+        m.code.insert("crm".into(), ModuleCode { wasm: None, ui: [("crm/a.js".to_string(), sha)].into(), package: None });
         assert!(ui_file_allowed(&m, "crm/a.js", b"x"));
         assert!(!ui_file_allowed(&m, "crm/a.js", b"changed"), "a file changed after the check");
         assert!(!ui_file_allowed(&m, "crm/b.js", b"x"), "a file the package does not carry");
@@ -639,12 +639,26 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
             .unwrap_or_default();
     // version and checksum of the installed package (installer), or of the image's bundle
     let installed = m.store.installed_packages().await?;
+    // the versions of every package installed (history): the one this container loaded may be an
+    // earlier one than the latest
+    let history = m.store.package_history().await?;
     // this container serves the tenant with an older module state than a live container started
     // later: it shows the tenant as that one left it and writes no profiles
     let stale = m.store.serves_superseded(r.ctx.tenant).then(|| {
         let e = BaseError::conflict("module.stale", "this container runs an older module state than a live container; it serves the tenant as that one left it and changes no profiles");
         json!({ "error_id": e.error_id, "description": e.description, "hint": i3cm_core::hints::hint_for("module.stale") })
     });
+    // version and checksum of the package this container loaded (checked kept package); without
+    // one (bundle, unchecked development load) those of the latest installed package
+    let loaded = |name: &str| -> Option<(String, String)> {
+        match m.store.model.code.get(name).and_then(|c| c.package.clone()) {
+            Some(sha) => {
+                let version = history.get(&(name.to_string(), sha.clone())).cloned().or_else(|| installed.get(name).filter(|v| v.1 == sha).map(|v| v.0.clone())).unwrap_or_default();
+                Some((version, sha))
+            }
+            None => installed.get(name).cloned(),
+        }
+    };
     let list: Vec<Value> = m
         .store
         .model
@@ -675,8 +689,14 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 "trusted": !m.store.model.untrusted.contains(&x.name),
                 // an installed package: its version and checksum; otherwise the version the module
                 // declares (null if it names none); the kernel's own modules carry the kernel's
-                "version": installed.get(&x.name).map(|v| v.0.clone()).or_else(|| x.version.clone()).or_else(|| (x.name == "base").then(|| env!("CARGO_PKG_VERSION").to_string())),
-                "sha256": installed.get(&x.name).map(|v| v.1.clone()),
+                "version": loaded(&x.name).map(|v| v.0).or_else(|| x.version.clone()).or_else(|| (x.name == "base").then(|| env!("CARGO_PKG_VERSION").to_string())),
+                "sha256": loaded(&x.name).map(|v| v.1),
+                // the latest installed package, when this container loaded another one (several
+                // containers with their own modules volumes): mixed operation is visible
+                "latest": match (loaded(&x.name), installed.get(&x.name)) {
+                    (Some((_, sha)), Some((v, s))) if sha != *s => json!({ "version": v, "sha256": s }),
+                    _ => Value::Null,
+                },
                 // loaded from the image's bundle byte for byte (not from an installed package)
                 "bundled": m.store.model.bundled.contains(&x.name),
             })

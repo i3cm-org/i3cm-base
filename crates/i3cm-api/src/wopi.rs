@@ -94,11 +94,40 @@ pub fn origin_of(url: &str) -> Option<String> {
     if host.contains('@') || host.contains('\\') || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    let host = match (scheme.as_str(), host.rsplit_once(':')) {
-        ("http", Some((h, "80"))) | ("https", Some((h, "443"))) => h.to_string(),
-        _ => host,
+    // host and port; an IPv6 host keeps its brackets, a bare IPv6 address is refused
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        if ip.is_empty() || !ip.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
+            return None;
+        }
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':')?),
+        };
+        (format!("[{ip}]"), port)
+    } else {
+        match host.split_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p)),
+            None => (host.clone(), None),
+        }
     };
-    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
+    if name.is_empty() || name.contains(':') && !name.starts_with('[') {
+        return None;
+    }
+    // the port: decimal digits only (no sign), 1 to 65535; leading zeros are normalised (`:080`
+    // is port 80)
+    let port: Option<u16> = match port {
+        None => None,
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => match p.trim_start_matches('0').parse::<u32>() {
+            Ok(n @ 1..=65535) => Some(n as u16),
+            _ => return None,
+        },
+        Some(_) => return None,
+    };
+    Some(match (scheme.as_str(), port) {
+        (_, None) | ("http", Some(80)) | ("https", Some(443)) => format!("{scheme}://{name}"),
+        (_, Some(p)) => format!("{scheme}://{name}:{p}"),
+    })
 }
 
 /// The actions of a discovery document (`<app name=…><action ext= name= urlsrc=/></app>`).
@@ -703,6 +732,21 @@ mod tests {
             ("http://web :9980/x", None),
             ("javascript://web:9980/x", None),
             ("ftp://web:9980/x", None),
+            ("http://web:99999/", None),
+            ("http://web:65536/", None),
+            ("http://web:abc/", None),
+            ("http://web:0/", None),
+            ("http://web:00/", None),
+            ("http://web:+80/", None),
+            ("http://web:-1/", None),
+            ("http://web:/", None),
+            ("http://web:80:80/", None),
+            ("http://::1/", None),
+            ("http://[]/", None),
+            ("http://[::1]x/", None),
+            ("http://web:080/x", Some("http://web")),
+            ("http://web:09980/x", Some("http://web:9980")),
+            ("https://web:65535/", Some("https://web:65535")),
             ("web:9980/x", None),
         ];
         for (url, want) in table {

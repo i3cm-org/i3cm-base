@@ -4135,7 +4135,8 @@ fn guardian_profiles_cannot_be_reached_by_detours() {
 /// never installed, or one whose key is no longer trusted, stays out.
 #[test]
 fn a_container_keeps_an_earlier_installed_package() {
-    use i3cm_server::install::{install_with, installed_packages, trust_check, Trust, Verdict};
+    use i3cm_server::install::{install_with, installed_packages, load_model_checked, trust_check, Trust, Verdict};
+    use sha2::Digest;
     rt().block_on(async {
         let (_, _) = example();
         let db = db_named("mhistory_test");
@@ -4171,6 +4172,52 @@ fn a_container_keeps_an_earlier_installed_package() {
         // the key no longer trusted: dropped all the same
         let nokey = Trust { keys: vec![], allow_unsigned: false };
         assert!(matches!(check(&mods_a, &nokey), Verdict::Drop(ref id, _) if id == "module.untrusted"));
+        // A reports the package it loaded (version from the history), with the latest beside it
+        let sha = |p: &std::path::Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
+        let served = |mods: std::path::PathBuf| {
+            let (db, base, prod, installed) = (db.clone(), base.clone(), prod.clone(), installed.clone());
+            async move {
+                let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &prod, &installed)).unwrap();
+                let store = Store::connect(&db, model, 2).await.unwrap();
+                let init = store.init_tenant(&format!("mh-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+                let (addr, t) = serve_with(store, None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+                let v: Value = reqwest::Client::new().get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+                drop(t);
+                v.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap()
+            }
+        };
+        let a = served(mods_a.clone()).await;
+        assert_eq!((a["version"].as_str(), a["sha256"].as_str()), (Some("0.9.0"), Some(sha(&v1).as_str())), "A reports v1: {a}");
+        assert_eq!(a["latest"], json!({"version": "1.0.1", "sha256": sha(&v2)}), "{a}");
+        let b = served(mods_b.clone()).await;
+        assert_eq!((b["version"].as_str(), b["sha256"].as_str(), &b["latest"]), (Some("1.0.1"), Some(sha(&v2).as_str()), &Value::Null), "{b}");
+    });
+}
+
+/// The same package installed again under another version name: the history takes the new name.
+#[test]
+fn a_reinstall_under_another_version_updates_the_history() {
+    use i3cm_server::install::{install_with, Trust};
+    use sha2::Digest;
+    rt().block_on(async {
+        let (_, _) = example();
+        let db = db_named("mhrename_test");
+        let work = std::env::temp_dir().join(format!("i3cm-mhrename-test-{}", uuid::Uuid::new_v4()));
+        let (v1, key) = example_package(&work.join("v1"), "0.9.0");
+        let base = i3cm_server::default_catalog();
+        let prod = Trust { keys: vec![key], allow_unsigned: false };
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        install_with(&db, &base, &mods, &v1, &prod).await.unwrap();
+        let renamed = work.join("v1/dist/example-0.9.0-r.tar.gz");
+        std::fs::copy(&v1, &renamed).unwrap();
+        std::fs::copy(v1.with_extension("gz.sig"), renamed.with_extension("gz.sig")).unwrap();
+        install_with(&db, &base, &mods, &renamed, &prod).await.unwrap();
+        let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let sha = hex::encode(sha2::Sha256::digest(std::fs::read(&v1).unwrap()));
+        let hv: String = c.query_one("SELECT version FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha]).await.unwrap().get(0);
+        assert_eq!(hv, "0.9.0-r", "a reinstall under another version updates the history");
     });
 }
 
@@ -5749,7 +5796,7 @@ fn a_tenant_created_on_the_command_line_is_synced_by_the_running_server() {
         // the server runs first: the catalog with its checked module code, a serving instance
         let mut model = i3cm_server::load_catalog(&v).unwrap();
         let wasm = std::fs::read(dir.join("example.wasm")).unwrap();
-        model.code.insert("example".into(), i3cm_core::catalog::ModuleCode { wasm: Some(hex::encode(sha2::Sha256::digest(&wasm))), ui: Default::default() });
+        model.code.insert("example".into(), i3cm_core::catalog::ModuleCode { wasm: Some(hex::encode(sha2::Sha256::digest(&wasm))), ui: Default::default(), package: None });
         let server = Store::connect(&url, model, 8).await.unwrap();
         server.register_instance().await.unwrap();
         let rt = i3cm_server::runtime(&server, dir).unwrap();

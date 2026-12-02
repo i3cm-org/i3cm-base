@@ -342,7 +342,7 @@ pub fn trust_check<'a>(dir: &'a Path, bundled: Option<&'a Path>, trust: &'a Trus
             && mine == image
         {
             let wasm = std::fs::read(b.join(format!("{name}.wasm"))).ok().map(|w| hex_sha(&w));
-            return Verdict::Verified(ModuleCode { wasm, ui: ui_hashes(b, &name) });
+            return Verdict::Verified(ModuleCode { wasm, ui: ui_hashes(b, &name), package: None });
         }
         let refuse = |why: String| if trust.allow_unsigned { Verdict::LoadUntrusted(why) } else { Verdict::Drop("module.untrusted".into(), why) };
         let missing = |why: String| if trust.allow_unsigned { Verdict::LoadUntrusted(why) } else { Verdict::Fetch(why) };
@@ -373,7 +373,7 @@ pub fn trust_check<'a>(dir: &'a Path, bundled: Option<&'a Path>, trust: &'a Trus
             return refuse(format!("the files of {name} differ from its kept package; install it again"));
         }
         let ui = files.iter().filter_map(|(k, v)| k.strip_prefix("ui/").map(|r| (r.to_string(), hex_sha(v)))).collect();
-        Verdict::Verified(ModuleCode { wasm: files.get("module.wasm").map(|w| hex_sha(w)), ui })
+        Verdict::Verified(ModuleCode { wasm: files.get("module.wasm").map(|w| hex_sha(w)), ui, package: Some(hex_sha(&pkg)) })
     }
 }
 
@@ -679,7 +679,7 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     )
     .await?;
     tx.execute(
-        "INSERT INTO module_install_history (name, version, sha256) VALUES ($1,$2,$3) ON CONFLICT (name, sha256) DO UPDATE SET installed_at=now()",
+        "INSERT INTO module_install_history (name, version, sha256) VALUES ($1,$2,$3) ON CONFLICT (name, sha256) DO UPDATE SET version=EXCLUDED.version, installed_at=now()",
         &[&module, &version, &sha],
     )
     .await?;

@@ -11,6 +11,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - A container whose modules volume keeps an earlier installed package of a module no longer leaves
   it out as `module.untrusted`: every package installed on the instance is recorded, and its
   signature is still checked under the current trust at every start.
+- `GET /v1/modules` reports the version and checksum of the package the container loaded, and the
+  latest installed one under `latest` when it differs.
 - Module templates and browser files are served from the modules directory given with
   `--modules-dir` also when `I3CM_MODULES_DIR` is not set.
 - Office discovery: origins with user information, a backslash or another scheme than http(s)
@@ -194,5 +196,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`module_install_history`): a container whose volume keeps an earlier installed package still
   loads it (signature checked under the current trust). Rolling a module back means installing the
   old package again.
+  Whoever can write the modules volume can bring back any earlier installed version whose key is
+  still trusted; withdraw a version through its key or by deleting its history row
+  ([docs/operator/README.md](docs/operator/README.md#upgrades)).
 - Modules with `activate` or `upgrade` hooks need `module.version` as `MAJOR.MINOR.PATCH`
   (semantic versioning); typecat refuses them otherwise.

@@ -437,6 +437,8 @@ pub struct ModuleCode {
     pub wasm: Option<String>,
     /// Browser files, by their path below the UI directory (`<module>.html`, `<module>/…`).
     pub ui: BTreeMap<String, String>,
+    /// The kept package the module was loaded from (its SHA-256); none for the image's bundle.
+    pub package: Option<String>,
 }
 
 /// A module that was not loaded, and why.

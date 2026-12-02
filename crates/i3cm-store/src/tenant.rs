@@ -419,6 +419,17 @@ impl Store {
         Ok(c.query("SELECT name, version, sha256 FROM module_install", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), (r.get(1), r.get(2)))).collect())
     }
 
+    /// Every package installed per module (`module_install_history`): (name, SHA-256) → version.
+    /// Empty before the table exists.
+    pub async fn package_history(&self) -> Result<std::collections::BTreeMap<(String, String), String>> {
+        let c = self.client().await?;
+        let exists: bool = c.query_one("SELECT to_regclass('module_install_history') IS NOT NULL", &[]).await.map_err(db)?.get(0);
+        if !exists {
+            return Ok(Default::default());
+        }
+        Ok(c.query("SELECT name, sha256, version FROM module_install_history", &[]).await.map_err(db)?.iter().map(|r| ((r.get(0), r.get(1)), r.get(2))).collect())
+    }
+
     /// Activate a module, or with `dry_run` check and compute the same activation and roll it
     /// back: the answer is the one a real activation gives, nothing of it stays. A dry run does
     /// not run the module's `activate` hooks (module code may reach beyond the transaction).
