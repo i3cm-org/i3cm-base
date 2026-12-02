@@ -649,11 +649,18 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
         json!({ "error_id": e.error_id, "description": e.description, "hint": i3cm_core::hints::hint_for("module.stale") })
     });
     // version and checksum of the package this container loaded (checked kept package); without
-    // one (bundle, unchecked development load) those of the latest installed package
+    // one (bundle, unchecked development load) those of the latest installed package. A loaded
+    // package without a history row (deleted by hand) carries the version the module declares.
+    let declared = |name: &str| m.store.model.catalog.modules.iter().find(|x| x.name == name).and_then(|x| x.version.clone());
     let loaded = |name: &str| -> Option<(String, String)> {
         match m.store.model.code.get(name).and_then(|c| c.package.clone()) {
             Some(sha) => {
-                let version = history.get(&(name.to_string(), sha.clone())).cloned().or_else(|| installed.get(name).filter(|v| v.1 == sha).map(|v| v.0.clone())).unwrap_or_default();
+                let version = history
+                    .get(&(name.to_string(), sha.clone()))
+                    .cloned()
+                    .or_else(|| installed.get(name).filter(|v| v.1 == sha).map(|v| v.0.clone()))
+                    .or_else(|| declared(name))
+                    .unwrap_or_default();
                 Some((version, sha))
             }
             None => installed.get(name).cloned(),

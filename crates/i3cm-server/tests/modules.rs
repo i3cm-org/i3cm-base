@@ -4191,6 +4191,11 @@ fn a_container_keeps_an_earlier_installed_package() {
         assert_eq!(a["latest"], json!({"version": "1.0.1", "sha256": sha(&v2)}), "{a}");
         let b = served(mods_b.clone()).await;
         assert_eq!((b["version"].as_str(), b["sha256"].as_str(), &b["latest"]), (Some("1.0.1"), Some(sha(&v2).as_str()), &Value::Null), "{b}");
+        // the history row of A's package deleted by hand (A started before): the version the
+        // loaded module declares, never an empty one
+        c.execute("DELETE FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha(&v1)]).await.unwrap();
+        let a = served(mods_a.clone()).await;
+        assert_eq!((a["version"].as_str(), a["sha256"].as_str()), (Some("1.0.0"), Some(sha(&v1).as_str())), "declared version: {a}");
     });
 }
 

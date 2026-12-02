@@ -194,6 +194,10 @@ fn write_private(dir: &Path, rel: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Printed after an office offer was written: a server that is already running reads the
+/// discovery of the new office within 5 minutes; a restart makes it immediate.
+pub const RESTART_NOTE: &str = "if the server is already running (another office before): restart it with the same command plus `--force-recreate server`, so it reads the new office's discovery at once (otherwise it follows within 5 minutes; sessions opened in between fail)";
+
 pub fn list() {
     for o in OFFERS {
         println!("{:<12} {}", o.name, o.what);
@@ -300,6 +304,7 @@ pub fn enable(dir: &Path, name: &str, public_url: &str, office_url: &str) -> Res
     }
     local_files(dir)?;
     println!("start: docker compose -f compose.ui.yaml -f offers/office/{name}.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env up -d");
+    println!("{RESTART_NOTE}");
     Ok(())
 }
 
@@ -388,6 +393,7 @@ pub fn external(dir: &Path, office_url: &str, public_url: &str) -> Result<()> {
     write_private(dir, "office.env", &env)?;
     local_files(dir)?;
     println!("start: docker compose -f compose.ui.yaml -f offers/office/external.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env up -d");
+    println!("{RESTART_NOTE}");
     Ok(())
 }
 

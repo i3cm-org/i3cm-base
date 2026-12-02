@@ -265,6 +265,28 @@ pub struct Discovery {
     pub current: Option<ProofKey>,
     pub old: Option<ProofKey>,
     pub actions: Vec<Action>,
+    /// SHA-256 of the document: another office behind the same URL gives another one.
+    pub fingerprint: String,
+}
+
+/// Read the discovery and switch the WOPI host to it when it differs from the one read last
+/// (`last`: its fingerprint). Answers whether the settings changed. The reader calls this every
+/// few minutes: after the operator switched offers (another office behind the same discovery URL),
+/// the server follows without a restart.
+pub async fn refresh_discovery(url: &str, mode: ProofMode, public_url: &str, last: &mut Option<String>) -> Result<bool, String> {
+    let d = fetch_discovery(url).await?;
+    if last.as_deref() == Some(d.fingerprint.as_str()) {
+        return Ok(false);
+    }
+    if d.current.is_none() {
+        tracing::warn!(%url, "WOPI discovery without proof key: calls of the office are refused in `enforce`");
+    }
+    if last.is_some() {
+        tracing::info!(%url, "WOPI discovery changed (another office or new keys): settings replaced");
+    }
+    *last = Some(d.fingerprint.clone());
+    configure(WopiConfig { public_url: public_url.to_string(), mode, current: d.current, old: d.old, actions: d.actions });
+    Ok(true)
 }
 
 /// Fetch the discovery of the office: only the URL the operator configured, no redirects, at
@@ -298,7 +320,9 @@ pub async fn fetch_discovery(url: &str) -> Result<Discovery, String> {
     if actions.is_empty() {
         return Err(format!("discovery {url}: no action on the office origin {}", want.unwrap_or_default()));
     }
-    Ok(Discovery { current, old, actions })
+    use sha2::Digest;
+    let fingerprint = hex::encode(sha2::Sha256::digest(&body));
+    Ok(Discovery { current, old, actions, fingerprint })
 }
 
 /// .NET ticks (100 ns since 0001-01-01) of 1970-01-01.
@@ -709,6 +733,33 @@ mod tests {
         // only the discovery's origin (the one the CSP allows)
         let kept = same_origin(a.clone(), allowed_origin("http://o:9980/hosting/discovery", None));
         assert_eq!(kept.iter().map(|x| x.ext.as_str()).collect::<Vec<_>>(), vec!["docx"]);
+    }
+
+    /// The reader follows a changed discovery behind the same URL (offers switched): the first
+    /// read configures, an unchanged one changes nothing, another office's replaces the actions.
+    #[tokio::test]
+    async fn a_changed_discovery_replaces_the_settings() {
+        let doc = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = doc.clone();
+        let app = axum::Router::new().route("/hosting/discovery", axum::routing::get(move || {
+            let d = served.lock().unwrap().clone();
+            async move { d }
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let office = |app: &str, ext: &str| format!(r#"<wopi-discovery><net-zone><app name="{app}"><action ext="{ext}" name="edit" urlsrc="http://{addr}/{app}?"/></app></net-zone></wopi-discovery>"#);
+        let url = format!("http://{addr}/hosting/discovery");
+        let mut last = None;
+        let exts = || config().unwrap().actions.iter().map(|a| a.ext.clone()).collect::<Vec<_>>();
+        *doc.lock().unwrap() = office("onlyoffice", "docx");
+        assert!(refresh_discovery(&url, ProofMode::Log, "http://erp", &mut last).await.unwrap(), "first read configures");
+        assert_eq!(exts(), vec!["docx"]);
+        assert!(!refresh_discovery(&url, ProofMode::Log, "http://erp", &mut last).await.unwrap(), "unchanged: nothing to do");
+        *doc.lock().unwrap() = office("collabora", "odt");
+        assert!(refresh_discovery(&url, ProofMode::Log, "http://erp", &mut last).await.unwrap(), "another office behind the same URL");
+        assert_eq!(exts(), vec!["odt"]);
+        assert!(config().unwrap().actions[0].urlsrc.contains("/collabora?"));
     }
 
     /// Origins compare safely: user information, a backslash or another scheme give none (so

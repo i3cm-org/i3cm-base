@@ -98,8 +98,9 @@ accepted):
 DELETE FROM module_install_history WHERE name = 'example' AND sha256 = '<sha256 of the package>';
 ```
 
-This does not withdraw the latest version: it stays accepted through `module_install`. Install
-another version first, then delete the row of the one to withdraw.
+Either way, a container that is running keeps the withdrawn version until it restarts: the check
+runs at the start. Deleting a row does not withdraw the latest version: it stays accepted through
+`module_install`. Install another version first, then delete the row of the one to withdraw.
 
 **Modules with lifecycle hooks need a semantic version.** A module that declares `activate` or
 `upgrade` hooks must give `module.version` as `MAJOR.MINOR.PATCH` (optionally `-pre-release` and

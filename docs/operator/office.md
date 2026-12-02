@@ -122,6 +122,7 @@ The offer starts the image `collabora/code`, the Collabora Online Development Ed
 | Releases | rolling; a new release series replaces the old one in the same image, so features change with it | long-term supported series with signed security updates |
 | Support | community forum and issue tracker | support with agreed response times and a customer portal; Enterprise adds integration help and more |
 | Size | no number stated | Business up to 99 users, Enterprise from 100 |
+| Price | free | Business 3.00 € per user and month, net list price (50 users: 1,800 € a year); Enterprise on request (**not verified**, from https://www.collaboraonline.com/subscription/) |
 | Image | `collabora/code` on Docker Hub | not `collabora/code`: built from the vendor's packages with a customer key, or obtained from the vendor |
 
 The table repeats the vendor's statements (editions, user numbers, signed updates, support); none
@@ -153,6 +154,16 @@ holds, waiting for advisories is too late: follow the releases. Our advice for C
 that and not from experience with this setup: plan an update every two to four weeks and at once
 for a fix rated high or critical; subscribe to the security advisories of the repository
 `CollaboraOnline/online` and read the release notes of the series.
+
+How often CODE releases appear: the vendor says "on average once a month"
+(https://www.collaboraonline.com/code/, **not verified**). The 26.04 series was observed to release
+about every two weeks (gaps of 3 to 24 days, June to November 2026). The advice above (every two to
+four weeks) stands.
+
+The CODE image is maintained in its newest series only. The last 25.04 tag is `25.04.10.3.1` of
+30 May 2026: pinning an older series means no more security fixes. The vendor's `SECURITY.md` lists
+26.04, 25.04 and 24.04 as maintained; that applies to the subscriptions, not to the CODE image
+(**not verified**, from the tags on Docker Hub and the vendor's repository).
 
 ## Hardening
 
@@ -188,8 +199,10 @@ for a fix rated high or critical; subscribe to the security advisories of the re
   host. That is meant for a test without a TLS proxy. Everywhere else set
   `I3CM_OFFICE_BIND=127.0.0.1:<port>` in `offers/office.local.env`.
 * **Memory and processors.** Collabora's own guidance is about 10 concurrent users per processor
-  thread, 50 MB of memory per user and 1 GB for the system (**not verified**). Set
-  `I3CM_OFFICE_MEMORY` in `offers/office.local.env`; a processor limit needs the YAML file (see
+  thread, 50 MB of memory per user and 1 GB for the system (**not verified**, from the vendor's
+  FAQ). By that formula the default `I3CM_OFFICE_MEMORY=2g` fits about 20 concurrent users; for
+  40 users plan 4 threads and `3g`. Set `I3CM_OFFICE_MEMORY` in `offers/office.local.env`; a
+  processor limit needs `offers/office.local.yaml` (see
   [options and limits](#further-collabora-options-and-a-processor-limit)).
 * **Collabora's own log.** Leave `logging.level` at its default `warning`. According to the source
   of the 26.04 series, WOPI lines at that level carry a placeholder instead of the token, while
@@ -226,8 +239,13 @@ Change the office and the kernel in separate steps, each followed by the checks.
 3. Ask users to save and close, then `dc up -d office`.
 4. Run the [manual checks](#manual-checks).
 
-The kernel reads the discovery at its start, every 12 hours and early after a failed proof, so an
-office update needs no restart of the kernel.
+The kernel reads the discovery at its start, then every 5 minutes (taking it over only when it
+changed) and early after a failed proof, so an office update needs no restart of the kernel.
+
+**Switching offers** (ONLYOFFICE to Collabora or back) keeps the discovery URL: the kernel notices
+the other office within 5 minutes. `offers enable` says so; restart the server with the new office
+(`dc up -d --force-recreate server`) so it reads the new discovery at once, otherwise sessions
+opened in those minutes fail.
 
 **Going back:** the office container keeps no state the instance needs (the Collabora proof key is
 on the host). Set the old tag, `dc up -d office`, run the checks. Going back is only reasonable
@@ -547,6 +565,32 @@ are **not verified**.
 **Another image, another user.** If the image in `offers/office.local.yaml` runs as another uid,
 give the key to that uid (as the container sees it) instead of 1001.
 
+**Uid 1001 on the host.** A key owned by 1001 with mode 0600 is readable by whatever account has
+uid 1001 on the host. Check with `getent passwd 1001`. On office hosts, do not give uid 1001 to a
+login account; where one exists, keep the key at mode 0644 in the 0700 directory instead (the second
+row of the table).
+
+## Saving with Collabora
+
+Collabora saves on its own after about 30 seconds without input, and it marks that save as an
+autosave (`IsAutosave`). When the document is closed with nothing changed since, it sends no save
+at all, only the end of the lock (Unlock). The vendor's source says it marks these saves as
+autosaves so that the host does not "optimize it away" (`DocumentBroker.cpp`, series 26.04;
+**not verified** beyond that reading).
+
+The kernel keeps an autosave in the object's buffer, not as a version. When the lock ends, by
+Unlock or because the lease expired (30 minutes after the last refresh, checked every minute), a
+buffer written under that lock that differs from the stored content becomes the new version, by
+the same order as the manual adopt ([ONLYOFFICE](#onlyoffice) describes the buffer). So with
+Collabora a version usually appears at the end of the editing session from the buffer, and the
+server's log shows no regular save (PutFile without autosave) for it. Seen live before this
+change: an idle pause of about 30 s before closing left the edits only in the buffer; with one
+session and with two sessions on the same document.
+
+If that order fails (the account lost its right to write, a content hook refuses), the lock still
+ends and the buffer stays for the manual adopt; the server logs a warning. A buffer of an earlier
+lock is never taken by a later one.
+
 ## ONLYOFFICE
 
 * **A version is created when the document is closed.** On its own ONLYOFFICE saves once, when
@@ -562,10 +606,13 @@ give the key to that uid (as the container sees it) instead of 1001.
   holds one entry per editing session and not one every 5 minutes. This is intended. The file is
   generated; to change the interval, mount a file of your own at the same path through
   `offers/office.local.yaml`.
-* **What the buffer is for.** The closing save drops the buffer: it is no longer needed. When the
-  closing save never arrives (the office or its host fails) or the kernel refuses it (see the
-  next point), the buffer still holds the document as of the last periodic save the kernel
-  accepted; lost is what was typed after it, at most about the interval. An account with the
+* **What the buffer is for.** The closing save drops the buffer: it is no longer needed, and the
+  end of the lock then finds nothing to take (one version per session, not two). When the closing
+  save never arrives (the office or its host fails), the end of the lock (Unlock, or the lease
+  expiring 30 minutes after the last refresh) takes the buffer as the new version, as with
+  Collabora ([Saving with Collabora](#saving-with-collabora)); lost is what was typed after the
+  last periodic save, at most about the interval. When the kernel refuses the closing save (see
+  the next point), or taking the buffer failed, the buffer stays. An account with the
   right to write the file reads it with `GET /v1/objects/{id}/wopi-buffer` (the header
   `X-I3cm-Buffer-Updated` says from when it is, `X-I3cm-Buffer-Locked` whether the office's lock
   still runs), makes it the new version with `POST /v1/objects/{id}/wopi-buffer/adopt` or
@@ -591,6 +638,11 @@ give the key to that uid (as the container sees it) instead of 1001.
   valid for up to 10 hours. Keep that log on a local volume, with a short retention, and never
   ship it to a log service or attach it to a support request unread. The kernel and the proxies
   do not log the token.
+* **Wait after the start.** ONLYOFFICE reports itself healthy but restarts its document service
+  about 2 minutes after the container started (it generates its fonts). Sessions opened in that
+  window break and their edits are lost. After `dc up -d office` (and after every update) wait
+  about 2 minutes, or until `dc logs office` stops reporting the restart, before users open
+  documents. Seen live on the pinned image.
 * **Port binding.** As for Collabora: an `http://` office URL with a port binds that port on all
   addresses of the host; set `I3CM_OFFICE_BIND=127.0.0.1:<port>` in `offers/office.local.env`.
 * **Private addresses.** ONLYOFFICE 10 calls a WOPI host on a private address only when its IP

@@ -757,10 +757,15 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   writes no version: it replaces the object's autosave buffer (the header is read as
   `X-COOL-WOPI-…` or `X-LOOL-WOPI-…`; ONLYOFFICE's periodic save sends
   `X-LOOL-WOPI-IsAutosave: true` and therefore fills the buffer too). A regular save drops the
-  buffer. `GET /v1/objects/{id}/wopi-buffer` (right to write) returns the buffer's bytes while the
+  buffer. When the lock ends (Unlock, or its lease expires: checked every minute), a buffer
+  written under that lock that differs from the stored content becomes the new version, as with
+  the adopt below and by the account that wrote it (expiry) or that unlocks; a regular save before
+  the end leaves only its own version, a buffer of an earlier lock is not taken. If that order
+  fails (rights withdrawn, a hook refuses), the lock still ends and the buffer stays.
+  `GET /v1/objects/{id}/wopi-buffer` (right to write) returns the buffer's bytes while the
   lock runs and for 7 days after the buffer's last write, with `X-I3cm-Buffer-Updated` (UTC) and
   `X-I3cm-Buffer-Locked` (`true` while the lock runs); 404 `wopi.no_buffer` without one. When a
-  lock ended without a save, or the closing save was refused,
+  buffer was not taken at the end of its lock, or the closing save was refused,
   `POST …/wopi-buffer/adopt` makes the buffer the new version (an order like any save) and
   `DELETE` discards it; both answer 409 `lock.held` while the lock runs.
 - **Conflicts.** A PutFile whose `X-COOL-WOPI-Timestamp` (or `X-LOOL-WOPI-Timestamp`) differs from the

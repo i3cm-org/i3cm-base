@@ -3,7 +3,10 @@
 //! current rights of the account it was issued to. A WOPI lock is a lease with `scope =
 //! content` and the office's lock id; any edit pass of the same object with the matching lock id
 //! and the current right to write may use it (co-editing). A regular save writes one version
-//! through an order (content hooks run); an autosave goes to one buffer per object.
+//! through an order (content hooks run); an autosave goes to one buffer per object. When a lock
+//! ends (Unlock, or its lease expires), a buffer written under it that differs from the stored
+//! content becomes a new version, as the manual adopt does: an office that saves only by autosave
+//! (Collabora after an idle save, closing without changes since) loses nothing.
 
 use crate::{db, Ctx, Op, Order, Store};
 use i3cm_core::catalog::Art;
@@ -305,9 +308,24 @@ impl Store {
         Ok(res)
     }
 
-    /// Unlock or RefreshLock with the current lock id.
+    /// Unlock or RefreshLock with the current lock id. Before an Unlock ends the lease, the
+    /// buffer written under it becomes a version ([`Store::wopi_adopt_lease_buffer`]); when that
+    /// fails (rights, hooks), the lock still ends and the buffer stays for the manual adopt.
     pub async fn wopi_unlock(&self, ctx: &Ctx, pass: &Pass, lock: &str, refresh: bool) -> Result<LockResult> {
         check_lock_id(lock)?;
+        if !refresh {
+            let lease = {
+                let c = self.client().await?;
+                self.wopi_may_write(&**c, ctx, pass).await?;
+                self.wopi_lease_of(&**c, ctx.tenant, pass.object).await?
+            };
+            if let Some((lid, cur)) = lease
+                && cur == lock
+                && let Err(e) = self.wopi_adopt_lease_buffer(ctx.tenant, pass.object, &lid, Some(ctx)).await
+            {
+                tracing::warn!(object = %pass.object, error = %e.error_id, "the office's autosave was not taken as a version at unlock; it stays in the buffer");
+            }
+        }
         let mut c = self.client().await?;
         self.wopi_may_write(&**c, ctx, pass).await?;
         let tx = c.transaction().await.map_err(db)?;
@@ -552,6 +570,80 @@ impl Store {
         // only the buffer that was adopted (an autosave in between stays)
         cl.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND sha256=$3", &[&ctx.tenant, &id, &sha]).await.map_err(db)?;
         Ok(res.txn)
+    }
+
+    /// Take the buffer written under the lease `lease` as a new version when it differs from the
+    /// stored content (the end of that lock). `ctx`: the caller at Unlock (the lease is presented,
+    /// it still runs); without it the buffer's account, the lease having expired. One adoption per
+    /// object at a time over all containers; answers the new version, or `None` when there was
+    /// nothing to take.
+    pub async fn wopi_adopt_lease_buffer(&self, tenant: Uuid, id: Uuid, lease: &str, ctx: Option<&Ctx>) -> Result<Option<i64>> {
+        let mut guard = self.client().await?;
+        let g = guard.transaction().await.map_err(db)?;
+        let mine: bool = g.query_one("SELECT pg_try_advisory_xact_lock(hashtextextended('i3cm-wopi-adopt:' || $1, 0))", &[&id.to_string()]).await.map_err(db)?.get(0);
+        if !mine {
+            return Ok(None);
+        }
+        let Some(b) = g
+            .query_opt("SELECT sha256, size, media_type, account FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND lease_id=$3", &[&tenant, &id, &lease])
+            .await
+            .map_err(db)?
+        else {
+            return Ok(None);
+        };
+        let (sha, size, media, account): (String, i64, String, Uuid) = (b.get(0), b.get(1), b.get(2), b.get(3));
+        let cur = g.query_opt("SELECT sha256, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id]).await.map_err(db)?;
+        let filename: Option<String> = cur.as_ref().and_then(|r| r.get(1));
+        let drop_buffer = "DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND lease_id=$3 AND sha256=$4";
+        if cur.as_ref().is_some_and(|r| r.get::<_, String>(0) == sha) {
+            // already the stored content (a save after it with the same bytes)
+            g.execute(drop_buffer, &[&tenant, &id, &lease, &sha]).await.map_err(db)?;
+            g.commit().await.map_err(db)?;
+            return Ok(None);
+        }
+        let mut c = match ctx {
+            Some(ctx) => {
+                let mut c = ctx.clone();
+                c.order.wopi = Some(lease.to_string());
+                c
+            }
+            None => {
+                if !self.account_active(&*g, tenant, account).await? {
+                    return Err(BaseError::conflict("auth.account_inactive", "the account that wrote the buffer is deactivated"));
+                }
+                self.ctx_on(&*g, tenant, account).await?
+            }
+        };
+        let op = Op::SetContent { id: id.to_string(), sha256: sha.clone(), media_type: media, size, filename, staged: None };
+        let res = self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await?;
+        g.execute(drop_buffer, &[&tenant, &id, &lease, &sha]).await.map_err(db)?;
+        g.commit().await.map_err(db)?;
+        Ok(Some(res.txn))
+    }
+
+    /// Buffers of WOPI locks whose lease expired (the office went away without Unlock): taken as
+    /// versions as at Unlock, by the account that wrote them. Expired leases stay an hour before
+    /// they are removed, so a sweep every minute sees each. Answers the number of versions.
+    pub async fn wopi_adopt_expired(&self) -> Result<u64> {
+        let rows = {
+            let c = self.client().await?;
+            c.query(
+                "SELECT b.tenant_id, b.object_id, b.lease_id FROM wopi_buffer b JOIN lease l ON l.tenant_id=b.tenant_id AND l.id=b.lease_id AND l.object_id=b.object_id                  WHERE l.scope='content' AND l.wopi_lock_id IS NOT NULL AND l.expires_at <= now()                  AND NOT EXISTS (SELECT 1 FROM lease o WHERE o.tenant_id=b.tenant_id AND o.object_id=b.object_id AND o.scope IN ('all','content') AND o.expires_at > now())",
+                &[],
+            )
+            .await
+            .map_err(db)?
+        };
+        let mut n = 0;
+        for r in rows {
+            let (tenant, id, lease): (Uuid, Uuid, String) = (r.get(0), r.get(1), r.get(2));
+            match self.wopi_adopt_lease_buffer(tenant, id, &lease, None).await {
+                Ok(Some(_)) => n += 1,
+                Ok(None) => {}
+                Err(e) => tracing::warn!(object = %id, error = %e.error_id, "the autosave of an expired office lock was not taken as a version; it stays in the buffer"),
+            }
+        }
+        Ok(n)
     }
 
     /// Discard the buffer.

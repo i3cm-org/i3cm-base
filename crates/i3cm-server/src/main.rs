@@ -207,6 +207,12 @@ fn spawn_sweep(store: i3cm_store::Store) {
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e.description, "upload sweep failed"),
             }
+            // autosaves of office locks that expired without Unlock become versions
+            match store.wopi_adopt_expired().await {
+                Ok(n) if n > 0 => tracing::info!(versions = n, "autosaves of expired office locks taken as versions"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e.description, "taking autosaves of expired office locks failed"),
+            }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
     });
@@ -220,20 +226,16 @@ fn development_allowed() -> Result<bool> {
 use i3cm_server::install::flag;
 
 /// Read the office's discovery (proof keys, actions): at start until it answers (backoff 5 s to
-/// 5 minutes; the office often starts after the server), then every 12 hours, and early when a
-/// proof failed (keys rotate), at most once a minute.
+/// 5 minutes; the office often starts after the server), then every 5 minutes, taking it over only
+/// when it changed (offers switched, another office behind the same URL, new keys), and early when
+/// a proof failed (keys rotate), at most once a minute.
 fn spawn_discovery(url: String, mode: i3cm_api::wopi::ProofMode, public_url: String) {
     tokio::spawn(async move {
         let mut backoff = 5u64;
+        let mut last: Option<String> = None;
         loop {
-            let ok = match i3cm_api::wopi::fetch_discovery(&url).await {
-                Ok(d) => {
-                    if d.current.is_none() {
-                        tracing::warn!(%url, "WOPI discovery without proof key: calls of the office are refused in `enforce`");
-                    }
-                    i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig { public_url: public_url.clone(), mode, current: d.current, old: d.old, actions: d.actions });
-                    true
-                }
+            let ok = match i3cm_api::wopi::refresh_discovery(&url, mode, &public_url, &mut last).await {
+                Ok(_) => true,
                 Err(e) => {
                     tracing::warn!(error = %e, retry_secs = backoff, "WOPI discovery failed; trying again");
                     false
@@ -243,7 +245,7 @@ fn spawn_discovery(url: String, mode: i3cm_api::wopi::ProofMode, public_url: Str
                 backoff = 5;
                 let fetched = tokio::time::Instant::now();
                 tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(12 * 3600)) => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
                     _ = i3cm_api::wopi::REFRESH.notified() => {
                         // at most once a minute, counted from the last read (not after the wake-up)
                         tokio::time::sleep_until(fetched + std::time::Duration::from_secs(60)).await;

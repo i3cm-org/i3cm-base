@@ -3302,26 +3302,86 @@ async fn wopi_versions_and_autosave_buffer() {
     // an exit save is a save even when flagged as autosave
     office.put(doc, &t, "L", b"v3", &[("X-COOL-WOPI-IsAutosave", "true"), ("X-COOL-WOPI-IsExitSave", "true")]).await;
     assert_eq!(versions().await, before + 2);
-    // crash: autosave, then the lock ends without a save; the buffer stays and can be taken
+    // autosave, then the lock ends without a save: the autosave becomes the version at Unlock
     office.put(doc, &t, "L", b"unsaved", &[("X-COOL-WOPI-IsAutosave", "true")]).await;
     assert_eq!(office.post(doc, &t, "UNLOCK", "L", &[]).await.status().as_u16(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"unsaved");
+    assert_eq!(versions().await, before + 3);
+    assert_eq!(buf(reqwest::Method::GET, "").await.unwrap().status().as_u16(), 404, "taken, the buffer is gone");
+    // a buffer whose lock is long gone (its lease removed, nothing took it) stays and can be taken
+    let c = env.store.client().await.unwrap();
+    office.post(doc, &t, "LOCK", "K", &[]).await;
+    office.put(doc, &t, "K", b"orphan", &[("X-COOL-WOPI-IsAutosave", "true")]).await;
+    c.execute("DELETE FROM lease WHERE object_id=$1", &[&doc]).await.unwrap();
     let r = buf(reqwest::Method::GET, "").await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.headers()["x-i3cm-buffer-locked"], "false");
-    assert_eq!(r.bytes().await.unwrap().as_ref(), b"unsaved");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"orphan");
     // the blob collector keeps a live buffer
     env.store.gc_blobs(0).await.unwrap();
-    assert_eq!(buf(reqwest::Method::GET, "").await.unwrap().bytes().await.unwrap().as_ref(), b"unsaved");
+    assert_eq!(buf(reqwest::Method::GET, "").await.unwrap().bytes().await.unwrap().as_ref(), b"orphan");
     assert_eq!(buf(reqwest::Method::POST, "/adopt").await.unwrap().status().as_u16(), 200);
-    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"unsaved");
-    assert_eq!(versions().await, before + 3);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"orphan");
+    assert_eq!(versions().await, before + 4);
     // a buffer older than seven days after its lock is gone
     office.post(doc, &t, "LOCK", "M", &[]).await;
     office.put(doc, &t, "M", b"old draft", &[("X-COOL-WOPI-IsAutosave", "true")]).await;
-    office.post(doc, &t, "UNLOCK", "M", &[]).await;
-    let c = env.store.client().await.unwrap();
+    c.execute("DELETE FROM lease WHERE object_id=$1", &[&doc]).await.unwrap();
     c.execute("UPDATE wopi_buffer SET updated_at = now() - interval '8 days' WHERE object_id=$1", &[&doc]).await.unwrap();
     assert_eq!(buf(reqwest::Method::GET, "").await.unwrap().status().as_u16(), 404);
+}
+
+/// The end of a lock takes the autosave written under it as a version (Collabora saves an idle
+/// document by autosave and sends nothing at close): at Unlock and when the lease expires; a
+/// regular save before the end leaves exactly its own version; a buffer of an older lock is not
+/// taken by a later one.
+#[tokio::test]
+async fn wopi_lock_end_takes_the_autosave() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let t = token(&env.admin, doc, "edit").await;
+    let versions = || async { env.admin.versions(doc).await.unwrap().len() };
+    let auto = [("X-COOL-WOPI-IsAutosave", "true")];
+    let c = env.store.client().await.unwrap();
+    let before = versions().await;
+    // lock, autosave, unlock without a regular save: a version with the buffered content
+    assert_eq!(office.post(doc, &t, "LOCK", "A", &[]).await.status().as_u16(), 200);
+    assert_eq!(office.put(doc, &t, "A", b"idle save", &auto).await.status().as_u16(), 200);
+    assert_eq!(office.post(doc, &t, "UNLOCK", "A", &[]).await.status().as_u16(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"idle save");
+    assert_eq!(versions().await, before + 1, "the autosave became the version");
+    // lock, autosave, regular (exit) save, unlock: exactly one version, the save's
+    office.post(doc, &t, "LOCK", "B", &[]).await;
+    office.put(doc, &t, "B", b"draft", &auto).await;
+    assert_eq!(office.put(doc, &t, "B", b"exit save", &[]).await.status().as_u16(), 200);
+    office.post(doc, &t, "UNLOCK", "B", &[]).await;
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"exit save");
+    assert_eq!(versions().await, before + 2, "one version for the save, none for the superseded buffer");
+    // an autosave of the same bytes as the stored content: no version
+    office.post(doc, &t, "LOCK", "B2", &[]).await;
+    office.put(doc, &t, "B2", b"exit save", &auto).await;
+    office.post(doc, &t, "UNLOCK", "B2", &[]).await;
+    assert_eq!(versions().await, before + 2);
+    // the lease expires with a buffer (the office went away): the sweep takes it, once
+    office.post(doc, &t, "LOCK", "C", &[]).await;
+    office.put(doc, &t, "C", b"left open", &auto).await;
+    c.execute("UPDATE lease SET expires_at = now() - interval '1 second' WHERE object_id=$1 AND scope='content'", &[&doc]).await.unwrap();
+    assert!(env.store.wopi_adopt_expired().await.unwrap() >= 1);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"left open");
+    assert_eq!(versions().await, before + 3);
+    env.store.wopi_adopt_expired().await.unwrap();
+    assert_eq!(versions().await, before + 3, "taken once");
+    // a buffer of an older lock (its lease gone) is not taken when a later lock ends
+    office.post(doc, &t, "LOCK", "D", &[]).await;
+    office.put(doc, &t, "D", b"older lock", &auto).await;
+    c.execute("DELETE FROM lease WHERE object_id=$1", &[&doc]).await.unwrap();
+    assert_eq!(office.post(doc, &t, "LOCK", "E", &[]).await.status().as_u16(), 200);
+    assert_eq!(office.post(doc, &t, "UNLOCK", "E", &[]).await.status().as_u16(), 200);
+    env.store.wopi_adopt_expired().await.unwrap();
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"left open");
+    assert_eq!(versions().await, before + 3, "the older buffer is not taken");
 }
 
 /// Acceptance 44: the lock works in both directions; co-editing by lock id.
