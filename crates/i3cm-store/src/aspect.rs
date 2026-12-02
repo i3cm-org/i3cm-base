@@ -925,6 +925,50 @@ impl Store {
         Ok(NodeDetail { node: out, attributes, tabs, files, functions })
     }
 
+    /// The data of an object node as raw values, with the rights of the view (`aspect_node`):
+    /// `{"aspect", "node", "id", "types", "attributes": {key: [values]}, "tabs": {key: [{"node",
+    /// "id", "cells": {key: [values]}}]}}`, keys as the aspect names them. Rows of objects the
+    /// caller cannot read are left out, as in the view; group nodes have no data.
+    pub async fn aspect_data(&self, ctx: &Ctx, aspect: &str, node: &str) -> Result<Value> {
+        Self::visible(ctx, aspect)?;
+        if is_builtin(aspect) {
+            return Err(BaseError::invalid("aspect.bad_node", "data exist for object nodes of declared aspects").with("aspect", aspect));
+        }
+        let a = self.aspect_def(aspect)?;
+        let nav = StoreNav::new(self, ctx);
+        let id = match parse_node(node)? {
+            NodeRef::Object(id) => id,
+            _ => return Err(BaseError::invalid("aspect.bad_node", "data exist for object nodes (o:<id>)").with("node", node)),
+        };
+        self.object_out(&nav, a, id, "en").await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
+        let (v, _, n) = self.node_def(&nav, a, id).await?;
+        let n = n.cloned().unwrap_or_default();
+        let focus = [Item::Obj(id)];
+        let mut attributes = serde_json::Map::new();
+        for x in &n.attributes {
+            let vals = eval(&nav, &expr(&x.path)?, &focus).await?;
+            attributes.insert(x.label.clone(), Value::Array(vals.iter().map(|i| i.to_json()).collect()));
+        }
+        let mut tabs = serde_json::Map::new();
+        for t in &n.tabs {
+            let mut rows = vec![];
+            for row in self.objects_of(&nav, id, &t.path).await? {
+                if self.plain_object_out(&nav, row, "en").await?.is_none() {
+                    continue;
+                }
+                let mut cells = serde_json::Map::new();
+                for c in &t.columns {
+                    let vals = eval(&nav, &expr(&c.path)?, &[Item::Obj(row)]).await?;
+                    cells.insert(c.label.clone(), Value::Array(vals.iter().map(|i| i.to_json()).collect()));
+                }
+                rows.push(serde_json::json!({"node": format!("o:{row}"), "id": row, "cells": cells}));
+            }
+            tabs.insert(t.label.clone(), Value::Array(rows));
+        }
+        let types: Vec<&str> = v.types.iter().map(|t| t.type_name.as_str()).collect();
+        Ok(serde_json::json!({"aspect": aspect, "node": node, "id": id, "types": types, "attributes": attributes, "tabs": tabs}))
+    }
+
     /// One tab of an object node, sorted and paged by the server. `sort` is a column index
     /// (numbers by value, other values as text, empty cells last), `limit: None` returns all
     /// rows (export). Every row carries

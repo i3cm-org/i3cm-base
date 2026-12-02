@@ -8,6 +8,10 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# build against i3cm:module@0.6.6 (wit-0.6), without the functions of 0.7
+v06 = []
+
 [dependencies]
 wit-bindgen = "0.63"
 serde_json = "1"

@@ -63,6 +63,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | events per answer (`EVENT_BATCH`) | 500 | | — (`next` continues) |
 | content module code reads or hands over (`content`, `text`, `upload`, `put-upload`) (`MAX_MODULE_CONTENT`) | 16 MiB | memory of an order in module code; larger files go through uploads of a client | `module.content_too_large` |
 | uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (not counted against `MAX_OPEN_UPLOADS`) | | `module.too_many_uploads` |
+| outputs of a worker run from module code (`MAX_MODULE_OUTPUT_BYTES`), runs at the same time per process (`MODULE_RUNS`) | 16 MiB; 4, one per order | each file becomes an upload module code assigns | `worker.too_large`, `worker.busy` |
 | objects per batch read (`MAX_BATCH_READ`) | 200 | size of the answer | `objects.too_many` |
 | objects per batch read with `references` (`MAX_BATCH_READ_REFS`) | 50 | references are read per end of each object | `objects.too_many` |
 | versions per page of the version list (`MAX_VERSIONS_PAGE`) | 1000 | details are judged per version of the page | next page with `?after=` (`I3cm-Next`) |
@@ -295,7 +296,8 @@ A worker is a WebAssembly component of the world `i3cm:worker` (`wit/worker/work
 Inputs are object ids (read with the caller's rights: `404` otherwise) or the caller's own
 completed uploads, never checksums or bytes (`worker.bad_input`). When the worker declares its
 inputs (`inputs` in `GET /v1/workers`), an object input named `content` is the object's content and
-any other name one of its texts (`md` reads the text `md`); undeclared names are refused. At most 4
+any other name one of its texts (`md` reads the text `md`); undeclared names are refused. Module
+code runs a worker inside its order with `run-worker` (see `docs/developer/modules.md`). At most 4
 previews run at the same time; a fifth waits up to 10 s, then `503 worker.busy`. Limits: 16 inputs,
 64 MiB of inputs, 32 output files and 64 MiB of outputs, 1 MiB of log, 256 MiB of memory, 10 s.
 Errors: `worker.unknown`, `worker.busy`, `worker.changed` (package replaced since the start; restart),
@@ -415,7 +417,13 @@ characters is `upload.bad_checksum`; one that does not match the bytes is `uploa
   `complete` the list is empty).
 * A handle belongs to the account that opened it; others get `upload.not_found`. It is used up by its
   first assignment (`upload.consumed`) and expires unassigned after the time in [Limits](#limits)
-  (`upload.expired`).
+  (`upload.expired`). One exception: a module operation's carrier (`impersonate`) may assign an
+  upload of the operation's caller when the caller passed the handle unchanged in the operation's
+  parameters (a drone hands a file to `POST /v1/modules/{name}/ops/{op}` with `"upload": "upl_…"`);
+  any other handle stays `upload.not_found` for it.
+* `DELETE /v1/uploads/{id}` deletes an own completed upload that was never assigned (`204`); it no
+  longer counts against the open uploads. An open upload gives `upload.incomplete`, an assigned
+  one `upload.consumed` (409), an expired one `upload.expired`, another account's `upload.not_found`.
 
 ## Idempotent requests
 
@@ -442,7 +450,7 @@ fresh key with every order.
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are) |
 | `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename` |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use uploads |
-| `POST /v1/uploads`, `PUT /v1/uploads/{id}/parts/{n}`, `POST /v1/uploads/{id}/complete`, `GET /v1/uploads/{id}` | uploads (see [Uploads](#uploads)) |
+| `POST /v1/uploads`, `PUT /v1/uploads/{id}/parts/{n}`, `POST /v1/uploads/{id}/complete`, `GET /v1/uploads/{id}`, `DELETE /v1/uploads/{id}` | uploads (see [Uploads](#uploads)) |
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
@@ -468,6 +476,7 @@ fresh key with every order.
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
 | `GET /v1/aspects/{aspect}/path?node=` | the chain of nodes from the top of the view down to `node` (to open a tree at a node) |
 | `GET /v1/aspects/{aspect}/node?node=` | details: name, description, attributes, files, tabs, functions |
+| `GET /v1/aspects/{aspect}/data?node=o:<id>` | the data of an object node as raw values, with the rights of the view: `{"aspect", "node", "id", "types", "attributes": {key: [values]}, "tabs": {key: [{"node", "id", "cells": {key: [values]}}]}}`, keys as the aspect names its attributes, tabs and columns; rows the caller cannot read are absent; a group node is `aspect.bad_node` |
 | `GET /v1/aspects/{aspect}/file?node=&name=` | a file of a node |
 | `PUT /v1/aspects/{aspect}/file?node=&name=` | write a file of a node: the content or text behind it (one order) |
 | `PUT /v1/aspects/{aspect}/index?node=` | write the index of an object: changed values in the front matter become an update (one order) |

@@ -1,6 +1,10 @@
-package i3cm:module@0.6.6;
+package i3cm:module@0.7.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
+///
+/// 0.7.0 (kernel 0.11.1) adds `call-data`, `run-worker` and `aspect-data`. The kernel still
+/// runs components built against 0.6 (`wit/compat/module-0.6.6.wit`); a component moves to 0.7
+/// when it needs one of the new functions.
 ///
 /// 0.6.1 (kernel 0.8) is a compatible extension of 0.6.0: `get` also reports reference ends,
 /// `query` takes a filter expression with paging, `ends` is new. 0.6.2 (kernel 0.9) adds
@@ -12,6 +16,12 @@ package i3cm:module@0.6.6;
 /// when present, names the next step. `status` (0.6.5) is the HTTP status a module error
 /// answers with: 400, 404, 409 or 422 (default 400; kernel errors passed through keep theirs).
 interface host {
+  /// One input of `run-worker`: `name` is the input the worker reads (a role it declares:
+  /// `content`, or the name of a text such as `md`); exactly one of `object` (an object the
+  /// handle's identity may read: its content for `content`, else its text of that name) and
+  /// `upload` (a completed upload of the identity, with `media-type`).
+  record worker-input { name: string, object: option<string>, upload: option<string>, media-type: option<string> }
+
   resource connection {
     /// The account (identity) this handle acts as.
     me: func() -> string;
@@ -87,6 +97,25 @@ interface host {
     /// `roomsMore` is true when there are more. A room the identity cannot read is `object.not_found`.
     /// Lets a module clear and delete rooms it no longer needs.
     room-children: func(room: string, limit: u32, cursor: string) -> result<string, string>;
+    /// Call a data source (0.7.0): an operation `ns:op` marked `dataSource: true` in its module,
+    /// same order, same identity, read only (as every data source runs). Any other operation is
+    /// refused with `module.not_data_source` before it runs, so a wrongly named operation can
+    /// never write.
+    call-data: func(op: string, params: string) -> result<string, string>;
+    /// Run an installed worker without tools in the open order (0.7.0), on inputs the identity
+    /// may read, with the task as JSON. Answers JSON `{"worker", "version", "verdict", "texts":
+    /// {name: text}, "files": [{"name", "mediaType", "size", "sha256", "upload"}], "metrics",
+    /// "note", "toolVersion", "log", "logTruncated", "durationMs"}`: each file the worker wrote is
+    /// a completed upload of the identity (`upload`), assigned in the same order with a
+    /// `content` operation like one from `put-upload`. Limits: the order's deadline (at most
+    /// 10 s), 256 MiB memory, 16 MiB of outputs, one worker at a time per order. A worker that
+    /// runs tools is refused with `worker.needs_tools`. Not on a read-only handle.
+    run-worker: func(name: string, task: string, inputs: list<worker-input>) -> result<string, string>;
+    /// The data of an aspect node as JSON (0.7.0), raw values with the rights of the view:
+    /// `{"aspect", "node", "id", "types", "attributes": {key: [values]}, "tabs": {key: [{"node",
+    /// "id", "cells": {key: [values]}}]}}`, keys as the aspect names them. What the identity
+    /// cannot read is absent. Reads what is committed, not what the open order wrote so far.
+    aspect-data: func(aspect: string, node: string) -> result<string, string>;
   }
 }
 

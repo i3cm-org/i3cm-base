@@ -348,7 +348,9 @@ These commands bypass versioning; they record who removed what and when in `purg
   `GET /v1/operator/modules/sync` answers the sync state of the container: its catalog
   fingerprint, its `generation` (none when it does not serve), the live instances per catalog
   (`liveInstances`, as of its last heartbeat), how many tenants it serves as a later-started live
-  instance of another catalog left them (`supersededTenants`), the grace of stopped instances (`graceSeconds`), slots, the syncs running and
+  instance of another catalog left them (`supersededTenants`), the grace of stopped instances (`graceSeconds`), how many tenants it is
+  taking back to its own catalog since no instance of the later catalog is live or within its grace (`reclaiming`: a count that
+  does not fall points to a take-back that keeps failing; the tenant's entry under `failing` then carries `reclaiming: true`), slots, the syncs running and
   queued (`queuedRequested`, `queuedBackground`), whether the background pass is over, and the
   tenants whose syncs fail as a whole (`failing`: `failures`, `waits` for another container's
   lock, `tenantOpen`, the struck `module`, and `alarm` from the third failure or wait in a row of

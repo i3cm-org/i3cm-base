@@ -6,7 +6,8 @@ code as a WebAssembly component written in Rust.
 ```
 i3cm/          module.ts, types/, i18n/   (declarative part, read by typecat)
 ops/           Rust crate, built with: cargo build --release --target wasm32-wasip2
-wit/           the kernel's WIT world (copy of i3cm-base/wit/module.wit)
+wit/           the kernel's WIT world (copy of i3cm-base/wit/module.wit, i3cm:module@0.7.0)
+wit-0.6/       the 0.6.6 world, for `--features v06` (the kernel's test that 0.6 components keep running)
 ```
 
 Releases: a tag `v*` builds and signs `example-<version>.tar.gz` (see

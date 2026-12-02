@@ -4657,11 +4657,18 @@ fn a_held_module_whose_upgrade_reaches_its_own_hooks_recovers() {
         // held after an earlier failed sync of this catalog
         let catalog: String = c.query_one("SELECT catalog FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
         c.execute("INSERT INTO module_held (tenant_id, catalog, module, error_id) VALUES ($1,$2,'twin','example.setup_refused')", &[&e.tenant, &catalog]).await.unwrap();
+        // the scheduler retries tenants with held modules in the background: under load it may
+        // release the twin before this test's own sync does; either way the twin recovers
         let (code, v) = e.post("/v1/modules/twin/ops/greet", json!({"name": "x"})).await;
-        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
+        let early = code == 200;
+        if !early {
+            assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
+        }
         let s = e.store.sync_modules(e.tenant).await.unwrap();
         assert!(s.failed.is_empty(), "{s:?}");
-        assert!(s.changes.iter().any(|c| c == "twin: released after an earlier failed sync"), "{s:?}");
+        let released_here = s.changes.iter().any(|c| c == "twin: released after an earlier failed sync");
+        let still_held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
+        assert!(released_here || (still_held == 0 && !s.changes.iter().any(|c| c.starts_with("twin: held"))), "{s:?}");
         let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
         assert_eq!(held, 0);
         let version: Option<String> = c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='twin'", &[&e.tenant]).await.unwrap().get(0);
@@ -4910,6 +4917,490 @@ fn an_older_instance_takes_tenants_back_after_the_grace_without_closing_them() {
         assert_eq!(rows, 0, "the deleted tenant is not synced");
         assert_eq!(x.sync_status()["supersededTenants"], json!(0), "{}", x.sync_status());
         assert_eq!(x.sync_status()["failing"], json!([]), "{}", x.sync_status());
+    });
+}
+
+/// The grace ends `I3CM_INSTANCE_GRACE` seconds after the stopped instance stopped counting as
+/// live, not that long after the older instance noticed: its heartbeat takes the tenant back
+/// then, without any request. While the take-back has not succeeded, `reclaiming` counts it.
+#[test]
+fn the_heartbeat_takes_a_tenant_back_when_the_grace_ends() {
+    rt().block_on(async {
+        let url = db_named("grace_end_test");
+        let serving = |m: PathBuf| {
+            let url = url.clone();
+            async move {
+                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8).await.unwrap();
+                s.set_instance_timing(1, 5);
+                s.set_instance_grace(2);
+                s.register_instance().await.unwrap();
+                s
+            }
+        };
+        let x = serving(example_catalog_variant("grace-end-x", |_| {})).await;
+        let t = x.init_tenant(&format!("grace-end-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let y = serving(example_catalog_variant("grace-end-y", |ex| ex["version"] = json!("1.1.0"))).await;
+        y.sync_modules(t).await.unwrap();
+        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
+        let c = x.client().await.unwrap();
+        let cx = x.sync_status()["catalog"].as_str().unwrap().to_string();
+        assert!(x.tenant_open(t).await.unwrap(), "X serves the tenant as Y left it");
+        y.heartbeat_once().await;
+        y.stop_heartbeat();
+        let stopped = std::time::Instant::now();
+        // live for 5 s after its last heartbeat, then 2 s of grace: X's heartbeat (every second)
+        // takes the tenant back at about 7 s; noticing at 5-6 s and adding live and grace (7 s)
+        // would only start at 12 s. No request touches the tenant meanwhile.
+        let mut back = None;
+        while stopped.elapsed() < std::time::Duration::from_secs(20) {
+            if matches!(sync_state(&c, t, &cx).await.as_deref(), Some("complete" | "held_modules")) {
+                back = Some(stopped.elapsed());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let back = back.expect("X took the tenant back");
+        assert!(back >= std::time::Duration::from_secs(6), "not within the grace: {back:?}");
+        assert!(back < std::time::Duration::from_secs(11), "taken back when the grace ended, not live+grace after noticing: {back:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(x.sync_status()["reclaiming"], json!(0), "the take-back succeeded: {}", x.sync_status());
+    });
+}
+
+/// A take-back that keeps failing stays visible: `reclaiming` counts the tenant, and its entry
+/// under `failing` says it is being taken back.
+#[test]
+fn a_failing_take_back_is_counted_as_reclaiming() {
+    rt().block_on(async {
+        let url = db_named("reclaiming_test");
+        let serving = |m: PathBuf| {
+            let url = url.clone();
+            async move {
+                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8).await.unwrap();
+                s.set_instance_timing(1, 2);
+                s.set_instance_grace(1);
+                s.register_instance().await.unwrap();
+                s
+            }
+        };
+        let x = serving(example_catalog_variant("reclaiming-x", |_| {})).await;
+        let t = x.init_tenant(&format!("reclaiming-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let y = serving(example_catalog_variant("reclaiming-y", |ex| ex["version"] = json!("1.1.0"))).await;
+        y.sync_modules(t).await.unwrap();
+        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
+        assert!(x.tenant_open(t).await.unwrap());
+        // the tenant's sync lock is held elsewhere: every take-back waits and fails
+        x.set_sync_lock_timeout(1);
+        let mut hc = x.client().await.unwrap();
+        let hold = hc.transaction().await.unwrap();
+        hold.execute(i3cm_store::sync_gate::SYNC_LOCK_SQL, &[&t]).await.unwrap();
+        y.stop_heartbeat();
+        let mut seen = false;
+        for _ in 0..200 {
+            let st = x.sync_status();
+            let flagged = st["failing"].as_array().is_some_and(|f| f.iter().any(|e| e["tenant"] == json!(t) && e["reclaiming"] == json!(true)));
+            if st["reclaiming"] == json!(1) && flagged {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(seen, "a failing take-back is counted: {}", x.sync_status());
+        assert!(x.tenant_open(t).await.unwrap(), "the tenant stays open meanwhile");
+        hold.rollback().await.unwrap();
+    });
+}
+
+/// Instances that register while the generation sequence lags far behind the recorded instances
+/// (a database restored with an older sequence) all get distinct generations, also when they
+/// register at the same time.
+#[test]
+fn instances_register_with_distinct_generations_after_a_restored_sequence() {
+    rt().block_on(async {
+        let url = db_named("register_lag_test");
+        let m = example_catalog_variant("register-lag", |_| {});
+        let first = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 4).await.unwrap();
+        let c = first.client().await.unwrap();
+        // the database ran migrations already; record instances far ahead of the sequence
+        c.execute("INSERT INTO server_instance (generation, catalog, host) SELECT g, 'old', 'old' FROM generate_series(1, 400) g ON CONFLICT DO NOTHING", &[]).await.unwrap();
+        c.execute("SELECT setval('server_generation', 1)", &[]).await.unwrap();
+        // all connected first, then all register at once
+        let mut stores = vec![];
+        for _ in 0..8 {
+            stores.push(Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 2).await.unwrap());
+        }
+        let go = std::sync::Arc::new(tokio::sync::Barrier::new(stores.len()));
+        let mut tasks = vec![];
+        for s in stores {
+            let go = go.clone();
+            tasks.push(tokio::spawn(async move {
+                go.wait().await;
+                s.register_instance().await
+            }));
+        }
+        let mut gens = std::collections::BTreeSet::new();
+        for t in tasks {
+            let g = t.await.unwrap().expect("registered");
+            assert!(g > 400, "past the recorded instances: {g}");
+            assert!(gens.insert(g), "distinct generations: {g} twice");
+        }
+    });
+}
+
+/// Upload a small file as the administrator of `e`; answers the handle.
+async fn upload_small(e: &Env, bytes: &[u8]) -> String {
+    let r = e.http.post(format!("{}/v1/uploads?single=1", e.base)).bearer_auth(&e.token).body(bytes.to_vec()).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    v["id"].as_str().unwrap().to_string()
+}
+
+/// An operation acting as its carrier assigns an upload of its caller, when the handle came in
+/// the operation's parameters unchanged (a drone hands a file to a module operation). Any other
+/// handle stays `upload.not_found`: one the code made up, one of another account. Many such calls
+/// in a row never fill the caller's open uploads.
+#[test]
+fn a_carrier_assigns_an_upload_its_caller_passed_in() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let h = upload_small(&e, b"%PDF-1.4 one").await;
+        let (code, v) = e.op("storeUpload", json!({"upload": h})).await;
+        assert_eq!(code, 200, "{v}");
+        let doc = v["doc"].as_str().unwrap().to_string();
+        let (code, info) = e.get(&format!("/v1/uploads/{h}")).await;
+        assert_eq!((code, info["state"].as_str()), (200, Some("consumed")), "{info}");
+        let r = e.http.get(format!("{}/v1/objects/{doc}/content", e.base)).bearer_auth(&e.token).send().await.unwrap();
+        assert_eq!(r.bytes().await.unwrap().as_ref(), b"%PDF-1.4 one");
+        // a handle the code built itself is not the one passed in
+        let h2 = upload_small(&e, b"%PDF-1.4 two").await;
+        let suffix = h2.strip_prefix("upl_").unwrap();
+        let (code, v) = e.op("storeUpload", json!({"suffix": suffix})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
+        // an upload of another account of the tenant, passed in unchanged
+        let (_, tok) = person(&e, &format!("up{}", rand_u128() % 100000), &[]).await;
+        let r = e.http.post(format!("{}/v1/uploads?single=1", e.base)).bearer_auth(&tok).body(b"%PDF-1.4 theirs".to_vec()).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let theirs = r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+        let (code, v) = e.op("storeUpload", json!({"upload": theirs})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
+        // and of another tenant
+        let other = Env::new().await;
+        let foreign = upload_small(&other, b"%PDF-1.4 foreign").await;
+        let (code, v) = e.op("storeUpload", json!({"upload": foreign})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
+        // more calls than open uploads are allowed: each assigned upload frees its place
+        for i in 0..(i3cm_store::files::MAX_OPEN_UPLOADS + 5) {
+            let h = upload_small(&e, format!("%PDF-1.4 {i}").as_bytes()).await;
+            let (code, v) = e.op("storeUpload", json!({"upload": h})).await;
+            assert_eq!(code, 200, "call {i}: {v}");
+        }
+    });
+}
+
+/// The owner deletes a completed upload that was never assigned: it is gone and frees its
+/// place among the open uploads. Open, assigned and foreign uploads are not deleted.
+#[test]
+fn an_owner_deletes_a_completed_unassigned_upload() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let del = |id: String| {
+            let (http, base, token) = (e.http.clone(), e.base.clone(), e.token.clone());
+            async move {
+                let r = http.delete(format!("{base}/v1/uploads/{id}")).bearer_auth(&token).send().await.unwrap();
+                let code = r.status().as_u16();
+                (code, r.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+        let h = upload_small(&e, b"to delete").await;
+        assert_eq!(del(h.clone()).await.0, 204);
+        let (code, v) = e.get(&format!("/v1/uploads/{h}")).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
+        assert_eq!(del(h.clone()).await.1["error_id"], json!("upload.not_found"));
+        // open: not complete
+        let (code, open) = e.post("/v1/uploads", json!({})).await;
+        assert_eq!(code, 200, "{open}");
+        let (code, v) = del(open["id"].as_str().unwrap().to_string()).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("upload.incomplete")), "{v}");
+        // assigned: stays
+        let used = upload_small(&e, b"%PDF-1.4 used").await;
+        assert_eq!(e.op("storeUpload", json!({"upload": used})).await.0, 200);
+        let (code, v) = del(used.clone()).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("upload.consumed")), "{v}");
+        // another account's: not found
+        let other = Env::new().await;
+        let foreign = upload_small(&other, b"foreign").await;
+        let (code, v) = del(foreign.clone()).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
+        let (code, _) = other.get(&format!("/v1/uploads/{foreign}")).await;
+        assert_eq!(code, 200, "the foreign upload is still there");
+        // a full account gets room again by deleting
+        let mut last = String::new();
+        loop {
+            let r = e.http.post(format!("{}/v1/uploads?single=1", e.base)).bearer_auth(&e.token).body(b"fill".to_vec()).send().await.unwrap();
+            if r.status().as_u16() == 409 {
+                let v: Value = r.json().await.unwrap();
+                assert_eq!(v["error_id"], json!("upload.too_many_open"), "{v}");
+                break;
+            }
+            let v: Value = r.json().await.unwrap();
+            last = v["id"].as_str().unwrap().to_string();
+        }
+        assert_eq!(del(last).await.0, 204);
+        let r = e.http.post(format!("{}/v1/uploads?single=1", e.base)).bearer_auth(&e.token).body(b"fits again".to_vec()).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+    });
+}
+
+/// A modules directory with the example module's code and the signed worker `mdplain`, plus an
+/// unsigned worker that runs tools (`ocr-probe`, development trust).
+fn modules_with_workers(tag: &str) -> PathBuf {
+    use i3cm_server::install::{install_worker, Trust};
+    let (work, key, signed, _) = worker_packages().clone();
+    let (_, ex) = example().clone();
+    let mods = work.join(format!("modules-{tag}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&mods).unwrap();
+    for f in std::fs::read_dir(&ex).unwrap().flatten().filter(|f| f.path().is_file()) {
+        std::fs::copy(f.path(), mods.join(f.file_name())).unwrap();
+    }
+    install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
+    let tooldir = work.join(format!("ocr-probe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tooldir).unwrap();
+    std::fs::write(tooldir.join("worker.json"), r#"{"name": "ocr-probe", "version": "0.1.0", "world": "i3cm:worker@0.1.0", "tools": ["ocrmypdf"]}"#).unwrap();
+    let o = Command::new("node")
+        .arg(root().join("tools/typecat/pack.mjs"))
+        .arg("worker")
+        .arg(&tooldir)
+        .arg("--wasm")
+        .arg(root().join("examples/worker-mdplain/target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm"))
+        .arg("--out")
+        .arg(&tooldir)
+        .env_remove("I3CM_SIGNING_KEY")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &Trust { keys: vec![key.clone()], allow_unsigned: true }).unwrap();
+    mods
+}
+
+/// `call-data` (WIT 0.7) runs only operations marked `dataSource`: another one is refused with
+/// `module.not_data_source` before it runs; a data source called so still cannot write.
+#[test]
+fn call_data_runs_only_data_sources() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.op("dataCall", json!({"op": "example:noteData", "params": {}})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["read"], json!(true), "{v}");
+        let before = e.notes().await.len();
+        let (code, v) = e.op("dataCall", json!({"op": "example:addNote", "params": {"title": "must not exist"}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.not_data_source")), "{v}");
+        assert_eq!(e.notes().await.len(), before, "the operation did not run");
+        let (code, v) = e.op("dataCall", json!({"op": "example:noteData", "params": {"write": true}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "{v}");
+        assert_eq!(e.notes().await.len(), before);
+        let (code, v) = e.op("dataCall", json!({"op": "example:nothing", "params": {}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("module.unknown_operation")), "{v}");
+    });
+}
+
+/// `run-worker` (WIT 0.7): module code makes a document from a worker in the same order, with the
+/// caller's rights; the limits hold (time, memory, output); a worker with tools is refused.
+#[test]
+fn module_code_runs_a_worker_in_the_order() {
+    rt().block_on(async {
+        let mods = modules_with_workers("rw");
+        let e = Env::with_dir(&example().0, &db_url(), &mods).await;
+        e.activate().await;
+        let md = "# Title\n\nSome text for the document, long enough to count.\n";
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "s", "types": {"example:Doc": {"name": "src"}}},
+            {"op": "text", "id": "s", "textType": "example:md", "content": md}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let src = v["created"]["s"].as_str().unwrap().to_string();
+        let input = json!([{"name": "md", "object": src}]);
+        // a text and a file of the worker end up on a new document of the same order
+        let (code, v) = e.op("makeDoc", json!({"inputs": input, "task": {"probe": {"file": "hello"}}})).await;
+        assert_eq!(code, 200, "{v}");
+        let doc = v["doc"].as_str().unwrap().to_string();
+        assert_eq!(v["run"]["files"][0]["name"], json!("probe.txt"), "{v}");
+        assert!(v["run"]["files"][0]["upload"].as_str().is_some_and(|u| u.starts_with("upl_")), "{v}");
+        let r = e.http.get(format!("{}/v1/objects/{doc}/content", e.base)).bearer_auth(&e.token).send().await.unwrap();
+        assert_eq!(r.bytes().await.unwrap().as_ref(), b"hello");
+        let r = e.http.get(format!("{}/v1/objects/{doc}/texts/example:summary", e.base)).bearer_auth(&e.token).send().await.unwrap();
+        let summary = r.text().await.unwrap();
+        assert!(summary.contains("Some text for the document"), "{summary}");
+        // limits
+        let started = std::time::Instant::now();
+        let (code, v) = e.op("makeDoc", json!({"inputs": input, "task": {"probe": {"spin": true}}})).await;
+        assert!(code >= 400 && (v["error_id"] == "worker.timeout" || v["error_id"] == "module.timeout" || v["error_id"] == "module.trap"), "{code} {v}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped by the deadline");
+        let (code, v) = e.op("makeDoc", json!({"inputs": input, "task": {"probe": {"allocMiB": 300}}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("worker.out_of_memory")), "{v}");
+        let (code, v) = e.op("makeDoc", json!({"inputs": input, "task": {"probe": {"outputMiB": 17}}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("worker.too_large")), "{v}");
+        let (code, v) = e.op("makeDoc", json!({"worker": "ocr-probe", "inputs": input, "task": {}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("worker.needs_tools")), "{v}");
+        // an input the caller cannot read: another tenant's object
+        let other = Env::with_dir(&example().0, &db_url(), &mods).await;
+        other.activate().await;
+        let (code, v) = other.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Doc": {"name": "x"}}},
+            {"op": "text", "id": "s", "textType": "example:md", "content": "# secret"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let foreign = v["created"]["s"].as_str().unwrap().to_string();
+        let (code, v) = e.op("makeDoc", json!({"inputs": [{"name": "md", "object": foreign}], "task": {}})).await;
+        assert_eq!(code, 404, "{v}");
+    });
+}
+
+/// `GET /v1/aspects/{a}/data` and `aspect-data`: the raw values of the view, keyed as the aspect
+/// names them; what the caller cannot read is absent.
+#[test]
+fn aspect_data_are_the_raw_values_of_the_view() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("ad", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["aspects"] = json!([{"name": "example:tree", "entry": {"type": "example:Note", "groupBy": []},
+                "nodes": {"example:Note": {"attributes": [{"label": "title", "path": "title"}, {"label": "status", "path": "status"}], "subNodes": [], "files": [],
+                    "tabs": [{"label": "children", "path": "children", "columns": [{"label": "title", "path": "title"}, {"label": "due", "path": "due"}]}],
+                    "functions": [], "filesFirst": true}}}]);
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:openOnly", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "root", "when": "status = 'open'"},
+                {"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"}]}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("ad_test")).await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "p", "types": {"example:Note": {"title": "parent", "status": "open"}}},
+            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "open child", "status": "open", "due": "2026-12-24T10:00:00Z"}}},
+            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "done child", "status": "done"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "a", "to": "p"},
+            {"op": "link", "reference": "example:Note.parent", "from": "b", "to": "p"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let p = v["created"]["p"].as_str().unwrap().to_string();
+        let node = format!("o:{p}");
+        let (code, d) = e.get(&format!("/v1/aspects/example:tree/data?node={node}")).await;
+        assert_eq!(code, 200, "{d}");
+        let (code, view) = e.get(&format!("/v1/aspects/example:tree/node?node={node}")).await;
+        assert_eq!(code, 200, "{view}");
+        // attributes: the same values as the view, by key
+        for a in view["attributes"].as_array().unwrap() {
+            assert_eq!(d["attributes"][a["key"].as_str().unwrap()], a["values"], "{d} {view}");
+        }
+        assert_eq!(d["attributes"]["status"], json!(["open"]), "raw value, not the display: {d}");
+        // tabs: the same rows and cells as the view
+        let rows = d["tabs"]["children"].as_array().unwrap();
+        let vrows = view["tabs"][0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{d}");
+        assert_eq!(rows.len(), vrows.len(), "{d} {view}");
+        for (r, vr) in rows.iter().zip(vrows) {
+            assert_eq!(r["node"], vr["node"]);
+            assert_eq!(r["cells"]["title"], vr["cells"][0]);
+            assert_eq!(r["cells"]["due"], vr["cells"][1]);
+        }
+        // module code gets the same
+        let (code, mut m) = e.op("aspectData", json!({"aspect": "example:tree", "node": node})).await;
+        assert_eq!(code, 200, "{m}");
+        m.as_object_mut().unwrap().remove("_written");
+        assert_eq!(m, d);
+        // a reader of open notes: the done child is absent
+        let (_, tok) = person(&e, &format!("ad{}", rand_u128() % 100000), &["example:openOnly"]).await;
+        let (code, d2) = call(&e, Method::GET, &tok, &format!("/v1/aspects/example:tree/data?node={node}"), None).await;
+        assert_eq!(code, 200, "{d2}");
+        let titles: Vec<&Value> = d2["tabs"]["children"].as_array().unwrap().iter().map(|r| &r["cells"]["title"]).collect();
+        assert_eq!(titles, vec![&json!(["open child"])], "{d2}");
+        // an object the reader cannot read is not found; a group node has no data
+        let b = v["created"]["b"].as_str().unwrap();
+        let (code, _) = call(&e, Method::GET, &tok, &format!("/v1/aspects/example:tree/data?node=o:{b}"), None).await;
+        assert_eq!(code, 404);
+        let (code, x) = e.get("/v1/aspects/example:tree/data?node=g:x").await;
+        assert_eq!((code, x["error_id"].as_str()), (400, Some("aspect.bad_node")), "{x}");
+    });
+}
+
+/// Precompiled workers: compiled once per package and wasmtime, kept on the modules volume and
+/// taken from there at the next start; gone when the trust is withdrawn. A package over the
+/// size limit is refused at install.
+#[test]
+fn workers_are_precompiled_once_and_dropped_when_untrusted() {
+    use i3cm_server::install::Trust;
+    let mods = modules_with_workers("cache");
+    let (_, key, _, _) = worker_packages().clone();
+    let trusted = Trust { keys: vec![key.clone()], allow_unsigned: true };
+    let cache = mods.join("workers/.cache");
+    let started = std::time::Instant::now();
+    let w = i3cm_wasm::worker::Workers::load(&mods.join("workers"), &trusted.for_workers()).unwrap();
+    let first = started.elapsed();
+    assert_eq!(w.compiled(), 2, "both workers compiled at the first load");
+    let files = |d: &Path| std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+    assert_eq!(files(&cache).iter().filter(|f| f.ends_with(".cwasm")).count(), 2, "{:?}", files(&cache));
+    drop(w);
+    let started = std::time::Instant::now();
+    let w = i3cm_wasm::worker::Workers::load(&mods.join("workers"), &trusted.for_workers()).unwrap();
+    let again = started.elapsed();
+    assert_eq!(w.compiled(), 0, "a restart takes the precompiled workers");
+    eprintln!("worker load: compiled {first:?}, precompiled {again:?}");
+    drop(w);
+    // the key withdrawn on a production instance: the signed worker does not load, its file goes
+    let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
+    let w = i3cm_wasm::worker::Workers::load(&mods.join("workers"), &prod.for_workers()).unwrap();
+    assert!(w.list().iter().all(|x| !x["loadError"].is_null()), "{:?}", w.list());
+    assert!(files(&cache).iter().all(|f| !f.ends_with(".cwasm")), "{:?}", files(&cache));
+    drop(w);
+    // trusted again: compiled again
+    let w = i3cm_wasm::worker::Workers::load(&mods.join("workers"), &trusted.for_workers()).unwrap();
+    assert_eq!(w.compiled(), 2);
+    drop(w);
+    // a file another user could have written is not used
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let f = files(&cache).into_iter().find(|f| f.ends_with(".cwasm")).unwrap();
+        std::fs::set_permissions(cache.join(&f), std::fs::Permissions::from_mode(0o666)).unwrap();
+        let w = i3cm_wasm::worker::Workers::load(&mods.join("workers"), &trusted.for_workers()).unwrap();
+        assert_eq!(w.compiled(), 1, "the writable file is compiled again");
+    }
+    // 83b: a package over 32 MiB is refused with the limit named
+    let big = mods.join("big.tar.gz");
+    std::fs::write(&big, vec![0u8; (32 << 20) + 1]).unwrap();
+    let e = i3cm_server::install::install_worker(&mods, &big, &trusted).unwrap_err();
+    assert!(format!("{e:#}").contains("32 MiB"), "{e:#}");
+}
+
+/// Components built against WIT `i3cm:module@0.6.6` keep running on the 0.7 kernel.
+#[test]
+fn modules_built_against_wit_0_6_keep_running() {
+    rt().block_on(async {
+        let ex = root().join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v06-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v06", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success());
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        // the component imports the 0.6 interface
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.6.6".len()).any(|w| w == b"i3cm:module/host@0.6.6"), "built against 0.6.6");
+        let (cat, _) = example().clone();
+        let dir = std::env::temp_dir().join(format!("i3cm-v06-mods-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&wasm, dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let (code, v) = e.op("greet", json!({"name": "old"})).await;
+        assert_eq!((code, v["hello"].as_str()), (200, Some("old")), "{v}");
+        let (code, v) = e.op("stamp", json!({"title": "from 0.6"})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.notes().await.contains(&"from 0.6".to_string()));
+        let (code, v) = e.op("dataCall", json!({"op": "example:noteData"})).await;
+        assert_eq!(code, 400, "the 0.6 build has no call-data: {v}");
     });
 }
 

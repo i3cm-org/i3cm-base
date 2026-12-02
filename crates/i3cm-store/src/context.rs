@@ -69,12 +69,36 @@ pub struct OrderCtx {
     pub idem: Option<String>,
     /// Who presented the locks (a carrier's handle writes with the locks of the order's caller).
     pub holder: Option<Uuid>,
+    /// Uploads a module carrier may assign for the caller of the running operation: the
+    /// caller's account and the handles that came in the operation's parameters unchanged.
+    pub uploads_of: Option<UploadsOf>,
     /// The WOPI lock (lease id) a save of an online office presents: content writes and the
     /// object's lock with `scope = content` let it through.
     pub wopi: Option<String>,
 }
 
+/// Uploads of another account a handle may assign: the caller of a module operation whose
+/// carrier writes, limited to the handles passed to the operation.
+#[derive(Debug, Clone)]
+pub struct UploadsOf {
+    pub owner: Uuid,
+    pub handles: std::sync::Arc<std::collections::BTreeSet<String>>,
+}
+
 impl Ctx {
+    /// The accounts whose upload `id` this context may assign: its own, and the caller of the
+    /// running operation when a carrier writes with a handle passed in.
+    pub fn upload_owners(&self, id: &str) -> Vec<Uuid> {
+        let mut out = vec![self.me()];
+        if let Some(u) = &self.order.uploads_of
+            && u.owner != self.me()
+            && u.handles.contains(id)
+        {
+            out.push(u.owner);
+        }
+        out
+    }
+
     pub fn me(&self) -> Uuid {
         self.subject.account
     }

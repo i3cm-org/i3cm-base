@@ -345,7 +345,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/wopi-buffer/adopt", post(wopi::adopt_buffer))
         .route("/wopi/files/{id}", get(wopi::check_file_info).post(wopi::file_post))
         .route("/v1/uploads", post(files::open_upload))
-        .route("/v1/uploads/{id}", get(files::upload_info))
+        .route("/v1/uploads/{id}", get(files::upload_info).delete(files::delete_upload))
         .route("/v1/uploads/{id}/parts/{n}", axum::routing::put(files::put_part))
         .route("/v1/uploads/{id}/complete", post(files::complete))
         .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text).delete(delete_text))
@@ -407,6 +407,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/aspects", get(aspects))
         .route("/v1/aspects/{a}/children", get(aspect_children))
         .route("/v1/aspects/{a}/node", get(aspect_node))
+        .route("/v1/aspects/{a}/data", get(aspect_data))
         .route("/v1/aspects/{a}/path", get(aspect_path))
         .route("/v1/aspects/{a}/file", get(aspect_file).put(put_aspect_file))
         .route("/v1/aspects/{a}/tab", get(aspect_tab))
@@ -1558,6 +1559,12 @@ async fn aspect_path(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>
 async fn aspect_node(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(serde_json::to_value(s.aspect_node(&r.ctx, &a, &q.node, &r.lang).await?).unwrap_or_default()))
+}
+
+/// `GET /v1/aspects/{a}/data?node=o:<id>`: the node's data as raw values, rights as the view.
+async fn aspect_data(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.aspect_data(&r.ctx, &a, &q.node).await?))
 }
 
 #[derive(Deserialize)]

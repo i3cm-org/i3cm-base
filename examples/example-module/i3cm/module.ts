@@ -20,6 +20,12 @@ export const operations: OperationDef[] = [
   { name: "addNote" },
   { name: "stamp", impersonates: ["system"] },
   { name: "stampLinked", impersonates: ["system"] },
+  /** As the carrier, assigns an upload its caller passed in (`upload`). */
+  { name: "storeUpload", impersonates: ["system"] },
+  /** 0.7: call-data, run-worker, aspect-data. */
+  { name: "dataCall" },
+  { name: "makeDoc" },
+  { name: "aspectData" },
   { name: "setup" },
   { name: "stampDenied" },
   { name: "callGreet" },

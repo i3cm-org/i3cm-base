@@ -36,6 +36,26 @@ mod component {
     impl Guest for Worker {
         fn run(task: String, inputs: Vec<InputRef>) -> Result<Output, Error> {
             let t: serde_json::Value = if task.trim().is_empty() { serde_json::json!({}) } else { serde_json::from_str(&task).map_err(|e| err("worker.bad_task", &format!("the task is not JSON: {e}"), Some("send the task as a JSON object, e.g. {\"pages\": 1}")))? };
+            // `probe` (tests of the host's limits, ignored otherwise): `{"spin": true}` runs
+            // until stopped, `{"allocMiB": n}` takes memory, `{"outputMiB": n}` writes a file of
+            // n MiB, `{"file": "text"}` writes `probe.txt`
+            if let Some(p) = t.get("probe") {
+                if p["spin"].as_bool() == Some(true) {
+                    loop {
+                        std::hint::spin_loop();
+                    }
+                }
+                if let Some(m) = p["allocMiB"].as_u64() {
+                    let v = vec![1u8; (m as usize) << 20];
+                    host::log(&format!("probe: {} bytes", std::hint::black_box(&v).len()));
+                }
+                if let Some(n) = p["outputMiB"].as_u64() {
+                    host::write_output("pad.bin", "application/octet-stream", &vec![0u8; (n as usize) << 20])?;
+                }
+                if let Some(s) = p["file"].as_str() {
+                    host::write_output("probe.txt", "text/plain", s.as_bytes())?;
+                }
+            }
             if !inputs.iter().any(|i| i.name == "md") {
                 return Err(err("worker.bad_input", "the input `md` is missing", Some("name the Markdown input `md`")));
             }

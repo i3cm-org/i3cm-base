@@ -7,9 +7,23 @@ network or the file system; everything goes through its host.
 - In a **drone** the host offers tools: `run-tool` runs a command in a tool's container through a
   runner, `fetch-tool-file` brings back what it produced. The drone writes the results back through
   the API with its own token and rights.
-- In the **kernel** a worker runs only as a **preview** (`POST /v1/workers/{name}/preview`), without
-  tools, on inputs the caller may read, and nothing is stored. A worker that declares tools has no
-  preview (`worker.needs_tools`).
+- In the **kernel** a worker runs without tools, on inputs the caller may read: as a **preview**
+  (`POST /v1/workers/{name}/preview`), where nothing is stored, or from **module code** with
+  `run-worker` (WIT `i3cm:module@0.7.0`), inside the module's order: each file the worker writes
+  becomes an upload of the caller that the same order assigns as content. A worker that declares
+  tools runs in neither (`worker.needs_tools`).
+
+Limits in the kernel: 256 MiB of memory (`worker.out_of_memory` when the worker needs more), 16
+inputs and 64 MiB of inputs, 32 output files, 1 MiB of log; outputs 64 MiB in the preview and 16 MiB
+from module code (`worker.too_large`); 10 s in the preview, the rest of the order's deadline from
+module code (`worker.timeout`). Module code runs one worker at a time per order and at most 4 in a
+process (`worker.busy`).
+
+The kernel compiles a worker once per package and wasmtime version and keeps the native code on
+the modules volume (`workers/.cache/<package sha256>-<engine>.cwasm`, mode 0600 in a directory of
+mode 0700); the next start loads it from there in milliseconds instead of compiling again. A
+cache file of another owner or writable by others is not used; files of packages that no longer
+load (trust withdrawn, package replaced, other wasmtime) are removed at the start.
 
 ## The world
 
@@ -54,6 +68,12 @@ node tools/typecat/pack.mjs worker <worker dir> --wasm <component.wasm> --out di
 
 and install with `i3cm-server worker install` (see the operator guide). Drones fetch the installed
 package with `GET /v1/workers/{name}/package` and verify the signature themselves.
+
+A package is at most 32 MiB (`MAX_PACKAGE_BYTES`); a larger one is refused at install and at load.
+What usually makes a worker large is embedded fonts (a typesetting worker with its font files
+compiled in). Keep fonts out of the component: take them as inputs (a font object or upload passed
+with the task, read with `read-input`), or ship a smaller subset; the package then stays small and
+the fonts can change without a new package.
 
 ## Example
 

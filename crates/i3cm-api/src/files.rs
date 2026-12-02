@@ -186,6 +186,13 @@ pub(crate) async fn upload_info(State(s): State<Store>, h: HeaderMap, Path(id): 
     Ok(Json(s.upload_info(&r.ctx, &id).await?))
 }
 
+/// `DELETE /v1/uploads/{id}`: the owner deletes a completed upload that was never assigned.
+pub(crate) async fn delete_upload(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<StatusCode> {
+    let r = auth(&s, &h).await?;
+    s.delete_upload(&r.ctx, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// A byte range of `size` bytes from a `Range` header: `Ok(None)` for the whole, `Err` when it
 /// cannot be satisfied.
 fn range(h: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {

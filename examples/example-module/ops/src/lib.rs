@@ -1,6 +1,11 @@
 //! Example module code for i3cm: one component, operations dispatched by name.
 
+// `--features v06` builds the same code against `i3cm:module@0.6.6` (without the 0.7 functions):
+// the kernel tests that such components keep running
+#[cfg(not(feature = "v06"))]
 wit_bindgen::generate!({ path: "../wit", world: "module" });
+#[cfg(feature = "v06")]
+wit_bindgen::generate!({ path: "../wit-0.6", world: "module" });
 
 use serde_json::{json, Value};
 
@@ -39,6 +44,48 @@ impl Guest for Example {
                 sys.order(&ops.to_string())?;
                 Ok(json!({ "as": sys.me() }).to_string())
             }
+            // as the module's carrier: a document with the content of an upload the caller
+            // passed in (`upload`), or of a handle made up here (`suffix`)
+            "storeUpload" => {
+                let sys = conn.impersonate("system")?;
+                let handle = match args["suffix"].as_str() {
+                    Some(s) => format!("upl_{s}"),
+                    None => args["upload"].as_str().unwrap_or_default().to_string(),
+                };
+                let ops = json!([
+                    { "op": "create", "ref": "d", "room": "example", "types": { "example:Doc": { "name": "archived" } } },
+                    { "op": "content", "id": "d", "mediaType": "application/pdf", "filename": "archived.pdf", "upload": handle }
+                ]);
+                let created: Value = serde_json::from_str(&sys.order(&ops.to_string())?).map_err(|e| e.to_string())?;
+                Ok(json!({ "doc": created["d"], "as": sys.me() }).to_string())
+            }
+            // 0.7: a data source by call-data (only operations marked dataSource run)
+            #[cfg(not(feature = "v06"))]
+            "dataCall" => conn.call_data(args["op"].as_str().unwrap_or_default(), &args["params"].to_string()),
+            // 0.7: a document made by a worker in the same order: its text `mdplain` as the
+            // summary, its first file as the content
+            #[cfg(not(feature = "v06"))]
+            "makeDoc" => {
+                use i3cm::module::host::WorkerInput;
+                let s = |v: &Value| v.as_str().map(str::to_string);
+                let inputs: Vec<WorkerInput> = args["inputs"]
+                    .as_array()
+                    .map(|a| a.iter().map(|i| WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), upload: s(&i["upload"]), media_type: s(&i["mediaType"]) }).collect())
+                    .unwrap_or_default();
+                let run: Value = serde_json::from_str(&conn.run_worker(args["worker"].as_str().unwrap_or("mdplain"), &args["task"].to_string(), &inputs)?).map_err(|e| e.to_string())?;
+                let mut ops = vec![json!({ "op": "create", "ref": "d", "room": "example", "types": { "example:Doc": { "name": "generated" } } })];
+                if let Some(t) = run["texts"]["mdplain"].as_str() {
+                    ops.push(json!({ "op": "text", "id": "d", "textType": "example:summary", "content": t }));
+                }
+                if let Some(f) = run["files"].get(0) {
+                    ops.push(json!({ "op": "content", "id": "d", "mediaType": f["mediaType"], "filename": f["name"], "upload": f["upload"] }));
+                }
+                let created: Value = serde_json::from_str(&conn.order(&Value::Array(ops).to_string())?).map_err(|e| e.to_string())?;
+                Ok(json!({ "doc": created["d"], "run": run }).to_string())
+            }
+            // 0.7: the data of an aspect node
+            #[cfg(not(feature = "v06"))]
+            "aspectData" => conn.aspect_data(args["aspect"].as_str().unwrap_or_default(), args["node"].as_str().unwrap_or_default()),
             "stampMe" => {
                 note(conn, "stamp me")?;
                 Ok("{}".into())

@@ -189,6 +189,9 @@ pub(crate) struct SyncGate {
     recheck_at: Mutex<Option<Instant>>,
     /// Tenants found no longer superseded since the last heartbeat (logged there).
     newly_reclaimed: AtomicUsize,
+    /// Tenants being taken back to this instance's catalog (no longer superseded, not yet
+    /// synced); a take-back that keeps failing stays here and in `failing`.
+    reclaiming: Mutex<HashSet<Uuid>>,
     /// Tenants this instance serves as left by a later-started live instance of another catalog.
     superseded: Mutex<HashSet<Uuid>>,
     /// Tenants found superseded since the last heartbeat (logged there, once per heartbeat).
@@ -224,6 +227,7 @@ impl SyncGate {
             live: Default::default(),
             recheck_at: Mutex::new(None),
             newly_reclaimed: AtomicUsize::new(0),
+            reclaiming: Default::default(),
             superseded: Default::default(),
             newly_superseded: AtomicUsize::new(0),
             open: Default::default(),
@@ -252,6 +256,11 @@ impl SyncGate {
     /// Seconds after its last heartbeat an instance still supersedes: live, then the grace.
     fn superseding(&self) -> f64 {
         (self.alive_secs.load(Ordering::SeqCst) + self.grace_secs.load(Ordering::SeqCst)) as f64
+    }
+
+    /// The tenant is synced to this catalog (or gone): its take-back is over.
+    fn reclaimed(&self, tenant: Uuid) {
+        self.reclaiming.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant);
     }
 }
 
@@ -474,6 +483,7 @@ impl Store {
         match standing {
             Standing::Superseded => self.note_superseded(tenant),
             Standing::Reclaim => self.reclaim(tenant),
+            Standing::Open | Standing::Held => self.gate.reclaimed(tenant),
             _ => {}
         }
         if standing.open() {
@@ -498,6 +508,7 @@ impl Store {
         if self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant) {
             self.gate.newly_reclaimed.fetch_add(1, Ordering::SeqCst);
         }
+        self.gate.reclaiming.lock().unwrap_or_else(|e| e.into_inner()).insert(tenant);
         if !self.failed_within(tenant, RETRY_PAUSE) {
             self.enqueue(tenant, false, false, None);
         }
@@ -525,18 +536,31 @@ impl Store {
             }
             tracing::warn!(generation = g, "generation taken by another instance (database restored with an older sequence?); drawing again");
         }
-        let Some(g) = drawn else {
-            // the sequence lags far behind the instances recorded: move it past them
-            let g: i64 = c
-                .query_one("SELECT setval('server_generation', GREATEST((SELECT coalesce(max(generation), 0) FROM server_instance), 1) + 1)", &[])
-                .await
-                .map_err(db)?
-                .get(0);
-            c.execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3)", &[&g, &self.gate.catalog, &host]).await.map_err(db)?;
-            tracing::warn!(generation = g, "the generation sequence lagged behind the recorded instances; moved it on");
+        if let Some(g) = drawn {
             return self.registered(c, g).await;
-        };
-        self.registered(c, g).await
+        }
+        // the sequence lags far behind the instances recorded: move it past them, one instance at
+        // a time (an advisory lock for the move and the insert), drawing again if an instance
+        // that does not take the lock got the number meanwhile
+        let mut c = c;
+        for _ in 0..REGISTER_TRIES {
+            let tx = c.transaction().await.map_err(db)?;
+            tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-server-generation', 0))", &[]).await.map_err(db)?;
+            tx.execute("SELECT setval('server_generation', GREATEST((SELECT coalesce(max(generation), 0) FROM server_instance), (SELECT last_value FROM server_generation), 1))", &[])
+                .await
+                .map_err(db)?;
+            let g: i64 = tx.query_one("SELECT nextval('server_generation')", &[]).await.map_err(db)?.get(0);
+            let n = tx
+                .execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host])
+                .await
+                .map_err(db)?;
+            tx.commit().await.map_err(db)?;
+            if n == 1 {
+                tracing::warn!(generation = g, "the generation sequence lagged behind the recorded instances; moved it on");
+                return self.registered(c, g).await;
+            }
+        }
+        Err(BaseError::new(ErrorKind::Unavailable, "instance.no_generation", "no free generation could be drawn for this instance").hint("start the instance again"))
     }
 
     /// The instance's generation is drawn and recorded: keep it and start the heartbeat, one
@@ -622,18 +646,27 @@ impl Store {
             tracing::warn!(tenants = newly, "tenants served as a later-started live instance of another catalog left them; this instance does not sync them while that instance is live");
         }
         // the superseded tenants are looked at again only when the live instances changed, and
-        // once more when the grace of an instance that went has ended
-        let due = {
-            let mut r = self.gate.recheck_at.lock().unwrap_or_else(|e| e.into_inner());
-            if changed {
-                *r = Some(Instant::now() + Duration::from_secs_f64(self.gate.superseding()));
-            }
+        // once more when the grace of an instance that went ends: `I3CM_INSTANCE_GRACE` seconds
+        // after it stopped counting as live (its last heartbeat plus live and grace), not that
+        // long after this instance noticed
+        let (changed_or_passed, was_due) = {
+            let r = self.gate.recheck_at.lock().unwrap_or_else(|e| e.into_inner());
             let passed = r.is_some_and(|at| Instant::now() >= at);
-            if passed {
-                *r = None;
-            }
-            changed || passed
+            (changed || passed, passed)
         };
+        if changed_or_passed {
+            let next: Option<f64> = c
+                .query_one(
+                    "SELECT extract(epoch FROM min(last_seen) + make_interval(secs => $2) - clock_timestamp())::float8 FROM server_instance \
+                     WHERE last_seen <= clock_timestamp() - make_interval(secs => $1) AND last_seen > clock_timestamp() - make_interval(secs => $2)",
+                    &[&self.gate.alive(), &self.gate.superseding()],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
+            *self.gate.recheck_at.lock().unwrap_or_else(|e| e.into_inner()) = next.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
+        }
+        let due = changed || was_due;
         let watched: Vec<Uuid> = self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
         if !due || watched.is_empty() {
             self.log_reclaimed();
@@ -645,6 +678,7 @@ impl Store {
         for t in watched {
             if !existing.contains(&t) {
                 // deleted meanwhile: nothing to sync
+                self.gate.reclaimed(t);
                 self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
                 self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
                 gone += 1;
@@ -664,6 +698,7 @@ impl Store {
                 }
                 Standing::Open | Standing::Held => {
                     self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
+                    self.gate.reclaimed(t);
                 }
             }
         }
@@ -893,6 +928,7 @@ impl Store {
         drop(slot);
         let Err(e) = &res else {
             self.gate.failing.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant);
+            self.gate.reclaimed(tenant);
             return res;
         };
         // waiting for another instance's sync of the tenant is not a failure of this one
@@ -976,6 +1012,7 @@ impl Store {
         let q = self.gate.queue.lock().unwrap_or_else(|e| e.into_inner());
         let (queued_first, queued, running) = (q.priority.len(), q.background.len(), q.running.len());
         drop(q);
+        let reclaiming = self.gate.reclaiming.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let failing: Vec<Value> = self
             .gate
             .failing
@@ -984,7 +1021,7 @@ impl Store {
             .iter()
             .map(|(t, f)| {
                 json!({ "tenant": t, "failures": f.count, "waits": f.waits, "tenantOpen": f.open, "since": f.since, "module": f.module, "error": f.error,
-                        "alarm": !f.open && (f.count >= ALARM_AFTER || f.waits >= ALARM_AFTER) })
+                        "alarm": !f.open && (f.count >= ALARM_AFTER || f.waits >= ALARM_AFTER), "reclaiming": reclaiming.contains(t) })
             })
             .collect();
         let live: serde_json::Map<String, Value> = self.gate.live.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), json!(v))).collect();
@@ -994,6 +1031,7 @@ impl Store {
             "liveInstances": live,
             "supersededTenants": self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).len(),
             "graceSeconds": self.gate.grace_secs.load(Ordering::SeqCst),
+            "reclaiming": reclaiming.len(),
             "slots": self.gate.slot_count,
             "peak": self.gate.peak.load(Ordering::SeqCst),
             "running": running,

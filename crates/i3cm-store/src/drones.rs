@@ -824,19 +824,24 @@ impl Store {
     /// types, read with the caller's rights.
     pub async fn text_by_name(&self, ctx: &Ctx, id: Uuid, name: &str) -> Result<(String, String)> {
         let c = self.client().await?;
+        self.text_by_name_on(&**c, ctx, id, name).await
+    }
+
+    /// `text_by_name` on a given connection (module code: the open order's).
+    pub async fn text_by_name_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, name: &str) -> Result<(String, String)> {
         // state and rights first: what texts an unreadable object has is not told
-        let (room, deleted) = state_of(&**c, ctx.tenant, id, None).await?.ok_or_else(denied)?;
+        let (room, deleted) = state_of(c, ctx.tenant, id, None).await?.ok_or_else(denied)?;
         if deleted.is_some() {
             return Err(denied());
         }
         let Ok(path) = ctx.rooms.path(room) else { return Err(denied()) };
-        let types = types_of(&**c, ctx.tenant, id, None).await?;
+        let types = types_of(c, ctx.tenant, id, None).await?;
         let set: std::collections::BTreeSet<String> = types.keys().filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))).cloned().collect();
         // only the types the caller may read take part in the search: an unreadable type neither
         // tells that it is attached nor hides a readable text of the same short name
         let mut readable = std::collections::BTreeSet::new();
         for t in self.model.table_types(&set) {
-            if self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? {
+            if self.may_obj(c, ctx, Art::Read, &t, &path, id).await? {
                 readable.insert(t);
             }
         }
@@ -849,7 +854,7 @@ impl Store {
             .ok_or_else(|| BaseError::not_found("text.none", "the object has no such text").with("text", name.to_string()))?
             .name
             .clone();
-        self.text_on(&**c, ctx, id, &tt).await
+        self.text_on(c, ctx, id, &tt).await
     }
 
     /// Size and file of a completed upload of the calling account (read it after giving back

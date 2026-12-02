@@ -1,0 +1,98 @@
+package i3cm:module@0.6.6;
+
+/// What the kernel offers module code: a handle on the open order, nothing more.
+///
+/// 0.6.1 (kernel 0.8) is a compatible extension of 0.6.0: `get` also reports reference ends,
+/// `query` takes a filter expression with paging, `ends` is new. 0.6.2 (kernel 0.9) adds
+/// `rooms`, `content`, `text`, `upload` and `put-upload`; 0.6.3 adds `generator`, 0.6.4 adds `may`, 0.6.5 lets `order` take
+/// `expectVersions` and errors carry an optional `status`; 0.6.6 adds `room-children`. Components built
+/// against earlier 0.6 versions keep running unchanged.
+///
+/// Errors are JSON objects `{"error_id", "description", "params", "hint"?, "status"?}`; `hint`,
+/// when present, names the next step. `status` (0.6.5) is the HTTP status a module error
+/// answers with: 400, 404, 409 or 422 (default 400; kernel errors passed through keep theirs).
+interface host {
+  resource connection {
+    /// The account (identity) this handle acts as.
+    me: func() -> string;
+    /// Read one object as JSON (only what the identity may read). `references` maps each filled
+    /// reference end to the ids of its readable targets (at most 100 per end; ends with more are
+    /// listed in `referencesTruncated`, read them with `ends`).
+    get: func(id: string) -> result<string, string>;
+    /// Objects of a type, JSON. Two forms of `filter`:
+    /// - `{"where": "<filter expression of the aspects>", "after": "<id>", "limit": 100}`: objects
+    ///   matching the expression (same language as an aspect's `where`, with `now()`, `today()`,
+    ///   `%me`, date arithmetic and names of the host type), ordered by id, paged by key; answers
+    ///   `{"items": [...], "next": "<id>" | null}`;
+    /// - any other JSON object: objects whose own attributes equal the given values, at most 200,
+    ///   as a JSON array (0.6.0 form).
+    query: func(%type: string, filter: string) -> result<string, string>;
+    /// Ids of the readable objects at the named reference end of an object, in the order of the
+    /// end, from `offset`, at most `limit` (1..=500); JSON array.
+    ends: func(id: string, end: string, offset: u32, limit: u32) -> result<string, string>;
+    /// Apply operations (JSON array, same form as `POST /v1/orders` ops) immediately in the open
+    /// order; returns the created objects as a JSON object `{local name: id}`. Any error aborts
+    /// the whole order. Handles of `before` hooks may only read. Since 0.6.5 also
+    /// `{"ops": [...], "expectVersions": {"<id>": <version>}}`: a stale version aborts the whole
+    /// order with `version.changed`, as in `POST /v1/orders`.
+    order: func(ops: string) -> result<string, string>;
+    /// Call an operation of a module (`ns:op`) through the kernel, same order, same identity.
+    call: func(op: string, params: string) -> result<string, string>;
+    /// A new handle acting as a carrier of this module; only for operations marked for it.
+    impersonate: func(carrier: string) -> result<connection, string>;
+    /// The rooms of this module as JSON `{name: id}`. In `order`, `room` of `create` and `move`
+    /// may also be the name of a room of this module.
+    rooms: func() -> result<string, string>;
+    /// The content of an object (only if the identity may read it), at most 16 MiB; larger
+    /// content gives `module.content_too_large`.
+    content: func(id: string) -> result<list<u8>, string>;
+    /// A text of an object (only if the identity may read it), at most 16 MiB.
+    text: func(id: string, text-type: string) -> result<string, string>;
+    /// The bytes of a completed upload of the identity by its handle, at most 16 MiB.
+    upload: func(handle: string) -> result<list<u8>, string>;
+    /// Store bytes (at most 16 MiB) as a completed upload of the identity and return its
+    /// handle; assign it in the same order with a `content` operation (`"upload": handle`).
+    /// Such uploads do not count against the open uploads of the account.
+    put-upload: func(data: list<u8>) -> result<string, string>;
+    /// The generators of this module (time orders), in the open order. Request JSON:
+    /// - `{"action": "create", "rrule": "FREQ=WEEKLY;BYDAY=MO", "target": {"op": "ns:op", "params": {}}, "name"?: "..."}`:
+    ///   runs an operation of this module after the rule, as this handle's identity (a carrier of
+    ///   the module, or the user the code runs for); answers `{"id"}`;
+    /// - `{"action": "update", "id", "rrule"?, "target"?, "state"?: "active" | "resting"}`;
+    /// - `{"action": "remove", "id"}`; `{"action": "list"}` (JSON array).
+    /// Only this module changes its generators; tenant administrators may resume resting ones.
+    generator: func(request: string) -> result<string, string>;
+    /// May this handle's identity do `art` (`read`, `write`, `remove` or `delete`) on object
+    /// `id` now, in the open order? `read`: on at least one type of the object; `write`: on
+    /// each explicit type; `art@ns:Type` asks for one type: `read@`/`write@` also for a
+    /// supertype part the object carries (a mail is a document), `remove@`/`delete@` only for a
+    /// type of the object itself. `remove`: as a move checks it, for the object and its parts;
+    /// `delete`: as a delete needs it. `create@ns:Type`, as an order's create and attach check
+    /// it: on a room, may an object of the type be created in it; a type that needs a host
+    /// (`@requires`, `@requiresAll`): may it be attached to this object (false if the object
+    /// does not meet the requirement or already carries the type); any other type: may an object
+    /// of it be created in this object's room. Rights for supertypes and brought types with
+    /// required attributes count too. Only types the identity can read count; a create right
+    /// that holds only under a condition counts as `false` (the order decides). Unknown objects
+    /// and objects the identity cannot see give `false` (nothing is revealed).
+    /// A failed `order` or `call` aborts the whole order at its end, even when the module goes
+    /// on and returns success.
+    may: func(id: string, art: string) -> result<bool, string>;
+    /// What lies directly in room `room` (0.6.6): `{"objects": [{"id", "types"}], "rooms":
+    /// [{"id"}], "roomsMore", "next"}`, only what the identity may read (`types`: the types it may read,
+    /// supertype parts included). Objects come in id order, at most `limit` (1 to 500, else
+    /// `value.out_of_range`) per call; pass `next` (opaque) as `cursor` for the following page ("" for
+    /// the first). A page may hold fewer objects than `limit` and still carry `next` (a call looks at
+    /// most 10 × `limit` objects). Child rooms come only under `rooms`, with the first page, at most 500;
+    /// `roomsMore` is true when there are more. A room the identity cannot read is `object.not_found`.
+    /// Lets a module clear and delete rooms it no longer needs.
+    room-children: func(room: string, limit: u32, cursor: string) -> result<string, string>;
+  }
+}
+
+world module {
+  import host;
+  use host.{connection};
+  /// Run operation `op` of this module with JSON `params`; returns JSON.
+  export run: func(conn: borrow<connection>, op: string, params: string) -> result<string, string>;
+}

@@ -39,6 +39,11 @@ pub const MAX_INPUTS: usize = 16;
 pub const MAX_INPUT_BYTES: usize = 64 << 20;
 /// Bytes of all outputs (texts and files) of one preview.
 pub const MAX_OUTPUT_BYTES: usize = 64 << 20;
+/// Bytes of all outputs of one run from module code (`run-worker`): each file becomes an
+/// upload module code can assign, as with `put-upload`.
+pub const MAX_MODULE_OUTPUT_BYTES: usize = 16 << 20;
+/// Workers module code runs at the same time in one process.
+pub const MODULE_RUNS: usize = 4;
 /// Output files of one preview.
 pub const MAX_OUTPUT_FILES: usize = 32;
 /// Bytes of the log of one preview.
@@ -62,12 +67,15 @@ const MAX_TABLES: usize = 64;
 struct PreviewLimits {
     memory: usize,
     elements: usize,
+    /// A memory growth was refused (the worker then fails for lack of memory).
+    refused: bool,
 }
 
 impl ResourceLimiter for PreviewLimits {
     fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
         let total = self.memory.saturating_sub(current).saturating_add(desired);
         if total > MAX_MEMORY_BYTES || maximum.is_some_and(|m| desired > m) {
+            self.refused = true;
             return Ok(false);
         }
         self.memory = total;
@@ -258,6 +266,10 @@ pub struct Workers {
     loaded: BTreeMap<String, Loaded>,
     /// Workers that could not be loaded, with the reason.
     broken: BTreeMap<String, String>,
+    /// Runs from module code at the same time.
+    runs: tokio::sync::Semaphore,
+    /// Workers compiled at load (not taken from the cache).
+    compiled: u64,
 }
 
 struct State {
@@ -267,6 +279,7 @@ struct State {
     inputs: Vec<Input>,
     outputs: Vec<(String, String, Vec<u8>)>,
     out_bytes: usize,
+    max_output: usize,
     log: String,
     log_cut: bool,
     /// The worker asked for a tool (not offered in the preview).
@@ -303,9 +316,9 @@ impl wit::i3cm::worker::host::Host for State {
         let replaced = self.outputs.iter().position(|(n, _, _)| *n == name);
         let count = self.outputs.len() + usize::from(replaced.is_none());
         let bytes_after = self.out_bytes + bytes.len() - replaced.map(|i| self.outputs[i].2.len()).unwrap_or(0);
-        if count > MAX_OUTPUT_FILES || bytes_after > MAX_OUTPUT_BYTES {
+        if count > MAX_OUTPUT_FILES || bytes_after > self.max_output {
             self.too_large = Some("output");
-            return Ok(Err(werr("worker.too_large", "the outputs exceed the limits of the preview", None)));
+            return Ok(Err(werr("worker.too_large", "the outputs exceed the limits of this run", None)));
         }
         self.out_bytes = bytes_after;
         match replaced {
@@ -363,7 +376,15 @@ pub fn check_component(wasm: &[u8]) -> IResult<()> {
 impl Workers {
     /// No workers.
     pub fn none() -> Workers {
-        Workers { engine: engine().expect("wasm engine"), ticks: Arc::new(AtomicU64::new(0)), stop: Default::default(), loaded: BTreeMap::new(), broken: BTreeMap::new() }
+        Workers {
+            engine: engine().expect("wasm engine"),
+            ticks: Arc::new(AtomicU64::new(0)),
+            stop: Default::default(),
+            loaded: BTreeMap::new(),
+            broken: BTreeMap::new(),
+            runs: tokio::sync::Semaphore::new(MODULE_RUNS),
+            compiled: 0,
+        }
     }
 
     /// Load the workers installed in `dir` (`<modules dir>/workers`), checking each package's
@@ -374,6 +395,11 @@ impl Workers {
         let linker = linker(&engine)?;
         let mut loaded = BTreeMap::new();
         let mut broken = BTreeMap::new();
+        let cache = Cache::new(dir, &engine);
+        let mut compiled = 0u64;
+        // cache files of the workers that load (any other goes: another package, another
+        // wasmtime, a worker no longer trusted or installed)
+        let mut keep = std::collections::BTreeSet::new();
         let mut names: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect()).unwrap_or_default();
         names.sort();
         for d in names {
@@ -381,7 +407,7 @@ impl Workers {
             if name.starts_with('.') {
                 continue;
             }
-            let one = || -> std::result::Result<Loaded, String> {
+            let one = || -> std::result::Result<(Loaded, bool), String> {
                 let manifest_bytes = std::fs::read(d.join("worker.json")).map_err(|e| format!("worker.json: {e}"))?;
                 let manifest = Manifest::parse(&manifest_bytes).map_err(|e| e.description.to_string())?;
                 if manifest.name != name {
@@ -420,12 +446,18 @@ impl Workers {
                 if pkg_wasm != wasm || pkg_manifest != manifest_bytes {
                     return Err("worker.wasm or worker.json differ from the installed package; install the package again".into());
                 }
-                let comp = Component::new(&engine, &pkg_wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
+                // compiled once per package and wasmtime: later loads take the precompiled code,
+                // and only after the checks above (an untrusted package never loads from it)
+                let started = Instant::now();
+                let (comp, fresh) = cache.component(&record.sha256, &pkg_wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
                 let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
-                Ok(Loaded { manifest, record, sig, key, pre, dir: d.clone() })
+                tracing::info!(worker = %name, ms = started.elapsed().as_millis() as u64, precompiled = !fresh, "worker loaded");
+                Ok((Loaded { manifest, record, sig, key, pre, dir: d.clone() }, fresh))
             };
             match one() {
-                Ok(l) => {
+                Ok((l, fresh)) => {
+                    compiled += u64::from(fresh);
+                    keep.insert(cache.file_name(&l.record.sha256));
                     loaded.insert(name, l);
                 }
                 Err(why) => {
@@ -434,6 +466,7 @@ impl Workers {
                 }
             }
         }
+        cache.prune(&keep);
         let ticks = Arc::new(AtomicU64::new(0));
         let stop: Arc<std::sync::atomic::AtomicBool> = Default::default();
         if !loaded.is_empty() {
@@ -448,7 +481,7 @@ impl Workers {
                 }
             });
         }
-        Ok(Workers { engine, ticks, stop, loaded, broken })
+        Ok(Workers { engine, ticks, stop, loaded, broken, runs: tokio::sync::Semaphore::new(MODULE_RUNS), compiled })
     }
 
     /// The installed workers: name, version, description, tools, signature, and the ones that
@@ -497,8 +530,34 @@ impl Workers {
         Ok(l.manifest.inputs.clone())
     }
 
-    /// Run a worker on the inputs, without tools; nothing is stored.
+    /// Run a worker on the inputs, without tools; nothing is stored. Outputs as base64.
     pub async fn preview(&self, name: &str, task: &str, inputs: Vec<Input>) -> IResult<Value> {
+        let out = self.run(name, task, inputs, RunLimits { timeout: PREVIEW_TIMEOUT, max_output: MAX_OUTPUT_BYTES }).await?;
+        use base64::Engine as _;
+        let mut v = out.value;
+        let blobs: Vec<Value> = out
+            .files
+            .iter()
+            .map(|(n, m, b)| json!({"name": n, "mediaType": m, "size": b.len(), "sha256": sha256_hex(b), "base64": base64::engine::general_purpose::STANDARD.encode(b), "declared": out.declared.contains(n)}))
+            .collect();
+        v["blobs"] = Value::Array(blobs);
+        Ok(v)
+    }
+
+    /// Run a worker for module code (`run-worker`): one of [`MODULE_RUNS`] at a time in the
+    /// process, waiting at most until the deadline; outputs as bytes for the caller to store.
+    pub async fn run_for_module(&self, name: &str, task: &str, inputs: Vec<Input>, timeout: Duration) -> IResult<RunOut> {
+        let started = Instant::now();
+        let _permit = match tokio::time::timeout(timeout, self.runs.acquire()).await {
+            Ok(Ok(p)) => p,
+            _ => return Err(BaseError::new(i3cm_core::ErrorKind::Unavailable, "worker.busy", "too many workers run at the same time").with("worker", name.to_string())),
+        };
+        let left = timeout.saturating_sub(started.elapsed());
+        self.run(name, task, inputs, RunLimits { timeout: left.min(PREVIEW_TIMEOUT), max_output: MAX_MODULE_OUTPUT_BYTES }).await
+    }
+
+    /// Run a worker without tools within `limits`.
+    async fn run(&self, name: &str, task: &str, inputs: Vec<Input>, limits: RunLimits) -> IResult<RunOut> {
         let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
         if !l.manifest.tools.is_empty() {
             return Err(needs_tools(name, &l.manifest.tools.join(", ")));
@@ -512,41 +571,47 @@ impl Workers {
             inputs,
             outputs: vec![],
             out_bytes: 0,
+            max_output: limits.max_output,
             log: String::new(),
             log_cut: false,
             wanted_tool: None,
             too_large: None,
         };
+        let timeout = limits.timeout.max(Duration::from_millis(TICK_MS));
         let mut store = wasmtime::Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
-        store.set_epoch_deadline((PREVIEW_TIMEOUT.as_millis() as u64 / TICK_MS).max(1));
+        store.set_epoch_deadline((timeout.as_millis() as u64 / TICK_MS).max(1));
         store.epoch_deadline_trap();
         let started = Instant::now();
         let _ = self.ticks.load(Ordering::SeqCst);
+        let timed_out = || BaseError::invalid("worker.timeout", "the worker ran out of time").with("seconds", timeout.as_secs_f64());
         // the epoch deadline stops running code; the outer limit also ends a worker that waits in
         // the host (a sleep through the WASI clocks)
-        let res = match tokio::time::timeout(PREVIEW_TIMEOUT + Duration::from_millis(500), async {
+        let res = match tokio::time::timeout(timeout + Duration::from_millis(500), async {
             let inst = l.pre.instantiate_async(&mut store).await?;
             inst.call_run(&mut store, task, &refs).await
         })
         .await
         {
             Ok(r) => r,
-            Err(_) => return Err(BaseError::invalid("worker.timeout", "the worker ran out of time").with("seconds", PREVIEW_TIMEOUT.as_secs())),
+            Err(_) => return Err(timed_out()),
         };
         let ms = started.elapsed().as_millis() as u64;
         let st = store.into_data();
         if let Some(t) = &st.wanted_tool {
             return Err(needs_tools(name, t));
         }
+        let too_large = |what: &str| BaseError::invalid("worker.too_large", "the outputs exceed the limits").with("what", what.to_string()).with("maxBytes", limits.max_output).with("maxFiles", MAX_OUTPUT_FILES);
         if let Some(what) = st.too_large {
-            return Err(BaseError::invalid("worker.too_large", "the outputs exceed the limits of the preview").with("what", what).with("maxBytes", MAX_OUTPUT_BYTES).with("maxFiles", MAX_OUTPUT_FILES));
+            return Err(too_large(what));
         }
         let out = match res {
             Err(trap) => {
-                let timed_out = trap.downcast_ref::<wasmtime::Trap>().is_some_and(|t| *t == wasmtime::Trap::Interrupt) || ms >= PREVIEW_TIMEOUT.as_millis() as u64;
-                if timed_out {
-                    return Err(BaseError::invalid("worker.timeout", "the worker ran out of time").with("seconds", PREVIEW_TIMEOUT.as_secs()));
+                if trap.downcast_ref::<wasmtime::Trap>().is_some_and(|t| *t == wasmtime::Trap::Interrupt) || ms >= timeout.as_millis() as u64 {
+                    return Err(timed_out());
+                }
+                if st.limits.refused {
+                    return Err(BaseError::invalid("worker.out_of_memory", "the worker needed more memory than allowed").with("worker", name.to_string()).with("maxBytes", MAX_MEMORY_BYTES));
                 }
                 return Err(BaseError::invalid("worker.trap", "the worker failed").with("worker", name.to_string()).with("detail", format!("{trap:#}")));
             }
@@ -566,31 +631,154 @@ impl Workers {
             + out.tool_version.as_ref().map_or(0, String::len)
             + out.metrics.iter().map(|(k, _)| k.len() + 8).sum::<usize>()
             + out.blobs.iter().map(String::len).sum::<usize>();
-        if answer_bytes + st.out_bytes > MAX_OUTPUT_BYTES || out.metrics.len() > 1000 || out.blobs.len() > MAX_OUTPUT_FILES {
-            return Err(BaseError::invalid("worker.too_large", "the outputs exceed the limits of the preview").with("what", "texts").with("maxBytes", MAX_OUTPUT_BYTES));
+        if answer_bytes + st.out_bytes > limits.max_output || out.metrics.len() > 1000 || out.blobs.len() > MAX_OUTPUT_FILES {
+            return Err(too_large("texts"));
         }
-        use base64::Engine as _;
         let texts: Map<String, Value> = out.texts.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
         let metrics: Map<String, Value> = out.metrics.into_iter().map(|(k, v)| (k, json!(v))).collect();
-        let blobs: Vec<Value> = st
-            .outputs
-            .iter()
-            .map(|(n, m, b)| {
-                json!({"name": n, "mediaType": m, "size": b.len(), "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b)), "base64": base64::engine::general_purpose::STANDARD.encode(b), "declared": out.blobs.contains(n)})
-            })
-            .collect();
-        Ok(json!({
-            "worker": name, "version": l.manifest.version,
-            "verdict": verdict_name(out.verdict), "texts": texts, "blobs": blobs, "metrics": metrics, "note": out.note, "toolVersion": out.tool_version,
-            "log": st.log, "logTruncated": st.log_cut, "durationMs": ms,
-        }))
+        Ok(RunOut {
+            value: json!({
+                "worker": name, "version": l.manifest.version,
+                "verdict": verdict_name(out.verdict), "texts": texts, "metrics": metrics, "note": out.note, "toolVersion": out.tool_version,
+                "log": st.log, "logTruncated": st.log_cut, "durationMs": ms,
+            }),
+            files: st.outputs,
+            declared: out.blobs,
+        })
     }
+
+    /// How many workers this instance compiled at load (the others came from the cache of
+    /// precompiled workers).
+    pub fn compiled(&self) -> u64 {
+        self.compiled
+    }
+}
+
+/// Limits of one worker run.
+struct RunLimits {
+    timeout: Duration,
+    max_output: usize,
+}
+
+/// What a worker run gave: the answer without files, the files (name, media type, bytes), the
+/// names of files the worker declared in its output.
+pub struct RunOut {
+    pub value: Value,
+    pub files: Vec<(String, String, Vec<u8>)>,
+    pub declared: Vec<String>,
 }
 
 impl Drop for Workers {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// Precompiled workers (`<workers dir>/.cache/<package sha256>-<engine hash>.cwasm`). The engine
+/// hash stands for the wasmtime version and its settings: another one compiles again. Native
+/// code is loaded from here, so the files must be the server's own: written by it with mode
+/// 0600 in a directory of mode 0700; a file of another owner or writable by others is not used.
+struct Cache {
+    dir: PathBuf,
+    engine: Engine,
+    hash: String,
+}
+
+impl Cache {
+    fn new(workers: &Path, engine: &Engine) -> Cache {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        engine.precompile_compatibility_hash().hash(&mut h);
+        Cache { dir: workers.join(".cache"), engine: engine.clone(), hash: format!("{:016x}", h.finish()) }
+    }
+
+    fn file_name(&self, sha: &str) -> String {
+        format!("{sha}-{}.cwasm", self.hash)
+    }
+
+    /// The component of a package: from the cache, or compiled (and kept). `true`: compiled.
+    fn component(&self, sha: &str, wasm: &[u8]) -> wasmtime::Result<(Component, bool)> {
+        let path = self.dir.join(self.file_name(sha));
+        if self.own(&path) {
+            // SAFETY: the file was written by this server with `precompile_component` for this
+            // engine (the name carries its hash) and nobody else can write it (checked above)
+            match unsafe { Component::deserialize_file(&self.engine, &path) } {
+                Ok(c) => return Ok((c, false)),
+                Err(e) => {
+                    tracing::warn!(file = %path.display(), "precompiled worker not usable, compiling again: {e:#}");
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        let bytes = self.engine.precompile_component(wasm)?;
+        // SAFETY: just made by this engine
+        let comp = unsafe { Component::deserialize(&self.engine, &bytes)? };
+        if let Err(e) = self.store(&path, &bytes) {
+            tracing::warn!(file = %path.display(), "precompiled worker not kept: {e}");
+        }
+        Ok((comp, true))
+    }
+
+    /// The file exists, belongs to this process's user and only it may write it and its directory.
+    fn own(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let uid = unsafe { libc_geteuid() };
+            let ok = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.uid() == uid && m.mode() & 0o022 == 0);
+            ok(&self.dir) && ok(path)
+        }
+        #[cfg(not(unix))]
+        {
+            path.is_file()
+        }
+    }
+
+    fn store(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        std::fs::create_dir_all(&self.dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
+            let tmp = self.dir.join(format!(".tmp-{}", uuid_like()));
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)
+        }
+        #[cfg(not(unix))]
+        {
+            let tmp = self.dir.join(format!(".tmp-{}", uuid_like()));
+            std::fs::File::create(&tmp)?.write_all(bytes)?;
+            std::fs::rename(&tmp, path)
+        }
+    }
+
+    /// Remove every cache file but those named in `keep`.
+    fn prune(&self, keep: &std::collections::BTreeSet<String>) {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !keep.contains(&n) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// The effective user id of this process.
+#[cfg(unix)]
+unsafe fn libc_geteuid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
+/// A name for a temporary file.
+fn uuid_like() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 fn verdict_name(v: Verdict) -> &'static str {

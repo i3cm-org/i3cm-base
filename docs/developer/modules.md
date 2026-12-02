@@ -111,8 +111,8 @@ that re-exports them, e.g. `import { Document } from "@i3cm/dms"`.
 Operations and hooks are a WebAssembly component (`wasm32-wasip2`) built from the module's `ops/`
 directory against the kernel's WIT world `i3cm:module` (`wit/module.wit`): the module exports
 `run(conn, op, params) -> result<string, string>`; the kernel hands it a `connection` with `me`,
-`get`, `query`, `ends`, `order`, `call`, `impersonate`, `rooms`, `content`, `text`, `upload` and
-`put-upload`. One order is one database transaction;
+`get`, `query`, `ends`, `order`, `call`, `impersonate`, `rooms`, `content`, `text`, `upload`,
+`put-upload` and, since 0.7.0, `call-data`, `run-worker` and `aspect-data`. One order is one database transaction;
 writes go in immediately, any error or trap aborts the whole order; every order has a deadline of
 10 s. Everything a handle reads or writes is checked against the rights of its identity.
 
@@ -123,7 +123,10 @@ writes go in immediately, any error or trap aborts the whole order; every order 
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
 | `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen) |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
-| `impersonate(carrier)` | a handle acting as a carrier of this module (`system` or `<ns>:system`), for operations marked for it; a hook's handler is such an operation: a hook may impersonate when the operation its `op` names lists the carrier, also when the hook runs inside another operation |
+| `call-data(op, params)` | a data source (0.7.0): an operation marked `dataSource: true`, same order, same identity, read only; any other operation is refused with `module.not_data_source` before it runs. Use it to read `ns:…Data` operations of other modules: a wrong name can never reach a writing operation |
+| `run-worker(name, task, inputs)` | an installed worker without tools (0.7.0), inside the order. `inputs`: records `{name, object?, upload?, media-type?}`, objects the identity may read (the role `content` reads the content, another declared name a text) or its completed uploads. Answers JSON with `verdict`, `texts`, `files` (`name`, `mediaType`, `size`, `sha256`, `upload`: a completed upload of the identity, assigned in the same order like one from `put-upload`), `metrics`, `note`, `toolVersion`, `log`, `durationMs`. Limits: the rest of the order's deadline, 256 MiB memory, 16 MiB of outputs, one worker at a time per order (`worker.timeout`, `worker.out_of_memory`, `worker.too_large`, `worker.busy`); `worker.needs_tools` for a worker with tools; not on a read-only handle |
+| `aspect-data(aspect, node)` | the data of an aspect's object node as raw values with the rights of the view (0.7.0), as `GET /v1/aspects/{a}/data`; reads what is committed, not what the open order wrote so far |
+| `impersonate(carrier)` | a handle acting as a carrier of this module (`system` or `<ns>:system`), for operations marked for it; a hook's handler is such an operation: a hook may impersonate when the operation its `op` names lists the carrier, also when the hook runs inside another operation. The carrier's `order` may assign an upload of the operation's caller (`"upload": "upl_…"` in a `content` operation) when that handle came in the operation's parameters unchanged; any other upload of another account is `upload.not_found` |
 | `rooms()` | the rooms of this module in the tenant as `{name: id}` |
 | `content(id)` | the bytes of an object's content (read right needed) |
 | `text(id, text-type)` | a text of an object |
@@ -148,8 +151,10 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.6.6`, a compatible extension of the earlier 0.6 versions:
-components built against those keep running; use `0.6.2` or later for `rooms`, `content`, `text`,
+The WIT package is `i3cm:module@0.7.0` (kernel 0.11.1): it adds `call-data`, `run-worker` and
+`aspect-data`. Components built against `i3cm:module@0.6.x` keep running unchanged (the kernel
+offers `wit/compat/module-0.6.6.wit` beside 0.7.0); move a module to 0.7.0 when it uses one of the
+new functions. Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
 for `expectVersions` in `order` and `status` in errors, `0.6.6` for `room-children` (a module

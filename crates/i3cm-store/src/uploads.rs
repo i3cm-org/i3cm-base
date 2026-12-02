@@ -477,20 +477,47 @@ impl Store {
         let fs = self.files()?;
         let r = c
             .query_opt(
-                "UPDATE upload SET state='consumed', consumed_txn=$4, updated_at=now() WHERE id=$1 AND tenant_id=$2 AND account=$3 AND state='complete' AND expires_at > now() RETURNING sha256, size, media_type, filename",
-                &[&id, &ctx.tenant, &ctx.me(), &txn],
+                "UPDATE upload SET state='consumed', consumed_txn=$4, updated_at=now() WHERE id=$1 AND tenant_id=$2 AND account = ANY($3) AND state='complete' AND expires_at > now() RETURNING sha256, size, media_type, filename",
+                &[&id, &ctx.tenant, &ctx.upload_owners(id), &txn],
             )
             .await
             .map_err(db)?;
         let Some(r) = r else {
-            let (state, expired, _) = self.own_upload(c, ctx, id).await?;
-            return Err(Self::upload_row_error(&state, expired));
+            let r = c
+                .query_opt("SELECT state, expires_at <= now() FROM upload WHERE id=$1 AND tenant_id=$2 AND account = ANY($3)", &[&id, &ctx.tenant, &ctx.upload_owners(id)])
+                .await
+                .map_err(db)?
+                .ok_or_else(not_found)?;
+            return Err(Self::upload_row_error(&r.get::<_, String>(0), r.get(1)));
         };
         let (sha, size): (String, i64) = (r.get(0), r.get(1));
         if !fs.has(&sha) && !fs.has_staged(id) {
             return Err(BaseError::internal(format!("upload {id}: its file is missing in the staging area")));
         }
         Ok(Consumed { sha256: sha, size, media_type: r.get(2), filename: r.get(3) })
+    }
+
+    /// Delete a completed upload of this account that was never assigned: its row and its
+    /// file go, and it no longer counts against the open uploads. Open, assigned and expired
+    /// uploads are not deleted (their error says why); another account's is not found.
+    pub async fn delete_upload(&self, ctx: &Ctx, id: &str) -> Result<()> {
+        let fs = self.files()?;
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        Self::lock_account(&*tx, ctx).await?;
+        // an order assigning it holds the row: this waits and then finds it consumed
+        let n = tx
+            .execute("DELETE FROM upload WHERE id=$1 AND tenant_id=$2 AND account=$3 AND state='complete' AND expires_at > now()", &[&id, &ctx.tenant, &ctx.me()])
+            .await
+            .map_err(db)?;
+        if n == 0 {
+            let (state, expired, _) = self.own_upload(&*tx, ctx, id).await?;
+            return Err(Self::upload_row_error(&state, expired));
+        }
+        tx.execute("DELETE FROM upload_part WHERE upload_id=$1", &[&id]).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        fs.remove_staging(id);
+        Ok(())
     }
 
     /// After an order committed: link the files of its assigned uploads into the file store.
