@@ -74,9 +74,23 @@ export function refreshPlan(written, currentId, items = []) {
     || it.id == null
     || (mine(it) && (below || own)));
   // objects made or deleted change the count an entry shows: the entry above it lists that count
-  const counts = below || written.deleted.length > 0 ? picked.map((it) => it.parentKey).filter((k) => k != null) : [];
+  // (and a view's count may change on any write: the entry above a view is matched always)
+  const counts = picked.filter((it) => below || written.deleted.length > 0 || it.id == null).map((it) => it.parentKey).filter((k) => k != null);
   const reload = [...new Set([...picked.map((it) => it.key), ...counts])];
   return { node: any, reload };
+}
+
+/**
+ * Match the children a tree entry shows (`have`, keys in their order) with the entries the server
+ * lists now (`page`, keys in its order): `order` the keys to show, in the server's order (each
+ * once), `add` the keys not shown yet, `remove` the keys gone (except those in `keep`, e.g. the
+ * entry shown or one above it).
+ */
+export function matchEntries(have, page, keep = new Set()) {
+  const seen = new Set(), order = [];
+  for (const k of page) if (!seen.has(k)) { seen.add(k); order.push(k); }
+  const shown = new Set(have);
+  return { order, add: order.filter((k) => !shown.has(k)), remove: have.filter((k) => !seen.has(k) && !keep.has(k)) };
 }
 
 /** Read an operation's answer: { message, messageKey, messageArgs, files, open, written, rest } (rest: the other fields). */

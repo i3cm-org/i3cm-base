@@ -15,7 +15,7 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
-import { answerOf, writtenOf, refreshPlan } from "./lib/action-result.js";
+import { answerOf, writtenOf, refreshPlan, matchEntries } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
@@ -251,32 +251,49 @@ async function refreshItem(item) {
     }
     if (!item.isConnected) return;
     const kids = [...item.children].filter((c) => info.get(c)?.entry);
-    const have = new Map(kids.map((c) => [entryKey(info.get(c).entry), c]));
-    const seen = new Set();
+    const byKey = new Map(kids.map((c) => [entryKey(info.get(c).entry), c]));
+    const fresh = new Map(page.map((e) => [entryKey(e), e]));
+    // an entry gone is removed, unless the node shown is it or lies below it
+    const shown = current?.entry;
+    const holdsShown = (c) => !!shown && [c, ...c.querySelectorAll("fluent-tree-item")].some((x) => info.get(x)?.entry === shown);
+    const m = matchEntries([...byKey.keys()], page.map(entryKey), new Set([...byKey].filter(([, c]) => holdsShown(c)).map(([k]) => k)));
+    for (const k of m.remove) byKey.get(k).remove();
+    item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
     const more = item.querySelector(":scope > .more");
-    for (const e of page) {
-      const k = entryKey(e); if (seen.has(k)) continue; seen.add(k);
-      let c = have.get(k);
+    let prev = null;
+    for (const k of m.order) {
+      const e = fresh.get(k);
+      let c = byKey.get(k);
       if (c) {
         Object.assign(info.get(c).entry, e);
         const text = [...c.childNodes].find((n) => n.nodeType === 3);
-        if (text) text.data = e.displayName;
+        if (text && text.data !== e.displayName) text.data = e.displayName;
         const count = c.querySelector(":scope > .count");
-        if (e.count != null) { if (count) count.textContent = e.count; else c.append(el("span", { slot: "aside", class: "count" }, e.count)); }
+        if (e.count != null) { if (!count) c.append(el("span", { slot: "aside", class: "count" }, e.count)); else if (count.textContent !== String(e.count)) count.textContent = e.count; }
         else count?.remove();
       } else c = Object.assign(treeItem(i.aspect, e, i.entry.name), { slot: "item" });
-      // in the server's order (moving an item keeps it and what is below it)
-      item.insertBefore(c, more);
+      // in the server's order; an item is moved only when it is not in place already
+      const at = prev ? prev.nextElementSibling : item.querySelector(":scope > fluent-tree-item");
+      if (at !== c) item.insertBefore(c, at ?? more);
+      prev = c;
     }
-    // an entry gone is removed, unless the node shown is it or lies below it
-    const holdsShown = (c) => [c, ...c.querySelectorAll("fluent-tree-item")].some((x) => info.get(x)?.entry === current?.entry);
-    for (const [k, c] of have) if (!seen.has(k) && !holdsShown(c)) c.remove();
     i.loadedTo = page.length;
+    // a list that ends now has no "Load more"; one that grew past a page gets one
     if (last.length < PAGE) more?.remove();
-    item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
+    else if (more) more.textContent = `Load more (${i.loadedTo} shown)…`;
+    else item.append(moreItem(item));
     if (!item.querySelector(":scope > fluent-tree-item")) item.append(el("fluent-tree-item", { slot: "item", class: "placeholder empty" }, "(empty)"));
   } catch { /* the tree stays as it was */ }
   finally { i.busy--; if (!i.busy && i.dirty) refreshItem(item); }
+}
+
+/** "Load more" under a tree item: reads the next page from what is loaded at the time of the click. */
+function moreItem(item) {
+  const i = info.get(item);
+  const more = el("fluent-tree-item", { slot: "item", class: "more" }, `Load more (${i.loadedTo} shown)…`);
+  more.addEventListener("click", (ev) => { ev.stopPropagation(); more.textContent = "Loading…"; expand(item, i.loadedTo); });
+  info.set(more, { more: true });
+  return more;
 }
 
 async function expand(item, offset = 0) {
@@ -289,12 +306,7 @@ async function expand(item, offset = 0) {
     item.querySelectorAll(":scope > .placeholder, :scope > .more").forEach((x) => x.remove());
     for (const c of page) item.append(Object.assign(treeItem(i.aspect, c, i.entry.name), { slot: "item" }));
     i.loadedTo = offset + page.length;
-    if (page.length === PAGE) {
-      const more = el("fluent-tree-item", { slot: "item", class: "more" }, `Load more (${offset + PAGE} shown)…`);
-      more.addEventListener("click", (ev) => { ev.stopPropagation(); more.textContent = "Loading…"; expand(item, offset + PAGE); });
-      info.set(more, { more: true });
-      item.append(more);
-    }
+    if (page.length === PAGE) item.append(moreItem(item));
     if (offset === 0 && page.length === 0) {
       item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
       item.append(el("fluent-tree-item", { slot: "item", class: "placeholder empty" }, "(empty)"));

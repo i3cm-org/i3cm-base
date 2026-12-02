@@ -141,3 +141,12 @@ test("the entry of the node the operation ran on is found by its object; counts 
   assert.equal(writtenOf({ _written: { hidden: 2.5 } }), null);
   assert.equal(writtenOf({ _written: { hidden: -1 } }).hidden, 0);
 });
+
+test("tree entries are matched by key: server order, new ones, gone ones unless kept", async () => {
+  const { matchEntries, refreshPlan, writtenOf } = await import("../lib/action-result.js");
+  assert.deepEqual(matchEntries(["a", "b", "c"], ["b", "a", "d", "a"], new Set()), { order: ["b", "a", "d"], add: ["d"], remove: ["c"] });
+  assert.deepEqual(matchEntries(["a", "c"], ["a"], new Set(["c"])), { order: ["a"], add: [], remove: [] }, "the entry shown stays");
+  // a view under an object: its count is listed by the entry above it, also after an update
+  const items = [{ key: "view", id: null, childIds: ["t"], current: false, parentKey: "project" }];
+  assert.deepEqual(refreshPlan(writtenOf({ _written: { updated: ["t"] } }), null, items).reload, ["view", "project"]);
+});
