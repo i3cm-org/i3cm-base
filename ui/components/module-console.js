@@ -144,6 +144,8 @@ export class BaseModuleConsole extends HTMLElement {
         // chain until they are accepted
         const fresh = await this.#recheck(s);
         if (fresh === "active") { done.push({ module: s.name, already: true, differences: [] }); continue; }
+        // a server that ignored dry_run may have activated the step: say so, and go no further
+        if (fresh?.notDry) { done.push({ ...fresh.answer, module: s.name, notDry: true, differences: [] }); throw new Error(this.t("The server did not answer with a dry run; reload the page before activating.")); }
         if (fresh === "changed") { recheck = true; break; }
         let answer;
         try {
@@ -159,7 +161,7 @@ export class BaseModuleConsole extends HTMLElement {
       }
     } catch (e) { this.#error = e; }
     this.#busy = false;
-    this.#result = { done, failed: this.#error ? p.steps[done.length]?.name ?? null : null };
+    this.#result = { done, failed: this.#error && !done.at(-1)?.notDry ? p.steps[done.length]?.name ?? null : null };
     if (recheck) {
       // the steps not done stay prepared, with the rights the server reports now
       this.#error = new Error(this.t("The server now reports rights that were not shown: check them and accept again."));
@@ -169,8 +171,9 @@ export class BaseModuleConsole extends HTMLElement {
     for (const a of done) { const m = this.#modules?.find((x) => x.name === a.module); if (m) m.active = true; }
     if (done.length) this.dispatchEvent(new CustomEvent("activated", { detail: done, bubbles: true }));
     await this.load();
-    // the focus goes to the result, not to the start of the page
-    this.querySelector?.(".mc-result h3, .mc-result .mc-failed")?.focus?.();
+    // the focus goes to the result, or to the rights to accept again
+    if (recheck) this.querySelector?.(".mc-prepare h3")?.focus?.();
+    else this.querySelector?.(".mc-result h3, .mc-result .mc-failed")?.focus?.();
     return this.#result;
   }
 
@@ -186,7 +189,7 @@ export class BaseModuleConsole extends HTMLElement {
       if (e instanceof ApiError && e.error_id === "module.active") return "active";
       throw e;
     }
-    if (answer?.dry_run !== true) throw new Error(this.t("The server did not answer with a dry run; reload the page before activating."));
+    if (answer?.dry_run !== true) return { notDry: true, answer: answer && typeof answer === "object" ? answer : {} };
     const now = mergeRights(s.catalogRights, answer.rights ?? []);
     const added = moreRed(redCount(s.rights), redCount(now));
     s.server = answer; s.check = "server"; s.rights = now;
@@ -272,7 +275,7 @@ export class BaseModuleConsole extends HTMLElement {
     const blocked = p.order.missing.length || p.order.cycle || p.steps.some((s) => !s.plan || s.check === "failed");
     const checking = p.steps.some((s) => s.check === "pending");
     return el("section", { class: "panel mc-prepare", "data-module": p.name },
-      el("h3", {}, fill(t("Activate {name}"), { name: p.name })),
+      el("h3", { tabindex: "-1" }, fill(t("Activate {name}"), { name: p.name })),
       p.order.missing.length ? el("p", { class: "error" }, fill(t("Required modules are not installed: {list}"), { list: p.order.missing.join(", ") })) : null,
       p.order.cycle ? el("p", { class: "error" }, fill(t("The modules require each other: {list}"), { list: p.order.cycle.join(" → ") })) : null,
       p.steps.some((s) => s.plan?.developmentOnly) ? el("p", { class: "error-hint" }, fill(t("Only a development tenant can activate: {list}"), { list: p.steps.filter((s) => s.plan?.developmentOnly).map((s) => s.name).join(", ") })) : null,
@@ -321,8 +324,9 @@ export class BaseModuleConsole extends HTMLElement {
     const t = this.t, res = this.#result;
     return el("section", { class: "panel mc-result", role: "status" },
       ...res.done.map((a) => el("div", { "data-activated": a.module },
-        el("h3", { tabindex: "-1" }, fill(t(a.already ? "{name} was active already" : "{name} is active"), { name: a.module })),
+        el("h3", { tabindex: "-1" }, fill(t(a.already ? "{name} was active already" : a.notDry ? "{name} may be active" : "{name} is active"), { name: a.module })),
         a.unreadable ? el("p", { class: "error-hint" }, t("The server activated the module, but its answer could not be read.")) : null,
+        a.notDry ? el("p", { class: "error" }, t("The server answered a dry run as an activation: the module may be active now.")) : null,
         el("p", {}, [a.txn != null ? `${t("Transaction")} ${a.txn}` : null, a.rooms?.length ? `${t("Rooms")}: ${a.rooms.join(", ")}` : null,
           a.carriers?.length ? `${t("Carriers")}: ${a.carriers.join(", ")}` : null, a.imprinted ? fill(t("{n} objects received imprinted types"), { n: a.imprinted }) : null].filter(Boolean).join(" · ")),
         a.differences.length ? el("div", { class: "error mc-diff", role: "alert" }, t("The server granted other rights than the preview showed:"),

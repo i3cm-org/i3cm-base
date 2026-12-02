@@ -318,3 +318,35 @@ test("a step that became active meanwhile counts as done; cancel does nothing wh
   const r = await running;
   assert.deepEqual(r.done.map((a) => [a.module, !!a.already]), [["crm", true], ["sales", false]]);
 });
+
+test("a recheck answered as an activation is reported as possibly active and stops; a refused recheck stops the chain", async () => {
+  const c = consoleWith({ "POST /v1/modules/sales/activate?dry_run=true": activation("sales"), "POST /v1/modules/crm/activate": activation("crm") });
+  document.connect(c);
+  await settle();
+  await c.prepare("sales").checked;
+  c.accept();
+  const r = await c.activate();
+  assert.deepEqual(r.done.map((a) => [a.module, !!a.notDry]), [["crm", false], ["sales", true]]);
+  assert.equal(r.failed, null, "not reported as not activated");
+  assert.ok(!c.api.calls.some((x) => x.path === "/v1/modules/sales/activate"));
+  const d = consoleWith({ "POST /v1/modules/sales/activate?dry_run=true": { status: 422, body: { error_id: "type.structural_subtype", description: "refused" } }, "POST /v1/modules/crm/activate": activation("crm") });
+  document.connect(d);
+  await settle();
+  await d.prepare("sales").checked;
+  d.accept();
+  const q = await d.activate();
+  assert.deepEqual(q, { done: q.done, failed: "sales" });
+  assert.deepEqual(q.done.map((a) => a.module), ["crm"]);
+});
+
+test("a red row the server judges without a catalog reason says so; a loadError given as text is shown", async () => {
+  const preview = rightsPreview(catalog, "crm");
+  const green = preview.find((r) => r.color === "green" && !r.extra);
+  const m = mergeRights([green], [{ profile: green.profile, art: green.art, types: green.types, room: green.room, color: "red" }]);
+  assert.deepEqual(m[0].reasons, ["server"]);
+  const c = consoleWith({ "GET /v1/modules": { body: [{ name: "base", active: true, requires: [] }, { name: "crm", active: false, requires: ["base"], loaded: false, loadError: "package missing" }] } });
+  document.connect(c);
+  await settle();
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  assert.ok(text(c).includes("package missing"));
+});
