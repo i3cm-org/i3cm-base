@@ -7,7 +7,9 @@ const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""
 const uuid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 const json = { "Content-Type": "application/json" };
 const PICK_PAGE = 50;
-const ENDS_PAGE = 200, ENDS_MAX = 2000;
+const ENDS_PAGE = 200, ENDS_MAX = 2000;   // ENDS_MAX a multiple of ENDS_PAGE: pages end at it
+/** Marks the reference fields a read of the links cut (a hidden key of its result). */
+const CUT = Symbol("cut");
 const fieldId = (key) => `of-${key}`.replace(/[^\w-]/g, "_");
 
 /**
@@ -145,23 +147,23 @@ export class BaseObjectForm extends HTMLElement {
   /** The targets of every reference field, paged; `{ key: [{id, link}] }`, or null when outdated. */
   async #readLinks(id, gen) {
     const out = {};
-    this.#truncated = new Set();
+    // which fields were cut: taken over together with the links (setLinks), not before
+    const cut = new Set();
+    Object.defineProperty(out, CUT, { value: cut });
     for (const f of this.#fields.filter((x) => x.kind === "ref")) {
       const list = [];
-      for (let offset = 0; offset < ENDS_MAX; offset += ENDS_PAGE) {
-        const page = await (await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=${ENDS_PAGE}&offset=${offset}`)).json();
+      // the server pages by links (unreadable ones counted, then left out): a short or empty page
+      // is not the end, only a missing I3cm-Next is; at ENDS_MAX links the form stops reading
+      for (let offset = 0; ;) {
+        const r = await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=${ENDS_PAGE}&offset=${offset}`);
+        const page = await r.json();
         if (gen !== this.#gen) return null;
         list.push(...page);
-        // the server leaves out what the caller may not read after paging: only an empty page ends the list
-        if (page.length === 0) break;
-        if (offset + ENDS_PAGE >= ENDS_MAX) {
-          // read as much as the form keeps: only a target beyond it means the list is cut
-          // a failed probe only decides the hint: then the list counts as cut (the safe side);
-          // a whole page, because the server leaves out unreadable targets after paging
-          const beyond = await this.api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(f.name)}?limit=${ENDS_PAGE}&offset=${ENDS_MAX}`).then((r) => r.json()).catch(() => [null]);
-          if (gen !== this.#gen) return null;
-          if (beyond.length) this.#truncated.add(f.key);
-        }
+        const h = r.headers?.get?.("I3cm-Next");
+        const next = /^\d+$/.test(h ?? "") ? Number(h) : NaN;
+        if (!Number.isSafeInteger(next) || next <= offset) break;
+        if (next >= ENDS_MAX) { cut.add(f.key); break; }
+        offset = next;
       }
       for (const s of list) this.#names.set(s.id, s.displayName || s.id);
       out[f.key] = list.map((s) => ({ id: s.id, link: s.link }));
@@ -170,6 +172,7 @@ export class BaseObjectForm extends HTMLElement {
   }
   #setLinks(links) {
     this.#links = links;
+    this.#truncated = links[CUT] ?? new Set();
     for (const [k, list] of Object.entries(links)) this.#refs[k] = list.map((x) => x.id);
   }
 
@@ -316,7 +319,7 @@ export class BaseObjectForm extends HTMLElement {
         // where my text stays, my format stays with it
         if (f.widget === "textarea" && !same(m.values[f.key], this.#original[f.key]) && myFormats[f.key]) this.#format[f.key] = myFormats[f.key];
       }
-      this.#links = links;
+      this.#links = links; this.#truncated = links[CUT] ?? new Set();
       const refConflicts = [];
       for (const f of this.#fields.filter((x) => x.kind === "ref")) {
         const r = mergeRefs(baseLinks[f.key] ?? [], links[f.key]?.map((x) => x.id) ?? [], mineRefs[f.key] ?? [], f.max);
