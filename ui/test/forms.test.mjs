@@ -386,3 +386,27 @@ test("after a check the focus returns to the control that sent it, unless it mov
     assert.equal(document.activeElement, elsewhere);
   } finally { HTMLElement.prototype.focus = prior; delete document.activeElement; delete document.body; if (hadCss === false) delete globalThis.CSS; }
 });
+
+test("a header that does not lead on ends the list; the cut hint is per field", async () => {
+  const page = (o, n) => Array.from({ length: n }, (_, i) => ({ id: `t${o + i}`, link: `l${o + i}`, displayName: `T${o + i}` }));
+  const routes = { "GET /v1/objects/o": { body: obj(7) }, "GET /v1/types/tasks%3ATask": { body: taskDef }, "GET /v1/objects/o/locks": { body: { locks: [] } },
+    "GET /v1/objects/o/ends/parent?limit=200&offset=0": { body: page(0, 200), headers: { "I3cm-Next": "200" } },
+    // a garbage value and a value that does not lead on both end the list
+    "GET /v1/objects/o/ends/parent?limit=200&offset=200": { body: page(200, 10), headers: { "I3cm-Next": "200" } },
+    "GET /v1/objects/o/ends/editor?limit=200&offset=0": { body: page(0, 5), headers: { "I3cm-Next": "12abc" } } };
+  const f = document.createElement("base-object-form");
+  f.api = fakeApi(routes);
+  document.connect(f);
+  await f.edit("o");
+  const calls = (end) => f.api.calls.filter((c) => c.path.startsWith(`/v1/objects/o/ends/${end}`)).length;
+  assert.equal(calls("parent"), 2, "a next offset not beyond the current one ends the list");
+  assert.equal(calls("editor"), 1, "a value that is not a number ends the list");
+  const text = (e) => (e?.children ?? []).map((c) => (typeof c === "string" ? c : c?.children?.length ? text(c) : c?.textContent ?? "")).join("");
+  assert.ok(!text(f).includes("Only the first"));
+  // only the field with more links than the form reads says so
+  for (let o = 0; o < 2000; o += 200) routes[`GET /v1/objects/o/ends/editor?limit=200&offset=${o}`] = { body: page(o, 200), headers: { "I3cm-Next": String(o + 200) } };
+  routes["GET /v1/objects/o/ends/parent?limit=200&offset=200"] = { body: page(200, 10) };
+  f.api = fakeApi(routes);
+  await f.edit("o");
+  assert.equal((text(f).match(/Only the first/g) ?? []).length, 1);
+});
