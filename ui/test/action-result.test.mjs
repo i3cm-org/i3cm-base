@@ -82,3 +82,71 @@ test("the body of an answer: JSON, else text; empty is an empty answer, unreadab
   assert.equal(answerOf(null), null, "a body that could not be read shows nothing");
   assert.ok(readResult(answerOf("")), "an empty answer is shown");
 });
+
+test("_written: read from the answer, not shown under the details", async () => {
+  const { readResult, writtenOf } = await import("../lib/action-result.js");
+  const a = { message: "ok", _written: { created: [], updated: ["o1"], deleted: [], linked: [], unlinked: [], txn: 7, hidden: 0 } };
+  const r = readResult(a);
+  assert.equal(r.rest, null, "_written is no detail");
+  assert.deepEqual(r.written.updated, ["o1"]);
+  assert.equal(writtenOf({ x: 1 }), null);
+  assert.equal(writtenOf({ _written: [1] }), null);
+  assert.deepEqual(writtenOf({ _written: { updated: ["A"], hidden: 2, truncated: true } }), { created: [], updated: ["a"], deleted: [], linked: [], unlinked: [], hidden: 2, truncated: true });
+  assert.equal(writtenOf({ _written: { updated: ["a", 3] } }), null, "an id that is not a string: nothing is known");
+});
+
+test("what is shown again after an operation", async () => {
+  const { refreshPlan, writtenOf, readResult } = await import("../lib/action-result.js");
+  const w = (x) => writtenOf({ _written: x });
+  const items = [
+    { key: "root", id: null, childIds: ["p1", "p2"], current: false },
+    { key: "p1", id: "p1", childIds: ["c1", "c2"], current: true },
+    { key: "other", id: "x", childIds: ["Y"], current: false },
+    { key: "done", id: null, childIds: [], current: false },
+  ];
+  // no _written: the node, as before
+  assert.deepEqual(refreshPlan(null, "p1", items), { node: true, reload: [] });
+  // nothing written: nothing
+  assert.deepEqual(refreshPlan(w({}), "p1", items), { node: false, reload: [] });
+  // the object shown changed: the node, the entries that list it, views and roots, its own entry
+  assert.deepEqual(refreshPlan(w({ updated: ["p1"] }), "p1", items), { node: true, reload: ["root", "p1", "done"] });
+  // an object elsewhere: the node too (it may show it), the entry that lists it (ids without case), views
+  assert.deepEqual(refreshPlan(w({ updated: ["y"] }), "p1", items), { node: true, reload: ["root", "other", "done"] });
+  // a link as the server answers it: both ends updated, the link id in linked
+  assert.deepEqual(refreshPlan(w({ updated: ["c1", "z"], linked: ["l1"] }), "p1", items), { node: true, reload: ["root", "p1", "done"] });
+  for (const x of [{ created: ["n"] }, { hidden: 1 }, { truncated: true }])
+    assert.deepEqual(refreshPlan(w(x), "p1", items), { node: true, reload: ["root", "p1", "done"] }, JSON.stringify(x));
+  // a node without object, and no entry marked as shown
+  assert.deepEqual(refreshPlan(w({ deleted: ["c2"] }), null, items.map((it) => ({ ...it, current: false }))), { node: true, reload: ["root", "p1", "done"] });
+  // a key of the wrong type: nothing is known
+  assert.equal(w({ updated: "o1" }), null);
+  assert.equal(w({ hidden: "2" }), null);
+  // the other fields stay details
+  const r = readResult({ _written: null, n: 1 });
+  assert.equal(r.written, null);
+  assert.deepEqual(r.rest, { n: 1 });
+});
+
+test("the entry of the node the operation ran on is found by its object; counts one level up", async () => {
+  const { refreshPlan, writtenOf } = await import("../lib/action-result.js");
+  const w = (x) => writtenOf({ _written: x });
+  const items = [
+    { key: "c", id: "C", childIds: ["k1"], current: false, parentKey: "p" },
+    { key: "p", id: "P", childIds: ["c"], current: false, parentKey: null },
+  ];
+  // opened from elsewhere (no entry marked): its entry is found by the object, its parent for the count
+  assert.deepEqual(refreshPlan(w({ created: ["n"] }), "c", items), { node: true, reload: ["c", "p"] });
+  // an update changes no count
+  assert.deepEqual(refreshPlan(w({ updated: ["k1"] }), null, items), { node: true, reload: ["c"] });
+  assert.equal(writtenOf({ _written: { hidden: 2.5 } }), null);
+  assert.equal(writtenOf({ _written: { hidden: -1 } }).hidden, 0);
+});
+
+test("tree entries are matched by key: server order, new ones, gone ones unless kept", async () => {
+  const { matchEntries, refreshPlan, writtenOf } = await import("../lib/action-result.js");
+  assert.deepEqual(matchEntries(["a", "b", "c"], ["b", "a", "d", "a"], new Set()), { order: ["b", "a", "d"], add: ["d"], remove: ["c"] });
+  assert.deepEqual(matchEntries(["a", "c"], ["a"], new Set(["c"])), { order: ["a"], add: [], remove: [] }, "the entry shown stays");
+  // a view under an object: its count is listed by the entry above it, also after an update
+  const items = [{ key: "view", id: null, childIds: ["t"], current: false, parentKey: "project" }];
+  assert.deepEqual(refreshPlan(writtenOf({ _written: { updated: ["t"] } }), null, items).reload, ["view", "project"]);
+});

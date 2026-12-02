@@ -29,9 +29,74 @@ export function answerOf(text) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
-/** Read an operation's answer: { message, messageKey, messageArgs, files, open, rest } (rest: the other fields). */
+/**
+ * What an order or operation wrote, from `_written` of its answer (the server fills it, as far as
+ * the caller may read): `{created, updated, deleted, linked, unlinked, hidden, truncated}`, ids as
+ * lower-case strings; null when the answer carries none or one not shaped as expected (then
+ * nothing is known about what changed).
+ */
+export function writtenOf(answer) {
+  const w = answer && typeof answer === "object" && !Array.isArray(answer) ? answer._written : null;
+  if (!w || typeof w !== "object" || Array.isArray(w)) return null;
+  const lists = ["created", "updated", "deleted", "linked", "unlinked"];
+  if (lists.some((k) => w[k] != null && (!Array.isArray(w[k]) || w[k].some((v) => typeof v !== "string")))) return null;
+  if (w.hidden != null && !Number.isSafeInteger(w.hidden)) return null;
+  const out = Object.fromEntries(lists.map((k) => [k, (w[k] ?? []).map((v) => v.toLowerCase())]));
+  return { ...out, hidden: w.hidden > 0 ? w.hidden : 0, truncated: w.truncated === true };
+}
+
+/**
+ * What to show again after an operation, from what it wrote:
+ *   written   writtenOf(answer), or null when the server named nothing (then: the node, as before)
+ *   currentId the object shown (null for a node without object)
+ *   items     the tree items whose children are loaded: [{key, id, childIds, current, parentKey}]
+ *             (current: the entry of the node the operation ran on)
+ * Returns `{node, reload}`: whether the node shown is read again, and the keys of the tree items
+ * whose children are matched again.
+ *
+ * The node shown is read again whenever something was written: what it shows (its children, tabs,
+ * grids, referenced values) is not known here. An answer that wrote nothing shows nothing again.
+ * In the tree, after any write: the entries that list an updated or deleted object, the entries
+ * without an object (views and aspect roots, whose members may have changed), and the entry of
+ * the node the operation ran on when its object or something not named by id changed; and the
+ * entries above those, whose counts may have changed (always above an entry without an object;
+ * above the others after a delete or a change not named by id).
+ */
+export function refreshPlan(written, currentId, items = []) {
+  if (!written) return { node: true, reload: [] };
+  const low = (v) => (v == null ? null : String(v).toLowerCase());
+  const cur = low(currentId);
+  const changed = new Set([...written.updated, ...written.deleted]);
+  const below = written.created.length > 0 || written.linked.length > 0 || written.unlinked.length > 0 || written.hidden > 0 || written.truncated;
+  const any = below || changed.size > 0;
+  const own = cur != null && (changed.has(cur) || written.created.includes(cur));
+  const mine = (it) => it.current || (cur != null && low(it.id) === cur);
+  const picked = !any ? [] : items.filter((it) => (it.childIds ?? []).some((id) => changed.has(low(id)))
+    || it.id == null
+    || (mine(it) && (below || own)));
+  // objects made or deleted change the count an entry shows: the entry above it lists that count
+  // (and a view's count may change on any write: the entry above a view is matched always)
+  const counts = picked.filter((it) => below || written.deleted.length > 0 || it.id == null).map((it) => it.parentKey).filter((k) => k != null);
+  const reload = [...new Set([...picked.map((it) => it.key), ...counts])];
+  return { node: any, reload };
+}
+
+/**
+ * Match the children a tree entry shows (`have`, keys in their order) with the entries the server
+ * lists now (`page`, keys in its order): `order` the keys to show, in the server's order (each
+ * once), `add` the keys not shown yet, `remove` the keys gone (except those in `keep`, e.g. the
+ * entry shown or one above it).
+ */
+export function matchEntries(have, page, keep = new Set()) {
+  const seen = new Set(), order = [];
+  for (const k of page) if (!seen.has(k)) { seen.add(k); order.push(k); }
+  const shown = new Set(have);
+  return { order, add: order.filter((k) => !shown.has(k)), remove: have.filter((k) => !seen.has(k) && !keep.has(k)) };
+}
+
+/** Read an operation's answer: { message, messageKey, messageArgs, files, open, written, rest } (rest: the other fields). */
 export function readResult(answer) {
-  const out = { message: null, messageKey: null, messageArgs: {}, files: [], open: null, rest: null, raw: answer };
+  const out = { message: null, messageKey: null, messageArgs: {}, files: [], open: null, written: null, rest: null, raw: answer };
   if (answer == null) return out;
   if (typeof answer !== "object" || Array.isArray(answer)) { out.rest = answer; return out; }
   const rest = { ...answer };
@@ -48,6 +113,8 @@ export function readResult(answer) {
     if (dropped.length) rest.files = dropped; else delete rest.files;
   }
   if (typeof answer.open === "string" && UUID.test(answer.open)) { out.open = answer.open; delete rest.open; }
+  // what the server says was written is not a detail of the answer
+  if ("_written" in answer) { out.written = writtenOf(answer); delete rest._written; }
   out.rest = Object.keys(rest).length ? rest : null;
   return out;
 }
