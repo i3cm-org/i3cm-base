@@ -207,6 +207,15 @@ test("reads tabs of group nodes, one record per grouping level", () => {
     "modules/m/aspects.ts": `import { aspect } from "../../lib";\nexport const v = aspect("v", { entry: { type: "m:A", groupBy: ["x"], groupTabs: [{}, {}] }, nodes: {} });\n`,
   });
   assert.throws(() => buildCatalog(bad), (e) => e.id === "aspect.bad_group_tabs");
+  // a level that is not a record, and an empty tab name
+  for (const tabs of [`["all"]`, `[{ "": {} }]`, `[{ all: "y" }]`]) {
+    const wrong = tmpTypes({
+      "modules/m/module.ts": mod("m"),
+      "modules/m/types.ts": `import { ns } from "../../lib";\n@ns("m") export class A {\n  x!: string;\n}\n`,
+      "modules/m/aspects.ts": `import { aspect } from "../../lib";\nexport const v = aspect("v", { entry: { type: "m:A", groupBy: ["x"], groupTabs: ${tabs} as any }, nodes: {} });\n`,
+    });
+    assert.throws(() => buildCatalog(wrong), (e) => e.id === "aspect.bad_group_tabs", tabs);
+  }
 });
 
 test("check mode collects all issues with positions instead of stopping at the first", () => {
@@ -316,6 +325,15 @@ test("hooks on filters, contents and texts are accepted, malformed hooks refused
   assert.throws(() => buildCatalog(base(`[{ type: "m:A", on: "update", textType: "m:sum", op: "h" }]`)), (e) => e.id === "typecat.bad_hook");
 });
 
+test("lifecycle hooks need a semantic version of the module", () => {
+  const base = (version) => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[]${version} };\nexport const rooms: string[] = [];\nexport const profiles = [{ name: "w", rights: [] }];\nexport const carriers = [{ name: "system", profiles: ["w"] }];\nexport const operations = [{ name: "h" }];\nexport const hooks = [{ on: "upgrade", op: "h" }];\n`,
+    "modules/m/t.ts": `import { ns } from "../../lib";\n@ns("m") export class A { s?: string; }\n`,
+  });
+  assert.equal(buildCatalog(base(`, version: "1.2.0-rc.1"`)).modules.find((m) => m.name === "m").version, "1.2.0-rc.1");
+  assert.throws(() => buildCatalog(base("")), (e) => e.id === "typecat.lifecycle_version", "no version");
+});
+
 test("hooks on links (with end) and in phase commit; @uniqueIn(\"room\")", () => {
   const base = (hooks, attr = "@uniqueIn(\"room\") s?: string;") => tmpTypes({
     "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = [{ name: "h" }];\nexport const hooks = ${hooks};\n`,
@@ -423,4 +441,31 @@ test("pack puts the translated browser code under ui/<name>/ with SHA256SUMS, ne
   }
   for (const n of ["ui/test.html", "ui/test/test.js", "ui/test/hello.js", "i18n/de.ftl", "SHA256SUMS"]) assert.ok(names.includes(n), n);
   assert.ok(!names.some((n) => n.startsWith("ui/") && n.endsWith(".ts")), "no TypeScript under ui/");
+});
+
+test("refuses detours to a guardian profile: includes, carriers, a second module base", () => {
+  const mk = (moduleTs) => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-guard2-"));
+    fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "i3cm/module.ts"), moduleTs);
+    fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("boss") export class A { x!: string; }\n`);
+    return repo;
+  };
+  const head = `export const module = { name: "boss", requires: ["base"] };\nexport const rooms: string[] = [];\n`;
+  const inc = mk(head + `export const profiles = [{ name: "a", includes: ["boss:b"], rights: [] }, { name: "b", includes: ["base:admin"], rights: [] }];\n`);
+  assert.throws(() => buildCatalog(typesDir, { modules: [inc] }), (e) => e.id === "profile.guardian_not_allowed" && e.params.module === "boss");
+  const carrier = mk(head + `export const profiles = [];\nexport const carriers = [{ name: "agent", profiles: ["base:admin"] }];\n`);
+  assert.throws(() => buildCatalog(typesDir, { modules: [carrier] }), (e) => e.id === "profile.guardian_not_allowed" && e.params.carrier === "boss:agent");
+  const plain = mk(head + `export const profiles = [{ name: "r", includes: [], rights: [] }];\n`);
+  assert.ok(buildCatalog(typesDir, { modules: [plain] }).modules.some((m) => m.name === "boss"));
+});
+
+test("refuses a guardian profile outside the module base, also with mandatory: true", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-guard-"));
+  fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "i3cm/module.ts"), `export const module = { name: "boss", requires: ["base"], mandatory: true };\nexport const rooms: string[] = [];\nexport const profiles = [{ name: "all", guardian: true, rights: [] }];\n`);
+  fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("boss") export class A { x!: string; }\n`);
+  assert.throws(() => buildCatalog(typesDir, { modules: [repo] }), (e) => e.id === "profile.guardian_not_allowed" && e.params.module === "boss");
+  // base keeps its guardian
+  assert.ok(buildCatalog(typesDir).modules.find((m) => m.name === "base").profiles.some((p) => p.guardian));
 });

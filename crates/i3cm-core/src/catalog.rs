@@ -47,6 +47,9 @@ pub struct Module {
     /// Entry file of the module's browser code (`<name>.js` under `ui/<name>/`), if it has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<String>,
+    /// The module's own version (`module.version` in its declaration), if it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// An operation exported by a module's WebAssembly component.
@@ -56,6 +59,10 @@ pub struct OperationDef {
     /// Carriers of the same module the operation may impersonate.
     #[serde(default)]
     pub impersonates: Vec<String>,
+    /// A data source: it only reads, whoever calls it (REST, another module, a schedule); every
+    /// write it or what it calls tries is refused with `module.read_only`.
+    #[serde(rename = "dataSource", default, skip_serializing_if = "std::ops::Not::not")]
+    pub data_source: bool,
 }
 
 /// A named filter: a condition in the filter language on objects of a type (and its subtypes).
@@ -407,10 +414,94 @@ pub struct Model {
     /// Rights-relevant references: those a rights path of some profile runs over. Linking them
     /// needs no more than any other reference; writing data never grants rights.
     rights_relevant: HashSet<String>,
+    /// Modules found installed but not loaded, with the reason (set by whoever loads the module
+    /// parts; nothing is switched off silently).
+    pub not_loaded: Vec<NotLoaded>,
+    /// Modules loaded although their package is not trusted (development instances only).
+    pub untrusted: Vec<String>,
+    /// Modules loaded from the image's bundle (byte for byte), not from an installed package.
+    pub bundled: Vec<String>,
+    /// The checked code of the modules loaded from a trusted package or from the image's bundle:
+    /// what the code and browser files must be when they are read for use (a file changed after
+    /// the check is refused). Modules without an entry were loaded unchecked.
+    pub code: BTreeMap<String, ModuleCode>,
+    /// The module parts were checked for production (no unsigned packages): browser files are
+    /// then served only for modules in [`Model::code`], never unchecked ones.
+    pub checking: bool,
+}
+
+/// The checksums (SHA-256, hex) a module's files had when its package or bundle was checked.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModuleCode {
+    /// `<module>.wasm`, if the module brings code.
+    pub wasm: Option<String>,
+    /// Browser files, by their path below the UI directory (`<module>.html`, `<module>/…`).
+    pub ui: BTreeMap<String, String>,
+}
+
+/// A module that was not loaded, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NotLoaded {
+    pub name: String,
+    pub error_id: String,
+    pub hint: String,
+    /// Its kept package or signature is missing: fetched from the registry after the start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fetch: bool,
+}
+
+/// The first way a module other than `base` in `catalog` reaches a guardian profile: a profile
+/// of its own that is a guardian, a profile that includes one (directly or through other
+/// includes), or a carrier holding one. Guardian profiles come only from `base`. Returns the
+/// module and a description. See [`guardian_reached_with`] for a part checked against others.
+pub fn guardian_outside_base(catalog: &Catalog) -> Option<(String, String)> {
+    guardian_reached_with(catalog, &[])
+}
+
+/// Like [`guardian_outside_base`] for the modules of `part`, the profiles it includes or its
+/// carriers hold looked up in `part` and in `others` (the base catalog and the other parts).
+pub fn guardian_reached_with(part: &Catalog, others: &[&Catalog]) -> Option<(String, String)> {
+    let mut profiles: HashMap<&str, &ProfileDef> = HashMap::new();
+    for c in others.iter().copied().chain(std::iter::once(part)) {
+        for m in &c.modules {
+            for p in &m.profiles {
+                profiles.insert(p.name.as_str(), p);
+            }
+        }
+    }
+    fn reaches(name: &str, profiles: &HashMap<&str, &ProfileDef>, seen: &mut HashSet<String>) -> bool {
+        if !seen.insert(name.to_string()) {
+            return false;
+        }
+        match profiles.get(name) {
+            Some(p) => p.guardian || p.includes.iter().any(|i| reaches(i, profiles, seen)),
+            // an unknown profile is refused by the catalog check itself
+            None => false,
+        }
+    }
+    for m in part.modules.iter().filter(|m| m.name != "base") {
+        for p in &m.profiles {
+            if p.guardian {
+                return Some((m.name.clone(), format!("the profile {} is a guardian", p.name)));
+            }
+            if let Some(i) = p.includes.iter().find(|i| reaches(i, &profiles, &mut HashSet::new())) {
+                return Some((m.name.clone(), format!("the profile {} includes {i}, a guardian profile or one including it", p.name)));
+            }
+        }
+        for c in &m.carriers {
+            if let Some(p) = c.profiles.iter().find(|p| reaches(p, &profiles, &mut HashSet::new())) {
+                return Some((m.name.clone(), format!("the carrier {} holds {p}, a guardian profile or one including it", c.name)));
+            }
+        }
+    }
+    None
 }
 
 impl Model {
     pub fn new(catalog: Catalog) -> Result<Model> {
+        if let Some((module, how)) = guardian_outside_base(&catalog) {
+            return Err(BaseError::invalid("profile.guardian_not_allowed", "only the module base brings guardian profiles").with("module", module).with("profile", how));
+        }
         let mut types = HashMap::new();
         for (i, t) in catalog.types.iter().enumerate() {
             if types.insert(t.name.clone(), i).is_some() {
@@ -429,7 +520,7 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new() };
+        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false };
         crate::checker::check(&m)?;
         let mut relevant: HashSet<String> = HashSet::new();
         for p in m.profiles() {
@@ -438,7 +529,8 @@ impl Model {
                 for t in &r.types {
                     // the checker accepted every condition; an error here must not be swallowed
                     let rc = crate::paths::rights_cond_in(&m, t, w, Model::module_of(&p.name), &std::collections::BTreeSet::new()).map_err(|e| e.with("profile", p.name.clone()))?;
-                    relevant.extend(rc.steps().iter().map(|st| st.reference.clone()));
+                    // `_room` is the room assignment, not a reference
+                    relevant.extend(rc.steps().iter().filter(|st| !st.is_room()).map(|st| st.reference.clone()));
                 }
             }
         }

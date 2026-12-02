@@ -24,6 +24,8 @@ struct State {
     touched: BTreeSet<Uuid>,
     detached: BTreeSet<Uuid>,
     links: Vec<Uuid>,
+    /// Links ended in this order (their ids).
+    unlinked: Vec<Uuid>,
     /// Whether the tenant had an administrator before the first operation that could remove one
     /// (set lazily; `None` while no such operation ran).
     admin_before: Option<bool>,
@@ -66,6 +68,9 @@ pub struct Session {
     seq: i32,
     /// Largest base64 content in this order (orders of clients; `None` for module code).
     inline_limit: Option<usize>,
+    /// The order runs lifecycle hooks (activation, module sync): it may record module versions
+    /// itself, so what it sees of them is not yet committed.
+    lifecycle: bool,
 }
 
 /// Seconds an order waits for an object (or the tenant row) another order holds before it gives up
@@ -132,7 +137,7 @@ impl Store {
         client.batch_execute("BEGIN").await.map_err(db)?;
         client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
-        let mut s = Session { client: Some(client), txn: 0, state: State::default(), seq: 0, inline_limit };
+        let mut s = Session { client: Some(client), txn: 0, state: State::default(), seq: 0, inline_limit, lifecycle: false };
         let c = s.client();
         let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
         c.execute(
@@ -151,8 +156,23 @@ impl Session {
         self.client.as_ref().expect("session is open")
     }
 
+    /// Objects created or changed so far in this session.
+    pub fn written(&self) -> BTreeSet<Uuid> {
+        self.state.touched.iter().chain(self.state.new_objects.iter()).copied().collect()
+    }
+
     /// Hold the tenant's row for the rest of the transaction (module sync, tenant setup: writers of
     /// tenant-wide state that is not versioned per object).
+    /// The order runs lifecycle hooks (see the field).
+    pub fn mark_lifecycle(&mut self) {
+        self.lifecycle = true;
+    }
+
+    /// Whether the order runs lifecycle hooks.
+    pub fn is_lifecycle(&self) -> bool {
+        self.lifecycle
+    }
+
     /// The order wrote rows outside its operations: it gets a sequence number at commit.
     pub fn mark_wrote(&mut self) {
         self.state.marked = true;
@@ -199,6 +219,20 @@ impl Session {
             .with("objects", serde_json::Value::Array(objects)))
     }
 
+    /// How many conditional rights this order has recorded so far (see `check_deferred_since`).
+    pub fn deferred_mark(&self) -> usize {
+        self.state.deferred.len()
+    }
+
+    /// Check the conditional rights recorded since `from` against `ctx`, the identity that used
+    /// them (a lifecycle hook runs as a carrier inside an order of someone else), and take them
+    /// out of the end-of-order check, which runs with the order's own identity.
+    pub async fn check_deferred_since(&mut self, store: &Store, ctx: &Ctx, from: usize) -> Result<()> {
+        let tail = self.state.deferred.split_off(from.min(self.state.deferred.len()));
+        let client = self.client.as_ref().expect("session is open");
+        crate::order::check_deferred_list(store, client, ctx, &self.state.new_objects, &tail).await
+    }
+
     pub fn resolve_id(&self, s: &str) -> Option<Uuid> {
         self.state.local.get(s).copied().or_else(|| Uuid::parse_str(s).ok())
     }
@@ -228,6 +262,7 @@ impl Session {
             touched: st.touched,
             detached: st.detached,
             links: st.links,
+            unlinked: st.unlinked,
             inline_limit: self.inline_limit,
             warnings: st.warnings,
             promote: st.promote,
@@ -238,7 +273,7 @@ impl Session {
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, deferred: ex.deferred };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, deferred: ex.deferred };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -331,6 +366,7 @@ impl Session {
                 touched: st.touched,
                 detached: st.detached,
                 links: st.links,
+            unlinked: st.unlinked,
                 inline_limit: self.inline_limit,
                 warnings: vec![],
                 promote: vec![],
@@ -342,11 +378,21 @@ impl Session {
                 Err(e) => Err(e),
             };
             let written: BTreeSet<Uuid> = ex.touched.iter().chain(ex.new_objects.iter()).copied().collect();
-            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), written)
+            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), (written, ex.new_objects.clone(), ex.unlinked.clone()))
+        };
+        let (written, new_objects, unlinked) = written;
+        // what the order wrote, as the caller may see it (also in a dry run)
+        let (res, report) = match res {
+            Ok(()) => match crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked).await {
+                Ok(w) => (Ok(()), Some(w)),
+                // a failed report ends the order like any other error: rolled back, uploads discarded
+                Err(e) => (Err(e), None),
+            },
+            Err(e) => (Err(e), None),
         };
         match res {
             Ok(()) if commit => {
-                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings };
+                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report };
                 if let Err(e) = self.before_commit(&client, ctx, wrote, &result, &freed, &events, answer.as_ref(), &written).await {
                     let _ = client.batch_execute("ROLLBACK").await;
                     discard(store, &promote);
@@ -370,7 +416,7 @@ impl Session {
                 client.batch_execute("ROLLBACK").await.map_err(db)?;
                 discard(store, &promote);
                 drop_staged(store);
-                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings })
+                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report })
             }
             Err(e) => {
                 let _ = client.batch_execute("ROLLBACK").await;

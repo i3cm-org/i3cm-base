@@ -78,6 +78,10 @@ A module may bring its own web components and further code for the browser:
   `update()` call per change.
 * **After a write** a component dispatches `i3cm-changed` (`this.changed()`); the frame shows the
   selected node again.
+* **Opening an object:** `open(id)` from `@i3cm/ui` shows an object in the `_id` view (a calendar
+  entry, a row of a page). Its address `#a=_id&n=o:<id>` (`objectHref(id)`, for links) is stable:
+  it keeps working across kernel versions. Anything that is not an object id is refused
+  (`TypeError`).
 * **Same API, same rights:** module code talks to the server only through `api`; the server checks
   every order: logic in the client never has the last word.
 * **Content Security Policy:** the page runs under `script-src 'self'` plus the hash of its import map
@@ -104,8 +108,8 @@ customElements.define("test-hello", Hello);
 
 **Tests** run with `node --test` without a browser: `ui/lib/testing.js` has `installDom()` (just enough
 DOM for `I3cmElement`), `fakeApi(routes)` (answers like the frame's `api`, `ApiError` for errors, records
-`calls`) and `settle()`; `ui/test/component.test.mjs` is the pattern. The fixture module
-`tools/typecat/test/fixtures/test-module` shows sources, template and texts.
+`calls`) and `settle()`; `ui/test/component.test.mjs` is the pattern. The bundled module `tasks`
+(`deploy/modules/src/tasks/i3cm`) shows sources, template and texts.
 
 **Versioned writes in the browser:** `ui/lib/client.js` (`client.d.ts`) reads objects with their version,
 returns a conflict as a result (`{saved}` or `{conflict}` with the current state, `null` when it
@@ -123,6 +127,363 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
   XLSX" and "Download as CSV"; the export contains **all** rows and is made by the server
   (`GET /v1/aspects/{aspect}/tab?…&format=xlsx|csv`), so agents get the same through the API.
 
+### Module console
+
+`<base-module-console>` (`ui/components/module-console.js`) lists the modules of the tenant and
+activates them. The frame opens it with the **Modules** button in the header (`#modules`),
+instead of tree and detail pane. Installing further modules from the registry is not in the
+frame: the console links to the operator page (below), where the same component runs with
+`mode="operator"`.
+
+* **Who sees the button:** tenant administrators. The frame uses the same probe as for the Drones
+  button: it is shown when `GET /v1/workers` answers with a 2xx status; any error hides it. This
+  only decides whether the button is shown. The activation itself needs the `grant` right at the
+  root room, and the server decides that.
+* **Module list:** from `GET /v1/modules`: name, state (active or not), kind (mandatory,
+  development only, with code), required modules, and "Activate…" for the inactive ones.
+* **Preview of an activation:** per module that will be activated, the rooms, the profiles with
+  their includes, the carriers with their profiles, the types that imprint themselves on existing
+  objects, and every right of the module's profiles. Rights are coloured as the server colours
+  them: **red** for a plus right outside the module's own rooms (the root room or a room of another
+  module) or on types of other modules or `*`, **green** otherwise; minus and block rights are
+  always green. A red right names its reason as text. Development-only modules are named in the
+  preview; the server refuses them outside a development tenant (`module.development_only`).
+* **Red beyond the rights:** the preview also marks as red what reaches beyond the module without
+  being a right in the server's answer: a profile with `guardian: true` (may do everything), an
+  included profile of another module, and a profile of another module given to one of the
+  module's carriers. The answer of the activation does not list these, so they are not compared
+  with it.
+* **Accepting red rights:** if the preview has red entries, a checkbox must be ticked before
+  "Activate" sends anything.
+* **Required modules:** inactive modules the chosen one requires are activated first, in
+  dependency order, each with its own preview; the chosen module comes last. A required module
+  that is not installed, a cycle (named with its members only) or a module the catalog does not
+  describe blocks the activation. The chain stops at the first refusal; what was activated before
+  it stays active. A step the server answers with `module.active` counts as done ("was active
+  already") and the chain goes on.
+* **Preview and answer:** the preview is computed in the browser from `GET /v1/catalog`. The
+  answer of `POST /v1/modules/{name}/activate` is authoritative: the console shows the transaction,
+  rooms, carriers, the number of objects that received imprinted types and the rights the server
+  granted, and compares these rights with the preview. Differences are shown (a right only on the
+  server, only in the preview, or with another colour). An ok answer that cannot be read counts as
+  done as well, and the console says so; there is then nothing to compare. After an activation
+  the focus moves to the result. New views appear after reloading the page.
+
+Properties: `api` (the frame's authenticated fetch; not used in operator mode), `operatorApi`
+(only in operator mode, set by the operator page) and `t` (texts; the English text is the key).
+Events, both bubbling: `activated` (detail: an array with one server answer per activated module,
+each with the `differences` to the preview; after a partial chain it holds the modules that
+succeeded; for a step that was active already or whose answer could not be read the entry is a
+stub with `already` or `unreadable` set, no rights and empty `differences`) and `installed`
+(detail: the server's answer). The German texts of the console are in `ui/lib/texts-de.js`
+(`CONSOLE_DE`), shared by the frame and the operator page.
+
+**Operator page.** The operator page (`ui/operator.html`, `ui/operator.js`) is a page of its
+own for installing modules. It has no tenant sign-in and loads no module templates and no module
+code, so code of modules never shares a page with the operator secret. That matters because the
+secret is valid for the whole instance and also opens the other operator endpoints.
+
+* **What it shows:** `<base-module-console mode="operator">`, which renders only the registry
+  part and talks to the operator surface (`GET /v1/operator/registry`,
+  `POST /v1/operator/modules/install`). The console is not declared in `operator.html`:
+  `operator.js` mounts it after `config.json` is read, with its texts and fetch in place.
+* **No frame, no opener:** code of the frame shares the origin and could script an operator page
+  it embeds or opens. `operator.js` therefore refuses to mount the console when the page runs
+  inside a frame (`window.top !== window`) or was opened by another window (`window.opener`), and
+  shows a note to open the page directly in its own tab. `deploy/ui/nginx.conf` sends
+  `frame-ancestors 'none'` for `/operator.html` (a policy of its own, otherwise like the
+  frame's). The link in the console opens the page in a new tab with `rel="noopener"`, so it has
+  no opener.
+* **What this does not cover:** the page guards against code of the frame scripting it, not
+  against a browser extension or other code that runs in every page of the origin.
+* **`operatorApi`:** `(path, init) => Response`, set by `operator.js`: a fetch to
+  `config.apiBase` plus the path with `credentials: "omit"`, no tenant token and only
+  `Accept-Language` plus the caller's headers. The page runs under the same content security
+  policy as the frame (`connect-src 'self'`), so this is always the page's own origin.
+* **The secret:** kept only in the component's memory (not in `sessionStorage`, gone with the
+  page or with "Forget the secret") and sent as `Authorization: Bearer …`. A 401 forgets it, so
+  the form asks again. The field is an `<input type="password">` with
+  `autocomplete="new-password"`; a password manager may still offer to save the secret, and the
+  page cannot prevent that.
+* **Prerequisites:** installing works only if the operator enabled the operator surface and a
+  registry (`I3CM_OPERATOR_TOKEN`, a modules directory, `I3CM_REGISTRY`; see
+  [api.md](api.md#operator-surface) and the
+  [operator configuration](../operator/configuration.md)); otherwise the server's error is shown
+  (for example `operator.no_registry`).
+* **Registry table:** per module its required modules, the signing key (`key` of the registry
+  entry, shortened) or "trusted keys of the instance" when the entry names none, and a version to
+  choose (the newest by default). The "Installed" column shows "—", because no tenant is signed
+  in and the page cannot ask `GET /v1/modules`; after an installation it shows "after the next
+  start". The button then always reads "Install".
+* **Installing:** a confirmation is asked first, and warnings of the install answer are shown. An
+  installation takes effect after the next start of the server; the module is then activated per
+  tenant.
+
+The logic without DOM is in `ui/lib/modules.js`: `rightsPreview(catalog, name)` (rights with
+colour and reasons, the entries beyond the rights marked `extra`), `activationPlan(catalog, name)`
+(rooms, profiles, carriers, imprinting types), `activationOrder(modules, name)`
+(`{order, missing, cycle}`), `compareRights(preview, answered)` (ignores `extra` entries),
+`registryView(registry, installed)` and `compareVersions(a, b)` (SemVer: a release sorts above
+its prerelease, build metadata does not count). `ui/test/modules.test.mjs` tests these and the
+component itself with `fakeApi`; `ui/test/operator-page.test.mjs` checks that `operator.html` has
+no inline script, that `operator.js` imports no module code and refuses frames and openers, and
+that `deploy/ui/nginx.conf` has the policy for `/operator.html` with `frame-ancestors 'none'`.
+
+Known limits: the server has no dry run of an activation, so the preview is the client's reading
+of the catalog and not a promise; what counts is the answer of the activation, which is why the
+two are compared. `GET /v1/modules` does not report installed versions, and the operator page has
+no tenant to ask at all, so the registry table cannot say which version is installed or whether
+an update is available.
+
+### Version history
+
+`<base-version-history>` (`ui/components/version-history.js`) shows the versions of one object,
+the object as it was at a version, and the differences between two versions. The frame puts it
+into the **Versions** tab of every object (see Layout).
+
+* **List:** from `GET /v1/objects/{id}/versions`, newest first: version, time (in the browser's
+  language) and account. Versions are numbers of the tenant's sequence, not counters per object,
+  so the numbers of one object are not consecutive (see [api.md](api.md#versions-and-conflicts)).
+* **Current version:** the component also reads `GET /v1/objects/{id}` and marks the version equal
+  to `_version` as current. The server's list names only the versions in which the object's own
+  readable data changed; the object's version also rises for changes of references, links or
+  parts the caller cannot read. If the current version is newer than every listed one, it is
+  shown on top without time and account, labelled "changes the list does not name"; its
+  "Changes" compares it with the newest listed version.
+* **Accounts:** shown by display name where the caller may read the account, else by its id. Per
+  step of the list, the accounts not yet known are asked with `POST /v1/objects/batch`, in chunks
+  of at most 200 ids. An account that cannot be read keeps its id and is not asked again.
+* **A past state:** "Show" opens the object as it was at that version
+  (`GET /v1/objects/{id}?at=<version>`): the types it carried and its attributes, and the system
+  rows (room, content, texts, deleted) only where they have a value; yes and no are shown in the
+  frame's language. A deleted state is named as such in the heading.
+* **Comparing:** two versions are marked A and B with the radio buttons of the list and compared
+  with "Compare A with B"; "Changes" in a row compares that version with the one before it. The
+  older version is always the left side, whichever was marked A. After loading, the newest
+  version and the one before it are marked; nothing is compared until a button is pressed.
+* **What is compared:** the room, the deleted flag, the content's metadata (file name, media type,
+  size, SHA-256; not the bytes), the text types, every type the object carries (own or implied)
+  and every attribute per type. Each row is `added`, `removed`, `changed` or `same`, with a count
+  per kind above the table. An attribute that is null counts as absent. Records compare by
+  content: the order of their keys does not matter, the order of a list does.
+* **Only changes:** ticked by default, so rows that are the same on both sides are hidden; the
+  checkbox shows them.
+
+Properties set by the frame: `api` (the frame's authenticated fetch), `t` (the frame's texts; the
+English text is the key), `lang` (for the time format) and `objectId`. Set `objectId` last: it
+loads the list; setting it again clears the cached states and the marks A and B and loads the
+other object. `pageSize` (50) is the number of versions shown per step. Methods: `load()` (reads
+the list and the current version again), `open(version)`, `mark("a"|"b", version)`,
+`compare(a?, b?)` and `more()`; `view` is what is shown below the list (`{version, state}` or
+`{a, b, diff}`). An answer that arrives after a newer `load`, `open` or `compare` is discarded
+(`open` and `compare` then resolve to `null`); `more()` does not render an answer that arrives
+for an older object. The radio groups are named per instance, so several histories in one
+document do not share their marks. The component fires no events and writes nothing.
+
+Keyboard and screen readers: the component renders itself anew on every change and puts the
+focus back on the control that had it (radio buttons, "only changes", "Show", "Changes",
+"Compare A with B", "Load more"). After a click on "Show", "Changes" or "Compare A with B" the
+focus moves to the state or comparison that was opened, a focusable section, so it is read out.
+Column headers carry `scope="col"`.
+
+The logic without DOM is in `ui/lib/versions.js`: `showValue(v)` (a value as text: money, lists,
+records, null), `rows(state)` (a state as rows with unique keys: system fields, one row per type,
+one per attribute), `diffStates(a, b)` (the rows of both states with `kind`, `before` and `after`,
+ordered system fields, types, attributes), `changeCount(diff)` (`{added, removed, changed}`) and
+`versionList(list)` (newest first, each with its `previous` version). `ui/test/versions.test.mjs`
+tests these and the component itself with `fakeApi`.
+
+Known limits:
+
+* Changes the list does not name (references, links, parts the caller cannot read) have no
+  entry of their own; only a newer current version shows that there were some, not which or when.
+* A comparison shows attributes, types, room, content metadata and text types, not links.
+* Texts are compared by presence (their text type) only, not by their content; contents by
+  metadata, not line by line.
+* Each state is fetched once and kept in the component for as long as it shows the same object,
+  so a comparison is two requests at most; the cache is not shared between components and is
+  gone when the tab is built again.
+* The server pages the version list: the component asks for the newest page (`?newest=true`, up
+  to 1000 versions) and shows it 50 at a time with "Load more"; older versions of an object with
+  more than 1000 are not listed (open them with `?at=`).
+
+### Object forms
+
+`<base-object-form>` (`ui/components/object-form.js`) creates or edits one object with a form
+built from its type definitions. The frame uses it for **Edit** in the **Details** tab of every
+object and for the **New…** button in the header. The form writes with orders only
+(`POST /v1/orders`, see [api.md](api.md#orders)), so the hooks of the modules run and the server
+checks everything again.
+
+* **Fields:** from `GET /v1/types/{type}` of every type the object has (edit) or is to get
+  (create), and of everything these types extend, each type once. Per type a group with one
+  input per attribute in the order of the declaration, then one field per reference the type
+  holds. References where the type is the target are not shown; they are edited from the other
+  side. Required fields are marked; whether a value is missing is the server's to say.
+* **Inputs by value type:**
+
+  | Value type | Input | Sent as |
+  |---|---|---|
+  | `string`, `formatted`, `duration`, `recurrence` | one line | string |
+  | `int` | one line, whole numbers within the safe integer range | number |
+  | `decimal` | one line, `.` or `,` as decimal separator | string with `.` |
+  | `boolean` | checkbox | `true` or `false` |
+  | `date`, `time` | the browser's date or time input | string |
+  | `datetime` | the browser's date-time input in local time, shown to the minute | UTC, `2026-11-29T10:00:00Z` |
+  | `enum` | a choice of the type's values, or none | string |
+  | `money` | amount (`.` or `,`) and currency code (upper-cased) | `{"amount": "12.50", "currency": "EUR"}` |
+  | `text` | a text area, with a choice of the format where the type allows several | `{"format", "content"}` |
+  | `struct` | a text area with JSON | the record |
+  | a list of any of these | a text area, one value per line | an array |
+
+  A placeholder is shown for `formatted` (its format), `duration` (`P1D, PT2H`), `recurrence`
+  (`FREQ=WEEKLY;BYDAY=MO`) and `decimal` (`0.` and as many zeros as its scale), not for `string`.
+  In a list, records, money and texts are one JSON value per line and booleans `true` or `false`;
+  date-times are written as UTC ISO text (`2026-11-29T10:00:00Z`), and date, time and enum values
+  as plain text (no choice is offered; the server rejects values outside the enum).
+  An empty input is sent as `null` (the attribute is cleared), an empty list too. A text keeps the
+  format it had, else the first one the type allows. The form refuses only what it cannot send at
+  all (no number, no JSON, an amount without a currency); everything else is checked by the server.
+* **References:** the chosen targets by display name, each with a button to remove it, and
+  "Choose…" (or "Change…") opening a picker: the objects of the target type from
+  `GET /v1/types/{type}/objects`, 50 per step with `after` and "Load more", a filter over the
+  entries loaded so far (display name, or the start of the id), usable by keyboard (in the
+  options arrows, Enter or Space, Escape; in the filter Escape closes the picker and arrow down
+  goes to the options). A reference to any type (`*`) has a field for an object id instead. An end
+  that allows one target replaces the choice; others collect. For an edit the current targets
+  are read from `GET /v1/objects/{id}/ends/{end}` (`limit` 200, `offset`), page by page until
+  an empty one: the server leaves out targets the caller may not read after paging, so a short
+  page is not the end.
+* **Implied parts:** types the object carries as implied, and types that only implied types
+  extend, are shown in a disabled group. Their attributes and their references are never sent.
+* **Check and Save:** both build the same order. "Check" sends it with `"dry_run": true` and
+  reports that saving would succeed now, with the warnings of the answer; "Save" (or "Create")
+  sends it for real and shows the saved object in the form again.
+  * Create: one `create` with the room, the types and the attributes that have a value, then a
+    `link` per chosen target. A checkbox of a new object sends what it shows: unticked is sent
+    as `false`.
+  * Edit: one `update` with the changed attributes only, an `unlink` (by link id) per removed
+    target and a `link` per added one, unlinks first, so an end never holds more targets than it
+    allows on the way. `expectVersions` carries the version read. With nothing changed, nothing
+    is sent ("Nothing changed.").
+  * A value the form shows unchanged keeps the object's own: it is not converted back from the
+    input, so a date-time with seconds, a text with its format or a boolean the object never had
+    do not turn into an update.
+  * A save carries an `Idempotency-Key`. The key stays the same while the order is the same, so
+    a save repeated after a lost answer is not written twice; a changed order gets a new key. A
+    dry run carries none.
+  * While the form loads, "Check" and "Save" send nothing and show "The form is still loading.".
+    While the form loads or an order is under way, the inputs (the groups of all types) are
+    disabled.
+* **Errors:** an error that names a type and an attribute, or a reference (attribute errors,
+  violations of a cardinality with the allowed range and the count), is shown at its field, with
+  the server's description and hint. Errors for fields the form does not show, violations of
+  other objects and everything else appear above the form. Typing into a field removes its error
+  without rebuilding the form. After a refused check or save (by the server, or because of an
+  input the form cannot read), the focus goes to the first field with an error. Otherwise,
+  after a check or a refused save, the control that sent the order (Enter in a field, "Save",
+  "Check") gets the focus back, else "Save", but only if the focus is then on nothing, on the
+  page body or still on that control: if it was moved meanwhile (even to another field of the
+  form), it stays there. After a successful save the form is rebuilt and the focus is not
+  restored.
+* **Conflicts:** if someone else saved the object meanwhile, the order is refused with
+  `version.changed` (see [api.md](api.md#versions-and-conflicts)). The form takes the current
+  state from `params.objects` (or reads the object again), reads the current links and merges three
+  ways, from the values read, the current ones and those of the form: what only they changed comes
+  in, what only I changed stays, and an attribute both changed differently is a conflict. Links
+  merge per reference: targets I added or removed stay so, theirs come in otherwise; only an end
+  with one target can conflict. The note above the form names the new version and the fields
+  they changed, and lists the conflicts with their value and mine and the buttons "Take theirs"
+  and "Keep mine"; until decided, the form keeps mine. The next save expects the new version.
+  Nothing is saved by the merge itself. The current links are read before the new state is
+  applied: if that read fails, the form stays as it was and shows the error. A text takes the
+  format of the state its content came from: theirs, or mine where my text stays, and theirs
+  again after "Take theirs". If an input cannot be read when the conflict arrives, nothing is
+  merged: the field is marked and the form says "Correct the marked fields, then save again to
+  merge.", because an unreadable input would count as unchanged and be overwritten by theirs.
+* **Locks:** an edit form shows the locks others hold (`GET /v1/objects/{id}/locks`), each with
+  the time it expires: a lock of scope `content` (an online office edits the file) is shown as
+  such and does not block saving attributes; other locks do. "Lock while editing" takes a write
+  lock for 10 minutes (`POST /v1/locks`); the save presents it and releases it with the order
+  (`"locks"`, `"release": true`), and the form deletes it after the save in any case. "Release
+  lock", "Cancel" and removing the form from the document (another node, a reload of the view)
+  release it as well. A save refused with `lock.held` shows until when the object is locked if
+  someone else holds the lock, and advises to lock again if it is the caller's own (not
+  presented or expired). Own means that `params.holder` is the account of `GET /v1/me`, so a
+  lock taken in another tab by the same person counts as own; without that answer, own means
+  that the form holds a lock. A lock the server no longer knows gets the same advice. The lock
+  is not refreshed while the form is open.
+
+Properties set by the frame: `api` (the frame's authenticated fetch), `t` (the frame's texts; the
+English text is the key) and `lang` (for times). Methods: `edit(id)` (loads the object, its type
+definitions, the targets of its references and the locks of others), `create({types, room})` (an
+empty form for a new object of these types in that room), `check()`, `save()` (both resolve to
+the answer of the order, or `null` when nothing was sent or it was refused), `lock(ttl = 600)`,
+`unlock()` and `cancel()`. `setValue(key, raw)`, `setFormat(key, format)`, `setRefs(key, ids)`,
+`takeTheirs(key)`, `keepMine(key)`, `openPicker(key)`, `morePicker()` and `closePicker()` do what
+the inputs and buttons do; `focusFirst()` focuses the first field with an error, else the first
+editable input; `values()` answers `{values}` or `{errors}`. Field keys are
+`ns:Type.attribute` and `ref:<reference>`. `mode`, `fields`, `errors`, `note` and `lockId` can be
+read. A newer `edit` or `create` makes the answers of older loads void and frees a form that was
+still sending; `check` and `save` send nothing while the form loads (a note says so) or while an
+order is under way.
+
+Events: `saved` (`detail: {id, answer, mode}`, after a save; for a create `id` is the new object,
+which the form then edits), `i3cm-changed` (`detail: {id}`, bubbles out of shadow trees, so the
+frame shows the selected node again) and `cancel` (after "Cancel", once the lock is released).
+
+The logic without DOM is in `ui/lib/forms.js`: `widgetOf(vt, list)` (the input for a value type),
+`fieldsOf(def)` (the fields of one type definition), `toInput(field, value)` and
+`fromInput(field, raw)` (a value as the input holds it, and back as `{value}` or `{error}`),
+`same(a, b)` (equality of values: the key order of records does not count, date-times compare by
+instant), `valuesOf(object)` (the attributes of an object by field key), `byType(values, only)`
+(field keys grouped into the `types` of an operation), `buildOrder(form)` (the order of a create
+or an edit and the keys that changed), `errorsByField(error, {known, id})`
+(`{fields, general}`), `merge(base, theirs, mine)` and `mergeRefs(base, theirs, mine, max)` (the
+three-way merges). `ui/test/forms.test.mjs` tests these and the component itself with `fakeApi`.
+
+In the frame (`ui/frame.js`):
+
+* **Edit:** the Details tab (`detailsView`) shows the attributes with an "Edit" button that puts
+  the form in their place and, once it is loaded, the focus into its first editable input. After
+  a save the frame shows the object again (`i3cm-changed`), and the Details tab shows the note
+  of that save ("Saved." and the warnings of the answer) once. "Cancel" also shows the object
+  again, as it is now.
+* **Changes from elsewhere:** while a form is open in the panels, the frame ignores `i3cm-changed`
+  of other components, and an action (`<base-action>`) of the node's template does not show the
+  node again, so the form keeps its edits and its lock; only the form's own save shows the
+  object again.
+* **Leaving:** showing another node removes the form without asking: its edits are gone and its
+  lock is released.
+* **New…:** the header button opens a page (`showCreate`) with a choice of the type (the types
+  of `GET /v1/types` that are not abstract) and the room (`GET /v1/rooms`); "Start" puts an empty
+  form for that type and room below and, once it is loaded, the focus into its first editable
+  input. After "Create" the form edits the new object, and a link "Open the new object" leads to
+  it in the `_id` view.
+
+Known limits:
+
+* The form cannot know in advance what the caller may write: Edit and New… are offered to
+  everyone, all types and rooms are listed, and the server answers the order.
+* Date-times are shown to the minute in the browser's local time (seconds can be typed, the
+  input has `step="1"`). A value that is not touched is kept as it is; an existing one that is
+  edited loses its stored seconds.
+* Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
+* The filter of the picker looks only at the entries already loaded; there is no search on the
+  server. A far entry is reached with "Load more".
+* At most 2000 targets of a reference are read (10 pages of 200, counted before the server
+  leaves out unreadable ones). Further ones are not shown and not touched; the field says so.
+  The form asks for one more page (200) beyond them to find out: a list that ends exactly at
+  2000 is not shown as cut, and an unreadable target right behind the 2000 does not hide
+  readable ones after it. If that request fails, the list counts as cut.
+* There is no warning before unsaved edits are discarded: selecting another node in the tree
+  or following a link drops the form.
+* One type per new object: the page does not offer to combine types, and types are not attached
+  or detached in the form (`create` itself takes several types).
+* Content, texts, the room and deleting are not part of the form.
+* A lock lasts 10 minutes and is not refreshed; a form closed with the browser tab leaves its
+  lock to expire.
+
 ## Actions
 
 `<base-action>` runs an operation of a module from a snippet, without code of the module:
@@ -137,14 +498,96 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
 `op` is `module/op`; `params` is JSON where `{id}` (the node's object) and `{<key>}` (an attribute of
 the aspect node) are filled in; a string that is exactly one placeholder keeps the value's type.
 The button calls `POST /v1/modules/{module}/ops/{op}`; the server checks the operation as any
-order, an error is shown next to the button, and after success the node is loaded again (events
-`done` and `failed`). `confirm` (optional) asks first, `appearance` sets the button style.
+order. An error is shown next to the button with its hint. After success the answer of the
+operation is shown under the button and the node is loaded again; the answer is shown once more
+under the same button (events `started`, `done` and `failed`). While a form is open in the detail
+pane, the node is not loaded again and the answer stays under the button; it is not kept for a
+later reload, so it does not reappear after the form is saved or cancelled. `confirm` (optional)
+asks first, `appearance` sets the button style.
+
+### Answer of an operation
+
+An operation answers any JSON, and the server passes it through unchanged. The fields below are a
+convention of the browser UI: the frame gives them a meaning, other clients may ignore them.
+
+```json
+{
+  "messageKey": "report.created",
+  "messageArgs": { "count": 12 },
+  "files": [
+    { "object": "3f2b8c1e-6a4d-4e0b-9c57-1d2a7b8e9f10", "name": "report.pdf" },
+    { "object": "3f2b8c1e-6a4d-4e0b-9c57-1d2a7b8e9f10", "text": "dms:mdplain" },
+    { "name": "summary.csv", "mediaType": "text/csv", "base64": "YSxiCjEsMgo=" }
+  ],
+  "open": "3f2b8c1e-6a4d-4e0b-9c57-1d2a7b8e9f10",
+  "rows": 12
+}
+```
+
+* `message` (string): text for the person, shown as it is.
+* `messageKey` (string) with `messageArgs` (object, optional): a key of the module's texts, shown
+  as `t(key, args)` in the person's language; it wins over `message`. A key the module does not
+  know (its text equals the key) falls back to `message`; without `message`, the key itself is
+  shown. `messageArgs` is only read together with `messageKey`.
+* `files` (array): one download button per entry. An entry is one of:
+  * `{ "object": "<id>", "name"? }`: the content of an object, fetched with
+    `GET /v1/objects/{id}/content`. The file name is `name`, else the one `Content-Disposition`
+    names, else (the content has no stored file name) `download`.
+  * `{ "object": "<id>", "text": "<ns:type>", "name"? }`: a text of an object, fetched with
+    `GET /v1/objects/{id}/texts/{textType}`. This download names no file, so the name is
+    `name`, else the part of the text type after the colon with an extension: `.md` for `md`
+    and `mdplain`, `.html` for `html`, else `.txt` (`dms:mdplain` gives `mdplain.md`).
+  * `{ "name", "mediaType"?, "base64" }`: small bytes in the answer itself, at most 1 MiB;
+    `mediaType` defaults to `application/octet-stream`. A larger entry is not offered but shown
+    as too large; put such bytes into an object and name that.
+* `open` (string): an object id. An "Open" button goes to that object in the `_id` view through
+  the address (`#a=_id&n=o:<id>`), so Back returns to the node. The visible label is just
+  "Open"; its accessible name and tooltip carry the object id.
+* Every other field is shown as JSON under "Details". An answer that is not a JSON object (an
+  array, a string, a number) is shown there as a whole, and an answer that is not JSON as text.
+
+Rules of reading:
+
+* Ids (`object`, `open`) must be UUIDs and text types must have the form `ns:name`. An entry of
+  `files` that is not understood and an `open` that is no UUID are not offered; they stay
+  visible under "Details".
+* File names, from the answer or from `Content-Disposition` (also `filename*`), are cleaned:
+  the reserved characters `\ / : * ? " < > |` become `_`; control characters, direction marks
+  and overrides (U+200E, U+200F, U+202A–U+202E, U+2066–U+2069), leading dots and trailing dots
+  and spaces are removed; the name is cut to 200 characters.
+* An empty answer shows "Done.": `{}`, and also a success without a body, which counts as `{}`.
+  No answer shows nothing: while the operation runs and when it was refused; a JSON `null`
+  and a body that cannot be read show nothing either (not "Done.").
+* Downloads go through the frame's `api`, so they carry the token and stay on the same origin.
+  The button shows "…" while its download runs, with the accessible name "Downloading <name>"
+  and `aria-busy`; an error of the download is shown in the answer with its hint.
+* A download is saved as `application/octet-stream`, whatever the server called it, so the
+  browser saves it and never shows it in a page of the origin; the object URL is revoked
+  afterwards. This holds for the frame's save and for the component's own.
+* The answer is announced to screen readers: its live region stays in place when a new answer
+  is shown.
+* The frame keeps the answer for one reload: when it has loaded the node again, it shows the
+  answer under the button that ran the operation (found by its position in the template, `op`
+  and `params`) and moves the focus to it. The answer is forgotten when another node is shown
+  or the operation runs again; going back to the node does not show it.
+
+The answer is shown by `<base-action-result>` (`ui/components/action-result.js`), which
+`<base-action>` creates under its button. Properties: `api`, `t` (texts of the frame), `mt` (texts
+of the module, for `messageKey`; without `mt`, `message` is shown even when `messageKey` is set),
+`save` (`(blob, name) => boolean`, offers a file for saving) and `result` (the answer; set it
+last; `null` shows nothing). The frame's `save` always offers the file; a `save` that answers
+`false` (the component used on its own, without a document) is reported as an error and the
+download does not count as done. Method: `focusResult()` moves the focus to the answer. Events:
+`open` (detail: the object id) and `downloaded` (detail: the file name). The reading itself is in
+`ui/lib/action-result.js` (`readResult`, `fileOf`, `fileName`, `sanitizeName`, `bytesOf`) and does
+not fetch; its tests are in `ui/test/action-result.test.mjs`.
 
 ## Tool pages
 
 Besides templates for nodes, a module file may hold **one page template**
 `<template data-page="<ns>" data-title="…">`. The frame shows a button with the title in the
-header and, when it is pressed (address `#p=<ns>`), the page instead of tree and detail pane.
+header (with `data-title-key="<key>"` the title is that text of the module's `.ftl` files in the
+user's language, `data-title` the fallback; `toolPageTitle` in `@i3cm/ui`) and, when it is pressed (address `#p=<ns>`), the page instead of tree and detail pane.
 The page is built from components (see the recommendation above on code in snippets); the frame hands every element that has an `api`
 property its authenticated `fetch`, so all data still comes from the public API. A page is
 offered when its module has at least one aspect in the tenant (inactive modules have none).
@@ -207,6 +650,7 @@ is one, and tabs:
 | Contents | the children of the node as a list view (also the type lists of `_type`) |
 | Index | the Markdown index from `index`; `[[target\|label]]` links open their node (relative paths are walked with `children`, `/_id/<id>` opens the object in the `_id` view) |
 | Files | the files of an object, with preview and download |
+| Versions | `GET /v1/objects/{id}/versions`, past states from `GET /v1/objects/{id}?at=<version>` (objects only) |
 
 Files are previewed by type (text, Markdown, sandboxed HTML, images, PDF) or downloaded.
 

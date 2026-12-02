@@ -20,7 +20,16 @@ impl Runtime {
     pub async fn tick(&self, worker: &str) -> Result<usize> {
         let store = self.store();
         for tenant in store.tenant_ids().await? {
-            store.reconcile_module_generators(tenant).await?;
+            // a tenant still syncing keeps its module schedules as they are until it is open; once
+            // the background pass of this process is over, a tenant still closed is queued behind
+            // the requested ones (after a failed sync, at most every five minutes)
+            if store.tenant_synced(tenant).await? {
+                store.reconcile_module_generators(tenant).await?;
+                // held modules are tried again (at most every five minutes)
+                store.nudge_held(tenant);
+            } else {
+                store.nudge_sync(tenant);
+            }
         }
         store.plan_generator_runs(chrono::Utc::now()).await?;
         let mut ran = 0;
@@ -35,6 +44,16 @@ impl Runtime {
     /// Execute one occurrence; true if it ran successfully here.
     async fn run_generator(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>, worker: &str) -> bool {
         let store = self.store();
+        // a tenant still syncing, or a module waiting for its lifecycle hooks: skipped like a run
+        // claimed elsewhere, without a failure counted and without resting; a later pass runs it
+        match held(store, g).await {
+            Ok(false) => {}
+            Ok(true) => return false,
+            Err(e) => {
+                tracing::warn!(error = %e.description, "generator sync check failed");
+                return false;
+            }
+        }
         // an identity that can no longer act: user generators rest silently, others with a notice
         match store.identity_active(g.tenant, g.identity).await {
             Ok(true) => {}
@@ -73,6 +92,9 @@ impl Runtime {
                 }
                 false
             }
+            // held between the check above and the run (a hook of a module waiting for its
+            // lifecycle hooks, say): skipped as above
+            Err(e) if e.error_id == "module.upgrade_pending" || e.error_id == "tenant.syncing" => false,
             Err(e) => {
                 tracing::warn!(generator = %g.id, error = %e.description, "generator run failed");
                 // a few attempts; if the database stays away, the run is retried on a later pass
@@ -153,5 +175,85 @@ impl Runtime {
             }
             (None, None) => Err(BaseError::internal("generator without target")),
         }
+    }
+}
+
+/// Whether a generator's tenant or the module of its operation cannot run yet.
+async fn held(store: &i3cm_store::Store, g: &Generator) -> Result<bool> {
+    let module = match g.target.get("op").and_then(Value::as_str) {
+        Some(op) => Some(op.split_once(':').map(|(m, _)| m).unwrap_or(op).to_string()),
+        None => g.module.clone(),
+    };
+    match module {
+        Some(m) => store.module_held(g.tenant, &m).await,
+        None => Ok(!store.tenant_synced(g.tenant).await?),
+    }
+}
+
+impl Runtime {
+    /// Run a module's schedule once now (`POST /v1/modules/{m}/schedules/{op}/run`): for the
+    /// tenant administrator, in development tenants only. It runs as the scheduler would, as the
+    /// module's carrier, with no parameters but the time; the audit names who asked.
+    pub async fn run_schedule_now(&self, caller: &i3cm_store::context::Ctx, module: &str, op: &str) -> Result<Value> {
+        if !caller.subject.guardian {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
+        }
+        if !caller.development {
+            return Err(BaseError::invalid("module.development_only", "running a schedule on demand is only possible in a development tenant").with("module", module));
+        }
+        if caller.inactive.contains(module) {
+            return Err(BaseError::not_found("module.inactive", "module is not active in the tenant").with("module", module));
+        }
+        let store = self.store();
+        let m = store.model.catalog.modules.iter().find(|x| x.name == module).ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", module))?;
+        if !m.schedules.iter().any(|s| s.op == op) {
+            return Err(BaseError::not_found("module.unknown_schedule", "the module declares no schedule for this operation").with("module", module).with("op", op));
+        }
+        let carrier = m.carriers.first().ok_or_else(|| BaseError::invalid("module.no_carrier", "a schedule runs as a carrier of its module, and the module has none").with("module", module))?;
+        let identity = store.module_carrier(caller.tenant, module, &carrier.name).await?;
+        let ctx = store.ctx(caller.tenant, identity).await?;
+        let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: Some(format!("schedule run by {}", caller.me())) };
+        let mut session = store.begin(&ctx, &audit).await?;
+        // as the scheduler: the carrier must still be active, checked inside this order
+        match store.identity_active_on(session.client(), caller.tenant, identity).await {
+            Ok(true) => {}
+            Ok(false) => {
+                session.abort().await;
+                return Err(BaseError::invalid("generator.identity_inactive", "the account this generator runs as is deactivated or deleted")
+                    .with("identity", identity.to_string())
+                    .hint("reactivate the account, or delete the generator"));
+            }
+            Err(e) => {
+                session.abort().await;
+                return Err(e);
+            }
+        }
+        // the schedule's generator row is held for the run: a scheduler pass claiming an occurrence
+        // (or a second request) waits or is refused instead of running it twice at once
+        let name = format!("schedule:{op}");
+        let held = session
+            .client()
+            .query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3 FOR UPDATE SKIP LOCKED", &[&caller.tenant, &module, &name])
+            .await;
+        let exists = session.client().query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3", &[&caller.tenant, &module, &name]).await;
+        match (held, exists) {
+            (Ok(None), Ok(Some(_))) => {
+                session.abort().await;
+                return Err(BaseError::conflict("module.schedule_running", "the schedule is running right now").with("module", module).with("op", op));
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                session.abort().await;
+                return Err(BaseError::internal(e.to_string()));
+            }
+            _ => {}
+        }
+        // who asked, as a line of the audit trail (the account, not only a text)
+        if let Err(e) = session.audit(caller, 0, Some(module), Some(op), "schedule_run", Some(&identity.to_string())).await {
+            session.abort().await;
+            return Err(e);
+        }
+        let params = json!({ "scheduled": chrono::Utc::now().to_rfc3339(), "onDemand": true });
+        let out = self.run_in(session, &ctx, module, op, &params).await?;
+        Ok(json!({ "result": out, "identity": identity }))
     }
 }

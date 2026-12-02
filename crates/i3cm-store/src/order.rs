@@ -14,7 +14,7 @@ use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use tokio_postgres::Client;
+use tokio_postgres::{Client, GenericClient};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -121,6 +121,107 @@ pub struct OrderResult {
     /// Notes about the order that did not stop it (deprecated forms).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Value>,
+    /// What the order wrote, as far as the caller may read it (the kernel reports it, not the
+    /// module): a client reloads exactly that.
+    #[serde(rename = "_written", default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<Written>,
+}
+
+/// The objects and links an order wrote, readable ones by id; the rest counted in `hidden`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Written {
+    pub created: Vec<Uuid>,
+    pub updated: Vec<Uuid>,
+    pub deleted: Vec<Uuid>,
+    pub linked: Vec<Uuid>,
+    pub unlinked: Vec<Uuid>,
+    pub txn: i64,
+    pub hidden: usize,
+    /// More objects or links than reported one by one ([`WRITTEN_MAX`] each); the lists are cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Objects reported one by one in `_written`; a larger order reports the first ones.
+pub const WRITTEN_MAX: usize = 1000;
+
+/// `_written` of an order, read inside its transaction before it commits or rolls back.
+/// Links are the caller's own (linking needed read on both ends); objects count as readable
+/// when the caller may read them now, or (deleted ones) just before the order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i64, written: &BTreeSet<Uuid>, new_objects: &BTreeSet<Uuid>, links: &[Uuid], unlinked: &[Uuid]) -> Result<Written> {
+    let mut w = Written { txn, ..Default::default() };
+    // a link shows by id only to a caller who can read one of its ends (now, or before the order
+    // for an end it deleted); otherwise it counts in `hidden`, like an object
+    // like objects, at most WRITTEN_MAX links are judged one by one; the rest cut the lists
+    let (links, unlinked) = if links.len() + unlinked.len() > WRITTEN_MAX {
+        w.truncated = true;
+        let l = links.len().min(WRITTEN_MAX);
+        (&links[..l], &unlinked[..unlinked.len().min(WRITTEN_MAX - l)])
+    } else {
+        (links, unlinked)
+    };
+    if !links.is_empty() || !unlinked.is_empty() {
+        let ids: Vec<Uuid> = links.iter().chain(unlinked).copied().collect();
+        let mut ends: HashMap<Uuid, (Uuid, Uuid)> = HashMap::new();
+        let tables: Vec<String> = store.model.catalog.references.iter().map(crate::schema::ref_table).collect();
+        for chunk in tables.chunks(50) {
+            let sql = chunk.iter().map(|t| format!("SELECT id, a_id, b_id FROM {t} WHERE tenant_id=$1 AND id = ANY($2)")).collect::<Vec<_>>().join(" UNION ");
+            for r in c.query(&sql, &[&ctx.tenant, &ids]).await.map_err(db)? {
+                ends.insert(r.get(0), (r.get(1), r.get(2)));
+            }
+        }
+        let mut seen: HashMap<Uuid, bool> = HashMap::new();
+        for (list, out) in [(links, 0usize), (unlinked, 1usize)] {
+            for l in list {
+                let visible = match ends.get(l) {
+                    Some((a, b)) => {
+                        let mut v = false;
+                        for o in [a, b] {
+                            let ok = match seen.get(o) {
+                                Some(x) => *x,
+                                None => {
+                                    let x = store.view(c, ctx, *o, None, "en").await.is_ok() || store.view(c, ctx, *o, Some(txn - 1), "en").await.is_ok();
+                                    seen.insert(*o, x);
+                                    x
+                                }
+                            };
+                            if ok {
+                                v = true;
+                                break;
+                            }
+                        }
+                        v
+                    }
+                    None => false,
+                };
+                if visible {
+                    if out == 0 { w.linked.push(*l) } else { w.unlinked.push(*l) }
+                } else {
+                    w.hidden += 1;
+                }
+            }
+        }
+    }
+    for (i, id) in written.iter().enumerate() {
+        if i >= WRITTEN_MAX {
+            w.truncated = true;
+            break;
+        }
+        let deleted = matches!(crate::read::state_of(c, ctx.tenant, *id, None).await?, Some((_, Some(_))) | None);
+        if deleted {
+            if new_objects.contains(id) {
+                // created and deleted in the same order: nothing to reload
+                continue;
+            }
+            if store.view(c, ctx, *id, Some(txn - 1), "en").await.is_ok() { w.deleted.push(*id) } else { w.hidden += 1 }
+        } else if store.view(c, ctx, *id, None, "en").await.is_ok() {
+            if new_objects.contains(id) { w.created.push(*id) } else { w.updated.push(*id) }
+        } else {
+            w.hidden += 1;
+        }
+    }
+    Ok(w)
 }
 
 pub(crate) const GROUP_MEMBERSHIP: &str = "base:GroupMembership";
@@ -151,6 +252,8 @@ pub(crate) struct Exec<'a> {
     pub(crate) touched: BTreeSet<Uuid>,
     pub(crate) detached: BTreeSet<Uuid>,
     pub(crate) links: Vec<Uuid>,
+    /// Links ended in this order.
+    pub(crate) unlinked: Vec<Uuid>,
     /// Largest base64 content (orders of clients; module code keeps the older limit until it
     /// uses handles).
     pub(crate) inline_limit: Option<usize>,
@@ -166,6 +269,24 @@ pub(crate) struct Exec<'a> {
 
 /// A conditional right to decide on the end state: object, art, type, room path asked for.
 pub(crate) type Deferred = (Uuid, Art, String, Vec<Uuid>);
+
+/// Check conditional rights recorded in an order against the identity `ctx` that used them.
+pub(crate) async fn check_deferred_list(store: &Store, tx: &tokio_postgres::Client, ctx: &Ctx, new_objects: &BTreeSet<Uuid>, list: &[Deferred]) -> Result<()> {
+    for (id, art, t, path) in list {
+        // the condition is evaluated for the room it was asked for, on the object as it is at
+        // the end; an object deleted again in the order cannot show that the condition held
+        let live = matches!(state_of(tx, ctx.tenant, *id, None).await?, Some((_, None)));
+        let mut ok = live && (ctx.subject.may(*art, t, path) || store.may_obj(tx, ctx, *art, t, path, *id).await?);
+        // an object of this order placed under a condition may also be covered by create
+        if live && !ok && *art == Art::Place && new_objects.contains(id) {
+            ok = ctx.subject.may(Art::Create, t, path) || store.may_obj(tx, ctx, Art::Create, t, path, *id).await?;
+        }
+        if !ok {
+            return Err(denied(*art, t).with("id", id.to_string()).hint("the right holds only under its condition, checked on the end state of the order"));
+        }
+    }
+    Ok(())
+}
 
 /// One end of a reference in a rights check: object, its room path, its types.
 type End3<'a> = (Uuid, &'a [Uuid], &'a BTreeMap<String, bool>);
@@ -314,59 +435,20 @@ impl Exec<'_> {
         // first everything to check; then one lock per (type, attribute, room) in key order, so
         // orders checking several objects never wait for each other crosswise, and values that
         // are equal in SQL but differ in text (1.0 and 1.00) meet at the same lock
-        let mut checks: Vec<(String, Uuid, String, String, Uuid, Option<String>)> = vec![];
-        for id in &self.touched {
-            let Some((room, None)) = state_of(self.tx, tenant, *id, None).await? else { continue };
-            let set: BTreeSet<String> = types_of(self.tx, tenant, *id, None).await?.into_keys().collect();
-            for t in self.m.table_types(&set) {
-                let def = self.m.require_type(&t)?;
-                for a in def.attributes.iter().filter(|a| a.unique_in.as_deref() == Some("room") && !a.list) {
-                    checks.push((format!("{tenant}|{t}|{}|{room}", a.name), *id, t.clone(), a.name.clone(), room, None));
-                }
-                // declared on the class: among the objects carrying this type only
-                for a in &def.unique_in_room {
-                    let Some(owner) = self.m.defining_type(&t, a) else { continue };
-                    checks.push((format!("{tenant}|{t}|{a}|{room}"), *id, owner.name.clone(), a.clone(), room, Some(t.clone())));
-                }
-            }
-        }
-        checks.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)));
+        let mut checks = unique_checks(self.m, self.tx, tenant, &self.touched).await?;
+        checks.sort_by(|x, y| x.key.cmp(&y.key).then(x.id.cmp(&y.id)));
         let mut held = BTreeSet::new();
-        for (key, ..) in &checks {
-            if held.insert(key.clone()) {
-                self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[key]).await.map_err(db)?;
+        for u in &checks {
+            if held.insert(u.key.clone()) {
+                self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&u.key]).await.map_err(db)?;
             }
         }
-        for (_, id, t, attr, room, carrier) in &checks {
-            let def = self.m.require_type(t)?;
-            let tb = type_table(def);
-            let c = crate::schema::col(attr);
-            // with a carrier type: only the other objects that carry it count
-            let only = match carrier {
-                Some(ct) => {
-                    let ctb = type_table(self.m.require_type(ct)?);
-                    format!(" AND EXISTS (SELECT 1 FROM {ctb} z WHERE z.tenant_id=x.tenant_id AND z.object_id=x.object_id AND z.valid_to IS NULL AND z.deleted_at IS NULL)")
-                }
-                None => String::new(),
-            };
-            let other: Option<Uuid> = self
-                .tx
-                .query_opt(
-                    &format!(
-                        "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                         WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3{only} \
-                         AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) LIMIT 1"
-                    ),
-                    &[&tenant, id, room],
-                )
-                .await
-                .map_err(db)?
-                .map(|r| r.get(0));
-            if let Some(o) = other {
+        for u in &checks {
+            if let Some(o) = unique_other(self.m, self.tx, tenant, u).await? {
                 let mut e = BaseError::conflict("integrity.not_unique", "another object in this room has the value")
-                    .with("type", carrier.clone().unwrap_or_else(|| t.clone()))
-                    .with("attribute", attr.clone())
-                    .with("id", id.to_string())
+                    .with("type", u.carrier.clone().unwrap_or_else(|| u.t.clone()))
+                    .with("attribute", u.attr.clone())
+                    .with("id", u.id.to_string())
                     .hint("choose another value, or use the existing object");
                 // the existing object is named only to who may read it
                 if self.store.readable_on(self.tx, self.ctx, o).await? {
@@ -379,20 +461,7 @@ impl Exec<'_> {
     }
 
     async fn check_deferred(&self) -> Result<()> {
-        for (id, art, t, path) in &self.deferred {
-            // the condition is evaluated for the room it was asked for, on the object as it is at
-            // the end; an object deleted again in the order cannot show that the condition held
-            let live = matches!(state_of(self.tx, self.tenant(), *id, None).await?, Some((_, None)));
-            let mut ok = live && (self.ctx.subject.may(*art, t, path) || self.store.may_obj(self.tx, self.ctx, *art, t, path, *id).await?);
-            // an object of this order placed under a condition may also be covered by create
-            if live && !ok && *art == Art::Place && self.new_objects.contains(id) {
-                ok = self.ctx.subject.may(Art::Create, t, path) || self.store.may_obj(self.tx, self.ctx, Art::Create, t, path, *id).await?;
-            }
-            if !ok {
-                return Err(denied(*art, t).with("id", id.to_string()).hint("the right holds only under its condition, checked on the end state of the order"));
-            }
-        }
-        Ok(())
+        check_deferred_list(self.store, self.tx, self.ctx, &self.new_objects, &self.deferred).await
     }
 
     /// Put an object and its parts (transitively) into room `target`.
@@ -510,6 +579,11 @@ impl Exec<'_> {
             return Err(e.hint(hint));
         }
         self.tx.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &want, &self.txn]).await.map_err(db)?;
+        // every order that raises `_version` is listed in the object's history
+        self.tx
+            .execute("INSERT INTO object_change (tenant_id, object_id, txn) SELECT $1, x, $3 FROM unnest($2::uuid[]) x ON CONFLICT DO NOTHING", &[&tenant, &want, &self.txn])
+            .await
+            .map_err(db)?;
         self.locked.extend(want);
         Ok(())
     }
@@ -1277,6 +1351,7 @@ impl Exec<'_> {
                 if def.name == "base:Room.parent" {
                     self.ctx.rooms.parent.insert(a, None);
                 }
+                self.unlinked.push(*id);
                 self.touched.insert(a);
                 self.touched.insert(b);
             }
@@ -1494,4 +1569,80 @@ mod media_type_tests {
         assert_eq!(super::normalize_media_type(" application/PDF "), "application/pdf");
         assert_eq!(super::normalize_media_type(""), "application/octet-stream");
     }
+}
+
+/// One uniqueness check (`@uniqueIn("room")`): object `id`, attribute `attr` of table type `t`
+/// in `room`; with `carrier` among the objects carrying that type only. `key` is the lock key.
+pub(crate) struct UniqueCheck {
+    key: String,
+    id: Uuid,
+    t: String,
+    attr: String,
+    room: Uuid,
+    carrier: Option<String>,
+}
+
+/// The uniqueness checks the objects `ids` are subject to.
+pub(crate) async fn unique_checks<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, ids: &BTreeSet<Uuid>) -> Result<Vec<UniqueCheck>> {
+    let mut checks = vec![];
+    for id in ids {
+        let Some((room, None)) = state_of(tx, tenant, *id, None).await? else { continue };
+        let set: BTreeSet<String> = types_of(tx, tenant, *id, None).await?.into_keys().collect();
+        for t in m.table_types(&set) {
+            let def = m.require_type(&t)?;
+            for a in def.attributes.iter().filter(|a| a.unique_in.as_deref() == Some("room") && !a.list) {
+                checks.push(UniqueCheck { key: format!("{tenant}|{t}|{}|{room}", a.name), id: *id, t: t.clone(), attr: a.name.clone(), room, carrier: None });
+            }
+            // declared on the class: among the objects carrying this type only
+            for a in &def.unique_in_room {
+                let Some(owner) = m.defining_type(&t, a) else { continue };
+                checks.push(UniqueCheck { key: format!("{tenant}|{t}|{a}|{room}"), id: *id, t: owner.name.clone(), attr: a.clone(), room, carrier: Some(t.clone()) });
+            }
+        }
+    }
+    Ok(checks)
+}
+
+/// Another current object in the room with the same value, if any.
+async fn unique_other<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, u: &UniqueCheck) -> Result<Option<Uuid>> {
+    let tb = type_table(m.require_type(&u.t)?);
+    let c = crate::schema::col(&u.attr);
+    // with a carrier type: only the other objects that carry it count
+    let only = match &u.carrier {
+        Some(ct) => {
+            let ctb = type_table(m.require_type(ct)?);
+            format!(" AND EXISTS (SELECT 1 FROM {ctb} z WHERE z.tenant_id=x.tenant_id AND z.object_id=x.object_id AND z.valid_to IS NULL AND z.deleted_at IS NULL)")
+        }
+        None => String::new(),
+    };
+    Ok(tx
+        .query_opt(
+            &format!(
+                "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3{only} \
+                 AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) LIMIT 1"
+            ),
+            &[&tenant, &u.id, &u.room],
+        )
+        .await
+        .map_err(db)?
+        .map(|r| r.get(0)))
+}
+
+/// Conflicts with `@uniqueIn("room")` the objects `ids` have now, without judgement and without a
+/// lock (a concurrent order is not seen): `error_id`, the existing object `id` (only if `ctx` may
+/// read it), `object` (the object checked), `type`, `attribute`, `room`. The check at the end of
+/// the order stays the one that decides.
+pub async fn unique_conflicts<C: GenericClient>(store: &crate::Store, tx: &C, ctx: &Ctx, ids: &BTreeSet<Uuid>) -> Result<Vec<Value>> {
+    let mut out = vec![];
+    for u in unique_checks(&store.model, tx, ctx.tenant, ids).await? {
+        if let Some(o) = unique_other(&store.model, tx, ctx.tenant, &u).await? {
+            let mut v = serde_json::json!({"error_id": "integrity.not_unique", "object": u.id.to_string(), "type": u.carrier.clone().unwrap_or_else(|| u.t.clone()), "attribute": u.attr, "room": u.room.to_string()});
+            if store.readable_on(tx, ctx, o).await? {
+                v["id"] = Value::String(o.to_string());
+            }
+            out.push(v);
+        }
+    }
+    Ok(out)
 }

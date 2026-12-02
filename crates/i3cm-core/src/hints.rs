@@ -15,16 +15,20 @@ pub const HINTS: &[(&str, &str)] = &[
     ("aspect.bad_group", "group by one of the aspect's declared groupings"),
     ("aspect.bad_group_tabs", "give groupTabs at most one entry per groupBy level, with distinct tab names and columns of the entry type"),
     ("aspect.bad_node", "open a node the aspect lists; reload the aspect tree"),
+    ("aspect.bad_tab", "give every tab a name and its columns distinct labels"),
     ("aspect.bad_sort", "sort by one of the columns the aspect declares"),
     ("aspect.no_file", "open a file the aspect lists for this object"),
+    ("aspect.no_group", "open a group the aspect lists; a group with no object you can read does not exist for you"),
     ("aspect.no_tab", "open one of the tabs the aspect declares"),
     ("aspect.not_droppable", "drop objects only where the aspect accepts them"),
     ("aspect.not_writable", "this aspect is read-only here; edit the object itself"),
+    ("aspect.sort_too_large", "sort by a column that is an attribute of the entry type, or open a deeper group"),
     ("aspect.tab_too_large", "export a deeper group, or read the tab page by page with offset and limit"),
     ("aspect.too_many_files", "write fewer files in one request"),
     ("aspect.unknown", "use an aspect of an active module; GET /v1/catalog lists them"),
     ("assignment.not_a_carrier", "assign profiles to accounts, groups or units only"),
     ("assignment.not_found", "list the assignments with GET /v1/assignments"),
+    ("attribute.type_changed", "give the attribute a new name: an earlier version stored it with another type"),
     ("attribute.unknown", "use an attribute of the type or one of its supertypes; GET /v1/catalog lists them"),
     ("auth.account_inactive", "ask a tenant administrator to reactivate the account"),
     ("auth.expired_token", "sign in again or ask for a new token"),
@@ -113,6 +117,15 @@ pub const HINTS: &[(&str, &str)] = &[
     ("lock.source", "lock objects by ids or by a filter, not both"),
     ("lock.too_many", "release locks you no longer need"),
     ("lock.unknown", "the lock expired or was released; lock the objects again"),
+    ("module.code_changed", "make the modules directory writable only by the server, then restart"),
+    ("tenant.bad_time_zone", "use an IANA name such as Europe/Berlin"),
+    ("module.bad_part", "install the module again; a part is <module>.json holding that module only, and base comes with the kernel"),
+    ("module.schedule_running", "wait until the running schedule has finished, then ask again"),
+    ("module.upgrade_pending", "the module's last sync failed in this tenant, or its lifecycle hooks did not run for its installed version there; the operator repeats them with POST /v1/operator/modules/sync once the cause is gone"),
+    ("operator.unknown_job", "sync jobs live in the server process that started them (the last 100); ask that container, or start the sync again"),
+    ("tenant.syncing", "repeat after Retry-After seconds; the tenant is being brought to the installed module versions"),
+    ("module_sync.lock_timeout", "another container's sync of the tenant held its lock too long (a hanging module hook?); see that container's log, or raise I3CM_MODULE_SYNC_LOCK_TIMEOUT; the sync is tried again"),
+    ("module.untrusted", "install the module's package again, signed by a key the server trusts (built-in, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)"),
     ("module.active", "deactivate the module in every tenant first"),
     ("module.bad_art", "ask with read, write, remove, delete or create@ns:Type (write@ns:Type asks for one type)"),
     ("module.bad_op", "call an operation the module declares"),
@@ -123,20 +136,24 @@ pub const HINTS: &[(&str, &str)] = &[
     ("module.error", "the module rejected the request; see its description"),
     ("module.impersonate_denied", "the operation may act only as the carriers it declares"),
     ("module.inactive", "ask a tenant administrator to activate the module"),
+    ("module.no_carrier", "declare a carrier in the module; schedules run as it"),
     ("module.no_runtime", "the server runs without module code; the operator enables it"),
     ("module.no_sources", "pack the module with its sources and install it again"),
     ("module.not_installed", "install the module package with i3cm-server module install first"),
-    ("module.read_only", "write in an operation or an after hook, not in a before hook"),
+    ("module.read_only", "write in an operation or an after hook, not in a before hook or an operation marked as a data source"),
     ("module.requires_inactive", "activate the modules this one requires first"),
     ("module.too_many_uploads", "split the work into several orders or let a drone upload the files"),
     ("module.trap", "the module code failed; report it to the module's authors"),
     ("module.unknown_carrier", "use a carrier the module declares"),
+    ("module.unknown_schedule", "run a schedule the module declares; GET /v1/catalog lists them"),
     ("module.unknown_operation", "call an operation the module declares; GET /v1/catalog lists them"),
     ("object.bad_id", "pass the object's id (a UUID)"),
     ("object.not_found", "check the id; you may lack read access to the object"),
     ("objects.too_many", "ask for fewer objects in one request"),
     ("operator.bad_request", "send the fields the operator request expects"),
+    ("operator.install_note", "the installation is in force after the next start of the server"),
     ("order.bad_expect", "use the id and _version of an object read earlier"),
+    ("order.bad_local", "give the object another ref; this name is reserved"),
     ("order.bad_ops", "send ops as a list of operations"),
     ("order.duplicate_ref", "give every created object its own ref"),
     ("order.empty", "send at least one operation"),
@@ -148,6 +165,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("path.ambiguous", "name the type of the step explicitly"),
     ("path.arguments", "pass the number of arguments the function takes"),
     ("path.bad_filter", "write the filter in the documented filter language"),
+    ("path.bad_room_step", "continue the path from the room to the people, e.g. _room.roomProject.projectMembers = %me"),
     ("path.function_not_allowed", "use only functions allowed in this place"),
     ("path.rights_form", "rights paths take the documented forms only"),
     ("path.syntax", "check the path syntax against the filter language documentation"),
@@ -157,6 +175,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("path.unknown_step", "use a reference end or attribute of the type at this step"),
     ("path.unknown_text", "use a text type the catalog defines"),
     ("precondition.bad_if_match", "send If-Match with the ETag of the object read earlier"),
+    ("profile.guardian_not_allowed", "only the module base brings guardian profiles; give the profile the rights it needs instead"),
     ("profile.foreign_room", "name only rooms of modules the module requires"),
     ("profile.unknown", "assign a profile of an active module; GET /v1/catalog lists them"),
     ("purge.not_confirmed", "repeat with --confirm <tenant name> (operator surface: \"confirm\")"),
@@ -205,6 +224,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("type.last", "delete the object instead of detaching its last type"),
     ("type.no_such_part", "the object has no type with this part: content needs a type with content (for example dms:Document), a text a type that declares it; attach such a type first or write to another object"),
     ("type.not_attached", "attach the type first"),
+    ("type.structural_subtype", "attach an own type with @requires to the base type instead of deriving from it"),
     ("type.unknown", "use a type of an active module; GET /v1/types lists them"),
     ("upload.bad_checksum", "send the sha256 as 64 hexadecimal characters"),
     ("upload.bad_filename", "use a file name without path separators"),
@@ -412,6 +432,16 @@ pub fn description_in(error_id: &str, lang: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// The note of a module installation follows Accept-Language like the hints.
+    #[test]
+    fn the_install_note_is_translated() {
+        let none = serde_json::Map::new();
+        let en = hint_in("operator.install_note", pick_language(None), &none).unwrap();
+        let de = hint_in("operator.install_note", pick_language(Some("de-DE,de;q=0.9")), &none).unwrap();
+        assert!(en.contains("next start"), "{en}");
+        assert!(de.contains("nächsten Start"), "{de}");
+    }
 
     fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap().flatten() {

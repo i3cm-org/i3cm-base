@@ -26,6 +26,26 @@ fn bad(code: &str, msg: &str, src: &str) -> BaseError {
     BaseError::invalid(code, msg.to_string()).with("expr", src)
 }
 
+/// The step to the room an object lies in directly (`_room`): no reference of the catalog but
+/// the room assignment (`object_state.room_id`), reaching the `base:Room` object. Only in rights
+/// paths and filters; there is no search up the room tree (`_room.parent` names the parent).
+pub const ROOM_STEP: &str = "_room";
+
+impl Step {
+    /// The step to the object's room (`_room`), not over a reference table.
+    pub fn is_room(&self) -> bool {
+        self.reference == ROOM_STEP
+    }
+}
+
+/// A step of a rights path or filter: `_room`, or a reference end as in [`step`].
+pub fn path_step(m: &Model, cur: &str, name: &str) -> Result<Step> {
+    if name == ROOM_STEP {
+        return Ok(Step { reference: ROOM_STEP.to_string(), from_holder: true, to: "base:Room".to_string() });
+    }
+    step(m, cur, name)
+}
+
 /// Resolve the reference end `name` seen from an object of type `cur`.
 pub fn step(m: &Model, cur: &str, name: &str) -> Result<Step> {
     let mut all = vec![];
@@ -97,10 +117,20 @@ pub fn rights_path(m: &Model, t: &str, src: &str) -> Result<RightsPath> {
     if path.len() > MAX_RIGHTS_STEPS {
         return Err(bad("path.too_long", "a rights path takes at most 3 steps", src).with("steps", path.len().to_string()));
     }
+    if path.last().is_some_and(|n| n == ROOM_STEP) {
+        return Err(bad(
+            "path.bad_room_step",
+            "`_room` leads to a room, which is never %me",
+            src,
+        )
+        .hint(
+            "continue from the room to the people, e.g. `_room.roomProject.projectMembers = %me`",
+        ));
+    }
     let mut cur = t.to_string();
     let mut steps = vec![];
     for n in &path {
-        let s = step(m, &cur, n).map_err(|e| e.with("expr", src))?;
+        let s = path_step(m, &cur, n).map_err(|e| e.with("expr", src))?;
         cur = s.to.clone();
         steps.push(s);
     }
@@ -151,13 +181,15 @@ pub enum Operand {
     Today,
     /// A date/time operand shifted by a quantity: `today() + 7 days` (op `+` or `-`, amount, unit).
     Shifted(Box<Operand>, &'static str, f64, String),
+    /// Number of values of a list attribute (`recipients.count()`); an absent list counts 0.
+    Count(AttrRef),
 }
 
 impl Operand {
     /// The attribute this operand reads, also through a shift (`due + 7 days`).
     pub fn attr_ref(&self) -> Option<&AttrRef> {
         match self {
-            Operand::Attr(a) => Some(a),
+            Operand::Attr(a) | Operand::Count(a) => Some(a),
             Operand::Shifted(b, ..) => b.attr_ref(),
             _ => None,
         }
@@ -189,6 +221,8 @@ pub enum Filter {
     /// The object itself is `me` (`_id = %me`: the caller's account or one of its groups), or
     /// was created by the caller (`_createdBy = %me`).
     Me(MeField),
+    /// The object reached over the path was created by the caller (`entry._createdBy = %me`).
+    CreatedByOver(Vec<Step>),
     /// Attribute is set (`exists()`) or not (`empty()`); over a path: some object has it set.
     AttrExists(AttrRef, bool),
     /// The path over reference ends reaches some object (`exists()`) or none (`empty()`).
@@ -219,7 +253,7 @@ impl Filter {
             Filter::Not(a) => a.joins(),
             Filter::Cmp(a, _, b) => op(a) + op(b),
             Filter::In(a, _) => op(a),
-            Filter::RefMe(s) | Filter::RefExists(s, _) => s.len(),
+            Filter::RefMe(s) | Filter::RefExists(s, _) | Filter::CreatedByOver(s) => s.len(),
             Filter::AttrExists(a, _) => a.steps.len(),
             _ => 0,
         }
@@ -234,7 +268,7 @@ impl Filter {
             Filter::Not(a) => a.steps(),
             Filter::Cmp(a, _, b) => op(a).into_iter().chain(op(b)).collect(),
             Filter::In(a, _) => op(a),
-            Filter::RefMe(s) | Filter::RefExists(s, _) => s.iter().collect(),
+            Filter::RefMe(s) | Filter::RefExists(s, _) | Filter::CreatedByOver(s) => s.iter().collect(),
             Filter::AttrExists(a, _) => a.steps.iter().collect(),
             _ => vec![],
         }
@@ -253,7 +287,7 @@ impl Filter {
         match self {
             Filter::And(a, b) | Filter::Or(a, b) => a.not_bindable().or_else(|| b.not_bindable()),
             Filter::Not(a) => a.not_bindable(),
-            Filter::RefMe(_) | Filter::Me(_) => Some("%me"),
+            Filter::RefMe(_) | Filter::Me(_) | Filter::CreatedByOver(_) => Some("%me"),
             Filter::RefExists(..) => Some("path"),
             Filter::Cmp(a, _, b) if timed(a) || timed(b) => Some("time"),
             _ if self.joins() > 0 => Some("path"),
@@ -266,7 +300,7 @@ impl Filter {
         match self {
             Filter::And(a, b) | Filter::Or(a, b) => a.uses_me() || b.uses_me(),
             Filter::Not(a) => a.uses_me(),
-            Filter::RefMe(_) | Filter::Me(_) => true,
+            Filter::RefMe(_) | Filter::Me(_) | Filter::CreatedByOver(_) => true,
             _ => false,
         }
     }
@@ -405,7 +439,7 @@ impl Lower<'_> {
         let mut cur = t.to_string();
         let mut steps = vec![];
         for n in names {
-            let s = step(self.m, &cur, n).map_err(|e| e.with("expr", self.src))?;
+            let s = path_step(self.m, &cur, n).map_err(|e| e.with("expr", self.src))?;
             cur = s.to.clone();
             steps.push(s);
         }
@@ -418,7 +452,8 @@ impl Lower<'_> {
     /// Attribute `name` readable at type `t`: its own, inherited, guaranteed host, or of an
     /// attachable type (absent when not attached).
     fn attr_owner(&self, t: &str, name: &str) -> Result<Option<String>> {
-        let scalar = |d: &crate::catalog::TypeDef| d.attributes.iter().any(|a| a.name == name && !a.list && crate::values::Col::of(&a.vt) != crate::values::Col::Json);
+        // lists too: `list = v` tests membership, `list.count()` and `list.empty()` its size
+        let scalar = |d: &crate::catalog::TypeDef| d.attributes.iter().any(|a| a.name == name && crate::values::Col::of(&a.vt) != crate::values::Col::Json);
         if let Some(d) = self.m.path_types(t).into_iter().find(|d| scalar(d)) {
             return Ok(Some(d.name.clone()));
         }
@@ -435,6 +470,11 @@ impl Lower<'_> {
         self.m.attachable_types(t).into_iter().filter(|d| !self.inactive.contains(Model::module_of(&d.name))).collect()
     }
 
+    /// Is the attribute a list?
+    fn is_list(&self, a: &AttrRef) -> bool {
+        self.m.type_def(&a.owner).and_then(|d| d.attributes.iter().find(|x| x.name == a.name)).is_some_and(|x| x.list)
+    }
+
     /// Column kind of an attribute operand.
     fn col_of(&self, a: &AttrRef) -> Option<crate::values::Col> {
         self.m.type_def(&a.owner)?.attributes.iter().find(|x| x.name == a.name).map(|x| crate::values::Col::of(&x.vt))
@@ -449,6 +489,7 @@ impl Lower<'_> {
             Operand::Content(_) => Some(Col::Text),
             Operand::Now | Operand::CreatedAt => Some(Col::Ts),
             Operand::Today => Some(Col::Date),
+            Operand::Count(_) => Some(Col::Int),
             Operand::Shifted(b, ..) => match self.kind(b) {
                 Some(Col::Date) | Some(Col::Ts) => Some(Col::Ts),
                 k => k,
@@ -460,11 +501,14 @@ impl Lower<'_> {
     /// Can a literal stand for a value of `o`? Checked like a value written to the attribute.
     fn lit_fits(&self, o: &Operand, v: &serde_json::Value) -> Result<()> {
         let fits = match o.attr_ref() {
+            _ if matches!(o, Operand::Count(_)) => v.is_i64(),
             Some(a) if !matches!(o, Operand::Shifted(..)) => {
                 let ad = self.m.type_def(&a.owner).and_then(|d| d.attributes.iter().find(|x| x.name == a.name)).cloned();
                 match ad {
                     Some(mut ad) => {
                         ad.required = false;
+                        // a list is compared with one of its values
+                        ad.list = false;
                         crate::values::to_val(&ad, v).is_ok()
                     }
                     None => false,
@@ -497,12 +541,19 @@ impl Lower<'_> {
             Expr::Lit(v) => Ok(Operand::Lit(v.clone())),
             Expr::Call(None, f, a) if f == "now" && a.is_empty() => Ok(Operand::Now),
             Expr::Call(None, f, a) if f == "today" && a.is_empty() => Ok(Operand::Today),
+            Expr::Call(Some(x), f, a) if f == "count" && a.is_empty() => {
+                let names = chain(x).ok_or_else(|| self.bad("path.bad_filter", "count() applies to a list attribute"))?;
+                match self.attr(t, &names)? {
+                    Some(r) if self.is_list(&r) => Ok(Operand::Count(r)),
+                    _ => Err(self.bad("path.bad_filter", "count() applies to a list attribute").with("name", names.last().cloned().unwrap_or_default())),
+                }
+            }
             Expr::Bin(op @ ("+" | "-"), a, b) => match b.as_ref() {
                 Expr::Lit(q) if q.get("quantity").is_some() => {
                     let base = self.operand(t, a)?;
-                    let date_attr = matches!(&base, Operand::Attr(x) if matches!(self.col_of(x), Some(crate::values::Col::Date | crate::values::Col::Ts)));
+                    let date_attr = matches!(&base, Operand::Attr(x) if !self.is_list(x) && matches!(self.col_of(x), Some(crate::values::Col::Date | crate::values::Col::Ts)));
                     if !(date_attr || matches!(base, Operand::Now | Operand::Today | Operand::CreatedAt)) {
-                        return Err(self.bad("path.bad_filter", "a quantity is added to now(), today() or a date attribute (once)"));
+                        return Err(self.bad("path.bad_filter", "a quantity is added to now(), today() or a date attribute that is not a list (once)"));
                     }
                     let n = q["quantity"].as_f64().unwrap_or(0.0);
                     Ok(Operand::Shifted(Box::new(base), op, n, q["unit"].as_str().unwrap_or("day").to_string()))
@@ -583,14 +634,24 @@ impl Lower<'_> {
                     _ => {}
                 }
                 let names = chain(other).ok_or_else(|| self.bad("path.bad_filter", "%me is compared with a reference path, `_id` or `_createdBy`"))?;
+                // `<path>._createdBy = %me`: the object reached was created by the caller
+                if names.len() > 1 && names.last().is_some_and(|n| n == "_createdBy") {
+                    let path = &names[..names.len() - 1];
+                    let (steps, _) = self.walk(t, path)?;
+                    return Ok(Filter::CreatedByOver(steps));
+                }
                 if names.len() > MAX_RIGHTS_STEPS {
                     return Err(self.bad("path.too_long", "a path takes at most 3 steps").with("steps", names.len().to_string()));
+                }
+                if names.last().is_some_and(|n| n == ROOM_STEP) {
+                    return Err(self.bad("path.bad_room_step", "`_room` leads to a room, which is never %me")
+                        .hint("continue from the room to the people, e.g. `_room.roomProject.projectMembers = %me`"));
                 }
                 // one step to %me is allowed in queries: it only reaches the caller's own carriers
                 let mut cur = t.to_string();
                 let mut steps = vec![];
                 for n in &names {
-                    let s = step(self.m, &cur, n).map_err(|e| e.with("expr", self.src))?;
+                    let s = path_step(self.m, &cur, n).map_err(|e| e.with("expr", self.src))?;
                     cur = s.to.clone();
                     steps.push(s);
                 }
@@ -615,7 +676,7 @@ impl Lower<'_> {
                     return Err(self.bad("path.bad_filter", "`in` needs at least one value"));
                 }
                 let o = self.operand(t, a)?;
-                if !matches!(o, Operand::Attr(_) | Operand::Content(_)) {
+                if !matches!(o, Operand::Attr(_) | Operand::Content(_) | Operand::Count(_)) {
                     return Err(self.bad("path.bad_filter", "`in` tests an attribute or a content field"));
                 }
                 for v in &vals {
@@ -631,6 +692,14 @@ impl Lower<'_> {
                     return Err(self.bad("path.bad_filter", "only one side of a comparison may follow references"));
                 }
                 let reads = |o: &Operand| o.attr_ref().is_some() || matches!(o, Operand::Content(_) | Operand::CreatedAt);
+                // a list attribute is tested for one value: `list = v` (contains), `list != v`
+                let list_side = |o: &Operand| matches!(o, Operand::Attr(a) if self.is_list(a));
+                if list_side(&l) || list_side(&r) {
+                    let other = if list_side(&l) { &r } else { &l };
+                    if !["=", "!="].contains(op) || !matches!(other, Operand::Lit(_)) {
+                        return Err(self.bad("path.bad_filter", "a list attribute is compared with = or != to one value (contains), or counted with count()"));
+                    }
+                }
                 if !reads(&l) && !reads(&r) {
                     return Err(self.bad("path.bad_filter", "a comparison needs an attribute or a content field"));
                 }

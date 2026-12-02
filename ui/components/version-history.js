@@ -1,0 +1,186 @@
+import { el } from "../lib/dom.js";
+import { versionList, diffStates, changeCount, showValue } from "../lib/versions.js";
+
+const T0 = (s) => s;
+let instances = 0;
+const T_VALUE = new Set(["own", "implied"]);
+const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
+const errLine = (e) => el("div", { class: "error" }, e?.message ?? String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
+
+/**
+ * <base-version-history>: the versions of one object (GET /v1/objects/{id}/versions) newest first,
+ * with time and account. A version opens the object as it was then (GET /v1/objects/{id}?at=v);
+ * two versions marked A and B are compared attribute by attribute (added, removed, changed;
+ * "only changes" hides the rest). Properties: `api`, `t` (texts), `objectId` (set it last: it loads).
+ * Accounts are shown by display name where the caller may read them, else by id.
+ */
+export class BaseVersionHistory extends HTMLElement {
+  t = T0;
+  pageSize = 50;
+  #id = null;
+  #versions = null;
+  #shown = 50;
+  #names = new Map();
+  #error = null;
+  #view = null;       // {version, state} or {a, b, diff}
+  #a = null; #b = null;
+  #onlyChanges = true;
+  #states = new Map();
+  #seq = 0;               // a newer load, open or compare makes older answers void
+  #uid = ++instances;     // radio groups per instance
+  #current = null;        // _version of the current state
+
+  set objectId(id) { this.#id = id; this.#versions = null; this.#view = null; this.#a = this.#b = null; this.#current = null; this.#states.clear(); this.load(); }
+  get objectId() { return this.#id; }
+  get view() { return this.#view; }
+
+  async load() {
+    const seq = ++this.#seq, id = this.#id;
+    this.#error = null; this.render();
+    try {
+      const [list, cur] = await Promise.all([
+        // the server pages the list: the newest page (up to 1000 versions) is the one shown
+        this.api(`/v1/objects/${encodeURIComponent(id)}/versions?newest=true`).then((r) => r.json()),
+        this.api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()),
+      ]);
+      const vs = versionList(list);
+      // the list names versions in which the object's own data changed; a newer version of the
+      // object (e.g. a changed reference) is shown on top as the current state
+      if (cur?._version != null && !vs.some((v) => v.version === cur._version))
+        vs.unshift({ version: cur._version, at: null, account: null, previous: vs[0]?.version ?? null, unlisted: true });
+      await this.#loadNames(vs.slice(0, this.pageSize));
+      if (seq !== this.#seq) return;
+      this.#current = cur?._version ?? null;
+      this.#versions = vs;
+      this.#shown = this.pageSize;
+      // marked in advance: the newest version (B) and the one before it (A); compared on request
+      if (vs.length > 1) { this.#a = vs[1].version; this.#b = vs[0].version; }
+      else if (vs.length) this.#b = vs[0].version;
+    } catch (e) { if (seq !== this.#seq) return; this.#error = e; this.#versions ??= []; }
+    this.render();
+  }
+
+  async #loadNames(vs) {
+    const ids = [...new Set(vs.map((v) => v.account).filter((a) => a && !this.#names.has(a)))];
+    // at most 200 ids per request; accounts that cannot be read keep their id (and are not asked again)
+    for (let i = 0; i < ids.length; i += 200) {
+      const chunk = ids.slice(i, i + 200);
+      try {
+        const r = await (await this.api("/v1/objects/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: chunk }) })).json();
+        for (const o of r.objects ?? []) this.#names.set(o.id, o.types?.[0]?.displayName || o.id);
+      } catch { /* names are a courtesy */ }
+      for (const a of chunk) if (!this.#names.has(a)) this.#names.set(a, a);
+    }
+  }
+
+  async #state(v) {
+    if (!this.#states.has(v)) this.#states.set(v, this.api(`/v1/objects/${encodeURIComponent(this.#id)}?at=${encodeURIComponent(v)}`).then((r) => r.json()).catch((e) => { this.#states.delete(v); throw e; }));
+    return this.#states.get(v);
+  }
+
+  /** Show the object as it was at version `v`. */
+  async open(v) {
+    const seq = ++this.#seq;
+    this.#error = null;
+    try { const state = await this.#state(v); if (seq !== this.#seq) return null; this.#view = { version: v, state }; }
+    catch (e) { if (seq !== this.#seq) return null; this.#error = e; }
+    this.render();
+    return this.#view;
+  }
+
+  /** Mark `v` as side A (older) or B (newer) of the comparison. */
+  mark(side, v) { if (side === "a") this.#a = v; else this.#b = v; this.render(); }
+
+  /** Compare A with B (or the given versions); the older one is always the left side. */
+  async compare(a = this.#a, b = this.#b) {
+    if (a == null || b == null) return null;
+    const [x, y] = a <= b ? [a, b] : [b, a];
+    const seq = ++this.#seq;
+    this.#a = x; this.#b = y; this.#error = null;
+    try {
+      const [sa, sb] = await Promise.all([this.#state(x), this.#state(y)]);
+      if (seq !== this.#seq) return null;
+      this.#view = { a: x, b: y, diff: diffStates(sa, sb) };
+    } catch (e) { if (seq !== this.#seq) return null; this.#error = e; }
+    this.render();
+    return this.#view;
+  }
+
+  async more() {
+    const id = this.#id;
+    this.#shown += this.pageSize;
+    await this.#loadNames(this.#versions.slice(0, this.#shown));
+    // only another object makes the answer void (an open or compare meanwhile does not)
+    if (id !== this.#id || !this.#versions) return;
+    this.render();
+  }
+
+  render() {
+    const active = globalThis.document?.activeElement;
+    const focus = active && this.contains?.(active) ? active.getAttribute?.("data-focus") : null;
+    this.#render();
+    if (focus) this.querySelector?.(`[data-focus="${CSS.escape(focus)}"]`)?.focus();
+  }
+
+  #render() {
+    const t = this.t;
+    if (this.#versions == null) return this.replaceChildren(this.#error ? errLine(this.#error) : el("fluent-spinner", { size: "tiny" }));
+    const vs = this.#versions;
+    const when = (s) => { if (!s) return ""; try { return new Date(s).toLocaleString(this.lang || undefined); } catch { return new Date(s).toLocaleString(); } };
+    const who = (a) => (a ? this.#names.get(a) ?? a : "—");
+    const radio = (side, v) => el("input", { type: "radio", name: `vh-${this.#uid}-${side}`, "data-focus": `${side}-${v.version}`, "aria-label": fill(t(side === "a" ? "Side A, version {v}" : "Side B, version {v}"), { v: v.version }), checked: (side === "a" ? this.#a : this.#b) === v.version, onchange: () => this.mark(side, v.version) });
+    const list = el("table", { class: "vh-list" },
+      el("thead", {}, el("tr", {}, ...[t("Version"), t("Time"), t("Account"), "A", "B", t("Action")].map((h) => el("th", { scope: "col" }, h)))),
+      el("tbody", {}, vs.slice(0, this.#shown).map((v, i) => el("tr", { "data-version": v.version, class: this.#view?.version === v.version ? "vh-open" : "" },
+        el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : "", v.unlisted ? el("div", { class: "gv-info" }, t("changes the list does not name")) : null),
+        el("td", {}, when(v.at)), el("td", {}, v.unlisted ? "" : who(v.account)),
+        el("td", {}, radio("a", v)), el("td", {}, radio("b", v)),
+        el("td", {}, el("fluent-button", { size: "small", "data-focus": `show-${v.version}`, onclick: () => this.#reveal(this.open(v.version)) }, t("Show")), " ",
+          v.previous != null ? el("fluent-button", { size: "small", "data-focus": `changes-${v.version}`, onclick: () => this.#reveal(this.compare(v.previous, v.version)) }, t("Changes")) : null)))));
+    this.replaceChildren(el("div", { class: "vh" },
+      vs.length ? el("div", { class: "vh-bar" },
+        el("span", { class: "gv-info" }, fill(t("{n} versions"), { n: vs.length })),
+        el("fluent-button", { size: "small", appearance: "primary", "data-focus": "compare", disabled: this.#a == null || this.#b == null || this.#a === this.#b, onclick: () => this.#reveal(this.compare()) }, t("Compare A with B")),
+        el("label", {}, el("input", { type: "checkbox", "data-focus": "only", checked: this.#onlyChanges, onchange: (ev) => { this.#onlyChanges = !!ev.target.checked; this.render(); } }), " ", t("only changes"))) : this.#error ? null : el("p", { class: "empty" }, t("No versions.")),
+      this.#error ? errLine(this.#error) : null,
+      vs.length ? list : null,
+      vs.length > this.#shown ? el("fluent-button", { size: "small", "data-focus": "more", onclick: () => this.more() }, t("Load more")) : null,
+      this.#view ? (this.#view.diff ? this.#renderDiff() : this.#renderState()) : null));
+  }
+
+  /** After a click: the focus goes to what was opened, so it is read out. */
+  async #reveal(p) { if (await p) this.querySelector?.(".vh-view")?.focus?.(); }
+
+  /** A value as shown: the kind of a type row ("own", "implied") in the frame's language. */
+  #value(row, v) {
+    if (row.group === "type" && T_VALUE.has(v)) return this.t(v);
+    if (typeof v === "boolean") return this.t(v ? "yes" : "no");
+    return showValue(v);
+  }
+
+  #renderState() {
+    const t = this.t, { version, state } = this.#view;
+    // system rows only where they say something: no empty text list, "deleted" only when deleted
+    const rs = diffStates(null, state).filter((r) => r.group !== "system" || (r.after != null && r.after !== false && !(Array.isArray(r.after) && !r.after.length)));
+    return el("section", { class: "panel vh-state vh-view", tabindex: "-1", "data-at": version },
+      el("h3", {}, fill(t("State at version {v}"), { v: version }), state.deleted ? ` — ${t("deleted")}` : ""),
+      el("table", {}, el("thead", {}, el("tr", {}, el("th", { scope: "col" }, t("Type")), el("th", { scope: "col" }, t("Attribute")), el("th", { scope: "col" }, t("Value")))),
+        el("tbody", {}, rs.map((r) => el("tr", {}, el("td", {}, r.group === "system" ? "" : r.type ?? ""), el("td", {}, r.group === "type" ? t("type") : r.label), el("td", {}, this.#value(r, r.after)))))));
+  }
+
+  #renderDiff() {
+    const t = this.t, { a, b, diff } = this.#view;
+    const c = changeCount(diff);
+    const shown = this.#onlyChanges ? diff.filter((d) => d.kind !== "same") : diff;
+    const mark = { added: "+", removed: "−", changed: "~", same: "" };
+    return el("section", { class: "panel vh-diff vh-view", tabindex: "-1", "data-a": a, "data-b": b },
+      el("h3", {}, fill(t("Version {a} → {b}"), { a, b })),
+      el("p", { class: "gv-info" }, fill(t("{added} added, {removed} removed, {changed} changed"), c)),
+      shown.length ? el("table", {}, el("thead", {}, el("tr", {}, ...["", t("Type"), t("Attribute"), fill(t("Version {v}"), { v: a }), fill(t("Version {v}"), { v: b })].map((h) => el("th", { scope: "col" }, h)))),
+        el("tbody", {}, shown.map((d) => el("tr", { class: `vh-${d.kind}`, "data-kind": d.kind, "data-key": d.key },
+          el("td", { class: "vh-mark", "aria-label": t(d.kind) }, mark[d.kind]), el("td", {}, d.group === "system" ? "" : d.type ?? ""),
+          el("td", {}, d.group === "type" ? t("type") : d.label), el("td", { class: "vh-before" }, this.#value(d, d.before)), el("td", { class: "vh-after" }, this.#value(d, d.after))))))
+        : el("p", { class: "empty" }, t("No differences.")));
+  }
+}
+customElements.define("base-version-history", BaseVersionHistory);

@@ -58,6 +58,19 @@ mod tests {
     }
 
     #[test]
+    fn a_module_cannot_derive_from_a_structural_type() {
+        let mut c = catalog();
+        let mut room = c["types"][1].clone();
+        room["name"] = json!("base:Room");
+        room["ns"] = json!("base");
+        room["local"] = json!("Room");
+        c["types"].as_array_mut().unwrap().push(room);
+        c["types"][2]["extends"] = json!("base:Room");
+        let e = Model::new(serde_json::from_value(c).unwrap()).unwrap_err();
+        assert_eq!(e.error_id, "type.structural_subtype");
+    }
+
+    #[test]
     fn rejects_unknown_supertype_and_reserved_names() {
         let mut c = catalog();
         c["types"][2]["extends"] = json!("m:Nope");

@@ -21,6 +21,7 @@ pub mod purge;
 pub mod schema;
 pub mod session;
 pub mod sql;
+pub mod sync_gate;
 pub mod tenant;
 pub mod uploads;
 pub mod write;
@@ -41,6 +42,14 @@ pub use order::{Op, Order, OrderResult};
 /// hooks as `POST /v1/orders`.
 pub trait OrderRunner: Send + Sync {
     fn run<'a>(&'a self, store: &'a Store, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>>;
+
+    /// Run the lifecycle hooks (`on: "activate"` or `"upgrade"`) of a module inside the open order
+    /// of its activation or sync, as the module's carrier. The session comes back still open; on
+    /// an error it is aborted and the activation or sync fails as a whole.
+    fn lifecycle<'a>(&'a self, store: &'a Store, session: session::Session, tenant: uuid::Uuid, module: &'a str, on: &'a str, params: serde_json::Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<session::Session>> + Send + 'a>> {
+        let _ = (store, tenant, module, on, params);
+        Box::pin(async move { Ok(session) })
+    }
 }
 
 /// Seconds a request waits for a database connection before it fails.
@@ -67,6 +76,12 @@ pub struct Store {
     /// Installed workers as the runtime loaded them (for the control panel).
     pub(crate) workers_info: Arc<std::sync::RwLock<Vec<serde_json::Value>>>,
     pub(crate) queue_cache: Arc<std::sync::Mutex<std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, std::result::Result<i64, (String, String)>)>>>,
+    /// A clock set for tests (`today()` is computed from it); `None`: the real time.
+    clock: Arc<std::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
+    /// The server's time zone from `I3CM_TIMEZONE`, checked when connecting.
+    zone: Arc<std::sync::RwLock<Zone>>,
+    /// The tenant sync gate of this process (see [`sync_gate`]).
+    pub(crate) gate: Arc<sync_gate::SyncGate>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -78,7 +93,49 @@ pub struct Auth {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// The zone `today()` is the calendar day of (see [`i3cm_core::i18n::Zone`]).
+pub use i3cm_core::i18n::Zone;
+
 impl Store {
+    /// The zone of `today()` for a tenant: its `timeZone`; else `I3CM_TIMEZONE` (a zone name, or a
+    /// fixed offset such as `+01:00`); else UTC. The zone of the database session plays no part.
+    pub fn zone_of(&self, ctx: &Ctx) -> Zone {
+        ctx.time_zone
+            .as_deref()
+            .and_then(Zone::parse)
+            .unwrap_or_else(|| self.default_zone())
+    }
+
+    /// The server's zone (`I3CM_TIMEZONE`, checked at start; UTC when unset).
+    pub fn default_zone(&self) -> Zone {
+        self.zone
+            .read()
+            .map(|z| z.clone())
+            .unwrap_or(Zone::Offset(0))
+    }
+
+    /// Now, or the clock set for a test.
+    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.clock.read().ok().and_then(|c| *c).unwrap_or_else(chrono::Utc::now)
+    }
+
+    /// Set the clock `today()` is computed from (tests only, feature `test-hooks`); `None` goes
+    /// back to the real time.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_test_clock(&self, t: Option<chrono::DateTime<chrono::Utc>>) {
+        if let Ok(mut c) = self.clock.write() {
+            *c = t;
+        }
+    }
+
+    /// Set the server's zone as if `I3CM_TIMEZONE` said so (tests only, feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_test_default_zone(&self, z: Zone) {
+        if let Ok(mut c) = self.zone.write() {
+            *c = z;
+        }
+    }
+
     /// Register the runner that adds the hooks of module code to every order (module runtime).
     /// Tell the store which workers are installed (the runtime does at start).
     pub fn set_workers_info(&self, list: Vec<serde_json::Value>) {
@@ -103,9 +160,79 @@ impl Store {
         cfg.pool = Some(pc);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
-        let mut store = Store { pool, model: Arc::new(model), i18n: Arc::new(i18n), trigram: false, runner: Default::default(), files: None, turns: Default::default(), streams: Default::default(), queue_cache: Default::default(), workers_info: Default::default() };
+        // module syncs share slots; each holds up to three connections while it runs (the
+        // tenant's sync lock, the module's transaction, one for module code), and a reserve of
+        // the pool stays for requests
+        let slots = sync_gate::slots_for(pool_size, std::env::var("I3CM_MODULE_SYNC_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()));
+        let lock_secs = std::env::var("I3CM_MODULE_SYNC_LOCK_TIMEOUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(sync_gate::LOCK_TIMEOUT_SECS);
+        let gate = Arc::new(sync_gate::SyncGate::new(&model, slots, lock_secs));
+        let mut store = Store {
+            pool,
+            model: Arc::new(model),
+            i18n: Arc::new(i18n),
+            trigram: false,
+            runner: Default::default(),
+            files: None,
+            turns: Default::default(),
+            streams: Default::default(),
+            queue_cache: Default::default(),
+            workers_info: Default::default(),
+            clock: Default::default(),
+            zone: Arc::new(std::sync::RwLock::new(Zone::Offset(0))),
+            gate,
+        };
+        let zone = Zone::from_env().map_err(|m| {
+            BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")
+                .with("detail", m)
+                .hint("set an IANA name such as Europe/Berlin or a fixed offset such as +01:00")
+        })?;
         store.trigram = store.migrate().await?;
+        if let Zone::Named(n) = &zone {
+            store
+                .check_zone_known(n)
+                .await
+                .map_err(|e| e.with("setting", "I3CM_TIMEZONE"))?;
+        }
+        *store.zone.write().unwrap_or_else(|e| e.into_inner()) = zone;
+        store.revoke_foreign_guardians().await?;
         Ok(store)
+    }
+
+    /// Guardian profiles come only from `base`: rows of an earlier version marking a module's
+    /// profile as guardian are switched off at every start, each change logged.
+    async fn revoke_foreign_guardians(&self) -> Result<()> {
+        let c = self.client().await?;
+        let rows = c
+            .query("UPDATE profile SET guardian=false WHERE guardian AND split_part(name, ':', 1) <> 'base' RETURNING tenant_id, name", &[])
+            .await
+            .map_err(db)?;
+        for r in rows {
+            tracing::warn!(tenant = %r.get::<_, uuid::Uuid>(0), profile = %r.get::<_, String>(1), "guardian flag removed from a module profile: only the module base brings guardian profiles");
+        }
+        Ok(())
+    }
+
+    /// A zone name the database knows as well (every IANA name is checked against
+    /// `pg_timezone_names`, so that SQL can convert with it): `tenant.bad_time_zone` otherwise.
+    pub(crate) async fn check_zone_known(&self, name: &str) -> Result<()> {
+        let bad = || {
+            BaseError::invalid("tenant.bad_time_zone", "not a known time zone name")
+                .with("timeZone", name.to_string())
+                .hint("use an IANA name such as Europe/Berlin")
+        };
+        if i3cm_core::i18n::iana_zone(name).is_none() {
+            return Err(bad());
+        }
+        let c = self.client().await?;
+        let known: bool = c
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)",
+                &[&name],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if known { Ok(()) } else { Err(bad()) }
     }
 
     /// Wait for the write turn of a tenant in this process (see `turns`); held until dropped.

@@ -69,6 +69,14 @@ administrator while the second one has not yet redeemed an invitation is refused
 administrator and let them sign in first. If all administrators lost their way in anyway, the operator
 issues a new start token (`i3cm-server create-token`).
 
+## Time zone
+
+`today()` in views, filters and rights conditions is the calendar day in the tenant's time zone. Set
+it as a tenant administrator with `PUT /v1/tenant/time-zone {"timeZone": "Europe/Berlin"}` (an IANA
+name, with summer time); `{"timeZone": null}` falls back to the server's `I3CM_TIMEZONE`, else UTC.
+`GET /v1/me` shows it under `_tenant.timeZone`. The change is in force from the next query and is
+audited; an unknown name is refused (`tenant.bad_time_zone`).
+
 ## Inviting people
 
 A person is one object with two parts: `base:Person` (the person) and `base:PersonAccount` (the

@@ -31,11 +31,94 @@ impl Guest for Example {
                 let id = note(&sys, args["title"].as_str().unwrap_or("stamped"))?;
                 Ok(json!({ "id": id, "as": sys.me(), "caller": conn.me() }).to_string())
             }
+            // a hook handler acting as the carrier its operation lists (named without namespace)
+            "stampHook" => {
+                let sys = conn.impersonate("system")?;
+                let id = args["id"].as_str().unwrap_or_default();
+                let ops = json!([{ "op": "create", "ref": format!("stamped-{id}"), "types": { "example:Note": { "title": format!("stamped by hook {id}"), "author": sys.me() } } }]);
+                sys.order(&ops.to_string())?;
+                Ok(json!({ "as": sys.me() }).to_string())
+            }
+            "stampMe" => {
+                note(conn, "stamp me")?;
+                Ok("{}".into())
+            }
+            // "first" and, when given, "second" as two order() calls; with "refuse" an own error
+            // when the first one reports conflicts (values unique per room taken already)
+            "uniqueProbe" => {
+                let parse = |r: String| serde_json::from_str::<Value>(&r).map_err(|e| e.to_string());
+                let first = parse(conn.order(&args["first"].to_string())?)?;
+                let taken = first["conflicts"].as_array().is_some_and(|c| !c.is_empty());
+                if taken && args["refuse"] == true {
+                    return Err(json!({ "error_id": "example.duplicate", "description": "the value is taken in this room", "params": {}, "status": 409 }).to_string());
+                }
+                let second = if args["second"].is_array() { parse(conn.order(&args["second"].to_string())?)? } else { Value::Null };
+                Ok(json!({ "first": first, "second": second }).to_string())
+            }
+            // as the carrier: two notes, the second linked below the first (the caller may read neither)
+            "stampLinked" => {
+                let sys = conn.impersonate("system")?;
+                let ops = json!([
+                    { "op": "create", "ref": "a", "types": { "example:Note": { "title": "linked parent", "author": sys.me() } } },
+                    { "op": "create", "ref": "b", "types": { "example:Note": { "title": "linked child", "author": sys.me() } } },
+                    { "op": "link", "reference": "example:Note.parent", "from": "b", "to": "a" }
+                ]);
+                sys.order(&ops.to_string())?;
+                Ok("{}".into())
+            }
+            // lifecycle hook (activate, upgrade): the templates the module needs, found by
+            // purpose; one that exists is left as it is (a user may have changed it), a missing
+            // one comes back. The last run is noted with its versions (purpose `setup-log`). A
+            // template with purpose `refuse` makes it fail (tests: a failing hook refuses the
+            // activation or sync as a whole).
+            "setup" => {
+                let on = args["on"].as_str().unwrap_or_default();
+                if on != "activate" && on != "upgrade" {
+                    return Err(json!({ "error_id": "example.hook_only", "description": "setup runs as a lifecycle hook", "params": {} }).to_string());
+                }
+                let find = |purpose: &str| -> Result<Vec<Value>, String> {
+                    let raw = conn.query("example:Template", &json!({ "purpose": purpose }).to_string())?;
+                    Ok(serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())?.as_array().cloned().unwrap_or_default())
+                };
+                if !find("refuse")?.is_empty() {
+                    return Err(json!({ "error_id": "example.setup_refused", "description": "a template asks setup to refuse", "params": {} }).to_string());
+                }
+                let mut ops = vec![];
+                for (purpose, title) in [("welcome", "Welcome"), ("guide", "How to use the example")] {
+                    if find(purpose)?.is_empty() {
+                        ops.push(json!({ "op": "create", "ref": purpose, "types": { "example:Template": { "purpose": purpose, "title": title } } }));
+                    }
+                }
+                // a label asked for by a template (the carrier may create labels only under a condition)
+                if let Some(code) = find("label-probe")?.first().and_then(|t| {
+                    t["parts"].as_array()?.iter().find(|p| p["type"] == "example:Template")?["attributes"]["title"].as_str().map(str::to_string)
+                }) {
+                    ops.push(json!({ "op": "create", "ref": "probe", "types": { "example:Label": { "code": code } } }));
+                }
+                let log = format!("{on} {} -> {}", args["from"].as_str().unwrap_or("-"), args["to"].as_str().or(args["version"].as_str()).unwrap_or("-"));
+                match find("setup-log")?.first().and_then(|n| n["id"].as_str().map(str::to_string)) {
+                    Some(id) => ops.push(json!({ "op": "update", "id": id, "types": { "example:Template": { "title": log } } })),
+                    None => ops.push(json!({ "op": "create", "ref": "log", "types": { "example:Template": { "purpose": "setup-log", "title": log } } })),
+                }
+                conn.order(&Value::Array(ops).to_string())?;
+                Ok("{}".into())
+            }
             "stampDenied" => {
                 let sys = conn.impersonate("example:system")?;
                 Ok(json!({ "as": sys.me() }).to_string())
             }
             "callGreet" => conn.call("example:greet", &json!({ "name": "nested" }).to_string()),
+            // data source: reading works; with `write: true` it tries to write and is refused
+            "noteData" => {
+                if args["write"].as_bool() == Some(true) {
+                    note(conn, "written by a data source")?;
+                }
+                Ok(json!({ "me": conn.me(), "read": true }).to_string())
+            }
+            // a data source calling a writing operation: the callee inherits the read-only handle
+            "sourceCallsWriter" => conn.call("example:addNote", &json!({ "title": "via a data source" }).to_string()),
+            // an ordinary operation calling the data source (which still may not write)
+            "callNoteData" => conn.call("example:noteData", &json!({ "write": true }).to_string()),
             "checkNote" => {
                 let title = args["op"]["types"]["example:Note"]["title"].as_str().unwrap_or("");
                 if title.contains("forbidden") {
@@ -105,6 +188,12 @@ impl Guest for Example {
                 }
                 Ok("{}".into())
             }
+            // a query passed through: {"filter": {...}}; answers the host's result or its error
+            "rawQuery" => {
+                let raw = conn.query("example:Note", &args["filter"].to_string())?;
+                let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                Ok(json!({ "result": v }).to_string())
+            }
             // all open notes due before a time, read page by page through the filter expression
             "findOpen" => {
                 let mut after = Value::Null;
@@ -150,6 +239,36 @@ impl Guest for Example {
             }
             // hooks on references: a link at `parent` (or an unlink at `children`) of a note whose
             // title contains "linkhook" writes a log note naming end and other object
+            // after create of a document: an attach (op.op = "attach") named "attachlog" leaves a note
+            "onAttached" => {
+                let title = args["op"]["types"]["example:Doc"]["name"].as_str().unwrap_or("");
+                if args["op"]["op"] == "attach" && title.contains("attachlog") {
+                    let t = format!("attached {} {}", args["id"].as_str().unwrap_or(""), args["op"]["id"].as_str().unwrap_or(""));
+                    let ops = json!([{ "op": "create", "types": { "example:Note": { "title": t, "author": conn.me() } } }]);
+                    conn.order(&ops.to_string())?;
+                }
+                Ok("{}".into())
+            }
+            // before delete of the note part: a detach of a note titled "nodetach" is refused
+            "onNoteDelete" => {
+                if args["op"]["op"] != "detach" {
+                    return Ok("{}".into());
+                }
+                let id = args["id"].as_str().unwrap_or_default();
+                let v: Value = serde_json::from_str(&conn.get(id)?).map_err(|e| e.to_string())?;
+                let title = v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or("").to_string();
+                if title.contains("nodetach") {
+                    return Err(json!({ "error_id": "example.no_detach", "description": "this note must stay attached", "params": { "type": args["type"] } }).to_string());
+                }
+                Ok("{}".into())
+            }
+            // before delete of a document: a detach of another type must not reach it
+            "onDocDelete" => {
+                if args["op"]["op"] == "detach" && args["op"]["type"] != "example:Doc" {
+                    return Err(json!({ "error_id": "example.wrong_hook", "description": "the document hook ran for another type's detach", "params": {} }).to_string());
+                }
+                Ok("{}".into())
+            }
             "onLink" => {
                 let id = args["id"].as_str().unwrap_or_default();
                 let v: Value = serde_json::from_str(&conn.get(id)?).map_err(|e| e.to_string())?;

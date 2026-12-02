@@ -58,6 +58,9 @@ pub struct ConnRep {
     op: String,
     depth: u32,
     writable: bool,
+    /// Why the handle may only read: a hook before the write, or a data source (or a frame it
+    /// called).
+    read_only: &'static str,
 }
 
 /// The order shared by all frames.
@@ -151,10 +154,16 @@ impl WasiView for HostState {
 struct Inner {
     engine: Engine,
     pres: HashMap<String, ModulePre<HostState>>,
+    /// Modules whose code changed after the start check: not compiled; their operations and hooks
+    /// answer `module.code_changed`, the other modules run.
+    changed: std::collections::BTreeSet<String>,
     model: Arc<Model>,
     ticks: Arc<AtomicU64>,
     /// Named filters that hooks are bound to, with those hooks.
     bound: Vec<Bound>,
+    /// Tenants and modules whose lifecycle hooks have run for the installed version (installed
+    /// versions change only with a restart, so a pair once found here stays).
+    synced: std::sync::Mutex<HashMap<(Uuid, String), std::time::Instant>>,
 }
 
 /// A named filter bound to filter hooks (`on: enter | leave`).
@@ -219,6 +228,7 @@ fn err(e: BaseError) -> String {
         i3cm_core::ErrorKind::Conflict => 409,
         i3cm_core::ErrorKind::Unprocessable => 422,
         i3cm_core::ErrorKind::Internal => 500,
+        i3cm_core::ErrorKind::Unavailable => 503,
     };
     let mut v = serde_json::to_value(&e).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {
@@ -238,6 +248,7 @@ impl Runtime {
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
         Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker: {e}")))?;
         let mut pres = HashMap::new();
+        let mut changed = std::collections::BTreeSet::new();
         for m in &store.model.catalog.modules {
             if m.operations.is_empty() {
                 continue;
@@ -246,6 +257,17 @@ impl Runtime {
             let bytes = std::fs::read(&path).map_err(|e| {
                 BaseError::internal(format!("module code missing: {e}")).with("module", m.name.clone()).with("path", path.display().to_string())
             })?;
+            // the code checked at the start (kept package or image bundle): the bytes compiled
+            // are those read here, and they must be the checked ones
+            if let Some(code) = store.model.code.get(&m.name) {
+                let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+                if code.wasm.as_deref() != Some(got.as_str()) {
+                    // only this module is left without code; the start goes on (partial failure)
+                    tracing::error!(module = %m.name, "module code differs from the checked package or bundle; the file changed after the start check; its operations and hooks are refused");
+                    changed.insert(m.name.clone());
+                    continue;
+                }
+            }
             let comp = Component::new(&engine, &bytes).map_err(|e| BaseError::internal(format!("module code invalid: {e}")).with("module", m.name.clone()))?;
             let pre = linker.instantiate_pre(&comp).and_then(ModulePre::new).map_err(|e| BaseError::internal(format!("module code does not fit the kernel: {e}")).with("module", m.name.clone()))?;
             pres.insert(m.name.clone(), pre);
@@ -261,7 +283,7 @@ impl Runtime {
             });
         }
         let bound = bound_filters(&store.model)?;
-        let inner = Arc::new(Inner { engine, pres, model: store.model.clone(), ticks, bound });
+        let inner = Arc::new(Inner { engine, pres, changed, model: store.model.clone(), ticks, bound, synced: Default::default() });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
         store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
         // workers installed next to the modules (`<dir>/workers/<name>/`)
@@ -279,92 +301,62 @@ impl Runtime {
         &self.workers
     }
 
-    fn shared(&self, session: Session) -> Arc<Shared> {
-        shared_with(&self.inner, &self.store, session)
-    }
-
     fn declared(&self, module: &str, op: &str) -> bool {
         self.inner.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op))
     }
 
+    /// Modules whose code changed after the start check (not compiled, refused).
+    pub fn code_changed(&self) -> Vec<String> {
+        self.inner.changed.iter().cloned().collect()
+    }
+
     /// Run an operation of a module as one order in the caller's identity.
     pub async fn run_op(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>) -> IResult<Value> {
+        if self.inner.changed.contains(module) {
+            return Err(code_changed(module));
+        }
         if !self.declared(module, op) || !self.inner.pres.contains_key(module) {
             return Err(BaseError::not_found("module.unknown_operation", "no such operation").with("module", module).with("op", op));
         }
         let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: tool.map(Into::into) };
         let session = self.store.begin(ctx, &audit).await?;
-        self.run_in(session, ctx, module, op, params).await
+        let (mut v, written) = self.run_in_reporting(session, ctx, module, op, params).await?;
+        // over REST the answer also says what the operation wrote (the kernel's account, not the
+        // module's); an object answer gets `_written`, other answers stay as they are
+        if let Value::Object(o) = &mut v {
+            match (tool, written) {
+                (Some("api"), Some(w)) => {
+                    o.insert("_written".into(), serde_json::to_value(w).unwrap_or_default());
+                }
+                // the key is the kernel's: a module's own `_written` never reaches a caller
+                _ => {
+                    o.remove("_written");
+                }
+            }
+        }
+        Ok(v)
     }
 
     /// Run an operation inside an already open session (scheduler: the claim is part of it).
+    /// The answer is the module's own; what the order wrote stays out of it.
     pub(crate) async fn run_in(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<Value> {
-        let order = self.shared(session);
-        let res = run_frame(self.inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, params.to_string()).await;
-        // a kernel error keeps its kind (status): it is not passed through the module's error text
-        let mut kernel: Option<BaseError> = None;
-        match &res {
-            Ok(Ok(_)) => {
-                if let Some(e) = order.failure() {
-                    kernel = Some(e);
-                } else {
-                    let mut c = ctx.clone();
-                    let end = async {
-                        settle(&self.inner, &order, &mut c).await?;
-                        run_commit_hooks(&self.inner, &order, &mut c).await
-                    };
-                    // the first failed order or call of the module comes first: a later error
-                    // may only be its consequence (an aborted transaction)
-                    if let Err(e) = end.await {
-                        kernel = Some(order.failure().unwrap_or(e));
-                    } else if let Some(e) = order.failure() {
-                        kernel = Some(e);
-                    }
-                }
-            }
-            // the module passed on the error of a failed order or call: the kernel's own error
-            // keeps its status
-            Ok(Err(e)) => {
-                if let Some(f) = order.failure() {
-                    if module_error(e).error_id == f.error_id {
-                        kernel = Some(f);
-                    }
-                }
-            }
-            Err(_) => {}
-        }
-        let session = order.session.lock().await.take();
-        let Some(session) = session else { return Err(BaseError::internal("order lost its session")) };
-        if let Some(e) = kernel {
-            session.discard_staged(&self.store);
+        Ok(self.run_in_reporting(session, ctx, module, op, params).await?.0)
+    }
+
+    /// Run an operation inside an already open session; also returns what the order wrote.
+    async fn run_in_reporting(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Value, Option<i3cm_store::order::Written>)> {
+        // a module whose lifecycle hooks have not run for the installed version (a failed
+        // upgrade) answers nothing until they have
+        if let Err(e) = module_gate(&self.inner, &self.store, session.client(), ctx.tenant, module).await {
             session.abort().await;
-            return Err(e.with("module", module).with("op", op));
+            return Err(e.with("op", op));
         }
-        match res {
-            Ok(Ok(out)) => {
-                let mut c = ctx.clone();
-                let v: Value = serde_json::from_str(&out).unwrap_or(Value::String(out));
-                // the answer is recorded with the data: a repeat after a crash finds it
-                let mut session = session;
-                session.set_answer(v.clone());
-                session.finish(&self.store, &mut c, true).await?;
-                Ok(v)
-            }
-            Ok(Err(e)) => {
-                session.discard_staged(&self.store);
-                session.abort().await;
-                Err(module_error(&e).with("module", module).with("op", op))
-            }
-            Err(trap) => {
-                session.discard_staged(&self.store);
-                session.abort().await;
-                let timeout = is_timeout(&trap);
-                Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "module code failed, order aborted")
-                    .with("module", module)
-                    .with("op", op)
-                    .with("detail", format!("{trap:#}")))
-            }
-        }
+        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params).await?;
+        let mut c = ctx.clone();
+        // the answer is recorded with the data: a repeat after a crash finds it
+        session.set_answer(v.clone());
+        let done = session.finish(&self.store, &mut c, true).await?;
+        Ok((v, done.written))
     }
 
     /// A generic order with hooks: before hooks may reject, after hooks run in the same order.
@@ -380,6 +372,136 @@ impl Runtime {
             return Err(BaseError::invalid("order.empty", "order without operations"));
         }
         execute_session(&self.inner, &self.store, session, ctx, order).await
+    }
+}
+
+/// How long a module seen able to run in a tenant is taken as such without asking again (a sync
+/// of another container may hold it meanwhile).
+const GATE_MEMO: Duration = Duration::from_secs(30);
+
+fn gate_memo(inner: &Inner, tenant: Uuid, module: &str) -> bool {
+    inner.synced.lock().unwrap_or_else(|e| e.into_inner()).get(&(tenant, module.to_string())).is_some_and(|t| t.elapsed() < GATE_MEMO)
+}
+
+fn gate_remember(inner: &Inner, tenant: Uuid, module: &str) {
+    let mut m = inner.synced.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 100_000 {
+        m.retain(|_, t| t.elapsed() < GATE_MEMO);
+    }
+    m.insert((tenant, module.to_string()), std::time::Instant::now());
+}
+
+fn upgrade_pending(module: &str) -> BaseError {
+    BaseError::conflict("module.upgrade_pending", "the module's lifecycle hooks have not run for its installed version in this tenant, or its last sync failed").with("module", module)
+}
+
+/// `module.upgrade_pending` for a module that cannot run in the tenant: its lifecycle hooks did
+/// not run for its installed version (failed, or waiting for module code), or the last module
+/// sync left it failed. Its operations, its hooks in orders of others and calls to it are refused
+/// alike. A module seen able to run (active, version recorded) is remembered for a short while.
+async fn module_gate<C: tokio_postgres::GenericClient>(inner: &Inner, store: &Store, c: &C, tenant: Uuid, module: &str) -> IResult<()> {
+    if gate_memo(inner, tenant, module) {
+        return Ok(());
+    }
+    let (blocked, memo) = store.module_blocked_on(c, tenant, module).await?;
+    if blocked {
+        return Err(upgrade_pending(module));
+    }
+    if memo {
+        gate_remember(inner, tenant, module);
+    }
+    Ok(())
+}
+
+/// `module_gate` inside an open order, on the order's own connection (no second connection while
+/// the order holds one). An order running lifecycle hooks may have recorded the module's version
+/// itself (its own hooks seeing the objects they write): it decides by what it sees, and that
+/// answer is not remembered (the order may still be aborted).
+async fn module_gate_in(inner: &Inner, shared: &Shared, tenant: Uuid, module: &str) -> IResult<()> {
+    if gate_memo(inner, tenant, module) {
+        return Ok(());
+    }
+    let g = shared.session.lock().await;
+    let Some(sess) = g.as_ref() else {
+        drop(g);
+        let c = shared.store.client().await?;
+        return module_gate(inner, &shared.store, &**c, tenant, module).await;
+    };
+    let (blocked, memo) = shared.store.module_blocked_on(sess.client(), tenant, module).await?;
+    let lifecycle = sess.is_lifecycle();
+    drop(g);
+    if blocked {
+        return Err(upgrade_pending(module));
+    }
+    if memo && !lifecycle {
+        gate_remember(inner, tenant, module);
+    }
+    Ok(())
+}
+
+/// Run an operation inside an open session and hand the session back, still open (the caller
+/// commits or aborts it); on an error the session is aborted.
+async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Session, Value)> {
+    let order = shared_with(inner, store, session);
+    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string()).await;
+    // a kernel error keeps its kind (status): it is not passed through the module's error text
+    let mut kernel: Option<BaseError> = None;
+    match &res {
+        Ok(Ok(_)) => {
+            if let Some(e) = order.failure() {
+                kernel = Some(e);
+            } else {
+                let mut c = ctx.clone();
+                let end = async {
+                    settle(inner, &order, &mut c).await?;
+                    run_commit_hooks(inner, &order, &mut c).await
+                };
+                // the first failed order or call of the module comes first: a later error
+                // may only be its consequence (an aborted transaction)
+                if let Err(e) = end.await {
+                    kernel = Some(order.failure().unwrap_or(e));
+                } else if let Some(e) = order.failure() {
+                    kernel = Some(e);
+                }
+            }
+        }
+        // the module passed on the error of a failed order or call: the kernel's own error
+        // keeps its status
+        Ok(Err(e)) => {
+            if let Some(f) = order.failure() {
+                if module_error(e).error_id == f.error_id {
+                    kernel = Some(f);
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    let session = order.session.lock().await.take();
+    let Some(session) = session else { return Err(BaseError::internal("order lost its session")) };
+    if let Some(e) = kernel {
+        session.discard_staged(store);
+        session.abort().await;
+        return Err(e.with("module", module).with("op", op));
+    }
+    match res {
+        Ok(Ok(out)) => {
+            let v: Value = serde_json::from_str(&out).unwrap_or(Value::String(out));
+            Ok((session, v))
+        }
+        Ok(Err(e)) => {
+            session.discard_staged(store);
+            session.abort().await;
+            Err(module_error(&e).with("module", module).with("op", op))
+        }
+        Err(trap) => {
+            session.discard_staged(store);
+            session.abort().await;
+            let timeout = is_timeout(&trap);
+            Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "module code failed, order aborted")
+                .with("module", module)
+                .with("op", op)
+                .with("detail", format!("{trap:#}")))
+        }
     }
 }
 
@@ -456,6 +578,57 @@ impl i3cm_store::OrderRunner for HookRunner {
     fn run<'a>(&'a self, store: &'a Store, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>> {
         Box::pin(execute_with(&self.inner, store, ctx, order))
     }
+
+    fn lifecycle<'a>(&'a self, store: &'a Store, session: Session, tenant: Uuid, module: &'a str, on: &'a str, params: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Session>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(m) = self.inner.model.catalog.modules.iter().find(|m| m.name == module) else { return Ok(session) };
+            let hooks: Vec<&HookDef> = m.hooks.iter().filter(|h| h.on == on).collect();
+            if hooks.is_empty() {
+                return Ok(session);
+            }
+            if self.inner.changed.contains(module) || !self.inner.pres.contains_key(module) {
+                session.abort().await;
+                return Err(code_changed(module));
+            }
+            // as the module's carrier (the first one), on the order's own connection: the carrier
+            // an activation creates is visible there before the commit
+            let Some(carrier) = m.carriers.first() else {
+                session.abort().await;
+                return Err(BaseError::invalid("module.no_carrier", "a lifecycle hook runs as a carrier of its module, and the module has none").with("module", module));
+            };
+            let ctx = async {
+                let account = store.module_carrier_on(session.client(), tenant, module, &carrier.name).await?;
+                store.ctx_on(session.client(), tenant, account).await
+            }
+            .await;
+            let ctx = match ctx {
+                Ok(c) => c,
+                Err(e) => {
+                    session.abort().await;
+                    return Err(e);
+                }
+            };
+            let mut session = session;
+            session.mark_lifecycle();
+            // conditional rights the carrier uses are checked against the carrier, not against
+            // the identity of the activation or sync the hooks run in
+            let mark = session.deferred_mark();
+            for h in hooks {
+                // the audit names the carrier the hook runs as, beside the order's own identity
+                if let Err(e) = session.audit(&ctx, 0, Some(module), Some(&h.op), "lifecycle", Some(on)).await {
+                    session.abort().await;
+                    return Err(e);
+                }
+                session = run_open(&self.inner, store, session, &ctx, module, &h.op, &params).await?.0;
+            }
+            if let Err(e) = session.check_deferred_since(store, &ctx, mark).await {
+                session.discard_staged(store);
+                session.abort().await;
+                return Err(e.with("module", module));
+            }
+            Ok(session)
+        })
+    }
 }
 
 /// An error string returned by module code: a JSON error object or plain text.
@@ -519,6 +692,18 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
             Some(("text", types_of(uid).await?, Some(uid), Some(text_type.clone())))
         }
+        // attaching a type is creating that type on an existing object: its create hooks run
+        Op::Attach { id, type_name, .. } => {
+            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            Some(("create", vec![type_name.clone()], Some(uid), None))
+        }
+        // detaching a type deletes that type's part; hooks of the other types do not run
+        Op::Detach { id, type_name } => {
+            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            Some(("delete", vec![type_name.clone()], Some(uid), None))
+        }
+        // move sets no values (checked by the rights remove and place); link and unlink have
+        // their own events (link_events)
         _ => None,
     })
 }
@@ -762,6 +947,15 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
     Err(BaseError::invalid("module.depth", "filter hooks keep changing objects (depth limit)"))
 }
 
+/// The operation as hooks see it. An attach comes in the shape of a create, so a hook reading
+/// `op.types[T]` sees the values given: `{"op": "attach", "id", "types": {T: values}}`.
+fn hook_op_json(op: &Op) -> Value {
+    match op {
+        Op::Attach { id, type_name, values } => json!({ "op": "attach", "id": id, "types": { type_name.clone(): values } }),
+        _ => serde_json::to_value(op).unwrap_or(Value::Null),
+    }
+}
+
 /// Apply one operation of an order, with the hooks around it, in the identity of the order.
 /// Before hooks get read-only handles and may reject the order; after hooks may write in the
 /// same order. Any failing hook aborts the order.
@@ -769,7 +963,7 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     shared.rooms_in(ctx);
     let ev = hook_event(shared, ctx, op).await?;
     let links = link_events(shared, ctx, &rt.model, op).await?;
-    let op_json = serde_json::to_value(op).unwrap_or(Value::Null);
+    let op_json = hook_op_json(op);
     if let Some((on, types, id, tt)) = &ev {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
             let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
@@ -821,12 +1015,25 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     Ok(created)
 }
 
+/// The error of a module whose code changed after the start check.
+pub fn code_changed(module: &str) -> BaseError {
+    BaseError::invalid("module.code_changed", "module code differs from the checked package or bundle; the file changed after the start check")
+        .with("module", module.to_string())
+        .hint("make the modules directory writable only by the server, then restart")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &str, op: &str, depth: u32, writable: bool, params: Value) -> IResult<()> {
+    // a hook of a module without its checked code fails closed: the order is refused
+    if rt.changed.contains(module) {
+        return Err(code_changed(module).with("hook", format!("{module}:{op}")));
+    }
     if depth + 1 >= MAX_DEPTH {
         return Err(BaseError::invalid("module.depth", "call depth limit").with("hook", format!("{module}:{op}")));
     }
-    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, params.to_string())).await {
+    // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
+    module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
+    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string())).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
         Err(trap) => Err(BaseError::invalid("module.trap", "hook failed, order aborted").with("hook", format!("{module}:{op}")).with("detail", format!("{trap:#}"))),
@@ -835,7 +1042,7 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
 
 /// One frame: fresh store and instance of the module, a new handle, call `run`.
 #[allow(clippy::too_many_arguments)]
-async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
     let pre = rt.pres.get(&module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
     let mut store = wasmtime::Store::new(&rt.engine, HostState { table: ResourceTable::new(), wasi: WasiCtx::builder().build(), rt: rt.clone(), order: order.clone() });
     let now = rt.ticks.load(Ordering::SeqCst);
@@ -848,7 +1055,11 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
             let _ = s.audit(&ctx, depth as i32, Some(&module), Some(&op), "run", None).await;
         }
     }
-    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable })?;
+    // a data source only reads, whoever called it; what it calls inherits that
+    let source = rt.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.data_source));
+    let read_only = if source { "data source" } else { reason };
+    let writable = writable && !source;
+    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only })?;
     inst.call_run(&mut store, conn, &op, &params).await
 }
 
@@ -858,7 +1069,7 @@ impl HostState {
     async fn order_inner(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if !c.writable {
-            return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
+            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
         }
         let (mut ctx, depth, module, op_name) = (c.ctx.clone(), c.depth, c.module.clone(), c.op.clone());
         // a list of operations, or {"ops": [...], "expectVersions": {"<id>": n}} (0.6.5)
@@ -908,6 +1119,18 @@ impl HostState {
                 return Ok(Err(err(e)));
             }
         }
+        // `conflicts` is the key of the look ahead in the answer: no object may be named so
+        if ops
+            .iter()
+            .any(|o| matches!(o, Op::Create { local: Some(l), .. } if l == "conflicts"))
+        {
+            return Ok(Err(err(BaseError::invalid(
+                "order.bad_local",
+                "`conflicts` is reserved in the answer of order()",
+            )
+            .with("ref", "conflicts")
+            .hint("name the object differently"))));
+        }
         let mut created = Map::new();
         // rooms created or moved anywhere in this order (other calls, hooks, other handles)
         self.order.rooms_in(&mut ctx);
@@ -932,6 +1155,10 @@ impl HostState {
         } else {
             ops
         };
+        let written_before = {
+            let g = self.order.session.lock().await;
+            g.as_ref().map(|sess| sess.written()).unwrap_or_default()
+        };
         for (i, op) in ops.iter().enumerate() {
             match apply_with_hooks(&self.rt, &self.order, &mut ctx, op, depth).await {
                 Ok(Some(id)) => {
@@ -955,22 +1182,54 @@ impl HostState {
         }
         // rooms created or moved by this call stay known to later calls of the same operation
         self.table.get_mut(&s)?.ctx.rooms = ctx.rooms.clone();
+        // a look ahead without judgement: values unique per room (`@uniqueIn`) the objects of this
+        // call share with an existing object now; the check at the end of the order decides
+        // without any attribute unique per room in the catalog there is nothing to look for
+        let any_unique = self.rt.model.catalog.types.iter().any(|d| {
+            !d.unique_in_room.is_empty()
+                || d.attributes
+                    .iter()
+                    .any(|a| a.unique_in.as_deref() == Some("room"))
+        });
+        let conflicts = if !any_unique {
+            vec![]
+        } else {
+            let g = self.order.session.lock().await;
+            let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+            let mut ids: std::collections::BTreeSet<Uuid> = sess.written().difference(&written_before).copied().collect();
+            for op in &ops {
+                if let Some(id) = serde_json::to_value(op).ok().and_then(|v| v.get("id").and_then(|x| x.as_str()).map(String::from)).and_then(|x| sess.resolve_id(&x)) {
+                    ids.insert(id);
+                }
+            }
+            match i3cm_store::order::unique_conflicts(&self.order.store, sess.client(), &ctx, &ids).await {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(err(e))),
+            }
+        };
+        created.insert("conflicts".into(), Value::Array(conflicts));
         Ok(Ok(Value::Object(created).to_string()))
     }
 
     async fn call_inner(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         let Some((module, name)) = op.split_once(':') else { return Ok(Err(err(BaseError::invalid("module.bad_op", "operation must be ns:op")))) };
+        if self.rt.changed.contains(module) {
+            return Ok(Err(err(code_changed(module))));
+        }
         if !self.rt.pres.contains_key(module) || !self.rt.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == name)) {
             return Ok(Err(err(BaseError::not_found("module.unknown_operation", "no such operation").with("op", op.clone()))));
         }
         if c.depth + 1 >= MAX_DEPTH {
             return Ok(Err(err(BaseError::invalid("module.depth", "call depth limit"))));
         }
-        let (ctx, depth, writable) = (c.ctx.clone(), c.depth + 1, c.writable);
+        if let Err(e) = module_gate_in(&self.rt, &self.order, c.ctx.tenant, module).await {
+            return Ok(Err(err(e.with("op", op.clone()))));
+        }
+        let (ctx, depth, writable, reason) = (c.ctx.clone(), c.depth + 1, c.writable, c.read_only);
         // a trap in the callee aborts the whole order (no savepoints); an error it returns does
         // too, even if the caller goes on (what the callee wrote stays in the transaction)
-        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, params)).await
+        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, reason, params)).await
     }
 
     /// The handle, with the order's current room tree (rooms created by other frames, hooks or
@@ -1028,10 +1287,31 @@ impl HostConnection for HostState {
             _ if filter.trim().is_empty() => Map::new(),
             _ => return Ok(Err(err(BaseError::invalid("query.bad_filter", "filter must be a JSON object")))),
         };
+        // reserved keys page through a filter expression (no `where`: all readable objects);
+        // `equals` is equality over attributes (no paging, at most 200); a map of attributes
+        // only is the older form of `equals`
+        const PAGED: [&str; 4] = ["where", "after", "limit", "references"];
+        let paged = f.keys().any(|k| PAGED.contains(&k.as_str()));
+        let unknown: Vec<String> = f.keys().filter(|k| !PAGED.contains(&k.as_str()) && k.as_str() != "equals").cloned().collect();
+        let equals: Option<Map<String, Value>> = match f.get("equals") {
+            None => None,
+            Some(Value::Object(m)) => Some(m.clone()),
+            Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_filter", "equals must be an object of attribute values")))),
+        };
+        if equals.is_some() && (paged || !unknown.is_empty()) {
+            return Ok(Err(err(BaseError::invalid("query.bad_filter", "equals takes no other keys (no limit, after, where or references)").with("keys", f.keys().cloned().collect::<Vec<_>>()))));
+        }
+        if paged && !unknown.is_empty() {
+            return Ok(Err(err(BaseError::invalid("query.bad_filter", "unknown key in a query").with("keys", unknown))));
+        }
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        if let Some(w) = f.get("where") {
-            let Some(w) = w.as_str() else { return Ok(Err(err(BaseError::invalid("query.bad_filter", "where must be a string")))) };
+        if paged {
+            let w = match f.get("where") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(w)) => w.as_str(),
+                Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_filter", "where must be a string")))),
+            };
             let after = match f.get("after") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(a)) => match Uuid::parse_str(a) {
@@ -1040,7 +1320,13 @@ impl HostConnection for HostState {
                 },
                 Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
             };
-            let limit = f.get("limit").and_then(|l| l.as_i64()).unwrap_or(100);
+            let limit = match f.get("limit") {
+                None | Some(Value::Null) => 100,
+                Some(l) => match l.as_i64() {
+                    Some(n) => n,
+                    None => return Ok(Err(err(BaseError::invalid("query.bad_filter", "limit must be a whole number").with("limit", l.to_string())))),
+                },
+            };
             let (items, next) = match self.order.store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(err(e))),
@@ -1065,7 +1351,8 @@ impl HostConnection for HostState {
             }
             return Ok(Ok(json!({ "items": out, "next": next }).to_string()));
         }
-        Ok(match self.order.store.find_in(sess.client(), &ctx, &t, &f, 200, "en").await {
+        let eq = equals.unwrap_or(f);
+        Ok(match self.order.store.find_in(sess.client(), &ctx, &t, &eq, 200, "en").await {
             Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
             Err(e) => Err(err(e)),
         })
@@ -1091,6 +1378,11 @@ impl HostConnection for HostState {
 
     async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
         let c = self.conn(&s)?;
+        // the frame's own operation (a hook frame runs its handler operation), and the carrier,
+        // both named with or without the module's namespace
+        let prefix = format!("{}:", c.module);
+        let own_op = c.op.strip_prefix(&prefix).unwrap_or(&c.op).to_string();
+        let carrier = if carrier.contains(':') { carrier } else { format!("{prefix}{carrier}") };
         let declared = self
             .rt
             .model
@@ -1098,8 +1390,8 @@ impl HostConnection for HostState {
             .modules
             .iter()
             .find(|m| m.name == c.module)
-            .and_then(|m| m.operations.iter().find(|o| o.name == c.op))
-            .map(|o| o.impersonates.contains(&carrier))
+            .and_then(|m| m.operations.iter().find(|o| o.name == own_op))
+            .map(|o| o.impersonates.iter().any(|x| *x == carrier || format!("{prefix}{x}") == carrier))
             .unwrap_or(false);
         if !declared {
             return Ok(Err(err(BaseError::not_found("module.impersonate_denied", "operation is not marked for this carrier").with("op", format!("{}:{}", c.module, c.op)).with("carrier", carrier))));
@@ -1131,7 +1423,8 @@ impl HostConnection for HostState {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }
         drop(g);
-        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable })?))
+        let read_only = c.read_only;
+        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only })?))
     }
 
     async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -1170,7 +1463,7 @@ impl HostConnection for HostState {
     async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if !c.writable {
-            return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
+            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
         }
         if self.order.puts.fetch_add(1, Ordering::SeqCst) >= MAX_ORDER_PUT_UPLOADS {
             return Ok(Err(err(BaseError::invalid("module.too_many_uploads", "too many uploads from module code in one order")
@@ -1195,7 +1488,7 @@ impl HostConnection for HostState {
         };
         let reads = req.get("action").and_then(Value::as_str) == Some("list");
         if !c.writable && !reads {
-            return Ok(Err(err(BaseError::invalid("module.read_only", "this handle may only read (hook)").with("module", c.module.clone()).with("op", c.op.clone()))));
+            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
         }
         let mut g = self.order.session.lock().await;
         let Some(sess) = g.as_mut() else { return Ok(Err("order lost its session".into())) };

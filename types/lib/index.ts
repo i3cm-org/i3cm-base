@@ -87,8 +87,9 @@ export interface ProfileDef { name: string; guardian?: boolean; includes?: strin
 
 /* ---------- module code (WebAssembly component) ---------- */
 /** An operation exported by the module's component. `impersonates`: carriers of this module the
- *  operation may swap to with `conn.impersonate`. */
-export interface OperationDef { name: string; impersonates?: string[] }
+ *  operation may swap to with `conn.impersonate`. `dataSource`: it only reads, whoever calls it;
+ *  every write it (or what it calls) tries is refused with `module.read_only`. */
+export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean }
 /** A hook: the module's operation `op` runs `before` or `after` (default) `create`, `update`,
  *  `delete` of objects carrying `type`, or a write of their `content` or a `text` (only `textType`
  *  if given). A `before` hook may reject the order. A filter hook runs `op` after an order in which
@@ -100,7 +101,13 @@ export type HookDef =
   | { type: string; on: "text"; textType?: string; phase?: "before" | "after" | "commit"; op: string }
   /** A link at end `end` of an object of `type` is made or ended. */
   | { type: string; on: "link" | "unlink"; end: string; phase?: "before" | "after" | "commit"; op: string }
-  | { filter: string; on: "enter" | "leave"; phase?: "after"; op: string };
+  | { filter: string; on: "enter" | "leave"; phase?: "after"; op: string }
+  /** Lifecycle: once per tenant, as the module's (first) carrier, in the order that activates the
+   *  module (`activate`, params `{ on, module, version }`) or brings a new module version into the
+   *  tenant (`upgrade`, params `{ on, module, from, to }`). A failing hook refuses the activation or
+   *  the sync of the module as a whole. Write it idempotent: it may run again (a module active
+   *  before versions were recorded runs `activate` once at the next sync). */
+  | { on: "activate" | "upgrade"; phase?: "after"; op: string };
 /** A scheduled run of operation `op` per tenant, RRULE (RFC 5545), in the module's own identity. */
 export interface ScheduleDef { op: string; rrule: string }
 /** A rights carrier owned by the module (an agent account created on activation); `forTenantGenerators` lets tenant administrators run tenant generators as it. */
@@ -133,3 +140,15 @@ export interface AspectDef {
 }
 /** A business aspect: traversal and display rules. The order of keys is the display order. */
 export function aspect(_name: string, def: AspectDef): AspectDef { return def; }
+
+/* ---------- answers ---------- */
+/** What an order or an operation wrote (`_written` in the answer of `POST /v1/orders` and
+ *  `POST /v1/modules/{m}/ops/{op}`, in a dry run what it would write). Object ids in `created`,
+ *  `updated`, `deleted`, link ids in `linked`, `unlinked`; written objects the caller cannot read
+ *  only count in `hidden`. The lists stop at 1000 ids (`truncated`). */
+export interface Written {
+  created: string[]; updated: string[]; deleted: string[]; linked: string[]; unlinked: string[];
+  txn: number; hidden: number; truncated?: boolean;
+}
+/** The answer of a module operation over REST: the operation's own object, with `_written`. */
+export type OperationResult<T extends object = Record<string, unknown>> = T & { _written?: Written };

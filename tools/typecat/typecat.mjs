@@ -202,7 +202,7 @@ export function buildCatalog(typesDir, opts = {}) {
           if (!ts.isVariableStatement(st)) continue;
           for (const d of st.declarationList.declarations) {
             const v = d.initializer ? literalJson(d.initializer) : null;
-            if (d.name.getText() === "module") { mod.name = v.name; mod.requires = v.requires ?? []; mod.mandatory = !!v.mandatory; mod.developmentOnly = !!v.developmentOnly; }
+            if (d.name.getText() === "module") { mod.name = v.name; mod.requires = v.requires ?? []; mod.mandatory = !!v.mandatory; mod.developmentOnly = !!v.developmentOnly; if (v.version != null) { if (typeof v.version !== "string" || !/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(v.version)) throw new Error(`module.version must be a version like "1.2.0": ${JSON.stringify(v.version)}`); mod.version = v.version; } }
             if (d.name.getText() === "rooms") mod.rooms = v;
             if (d.name.getText() === "profiles") mod.profiles = v;
             if (d.name.getText() === "operations") mod.operations = v;
@@ -348,6 +348,10 @@ export function buildCatalog(typesDir, opts = {}) {
     if (fs.existsSync(path.join(dir, "ui"))) uiDirs.set(mod.name, path.join(dir, "ui"));
     { const e = fs.existsSync(path.join(dir, "ui")) ? uiEntry(mod.name, path.join(dir, "ui")) : null; if (e) mod.ui = e; else delete mod.ui; }
     mod.profiles = mod.profiles.map((r) => ({ ...r, name: `${mod.name}:${r.name}`, includes: r.includes ?? [], guardian: !!r.guardian }));
+    // guardian profiles come only from the module base (the server refuses others as well)
+    for (const r of mod.profiles)
+      if (r.guardian && mod.name !== "base")
+        throw new CatError("profile.guardian_not_allowed", "only the module base brings guardian profiles", { module: mod.name, profile: r.name });
     mod.aspects = mod.aspects.map((a) => ({ ...a, name: `${mod.name}:${a.name}` }));
     const q = (n) => (n.includes(":") ? n : `${mod.name}:${n}`);
     mod.carriers = mod.carriers.map((c) => ({ name: q(c.name), profiles: (c.profiles ?? []).map(q), ...(c.forTenantGenerators === true ? { forTenantGenerators: true } : {}) }));
@@ -367,7 +371,7 @@ export function buildCatalog(typesDir, opts = {}) {
         for (const c of imp)
           if (!mod.carriers.some((x) => x.name === c))
             throw new CatError("typecat.foreign_carrier", "an operation may only impersonate carriers of its own module", { module: mod.name, operation: o.name, carrier: c });
-        return { name: o.name, impersonates: imp };
+        return o.dataSource === true ? { name: o.name, impersonates: imp, dataSource: true } : { name: o.name, impersonates: imp };
       });
       mod.hooks = mod.hooks.map((h) => ({ ...h, phase: h.phase ?? "after" }));
       for (const h of mod.hooks) {
@@ -375,11 +379,16 @@ export function buildCatalog(typesDir, opts = {}) {
         const onType = ["create", "update", "delete", "content", "text"].includes(h.on) && h.type && !h.filter && !h.end;
         const onLink = ["link", "unlink"].includes(h.on) && h.type && h.end && !h.filter;
         const onFilter = ["enter", "leave"].includes(h.on) && h.filter && !h.type && h.phase === "after";
-        if (!(onType || onLink || onFilter) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
+        const onLife = ["activate", "upgrade"].includes(h.on) && !h.type && !h.filter && !h.end && !h.textType && h.phase === "after" && mod.carriers.length > 0;
+        if (!(onType || onLink || onFilter || onLife) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
           throw new CatError("typecat.bad_hook",
-            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or filter with on: enter|leave in phase after",
+            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier)",
             { module: mod.name, op: h.op });
       }
+      // lifecycle hooks run when the version changes: the kernel orders versions by semantic
+      // versioning, so a module with such hooks needs a version it can order
+      if (mod.hooks.some((h) => h.on === "activate" || h.on === "upgrade") && !(typeof mod.version === "string" && /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(mod.version)))
+        throw new CatError("typecat.lifecycle_version", "a module with activate or upgrade hooks needs module.version as MAJOR.MINOR.PATCH (semantic versioning)", { module: mod.name, version: mod.version ?? null });
       for (const sc of mod.schedules) {
         if (!opNames.has(sc.op)) throw new CatError("typecat.unknown_operation", "schedule names an operation the module does not declare", { module: mod.name, op: sc.op });
         if (!/^FREQ=/.test(sc.rrule)) throw new CatError("typecat.bad_rrule", "schedule needs an RRULE starting with FREQ=", { module: mod.name, op: sc.op });
@@ -400,6 +409,31 @@ export function buildCatalog(typesDir, opts = {}) {
         if (!known.has(r))
           throw new CatError("typecat.unknown_module", "module requires a module that is not part of the build", { module: m.name, requires: r });
       });
+  // guardian profiles stay out of reach of other modules: no profile including one (directly or
+  // through other includes), no carrier holding one, no module named base beside the kernel's
+  {
+    const profiles = new Map();
+    for (const m of modules) for (const p of m.profiles) profiles.set(p.name, p);
+    const reaches = (n, seen = new Set()) => {
+      if (seen.has(n)) return false;
+      seen.add(n);
+      const p = profiles.get(n);
+      return !!p && (p.guardian || p.includes.some((i) => reaches(i, seen)));
+    };
+    if (modules.filter((m) => m.name === "base").length > 1)
+      throw new CatError("module.bad_part", "the module base comes only with the kernel", { module: "base" });
+    for (const m of modules) {
+      if (m.name === "base") continue;
+      for (const p of m.profiles)
+        for (const i of p.includes)
+          if (reaches(i))
+            throw new CatError("profile.guardian_not_allowed", "a module's profile may not include a guardian profile (only the module base brings them)", { module: m.name, profile: p.name, includes: i });
+      for (const c of m.carriers)
+        for (const p of c.profiles)
+          if (reaches(p))
+            throw new CatError("profile.guardian_not_allowed", "a module's carrier may not hold a guardian profile (only the module base brings them)", { module: m.name, carrier: c.name, profile: p });
+    }
+  }
   guarded(issues, null, () => checkNames(types, references, moduleOf));
   types.sort((a, b) => a.name.localeCompare(b.name));
   references.sort((a, b) => a.name.localeCompare(b.name));
@@ -610,7 +644,17 @@ function aspectOf(name, def) {
   const levels = def.entry.groupTabs ?? [];
   if (!Array.isArray(levels) || levels.length > groupBy.length)
     throw new CatError("aspect.bad_group_tabs", "groupTabs is a list with at most one entry per groupBy level", { aspect: name, levels: String(groupBy.length) });
-  const groupTabs = levels.map((level) => pairs(level).map(([label, v]) => ({ label, columns: pairs(v?.columns).map(([l, p]) => ({ label: l, path: p })) })));
+  const isRecord = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+  const groupTabs = levels.map((level, i) => {
+    if (!isRecord(level))
+      throw new CatError("aspect.bad_group_tabs", "each groupTabs level is a record of tabs ({} for a level without tabs)", { aspect: name, level: String(i + 1) });
+    return pairs(level).map(([label, v]) => {
+      if (!label.trim()) throw new CatError("aspect.bad_group_tabs", "a tab name must not be empty", { aspect: name });
+      if (v !== undefined && !isRecord(v))
+        throw new CatError("aspect.bad_group_tabs", "a tab is a record, optionally with columns", { aspect: name, tab: label });
+      return { label, columns: pairs(v?.columns).map(([l, p]) => ({ label: l, path: p })) };
+    });
+  });
   return { name, entry: { type: def.entry.type, groupBy, ...(def.entry.where ? { where: def.entry.where } : {}), ...(groupTabs.some((l) => l.length) ? { groupTabs } : {}) }, nodes };
 }
 

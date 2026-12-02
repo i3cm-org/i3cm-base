@@ -100,6 +100,18 @@ pub async fn connect_with(url: &str, catalog: &Path, modules_dir: Option<&Path>,
     Store::connect(url, model, pool).await.map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
 }
 
+/// Connect for serving: the module parts are checked one by one (guardian profiles only from
+/// `base`, packages signed by a key trusted now or files of the image's bundle, see
+/// [`install::trust_check`]); parts that may not load stay out instead of stopping the start.
+pub async fn connect_serving(url: &str, catalog: &Path, modules_dir: &Path, bundled: Option<&Path>, trust: &install::Trust, pool: usize) -> Result<Store> {
+    let installed = install::installed_packages(url).await?;
+    let check = install::trust_check(modules_dir, bundled, trust, &installed);
+    let mut model = install::load_model_checked(catalog, Some(modules_dir), &check)?;
+    model.checking = !trust.allow_unsigned;
+    model.bundled = model.catalog.modules.iter().map(|m| m.name.clone()).filter(|n| install::from_bundle(modules_dir, bundled, n)).collect();
+    Store::connect(url, model, pool).await.map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
+}
+
 /// Serve the API; returns the bound address and the server task.
 pub async fn serve(store: Store, addr: SocketAddr) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     serve_with(store, None, addr).await
@@ -194,8 +206,18 @@ pub fn operator_router(op: Operator) -> axum::Router {
                 let Some(src) = &op.registry else { return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into()) };
                 let Some(name) = b["name"].as_str() else { return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into()) };
                 match install::install_from_registry_with(&op.db_url, &op.catalog, &op.modules_dir, src, name, b["version"].as_str(), &op.trust).await {
-                    Ok(r) => (StatusCode::OK, Json(json!({"installed": r, "note": "in force after the next start"}))),
-                    Err(e) => fail(StatusCode::BAD_REQUEST, "operator.install_failed", format!("{e:#}")),
+                    Ok(r) => {
+                        // the note in the caller's language (Accept-Language), English otherwise
+                        let lang = i3cm_core::hints::pick_language(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
+                        let note = i3cm_core::hints::hint_in("operator.install_note", lang, &Default::default()).unwrap_or_else(|| "the installation is in force after the next start of the server".into());
+                        (StatusCode::OK, Json(json!({"installed": r, "note": note})))
+                    }
+                    Err(e) => {
+                        // refusals with their own error id (`<id>: <text>`) keep it
+                        let msg = format!("{e:#}");
+                        let id = ["attribute.type_changed", "profile.guardian_not_allowed"].into_iter().find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:"))).unwrap_or("operator.install_failed");
+                        fail(StatusCode::BAD_REQUEST, id, msg)
+                    }
                 }
             }),
         )
@@ -204,7 +226,9 @@ pub fn operator_router(op: Operator) -> axum::Router {
 
 /// `POST /v1/operator/purge/object` (`{"tenant", "id"}`): remove an object with its history and
 /// parts for good; recorded without content. `POST /v1/operator/gc-blobs`: remove unreferenced
-/// blobs.
+/// blobs. `POST /v1/operator/modules/sync` (`{"tenant"}` or no body for all tenants): repeat
+/// the module sync, lifecycle hooks included, in the background (`202` with a job id);
+/// `GET /v1/operator/modules/sync/{job}` tells its status and, once done, the result.
 pub fn purge_router(token: String, store: Store) -> axum::Router {
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
@@ -215,7 +239,11 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
     struct St {
         token: String,
         store: Store,
+        /// Sync jobs of this process: id → status (`running`, `done`, `failed`) and result.
+        jobs: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Value>>>,
     }
+    /// Jobs kept for their status; the oldest finished ones go first.
+    const JOBS_KEPT: usize = 100;
     fn ok(st: &St, h: &HeaderMap) -> bool {
         h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| {
             t.len() == st.token.len() && t.bytes().zip(st.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
@@ -229,6 +257,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
             i3cm_core::ErrorKind::NotFound => StatusCode::NOT_FOUND,
             i3cm_core::ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             i3cm_core::ErrorKind::Conflict => StatusCode::CONFLICT,
+            i3cm_core::ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_REQUEST,
         };
         (code, Json(serde_json::to_value(&e).unwrap_or_default()))
@@ -253,6 +282,65 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
             }),
         )
         .route(
+            "/v1/operator/modules/sync",
+            post(|State(st): State<St>, h: HeaderMap, b: Option<Json<Value>>| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                let tenant = b.as_ref().and_then(|b| b["tenant"].as_str().map(str::to_string));
+                // a named tenant must exist: refused at once, not in the job
+                if let Some(t) = &tenant {
+                    if let Err(e) = st.store.tenant_by_name(t).await {
+                        return fail(e);
+                    }
+                }
+                // ids sort by time: the oldest finished jobs are dropped first
+                let job = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%.6f"), uuid::Uuid::new_v4().simple());
+                {
+                    let mut jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    while jobs.len() >= JOBS_KEPT {
+                        let Some(old) = jobs.iter().find(|(_, v)| v["status"] != "running").map(|(k, _)| k.clone()) else { break };
+                        jobs.remove(&old);
+                    }
+                    jobs.insert(job.clone(), json!({"job": job, "status": "running", "tenant": tenant}));
+                }
+                let (store, jobs, id) = (st.store.clone(), st.jobs.clone(), job.clone());
+                tokio::spawn(async move {
+                    let res = match &tenant {
+                        Some(t) => store.sync_modules_named(t).await.map(|s| vec![s]),
+                        None => store.sync_modules_all_with(true).await,
+                    };
+                    let v = match res {
+                        Ok(v) => json!({"job": id, "status": "done", "tenant": tenant, "tenants": v}),
+                        Err(e) => json!({"job": id, "status": "failed", "tenant": tenant, "error": e}),
+                    };
+                    jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, v);
+                });
+                (StatusCode::ACCEPTED, Json(json!({"job": job, "status": "running"})))
+            }),
+        )
+        .route(
+            "/v1/operator/modules/sync",
+            axum::routing::get(|State(st): State<St>, h: HeaderMap| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                (StatusCode::OK, Json(st.store.sync_status()))
+            }),
+        )
+        .route(
+            "/v1/operator/modules/sync/{job}",
+            axum::routing::get(|State(st): State<St>, h: HeaderMap, axum::extract::Path(job): axum::extract::Path<String>| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                match st.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(&job) {
+                    Some(v) => (StatusCode::OK, Json(v.clone())),
+                    None => fail(i3cm_core::BaseError::not_found("operator.unknown_job", "no such sync job in this server process").with("job", job)),
+                }
+            }),
+        )
+        .route(
             "/v1/operator/gc-blobs",
             post(|State(st): State<St>, h: HeaderMap| async move {
                 if !ok(&st, &h) {
@@ -264,7 +352,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                 }
             }),
         )
-        .with_state(St { token, store })
+        .with_state(St { token, store, jobs: Default::default() })
 }
 
 /// Serve the API with optional module code and optional operator surface.

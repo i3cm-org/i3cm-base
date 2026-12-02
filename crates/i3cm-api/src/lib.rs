@@ -44,6 +44,7 @@ impl IntoResponse for ApiError {
             ErrorKind::Conflict => StatusCode::CONFLICT,
             ErrorKind::Unprocessable => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         };
         let mut e = self.0;
         // every error names the next step: the kernel's table fills what the code left open
@@ -53,7 +54,12 @@ impl IntoResponse for ApiError {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %e, "internal error");
         }
-        (status, Json(e)).into_response()
+        let retry = (status == StatusCode::SERVICE_UNAVAILABLE).then(|| e.params.get("retryAfter").and_then(Value::as_u64).unwrap_or(i3cm_store::sync_gate::RETRY_AFTER_SECS));
+        let mut r = (status, Json(e)).into_response();
+        if let Some(secs) = retry {
+            r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
+        }
+        r
     }
 }
 
@@ -65,7 +71,17 @@ struct Req {
     auth: Auth,
 }
 
+/// Authenticate a tenant request: a tenant whose module sync for the running catalog has not
+/// run yet answers `tenant.syncing` (503, `Retry-After`) and is synced ahead of the others.
 async fn auth(s: &Store, h: &HeaderMap) -> R<Req> {
+    let r = auth_describe(s, h).await?;
+    s.tenant_gate(r.ctx.tenant).await?;
+    Ok(r)
+}
+
+/// Authenticate a read-only self-description (`/v1/catalog`, `/v1/types`, `/v1/modules`,
+/// `/v1/me`): answered while the tenant is still syncing.
+async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
     // a bearer token (machines, agents) or the device cookie (people)
     let token = match h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) {
         Some(t) => t.trim().to_string(),
@@ -181,6 +197,7 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .route("/v1/modules", get(modules))
         .route("/v1/modules/{m}/activate", post(activate))
         .route("/v1/modules/{m}/ops/{op}", post(module_op))
+        .route("/v1/modules/{m}/schedules/{op}/run", post(schedule_run))
         .route("/v1/modules/{m}/sources", get(module_sources))
         .route("/v1/catalog/check", post(catalog_check))
         .route("/v1/workers/{name}/preview", post(worker_preview))
@@ -355,6 +372,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/references", post(link))
         .route("/v1/references/{reference}/{id}", delete(unlink))
         .route("/v1/me", get(me))
+        .route("/v1/tenant/time-zone", axum::routing::put(set_time_zone))
         .route("/v1/me/groups", get(my_groups))
         .route("/v1/groups/{id}/members", get(members))
         .route("/v1/rooms", get(rooms))
@@ -401,7 +419,7 @@ fn base_router(store: Store) -> Router {
 /// A file of the installed modules' UI (`<modules dir>/ui/…`): templates (`<ns>.html`) and browser
 /// code (`<ns>/….js`). Public like the packages they come from; the frame loads them before it has
 /// a token (`import()` sends no Authorization header).
-async fn module_ui_file(Path(path): Path<String>) -> Response {
+async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) -> Response {
     let ok = !path.is_empty()
         && path.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch)));
     let ctype = match path.rsplit('.').next() {
@@ -423,13 +441,74 @@ async fn module_ui_file(Path(path): Path<String>) -> Response {
         return not_found();
     }
     match tokio::fs::read(&file).await {
-        Ok(data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
-        Err(_) => not_found(),
+        Ok(data) if ui_file_allowed(&store.model, &path, &data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
+        _ => not_found(),
+    }
+}
+
+/// Whether a file of the modules' UI (`path` below the UI directory, its bytes as read) may be
+/// served: it belongs to a loaded module (`<module>.html`, `<module>/…`), and a module loaded from
+/// a checked package or bundle serves only its checked files, unchanged.
+fn ui_file_allowed(model: &i3cm_core::Model, path: &str, data: &[u8]) -> bool {
+    let first = path.split('/').next().unwrap_or_default();
+    let module = if path.contains('/') { first } else { first.strip_suffix(".html").unwrap_or("") };
+    if module.is_empty() || !model.catalog.modules.iter().any(|m| m.name == module) {
+        return false;
+    }
+    match model.code.get(module) {
+        // unchecked files only where nothing is checked (development, tests); on a checking
+        // instance a module without checked code (also base, which brings no browser files of its
+        // own on the modules volume) serves nothing
+        None => {
+            if model.checking {
+                tracing::error!(module = %module, file = %path, "module UI file without a checked package; not served");
+            }
+            !model.checking
+        }
+        Some(code) => {
+            let ok = code.ui.get(path).is_some_and(|want| *want == hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data)));
+            if !ok {
+                tracing::error!(module = %module, file = %path, "module UI file differs from the checked package; not served");
+            }
+            ok
+        }
+    }
+}
+
+#[cfg(test)]
+mod ui_file_tests {
+    use super::ui_file_allowed;
+    use i3cm_core::catalog::{Catalog, ModuleCode};
+
+    #[test]
+    fn only_files_of_loaded_modules_and_only_checked_ones_are_served() {
+        let base: Catalog = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog.json")).unwrap()).unwrap();
+        let mut cat = base.clone();
+        cat.modules.push(serde_json::from_value(serde_json::json!({"name": "crm", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}})).unwrap());
+        let mut m = i3cm_core::Model::new(cat).unwrap();
+        // unchecked (development, or no check): served while the module is loaded
+        assert!(ui_file_allowed(&m, "crm/a.js", b"x"));
+        assert!(ui_file_allowed(&m, "crm.html", b"x"));
+        assert!(!ui_file_allowed(&m, "gone/a.js", b"x"), "a module not loaded serves nothing");
+        assert!(!ui_file_allowed(&m, "gone.html", b"x"));
+        // checked: only the file with the checked bytes
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"x"));
+        m.code.insert("crm".into(), ModuleCode { wasm: None, ui: [("crm/a.js".to_string(), sha)].into() });
+        assert!(ui_file_allowed(&m, "crm/a.js", b"x"));
+        assert!(!ui_file_allowed(&m, "crm/a.js", b"changed"), "a file changed after the check");
+        assert!(!ui_file_allowed(&m, "crm/b.js", b"x"), "a file the package does not carry");
+        // a checking instance serves no file of a module without checked code, base included
+        m.checking = true;
+        assert!(ui_file_allowed(&m, "crm/a.js", b"x"), "checked files still served");
+        assert!(!ui_file_allowed(&m, "base.html", b"x"), "base brings no checked browser files");
+        assert!(!ui_file_allowed(&m, "base/a.js", b"x"));
+        m.code.remove("crm");
+        assert!(!ui_file_allowed(&m, "crm/a.js", b"x"), "unchecked module on a checking instance");
     }
 }
 
 async fn catalog(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
-    auth(&s, &h).await?;
+    auth_describe(&s, &h).await?;
     Ok(Json(serde_json::to_value(&s.model.catalog).unwrap_or_default()))
 }
 
@@ -549,7 +628,16 @@ async fn mod_order(State(m): State<Mods>, h: HeaderMap, Json(mut o): Json<Order>
 }
 
 async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
-    let r = auth(&m.store, &h).await?;
+    let r = auth_describe(&m.store, &h).await?;
+    // the hint tells about keys and packages: for tenant administrators only
+    let admin = r.ctx.subject.guardian;
+    // modules whose code changed after the start check: types loaded, code refused
+    let changed: Vec<String> =
+        m.rt.as_ref()
+            .map(|rt| rt.code_changed())
+            .unwrap_or_default();
+    // version and checksum of the installed package (installer), or of the image's bundle
+    let installed = m.store.installed_packages().await?;
     let list: Vec<Value> = m
         .store
         .model
@@ -557,17 +645,39 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
         .modules
         .iter()
         .map(|x| {
+            let load_error = if changed.contains(&x.name) {
+                let e = i3cm_wasm::code_changed(&x.name);
+                if admin { json!({ "error_id": e.error_id, "hint": e.hint }) } else { json!({ "error_id": e.error_id }) }
+            } else {
+                Value::Null
+            };
             json!({
                 "name": x.name, "requires": x.requires, "mandatory": x.mandatory || x.name == "base", "developmentOnly": x.development_only,
                 "active": !r.ctx.inactive.contains(&x.name),
                 "operations": x.operations.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
-                "code": m.rt.is_some() && !x.operations.is_empty(),
+                "code": m.rt.is_some() && !x.operations.is_empty() && !changed.contains(&x.name),
+                "loadError": load_error,
                 // browser code: the entry under modules/<name>/ and the texts for t(key)
                 "ui": x.ui,
                 "i18n": if x.ui.is_some() { json!(x.i18n) } else { Value::Null },
+                "loaded": true,
+                // development instances load modules whose package is not trusted, marked so
+                "trusted": !m.store.model.untrusted.contains(&x.name),
+                // an installed package: its version and checksum; otherwise the version the module
+                // declares (null if it names none); the kernel's own modules carry the kernel's
+                "version": installed.get(&x.name).map(|v| v.0.clone()).or_else(|| x.version.clone()).or_else(|| (x.name == "base").then(|| env!("CARGO_PKG_VERSION").to_string())),
+                "sha256": installed.get(&x.name).map(|v| v.1.clone()),
+                // loaded from the image's bundle byte for byte (not from an installed package)
+                "bundled": m.store.model.bundled.contains(&x.name),
             })
         })
         .collect();
+    // installed but not loaded, with the reason: nothing is switched off silently
+    let mut list = list;
+    list.extend(m.store.model.not_loaded.iter().map(|n| {
+        let err = if admin { json!({ "error_id": n.error_id, "hint": n.hint }) } else { json!({ "error_id": n.error_id }) };
+        json!({ "name": n.name, "loaded": false, "active": false, "loadError": err })
+    }));
     Ok(Json(json!(list)))
 }
 
@@ -601,10 +711,18 @@ async fn module_sources(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
     }
 }
 
-async fn activate(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>) -> R<Json<Value>> {
+async fn activate(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>, Query(d): Query<DryRun>) -> R<Json<Value>> {
     let r = auth(&m.store, &h).await?;
-    let a = m.store.activate_module(&r.ctx, &name).await?;
+    // `?dry_run=true`: the same checks and the same answer, rolled back
+    let a = m.store.activate_module_with(&r.ctx, &name, d.dry_run).await?;
     Ok(Json(serde_json::to_value(a).unwrap_or_default()))
+}
+
+/// Run a module's schedule once now: tenant administrators in development tenants.
+async fn schedule_run(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(String, String)>) -> R<Json<Value>> {
+    let r = auth(&m.store, &h).await?;
+    let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("module.no_runtime", "this server runs without module code"))?;
+    Ok(Json(rt.run_schedule_now(&r.ctx, &name, &op).await?))
 }
 
 async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(String, String)>, body: Option<Json<Value>>) -> R<Response> {
@@ -645,12 +763,42 @@ async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Quer
 #[derive(serde::Deserialize)]
 struct BatchBody {
     ids: Vec<Uuid>,
+    /// Also the references of each object (readable ends only, at most [`REFS_PER_END`] per end).
+    #[serde(default)]
+    references: bool,
 }
+
+/// References per end that `objects/batch` with `references: true` returns (as module queries).
+const REFS_PER_END: i64 = 100;
 
 async fn objects_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<BatchBody>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
+    if b.references && b.ids.len() > i3cm_store::read::MAX_BATCH_READ_REFS {
+        return Err(BaseError::invalid("objects.too_many", "too many objects in one batch read")
+            .with("limit", i3cm_store::read::MAX_BATCH_READ_REFS.to_string())
+            .with("count", b.ids.len().to_string())
+            .hint("with references, split the ids into batches of at most 50")
+            .into());
+    }
     let (objects, missing) = s.get_objects(&r.ctx, &b.ids, &r.lang).await?;
-    Ok(Json(json!({ "objects": objects, "missing": missing })))
+    if !b.references {
+        return Ok(Json(json!({ "objects": objects, "missing": missing })));
+    }
+    // one call instead of one per object: each object with its readable references
+    let c = s.client().await?;
+    let mut out = Vec::with_capacity(objects.len());
+    for v in &objects {
+        let mut o = serde_json::to_value(v).unwrap_or(Value::Null);
+        let (refs, truncated) = s.references_in(&c, &r.ctx, v.id, REFS_PER_END).await?;
+        if let Some(m) = o.as_object_mut() {
+            m.insert("references".into(), json!(refs));
+            if !truncated.is_empty() {
+                m.insert("referencesTruncated".into(), json!(truncated));
+            }
+        }
+        out.push(o);
+    }
+    Ok(Json(json!({ "objects": out, "missing": missing })))
 }
 
 async fn update(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<UpdateBody>) -> R<Json<Value>> {
@@ -682,15 +830,37 @@ async fn unlink(State(s): State<Store>, h: HeaderMap, Path((reference, id)): Pat
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Unlink { reference: Some(reference), id: id.to_string(), end: None, target: None }], ..Default::default() }).await
 }
 
-async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
-    let r = auth(&s, &h).await?;
-    Ok(Json(Value::Array(s.versions(&r.ctx, id).await?)))
+#[derive(Deserialize)]
+struct VersionPage {
+    limit: Option<i64>,
+    after: Option<i64>,
+    #[serde(default)]
+    newest: bool,
 }
 
-async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid, String)>, Query(p): Query<Page>) -> R<Json<Value>> {
+async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(p): Query<VersionPage>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let v = s.ends(&r.ctx, id, &end, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
-    Ok(Json(serde_json::to_value(v).unwrap_or_default()))
+    let limit = p.limit.unwrap_or(i3cm_store::read::MAX_VERSIONS_PAGE);
+    let (v, next) = s.versions_page(&r.ctx, id, p.after, limit, p.newest).await?;
+    // the body stays the list; the version to pass as `after` for the next page comes in
+    // `I3cm-Next` (absent at the end)
+    let mut resp = Json(Value::Array(v)).into_response();
+    if let Some(n) = next {
+        resp.headers_mut().insert("i3cm-next", axum::http::HeaderValue::from(n));
+    }
+    Ok(resp)
+}
+
+async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid, String)>, Query(p): Query<Page>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let (v, next) = s.ends_page(&r.ctx, id, &end, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
+    // real end): unreadable targets are left out after paging, so a short page is not the end
+    let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
+    if let Some(n) = next {
+        resp.headers_mut().insert("i3cm-next", axum::http::HeaderValue::from(n));
+    }
+    Ok(resp)
 }
 
 async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Response> {
@@ -716,7 +886,9 @@ async fn put_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>,
 async fn get_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>) -> R<Response> {
     let r = auth(&s, &h).await?;
     let (content, media) = s.get_text(&r.ctx, id, &tt).await?;
-    Ok((StatusCode::OK, [(header::CONTENT_TYPE, format!("{media}; charset=utf-8"))], content).into_response())
+    // a name for saving it: `<id>.<text type>.md`
+    let name = format!("{id}.{}.md", tt.replace([':', '/'], "-"));
+    Ok((StatusCode::OK, [(header::CONTENT_TYPE, format!("{media}; charset=utf-8")), (header::CONTENT_DISPOSITION, files::content_disposition("inline", &name))], content).into_response())
 }
 
 async fn put_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>, body: String) -> R<Json<Value>> {
@@ -1197,13 +1369,31 @@ async fn release_lock(State(s): State<Store>, h: HeaderMap, Path(id): Path<Strin
 }
 
 async fn me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
-    let r = auth(&s, &h).await?;
+    let r = auth_describe(&s, &h).await?;
+    // a tenant still syncing: who the caller is and where, nothing read with rights not yet synced
+    if !s.tenant_open(r.ctx.tenant).await? {
+        let name = s.tenant_name(r.ctx.tenant).await?;
+        return Ok(Json(json!({ "id": r.ctx.me(), "_tenant": { "id": r.ctx.tenant, "name": name, "syncing": true } })));
+    }
     let mut v = serde_json::to_value(s.get_object(&r.ctx, r.ctx.me(), None, &r.lang).await?).unwrap_or_default();
     let name = s.tenant_name(r.ctx.tenant).await?;
     if let Some(o) = v.as_object_mut() {
-        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development }));
+        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development, "timeZone": r.ctx.time_zone, "effectiveTimeZone": s.zone_of(&r.ctx).label() }));
     }
     Ok(Json(v))
+}
+
+/// `PUT /v1/tenant/time-zone {"timeZone": "Europe/Berlin" | null}`: the zone `today()` is the
+/// calendar day of in this tenant (tenant administrators only).
+async fn set_time_zone(State(s): State<Store>, h: HeaderMap, Json(body): Json<Value>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let zone = match body.get("timeZone") {
+        Some(Value::String(z)) => Some(z.clone()),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err(BaseError::invalid("tenant.bad_time_zone", "timeZone is a time zone name or null").hint("send {\"timeZone\": \"Europe/Berlin\"}").into()),
+    };
+    let set = s.set_time_zone(&r.ctx, zone.as_deref()).await?;
+    Ok(Json(json!({ "timeZone": set })))
 }
 
 async fn my_groups(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
@@ -1240,7 +1430,7 @@ async fn room_path(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -
 /// The types of the modules active in the tenant, in short: what a newcomer needs to write a first
 /// object (required attributes, value kinds). `GET /v1/types/{t}` gives one type in full.
 async fn types(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
-    let r = auth(&s, &h).await?;
+    let r = auth_describe(&s, &h).await?;
     let out: Vec<Value> = s
         .model
         .catalog
@@ -1263,7 +1453,7 @@ fn attr_kind(vt: &i3cm_core::catalog::ValueType) -> String {
 /// One type of an active module in full (attributes with their value types, requires, content,
 /// texts) and the references that end at it.
 async fn type_info(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>) -> R<Json<Value>> {
-    let r = auth(&s, &h).await?;
+    let r = auth_describe(&s, &h).await?;
     let cat = &s.model.catalog;
     let Some(def) = cat.types.iter().find(|d| d.name == t && !r.ctx.inactive.contains(&d.ns)) else {
         return Err(BaseError::not_found("type.unknown", "no such type in an active module").with("type", t).hint("GET /v1/types lists the types of the active modules").into());
@@ -1418,7 +1608,7 @@ async fn aspect_tab(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>,
     };
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, media.to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file}.{format}\""))],
+        [(header::CONTENT_TYPE, media.to_string()), (header::CONTENT_DISPOSITION, files::content_disposition("attachment", &format!("{file}.{format}")))],
         body,
     )
         .into_response())

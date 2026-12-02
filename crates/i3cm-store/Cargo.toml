@@ -6,8 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-i3cm-core = { version = "0.11.0-g", path = "../i3cm-core" }
-i3cm-tools = { version = "0.11.0-g", path = "../i3cm-tools" }
+i3cm-core = { version = "0.11.1-c9", path = "../i3cm-core" }
+i3cm-tools = { version = "0.11.1-c9", path = "../i3cm-tools" }
 chrono = { version = "0.4.45", features = ["serde"] }
 deadpool-postgres = "0.14.2"
 base64 = "0.22.1"
@@ -25,3 +25,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 tokio-postgres = { version = "0.7.18", features = ["with-uuid-1", "with-chrono-0_4", "with-serde_json-1"] }
 tracing = "0.1.44"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+
+[features]
+# test-only clock and zone setters (integration tests of the server enable it)
+test-hooks = []

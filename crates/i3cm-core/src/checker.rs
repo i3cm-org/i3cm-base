@@ -20,6 +20,18 @@ pub fn check(m: &Model) -> Result<()> {
                 return Err(err("type.unknown_supertype", "unknown supertype").with("type", t.name.clone()).with("supertype", p.clone()));
             }
         }
+        // rooms, groups, memberships and accounts shape rights: only the base defines their kinds,
+        // so the guard on conditional `*` rights (`rights::STRUCTURAL`) names them all
+        if Model::module_of(&t.name) != "base" {
+            if let Some(p) = &t.extends {
+                if crate::rights::STRUCTURAL.contains(&p.as_str()) || m.ancestors(p).iter().any(|a| crate::rights::STRUCTURAL.contains(&a.name.as_str())) {
+                    return Err(err("type.structural_subtype", "a module cannot derive a type from a room, group, membership or account type")
+                        .with("type", t.name.clone())
+                        .with("supertype", p.clone())
+                        .hint("attach an own type with @requires to the base type instead of deriving from it"));
+                }
+            }
+        }
         for x in t.requires.types.iter().chain(&t.imprints_on).chain(&t.brings) {
             if !known(x) {
                 return Err(err("type.unknown_rule_type", "query rule names an unknown type").with("type", t.name.clone()).with("other", x.clone()));
@@ -196,7 +208,17 @@ pub fn check(m: &Model) -> Result<()> {
                     }
                     for t in &right.types {
                         if t == crate::catalog::ANY {
-                            return Err(err("profile.conditional_any", "a rights path needs named types, not *").with("profile", r.name.clone()));
+                            // `*` only with a path that starts at the object's room: it does not
+                            // depend on the object's type (whatever lies in the room)
+                            let room_path = crate::paths::rights_path(m, crate::catalog::ANY, w)
+                                .ok()
+                                .is_some_and(|p| p.steps.len() > 1 && p.steps[0].is_room());
+                            if !room_path {
+                                return Err(err("profile.conditional_any", "a condition on * must be a rights path that starts with _room; other conditions need named types")
+                                    .hint("write the condition as `_room.<reference>… = %me`, or name the types")
+                                    .with("profile", r.name.clone()));
+                            }
+                            continue;
                         }
                         // named filters without namespace are those of the profile's module
                         crate::paths::rights_cond_in(m, t, w, &module.name, &BTreeSet::new()).map_err(|e| e.with("profile", r.name.clone()))?;
@@ -268,6 +290,19 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
         return Err(bad("`end` belongs to hooks on link and unlink"));
     }
     match (h.on.as_str(), &h.filter) {
+        // lifecycle: once per tenant when the module is activated or its version changes, as the
+        // module's carrier
+        ("activate" | "upgrade", None) => {
+            if !h.type_name.is_empty() || h.text_type.is_some() {
+                return Err(bad("a hook on activate or upgrade names no type, text type or end"));
+            }
+            if h.phase != "after" {
+                return Err(bad("hooks on activate and upgrade run in phase after"));
+            }
+            if !m.catalog.modules.iter().any(|x| x.name == module && !x.carriers.is_empty()) {
+                return Err(bad("a hook on activate or upgrade runs as a carrier of its module: declare one"));
+            }
+        }
         ("link" | "unlink", None) => {
             if m.type_def(&h.type_name).is_none() {
                 return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
@@ -332,8 +367,22 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
     Ok(())
 }
 
-/// Names that every object has in paths (DEC: reserved names with underscore).
+/// Names that every object has in paths; names with a leading underscore are reserved.
 pub const PATH_RESERVED: &[&str] = &["_content", "_texts", "_id", "_room", "_createdBy", "_createdAt", "_changedBy", "_changedAt", "_version"];
+
+/// The column labels of a tab are distinct and not empty (they are the keys of the cells).
+fn tab_columns_distinct(aspect: &str, tab: &str, columns: &[crate::catalog::Labeled]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for c in columns {
+        if c.label.trim().is_empty() || !seen.insert(c.label.as_str()) {
+            return Err(err("aspect.bad_tab", "the column labels of a tab must be distinct and not empty")
+                .with("aspect", aspect.to_string())
+                .with("tab", tab.to_string())
+                .with("column", c.label.clone()));
+        }
+    }
+    Ok(())
+}
 
 fn check_path(m: &Model, aspect: &str, focus: Option<&str>, path: &str) -> Result<crate::fhirpath::Expr> {
     use crate::fhirpath::{check_profile, first_name, parse, VIEW_FUNCTIONS};
@@ -386,9 +435,13 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
     for level in &a.entry.group_tabs {
         let mut seen = BTreeSet::new();
         for t in level {
+            if t.label.trim().is_empty() {
+                return Err(err("aspect.bad_group_tabs", "a tab name must not be empty").with("aspect", a.name.clone()));
+            }
             if !seen.insert(t.label.as_str()) {
                 return Err(err("aspect.bad_group_tabs", "a tab name is used twice on one grouping level").with("aspect", a.name.clone()).with("tab", t.label.clone()));
             }
+            tab_columns_distinct(&a.name, &t.label, &t.columns)?;
             for c in &t.columns {
                 check_path(m, &a.name, Some(entry), &c.path)?;
             }
@@ -410,6 +463,10 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
             }
         }
         for x in &n.tabs {
+            if x.label.trim().is_empty() {
+                return Err(err("aspect.bad_tab", "a tab name must not be empty").with("aspect", a.name.clone()).with("type", t.clone()));
+            }
+            tab_columns_distinct(&a.name, &x.label, &x.columns)?;
             check_path(m, &a.name, Some(t), &x.path)?;
             for c in &x.columns {
                 check_path(m, &a.name, None, &c.path)?;

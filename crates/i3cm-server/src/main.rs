@@ -80,6 +80,9 @@ enum Cmd {
         /// Development tenant (studio); only if the operator allows it with I3CM_ALLOW_DEVELOPMENT=true
         #[arg(long)]
         development: bool,
+        /// Time zone of the tenant (IANA name such as Europe/Berlin); default: I3CM_TIMEZONE
+        #[arg(long)]
+        time_zone: Option<String>,
     },
     /// Issue a token for an existing login; prints token and expiry
     CreateToken {
@@ -306,25 +309,32 @@ async fn main() -> Result<()> {
             let data_dir = cli.data_dir.clone().ok_or_else(|| {
                 anyhow::anyhow!("I3CM_DATA_DIR is not set: set it to a writable directory on a volume (content and uploads are stored there)")
             })?;
-            let store = with_data(connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), pool).await?, &data_dir)?;
+            let bundled = std::env::var("I3CM_BUNDLED_MODULES").ok().filter(|b| !b.trim().is_empty()).map(std::path::PathBuf::from);
+            let server_trust = i3cm_server::install::Trust::from_env(&[])?;
+            let store = match &cli.modules_dir {
+                Some(dir) => with_data(i3cm_server::connect_serving(&db()?, &catalog, dir, bundled.as_deref(), &server_trust, pool).await?, &data_dir)?,
+                None => with_data(connect_with(&db()?, &catalog, None, pool).await?, &data_dir)?,
+            };
+            // a serving instance: its generation orders its sync records against other instances'
+            // (the live instance started last decides); the command line does not register
+            store.register_instance().await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
+            // modules left out because their package was not kept yet (installed before 0.11.1):
+            // fetched from the registry in the background; the start does not wait
+            if let Some(dir) = cli.modules_dir.clone() {
+                let missing: Vec<String> = store.model.not_loaded.iter().filter(|n| n.fetch).map(|n| n.name.clone()).collect();
+                if !missing.is_empty() {
+                    let (url, trust, reg) = (db()?, server_trust.clone(), std::env::var("I3CM_REGISTRY").ok());
+                    tokio::spawn(async move {
+                        let lines = i3cm_server::install::fetch_missing_packages(&url, &dir, reg.as_deref(), &trust, &missing, std::time::Duration::from_secs(30), std::time::Duration::from_secs(300)).await;
+                        for l in lines {
+                            tracing::warn!("module packages: {l}");
+                        }
+                    });
+                }
+            }
             spawn_sweep(store.clone());
             if let Some((url, mode, public_url)) = wopi {
                 spawn_discovery(url, mode, public_url);
-            }
-            // bring tenants to the installed module versions (new profiles, rights, carriers)
-            match store.sync_modules_all().await {
-                Ok(all) => {
-                    for s in all {
-                        for c in &s.changes {
-                            tracing::info!(tenant = %s.tenant, "module sync: {c}");
-                        }
-                        for w in &s.warnings {
-                            tracing::warn!(tenant = %s.tenant, "module sync: {w}");
-                        }
-                    }
-                }
-                // a failed sync must not keep the instance down; the next start tries again
-                Err(e) => tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed"),
             }
             let rt = match &cli.modules_dir {
                 Some(d) => Some(runtime(&store, d)?),
@@ -347,8 +357,24 @@ async fn main() -> Result<()> {
                 _ => None,
             };
             let operator = op.is_some();
+            let sync_store = store.clone();
             let (addr, task) = serve_full(store, rt, op, listen).await?;
             tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), revision = i3cm_api::REVISION, operator, "ready");
+            // bring tenants to the installed module versions (new profiles, rights, carriers;
+            // lifecycle hooks of module code) in the background, after serving began: a tenant not
+            // yet synced answers `tenant.syncing` (503) and is synced ahead at its first request
+            for gone in ["I3CM_MODULE_SYNC_BUDGET", "I3CM_MODULE_SYNC_PARALLEL"] {
+                if std::env::var_os(gone).is_some() {
+                    tracing::warn!(variable = gone, "no longer used: syncs run in the slots of I3CM_MODULE_SYNC_SLOTS, tenants asked for first");
+                }
+            }
+            tokio::spawn(async move {
+                match sync_store.sync_modules_all_with(false).await {
+                    Ok(all) => log_syncs(&all),
+                    // a failed sync must not keep the instance down; the next start tries again
+                    Err(e) => tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed"),
+                }
+            });
             task.await?;
         }
         Cmd::PurgeTenant { name, confirm } => {
@@ -418,7 +444,12 @@ async fn main() -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::InitTenant { name, admin, development } => {
+        Cmd::InitTenant {
+            name,
+            admin,
+            development,
+            time_zone,
+        } => {
             if development && !development_allowed()? {
                 anyhow::bail!("development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)");
             }
@@ -426,7 +457,10 @@ async fn main() -> Result<()> {
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let init = store.init_tenant_with(&name, &admin, development).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let init = store
+                .init_tenant_zoned(&name, &admin, development, time_zone.as_deref())
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&init)?);
         }
         Cmd::CreateToken { tenant, login, ttl } => {
@@ -482,6 +516,7 @@ async fn main() -> Result<()> {
             let url = pg.database("i3cm").await?;
             let dir = cli.data_dir.clone().unwrap_or_else(|| std::fs::canonicalize(".").unwrap_or_default().join(".data"));
             let store = with_data(connect(&url, &catalog, 32).await?, &dir)?;
+            store.register_instance().await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
             spawn_sweep(store.clone());
             match store.tenant_by_name("dev").await {
                 Ok(_) => tracing::info!("tenant dev exists; use create-token for a new token"),
@@ -500,4 +535,19 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Log what module syncs changed, noticed and could not do.
+fn log_syncs(all: &[i3cm_store::tenant::ModuleSync]) {
+    for s in all {
+        for c in &s.changes {
+            tracing::info!(tenant = %s.tenant, "module sync: {c}");
+        }
+        for w in &s.warnings {
+            tracing::warn!(tenant = %s.tenant, "module sync: {w}");
+        }
+        for e in &s.failed {
+            tracing::error!(tenant = %s.tenant, error = %e.error_id, params = %serde_json::Value::Object(e.params.clone()), "module sync failed; the module stays blocked (module.upgrade_pending), repeated at the next start or by `POST /v1/operator/modules/sync`");
+        }
+    }
 }

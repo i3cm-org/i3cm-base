@@ -31,6 +31,9 @@ pub struct Child {
     pub ino: Option<u64>,
 }
 
+/// How long one call keeps repeating while the server answers 503 with `Retry-After`.
+const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl Api {
     pub fn new(c: &Config) -> Api {
         let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(120)).build().expect("http client");
@@ -42,7 +45,26 @@ impl Api {
     }
 
     fn send(rb: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response, String> {
-        let r = rb.send().map_err(|e| format!("server not reachable: {e}"))?;
+        // a tenant still brought to the installed module versions answers 503 with Retry-After:
+        // repeated after that time, for at most a minute per call (the file system waits instead
+        // of failing with an I/O error right after a deploy)
+        let start = std::time::Instant::now();
+        let mut rb = rb;
+        let r = loop {
+            let again = rb.try_clone();
+            let r = rb.send().map_err(|e| format!("server not reachable: {e}"))?;
+            let wait = (r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                .then(|| r.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()))
+                .flatten()
+                .map(|s| std::time::Duration::from_secs(s.clamp(1, 30)));
+            match (wait, again) {
+                (Some(w), Some(next)) if start.elapsed() + w <= RETRY_BUDGET => {
+                    std::thread::sleep(w);
+                    rb = next;
+                }
+                _ => break r,
+            }
+        };
         if r.status().is_success() {
             return Ok(r);
         }

@@ -98,7 +98,7 @@ kernel checkout:
 
 `typecat` does not read this file; it sets the two names itself.
 
-An example module repo is `tools/typecat/test/fixtures/demo-module`.
+An example module is `examples/example-module` (types, texts, operations, hooks and module code).
 
 ## Importing other modules
 
@@ -122,11 +122,11 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | Function | What it does |
 |---|---|
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
-| `query(type, filter)` | `filter` `{"where": "<expression>", "after": "<id>", "limit": 100}`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type), readable ones only, ordered by id, paged by key; answers `{"items": [...], "next": "<id>" \| null}`. Any other JSON object: own attributes equal to the given values, at most 200, as an array |
+| `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
-| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id}` |
+| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen) |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
-| `impersonate(carrier)` | a handle acting as a carrier of this module, for operations marked for it |
+| `impersonate(carrier)` | a handle acting as a carrier of this module (`system` or `<ns>:system`), for operations marked for it; a hook's handler is such an operation: a hook may impersonate when the operation its `op` names lists the carrier, also when the hook runs inside another operation |
 | `rooms()` | the rooms of this module in the tenant as `{name: id}` |
 | `content(id)` | the bytes of an object's content (read right needed) |
 | `text(id, text-type)` | a text of an object |
@@ -160,7 +160,10 @@ clears and deletes rooms it no longer needs). Since 0.6.5 `may(id, "write")` ask
 every explicit type of the object (`"write@ns:Type"` for one of them) and `may(id, "remove")`
 checks what a move checks, the object's parts included.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
-schedule) with its code in Rust (`wit-bindgen`). `may(id, "create@ns:Type")` answers what an order would: a type that needs a host (`@requires`,
+schedule) with its code in Rust (`wit-bindgen`). `may(id, "create@ns:A+ns:B")` asks whether one object
+carrying all the types named may be created at once, in the room asked for or beside the object asked
+for: create on each type, a type needing a host finds it among the others, as for one type below.
+`may(id, "create@ns:Type")` answers what an order would: a type that needs a host (`@requires`,
 `@requiresAll`) is only ever attached, so on an object that meets the requirement it asks whether
 the type may be attached there (`false` if it is attached already), and on any other object or
 room `false`; a type of its own asks, on a room, whether it may be created in it, and on another
@@ -168,16 +171,19 @@ object whether it may be created in that object's room (e.g. the next task besid
 one). Both need create on the type and on each further type whose rows get a required attribute
 (a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
-an object it cannot read at all gives `false`. A create right that holds only under a condition
-answers `false`, because it depends on the object the order would write. `may(id,
+an object it cannot read at all gives `false`. A create right under a condition that starts with
+`_room` counts: it is followed from the room the object would lie in (asked on a room: that room). A
+create right under any other condition answers `false`, because it depends on the object the order
+would write; so does a block with a condition there. With `+`, a type needing a host also finds it
+among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
 document); `remove@` and `delete@` hold only for a type of the object itself.
 
 `module.ts` declares the code:
 
 ```ts
-export const module = { name: "example", requires: ["base"] };      // mandatory: true for kernel-delivered modules,
-                                                                    // developmentOnly: true for tools such as the studio
+export const module = { name: "example", requires: ["base"], version: "1.0.0" };  // mandatory: true for kernel-delivered
+                                                                    // modules, developmentOnly: true for tools such as the studio
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["writer"] } ];
 export const operations: OperationDef[] = [ { name: "greet" }, { name: "stamp", impersonates: ["system"] } ];
 export const hooks: HookDef[] = [
@@ -188,6 +194,8 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "text", textType: "example:summary", op: "onSummary" },
   { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
   { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
+  { on: "activate", op: "setup" },                               // once per tenant, as the carrier
+  { on: "upgrade", op: "setup" },                                // a new module version in the tenant
 ];
 export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];
 export const filters: Record<string, FilterDef> = {
@@ -203,6 +211,9 @@ export const filters: Record<string, FilterDef> = {
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
   `impersonate` is allowed only for operations listing the carrier.
+* An operation marked `dataSource: true` only reads, whoever calls it (REST, `call` from other
+  code, a schedule): every write it tries, and every write of an operation it calls, is refused with
+  `module.read_only` (`params.reason`: `"data source"`; a `before` hook gets `"hook"`).
 * Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
   parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
@@ -214,7 +225,16 @@ export const filters: Record<string, FilterDef> = {
   (there are no savepoints). Ask first (`may`, `get`) instead of trying and recovering.
 * Hooks on a type react to `create`, `update`, `delete`, `content` (new content of an object) and
   `text` (a new text, only `textType` if given), on objects of the type and its subtypes, in phase
-  `before` or `after` (default). Content and text hooks run on every way of writing: orders,
+  `before` or `after` (default). Attaching a type to an existing object (`attach`) runs that type's
+  `create` hooks in every phase, with `op` in the shape of a create: `{"op": "attach", "id", "types":
+  {"<type>": values}}`, so a check that reads `op.types[T]` holds for both; a hook that must tell
+  them apart looks at `op.op` (`"create"` or `"attach"`; with `attach`, `id` is set already in
+  `before`). Detaching a type (`detach`) runs the `delete` hooks of that type only (`op` is
+  `{"op": "detach", "id", "type"}`); the object stays, so hooks of its other types do not run.
+  Moving an object (`move`) runs no hook: it sets no values, and the rights `remove` and `place`
+  decide it. Limit: the hooks run for the type named in the operation only. Types attached or
+  detached along with it (imprinted or implied by rules) and the parts deleted with a whole run no
+  hooks of their own; a check that must hold for them belongs on the named type or on the whole. Links have their own events (below). Content and text hooks run on every way of writing: orders,
   `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
   be a text an object of the type can carry (`text.wrong_type`). Hooks of a module not active in a
   tenant do not run there.
@@ -239,9 +259,35 @@ export const filters: Record<string, FilterDef> = {
   error to refuse the whole order. Parameters `{"phase": "commit", "on", "type", "id", …,
   "triggers"}`: `triggers` lists every event of the order that called the hook for this object
   (`create` and `update` of one object in one order: one call, two triggers).
+* Lifecycle hooks (`on: "activate" | "upgrade"`, nothing else but `op`) run once per tenant as the
+  module's first carrier (a module with such hooks must declare one), inside the order that
+  activates the module or brings a new version into the tenant: all or nothing, a failing hook
+  refuses the activation (or leaves the module's sync of that tenant undone, retried at the next
+  start or by the operator; the other modules are synced, and a module whose hooks reach another
+  module still waiting for its own upgrade is tried again after it). Until the hooks have run for the
+  installed version, the module's operations and schedules in that tenant answer
+  `module.upgrade_pending` (409), and so do orders of others that would run its hooks and calls
+  of other modules to it; the tenant itself stays open. A module with lifecycle hooks needs
+  `module.version` as `MAJOR.MINOR.PATCH` (typecat: `typecat.lifecycle_version`). The hooks write with the carrier's rights: conditional rights
+  are checked on the end state against the carrier, and each run is in the audit trail (action
+  `lifecycle`, the carrier as identity). `upgrade` runs only for a higher version (semantic
+  versioning; a version that is not one counts as higher when it differs): a recorded version
+  above the installed one, as from an older container during a rolling deploy, runs nothing and
+  stays recorded. A dry run of an activation does not run the hooks. `activate` gets `{"on", "module", "version"}`, `upgrade` `{"on", "module", "from", "to"}`
+  (`from` the version the tenant last ran the hooks for). Versions come from `module.version`; the
+  tenant records the one it ran. A mandatory module in a new tenant, and a module that was active
+  before versions were recorded, run `activate` at their first sync, so write the hooks idempotent:
+  find what they set up by an attribute (a purpose), not by id; leave what exists alone and add
+  what is missing. Without module code on the server, an activation of such a module is refused
+  (`module.no_runtime`) and a sync leaves the version unrecorded. The example module sets up
+  `example:Template` objects by `purpose` this way.
 * Schedules are module generators: they run per tenant in the identity of the module's first
   carrier, exactly once per occurrence even with several main containers (rules as for
-  [generators](api.md#generators); module generators may run more often than hourly).
+  [generators](api.md#generators); module generators may run more often than hourly). In a
+  development tenant its administrator runs a schedule once on demand with
+  `POST /v1/modules/{m}/schedules/{op}/run` (same identity, parameters `scheduled` and
+  `onDemand: true`; audited with who asked; refused while a run of it is in progress or when the
+  carrier is deactivated).
 * `generator` on a connection manages the module's own generators in the open order:
   `{"action": "create", "rrule": "...", "target": {"op": "ns:op", "params": {}}, "name": "..."}`
   (an operation of this module, running as the handle's identity: the user the code runs for, or a
@@ -303,8 +349,9 @@ differs from the entry or whose signature matches none of the trusted keys (see 
 A tenant has the base and the mandatory modules from its creation. Other installed modules are
 activated by the tenant administrator: `POST /v1/modules/{name}/activate` checks that required
 modules are active, creates the module's rooms, profiles and carriers, applies imprinting rules to
-existing objects, all or nothing, and reports the new rights (`red` where they reach the root room
-or types of other modules). Types of modules not active in a tenant do not exist for it.
+existing objects, runs its `activate` hooks, all or nothing, and reports the new rights (`red` where they reach the root room
+or types of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
+modules not active in a tenant do not exist for it.
 
 ## Installing (operator)
 

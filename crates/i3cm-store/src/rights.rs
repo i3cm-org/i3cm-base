@@ -53,12 +53,36 @@ enum Direct {
     Blocked,
 }
 
+/// What a time operand is in SQL (see `Store::time_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeKind {
+    /// A calendar day (`date`).
+    Day,
+    /// A day plus a quantity (`timestamp` without zone).
+    Wall,
+    /// A point in time (`timestamptz`).
+    Instant,
+}
+
+/// The table of a step and its two columns (from the current object, to the next): a reference
+/// table, or for `_room` the object's state with its room.
+pub(crate) fn step_table(m: &i3cm_core::Model, s: &Step) -> (String, &'static str, &'static str) {
+    if s.is_room() {
+        return ("object_state".to_string(), "object_id", "room_id");
+    }
+    let (a, b) = if s.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
+    (ref_table(m.ref_def(&s.reference).expect("checked reference")), a, b)
+}
+
 /// `SELECT <object id> FROM …` for the objects a rights path reaches from `me`. `$1` is the
 /// tenant, `$me` the parameter number of the carrier array.
 pub fn path_ids_sql(rp: &RightsPath, m: &i3cm_core::Model, me: usize) -> String {
     let n = rp.steps.len();
-    let tab = |i: usize| ref_table(m.ref_def(&rp.steps[i].reference).expect("checked reference"));
-    let ends = |i: usize| -> (&'static str, &'static str) { if rp.steps[i].from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") } };
+    let tab = |i: usize| step_table(m, &rp.steps[i]).0;
+    let ends = |i: usize| -> (&'static str, &'static str) {
+        let (_, a, b) = step_table(m, &rp.steps[i]);
+        (a, b)
+    };
     let cur = |i: usize| ends(i).0;
     let next = |i: usize| ends(i).1;
     // r0 is the first step from the object; the last step must reach one of me's carriers
@@ -187,7 +211,18 @@ impl Store {
                         params.len()
                     }
                 };
-                format!("x.object_id IN ({})", path_ids_sql(rp, &self.model, n))
+                // `_room.…`: the object's room (the outer state `s`, already joined) is one of the
+                // rooms the rest of the path reaches from `me`; the planner starts from the few
+                // rooms instead of probing every object's state
+                if rp.steps.len() > 1 && rp.steps[0].is_room() {
+                    let rest = RightsPath {
+                        type_name: "base:Room".into(),
+                        steps: rp.steps[1..].to_vec(),
+                    };
+                    format!("s.room_id IN ({})", path_ids_sql(&rest, &self.model, n))
+                } else {
+                    format!("x.object_id IN ({})", path_ids_sql(rp, &self.model, n))
+                }
             }
             RightsCond::Filter(f) => self.filter_sql(f, t, ctx, params)?,
         })
@@ -381,8 +416,11 @@ impl Store {
         if steps.is_empty() {
             return ("FROM (SELECT 1) r0 WHERE false".to_string(), "NULL".to_string());
         }
-        let ends = |s: &Step| -> (&'static str, &'static str) { if s.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") } };
-        let tab = |s: &Step| ref_table(self.model.ref_def(&s.reference).expect("checked reference"));
+        let ends = |s: &Step| -> (&'static str, &'static str) {
+            let (_, a, b) = step_table(&self.model, s);
+            (a, b)
+        };
+        let tab = |s: &Step| step_table(&self.model, s).0;
         let mut from = format!("FROM {} r0", tab(&steps[0]));
         for (i, s) in steps.iter().enumerate().skip(1) {
             from.push_str(&format!(
@@ -395,6 +433,79 @@ impl Store {
         }
         let last = format!("r{}.{}", steps.len() - 1, ends(&steps[steps.len() - 1]).1);
         (format!("{from} WHERE r0.tenant_id=x.tenant_id AND r0.{}=x.object_id AND r0.valid_to IS NULL", ends(&steps[0]).0), last)
+    }
+
+    /// The tenant's zone ([`Store::zone_of`]) as an SQL operand of `AT TIME ZONE`, bound as a
+    /// parameter: a zone name, or a fixed offset as an interval. The zone of the database session
+    /// never plays a part.
+    fn zone_sql(&self, q: &FilterSql, params: &mut Vec<Param>) -> String {
+        match self.zone_of(q.ctx) {
+            crate::Zone::Named(z) => {
+                params.push(Box::new(z));
+                format!("${}::text", params.len())
+            }
+            crate::Zone::Offset(secs) => {
+                params.push(Box::new(secs as f64));
+                format!("make_interval(secs => ${}::float8)", params.len())
+            }
+        }
+    }
+
+    /// `today()`: the calendar day in the tenant's zone at the store's clock.
+    fn today_sql(&self, q: &FilterSql, params: &mut Vec<Param>) -> String {
+        params.push(Box::new(self.now()));
+        let now = params.len();
+        let z = self.zone_sql(q, params);
+        format!("((${now}::timestamptz AT TIME ZONE {z})::date)")
+    }
+
+    /// What a time operand is in SQL: a calendar day, a wall-clock time without zone (a day plus
+    /// a quantity), or a point in time. Dates and wall-clock times are read in the tenant's zone
+    /// when compared with a point in time.
+    fn time_kind(&self, o: &Operand) -> Option<TimeKind> {
+        use i3cm_core::values::Col;
+        match o {
+            Operand::Now | Operand::CreatedAt => Some(TimeKind::Instant),
+            Operand::Today => Some(TimeKind::Day),
+            Operand::Attr(a) => match self.attr_def_of(a).ok().map(|d| Col::of(&d.vt)) {
+                Some(Col::Date) => Some(TimeKind::Day),
+                Some(Col::Ts) => Some(TimeKind::Instant),
+                _ => None,
+            },
+            Operand::Shifted(base, ..) => match self.time_kind(base)? {
+                TimeKind::Instant => Some(TimeKind::Instant),
+                _ => Some(TimeKind::Wall),
+            },
+            _ => None,
+        }
+    }
+
+    /// A literal compared with a calendar day (`today()`, a shifted date) stays a day when written
+    /// as one (`2026-01-31`); otherwise it is a point in time.
+    fn lit_is_day(&self, other: Option<&Operand>, v: &serde_json::Value) -> bool {
+        let day = v
+            .as_str()
+            .is_some_and(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+        day && matches!(other, Some(o @ (Operand::Today | Operand::Shifted(..))) if matches!(self.time_kind(o), Some(TimeKind::Day | TimeKind::Wall)))
+    }
+
+    /// The kind of either side of a comparison, literals included.
+    fn side_kind(&self, o: &Operand, other: &Operand) -> Option<TimeKind> {
+        match o {
+            Operand::Lit(v)
+                if matches!(
+                    other,
+                    Operand::Now | Operand::Today | Operand::CreatedAt | Operand::Shifted(..)
+                ) =>
+            {
+                Some(if self.lit_is_day(Some(other), v) {
+                    TimeKind::Day
+                } else {
+                    TimeKind::Instant
+                })
+            }
+            _ => self.time_kind(o),
+        }
     }
 
     fn attr_def_of(&self, a: &AttrRef) -> Result<i3cm_core::catalog::AttrDef> {
@@ -421,6 +532,14 @@ impl Store {
     /// A literal as a parameter typed like the operand it is compared with.
     fn lit_param(&self, other: Option<&Operand>, v: &serde_json::Value, params: &mut Vec<Param>) -> Result<String> {
         match other {
+            // a day compared with a calendar day stays a day
+            Some(o @ (Operand::Today | Operand::Shifted(..))) if self.lit_is_day(Some(o), v) => {
+                let d =
+                    chrono::NaiveDate::parse_from_str(v.as_str().unwrap_or_default(), "%Y-%m-%d")
+                        .map_err(|_| BaseError::invalid("path.bad_filter", "not a date"))?;
+                params.push(Box::new(d));
+                return Ok(format!("${}::date", params.len()));
+            }
             // a date compared with a shifted operand: as a point in time
             Some(Operand::Now | Operand::Today | Operand::CreatedAt | Operand::Shifted(..)) => {
                 let s = i3cm_core::paths::point_in_time(v)
@@ -432,7 +551,13 @@ impl Store {
             Some(Operand::Attr(a)) => {
                 let mut ad = self.attr_def_of(a)?;
                 ad.required = false;
+                // a list is compared with one value of its elements
+                ad.list = false;
                 params.push(param(&to_val(&ad, v)?, Col::of(&ad.vt), false));
+            }
+            Some(Operand::Count(_)) => {
+                let n = v.as_i64().ok_or_else(|| BaseError::invalid("path.bad_filter", "count() is compared with a whole number"))?;
+                params.push(Box::new(n));
             }
             Some(Operand::Content("size")) => {
                 let n = v.as_i64().ok_or_else(|| BaseError::invalid("path.bad_filter", "the content size is compared with a whole number"))?;
@@ -457,13 +582,13 @@ impl Store {
                 None => Self::content_sql(f),
             },
             Operand::Now => "now()".into(),
-            Operand::Today => "current_date".into(),
+            Operand::Today => self.today_sql(q, params),
             Operand::CreatedAt => CREATED_AT.into(),
             Operand::Shifted(base, op, n, unit) => {
                 let b = match base.as_ref() {
                     Operand::Now => "now()".to_string(),
                     Operand::CreatedAt => CREATED_AT.to_string(),
-                    Operand::Today => "current_date".to_string(),
+                    Operand::Today => self.today_sql(q, params),
                     Operand::Attr(a) if a.steps.is_empty() => self.entry_attr(q, a, params)?,
                     Operand::Attr(a) => format!("o.{}", col(&a.name)),
                     _ => return Err(BaseError::invalid("path.bad_filter", "a quantity is added to now(), today() or a date attribute")),
@@ -472,7 +597,19 @@ impl Store {
                 format!("({b} {op} interval '{n} {unit}')")
             }
             Operand::Lit(v) => self.lit_param(other, v, params)?,
+            Operand::Count(a) => {
+                let c = if a.steps.is_empty() { self.entry_attr(q, a, params)? } else { format!("o.{}", col(&a.name)) };
+                format!("COALESCE(cardinality({c}), 0)::bigint")
+            }
         })
+    }
+
+    /// Is the operand a list attribute?
+    fn list_attr<'b>(&self, o: &'b Operand) -> Option<&'b AttrRef> {
+        match o {
+            Operand::Attr(a) if self.attr_def_of(a).is_ok_and(|d| d.list) => Some(a),
+            _ => None,
+        }
     }
 
     /// SQL for a filter of the catalog on the entry object `x` of type `t`; `$1` is the tenant.
@@ -578,9 +715,22 @@ impl Store {
                     ),
                 }
             }
+            Filter::CreatedByOver(steps) => {
+                params.push(Box::new(q.ctx.subject.carriers.clone()));
+                let me = params.len();
+                let (from, last) = self.path_sql(steps);
+                format!("(EXISTS (SELECT 1 {from} AND EXISTS (SELECT 1 FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id={last} AND ob.created_by = ANY(${me}))))")
+            }
             Filter::RefExists(steps, yes) => {
                 let (from, _) = self.path_sql(steps);
                 format!("{}EXISTS (SELECT 1 {from})", if *yes { "" } else { "NOT " })
+            }
+            Filter::AttrExists(a, yes) if self.attr_def_of(a).is_ok_and(|d| d.list) => {
+                // a list exists when it has a value; an empty list counts as absent
+                let c = if a.steps.is_empty() { self.entry_attr(q, a, params)? } else { format!("o.{}", col(&a.name)) };
+                let has = format!("COALESCE(cardinality({c}), 0) > 0");
+                let e = if a.steps.is_empty() { format!("({has})") } else { self.over_path(a, &has)? };
+                if *yes { e } else { format!("(NOT {e})") }
             }
             Filter::AttrExists(a, yes) => {
                 if a.steps.is_empty() {
@@ -613,7 +763,13 @@ impl Store {
                 for v in vals {
                     items.push(self.lit_param(Some(o), v, params)?);
                 }
-                let cond = format!("{lhs} IN ({})", items.join(", "));
+                // a list contains one of the values: `= ANY` per value takes the element type of
+                // the column (an ARRAY[...] of untyped parameters would be text[])
+                let cond = if self.list_attr(o).is_some() {
+                    format!("({})", items.iter().map(|i| format!("{i} = ANY({lhs})")).collect::<Vec<_>>().join(" OR "))
+                } else {
+                    format!("{lhs} IN ({})", items.join(", "))
+                };
                 match path_attr(o) {
                     Some(a) => self.over_path(&a, &cond)?,
                     None => format!("({cond})"),
@@ -622,7 +778,43 @@ impl Store {
             Filter::Cmp(a, op, b) => {
                 let l = self.operand_sql(q, a, Some(b), params)?;
                 let r = self.operand_sql(q, b, Some(a), params)?;
-                let cond = format!("({l} {} {r})", if *op == "!=" { "<>" } else { op });
+                let cond = match (self.list_attr(a), self.list_attr(b)) {
+                    // `list = v`: the list contains v; `list != v`: it does not
+                    (Some(_), _) => {
+                        if *op == "=" {
+                            format!("({r} = ANY({l}))")
+                        } else {
+                            format!("(({r} = ANY({l})) IS NOT TRUE)")
+                        }
+                    }
+                    (_, Some(_)) => {
+                        if *op == "=" {
+                            format!("({l} = ANY({r}))")
+                        } else {
+                            format!("(({l} = ANY({r})) IS NOT TRUE)")
+                        }
+                    }
+                    _ => {
+                        // a day or wall-clock time against a point in time: read in the tenant's
+                        // zone (midnight local), never in the zone of the database session
+                        let local = |x: String, params: &mut Vec<Param>| {
+                            format!(
+                                "(({x})::timestamp AT TIME ZONE {})",
+                                self.zone_sql(q, params)
+                            )
+                        };
+                        let (l, r) = match (self.side_kind(a, b), self.side_kind(b, a)) {
+                            (Some(TimeKind::Instant), Some(TimeKind::Day | TimeKind::Wall)) => {
+                                (l, local(r, params))
+                            }
+                            (Some(TimeKind::Day | TimeKind::Wall), Some(TimeKind::Instant)) => {
+                                (local(l, params), r)
+                            }
+                            _ => (l, r),
+                        };
+                        format!("({l} {} {r})", if *op == "!=" { "<>" } else { op })
+                    }
+                };
                 match path_attr(a).or_else(|| path_attr(b)) {
                     Some(p) => self.over_path(&p, &cond)?,
                     None => cond,

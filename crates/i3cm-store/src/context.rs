@@ -47,6 +47,9 @@ pub struct Ctx {
     pub inactive: std::collections::BTreeSet<String>,
     /// Development tenant (studio): set at creation, allowed by the operator.
     pub development: bool,
+    /// The tenant's time zone (IANA name such as `Europe/Berlin`), if set; `today()` is the
+    /// calendar day there (see [`crate::Store::zone_of`]).
+    pub time_zone: Option<String>,
     /// What the current order brings beyond its operations: locks it holds, expected versions,
     /// its idempotency key.
     pub order: OrderCtx,
@@ -87,7 +90,8 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
         if dbe.code().code() == "23505" {
             return BaseError::conflict("value.not_unique", "value must be unique").with("constraint", dbe.constraint().unwrap_or("").to_string());
         }
-        return BaseError::internal(format!("database: {}", dbe.message()));
+        // the SQLSTATE tells a fault of the database or connection from one of the statement
+        return BaseError::internal(format!("database: {}", dbe.message())).with("sqlstate", dbe.code().code());
     }
     BaseError::internal(format!("database: {e}"))
 }
@@ -141,22 +145,38 @@ impl Store {
             let cond: Option<String> = r.get::<_, Option<String>>(5).map(|c| i3cm_core::paths::qualify_named(&c, i3cm_core::Model::module_of(&profile)));
             profile_rights.entry(profile.clone()).or_default().push(EffRight { sign, arts, types, room: r.get(4), profile, cond });
         }
+        // profiles of modules installed but not loaded give nothing, not even what they include
+        // (rows of an earlier version stay in the database)
+        let loaded: BTreeSet<&str> = self.model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
+        let not_loaded: BTreeSet<&str> = self.model.not_loaded.iter().map(|n| n.name.as_str()).filter(|n| !loaded.contains(n)).collect();
+        let off = |p: &str| not_loaded.contains(i3cm_core::Model::module_of(p));
         let expand = |profile: &str| -> BTreeSet<String> {
+            if off(profile) {
+                return BTreeSet::new();
+            }
             let mut set: BTreeSet<String> = [profile.to_string()].into();
             loop {
-                let more: Vec<String> = includes.iter().filter(|(r, i)| set.contains(r) && !set.contains(i)).map(|(_, i)| i.clone()).collect();
+                let more: Vec<String> = includes.iter().filter(|(r, i)| set.contains(r) && !off(r) && !set.contains(i)).map(|(_, i)| i.clone()).collect();
                 if more.is_empty() {
                     return set;
                 }
                 set.extend(more);
             }
         };
+        // a module's carrier never acts as a guardian (assignments of an earlier version stay),
+        // neither through its own assignments nor through a group it is a member of
+        let module_carriers: BTreeSet<Uuid> =
+            c.query("SELECT account FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &carriers]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let acting_as_module = module_carriers.contains(&account);
         let mut subject = Subject { account, carriers: carriers.clone(), ..Default::default() };
         for r in rows {
             let carrier: Uuid = r.get(0);
             let profile: String = r.get(1);
             for x in expand(&profile) {
-                if guardians.contains(&x) {
+                if off(&x) {
+                    continue;
+                }
+                if guardians.contains(&x) && !acting_as_module && !module_carriers.contains(&carrier) {
                     subject.guardian = true;
                 }
                 if let Some(rs) = profile_rights.get(&x) {
@@ -178,8 +198,9 @@ impl Store {
         }
         let rooms = self.load_rooms(c, tenant).await?;
         let inactive = self.inactive_modules(c, tenant).await?;
-        let development: bool = c.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
-        Ok(Ctx { tenant, subject, rooms, inactive, development, order: Default::default() })
+        let (development, time_zone): (bool, Option<String>) =
+            c.query_opt("SELECT development, time_zone FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| (r.get(0), r.get(1))).unwrap_or((false, None));
+        Ok(Ctx { tenant, subject, rooms, inactive, development, time_zone, order: Default::default() })
     }
 
     /// Modules of the catalog that are neither default nor activated in the tenant.

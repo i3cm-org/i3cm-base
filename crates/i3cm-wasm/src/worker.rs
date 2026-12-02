@@ -186,6 +186,10 @@ fn from_package(pkg: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
             continue;
         }
         let name = e.path().map_err(|e| format!("package.tar.gz: {e}"))?.to_string_lossy().to_string();
+        // only the two files that run and are listed are read; the rest is skipped unread
+        if name != "worker.wasm" && name != "worker.json" {
+            continue;
+        }
         let mut b = vec![];
         e.read_to_end(&mut b).map_err(|e| format!("package.tar.gz: {e}"))?;
         unpacked += b.len() as u64;
@@ -399,14 +403,7 @@ impl Workers {
                 if sha256_hex(&pkg) != record.sha256 || sha256_hex(&wasm) != record.wasm_sha256 || sha256_hex(&manifest_bytes) != record.manifest_sha256 || !sig_ok {
                     return Err("files changed since the installation (checksum mismatch); install the package again".into());
                 }
-                // what runs and what is listed come from the package the signature covers: the
-                // unpacked copies must be the same bytes, whatever installed.json says
-                let (pkg_wasm, pkg_manifest) = from_package(&pkg)?;
-                if pkg_wasm != wasm || pkg_manifest != manifest_bytes {
-                    return Err("worker.wasm or worker.json differ from the installed package; install the package again".into());
-                }
-                let comp = Component::new(&engine, &pkg_wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
-                let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
+                // the signature first: nothing of an untrusted package is unpacked or compiled
                 let sig = sig.map(|b| String::from_utf8_lossy(&b).trim().to_string());
                 // trust as of now: a key removed from the trust list no longer vouches for it
                 let key = sig.as_deref().and_then(|s| (trust.verify)(&pkg, s));
@@ -417,6 +414,14 @@ impl Workers {
                         "unsigned; this instance runs only workers signed by a trusted key".into()
                     });
                 }
+                // what runs and what is listed come from the package the signature covers: the
+                // unpacked copies must be the same bytes, whatever installed.json says
+                let (pkg_wasm, pkg_manifest) = from_package(&pkg)?;
+                if pkg_wasm != wasm || pkg_manifest != manifest_bytes {
+                    return Err("worker.wasm or worker.json differ from the installed package; install the package again".into());
+                }
+                let comp = Component::new(&engine, &pkg_wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
+                let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
                 Ok(Loaded { manifest, record, sig, key, pre, dir: d.clone() })
             };
             match one() {

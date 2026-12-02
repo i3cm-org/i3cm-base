@@ -205,6 +205,33 @@ fn activation_makes_the_module_visible_per_tenant() {
     });
 }
 
+/// A hook handler impersonates the carrier its operation lists (carrier named without the
+/// module's namespace, as module code writes it): in a filter hook triggered by an order through
+/// the API, and in one triggered inside an operation that itself may not impersonate.
+#[test]
+fn hook_handlers_impersonate_the_carrier_their_operation_lists() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let sys = e.store.account_by_login(e.tenant, "example:system").await.unwrap();
+        let stamped = |v: &Value| v.as_array().unwrap_or_else(|| panic!("{v}")).iter().filter(|n| n["displayName"].as_str().is_some_and(|t| t.starts_with("stamped by hook"))).count();
+        // an order through the API: the filter hook writes as the carrier
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Note": {"title": "stamp me"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, list) = e.get("/v1/types/example:Note/objects?limit=100").await;
+        assert_eq!(stamped(&list), 1, "{list}");
+        let n = list.as_array().unwrap().iter().find(|n| n["displayName"].as_str().is_some_and(|t| t.starts_with("stamped by hook"))).unwrap();
+        let (_, obj) = e.get(&format!("/v1/objects/{}", n["id"].as_str().unwrap())).await;
+        let author = obj["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Note").map(|p| p["attributes"]["author"].clone()).unwrap_or_default();
+        assert_eq!(author.as_str(), Some(sys.to_string().as_str()), "written as the carrier: {obj}");
+        // inside an operation without impersonates: the hook still runs as its own operation
+        let (code, v) = e.op("stampMe", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, list) = e.get("/v1/types/example:Note/objects?limit=100").await;
+        assert_eq!(stamped(&list), 2, "{list}");
+    });
+}
+
 #[test]
 fn operations_write_call_and_impersonate_in_one_order() {
     rt().block_on(async {
@@ -235,6 +262,186 @@ fn operations_write_call_and_impersonate_in_one_order() {
         let (code, v) = e.op("stampDenied", json!({})).await;
         // the kernel's error passes through module code unchanged and keeps its status (0.6.5)
         assert_eq!((code, v["error_id"].as_str()), (404, Some("module.impersonate_denied")), "{v}");
+    });
+}
+
+/// Lifecycle hooks: activation runs `on: "activate"` as the module's carrier in the same order; a
+/// new version brought in by the sync runs `on: "upgrade"` with old and new version. The example
+/// sets templates up by purpose: a changed one stays, a missing one comes back, none twice. A failing
+/// hook refuses the sync of the module as a whole.
+#[test]
+fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let by = |purpose: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.get(&format!("/v1/types/example:Template/objects?attr=purpose&eq={purpose}")).await;
+                assert_eq!(code, 200, "{v}");
+                v.as_array().cloned().unwrap_or_default()
+            }
+        };
+        let title = |id: Value| {
+            let e = &e;
+            async move {
+                let (_, v) = e.get(&format!("/v1/objects/{}", id.as_str().unwrap())).await;
+                v["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Template").map(|p| p["attributes"]["title"].clone()).unwrap_or(v)
+            }
+        };
+        let c = e.store.client().await.unwrap();
+        let welcome = by("welcome").await;
+        assert_eq!((welcome.len(), by("guide").await.len()), (1, 1), "set up on activation");
+        let log = by("setup-log").await;
+        assert_eq!(title(log[0]["id"].clone()).await, json!("activate - -> 1.0.0"));
+        // in the order of the activation, as the module's carrier
+        let row = c.query_one("SELECT o.created_txn, o.created_by, m.txn FROM object o JOIN module_active m ON m.tenant_id=o.tenant_id AND m.name='example' WHERE o.tenant_id=$1 AND o.id=$2", &[&e.tenant, &uuid::Uuid::parse_str(welcome[0]["id"].as_str().unwrap()).unwrap()]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), row.get::<_, Option<i64>>(2).unwrap(), "same order as the activation");
+        let sys = e.store.account_by_login(e.tenant, "example:system").await.unwrap();
+        assert_eq!(row.get::<_, Option<uuid::Uuid>>(1), Some(sys), "written by the module's carrier");
+        // a user changes the welcome template and deletes the guide
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": welcome[0]["id"], "types": {"example:Template": {"title": "Our welcome"}}}, {"op": "delete", "id": by("guide").await[0]["id"]}]})).await;
+        assert_eq!(code, 200, "{v}");
+        // a new version reaches the tenant: upgrade from the recorded one
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.changes.iter().any(|x| x == "example: version 1.0.0 after 0.9.0"), "{:?}", s.changes);
+        assert_eq!(title(welcome[0]["id"].clone()).await, json!("Our welcome"), "a changed template stays");
+        assert_eq!(by("guide").await.len(), 1, "a missing one comes back");
+        assert_eq!(title(log[0]["id"].clone()).await, json!("upgrade 0.9.0 -> 1.0.0"), "old and new version");
+        // the same version again: nothing runs
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(!s.changes.iter().any(|x| x.starts_with("example: version")), "{:?}", s.changes);
+        // activate again (no version recorded): nothing twice
+        c.execute("DELETE FROM module_version WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        e.store.sync_modules(e.tenant).await.unwrap();
+        assert_eq!((by("welcome").await.len(), by("guide").await.len(), by("setup-log").await.len()), (1, 1, 1), "idempotent");
+        // a failing hook refuses the sync of the module: nothing of it stays
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Template": {"title": "stop", "purpose": "refuse"}}}, {"op": "delete", "id": by("guide").await[0]["id"]}]})).await;
+        assert_eq!(code, 200, "{v}");
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        // the sync reports the failed module and goes on (no error for the tenant as a whole)
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        let err = s.failed.iter().find(|x| x.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
+        assert_eq!(err.error_id, "example.setup_refused", "{err:?}");
+        let version = || {
+            let c = &c;
+            let t = e.tenant;
+            async move { c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='example'", &[&t]).await.unwrap().get::<_, Option<String>>(0) }
+        };
+        assert_eq!(version().await.as_deref(), Some("0.9.0"), "the version stays unrecorded");
+        assert!(by("guide").await.is_empty(), "nothing of the failed run stays");
+        // while the upgrade is pending, the module's operations answer 409
+        let (code, v) = e.op("greet", json!({"name": "x"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
+        // the tenant itself is open: reads and orders without the module's hooks go through
+        let (code, v) = e.get("/v1/types/example:Template/objects").await;
+        assert_eq!(code, 200, "{v}");
+        // an order of another caller that would run the module's hooks is refused as well
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "hooked", "status": "open"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
+        // the scheduler leaves it alone, the operator repeats the sync once the cause is gone:
+        // the module answers again
+        let refuse = by("refuse").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": refuse[0]["id"]}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let name: String = c.query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let s = e.store.sync_modules_named(&name).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        let (code, v) = e.op("greet", json!({"name": "x"})).await;
+        assert_eq!(code, 200, "{v}");
+        // each hook run is audited with the carrier it ran as
+        let sys = e.store.account_by_login(e.tenant, "example:system").await.unwrap();
+        let n: i64 = c
+            .query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='lifecycle' AND module='example' AND function='setup' AND identity=$2", &[&e.tenant, &sys])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(n >= 3, "activate and the upgrades are audited: {n}");
+        // a recorded version above the installed one (older container of a rolling deploy): no
+        // hook, the record stays, the module is not held
+        c.execute("UPDATE module_version SET version='2.0.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let before = title(log[0]["id"].clone()).await;
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.warnings.iter().any(|w| w.contains("newer than the installed")), "{s:?}");
+        assert_eq!(title(log[0]["id"].clone()).await, before, "no hook ran");
+        assert_eq!(version().await.as_deref(), Some("2.0.0"), "the record stays");
+    });
+}
+
+/// Conditional rights a lifecycle hook uses are checked on the end state against the carrier the
+/// hook runs as, not against the identity of the sync: a label the carrier may create only with
+/// `code = 'ok'` refuses the upgrade with any other code.
+#[test]
+fn lifecycle_hooks_conditional_rights_are_the_carriers() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let c = e.store.client().await.unwrap();
+        let probe = |code: &str| json!({"ops": [{"op": "create", "types": {"example:Template": {"title": code, "purpose": "label-probe"}}}]});
+        let (code, v) = e.post("/v1/orders", probe("bad")).await;
+        assert_eq!(code, 200, "{v}");
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        let err = s.failed.first().unwrap_or_else(|| panic!("the carrier may not create the label: {s:?}"));
+        assert_eq!(err.error_id, "rights.denied", "{err:?}");
+        let (_, labels) = e.get("/v1/types/example:Label/objects").await;
+        assert_eq!(labels.as_array().map(Vec::len), Some(0), "{labels}");
+        // with the condition met, the same upgrade goes through
+        let (_, t) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=label-probe").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": t[0]["id"], "types": {"example:Template": {"title": "ok"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        let (_, labels) = e.get("/v1/types/example:Label/objects").await;
+        assert_eq!(labels.as_array().map(Vec::len), Some(1), "{labels}");
+    });
+}
+
+/// `_written` of an operation names only what the caller may read: objects and links the module
+/// wrote as its carrier count in `hidden` for a caller who cannot read them.
+#[test]
+fn written_hides_what_the_carrier_wrote_for_the_caller() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, tok) = person(&e, "caller", &[]).await;
+        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/stampLinked", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        let w = &v["_written"];
+        assert_eq!(w["created"], json!([]), "{v}");
+        assert_eq!(w["linked"], json!([]), "a link between unreadable notes is not named: {v}");
+        assert_eq!(w["hidden"], json!(3), "two notes and one link: {v}");
+        // the admin reads the notes: the same kind of call names them
+        let (code, v) = e.op("stampLinked", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["_written"]["linked"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(v["_written"]["hidden"], json!(0), "{v}");
+    });
+}
+
+/// `_written` judges at most 1000 links one by one; beyond that the lists are cut and the report
+/// says `truncated`.
+#[test]
+fn written_cuts_more_than_1000_links() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let admin = e.store.account_by_login(e.tenant, "admin").await.unwrap().to_string();
+        let mut ops = vec![json!({"op": "create", "ref": "g", "types": {"base:Group": {"name": "many"}}})];
+        for i in 0..501 {
+            let m = format!("m{i}");
+            ops.push(json!({"op": "create", "ref": m, "types": {"base:GroupMembership": {}}}));
+            ops.push(json!({"op": "link", "reference": "base:GroupMembership.group", "from": m, "to": "g"}));
+            ops.push(json!({"op": "link", "reference": "base:GroupMembership.member", "from": m, "to": admin}));
+        }
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": ops}})).await;
+        assert_eq!(code, 200, "{}", v.to_string().chars().take(400).collect::<String>());
+        let w = &v["_written"];
+        assert_eq!(w["truncated"], json!(true), "1002 links");
+        let named = w["linked"].as_array().map(Vec::len).unwrap_or(0);
+        assert!(named <= 1000, "{named}");
+        assert_eq!(named + w["hidden"].as_u64().unwrap_or(0) as usize, 1000, "only 1000 links judged");
     });
 }
 
@@ -746,18 +953,26 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
         assert_eq!(profiles, vec!["example:roomReader".to_string(), "example:writer".to_string()]);
         let sys = store.module_carrier(init.tenant, "example", "example:system").await.expect("carrier of the mandatory module");
         assert!(store.module_active(init.tenant, "example").await.unwrap());
+        assert!(init.warnings.iter().any(|w| w == "example: activate hooks wait for a server with module code"), "{:?}", init.warnings);
         assert!(!store.module_active(init.tenant, "fibu").await.unwrap(), "an optional module is not active in a new tenant");
-        // an operation that impersonates the carrier runs without any activation
         let rt = i3cm_server::runtime(&store, dir).unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let r = reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/stamp")).bearer_auth(&init.token).json(&json!({"title": "x"})).send().await.unwrap();
+        let stamp = || reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/stamp")).bearer_auth(&init.token).json(&json!({"title": "x"})).send();
+        // the tenant was created without module code: until its lifecycle hooks ran, the module
+        // answers module.upgrade_pending
+        let r = stamp().await.unwrap();
+        assert_eq!(r.status().as_u16(), 409);
+        // the hooks run at the first sync with module code, then there is nothing to do
+        let s = store.sync_modules(init.tenant).await.unwrap();
+        assert_eq!(s.changes, vec!["example: version 1.0.0 recorded".to_string()], "{s:?}");
+        let s = store.sync_modules(init.tenant).await.unwrap();
+        assert!(s.changes.is_empty() && s.warnings.is_empty(), "{s:?}");
+        // an operation that impersonates the carrier runs without any activation
+        let r = stamp().await.unwrap();
         let code = r.status().as_u16();
         let v: Value = r.json().await.unwrap();
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["as"].as_str().unwrap(), sys.to_string());
-        // nothing to do right after the creation
-        let s = store.sync_modules(init.tenant).await.unwrap();
-        assert!(s.changes.is_empty() && s.warnings.is_empty(), "{s:?}");
 
         // a new version: one profile more, one less, changed rights, a second carrier
         let v2 = example_catalog_variant("mand-v2", |ex| {
@@ -950,14 +1165,14 @@ fn hooks_of_inactive_modules_stay_silent_and_parts_deleted_with_their_whole_leav
 fn hooks_refuse_filters_with_me_time_or_paths_at_load() {
     for (tag, wher) in [("now", "due < now()"), ("path", "parent.status = 'done'"), ("me", "parent = %me")] {
         let p = example_catalog_variant(&format!("unbindable-{tag}"), |ex| {
-            ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": wher }]);
+            ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": wher }, { "name": "example:stampMe", "type": "example:Note", "where": "title = 'stamp me'" }]);
         });
         let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("filter.not_bindable"), "{tag}: {e}");
     }
     // the same filters are fine where no hook binds them (views, profiles)
     let p = example_catalog_variant("unbound-now", |ex| {
-        ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": "status = 'done'" }, { "name": "example:late", "type": "example:Note", "where": "due < now()" }]);
+        ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": "status = 'done'" }, { "name": "example:late", "type": "example:Note", "where": "due < now()" }, { "name": "example:stampMe", "type": "example:Note", "where": "title = 'stamp me'" }]);
     });
     assert!(i3cm_server::load_catalog(&p).is_ok());
     // a hook on a text its type cannot carry, a filter of a module not required
@@ -2169,6 +2384,13 @@ fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_
         assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
         let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "create@example:Doc"}))).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
+        // create@A+B: one object carrying both types, created at once
+        let (code, v) = e.op("may", json!({"id": root, "art": "create@example:Note+example:Doc"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
+        let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": root, "art": "create@example:Note+example:Doc"}))).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
+        let (code, v) = e.op("may", json!({"id": root, "art": "create@example:Note+example:Nothing"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "an unknown type: {v}");
         let (code, v) = e.op("may", json!({"id": a, "art": "create"})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_art")), "create names its type: {v}");
         let (code, v) = e.op("may", json!({"id": a, "art": "fly"})).await;
@@ -2279,6 +2501,11 @@ fn upgrading_a_module_removes_browser_code_the_new_package_no_longer_carries() {
         std::fs::write(repo.join("i3cm/types/greeting.ts"), "import { ns, indexed } from \"@i3cm/lib\";\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting {\n  @indexed label!: boolean;\n}\n").unwrap();
         let e = install_with(&db, &i3cm_server::default_catalog(), &mods, &pack("0.4.0"), &dev).await.unwrap_err();
         assert!(e.to_string().contains("attribute.type_changed") && e.to_string().contains("label"), "{e}");
+        assert!(e.to_string().starts_with("attribute.type_changed:"), "the error id leads the message (the operator surface answers with it): {e}");
+        // a system column of the table is no earlier attribute: no attribute.type_changed for it
+        std::fs::write(repo.join("i3cm/types/greeting.ts"), "import { ns, indexed } from \"@i3cm/lib\";\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting {\n  @indexed label!: string;\n  xmin?: string;\n}\n").unwrap();
+        let e = install_with(&db, &i3cm_server::default_catalog(), &mods, &pack("0.5.0"), &dev).await.unwrap_err();
+        assert!(!e.to_string().contains("attribute.type_changed"), "{e}");
     })
 }
 
@@ -2295,7 +2522,7 @@ fn repack_with(pkg: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
         e.read_to_end(&mut b).unwrap();
         files.push((n, b));
     }
-    files.retain(|(n, _)| n != "SHA256SUMS");
+    files.retain(|(n, _)| n != "SHA256SUMS" && n != name);
     files.push((name.to_string(), data.to_vec()));
     let sums: String = files.iter().map(|(n, d)| format!("{}  {n}\n", hex::encode(sha2::Sha256::digest(d)))).collect();
     files.push(("SHA256SUMS".into(), sums.into_bytes()));
@@ -3538,5 +3765,1347 @@ fn filter_events_long_run_with_gone_loses_nothing() {
             truth.len()
         );
         assert!(me.gones >= 1 || secs < 25, "events.gone was provoked");
+    });
+}
+
+/// Attaching a type runs that type's create hooks with the values under `op.types[T]`
+/// (`op.op` is "attach"); detaching a type runs the delete hooks of that type only.
+#[test]
+fn attach_runs_create_hooks_and_detach_the_delete_hooks_of_its_type() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "d", "types": {"example:Doc": {"name": "host"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let d = v["created"]["d"].as_str().unwrap().to_string();
+        // the before hook that refuses a forbidden title on create refuses the same value on attach
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "forbidden attach"}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.forbidden_title")), "attach ran the create hook: {v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "forbidden create"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.forbidden_title")), "{v}");
+        // the after hook sees the id and op.op = "attach"
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "h", "types": {"example:Note": {"title": "host note"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let h = v["created"]["h"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": h, "type": "example:Doc", "values": {"name": "attachlog ok"}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&format!("attached {h} {h}")), "the after hook saw the attach: {notes:?}");
+        // detaching the note runs the note's delete hook (type example:Note), not the document's
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "plain attach"}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "detach", "id": d, "type": "example:Note"}]})).await;
+        assert_eq!(code, 200, "the document's delete hook stayed silent: {v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "nodetach"}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "detach", "id": d, "type": "example:Note"}]})).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["type"].as_str()), (400, Some("example.no_detach"), Some("example:Note")), "{v}");
+        // attaching a type without hooks goes through unchanged
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": n, "type": "example:Doc", "values": {"name": "no hook objects here"}}]})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
+/// `query` from module code: without `where` the reserved keys page through all readable
+/// objects; `equals` is equality without paging (at most 200); unknown keys beside reserved ones
+/// are refused.
+#[test]
+fn module_query_without_where_pages_and_equals_compares() {
+    rt().block_on(async {
+        let e = Env::with_catalog(&example().0, &db_named("q_test")).await;
+        e.activate().await;
+        let mut ops = vec![];
+        for i in 0..250 {
+            ops.push(json!({"op": "create", "types": {"example:Note": {"title": format!("eq{i}"), "status": "open"}}}));
+        }
+        let (code, v) = e.post("/v1/orders", json!({"ops": ops})).await;
+        assert_eq!(code, 200, "{v}");
+        let q = |f: Value| e.op("rawQuery", json!({"filter": f}));
+        let (code, v) = q(json!({"limit": 10})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["result"]["items"].as_array().map(|a| a.len()), Some(10), "limit is a page size, not an attribute: {v}");
+        let next = v["result"]["next"].clone();
+        assert!(next.is_string(), "{v}");
+        let (_, v2) = q(json!({"limit": 10, "after": next})).await;
+        assert_eq!(v2["result"]["items"].as_array().map(|a| a.len()), Some(10), "{v2}");
+        assert_ne!(v2["result"]["items"][0]["id"], v["result"]["items"][0]["id"]);
+        let (_, v) = q(json!({"limit": 0})).await;
+        assert_eq!(v["result"]["items"].as_array().map(|a| a.len()), Some(1), "limit 0 counts as 1: {v}");
+        let (_, v) = q(json!({"limit": 9999})).await;
+        assert_eq!(v["result"]["items"].as_array().map(|a| a.len()), Some(250), "at most 500 per page: {v}");
+        let (_, v) = q(json!({"references": false})).await;
+        assert_eq!(v["result"]["items"].as_array().map(|a| a.len()), Some(100), "without limit 100: {v}");
+        // equals: equality, no paging, at most 200
+        let (code, v) = q(json!({"equals": {"status": "open"}})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["result"].as_array().map(|a| a.len()), Some(200), "{v}");
+        let (code, v) = q(json!({"equals": {"title": "eq7"}})).await;
+        assert_eq!((code, v["result"].as_array().map(|a| a.len())), (200, Some(1)), "{v}");
+        let (code, v) = q(json!({"equals": {"status": "open"}, "limit": 5})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.bad_filter")), "{v}");
+        let (code, v) = q(json!({"limit": 5, "colour": "red"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.bad_filter")), "{v}");
+        // the older form, attributes only, still compares (as equals)
+        let (code, v) = q(json!({"title": "eq9"})).await;
+        assert_eq!((code, v["result"].as_array().map(|a| a.len())), (200, Some(1)), "{v}");
+    });
+}
+
+/// List attributes in filters: `list = v` tests membership, `list in (...)` overlap,
+/// `count()` and `empty()` the size; a rights condition over a list gives exactly those objects.
+#[test]
+fn list_attributes_filter_by_membership_and_size() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("lists", |cat| {
+            let note = cat["types"].as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "example:Note").unwrap();
+            note["attributes"].as_array_mut().unwrap().push(json!({"name": "tags", "vt": {"kind": "string"}, "required": false, "list": true, "indexed": false, "unique": false}));
+            for (name, vt) in [("nums", json!({"kind": "int"})), ("days", json!({"kind": "date"})), ("amounts", json!({"kind": "decimal", "precision": 10, "scale": 2}))] {
+                note["attributes"].as_array_mut().unwrap().push(json!({"name": name, "vt": vt, "required": false, "list": true, "indexed": false, "unique": false}));
+            }
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:tagged", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "root", "when": "tags = 'public'"}]}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("lists_test")).await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "a", "tags": ["public", "x"], "nums": [1, 2], "days": ["2026-01-05"], "amounts": ["1.50"]}}},
+            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b", "tags": ["x"], "nums": [3], "days": ["2026-02-01", "2026-03-01"], "amounts": ["2.00"]}}},
+            {"op": "create", "ref": "c", "types": {"example:Note": {"title": "c", "tags": []}}},
+            {"op": "create", "ref": "d", "types": {"example:Note": {"title": "d"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let titles = |v: &Value| -> Vec<String> {
+            let mut t: Vec<String> = v.as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).collect();
+            t.sort();
+            t
+        };
+        let q = |w: &str| {
+            let path = format!("/v1/types/example:Note/objects?limit=100&where={}", urlencode(w));
+            let e = &e;
+            async move { e.get(&path).await }
+        };
+        let (code, v) = q("tags = 'public'").await;
+        assert_eq!((code, titles(&v)), (200, vec!["a".to_string()]), "{v}");
+        let (_, v) = q("tags != 'public'").await;
+        assert_eq!(titles(&v), vec!["b", "c", "d"], "{v}");
+        let (_, v) = q("tags in ('public', 'x')").await;
+        assert_eq!(titles(&v), vec!["a", "b"], "{v}");
+        let (_, v) = q("tags.count() = 2").await;
+        assert_eq!(titles(&v), vec!["a"], "{v}");
+        let (_, v) = q("tags.count() < 1").await;
+        assert_eq!(titles(&v), vec!["c", "d"], "absent counts 0: {v}");
+        let (_, v) = q("tags.empty()").await;
+        assert_eq!(titles(&v), vec!["c", "d"], "{v}");
+        let (_, v) = q("tags.exists()").await;
+        assert_eq!(titles(&v), vec!["a", "b"], "{v}");
+        let (code, v) = q("tags < 'x'").await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.bad_filter")), "{v}");
+        // in (...) over lists of other element types: the values take the column's type
+        let (code, v) = q("nums in (2, 3)").await;
+        assert_eq!((code, titles(&v)), (200, vec!["a".to_string(), "b".to_string()]), "{v}");
+        let (_, v) = q("nums in (1)").await;
+        assert_eq!(titles(&v), vec!["a"], "{v}");
+        let (code, v) = q("days in ('2026-03-01', '2027-01-01')").await;
+        assert_eq!((code, titles(&v)), (200, vec!["b".to_string()]), "{v}");
+        let (code, v) = q("amounts in (1.50)").await;
+        assert_eq!((code, titles(&v)), (200, vec!["a".to_string()]), "{v}");
+        // a quantity is not added to a list of dates: refused, not a server error
+        let (code, v) = q("days + 7 days > today()").await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.bad_filter")), "{v}");
+        // a rights condition over a list attribute gives exactly the matching notes
+        let (_, ut) = person(&e, &format!("tg{}", rand_u128() % 100000), &["example:tagged"]).await;
+        let (code, v) = call(&e, Method::GET, &ut, "/v1/types/example:Note/objects?limit=100", None).await;
+        assert_eq!((code, titles(&v)), (200, vec!["a".to_string()]), "{v}");
+    });
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// A signed package of the example module in `work/dist` (key in `work`); returns the package
+/// path and the public key.
+fn example_package(work: &Path, version: &str) -> (PathBuf, String) {
+    let root = root();
+    let pack = root.join("tools/typecat/pack.mjs");
+    std::fs::create_dir_all(work).unwrap();
+    let out = Command::new("node").arg(&pack).arg("keygen").arg(work).output().unwrap();
+    assert!(out.status.success());
+    let pubkey = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let st = Command::new("node")
+        .arg(&pack)
+        .arg(root.join("types"))
+        .arg(root.join("examples/example-module"))
+        .arg("--wasm")
+        .arg(root.join("examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm"))
+        .args(["--version", version, "--out"])
+        .arg(work.join("dist"))
+        .arg("--key")
+        .arg(work.join("signing.pem"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    (work.join(format!("dist/example-{version}.tar.gz")), pubkey)
+}
+
+/// Guardian profiles come only from `base`: the installer refuses others (also with
+/// `mandatory: true`); a part placed past the installer stays out at start, with the modules that
+/// require it, and the server starts with the rest; `Model::new` refuses it as the second
+/// safeguard.
+#[test]
+fn guardian_profiles_only_from_base() {
+    use i3cm_server::install::{install_with, load_model, Trust};
+    rt().block_on(async {
+        let (_, _) = example();
+        let db = db_named("guard_test");
+        let work = std::env::temp_dir().join(format!("i3cm-guard-test-{}", uuid::Uuid::new_v4()));
+        let (pkg, _) = example_package(&work, "0.9.0");
+        // a package whose catalog part brings a guardian profile, marked mandatory
+        let files = i3cm_server::install::verify_with(&std::fs::read(&pkg).unwrap(), None, &Trust { keys: vec![], allow_unsigned: true }).unwrap().0;
+        let mut part: Value = serde_json::from_slice(&files["module.json"]).unwrap();
+        part["modules"][0]["mandatory"] = json!(true);
+        part["modules"][0]["profiles"].as_array_mut().unwrap().push(json!({"name": "example:boss", "guardian": true, "includes": [], "rights": []}));
+        let bad = work.join("dist/example-0.9.1.tar.gz");
+        std::fs::write(&bad, repack_with(&std::fs::read(&pkg).unwrap(), "module.json", part.to_string().as_bytes())).unwrap();
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let base = i3cm_server::default_catalog();
+        let e = install_with(&db, &base, &mods, &bad, &Trust { keys: vec![], allow_unsigned: true }).await.unwrap_err();
+        assert!(format!("{e:#}").contains("profile.guardian_not_allowed"), "{e:#}");
+        assert!(!mods.join("example.json").exists(), "nothing written");
+        // placed past the installer: left out at start, with a module that requires it; another
+        // module loads
+        std::fs::write(mods.join("example.json"), part.to_string()).unwrap();
+        let module = |name: &str, requires: &[&str]| json!({"format": 1, "modules": [{"name": name, "requires": requires, "rooms": [], "profiles": [], "i18n": {}}], "types": [], "references": [], "textTypes": []});
+        std::fs::write(mods.join("dep.json"), module("dep", &["base", "example"]).to_string()).unwrap();
+        std::fs::write(mods.join("plain.json"), module("plain", &["base"]).to_string()).unwrap();
+        let model = load_model(&base, Some(&mods)).unwrap();
+        let names: Vec<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"plain") && !names.contains(&"example") && !names.contains(&"dep"), "{names:?}");
+        let gone: Vec<(&str, &str)> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
+        assert!(gone.contains(&("example", "profile.guardian_not_allowed")) && gone.contains(&("dep", "profile.guardian_not_allowed")), "{gone:?}");
+        // the server starts and lists them as not loaded
+        let store = Store::connect(&db, model, 4).await.unwrap();
+        let init = store.init_tenant(&format!("g-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let (addr, _t) = serve_with(store, None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let v: Value = reqwest::Client::new().get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+        let ex = v.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap_or_default();
+        assert_eq!((ex["loaded"].as_bool(), ex["loadError"]["error_id"].as_str()), (Some(false), Some("profile.guardian_not_allowed")), "{v}");
+        assert!(v.as_array().unwrap().iter().any(|m| m["name"] == "plain" && m["loaded"] == true), "{v}");
+        // base keeps its guardian; the merged catalog without the filter fails in Model::new
+        let base_cat: i3cm_core::catalog::Catalog = serde_json::from_str(&std::fs::read_to_string(&base).unwrap()).unwrap();
+        assert!(i3cm_core::catalog::guardian_outside_base(&base_cat).is_none());
+        let mut with_boss = base_cat.clone();
+        with_boss.modules.extend(serde_json::from_value::<i3cm_core::catalog::Catalog>(part.clone()).unwrap().modules);
+        with_boss.types.extend(serde_json::from_value::<i3cm_core::catalog::Catalog>(part.clone()).unwrap().types);
+        with_boss.references.extend(serde_json::from_value::<i3cm_core::catalog::Catalog>(part.clone()).unwrap().references);
+        with_boss.text_types.extend(serde_json::from_value::<i3cm_core::catalog::Catalog>(part).unwrap().text_types);
+        assert_eq!(i3cm_core::Model::new(with_boss).map(|_| ()).unwrap_err().error_id, "profile.guardian_not_allowed");
+    });
+}
+
+/// Guardian profiles stay out of reach by every detour: a module part named unlike its module, a
+/// part holding the module base or no module, a profile including a guardian profile, a carrier
+/// holding one. Rows of an earlier version (a module profile marked guardian, a not loaded
+/// module's profile including `base:admin`, a module carrier assigned `base:admin`) give no
+/// guardian either.
+#[test]
+fn guardian_profiles_cannot_be_reached_by_detours() {
+    use i3cm_server::install::load_model;
+    rt().block_on(async {
+        let db = db_named("guard_detour_test");
+        let mods = std::env::temp_dir().join(format!("i3cm-guard-detour-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&mods).unwrap();
+        let base = i3cm_server::default_catalog();
+        let module = |name: &str, profiles: Value, carriers: Value| json!({"format": 1, "modules": [{"name": name, "requires": ["base"], "rooms": [], "profiles": profiles, "carriers": carriers, "i18n": {}}], "types": [], "references": [], "textTypes": []});
+        let w = |file: &str, v: Value| std::fs::write(mods.join(file), v.to_string()).unwrap();
+        w("inc.json", module("inc", json!([{"name": "inc:boss", "includes": ["base:admin"], "rights": []}]), json!([])));
+        w("deep.json", module("deep", json!([{"name": "deep:a", "includes": ["deep:b"], "rights": []}, {"name": "deep:b", "includes": ["base:admin"], "rights": []}]), json!([])));
+        w("carr.json", module("carr", json!([]), json!([{"name": "carr:agent", "profiles": ["base:admin"]}])));
+        w("zzz.json", module("plain", json!([]), json!([])));
+        w("base.json", module("base", json!([]), json!([])));
+        w("none.json", json!({"format": 1, "modules": [], "types": [], "references": [], "textTypes": []}));
+        w("ok.json", module("ok", json!([{"name": "ok:reader", "includes": [], "rights": []}]), json!([])));
+        let model = load_model(&base, Some(&mods)).unwrap();
+        let gone: std::collections::BTreeMap<&str, &str> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
+        for (n, id) in [("inc", "profile.guardian_not_allowed"), ("deep", "profile.guardian_not_allowed"), ("carr", "profile.guardian_not_allowed"), ("zzz", "module.bad_part"), ("base", "module.bad_part"), ("none", "module.bad_part")] {
+            assert_eq!(gone.get(n).copied(), Some(id), "{n}: {gone:?}");
+        }
+        let names: Vec<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"ok") && !names.contains(&"plain") && names.iter().filter(|n| **n == "base").count() == 1, "{names:?} {:?}", model.not_loaded);
+        assert_eq!(model.catalog.modules.iter().find(|m| m.name == "base").map(|m| m.profiles.iter().any(|p| p.guardian)), Some(true), "the kernel's base stays");
+        // Model::new refuses the detours as the second safeguard
+        let mut cat: i3cm_core::catalog::Catalog = serde_json::from_str(&std::fs::read_to_string(&base).unwrap()).unwrap();
+        cat.modules.extend(serde_json::from_value::<i3cm_core::catalog::Catalog>(module("inc", json!([{"name": "inc:boss", "includes": ["base:admin"], "rights": []}]), json!([]))).unwrap().modules);
+        assert_eq!(i3cm_core::Model::new(cat).map(|_| ()).unwrap_err().error_id, "profile.guardian_not_allowed");
+        // rows of an earlier version
+        let store = Store::connect(&db, model, 4).await.unwrap();
+        let init = store.init_tenant(&format!("gd-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let http = reqwest::Client::new();
+        let order = |body: Value| http.post(format!("http://{addr}/v1/orders")).bearer_auth(&init.token).json(&body).send();
+        let r: Value = order(json!({"ops": [{"op": "create", "ref": "a", "types": {"base:AgentAccount": {"login": "legacy-agent", "purpose": "test"}}}, {"op": "create", "ref": "b", "types": {"base:AgentAccount": {"login": "legacy-carrier", "purpose": "test"}}},
+            {"op": "create", "ref": "c", "types": {"base:AgentAccount": {"login": "group-carrier", "purpose": "test"}}},
+            {"op": "create", "ref": "g", "types": {"base:Group": {"name": "admins-of-old"}}},
+            {"op": "create", "ref": "m", "types": {"base:GroupMembership": {}}},
+            {"op": "link", "reference": "base:GroupMembership.group", "from": "m", "to": "g"},
+            {"op": "link", "reference": "base:GroupMembership.member", "from": "m", "to": "c"}]})).await.unwrap().json().await.unwrap();
+        let gid: uuid::Uuid = r["created"]["g"].as_str().or_else(|| r["ids"]["g"].as_str()).map(|s| s.parse().unwrap()).unwrap_or_else(|| panic!("{r}"));
+        let ids: Vec<uuid::Uuid> = ["a", "b", "c"].iter().map(|k| r["created"][k].as_str().or_else(|| r["ids"][k].as_str()).map(|s| s.parse().unwrap()).unwrap_or_else(|| panic!("{r}"))).collect();
+        let (client, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let t = init.tenant;
+        // a profile of the module inc (not loaded) including base:admin, assigned to the first agent
+        client.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1, 'inc:boss', false), ($1, 'old:boss', true) ON CONFLICT DO NOTHING", &[&t]).await.unwrap();
+        client.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1, 'inc:boss', 'base:admin')", &[&t]).await.unwrap();
+        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'inc:boss', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &ids[0]]).await.unwrap();
+        // the second agent a carrier of the loaded module ok, assigned base:admin
+        client.execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'ok', 'ok:agent', $2)", &[&t, &ids[1]]).await.unwrap();
+        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'base:admin', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &ids[1]]).await.unwrap();
+        // the third agent a carrier of the module ok, member of a group assigned base:admin: the
+        // group does not make the module carrier a guardian
+        client.execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'ok', 'ok:helper', $2)", &[&t, &ids[2]]).await.unwrap();
+        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'base:admin', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &gid]).await.unwrap();
+        // the hint of a module not loaded is shown to guardians only
+        let guardian = |tok: String| {
+            let http = http.clone();
+            async move {
+                let v: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(tok).send().await.unwrap().json().await.unwrap();
+                v.as_array().unwrap().iter().find(|m| m["name"] == "inc").map(|m| m["loadError"]["hint"].is_string()).unwrap()
+            }
+        };
+        assert!(guardian(init.token.clone()).await, "the tenant administrator is a guardian");
+        for id in &ids {
+            let tok = store.create_token_unchecked(t, *id, Some(1)).await.unwrap().token;
+            assert!(!guardian(tok).await, "no guardian through rows of an earlier version");
+        }
+        // a module profile marked guardian in the database is switched off at the next start
+        let again = Store::connect(&db, load_model(&base, Some(&mods)).unwrap(), 2).await.unwrap();
+        drop(again);
+        let left: bool = client.query_one("SELECT guardian FROM profile WHERE tenant_id=$1 AND name='old:boss'", &[&t]).await.unwrap().get(0);
+        assert!(!left, "guardian flag of a module profile removed at start");
+        let admin: bool = client.query_one("SELECT guardian FROM profile WHERE tenant_id=$1 AND name='base:admin'", &[&t]).await.unwrap().get(0);
+        assert!(admin, "base keeps its guardian");
+    });
+}
+
+/// Modules are checked like workers at every start: a kept package signed by a key trusted now,
+/// holding the files in use; the image's bundle is trusted through the image; a module whose key
+/// was removed stays out on production (loads untrusted on development) and comes back with the
+/// key; packages missing after an update are fetched from the registry, the start not waiting.
+#[test]
+fn module_packages_are_checked_at_every_start() {
+    use i3cm_server::install::{fetch_missing_packages, install_with, installed_packages, kept_package, load_model_checked, trust_check, Trust, Verdict, FETCHING};
+    rt().block_on(async {
+        let (_, _) = example();
+        let db = db_named("mtrust_test");
+        let work = std::env::temp_dir().join(format!("i3cm-mtrust-test-{}", uuid::Uuid::new_v4()));
+        let (pkg, key) = example_package(&work, "0.9.0");
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let base = i3cm_server::default_catalog();
+        let prod = Trust { keys: vec![key.clone()], allow_unsigned: false };
+        install_with(&db, &base, &mods, &pkg, &prod).await.unwrap();
+        let installed = installed_packages(&db).await.unwrap();
+        let (kp, ks) = kept_package(&mods, "example");
+        assert!(kp.exists() && ks.exists(), "package and signature are kept");
+        let p = mods.join("example.json");
+        let bytes = std::fs::read(&p).unwrap();
+        let part: i3cm_core::catalog::Catalog = serde_json::from_slice(&bytes).unwrap();
+        let verified = |v: Verdict| matches!(v, Verdict::Verified(c) if c.wasm.is_some());
+        assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
+        // the key removed: production leaves the module out, the server starts with the rest
+        let nokey = Trust { keys: vec![], allow_unsigned: false };
+        assert!(matches!(trust_check(&mods, None, &nokey, &installed)(&p, &bytes, &part), Verdict::Drop(ref id, _) if id == "module.untrusted"));
+        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &nokey, &installed)).unwrap();
+        assert!(model.catalog.modules.iter().all(|m| m.name != "example") && model.not_loaded.iter().any(|n| n.name == "example" && n.error_id == "module.untrusted" && !n.fetch));
+        assert!(model.catalog.modules.iter().any(|m| m.name == "base"));
+        // development loads it marked untrusted; the key back, it loads trusted again
+        let dev = Trust { keys: vec![], allow_unsigned: true };
+        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &dev, &installed)).unwrap();
+        assert!(model.catalog.modules.iter().any(|m| m.name == "example") && model.untrusted == vec!["example".to_string()] && model.code.is_empty());
+        assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
+        // a kept package that is validly signed but not the one installed (module_install) stays
+        // out: an older or never installed package does not load
+        let other = std::collections::BTreeMap::from([("example".to_string(), "0".repeat(64))]);
+        assert!(matches!(trust_check(&mods, None, &prod, &other)(&p, &bytes, &part), Verdict::Drop(_, ref h) if h.contains("not the one installed")));
+        assert!(matches!(trust_check(&mods, None, &prod, &std::collections::BTreeMap::new())(&p, &bytes, &part), Verdict::Drop(..)));
+        // a file changed by hand no longer matches the kept package
+        let wasm = std::fs::read(mods.join("example.wasm")).unwrap();
+        std::fs::write(mods.join("example.wasm"), b"changed").unwrap();
+        assert!(matches!(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part), Verdict::Drop(..)));
+        std::fs::write(mods.join("example.wasm"), &wasm).unwrap();
+        // checked, then the code swapped before it is compiled: the runtime refuses it
+        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &prod, &installed)).unwrap();
+        assert!(model.code.get("example").and_then(|c| c.wasm.clone()).is_some(), "the checked code's checksum is kept");
+        let store = Store::connect(&db, model, 4).await.unwrap();
+        std::fs::write(mods.join("example.wasm"), b"swapped after the check").unwrap();
+        // only that module is refused; the runtime (and the server) starts with the others
+        let rt = i3cm_server::runtime_with(&store, &mods, &prod).expect("the start goes on");
+        assert_eq!(rt.code_changed(), vec!["example".to_string()]);
+        let init = store.init_tenant(&format!("cc-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
+        let e = rt.run_op(&ctx, "example", "greet", &json!({}), None).await.unwrap_err();
+        assert_eq!(e.error_id, "module.code_changed");
+        // and the module list says so (the hint for administrators)
+        let (addr, _t) = serve_with(store.clone(), Some(rt.clone()), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let list: Value = reqwest::Client::new().get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+        let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").expect("listed").clone();
+        assert_eq!((ex["loadError"]["error_id"].as_str(), ex["code"].as_bool()), (Some("module.code_changed"), Some(false)), "{ex}");
+        assert!(ex["loadError"]["hint"].as_str().is_some(), "{ex}");
+        std::fs::write(mods.join("example.wasm"), &wasm).unwrap();
+        assert!(i3cm_server::runtime_with(&store, &mods, &prod).is_ok(), "the checked code loads");
+        // the image's bundle: the part byte for byte and the same files, trusted without a package;
+        // a changed file is not
+        let bundled = work.join("bundled");
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::copy(mods.join("example.json"), bundled.join("example.json")).unwrap();
+        std::fs::copy(mods.join("example.wasm"), bundled.join("example.wasm")).unwrap();
+        // the sources the installer placed belong to the module's files as well
+        let st = Command::new("cp").arg("-r").arg(mods.join("src")).arg(&bundled).status().unwrap();
+        assert!(st.success());
+        std::fs::remove_file(&kp).unwrap();
+        assert!(verified(trust_check(&mods, Some(&bundled), &nokey, &installed)(&p, &bytes, &part)));
+        // the part named like a bundled module but with other bytes is not the bundle
+        let mut changed = bytes.clone();
+        changed.push(b'\n');
+        assert!(matches!(trust_check(&mods, Some(&bundled), &nokey, &installed)(&p, &changed, &part), Verdict::Fetch(ref h) if h == FETCHING));
+        std::fs::write(bundled.join("example.wasm"), b"other").unwrap();
+        assert!(matches!(trust_check(&mods, Some(&bundled), &nokey, &installed)(&p, &bytes, &part), Verdict::Fetch(ref h) if h == FETCHING));
+        // a package without its signature is fetched as well
+        std::fs::copy(&pkg, &kp).unwrap();
+        std::fs::remove_file(&ks).unwrap();
+        assert!(matches!(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part), Verdict::Fetch(_)));
+        std::fs::remove_file(&kp).unwrap();
+        let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &prod, &installed)).unwrap();
+        assert!(model.not_loaded.iter().any(|n| n.name == "example" && n.fetch), "marked for fetching, not by its text");
+        // update from a version that kept no package: fetched from the registry by name, version
+        // and checksum of module_install, then trusted at the next start
+        let entry: Value = serde_json::from_slice(&std::fs::read(work.join("dist/example-0.9.0.json")).unwrap()).unwrap();
+        let reg = work.join("registry.json");
+        std::fs::write(&reg, json!({"format": 1, "modules": [{"name": "example", "version": "0.9.0", "requires": ["base"], "sha256": entry["sha256"], "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())}]}).to_string()).unwrap();
+        let per = std::time::Duration::from_secs(2);
+        let lines = fetch_missing_packages(&db, &mods, Some(&reg.display().to_string()), &prod, &["example".to_string()], per, per * 3).await;
+        assert!(lines[0].contains("restart needed"), "{lines:?}");
+        assert!(kp.exists() && ks.exists(), "package and signature kept together");
+        assert!(std::fs::read_dir(kp.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".part-")), "no temporary files left");
+        assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
+        // a registry without the package, a registry that hangs, no registry: only lines, quickly
+        std::fs::remove_file(&kp).unwrap();
+        std::fs::write(&reg, json!({"format": 1, "modules": []}).to_string()).unwrap();
+        let lines = fetch_missing_packages(&db, &mods, Some(&reg.display().to_string()), &prod, &["example".to_string()], per, per * 3).await;
+        assert!(lines[0].contains("install it again"), "{lines:?}");
+        let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/registry.json", hang.local_addr().unwrap());
+        let t0 = std::time::Instant::now();
+        let lines = fetch_missing_packages(&db, &mods, Some(&url), &prod, &["example".to_string()], per, per * 3).await;
+        assert!(t0.elapsed() < per * 2 && lines[0].contains("did not answer"), "{lines:?} after {:?}", t0.elapsed());
+        let lines = fetch_missing_packages(&db, &mods, None, &prod, &["example".to_string()], per, per * 3).await;
+        assert!(lines[0].contains("no registry"), "{lines:?}");
+        drop(hang);
+    });
+}
+
+/// `@uniqueIn("room")` seen in `order()`: the call answers the conflicts of its objects without
+/// judgement; the end of the order decides (end-state principle): resolved in a second call it
+/// passes, refused by the module the module's error comes back, left alone it fails at the end.
+#[test]
+fn unique_in_room_conflicts_are_reported_by_order_and_decided_at_the_end() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let tag = |local: &str, code: &str| json!({"op": "create", "ref": local, "room": "example", "types": {"example:Label": {"code": code}}});
+        // A with w; an order without a conflict answers an empty list
+        let (code, v) = e.op("uniqueProbe", json!({"first": [tag("a", "w")]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["first"]["conflicts"], json!([]), "{v}");
+        let a = v["first"]["a"].as_str().unwrap().to_string();
+        let count = |e: &Env| {
+            let (base, token) = (e.base.clone(), e.token.clone());
+            async move {
+                let v: Value = reqwest::Client::new().get(format!("{base}/v1/types/example:Label/objects?limit=50")).bearer_auth(token).send().await.unwrap().json().await.unwrap();
+                v.as_array().unwrap().len()
+            }
+        };
+        assert_eq!(count(&e).await, 1);
+        // B with w, then A changed in a second call: the first call names A, the order passes
+        let (code, v) = e.op("uniqueProbe", json!({"first": [tag("b", "w")], "second": [{"op": "update", "id": a, "types": {"example:Label": {"code": "w2"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = &v["first"]["conflicts"][0];
+        assert_eq!((c["error_id"].as_str(), c["id"].as_str(), c["type"].as_str(), c["attribute"].as_str()), (Some("integrity.not_unique"), Some(a.as_str()), Some("example:Label"), Some("code")), "{v}");
+        assert!(c["room"].is_string(), "{v}");
+        assert_eq!(count(&e).await, 2, "both objects stand");
+        // C with w (taken by B now): the module refuses with its own error, nothing written
+        let (code, v) = e.op("uniqueProbe", json!({"first": [tag("c", "w")], "refuse": true})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("example.duplicate")), "{v}");
+        assert_eq!(count(&e).await, 2);
+        // left alone: the order fails at its end, nothing written
+        let (code, v) = e.op("uniqueProbe", json!({"first": [tag("d", "w")]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("integrity.not_unique")), "{v}");
+        assert_eq!(count(&e).await, 2);
+    });
+}
+
+/// A data source only reads, whoever calls it; what it calls inherits that. The refusal names
+/// the reason.
+#[test]
+fn a_data_source_only_reads_and_what_it_calls_inherits_that() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.op("noteData", json!({})).await;
+        assert_eq!((code, v["read"].as_bool()), (200, Some(true)), "reading works: {v}");
+        let (code, v) = e.op("noteData", json!({"write": true})).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["reason"].as_str()), (400, Some("module.read_only"), Some("data source")), "{v}");
+        let (code, v) = e.op("sourceCallsWriter", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "the callee inherits the read-only handle: {v}");
+        let (code, v) = e.op("callNoteData", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "called from a writing operation, it still only reads: {v}");
+        assert!(!e.notes().await.iter().any(|n| n.contains("data source")), "nothing written");
+        // an ordinary operation still writes
+        let (code, v) = e.op("addNote", json!({"title": "plain"})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
+/// A schedule runs on demand in a development tenant, for its administrator, as the module's
+/// carrier, audited with who asked; elsewhere it is refused.
+#[test]
+fn a_schedule_runs_on_demand_in_development_tenants_only() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/modules/example/schedules/tick/run", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.development_only")), "not a development tenant: {v}");
+        let dev = e.store.init_tenant_with(&format!("dev-{}", uuid::Uuid::new_v4()), "admin", true).await.unwrap();
+        let post = |path: String, token: String| {
+            let http = e.http.clone();
+            let base = e.base.clone();
+            async move {
+                let r = http.post(format!("{base}{path}")).bearer_auth(token).json(&json!({})).send().await.unwrap();
+                let code = r.status().as_u16();
+                (code, r.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+        let (code, v) = post("/v1/modules/example/activate".into(), dev.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = post("/v1/modules/example/schedules/nope/run".into(), dev.token.clone()).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("module.unknown_schedule")), "{v}");
+        let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), dev.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let carrier = v["identity"].as_str().unwrap().to_string();
+        let c = e.store.client().await.unwrap();
+        let row = c.query_one("SELECT account, tool FROM txn WHERE tenant_id=$1 AND tool LIKE 'schedule run by %' ORDER BY id DESC LIMIT 1", &[&dev.tenant]).await.unwrap();
+        let (account, tool): (uuid::Uuid, String) = (row.get(0), row.get(1));
+        assert_eq!(account.to_string(), carrier, "it runs as the module's carrier");
+        assert_eq!(tool, format!("schedule run by {}", dev.admin_account), "the audit names who asked");
+        assert!(v["result"]["id"].is_string(), "the operation ran and wrote its note: {v}");
+        let row = c.query_one("SELECT identity, target FROM txn_audit WHERE tenant_id=$1 AND action='schedule_run' ORDER BY txn DESC LIMIT 1", &[&dev.tenant]).await.unwrap();
+        assert_eq!((row.get::<_, uuid::Uuid>(0), row.get::<_, Option<String>>(1)), (dev.admin_account, Some(carrier.clone())), "the caller as an account in the audit trail");
+        assert!(v["result"].get("_written").is_none(), "the module's answer, without the kernel's report: {v}");
+        // a run of the same schedule in progress (its generator row held): refused, not run twice
+        e.store.reconcile_module_generators(dev.tenant).await.unwrap();
+        let mut hold = e.store.client().await.unwrap();
+        let tx = hold.transaction().await.unwrap();
+        tx.query_one("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module='example' AND name='schedule:tick' FOR UPDATE", &[&dev.tenant]).await.unwrap();
+        let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), dev.token.clone()).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.schedule_running")), "{v}");
+        tx.rollback().await.unwrap();
+        // a deactivated carrier does not run
+        c.execute("UPDATE t_base_account SET deactivated=true WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&dev.tenant, &account]).await.unwrap();
+        let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), dev.token.clone()).await;
+        assert!(code != 200 && matches!(v["error_id"].as_str(), Some("auth.account_inactive" | "generator.identity_inactive")), "{code} {v}");
+        c.execute("UPDATE t_base_account SET deactivated=false WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&dev.tenant, &account]).await.unwrap();
+        // an account that does not administer the tenant may not (the carrier itself here)
+        let tok = e.store.create_token_unchecked(dev.tenant, account, Some(1)).await.unwrap().token;
+        let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), tok).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    });
+}
+
+/// A dry run of an activation answers as the activation and keeps nothing; the module list
+/// names version and checksum of installed packages.
+#[test]
+fn an_activation_dry_run_keeps_nothing_and_the_module_list_names_versions() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let (code, dry) = e.post("/v1/modules/example/activate?dry_run=true", json!({})).await;
+        assert_eq!((code, dry["dry_run"].as_bool()), (200, Some(true)), "{dry}");
+        let (_, list) = e.get("/v1/modules").await;
+        let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
+        assert_eq!(ex["active"], json!(false), "still inactive: {ex}");
+        assert!(e.store.account_by_login(e.tenant, "example:system").await.is_err(), "no carrier left");
+        let (code, real) = e.post("/v1/modules/example/activate", json!({})).await;
+        assert_eq!(code, 200, "{real}");
+        for k in ["rooms", "profiles", "carriers", "rights", "imprinted"] {
+            assert_eq!(dry[k], real[k], "{k}: the dry run answers as the activation");
+        }
+        assert!(real.get("dry_run").is_none(), "{real}");
+        // the test modules come from the directory, not from an installed package
+        let (_, list) = e.get("/v1/modules").await;
+        let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
+        assert_eq!(ex["active"], json!(true), "{ex}");
+        assert!(ex.get("version").is_some() && ex.get("sha256").is_some() && ex.get("bundled").is_some(), "{ex}");
+        // not installed as a package here: the version the module declares, not the kernel's;
+        // loaded from a modules directory, not from the image's bundle
+        assert_eq!((ex["version"].as_str(), ex["bundled"].as_bool()), (Some("1.0.0"), Some(false)), "{ex}");
+    });
+}
+
+/// A tenant whose module sync has not run for the running catalog (a new container after an
+/// upgrade) answers every tenant request with `tenant.syncing` (503, `Retry-After`) but its
+/// read-only self-description; the first request syncs it ahead of the others, then it answers.
+#[test]
+fn a_tenant_not_yet_synced_answers_503_and_is_synced_first() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let c = e.store.client().await.unwrap();
+        c.execute("DELETE FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
+        // the sync of the tenant waits for this lock: every request meets the tenant closed
+        let hold = e.store.client().await.unwrap();
+        hold.execute("SELECT pg_advisory_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[&e.tenant]).await.unwrap();
+        // a new container: same database and catalog, fresh process state
+        let (model, dir) = example();
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap().with_files(&e.data).unwrap();
+        let rt2 = i3cm_server::runtime(&store, dir).unwrap();
+        let (addr, _t) = serve_with(store.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let http = reqwest::Client::new();
+        let get = |path: &str| http.get(format!("http://{addr}{path}")).bearer_auth(&e.token).send();
+        let r = get("/v1/types/example:Note/objects").await.unwrap();
+        assert_eq!(r.status().as_u16(), 503);
+        assert_eq!(r.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error_id"], "tenant.syncing", "{v}");
+        // writes and module operations wait as well
+        let r = http.post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&e.token).json(&json!({"name": "x"})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 503);
+        let r = http.post(format!("http://{addr}/v1/orders")).bearer_auth(&e.token).json(&json!({"ops": [{"op": "create", "types": {"example:Template": {"title": "t"}}}]})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 503);
+        // the self-description answers meanwhile
+        for path in ["/v1/catalog", "/v1/types", "/v1/modules", "/v1/me"] {
+            let r = get(path).await.unwrap();
+            assert_eq!(r.status().as_u16(), 200, "{path}");
+        }
+        // who the caller is, nothing read with rights not yet synced
+        let me: Value = get("/v1/me").await.unwrap().json().await.unwrap();
+        assert_eq!(me["_tenant"]["syncing"], json!(true), "{me}");
+        assert!(me.get("parts").is_none() && me.get("displayName").is_none(), "{me}");
+        hold.execute("SELECT pg_advisory_unlock_all()", &[]).await.unwrap();
+        // the priority sync opens the tenant
+        let mut open = false;
+        for _ in 0..300 {
+            if get("/v1/types/example:Note/objects").await.unwrap().status().as_u16() == 200 {
+                open = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(open, "the first request synced the tenant");
+        let complete: bool = c.query_one("SELECT complete FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
+        assert!(complete);
+        // the start sync finds nothing left to do for it
+        let all = store.sync_modules_all_with(false).await.unwrap();
+        assert!(!all.iter().any(|s| s.tenant == e.tenant), "{all:?}");
+    });
+}
+
+/// The scheduler skips a module waiting for its lifecycle hooks like a run claimed elsewhere: no
+/// failure counted, no resting; once the module is synced, the run happens.
+#[test]
+fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "held-run"}}})).await;
+        assert_eq!(code, 200, "{g}");
+        let gid = uuid::Uuid::parse_str(g["id"].as_str().unwrap()).unwrap();
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.unwrap();
+        // the module's upgrade did not run in this tenant
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        for _ in 0..4 {
+            e.rt.tick("one").await.unwrap();
+        }
+        let (code, g2) = e.get(&format!("/v1/generators/{gid}")).await;
+        assert_eq!(code, 200, "{g2}");
+        assert_eq!((g2["state"].as_str(), g2["failures"].as_i64().unwrap_or(0)), (Some("active"), 0), "{g2}");
+        assert!(!e.notes().await.iter().any(|n| n == "held-run"));
+        // synced: the run happens
+        c.execute("UPDATE module_version SET version='1.0.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        e.rt.tick("one").await.unwrap();
+        assert_eq!(e.notes().await.iter().filter(|n| *n == "held-run").count(), 1);
+    });
+}
+
+/// A catalog with a second module `twin` running the example's code: its lifecycle hooks
+/// write templates of the example, and it has a hook on the example's templates.
+fn twin_catalog() -> (PathBuf, PathBuf) {
+    static TWIN: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    TWIN.get_or_init(|| {
+        let (model, dir) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        let ex = cat["modules"].as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
+        let mut twin = ex.clone();
+        twin["name"] = json!("twin");
+        twin["requires"] = json!(["base", "example"]);
+        twin["rooms"] = json!([]);
+        twin["profiles"] = json!([{ "name": "twin:writer", "rights": [{ "sign": "+", "art": ["read", "write", "create"], "types": ["example:Template"], "room": "root" }], "includes": [], "guardian": false }]);
+        twin["carriers"] = json!([{ "name": "twin:system", "profiles": ["twin:writer"] }]);
+        twin["operations"] = json!([{ "name": "setup", "impersonates": [] }, { "name": "greet", "impersonates": [] }]);
+        twin["hooks"] = json!([
+            { "on": "activate", "op": "setup", "phase": "after" },
+            { "on": "upgrade", "op": "setup", "phase": "after" },
+            { "type": "example:Template", "on": "create", "phase": "before", "op": "greet" }
+        ]);
+        twin["schedules"] = json!([]);
+        twin["i18n"] = json!({});
+        twin["aspects"] = json!([]);
+        twin["mandatory"] = json!(false);
+        if let Some(o) = twin.as_object_mut() {
+            o.remove("filters");
+        }
+        cat["modules"].as_array_mut().unwrap().push(twin);
+        let p = model.with_file_name("catalog-twin.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        let d = dir.with_file_name(format!("{}-twin", dir.file_name().unwrap().to_string_lossy()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::copy(dir.join("example.wasm"), d.join("example.wasm")).unwrap();
+        std::fs::copy(dir.join("example.wasm"), d.join("twin.wasm")).unwrap();
+        (p, d)
+    })
+    .clone()
+}
+
+/// Two modules updated together, the first one's upgrade writing what the second one's hooks see
+/// while the second still waits for its own upgrade: the first is tried again once the second
+/// synced, and both end up on the new version.
+#[test]
+fn a_lifecycle_module_reaching_another_pending_one_is_synced_after_it() {
+    rt().block_on(async {
+        let (cat, dir) = twin_catalog();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/modules/twin/activate", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        // the example's upgrade creates the missing guide; the twin has a hook on new templates
+        let (code, v) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=guide").await;
+        assert_eq!(code, 200, "{v}");
+        let guide = v.as_array().and_then(|a| a.first()).cloned().unwrap_or_else(|| panic!("{v}"));
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": guide["id"]}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name IN ('example', 'twin')", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        let versions: Vec<(String, Option<String>)> = c
+            .query("SELECT name, version FROM module_version WHERE tenant_id=$1 AND name IN ('example', 'twin') ORDER BY name", &[&e.tenant])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert_eq!(versions, vec![("example".to_string(), Some("1.0.0".to_string())), ("twin".to_string(), Some("1.0.0".to_string()))]);
+        let (code, v) = e.op("greet", json!({"name": "x"})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
+/// A module whose sync fails outside its lifecycle hooks (a profile naming a room the tenant does
+/// not have) is held for the catalog: its operations answer `module.upgrade_pending` instead of
+/// running with the rights of before.
+#[test]
+fn a_module_whose_sync_failed_is_held_also_without_a_lifecycle_failure() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (model, dir) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        ex["requires"] = json!(["base", "fibu"]);
+        let writer = ex["profiles"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "example:writer").unwrap();
+        writer["rights"].as_array_mut().unwrap().push(json!({ "sign": "+", "art": ["read"], "types": ["example:Note"], "room": "fibu" }));
+        let p = model.with_file_name("catalog-held.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        // a new container with that catalog
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(&p).unwrap(), 8).await.unwrap().with_files(&e.data).unwrap();
+        let rt2 = i3cm_server::runtime(&store, dir).unwrap();
+        let s = store.sync_modules(e.tenant).await.unwrap();
+        let err = s.failed.iter().find(|x| x.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
+        assert_eq!(err.error_id, "profile.foreign_room", "{err:?}");
+        let (addr, _t) = serve_with(store.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let r = reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&e.token).json(&json!({"name": "x"})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
+        // the tenant itself is open
+        let r = reqwest::Client::new().get(format!("http://{addr}/v1/types/example:Note/objects")).bearer_auth(&e.token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+    });
+}
+
+/// All module syncs of a process share its slots ((pool − 3) / 3, a reserve stays for requests): requests to many tenants
+/// not yet synced do not start a sync each at once.
+#[test]
+fn priority_syncs_wait_for_a_free_slot() {
+    rt().block_on(async {
+        let url = db_named("slots_test");
+        let (model, _) = example();
+        let first = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        let mut tenants = vec![];
+        for _ in 0..6 {
+            tenants.push(first.init_tenant(&format!("slots-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant);
+        }
+        // a new process: the tenants are not synced for it, and their syncs wait for these locks
+        let locker = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 2).await.unwrap();
+        let hold = locker.client().await.unwrap();
+        for t in &tenants {
+            hold.execute("DELETE FROM tenant_sync WHERE tenant_id=$1", &[t]).await.unwrap();
+            hold.execute("SELECT pg_advisory_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[t]).await.unwrap();
+        }
+        let store = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 12).await.unwrap();
+        assert_eq!(store.sync_slots().0, 3, "a pool of 12 gives (12 − 3) / 3 slots");
+        for t in &tenants {
+            assert!(!store.tenant_open(*t).await.unwrap());
+        }
+        let waiting = || async {
+            hold.query_one("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        };
+        let mut seen = 0;
+        for _ in 0..200 {
+            seen = waiting().await;
+            if seen >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // give a sync beyond the slots time to show up
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        seen = seen.max(waiting().await);
+        assert_eq!(seen, 3, "only as many syncs as slots run at once");
+        hold.execute("SELECT pg_advisory_unlock_all()", &[]).await.unwrap();
+        for t in &tenants {
+            let mut open = false;
+            for _ in 0..300 {
+                if store.tenant_synced(*t).await.unwrap() {
+                    open = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(open, "every tenant is synced in turn");
+        }
+        assert!(store.sync_slots().1 <= 4, "{:?}", store.sync_slots());
+    });
+}
+
+/// A container of catalog X after one of catalog Y synced the tenant (a rollback X→Y→X, mixed
+/// operation): its own record no longer counts as complete, so its start sync brings the
+/// tenant back to its catalog.
+#[test]
+fn a_sync_of_another_catalog_makes_the_tenant_sync_again() {
+    rt().block_on(async {
+        let url = db_named("rollback_test");
+        let (model, _) = example();
+        let x = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        let t = x.init_tenant(&format!("rb-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        assert!(!x.sync_modules_all_with(false).await.unwrap().iter().any(|s| s.tenant == t), "synced for X");
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap()["version"] = json!("1.1.0");
+        let p = model.with_file_name("catalog-rollback-y.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        let y = Store::connect(&url, i3cm_server::load_catalog(&p).unwrap(), 8).await.unwrap();
+        y.sync_modules(t).await.unwrap();
+        let again = x.sync_modules_all_with(false).await.unwrap();
+        assert!(again.iter().any(|s| s.tenant == t), "X syncs the tenant again: {again:?}");
+    });
+}
+
+/// The arts of the example writer's first right in a tenant.
+async fn writer_arts(c: &tokio_postgres::Client, t: uuid::Uuid) -> Vec<String> {
+    c.query_one("SELECT arts FROM profile_right WHERE tenant_id=$1 AND profile='example:writer' AND idx=0", &[&t]).await.unwrap().get(0)
+}
+
+/// The advisory lock a tenant's sync holds from start to record.
+const TENANT_SYNC_KEY: &str = "hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0)";
+
+/// A module held after a failed sync whose upgrade writes what its own hooks see: the sync
+/// releases it inside its own transaction, so its hooks are not refused as held, and it recovers.
+#[test]
+fn a_held_module_whose_upgrade_reaches_its_own_hooks_recovers() {
+    rt().block_on(async {
+        let (cat, dir) = twin_catalog();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/modules/twin/activate", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        // the twin's upgrade brings the guide back, and the twin has a hook on new templates
+        let (code, v) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=guide").await;
+        assert_eq!(code, 200, "{v}");
+        let guide = v.as_array().and_then(|a| a.first()).cloned().unwrap_or_else(|| panic!("{v}"));
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": guide["id"]}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='twin'", &[&e.tenant]).await.unwrap();
+        // held after an earlier failed sync of this catalog
+        let catalog: String = c.query_one("SELECT catalog FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
+        c.execute("INSERT INTO module_held (tenant_id, catalog, module, error_id) VALUES ($1,$2,'twin','example.setup_refused')", &[&e.tenant, &catalog]).await.unwrap();
+        let (code, v) = e.post("/v1/modules/twin/ops/greet", json!({"name": "x"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(s.changes.iter().any(|c| c == "twin: released after an earlier failed sync"), "{s:?}");
+        let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
+        assert_eq!(held, 0);
+        let version: Option<String> = c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='twin'", &[&e.tenant]).await.unwrap().get(0);
+        assert_eq!(version.as_deref(), Some("1.0.0"));
+        let (code, v) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=guide").await;
+        assert_eq!((code, v.as_array().map(Vec::len)), (200, Some(1)), "{v}");
+        let (code, v) = e.post("/v1/modules/twin/ops/greet", json!({"name": "x"})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
+/// Requested tenants are synced before the rest of the background pass: with one slot and the
+/// pass queued for every tenant, the tenant asked for is the next one synced, not the last.
+#[test]
+fn a_requested_tenant_is_synced_ahead_of_the_background_pass() {
+    rt().block_on(async {
+        let url = db_named("queue_test");
+        let (model, _) = example();
+        let first = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        for _ in 0..8 {
+            first.init_tenant(&format!("queue-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        }
+        let order = first.tenant_ids().await.unwrap();
+        let c = first.client().await.unwrap();
+        c.execute("DELETE FROM tenant_sync", &[]).await.unwrap();
+        // the single slot of the new process waits on the first tenant of the pass
+        let hold = first.client().await.unwrap();
+        hold.execute(&format!("SELECT pg_advisory_lock({TENANT_SYNC_KEY})"), &[&order[0]]).await.unwrap();
+        let store = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 3).await.unwrap();
+        assert_eq!(store.sync_slots().0, 1);
+        let bg = store.clone();
+        let pass = tokio::spawn(async move { bg.sync_modules_all_with(false).await });
+        let mut queued = 0;
+        for _ in 0..300 {
+            queued = store.sync_status()["queuedBackground"].as_u64().unwrap_or(0);
+            if queued as usize == order.len() - 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(queued as usize, order.len() - 1, "{}", store.sync_status());
+        let last = *order.last().unwrap();
+        assert!(!store.tenant_open(last).await.unwrap());
+        assert_eq!(store.sync_status()["queuedRequested"], json!(1), "{}", store.sync_status());
+        hold.execute("SELECT pg_advisory_unlock_all()", &[]).await.unwrap();
+        let all = pass.await.unwrap().unwrap();
+        assert_eq!(all.len(), order.len(), "the pass waited for its own tenants: {all:?}");
+        // the order of the syncs (each records the start of its locked transaction): the first
+        // tenant of the pass, held at the lock, then the requested one
+        let synced: Vec<uuid::Uuid> = c.query("SELECT tenant_id FROM tenant_sync ORDER BY synced_at", &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        assert_eq!(synced.len(), order.len());
+        let at = synced.iter().position(|t| *t == last).unwrap();
+        assert_eq!((synced[0], at), (order[0], 1), "the requested tenant came right after the one under way");
+    });
+}
+
+/// A database error of the statement (here a CHECK violation raised by a trigger) fails only the
+/// module it happened in: the tenant opens with the module held. A fault of the database itself
+/// (insufficient resources) fails the sync as a whole: nothing recorded, the tenant stays closed.
+#[test]
+fn a_statement_error_holds_the_module_and_a_database_fault_keeps_the_tenant_closed() {
+    rt().block_on(async {
+        let url = db_named("dberr_test");
+        let (model, _) = example();
+        let x = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        let t = x.init_tenant(&format!("dberr-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let c = x.client().await.unwrap();
+        c.batch_execute(
+            "CREATE TABLE IF NOT EXISTS test_refuse (code text);
+             CREATE OR REPLACE FUNCTION test_refuse_right() RETURNS trigger LANGUAGE plpgsql AS $$
+             DECLARE c text; BEGIN SELECT code INTO c FROM test_refuse LIMIT 1;
+               IF c IS NOT NULL AND NEW.profile = 'example:writer' THEN RAISE EXCEPTION 'refused by a test' USING ERRCODE = c; END IF;
+               RETURN NEW; END $$;
+             DROP TRIGGER IF EXISTS test_refuse_right ON profile_right;
+             CREATE TRIGGER test_refuse_right BEFORE INSERT ON profile_right FOR EACH ROW EXECUTE FUNCTION test_refuse_right();
+             DELETE FROM test_refuse; INSERT INTO test_refuse VALUES ('23514');",
+        )
+        .await
+        .unwrap();
+        // new versions change the writer's rights: its sync writes profile_right
+        let variant = |tag: &str, art: &'static str| {
+            example_catalog_variant(tag, move |ex| {
+                let w = ex["profiles"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "example:writer").unwrap();
+                w["rights"][0]["art"] = json!(["read", art]);
+            })
+        };
+        let y = Store::connect(&url, i3cm_server::load_catalog(&variant("dberr-y", "write")).unwrap(), 8).await.unwrap();
+        let s = y.sync_modules(t).await.unwrap();
+        let err = s.failed.iter().find(|e| e.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
+        assert_eq!(err.params.get("sqlstate"), Some(&json!("23514")), "{err:?}");
+        assert!(y.tenant_synced(t).await.unwrap(), "the tenant opens");
+        let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1 AND module='example'", &[&t]).await.unwrap().get(0);
+        assert_eq!(held, 1);
+        // a fault of the database: the sync fails as a whole
+        c.execute("UPDATE test_refuse SET code='53300'", &[]).await.unwrap();
+        let z = Store::connect(&url, i3cm_server::load_catalog(&variant("dberr-z", "create")).unwrap(), 8).await.unwrap();
+        let e = z.sync_modules(t).await.unwrap_err();
+        assert_eq!(e.params.get("sqlstate"), Some(&json!("53300")), "{e:?}");
+        assert!(!z.tenant_synced(t).await.unwrap(), "the tenant stays closed");
+        assert_eq!(z.sync_status()["failing"][0]["failures"], json!(1), "{}", z.sync_status());
+        c.execute("DELETE FROM test_refuse", &[]).await.unwrap();
+        let s = z.sync_modules(t).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(z.tenant_synced(t).await.unwrap());
+        assert_eq!(z.sync_status()["failing"], json!([]));
+        c.batch_execute("DROP TRIGGER IF EXISTS test_refuse_right ON profile_right").await.unwrap();
+    });
+}
+
+/// The live instance started last decides. During a rolling deploy X → Y, an instance of X
+/// started before Y keeps serving a tenant Y synced (its own row stale) and does not sync it back,
+/// also not on a request; an instance of X started after Y (a rollback) brings it back to X first,
+/// and Y, now the older one, serves it as X left it while that instance is live. Once no instance
+/// of the later catalog is live any more, the older one is no longer superseded: its heartbeat
+/// queues the tenant and syncs it to its own catalog.
+#[test]
+fn the_live_instance_started_last_decides_which_catalog_a_tenant_follows() {
+    rt().block_on(async {
+        let url = db_named("stale_test");
+        let model = example_catalog_variant("stale-x", |_| {});
+        let serving = |m: PathBuf| {
+            let url = url.clone();
+            async move {
+                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8).await.unwrap();
+                s.set_instance_timing(1, 3);
+                s.register_instance().await.unwrap();
+                s
+            }
+        };
+        let x = serving(model.clone()).await;
+        let t = x.init_tenant(&format!("stale-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        // a second instance of X, started before Y
+        let x2 = serving(model.clone()).await;
+        assert!(x2.tenant_synced(t).await.unwrap());
+        let y = serving(example_catalog_variant("stale-y", |ex| ex["version"] = json!("1.1.0"))).await;
+        assert!(x.sync_status()["generation"].as_i64() < y.sync_status()["generation"].as_i64(), "generations increase");
+        y.sync_modules(t).await.unwrap();
+        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
+        let c = x.client().await.unwrap();
+        let (cx, cy) = (x.sync_status()["catalog"].as_str().unwrap().to_string(), y.sync_status()["catalog"].as_str().unwrap().to_string());
+        assert_eq!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"));
+        // X2 and X are older than Y, which is live: they serve the tenant as Y left it
+        assert!(x2.tenant_open(t).await.unwrap(), "X2, started before Y, keeps serving");
+        assert!(x.tenant_synced(t).await.unwrap(), "X too");
+        // a sync of an older instance (not an operator's) leaves it as it is
+        let s = x2.sync_modules(t).await.unwrap();
+        assert!(s.changes.is_empty() && s.warnings.iter().any(|w| w.starts_with("superseded")), "{s:?}");
+        assert_eq!(x2.sync_status()["supersededTenants"], json!(1), "{}", x2.sync_status());
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_ne!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"), "Y's record stands");
+        // a rollback: an instance of X started after Y brings the tenant back to X first
+        let x3 = serving(model.clone()).await;
+        assert!(!x3.tenant_open(t).await.unwrap(), "X3 finds the tenant closed");
+        let mut open = false;
+        for _ in 0..300 {
+            if x3.tenant_synced(t).await.unwrap() {
+                open = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(open, "X3 synced the tenant back");
+        assert_eq!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"));
+        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
+        assert!(y.tenant_open(t).await.unwrap(), "Y, now older than X3, serves the tenant as X3 left it");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"), "Y did not sync it back");
+        y.heartbeat_once().await;
+        assert_eq!(y.sync_status()["liveInstances"][&cx], json!(3), "{}", y.sync_status());
+        // the instances of X go: Y is no longer superseded and brings the tenant to its catalog
+        for i in [&x, &x2, &x3] {
+            i.retire_instance().await.unwrap();
+        }
+        y.heartbeat_once().await;
+        let mut back = false;
+        for _ in 0..300 {
+            // held_modules: the catalog's lifecycle hooks wait for module code (none here)
+            if matches!(sync_state(&c, t, &cy).await.as_deref(), Some("complete" | "held_modules")) {
+                back = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(back, "Y synced the tenant once no instance of X was live: {:?}", sync_state(&c, t, &cy).await);
+        assert_eq!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"));
+        assert_eq!(y.sync_status()["supersededTenants"], json!(0), "{}", y.sync_status());
+        // an operator's sync is forced: X3, though no longer live, syncs it to its catalog on purpose
+        let s = x3.sync_modules_forced(t).await.unwrap();
+        assert!(!s.warnings.iter().any(|w| w.starts_with("superseded")), "{s:?}");
+        assert_ne!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"));
+    });
+}
+
+/// A later instance that stops without signing off (a crash) still supersedes for the grace:
+/// the older instance serves its tenants as it left them and does not sync them back. After the
+/// grace the older instance syncs them to its catalog in the background and serves them as they
+/// are meanwhile: no `tenant.syncing` in between. A tenant deleted meanwhile is dropped, not synced.
+#[test]
+fn an_older_instance_takes_tenants_back_after_the_grace_without_closing_them() {
+    rt().block_on(async {
+        let url = db_named("grace_test");
+        let serving = |m: PathBuf| {
+            let url = url.clone();
+            async move {
+                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8).await.unwrap();
+                s.set_instance_timing(1, 2);
+                s.set_instance_grace(4);
+                s.register_instance().await.unwrap();
+                s
+            }
+        };
+        let x = serving(example_catalog_variant("grace-x", |_| {})).await;
+        let t = x.init_tenant(&format!("grace-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let gone_name = format!("grace-gone-{}", uuid::Uuid::new_v4());
+        let gone = x.init_tenant(&gone_name, "admin").await.unwrap().tenant;
+        let y = serving(example_catalog_variant("grace-y", |ex| ex["version"] = json!("1.1.0"))).await;
+        y.sync_modules(t).await.unwrap();
+        y.sync_modules(gone).await.unwrap();
+        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
+        let c = x.client().await.unwrap();
+        let cx = x.sync_status()["catalog"].as_str().unwrap().to_string();
+        assert!(x.tenant_open(t).await.unwrap() && x.tenant_open(gone).await.unwrap(), "X serves both as Y left them");
+        assert_eq!(x.sync_status()["supersededTenants"], json!(2), "{}", x.sync_status());
+        // Y crashes: its heartbeat stops, its row stays; one tenant is deleted meanwhile
+        y.stop_heartbeat();
+        x.purge_tenant(&gone_name, Some(&gone_name), "test").await.unwrap();
+        // past Y's liveness (2 s), within its grace (4 s more): X still serves t as Y left it
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(x.tenant_open(t).await.unwrap(), "within the grace the tenant stays open");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"), "not synced back within the grace");
+        // after the grace: open all the time, and synced back to X in the background
+        let mut back = false;
+        for _ in 0..400 {
+            assert!(x.tenant_open(t).await.unwrap(), "never closed while it is taken back");
+            if matches!(sync_state(&c, t, &cx).await.as_deref(), Some("complete" | "held_modules")) {
+                back = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(back, "X synced the tenant back after the grace: {:?}", sync_state(&c, t, &cx).await);
+        x.heartbeat_once().await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let rows: i64 = c.query_one("SELECT count(*) FROM tenant_sync WHERE tenant_id=$1", &[&gone]).await.unwrap().get(0);
+        assert_eq!(rows, 0, "the deleted tenant is not synced");
+        assert_eq!(x.sync_status()["supersededTenants"], json!(0), "{}", x.sync_status());
+        assert_eq!(x.sync_status()["failing"], json!([]), "{}", x.sync_status());
+    });
+}
+
+/// A tenant created on the command line (not a serving instance: its record carries no
+/// generation, and it has no module code) is synced by a running server at the first request:
+/// the lifecycle hooks of the mandatory module run there and its operations answer.
+#[test]
+fn a_tenant_created_on_the_command_line_is_synced_by_the_running_server() {
+    rt().block_on(async {
+        use sha2::Digest;
+        let (_, dir) = example();
+        let url = db_named("cli_init_test");
+        let v = example_catalog_variant("cli-init", |_| {});
+        // the server runs first: the catalog with its checked module code, a serving instance
+        let mut model = i3cm_server::load_catalog(&v).unwrap();
+        let wasm = std::fs::read(dir.join("example.wasm")).unwrap();
+        model.code.insert("example".into(), i3cm_core::catalog::ModuleCode { wasm: Some(hex::encode(sha2::Sha256::digest(&wasm))), ui: Default::default() });
+        let server = Store::connect(&url, model, 8).await.unwrap();
+        server.register_instance().await.unwrap();
+        let rt = i3cm_server::runtime(&server, dir).unwrap();
+        let (addr, _t) = serve_with(server.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        // later, `init-tenant` on the command line: the catalog without module code
+        let cli = Store::connect(&url, i3cm_server::load_catalog(&v).unwrap(), 4).await.unwrap();
+        let init = cli.init_tenant(&format!("cli-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        assert!(init.warnings.iter().any(|w| w == "example: activate hooks wait for a server with module code"), "{:?}", init.warnings);
+        assert!(!server.tenant_synced(init.tenant).await.unwrap(), "the server does not take the command line's record as its own");
+        let stamp = || reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/stamp")).bearer_auth(&init.token).json(&json!({"title": "x"})).send();
+        let mut code = 0;
+        for _ in 0..300 {
+            code = stamp().await.unwrap().status().as_u16();
+            if code == 200 {
+                break;
+            }
+            assert!(code == 503 || code == 409, "{code}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(code, 200, "the server synced the tenant and ran the lifecycle hooks");
+        let c = server.client().await.unwrap();
+        let version: Option<String> = c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name='example'", &[&init.tenant]).await.unwrap().map(|r| r.get(0));
+        assert!(version.is_some(), "the activate hooks ran for the installed version");
+    });
+}
+
+/// A sync waits for the tenant's lock at most the lock timeout: a sync of another container that
+/// hangs fails this one as a whole with `module_sync.lock_timeout`; the tenant stays closed.
+#[test]
+fn a_sync_that_cannot_get_the_tenant_lock_in_time_fails_as_a_whole() {
+    rt().block_on(async {
+        let url = db_named("locktimeout_test");
+        let x = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-x", |_| {})).unwrap(), 8).await.unwrap();
+        let t = x.init_tenant(&format!("lt-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let y = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-y", |ex| ex["version"] = json!("1.1.0"))).unwrap(), 8).await.unwrap();
+        y.set_sync_lock_timeout(1);
+        // another container's sync, hanging with the tenant's lock
+        let mut hc = x.client().await.unwrap();
+        let hold = hc.transaction().await.unwrap();
+        hold.execute(i3cm_store::sync_gate::SYNC_LOCK_SQL, &[&t]).await.unwrap();
+        let started = std::time::Instant::now();
+        let e = y.sync_modules(t).await.unwrap_err();
+        assert_eq!(e.error_id, i3cm_store::sync_gate::LOCK_TIMEOUT_ID, "{e:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "it did not wait for ever");
+        assert!(!y.tenant_synced(t).await.unwrap(), "the tenant stays closed");
+        // waiting for another instance's sync is counted apart: no failure, no strike
+        let st = y.sync_status();
+        assert_eq!((st["failing"][0]["failures"].clone(), st["failing"][0]["waits"].clone(), st["failing"][0]["module"].clone()), (json!(0), json!(1), Value::Null), "{st}");
+        hold.rollback().await.unwrap();
+        y.sync_modules(t).await.unwrap();
+        assert!(y.tenant_synced(t).await.unwrap());
+    });
+}
+
+/// A fault a module's statements can cause (here 40001) that keeps coming in the same module
+/// fails the sync as a whole only `STRIKES` times; then that module is held and the tenant opens.
+/// Missing resources (53300) never strike a module: the tenant stays closed. A cancelled
+/// statement (57014) is the module's own at once.
+#[test]
+fn a_module_that_keeps_failing_the_sync_as_a_whole_is_held_after_three_strikes() {
+    rt().block_on(async {
+        let url = db_named("strikes_test");
+        let (model, _) = example();
+        let x = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        let t = x.init_tenant(&format!("strikes-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let c = x.client().await.unwrap();
+        c.batch_execute(
+            "CREATE TABLE IF NOT EXISTS test_refuse (code text);
+             CREATE OR REPLACE FUNCTION test_refuse_right() RETURNS trigger LANGUAGE plpgsql AS $$
+             DECLARE c text; BEGIN SELECT code INTO c FROM test_refuse LIMIT 1;
+               IF c IS NOT NULL AND NEW.profile = 'example:writer' THEN RAISE EXCEPTION 'refused by a test' USING ERRCODE = c; END IF;
+               RETURN NEW; END $$;
+             DROP TRIGGER IF EXISTS test_refuse_right ON profile_right;
+             CREATE TRIGGER test_refuse_right BEFORE INSERT ON profile_right FOR EACH ROW EXECUTE FUNCTION test_refuse_right();
+             DELETE FROM test_refuse; INSERT INTO test_refuse VALUES ('40001');",
+        )
+        .await
+        .unwrap();
+        let variant = |tag: &str, art: &'static str| {
+            example_catalog_variant(tag, move |ex| {
+                let w = ex["profiles"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "example:writer").unwrap();
+                w["rights"][0]["art"] = json!(["read", art]);
+            })
+        };
+        // missing resources never strike the module: the sync keeps failing as a whole
+        c.execute("UPDATE test_refuse SET code='53300'", &[]).await.unwrap();
+        let w = Store::connect(&url, i3cm_server::load_catalog(&variant("strikes-w", "write")).unwrap(), 8).await.unwrap();
+        for n in 1..=i3cm_store::sync_gate::STRIKES + 1 {
+            let e = w.sync_modules(t).await.unwrap_err();
+            assert_eq!(e.params.get("sqlstate"), Some(&json!("53300")), "{e:?}");
+            assert_eq!(e.params.get("during"), Some(&json!("example")), "{e:?}");
+            assert_eq!(w.sync_status()["failing"][0]["failures"], json!(n));
+            assert_eq!(w.sync_status()["failing"][0]["module"], Value::Null, "no strike: {}", w.sync_status());
+        }
+        assert!(!w.tenant_synced(t).await.unwrap(), "the tenant stays closed");
+        c.execute("UPDATE test_refuse SET code='40001'", &[]).await.unwrap();
+        let y = Store::connect(&url, i3cm_server::load_catalog(&variant("strikes-y", "write")).unwrap(), 8).await.unwrap();
+        for n in 1..=i3cm_store::sync_gate::STRIKES {
+            let e = y.sync_modules(t).await.unwrap_err();
+            assert_eq!(e.params.get("sqlstate"), Some(&json!("40001")), "{e:?}");
+            assert_eq!(y.sync_status()["failing"][0]["failures"], json!(n));
+            assert_eq!(y.sync_status()["failing"][0]["module"], json!("example"));
+        }
+        assert!(!y.tenant_synced(t).await.unwrap());
+        let s = y.sync_modules(t).await.unwrap();
+        assert!(s.failed.iter().any(|e| e.params.get("module") == Some(&json!("example"))), "{s:?}");
+        assert!(y.tenant_synced(t).await.unwrap(), "the tenant opens with the module held");
+        let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1 AND module='example'", &[&t]).await.unwrap().get(0);
+        assert_eq!(held, 1);
+        // a cancelled statement is the module's own at once
+        c.execute("UPDATE test_refuse SET code='57014'", &[]).await.unwrap();
+        let z = Store::connect(&url, i3cm_server::load_catalog(&variant("strikes-z", "create")).unwrap(), 8).await.unwrap();
+        let s = z.sync_modules(t).await.unwrap();
+        let err = s.failed.iter().find(|e| e.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
+        assert_eq!(err.params.get("sqlstate"), Some(&json!("57014")), "{err:?}");
+        assert!(z.tenant_synced(t).await.unwrap());
+        c.execute("DELETE FROM test_refuse", &[]).await.unwrap();
+        c.batch_execute("DROP TRIGGER IF EXISTS test_refuse_right ON profile_right").await.unwrap();
+    });
+}
+
+/// The state of a tenant's sync record for a catalog (fingerprint).
+async fn sync_state(c: &tokio_postgres::Client, t: uuid::Uuid, catalog: &str) -> Option<String> {
+    c.query_opt("SELECT state FROM tenant_sync WHERE tenant_id=$1 AND catalog=$2", &[&t, &catalog]).await.unwrap().map(|r| r.get(0))
+}
+
+/// A tenant's sync holds its lock from the start to the record: a sync of another catalog that
+/// starts meanwhile waits for it as a whole and does not interleave module by module.
+#[test]
+fn syncs_of_two_catalogs_do_not_interleave_in_a_tenant() {
+    rt().block_on(async {
+        let url = db_named("interleave_test");
+        let x = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("il-x", |_| {})).unwrap(), 8).await.unwrap();
+        let t = x.init_tenant(&format!("il-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        // Y's version changes the writer's rights
+        let y_cat = example_catalog_variant("il-y", |ex| {
+            let w = ex["profiles"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "example:writer").unwrap();
+            w["rights"][0]["art"] = json!(["read"]);
+        });
+        let y = Store::connect(&url, i3cm_server::load_catalog(&y_cat).unwrap(), 8).await.unwrap();
+        // X's sync is held at its record (a row lock on its tenant_sync row)
+        let mut rc = x.client().await.unwrap();
+        let rtx = rc.transaction().await.unwrap();
+        rtx.query("SELECT 1 FROM tenant_sync WHERE tenant_id=$1 FOR UPDATE", &[&t]).await.unwrap();
+        let xs = x.clone();
+        let xa = tokio::spawn(async move { xs.sync_modules(t).await });
+        let probe = y.client().await.unwrap();
+        let mut held = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let got: bool = probe.query_one(&format!("SELECT pg_try_advisory_lock({TENANT_SYNC_KEY})"), &[&t]).await.unwrap().get(0);
+            if got {
+                probe.execute(&format!("SELECT pg_advisory_unlock({TENANT_SYNC_KEY})"), &[&t]).await.unwrap();
+            } else {
+                held = true;
+                break;
+            }
+        }
+        assert!(held, "the sync holds the tenant's lock while it works");
+        let waiting: i64 = probe.query_one("SELECT count(*) FROM pg_locks WHERE locktype='transactionid' AND NOT granted", &[]).await.unwrap().get(0);
+        assert!(waiting >= 1, "X waits at its record");
+        let ys = y.clone();
+        let ya = tokio::spawn(async move { ys.sync_modules(t).await });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!ya.is_finished(), "Y waits for X's sync as a whole");
+        let before = writer_arts(&probe, t).await;
+        assert_ne!(before, vec!["read".to_string()], "Y changed nothing meanwhile");
+        rtx.rollback().await.unwrap();
+        xa.await.unwrap().unwrap();
+        ya.await.unwrap().unwrap();
+        let states: Vec<(String, String)> = probe
+            .query("SELECT catalog, state FROM tenant_sync WHERE tenant_id=$1", &[&t])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert_eq!(states.iter().filter(|s| s.1 == "held_modules").count(), 1, "{states:?}");
+        assert_eq!(states.iter().filter(|s| s.1 == "stale").count(), 1, "{states:?}");
+        assert_eq!(writer_arts(&probe, t).await, vec!["read".to_string()], "Y synced after X");
     });
 }

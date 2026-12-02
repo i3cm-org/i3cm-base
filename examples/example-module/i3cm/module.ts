@@ -1,9 +1,12 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
-export const module = { name: "example", requires: ["base"] };
+export const module = { name: "example", requires: ["base"], version: "1.0.0" };
 export const rooms: string[] = ["example"];
 export const profiles: ProfileDef[] = [
-  { name: "writer", rights: [ { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc"], room: "root" } ] },
+  { name: "writer", rights: [
+    { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc", "example:Template"], room: "root" },
+    // labels only under a condition, checked on the end state of the order
+    { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Label"], room: "root", when: "code = 'ok'" } ] },
   { name: "roomReader", rights: [ { sign: "+", art: ["read"], types: ["example:Note"], room: "example" } ] },
 ];
 /** The module's own identity (`system`) and a carrier tenant administrators may let tenant
@@ -16,8 +19,14 @@ export const operations: OperationDef[] = [
   { name: "greet" },
   { name: "addNote" },
   { name: "stamp", impersonates: ["system"] },
+  { name: "stampLinked", impersonates: ["system"] },
+  { name: "setup" },
   { name: "stampDenied" },
   { name: "callGreet" },
+  // a data source: reads only, whoever calls it (writes are refused with module.read_only)
+  { name: "noteData", dataSource: true },
+  { name: "sourceCallsWriter", dataSource: true },
+  { name: "callNoteData" },
   { name: "checkNote" },
   { name: "tick" },
   { name: "crash" },
@@ -39,6 +48,15 @@ export const operations: OperationDef[] = [
   { name: "refuse" },
   { name: "orderRaw" },
   { name: "orderIgnore" },
+  { name: "onAttached" },
+  { name: "onNoteDelete" },
+  { name: "onDocDelete" },
+  { name: "rawQuery" },
+  /** A hook handler writing as the module's carrier, and an operation that triggers it. */
+  { name: "stampHook", impersonates: ["system"] },
+  { name: "stampMe" },
+  /** Two orders in one operation, answering what each returned (`conflicts`). */
+  { name: "uniqueProbe" },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {
@@ -47,8 +65,13 @@ export const filters: Record<string, FilterDef> = {
   open: { type: "example:Note", where: "status = 'open'" },
   /** With time: no events, but drones poll it (`POST /v1/locks {"filter": "@example:late"}`). */
   late: { type: "example:Note", where: "due < now() and status != 'done'" },
+  /** Notes to be stamped by the module's carrier (hook `stampHook`). */
+  stampMe: { type: "example:Note", where: "title = 'stamp me'" },
 };
 export const hooks: HookDef[] = [
+  // lifecycle: the templates the module needs, set up by purpose (idempotent), on activation and upgrade
+  { on: "activate", op: "setup" },
+  { on: "upgrade", op: "setup" },
   { type: "example:Note", on: "create", phase: "before", op: "checkNote" },
   { type: "example:Note", on: "update", phase: "after", op: "onUpdate" },
   { filter: "@done", on: "enter", op: "onEnter" },
@@ -59,5 +82,12 @@ export const hooks: HookDef[] = [
   { type: "example:Note", on: "unlink", end: "children", op: "onLink" },
   { type: "example:Note", on: "create", phase: "commit", op: "checkAtEnd" },
   { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },
+  /** Attaching a type runs its create hooks; `op.op` tells attach from create. */
+  { type: "example:Doc", on: "create", phase: "after", op: "onAttached" },
+  /** Detaching a type runs the delete hooks of that type only. */
+  { type: "example:Note", on: "delete", phase: "before", op: "onNoteDelete" },
+  { type: "example:Doc", on: "delete", phase: "before", op: "onDocDelete" },
+  /** A hook handler may impersonate a carrier its operation lists. */
+  { filter: "@stampMe", on: "enter", op: "stampHook" },
 ];
 export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];

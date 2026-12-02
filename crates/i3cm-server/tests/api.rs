@@ -76,6 +76,18 @@ fn test_model() -> Model {
     c.types.push(serde_json::from_value(receipt).unwrap());
     c.types.push(ty("t:Stamp", json!([at("ink", "string")]), &["t:Scan"]));
     c.types.push(ty("t:Page", json!([at("n", "int")]), &[]));
+    // a project with a room of its own and members; deadlines with a due date (today())
+    c.types
+        .push(ty("t:Project", json!([at("name", "string")]), &[]));
+    c.types.push(ty(
+        "t:Deadline",
+        json!([
+            at("label", "string"),
+            at("due", "date"),
+            at("at", "datetime")
+        ]),
+        &[],
+    ));
     let rf = |name: &str, h: &str, he: &str, t: &str, te: &str| {
         serde_json::from_value(json!({"name": name, "holder": {"type": h, "end": he, "min": 0, "max": 1}, "target": {"type": t, "end": te, "min": 0, "max": null},
             "partOf": false, "ordered": false, "rightsRelevant": true})).unwrap()
@@ -95,6 +107,10 @@ fn test_model() -> Model {
     // a scan filed into a team (part of it: linking moves the scan into the team's room)
     c.references.push(serde_json::from_value(json!({"name": "t:Scan.team", "holder": {"type": "t:Scan", "end": "filedIn", "min": 0, "max": 1}, "target": {"type": "t:Team", "end": "scans", "min": 0, "max": null},
         "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
+    c.references.push(serde_json::from_value(json!({"name": "t:Project.room", "holder": {"type": "t:Project", "end": "room", "min": 0, "max": 1}, "target": {"type": "base:Room", "end": "roomProject", "min": 0, "max": 1},
+        "partOf": false, "ordered": false, "rightsRelevant": true})).unwrap());
+    c.references.push(serde_json::from_value(json!({"name": "t:Project.members", "holder": {"type": "t:Project", "end": "projectMembers", "min": 0, "max": null}, "target": {"type": "base:Person", "end": "memberOfProjects", "min": 0, "max": null},
+        "partOf": false, "ordered": false, "rightsRelevant": true})).unwrap());
     // a reference to any object, with a back end usable in `%me` terms
     c.references.push(rf("t:Watch.on", "base:Person", "watches", "*", "watchers"));
     c.modules.push(
@@ -122,6 +138,9 @@ fn test_model() -> Model {
                     "groupTabs": [[{"label": "all", "columns": [{"label": "subject", "path": "subject"}, {"label": "day", "path": "receivedAt.toString().substring(0, 10)"}]}],
                                   [{"label": "mails", "columns": [{"label": "subject", "path": "subject"}]}, {"label": "list", "columns": []}]]},
                 "nodes": {"sample:Mail": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
+                {"name": "t:by-recipient-day", "entry": {"type": "sample:Mail", "groupBy": ["recipients", "receivedAt.toString().substring(0, 10)"],
+                    "groupTabs": [[{"label": "all", "columns": [{"label": "subject", "path": "subject"}]}], [{"label": "mails", "columns": []}]]},
+                "nodes": {"sample:Mail": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
                 {"name": "t:due-mine", "entry": {"type": "sample:Task", "groupBy": [], "where": "due <= now() and status != 'done' and assignees = %me"},
                 "nodes": {"sample:Task": {"attributes": [{"label": "subject", "path": "subject"}], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}}],
             "profiles": [
@@ -142,6 +161,8 @@ fn test_model() -> Model {
                 {"name": "t:attach-sub", "rights": [{"sign": "+", "art": ["create", "write", "read"], "types": ["sample:MailAttachment"], "room": "tsub"},
                     {"sign": "+", "art": ["read", "write"], "types": ["sample:MailAttachment"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
+                {"name": "t:read-mail", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Mail", "sample:MailAttachment"], "room": "root"}]},
+                {"name": "t:block-bert-mail", "rights": [{"sign": "block", "art": ["read"], "types": ["sample:Mail"], "room": "root", "when": "sender = 'bert@example.org'"}]},
                 {"name": "t:read-anna-mail", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root", "when": "sender = 'anna@example.org'"}]},
                 {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveNote"], "room": "root"}]},
                 {"name": "t:read-persons", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
@@ -151,6 +172,16 @@ fn test_model() -> Model {
                     {"sign": "+", "art": ["read"], "types": ["base:Group", "base:Person"], "room": "root"}]},
                 {"name": "t:task-worker", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sample:Task"], "room": "root", "when": "assignees = %me"},
                     {"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
+                {"name": "t:project-member", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Page", "t:Deadline"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
+                {"name": "t:room-any-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["*"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
+                {"name": "t:room-any-writer", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["*"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
+                {"name": "t:deadline-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Deadline"], "room": "root"}]},
+                {"name": "t:room-deadline-block", "rights": [{"sign": "block", "art": ["read"], "types": ["t:Deadline"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
+                {"name": "t:room-page-creator", "rights": [{"sign": "+", "art": ["create"], "types": ["t:Page"], "room": "root", "when": "_room.roomProject.projectMembers = %me"},
+                    {"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"}]},
+                {"name": "t:own-applicant", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root", "when": "applicant._createdBy = %me"}]},
+                {"name": "t:person-creator", "rights": [{"sign": "+", "art": ["create", "read"], "types": ["base:Person"], "room": "root"}]},
+                {"name": "t:due-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Deadline"], "room": "root", "when": "due <= today()"}]},
                 {"name": "t:person-writer", "rights": [{"sign": "+", "art": ["write"], "types": ["base:Person"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["t:Team"], "room": "root"}]}
             ]
@@ -357,6 +388,62 @@ async fn versions_only_for_changed_parts() {
     };
     assert_eq!(n("t_base_person").await, 2, "person part versioned");
     assert_eq!(n("t_base_account").await, 1, "account part untouched");
+}
+
+/// Every order that raised `_version` is in the history, also a link; a change the reader may
+/// not see in detail is listed as `hidden`, without account.
+#[tokio::test]
+async fn versions_list_every_change_and_hide_unreadable_ones() {
+    let env = env().await;
+    let (id, vera) = env.person("vera", &[]).await;
+    let g = env.group("gv", None).await;
+    env.add_member(g, id).await;
+    let cur = env.admin.get_object(id, None).await.unwrap().version;
+    let all = env.admin.versions(id).await.unwrap();
+    let last = all.last().unwrap();
+    assert_eq!(last.version, cur, "the list ends at the object's _version");
+    assert!(last.kinds.iter().any(|k| k == "reference"), "the link is named: {:?}", last.kinds);
+    assert_eq!(last.account, Some(env.init.admin_account));
+    // vera reads herself but not the membership that points at her
+    let own = vera.versions(id).await.unwrap();
+    let last = own.last().unwrap();
+    assert_eq!(last.version, cur, "the reader's list ends at _version too");
+    assert_eq!(last.kinds, vec!["hidden".to_string()]);
+    assert_eq!(last.account, None, "no account for a hidden change");
+    assert_eq!(own.len(), all.len(), "the same versions, only less detail");
+    // vera reads her account, not her person data (that needs a right): who created the object
+    // is not hers to see
+    assert!(!own[0].kinds.iter().any(|k| k == "created"), "{:?}", own[0]);
+    assert_eq!(own[0].account, None, "{:?}", own[0]);
+    // pages: oldest first after a version, or newest first; `next` until the end
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let (p1, next) = env.store.versions_page(&ctx, id, None, 1, false).await.unwrap();
+    assert_eq!((p1.len(), p1[0]["version"].as_i64()), (1, Some(all[0].version)));
+    assert_eq!(next, Some(all[0].version));
+    let (rest, end) = env.store.versions_page(&ctx, id, next, 1000, false).await.unwrap();
+    assert_eq!((rest.len() + 1, end), (all.len(), None));
+    let (newest, _) = env.store.versions_page(&ctx, id, None, 1, true).await.unwrap();
+    assert_eq!(newest[0]["version"].as_i64(), Some(cur));
+}
+
+/// A caller who reads only a part of an object sees no account on its first version: who created
+/// it is a detail of the whole object, also when the creation shows through a readable part.
+#[tokio::test]
+async fn versions_hide_the_creator_from_a_partial_reader() {
+    let env = env().await;
+    // a leave request with a note: pia reads the note part, not the request
+    let mut o = Order::new();
+    o.create("r", None, json!({"t:LeaveRequest": {"days": 2}, "t:LeaveNote": {"mark": "x"}}));
+    let id = env.admin.order(&o).await.unwrap().created["r"];
+    let (pia, pc) = env.person("pia", &[]).await;
+    env.admin.assign("t:read-notes", pia).await.unwrap();
+    let all = env.admin.versions(id).await.unwrap();
+    assert_eq!(all[0].account, Some(env.init.admin_account));
+    let part = pc.versions(id).await.unwrap();
+    assert_eq!(part[0].version, all[0].version);
+    assert!(part[0].kinds.iter().any(|k| k == "attributes"), "the note part shows: {:?}", part[0]);
+    assert!(!part[0].kinds.iter().any(|k| k == "created"), "{:?}", part[0]);
+    assert_eq!(part[0].account, None, "no account for a partial reader");
 }
 
 #[tokio::test]
@@ -954,8 +1041,88 @@ async fn group_tabs_list_the_objects_below_the_group() {
     let days = reader.aspect_children("sample:mailbox", "").await.unwrap();
     let day = days.iter().find(|d| d.node == "g:2026-11-24").unwrap();
     assert_eq!(day.count, Some(mine["total"].as_i64().unwrap()));
+    // without a readable object the group does not exist for the caller, details and tabs alike
     let (_, nobody) = env.person("nobody", &[]).await;
-    assert_eq!(nobody.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[]).await.unwrap()["total"], 0);
+    assert_eq!(nobody.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[]).await.unwrap_err().error_id(), Some("aspect.no_group"));
+    assert_eq!(nobody.aspect_node("sample:mailbox", "g:2026-11-24").await.unwrap_err().status(), Some(404));
+    // an invented group key is not found either, for everyone
+    assert_eq!(env.admin.aspect_tab("sample:mailbox", "g:1999-01-01", "mails", &[]).await.unwrap_err().error_id(), Some("aspect.no_group"));
+    assert_eq!(env.admin.aspect_node("sample:mailbox", "g:1999-01-01").await.unwrap_err().status(), Some(404));
+}
+
+#[tokio::test]
+async fn group_tabs_keys_blocks_and_tenants() {
+    let env = env().await;
+    let mut o = Order::new();
+    // no recipients (the group without a value), a sender with / and %, and Bert
+    o.create("n1", None, json!({"sample:Mail": {"receivedAt": "2026-11-24T08:00:00+01:00", "sender": "nobody@example.org", "subject": "ohne"}}));
+    o.create("s1", None, json!({"sample:Mail": {"receivedAt": "2026-11-24T09:00:00+01:00", "sender": "a/b%2F@example.org", "subject": "slash", "recipients": ["x@example.org"]}}));
+    o.create("s2", None, json!({"sample:Mail": {"receivedAt": "2026-11-25T09:00:00+01:00", "sender": "a/b%2F@example.org", "subject": "slash2", "recipients": ["x@example.org"]}}));
+    for (i, n) in [9, 10, 2].iter().enumerate() {
+        let k = format!("b{i}");
+        o.create(&k, None, json!({"sample:Mail": {"receivedAt": "2026-11-24T12:00:00+01:00", "sender": "bert@example.org", "subject": format!("n{n}"), "recipients": ["x@example.org"]}}));
+        for j in 0..*n {
+            let f = format!("{k}f{j}");
+            o.create(&f, None, json!({"sample:MailAttachment": {"filename": format!("{j}.pdf")}}));
+            o.link("sample:MailAttachment.mail", f.as_str(), k.as_str());
+        }
+    }
+    env.admin.order(&o).await.unwrap();
+
+    // the group without a value: `g:` at the first level, `g:/<day>` below it
+    let tops = env.admin.aspect_children("t:by-recipient-day", "").await.unwrap();
+    let none = tops.iter().find(|n| n.node == "g:").expect("group without recipients");
+    assert_eq!(none.display_name, "—");
+    let t = env.admin.aspect_tab("t:by-recipient-day", "g:", "all", &[]).await.unwrap();
+    assert_eq!(t["total"], 1, "{t}");
+    assert_eq!(env.admin.aspect_tab("t:by-recipient-day", "g:/2026-11-24", "mails", &[]).await.unwrap()["total"], 1);
+    assert_eq!(env.admin.aspect_node("t:by-recipient-day", "g:/2026-11-24").await.unwrap()["tabs"][0]["key"], "mails");
+    let path: Value = env.admin.get_q_value("/aspects/t:by-recipient-day/path", &[("node", "g:/2026-11-24")]).await.unwrap();
+    assert_eq!(path[0]["displayName"], "—", "breadcrumbs show the label of the empty group: {path}");
+    // keys with / and %: escaped in the node id, two levels
+    let roots = env.admin.aspect_children("t:by-sender", "").await.unwrap();
+    let slash = roots.iter().find(|n| n.display_name == "a/b%2F@example.org").expect("escaped key");
+    assert_eq!(slash.node, "g:a%2Fb%252F@example.org");
+    assert_eq!(env.admin.aspect_tab("t:by-sender", &slash.node, "all", &[]).await.unwrap()["total"], 2);
+    assert_eq!(env.admin.aspect_tab("t:by-sender", &format!("{}/2026-11-25", slash.node), "mails", &[]).await.unwrap()["total"], 1);
+    assert_eq!(env.admin.aspect_tab("t:by-sender", "g:a/b%2F@example.org", "all", &[]).await.unwrap_err().status(), Some(404));
+
+    // a computed column sorts by value, not as text: 10 before 9 before 2 descending
+    let by_count = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "3"), ("desc", "true")]).await.unwrap();
+    let counts: Vec<i64> = by_count["rows"].as_array().unwrap().iter().filter_map(|r| r["cells"][3][0].as_i64()).collect();
+    assert_eq!(&counts[..3], &[10, 9, 2], "{by_count}");
+
+    // a block removes objects from the tab, the count and the group listing alike
+    let (p, reader) = env.person("reader", &[]).await;
+    env.admin.assign("t:read-mail", p).await.unwrap();
+    env.admin.assign("t:block-bert-mail", p).await.unwrap();
+    let day = reader.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[]).await.unwrap();
+    assert_eq!(day["total"], 2, "Bert's three mails are blocked: {day}");
+    let days = reader.aspect_children("sample:mailbox", "").await.unwrap();
+    assert_eq!(days.iter().find(|d| d.node == "g:2026-11-24").unwrap().count, Some(2));
+    assert_eq!(reader.aspect_tab("t:by-sender", "g:bert@example.org", "all", &[]).await.unwrap_err().error_id(), Some("aspect.no_group"));
+    let (csv, _, _) = reader.aspect_tab_export("sample:mailbox", "g:2026-11-24", "mails", "csv").await.unwrap();
+    assert_eq!(String::from_utf8(csv).unwrap().trim_start_matches('\u{feff}').lines().count(), 3);
+
+    // another tenant sees none of these groups
+    let other = env_with(env.store.clone()).await;
+    assert_eq!(other.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[]).await.unwrap_err().error_id(), Some("aspect.no_group"));
+    assert_eq!(other.admin.aspect_node("t:by-sender", "g:bert@example.org").await.unwrap_err().status(), Some(404));
+}
+
+#[tokio::test]
+async fn group_tab_sort_in_memory_has_a_limit() {
+    let env = env().await;
+    let mut o = Order::new();
+    for i in 0..=i3cm_store::aspect::MAX_GROUP_TAB_SORT {
+        o.create(&format!("m{i}"), None, json!({"sample:Mail": {"receivedAt": "2026-11-24T08:00:00+01:00", "sender": "bulk@example.org", "subject": format!("s{i}")}}));
+    }
+    env.admin.order(&o).await.unwrap();
+    // a plain attribute still sorts in SQL, a computed column refuses beyond the limit
+    assert_eq!(env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "1"), ("limit", "1")]).await.unwrap()["rows"][0]["cells"][1][0], "s0");
+    let e = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "3")]).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("aspect.sort_too_large"));
+    assert_eq!(e.status(), Some(400));
 }
 
 #[tokio::test]
@@ -3428,4 +3595,590 @@ async fn the_last_admin_needs_a_way_in_and_inactive_accounts_are_not_invited() {
     o.update(admin, json!({"base:PersonAccount": {"deactivated": true}}));
     env.admin.order(&o).await.unwrap();
     let _ = t;
+}
+
+/// `_room` as a path step (rights): members of a project read every object of the listed types
+/// lying in the project's room, and no longer after it was moved out.
+#[tokio::test]
+async fn room_step_gives_project_members_what_lies_in_the_project_room() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let (member, cm) = env.person(&format!("member{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign("t:project-member", member).await.unwrap();
+    let mut o = Order::new();
+    o.create("room", None, json!({"base:Room": {"name": "project-a"}}));
+    o.link("base:Room.parent", "room", root);
+    o.create("p", None, json!({"t:Project": {"name": "A"}}));
+    o.link("t:Project.room", "p", "room").link("t:Project.members", "p", member);
+    let r = env.admin.order(&o).await.unwrap();
+    let room = r.created["room"];
+    let mut o = Order::new();
+    o.create("page", Some(room), json!({"t:Page": {"n": 1}}));
+    o.create("elsewhere", None, json!({"t:Page": {"n": 2}}));
+    let r = env.admin.order(&o).await.unwrap();
+    let (page, elsewhere) = (r.created["page"], r.created["elsewhere"]);
+    assert!(cm.get_object(page, None).await.is_ok(), "an object in the project room");
+    assert_eq!(cm.get_object(elsewhere, None).await.unwrap_err().status(), Some(404), "an object elsewhere");
+    // moved out of the room: the right is gone at the next read
+    let mut o = Order::new();
+    o.move_to(page, root);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(cm.get_object(page, None).await.unwrap_err().status(), Some(404), "moved out");
+    // a path of four steps over the room is refused when the catalog loads
+    let m = test_model();
+    let e = i3cm_core::paths::rights_cond(&m, "t:Page", "_room.roomProject.projectMembers.leads = %me").unwrap_err();
+    assert_eq!(e.error_id, "path.too_long");
+    // and the room step counts as a step of its own
+    assert!(i3cm_core::paths::rights_cond(&m, "t:Page", "_room.roomProject.projectMembers = %me").is_ok());
+}
+
+/// A project with its own room and one member (who holds `profile`), for the room-step tests.
+async fn project_room(env: &Env, profile: &str) -> (Uuid, Uuid, Client) {
+    let root = env.rooms["root"];
+    let (member, cm) = env
+        .person(&format!("member{}", Uuid::new_v4().simple()), &[])
+        .await;
+    env.admin.assign(profile, member).await.unwrap();
+    let mut o = Order::new();
+    o.create(
+        "room",
+        None,
+        json!({"base:Room": {"name": format!("project-{}", Uuid::new_v4().simple())}}),
+    );
+    o.link("base:Room.parent", "room", root);
+    o.create("p", None, json!({"t:Project": {"name": "A"}}));
+    o.link("t:Project.room", "p", "room")
+        .link("t:Project.members", "p", member);
+    let r = env.admin.order(&o).await.unwrap();
+    (r.created["room"], member, cm)
+}
+
+/// `_room` in lists (paged), after deleting, with `*` (any type in the room), and as the end of a
+/// path (refused: a room is never `%me`).
+#[tokio::test]
+async fn room_step_in_lists_for_any_type_and_not_as_the_end() {
+    let env = env().await;
+    let (room, _member, cm) = project_room(&env, "t:project-member").await;
+    let mut o = Order::new();
+    for i in 0..3 {
+        o.create(&format!("in{i}"), Some(room), json!({"t:Page": {"n": i}}));
+    }
+    o.create("out", None, json!({"t:Page": {"n": 9}}));
+    let r = env.admin.order(&o).await.unwrap();
+    let ids = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let all = cm.get_q_value("/types/t:Page/objects", &[]).await.unwrap();
+    assert_eq!(ids(&all).len(), 3, "the three pages in the room: {all}");
+    assert!(!ids(&all).contains(&r.created["out"].to_string()));
+    // page by page: two pages of one, one of one, then nothing
+    let mut seen = vec![];
+    let mut after: Option<String> = None;
+    loop {
+        let mut q = vec![("limit", "1".to_string())];
+        if let Some(a) = &after {
+            q.push(("after", a.clone()));
+        }
+        let q: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let page = cm.get_q_value("/types/t:Page/objects", &q).await.unwrap();
+        let got = ids(&page);
+        if got.is_empty() {
+            break;
+        }
+        assert_eq!(got.len(), 1);
+        after = got.last().cloned();
+        seen.extend(got);
+        assert!(seen.len() <= 3, "paging stops");
+    }
+    seen.sort();
+    let mut want = ids(&all);
+    want.sort();
+    assert_eq!(seen, want, "paging lists every page once");
+    // deleted: gone for the member as for everyone
+    let mut o = Order::new();
+    o.delete(r.created["in0"]);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(
+        cm.get_object(r.created["in0"], None)
+            .await
+            .unwrap_err()
+            .status(),
+        Some(404)
+    );
+    assert_eq!(
+        ids(&cm.get_q_value("/types/t:Page/objects", &[]).await.unwrap()).len(),
+        2
+    );
+    // `*` with a room path: whatever lies in the room, here a leave request
+    let (room2, _m2, cm2) = project_room(&env, "t:room-any-reader").await;
+    let mut o = Order::new();
+    o.create(
+        "lr",
+        Some(room2),
+        json!({"t:LeaveRequest": {"days": 1, "status": "open"}}),
+    );
+    o.create(
+        "lr2",
+        None,
+        json!({"t:LeaveRequest": {"days": 2, "status": "open"}}),
+    );
+    let r2 = env.admin.order(&o).await.unwrap();
+    assert!(
+        cm2.get_object(r2.created["lr"], None).await.is_ok(),
+        "any type in the room"
+    );
+    assert_eq!(
+        cm2.get_object(r2.created["lr2"], None)
+            .await
+            .unwrap_err()
+            .status(),
+        Some(404),
+        "not outside it"
+    );
+    // the room is never %me, and `*` needs a room path
+    let m = test_model();
+    assert_eq!(
+        i3cm_core::paths::rights_cond(&m, "t:Page", "_room = %me")
+            .unwrap_err()
+            .error_id,
+        "path.bad_room_step"
+    );
+    assert_eq!(
+        i3cm_core::paths::rights_cond(&m, "t:Page", "scan._room = %me")
+            .unwrap_err()
+            .error_id,
+        "path.bad_room_step"
+    );
+    // `_room` in the middle of a path reaches the room of the object linked
+    assert!(i3cm_core::paths::rights_cond(&m, "t:Page", "scan._room.roomProject = %me").is_ok());
+}
+
+/// A conditional right on `*` (a `_room` path) reads the rooms, groups, memberships and accounts
+/// in the room but never changes, creates or deletes them: a member could otherwise relink a
+/// subroom and reach what the condition was not meant to give.
+#[tokio::test]
+async fn room_any_right_leaves_structural_types_alone() {
+    let env = env().await;
+    let (room, _member, cm) = project_room(&env, "t:room-any-writer").await;
+    let root = env.rooms["root"];
+    let mut o = Order::new();
+    o.create("sub", Some(room), json!({"base:Room": {"name": format!("sub-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "sub", root);
+    o.create("page", Some(room), json!({"t:Page": {"n": 1}}));
+    let r = env.admin.order(&o).await.unwrap();
+    // an ordinary object in the room: read and write
+    let mut o = Order::new();
+    o.update(r.created["page"], json!({"t:Page": {"n": 2}}));
+    cm.order(&o).await.expect("writes a page in the room");
+    // the subroom lying in the room: readable, but not changed, relinked or deleted
+    assert!(cm.get_object(r.created["sub"], None).await.is_ok(), "reads the subroom");
+    let mut o = Order::new();
+    o.update(r.created["sub"], json!({"base:Room": {"name": "taken"}}));
+    assert!(cm.order(&o).await.is_err(), "does not rename the subroom");
+    let mut o = Order::new();
+    o.link("base:Room.parent", r.created["sub"], room);
+    assert!(cm.order(&o).await.is_err(), "does not move the subroom under the project room");
+    let mut o = Order::new();
+    o.delete(r.created["sub"]);
+    assert!(cm.order(&o).await.is_err(), "does not delete the subroom");
+    // nor create a room in the project room
+    let mut o = Order::new();
+    o.create("r2", Some(room), json!({"base:Room": {"name": format!("r2-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "r2", room);
+    assert!(cm.order(&o).await.is_err(), "does not create a room");
+}
+
+/// A block whose condition starts with `_room`: a reader of all deadlines does not see those in
+/// rooms of projects they are a member of.
+#[tokio::test]
+async fn block_with_a_room_condition() {
+    let env = env().await;
+    let (room, member, cm) = project_room(&env, "t:room-deadline-block").await;
+    env.admin.assign("t:deadline-reader", member).await.unwrap();
+    let mut o = Order::new();
+    o.create(
+        "in",
+        Some(room),
+        json!({"t:Deadline": {"label": "in", "due": "2026-01-01"}}),
+    );
+    o.create(
+        "out",
+        None,
+        json!({"t:Deadline": {"label": "out", "due": "2026-01-01"}}),
+    );
+    let r = env.admin.order(&o).await.unwrap();
+    assert_eq!(
+        cm.get_object(r.created["in"], None)
+            .await
+            .unwrap_err()
+            .status(),
+        Some(404),
+        "blocked in the project room"
+    );
+    assert!(
+        cm.get_object(r.created["out"], None).await.is_ok(),
+        "readable elsewhere"
+    );
+    let v = cm
+        .get_q_value("/types/t:Deadline/objects", &[])
+        .await
+        .unwrap();
+    let ids: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&r.created["out"].to_string().as_str())
+            && !ids.contains(&r.created["in"].to_string().as_str()),
+        "{v}"
+    );
+}
+
+/// `may("create@…")` counts a create right whose condition starts with `_room`: it holds for the
+/// room asked about, not for another room.
+#[tokio::test]
+async fn may_create_counts_room_conditions() {
+    let env = env().await;
+    let (room, member, _cm) = project_room(&env, "t:room-page-creator").await;
+    let ctx = env.store.ctx(env.init.tenant, member).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    assert!(
+        env.store
+            .may_on(&**c, &ctx, room, i3cm_core::Art::Create, Some("t:Page"))
+            .await
+            .unwrap(),
+        "member's project room"
+    );
+    assert!(
+        !env.store
+            .may_on(
+                &**c,
+                &ctx,
+                env.rooms["root"],
+                i3cm_core::Art::Create,
+                Some("t:Page")
+            )
+            .await
+            .unwrap(),
+        "not the root room"
+    );
+    assert!(
+        env.store
+            .may_on(
+                &**c,
+                &ctx,
+                room,
+                i3cm_core::Art::Create,
+                Some("t:Page+t:Page")
+            )
+            .await
+            .is_ok()
+    );
+}
+
+/// A day (`today()`, a date, a day plus days) compared with a point in time is read in the
+/// tenant's zone, whatever zone the database session has.
+#[tokio::test]
+async fn days_against_points_in_time_use_the_tenant_zone_not_the_session_zone() {
+    let sep = if db_url().contains('?') { '&' } else { '?' };
+    let url = format!(
+        "{}{sep}options=-c%20TimeZone%3DPacific%2FPago_Pago",
+        db_url()
+    );
+    let env = env_with(
+        Store::connect(&url, test_model(), 4)
+            .await
+            .unwrap()
+            .with_files(&data_dir())
+            .unwrap(),
+    )
+    .await;
+    let set = reqwest::Client::new()
+        .put(format!("{}/v1/tenant/time-zone", env.admin.base_url()))
+        .bearer_auth(env.admin.token())
+        .json(&json!({"timeZone": "Europe/Berlin"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set.status().as_u16(), 200);
+    let mut o = Order::new();
+    // Berlin midnight of the 16th is 23:00 UTC on the 15th
+    o.create(
+        "after",
+        None,
+        json!({"t:Deadline": {"label": "after", "at": "2026-01-15T23:10:00Z"}}),
+    );
+    o.create(
+        "before",
+        None,
+        json!({"t:Deadline": {"label": "before", "at": "2026-01-15T22:50:00Z"}}),
+    );
+    let r = env.admin.order(&o).await.unwrap();
+    let at = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    env.store.set_test_clock(Some(at("2026-01-15T23:30:00Z")));
+    let q = |w: &'static str| {
+        let c = env.admin.clone();
+        async move {
+            let v = c
+                .get_q_value("/types/t:Deadline/objects", &[("where", w)])
+                .await
+                .unwrap();
+            let mut ids: Vec<String> = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x["id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            ids
+        }
+    };
+    assert_eq!(
+        q("at >= today()").await,
+        vec![r.created["after"].to_string()],
+        "from Berlin midnight of the 16th"
+    );
+    let mut both = vec![
+        r.created["after"].to_string(),
+        r.created["before"].to_string(),
+    ];
+    both.sort();
+    assert_eq!(
+        q("at >= today() - 1 days").await,
+        both,
+        "from Berlin midnight of the 15th"
+    );
+    assert_eq!(
+        q("_createdAt >= today() - 1 days").await,
+        both,
+        "creation time against a shifted day"
+    );
+    env.store.set_test_clock(None);
+    // a tenant created with its zone; /v1/me reports the setting and the zone in force
+    let init = env
+        .store
+        .init_tenant_zoned(
+            &format!("z-{}", Uuid::new_v4()),
+            "admin",
+            false,
+            Some("America/New_York"),
+        )
+        .await
+        .unwrap();
+    let me: Value = reqwest::Client::new()
+        .get(format!("{}/v1/me", env.admin.base_url()))
+        .bearer_auth(&init.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            me["_tenant"]["timeZone"].as_str(),
+            me["_tenant"]["effectiveTimeZone"].as_str()
+        ),
+        (Some("America/New_York"), Some("America/New_York")),
+        "{me}"
+    );
+    let me: Value = reqwest::Client::new()
+        .get(format!("{}/v1/me", env.admin.base_url()))
+        .bearer_auth(env.admin.token())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        me["_tenant"]["effectiveTimeZone"].as_str(),
+        Some("Europe/Berlin"),
+        "{me}"
+    );
+    // an unknown or PostgreSQL-only name is refused, at creation as when set
+    for bad in ["Europe/Berlinn", "posix/Europe/Berlin"] {
+        let e = env
+            .store
+            .init_tenant_zoned(&format!("z-{}", Uuid::new_v4()), "admin", false, Some(bad))
+            .await
+            .unwrap_err();
+        assert_eq!(e.error_id, "tenant.bad_time_zone", "{bad}");
+    }
+}
+
+/// `_createdBy` as the last step of a path: the leave requests whose applicant the caller created.
+#[tokio::test]
+async fn created_by_at_the_end_of_a_path() {
+    let m = test_model();
+    let e = i3cm_core::paths::rights_cond(&m, "t:LeaveRequest", "applicant._createdBy = %me");
+    assert!(e.is_ok(), "{e:?}");
+    let env = env().await;
+    let (u, cu) = env.person(&format!("creator{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign("t:person-creator", u).await.unwrap();
+    env.admin.assign("t:own-applicant", u).await.unwrap();
+    let mut o = Order::new();
+    o.create("mine", None, json!({"base:Person": {"firstName": "Kim", "lastName": "Own"}}));
+    let mine = cu.order(&o).await.unwrap().created["mine"];
+    let mut o = Order::new();
+    o.create("theirs", None, json!({"base:Person": {"firstName": "Kim", "lastName": "Other"}}));
+    o.create("a", None, json!({"t:LeaveRequest": {"days": 1, "status": "open"}}));
+    o.link("t:LeaveRequest.applicant", "a", mine);
+    o.create("b", None, json!({"t:LeaveRequest": {"days": 2, "status": "open"}}));
+    o.link("t:LeaveRequest.applicant", "b", "theirs");
+    let r = env.admin.order(&o).await.unwrap();
+    assert!(cu.get_object(r.created["a"], None).await.is_ok(), "applicant created by the caller");
+    assert_eq!(cu.get_object(r.created["b"], None).await.unwrap_err().status(), Some(404), "applicant created by someone else");
+}
+
+/// `today()` is the calendar day in the tenant's time zone (summer time included), at the
+/// store's clock, in queries and in rights conditions alike; only administrators set the zone.
+#[tokio::test]
+async fn today_follows_the_time_zone_of_the_tenant() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("d15", None, json!({"t:Deadline": {"label": "fifteenth", "due": "2026-01-15"}}));
+    o.create("d16", None, json!({"t:Deadline": {"label": "sixteenth", "due": "2026-01-16"}}));
+    o.create("s15", None, json!({"t:Deadline": {"label": "summer fifteenth", "due": "2026-07-15"}}));
+    o.create("s16", None, json!({"t:Deadline": {"label": "summer sixteenth", "due": "2026-07-16"}}));
+    let r = env.admin.order(&o).await.unwrap();
+    let id = |k: &str| r.created[k].to_string();
+    let today = |c: Client| async move {
+        let v = c.get_q_value("/types/t:Deadline/objects", &[("where", "due = today()")]).await.unwrap();
+        let mut ids: Vec<String> = v.as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect();
+        ids.sort();
+        ids
+    };
+    let put = |token: String, body: Value| {
+        let base = env.admin.base_url().to_string();
+        async move {
+            let r = reqwest::Client::new().put(format!("{base}/v1/tenant/time-zone")).bearer_auth(token).json(&body).send().await.unwrap();
+            let code = r.status().as_u16();
+            (code, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+    // 23:30 UTC on the 15th is 00:30 on the 16th in Berlin (winter)
+    env.store.set_test_clock(Some(at("2026-01-15T23:30:00Z")));
+    assert_eq!(today(env.admin.clone()).await, vec![id("d15")], "UTC: still the 15th");
+    let (code, v) = put(env.admin.token().to_string(), json!({"timeZone": "Europe/Berlin"})).await;
+    assert_eq!((code, v["timeZone"].as_str()), (200, Some("Europe/Berlin")), "{v}");
+    assert_eq!(today(env.admin.clone()).await, vec![id("d16")], "Berlin: the 16th");
+    // summer: 22:30 UTC is 00:30 the next day in Berlin
+    env.store.set_test_clock(Some(at("2026-07-15T22:30:00Z")));
+    assert_eq!(today(env.admin.clone()).await, vec![id("s16")], "Berlin in summer: the 16th");
+    // rights condition: a reader of deadlines due up to today sees the 16th at 00:30 local time
+    let (reader, cr) = env.person(&format!("due{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign("t:due-reader", reader).await.unwrap();
+    assert!(cr.get_object(r.created["s16"], None).await.is_ok(), "due today in Berlin");
+    env.store.set_test_clock(Some(at("2026-07-14T21:30:00Z")));
+    assert_eq!(cr.get_object(r.created["s16"], None).await.unwrap_err().status(), Some(404), "23:30 the day before");
+    // without a zone of its own the server's setting counts: a fixed offset has no summer time
+    let (code, _) = put(env.admin.token().to_string(), json!({"timeZone": null})).await;
+    assert_eq!(code, 200);
+    env.store
+        .set_test_default_zone(i3cm_store::Zone::Offset(3600));
+    env.store.set_test_clock(Some(at("2026-07-15T22:30:00Z")));
+    let fixed = today(env.admin.clone()).await;
+    env.store.set_test_default_zone(i3cm_store::Zone::Offset(0));
+    assert_eq!(
+        fixed,
+        vec![id("s15")],
+        "+01:00 without summer time: still the 15th"
+    );
+    // only administrators set it; unknown names are refused
+    let (_, cu) = env.person(&format!("plain{}", Uuid::new_v4().simple()), &[]).await;
+    let (code, v) = put(cu.token().to_string(), json!({"timeZone": "Europe/Berlin"})).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    let (code, v) = put(env.admin.token().to_string(), json!({"timeZone": "Mars/Olympus"})).await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("tenant.bad_time_zone")), "{v}");
+    env.store.set_test_clock(None);
+}
+
+/// Orders name what they wrote (`_written`); `objects/batch` brings references on request; a
+/// period on an attribute combines with `where`; an end pages with `I3cm-Next`.
+#[tokio::test]
+async fn written_batch_references_combined_filters_and_end_paging() {
+    let env = env().await;
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let root = env.rooms["root"];
+    let tok = env.init.token.clone();
+    let post = |path: &str, body: Value| http.post(format!("{base}{path}")).bearer_auth(&tok).json(&body).send();
+    let mut ops = vec![json!({"op": "create", "ref": "s", "room": root, "types": {"t:Scan": {"label": "scan"}}})];
+    for n in 1..=3 {
+        ops.push(json!({"op": "create", "ref": format!("p{n}"), "room": root, "types": {"t:Page": {"n": n}}}));
+        ops.push(json!({"op": "link", "reference": "t:Page.scan", "from": format!("p{n}"), "to": "s"}));
+    }
+    let r = post("/v1/orders", json!({"ops": ops})).await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    let w = &v["_written"];
+    assert_eq!(w["created"].as_array().map(Vec::len), Some(4), "{v}");
+    assert_eq!(w["linked"].as_array().map(Vec::len), Some(3), "{v}");
+    assert!(w["txn"].as_i64().is_some_and(|t| t > 0), "{v}");
+    let scan = v["created"]["s"].as_str().unwrap().to_string();
+    let p1 = v["created"]["p1"].as_str().unwrap().to_string();
+    // a dry run names what it would write
+    let r = post("/v1/orders?dryRun=true", json!({"ops": [{"op": "update", "id": p1, "types": {"t:Page": {"n": 7}}}]})).await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["_written"]["updated"], json!([p1]), "{v}");
+    // batch with references
+    let r = post("/v1/objects/batch", json!({"ids": [p1, scan], "references": true})).await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["objects"][0]["references"]["scan"], json!([scan]), "{v}");
+    assert_eq!(v["objects"][1]["references"]["pages"].as_array().map(Vec::len), Some(3), "{v}");
+    let r = post("/v1/objects/batch", json!({"ids": [p1]})).await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert!(v["objects"][0].get("references").is_none(), "only on request: {v}");
+    // a period on an attribute together with a filter
+    let r = http.get(format!("{base}/v1/types/t:Page/objects?attr=n&from=2&to=3&where=n%20%3E%3D%201")).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(2), "n in 2..=3 and n >= 1: {v}");
+    // the literal follows the value type: no NaN, inf or exponent read as a name or a number
+    for bad in ["NaN", "inf", "1e3", "2.5", "n"] {
+        let r = http.get(format!("{base}/v1/types/t:Page/objects?attr=n&eq={bad}&where=n%20%3E%3D%201")).bearer_auth(&tok).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 400, "{bad} is no integer");
+    }
+    // an end is cut only when readable ends are cut: 101 pages the reader cannot read are not
+    let mut ops = vec![json!({"op": "create", "ref": "big", "room": root, "types": {"t:Scan": {"label": "big"}}})];
+    for n in 0..101 {
+        ops.push(json!({"op": "create", "ref": format!("q{n}"), "room": root, "types": {"t:Page": {"n": n}}}));
+        ops.push(json!({"op": "link", "reference": "t:Page.scan", "from": format!("q{n}"), "to": "big"}));
+    }
+    let v: Value = post("/v1/orders", json!({"ops": ops})).await.unwrap().json().await.unwrap();
+    let big = v["created"]["big"].as_str().unwrap().to_string();
+    let v: Value = post("/v1/objects/batch", json!({"ids": [big], "references": true})).await.unwrap().json().await.unwrap();
+    assert_eq!(v["objects"][0]["referencesTruncated"], json!(["pages"]), "the admin reads all 101: {v}");
+    let (rid, reader) = env.person("scanreader", &[]).await;
+    env.admin.assign("t:scan-editor", rid).await.unwrap();
+    let r = http.post(format!("{base}/v1/objects/batch")).bearer_auth(reader.token()).json(&json!({"ids": [big], "references": true})).send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert!(v["objects"][0].get("referencesTruncated").is_none(), "nothing readable was cut: {v}");
+    // with references a batch takes at most 50 ids
+    let many: Vec<String> = (0..51).map(|_| p1.clone()).collect();
+    let r = post("/v1/objects/batch", json!({"ids": many, "references": true})).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let r = http.get(format!("{base}/v1/types/t:Page/objects?offset=1&where=n%20%3E%3D%201")).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400, "offset still does not combine with where");
+    // an end in pages: the next offset in I3cm-Next, none at the real end
+    let r = http.get(format!("{base}/v1/objects/{scan}/ends/pages?limit=2")).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(r.headers().get("i3cm-next").and_then(|h| h.to_str().ok()), Some("2"));
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(2), "{v}");
+    let r = http.get(format!("{base}/v1/objects/{scan}/ends/pages?limit=2&offset=2")).bearer_auth(&tok).send().await.unwrap();
+    assert!(r.headers().get("i3cm-next").is_none(), "the real end");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
 }

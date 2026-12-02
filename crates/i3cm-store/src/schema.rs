@@ -24,6 +24,7 @@ pub fn col(name: &str) -> String {
 pub const SYSTEM: &str = r#"
 CREATE TABLE IF NOT EXISTS tenant (id uuid PRIMARY KEY, name text UNIQUE NOT NULL, root_room uuid, created_at timestamptz NOT NULL DEFAULT now());
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tenant' AND column_name = 'development') THEN ALTER TABLE tenant ADD COLUMN development boolean NOT NULL DEFAULT false; END IF; END $$;
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS time_zone text;
 CREATE SEQUENCE IF NOT EXISTS txn_seq;
 CREATE TABLE IF NOT EXISTS txn (tenant_id uuid NOT NULL, id bigint NOT NULL, at timestamptz NOT NULL DEFAULT now(), account uuid, PRIMARY KEY (tenant_id, id));
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'txn' AND column_name = 'seq') THEN ALTER TABLE txn ADD COLUMN seq bigint; END IF; END $$;
@@ -31,6 +32,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS txn_seq_per_tenant ON txn (tenant_id, seq) WHE
 CREATE TABLE IF NOT EXISTS tenant_clock (tenant_id uuid PRIMARY KEY, seq bigint NOT NULL);
 CREATE TABLE IF NOT EXISTS object (tenant_id uuid NOT NULL, id uuid NOT NULL, created_by uuid, created_at timestamptz NOT NULL DEFAULT now(), created_txn bigint NOT NULL, PRIMARY KEY (tenant_id, id));
 ALTER TABLE object ADD COLUMN IF NOT EXISTS last_txn bigint;
+CREATE TABLE IF NOT EXISTS object_change (tenant_id uuid NOT NULL, object_id uuid NOT NULL, txn bigint NOT NULL, PRIMARY KEY (tenant_id, object_id, txn));
 CREATE TABLE IF NOT EXISTS lease (tenant_id uuid NOT NULL, id text NOT NULL, object_id uuid NOT NULL, mode text NOT NULL, holder uuid NOT NULL, expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, id, object_id));
 CREATE INDEX IF NOT EXISTS lease_object ON lease (tenant_id, object_id);
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS scope text NOT NULL DEFAULT 'all';
@@ -93,6 +95,26 @@ END $$;
 CREATE TABLE IF NOT EXISTS txn_audit (tenant_id uuid NOT NULL, txn bigint NOT NULL, seq int NOT NULL, depth int NOT NULL, module text, function text, identity uuid NOT NULL, action text NOT NULL, target text, PRIMARY KEY (tenant_id, txn, seq));
 CREATE TABLE IF NOT EXISTS module_install (name text PRIMARY KEY, version text NOT NULL, sha256 text NOT NULL, installed_at timestamptz NOT NULL DEFAULT now(), catalog jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS module_active (tenant_id uuid NOT NULL, name text NOT NULL, activated_at timestamptz NOT NULL DEFAULT now(), txn bigint, PRIMARY KEY (tenant_id, name));
+-- the module version a tenant last ran its lifecycle hooks for (`on: activate`, `on: upgrade`)
+CREATE TABLE IF NOT EXISTS module_version (tenant_id uuid NOT NULL, name text NOT NULL, version text, PRIMARY KEY (tenant_id, name));
+-- the tenants whose module sync ran for a catalog (fingerprint); `state`: complete, held_modules
+-- (open, failed modules held), stale (another catalog synced the tenant since); `complete` is
+-- kept for older servers
+CREATE TABLE IF NOT EXISTS tenant_sync (tenant_id uuid NOT NULL, catalog text NOT NULL, complete boolean NOT NULL, synced_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog));
+ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS state text;
+ALTER TABLE tenant_sync ALTER COLUMN state SET DEFAULT 'complete';
+UPDATE tenant_sync SET state = CASE WHEN complete THEN 'complete' ELSE 'stale' END WHERE state IS NULL;
+ALTER TABLE tenant_sync ALTER COLUMN state SET NOT NULL;
+-- `epoch` (0.11.1 previews) is not used any more
+ALTER TABLE tenant_sync DROP COLUMN IF EXISTS epoch;
+-- the generation of the latest serving instance that recorded the catalog (NULL: a tool or the
+-- command line, counts as oldest)
+ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS generation bigint;
+-- serving instances: a generation from the sequence (strictly increasing, no clock), the catalog
+-- they run, a heartbeat
+CREATE SEQUENCE IF NOT EXISTS server_generation;
+CREATE TABLE IF NOT EXISTS server_instance (generation bigint PRIMARY KEY, catalog text NOT NULL, host text, started_at timestamptz NOT NULL DEFAULT now(), last_seen timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS module_held (tenant_id uuid NOT NULL, catalog text NOT NULL, module text NOT NULL, error_id text NOT NULL, held_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog, module));
 CREATE TABLE IF NOT EXISTS module_carrier (tenant_id uuid NOT NULL, module text NOT NULL, name text NOT NULL, account uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 CREATE TABLE IF NOT EXISTS schedule_run (tenant_id uuid NOT NULL, module text NOT NULL, op text NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, PRIMARY KEY (tenant_id, module, op, due));
 CREATE INDEX IF NOT EXISTS schedule_run_open ON schedule_run (due) WHERE done_at IS NULL;

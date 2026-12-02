@@ -142,14 +142,132 @@ impl I18n {
     }
 }
 
-/// Clock time `HH:MM` of an ISO date-time in the server's time zone: `I3CM_TIMEZONE` as a
-/// fixed offset such as `+01:00` (default UTC). Anything else is returned unchanged.
+/// A time zone setting: an IANA name with summer time (`Europe/Berlin`), or a fixed offset from
+/// UTC in seconds (`+01:00`, no summer time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Zone {
+    Named(String),
+    Offset(i32),
+}
+
+impl Zone {
+    /// A setting as written: `+01:00` / `-05:30` (fixed offset) or a canonical IANA name (`UTC`,
+    /// `Europe/Berlin`); anything else (`+1`, `Europe/Berlinn`, `posix/Europe/Berlin`) is `None`.
+    pub fn parse(s: &str) -> Option<Zone> {
+        let s = s.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let signed = s
+            .strip_prefix('+')
+            .map(|r| (1, r))
+            .or_else(|| s.strip_prefix('-').map(|r| (-1, r)));
+        if let Some((sign, r)) = signed {
+            let (h, m) = r.split_once(':')?;
+            if h.len() != 2 || m.len() != 2 {
+                return None;
+            }
+            let (h, m): (i32, i32) = (h.parse().ok()?, m.parse().ok()?);
+            if !(0..=14).contains(&h) || !(0..60).contains(&m) {
+                return None;
+            }
+            return Some(Zone::Offset(sign * (h * 3600 + m * 60)));
+        }
+        iana_zone(s).map(|z| Zone::Named(z.name().to_string()))
+    }
+
+    /// The zone of `I3CM_TIMEZONE`, UTC when unset; an invalid value is an error (the server
+    /// refuses to start rather than fall back silently).
+    pub fn from_env() -> std::result::Result<Zone, String> {
+        match std::env::var("I3CM_TIMEZONE") {
+            Err(_) => Ok(Zone::Offset(0)),
+            Ok(v) if v.trim().is_empty() => Ok(Zone::Offset(0)),
+            Ok(v) => Zone::parse(&v).ok_or_else(|| format!("I3CM_TIMEZONE={v:?} is neither a fixed offset like +01:00 nor an IANA time zone name like Europe/Berlin")),
+        }
+    }
+
+    /// The name as stored and reported (`+01:00` for an offset).
+    pub fn label(&self) -> String {
+        match self {
+            Zone::Named(n) => n.clone(),
+            Zone::Offset(s) => {
+                let (sign, a) = if *s < 0 { ('-', -s) } else { ('+', *s) };
+                format!("{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60)
+            }
+        }
+    }
+}
+
+/// A canonical IANA time zone name (the tz database's own names and its links such as
+/// `US/Eastern`); aliases that only PostgreSQL knows (`posix/…`, `right/…`, abbreviations) are not.
+pub fn iana_zone(s: &str) -> Option<chrono_tz::Tz> {
+    if s.starts_with("posix/") || s.starts_with("right/") {
+        return None;
+    }
+    s.parse::<chrono_tz::Tz>().ok()
+}
+
+/// Clock time `HH:MM` of an ISO date-time in the server's time zone (`I3CM_TIMEZONE`: an IANA
+/// name with summer time, or a fixed offset such as `+01:00`; default UTC). Anything else is
+/// returned unchanged.
 pub fn time_of(s: &str) -> String {
-    let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) else { return s.to_string() };
-    let off = std::env::var("I3CM_TIMEZONE")
-        .ok()
-        .and_then(|z| chrono::DateTime::parse_from_rfc3339(&format!("2000-01-01T00:00:00{z}")).ok())
-        .map(|d| *d.offset())
-        .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
-    t.with_timezone(&off).format("%H:%M").to_string()
+    time_in(s, &Zone::from_env().unwrap_or(Zone::Offset(0)))
+}
+
+/// Clock time `HH:MM` of an ISO date-time in zone `z` (summer time included for names).
+pub fn time_in(s: &str, z: &Zone) -> String {
+    let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) else {
+        return s.to_string();
+    };
+    match z.clone() {
+        Zone::Named(n) => match iana_zone(&n) {
+            Some(tz) => t.with_timezone(&tz).format("%H:%M").to_string(),
+            None => t.with_timezone(&chrono::Utc).format("%H:%M").to_string(),
+        },
+        Zone::Offset(secs) => {
+            let off = chrono::FixedOffset::east_opt(secs)
+                .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+            t.with_timezone(&off).format("%H:%M").to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod zone_tests {
+    use super::*;
+
+    #[test]
+    fn zone_settings_are_checked() {
+        assert_eq!(Zone::parse("+01:00"), Some(Zone::Offset(3600)));
+        assert_eq!(Zone::parse("-05:30"), Some(Zone::Offset(-19800)));
+        assert_eq!(
+            Zone::parse("Europe/Berlin"),
+            Some(Zone::Named("Europe/Berlin".into()))
+        );
+        assert_eq!(Zone::parse("UTC"), Some(Zone::Named("UTC".into())));
+        for bad in [
+            "+1",
+            "+1:00",
+            "+15:00",
+            "Europe/Berlinn",
+            "posix/Europe/Berlin",
+            "right/UTC",
+            "Mars/Olympus",
+            "",
+        ] {
+            assert_eq!(Zone::parse(bad), None, "{bad}");
+        }
+        assert_eq!(Zone::Offset(-19800).label(), "-05:30");
+    }
+
+    #[test]
+    fn clock_time_follows_summer_time_for_names() {
+        let berlin = Zone::Named("Europe/Berlin".into());
+        assert_eq!(time_in("2026-01-15T23:30:00Z", &berlin), "00:30");
+        assert_eq!(time_in("2026-07-15T22:30:00Z", &berlin), "00:30");
+        assert_eq!(
+            time_in("2026-07-15T22:30:00Z", &Zone::Offset(3600)),
+            "23:30"
+        );
+    }
 }

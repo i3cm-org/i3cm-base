@@ -251,6 +251,11 @@ impl Store {
             });
         };
         let (invitation, tenant, account): (Uuid, Uuid, Uuid) = (row.get(0), row.get(1), row.get(2));
+        // a tenant still syncing creates no device yet (the invitation stays unused)
+        if !self.tenant_open_on(&*tx, tenant).await? {
+            drop(tx);
+            return Err(crate::sync_gate::syncing(tenant));
+        }
         let cap: Option<DateTime<Utc>> = row.get(3);
         // one redemption per account at a time: the device limit holds under concurrent attempts
         tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &account]).await.map_err(db)?;

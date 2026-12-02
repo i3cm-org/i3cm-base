@@ -38,7 +38,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
 | objects per lock request (`MAX_LOCK_OBJECTS`) | 100 (parts not counted) | | `lock.objects` |
 | rows of a group tab in one export (`MAX_GROUP_TAB_ROWS`) | 20,000 | an export reads every row | `aspect.tab_too_large` |
-| rows of a group tab sorted by a column that is not an attribute of the entry type (`MAX_GROUP_TAB_SORT`) | 5,000 | such a column is computed for every row | `aspect.bad_sort` |
+| rows of a group tab sorted by a column that is not an attribute of the entry type (`MAX_GROUP_TAB_SORT`) | 5,000 | the sort column is computed for every row | `aspect.sort_too_large` |
 | configured filters counted per drone in the control panel (`MAX_QUEUE_FILTERS`) | 10 | bounds the cost of the control panel | further filters are not counted |
 | inputs of a worker preview (`MAX_INPUTS`) | 16 | protects the kernel | `worker.too_large` |
 | bytes of all inputs of a worker preview (`MAX_INPUT_BYTES`) | 64 MiB | protects the kernel | `worker.too_large` |
@@ -64,6 +64,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | content module code reads or hands over (`content`, `text`, `upload`, `put-upload`) (`MAX_MODULE_CONTENT`) | 16 MiB | memory of an order in module code; larger files go through uploads of a client | `module.content_too_large` |
 | uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (not counted against `MAX_OPEN_UPLOADS`) | | `module.too_many_uploads` |
 | objects per batch read (`MAX_BATCH_READ`) | 200 | size of the answer | `objects.too_many` |
+| objects per batch read with `references` (`MAX_BATCH_READ_REFS`) | 50 | references are read per end of each object | `objects.too_many` |
+| versions per page of the version list (`MAX_VERSIONS_PAGE`) | 1000 | details are judged per version of the page | next page with `?after=` (`I3cm-Next`) |
 | hooks in phase `commit` | like other hooks: depth 16, within the time of the order | stops loops | `module.depth`, `module.timeout` |
 | errors kept per drone account (`DRONE_ERRORS_KEPT`) | the last 20, at most 7 days | control panel | — |
 | wait for a database connection (`POOL_WAIT_SECS`) | 30 s | a request fails instead of waiting forever | 500 `pool` error |
@@ -190,8 +192,16 @@ The content comes from a
 completed upload (`upload`, see [Uploads](#uploads)); `base64` instead of `upload` is still accepted
 for small contents (see [Limits](#limits)) and answered with the warning `content.inline_deprecated`.
 
-Response: `{"txn": 123, "dry_run": false, "created": {"e": "<id>", ...}, "links": [...], "warnings": [...]}`
-(`warnings` only when there are any).
+Response: `{"txn": 123, "dry_run": false, "created": {"e": "<id>", ...}, "links": [...], "warnings": [...], "_written": {...}}`
+(`warnings` only when there are any). `_written` names what the order wrote, in a dry run what it
+would write: `created`, `updated`, `deleted` (object ids), `linked`, `unlinked` (link ids), `txn`,
+and `hidden`, the number of written objects and links the caller cannot read (they are left out of
+the lists; a link counts as readable when one of its ends is; an object created and deleted in the
+same order is in none). The lists stop at 1000 objects and 1000 links; links beyond are
+neither listed nor counted (`"truncated": true`). Answers of module operations (`POST /v1/modules/{m}/ops/{op}`) carry
+`_written` at the top of an object answer, with the same filter for the caller (also what the
+module wrote as its carrier); it is not part of an idempotent answer recorded for a repeat, and
+operations run by a schedule or from other module code get none.
 Integrity violations (preconditions, cardinalities, references needing a detached type) come
 back as `integrity.violated` with a list of violations.
 
@@ -427,22 +437,23 @@ fresh key with every order.
 | `POST`/`DELETE /v1/objects/{id}/types/{type}` | attach / detach a type |
 | `POST /v1/objects/{id}/move` | move to a room |
 | `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for history |
-| `POST /v1/objects/batch` | `{"ids": [...]}` (at most 200, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing` |
-| `GET /v1/objects/{id}/versions` | versions with time and account |
-| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`) |
-| `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256 |
+| `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
+| `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created` and `state` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
+| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are) |
+| `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename` |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use uploads |
 | `POST /v1/uploads`, `PUT /v1/uploads/{id}/parts/{n}`, `POST /v1/uploads/{id}/complete`, `GET /v1/uploads/{id}` | uploads (see [Uploads](#uploads)) |
-| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text) |
+| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
-| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development}` |
+| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
+| `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by name and `root` |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree |
 | `GET /v1/types` | types of the active modules: `[{"type", "abstract", "extends", "required": [...], "attributes": {"name": "kind"}}]` |
 | `GET /v1/types/{type}` | one type in full and the references that end at it (`type.unknown` for a type of no active module) |
 | `GET /v1/locks` | the caller's locks (see [Locks](#locks)) |
-| `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), not combinable with `attr`/`desc`/`offset` (`list.where_combined`) |
+| `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), combinable with `attr` together with `eq` or `from`/`to` (the intersection of both, one query; the values follow the attribute's type: an integer or decimal only as digits, a boolean as `true` or `false`, else `value.invalid`), not with `attr` alone, `desc` or `offset` (`list.where_combined`); an invalid `where` gives the error of the filter language |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
 | `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles |
 | `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>"}` |
@@ -461,7 +472,7 @@ fresh key with every order.
 | `PUT /v1/aspects/{aspect}/file?node=&name=` | write a file of a node: the content or text behind it (one order) |
 | `PUT /v1/aspects/{aspect}/index?node=` | write the index of an object: changed values in the front matter become an update (one order) |
 | `POST /v1/aspects/{aspect}/drop?node=&name=` | a new file in a folder whose sub node declares `dropType`: creates an object with the bytes as content, linked over the folder's reference end |
-| `GET /v1/aspects/{aspect}/tab?node=&tab=&offset=&limit=&sort=&desc=&format=` | one tab of an object node or a group node: `{key, label, columns, total, rows: [{node, displayName, type, cells}]}`, paged (default 100, at most 1000), sorted by the server by column index `sort` (as text, `desc=true` descending; in a group tab a plain attribute of the entry type sorts by its value); `format=csv` or `format=xlsx` returns **all** rows as a download (CSV: UTF-8 with BOM, RFC 4180; a tab without columns exports the display names; a group tab exports at most 20,000 rows, `aspect.tab_too_large` beyond). The node details of a group list its tabs with empty `rows`; read them here |
+| `GET /v1/aspects/{aspect}/tab?node=&tab=&offset=&limit=&sort=&desc=&format=` | one tab of an object node or a group node: `{key, label, columns, total, rows: [{node, displayName, type, cells}]}`, paged (default 100, at most 1000), sorted by the server by column index `sort` (`desc=true` descending; numbers, integer and decimal attributes and amounts by value, other values (also number-like text) as lower-case text, empty cells last in both directions; in a group tab a plain attribute of the entry type sorts in the database); `format=csv` or `format=xlsx` returns **all** rows as a download (CSV: UTF-8 with BOM, RFC 4180; a tab without columns exports the display names; a group tab exports at most 20,000 rows, `aspect.tab_too_large` beyond). The node details of a group list its tabs with empty `rows`; read them here. A group without an object the caller can read is `404 aspect.no_group`, for the details and for its tabs, the same as a group that does not exist. Pages of a tab may hold fewer rows than `limit` while `total` is higher (an object that can no longer be shown is left out), so page by `offset` until `offset ≥ total`. A group export reads every row one by one and keeps them in memory; it may take a while for large groups |
 | `GET /v1/aspects/{aspect}/index?node=&name=` | the index of a node (Markdown, see below) |
 | `GET /v1/aspects/{aspect}/entry?node=&name=` | the node itself with the metadata of a listing |
 | `POST /v1/aspects/{aspect}/files` | several files at once: `{"items": [{"node", "name"}, {"node", "index": true, "name"}]}`, answers `[{"data": "<base64>"}, …]` |
@@ -509,6 +520,13 @@ Built-in views need no definition and are listed before the module aspects:
 One filter language serves the condition `when` of a right, the `where` of an aspect, named filters
 and queries. It translates into SQL; what does not translate is refused when the catalog is loaded.
 
+* `today()` is the calendar day in the tenant's time zone (`timeZone`, see `PUT /v1/tenant/time-zone`;
+  else `I3CM_TIMEZONE`; else UTC), in every query, view, named filter and rights condition alike:
+  a right with `due <= today()` changes at midnight local time. `now()` is a point in time and does
+  not depend on a zone. Arithmetic goes on the right side (`due < today() - 14 days`);
+  A day (`today()`, a date attribute, a day plus a quantity) compared with a point in time
+  (`now()`, `_createdAt`, a date-time attribute) is read as midnight (or that time) in the same zone,
+  never in the zone of the database session: `_createdAt >= today()` holds from local midnight on.
 * comparisons of attributes with literals, `now()`, `today()` and date arithmetic (`today() + 7 days`,
   `due + 7 days < now()`, one quantity on a date, a date-time, `now()` or `today()`), `=`, `!=`, `<`,
   `<=`, `>`, `>=`; `x in ('a', 'b')` (one term); both sides must be of the same kind (numbers with
@@ -517,8 +535,34 @@ and queries. It translates into SQL; what does not translate is refused when the
   as midnight UTC, a date-time literal needs RFC 3339 (`2026-11-28T10:00:00+01:00`);
 * `exists()`, `empty()` on attributes and reference ends; `and`, `or`, `not()` (also `not(x)`); the
   logic is two-valued: a comparison with an absent value is false, so its `not()` is true;
+* list attributes: `list = v` is true when the list contains `v`, `list != v` when it does not
+  (also when the list is absent), `list in ('a', 'b')` when it contains one of the values;
+  `list.count()` compares the number of values like a whole number (an absent list counts 0);
+  `list.empty()` is true for an absent or empty list, `exists()` for one with a value; other
+  comparisons of a list (`<`, `>`, a list with another attribute) are refused (`path.bad_filter`).
+  This holds in rights conditions as well;
 * paths over reference ends with at most 3 steps, to `%me` (`applicant.team.leader = %me`) or to an
   attribute of the object reached (`applicant.team.name = 'a'`, true when some object reached matches);
+  `_room` is a step to the room the object lies in directly (a `base:Room`), from there on over
+  ordinary references: `_room.roomProject.projectMembers = %me` gives a right on every object in a
+  project's room, and none after it was moved out (checked at reading). A right on `*` may carry such
+  a condition (a path that starts with `_room`): it then holds for every type in the room, except
+  that it only reads the structural types `base:Room`, `base:Group`, `base:GroupMembership`,
+  `base:Carrier` and the account types (`base:Account`, `base:PersonAccount`, `base:AgentAccount`,
+  `base:DroneAccount`, `base:DroneConfig`): writing, creating or deleting those needs a right that
+  names them (otherwise a room member could move a subroom, and the rights that hang on it, by
+  relinking `parent`). Known limit: this does not cover the reference the path runs over when its
+  holder is not a structural type. Whoever may write the object at the start of the path and read
+  the room may change that reference (where the reference allows it) and with it the room the
+  condition reaches. Other conditions need named types. The same limit holds for plus rights only: a block or minus right on
+  `*` with a condition stops the structural types as well. It counts as one of the 3 steps; there is no search up the room tree
+  (`_room.parent…` names the parent, so a member list two room levels up takes 4 steps and is
+  refused: keep a reference from the inner room to its project instead). A room is never `%me`
+  (`_room = %me` is `path.bad_room_step`). `_room` in the middle of a path is the room of the object
+  reached. Moving an object out of a room needs `remove` without a condition there; rights that hold
+  only through `_room` do not let anyone take things out;
+* `<path>._createdBy = %me`: the object reached was created by the caller
+  (`applicant._createdBy = %me`);
 * texts and content: `_texts.<text type>.exists()` / `.empty()`, `_content.exists()`,
   `_content.mediaType in (…)`, `_content.size > n`, `_content.sha256 = '…'`; media types are stored
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so
@@ -703,10 +747,12 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts) |
-| `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages); 404 `ui.not_found` otherwise |
-| `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root) |
-| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params |
+| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`; `hint` for tenant administrators only) |
+| `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
+| `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of its installed package (from the installation record); a module without one carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
+| `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
+| `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
+| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
 
 With module code loaded (`--modules-dir`), every write runs the hooks of the modules around each
@@ -757,3 +803,18 @@ Separate from tenant tokens and off by default: with `I3CM_OPERATOR_TOKEN` (at l
 characters) and a modules directory, the server also offers `GET /v1/operator/registry` and
 `POST /v1/operator/modules/install` (`{"name", "version"?}`), authenticated with that secret.
 See [modules.md](modules.md) and the operator documentation.
+
+### A tenant still syncing
+
+After a server start with new module versions, a tenant whose module sync has not run yet
+answers every request with `503 tenant.syncing` and the header `Retry-After` (seconds; the
+error's `params.retryAfter` says the same). Repeat the request after that time; the browser UI,
+`i3cm-client` and the command line (with its file system) do so on their own for up to a minute
+per call. Answered meanwhile: `GET /v1/catalog`, `/v1/types`, `/v1/types/{t}`, `/v1/modules`
+(read-only self-description), `GET /v1/me` with only `id` and `_tenant` (`"syncing": true`), and
+`POST /v1/session/signout`. Every other request waits, `POST /v1/invitations/redeem` included (the
+invitation stays unused). The first such request brings the tenant forward, so the wait is short;
+the error comes before anything of the tenant is read or written. A container that already
+serves a tenant keeps serving it while a newer container syncs it (a rolling deploy); one that
+starts after the tenant was synced for another catalog answers 503 again until it brought the
+tenant back to its own.

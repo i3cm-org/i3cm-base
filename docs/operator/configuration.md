@@ -10,6 +10,12 @@ Changeable by the operator:
 |---|---|---|
 | unassigned upload expires (`UPLOAD_TTL`) | 24 hours | `I3CM_UPLOAD_TTL` (seconds) |
 | tenant and user generators per tenant (`DEFAULT_TENANT_LIMIT`) | 500 | `I3CM_GENERATORS_PER_TENANT` |
+| a container trusts a tenant it saw open (`OPEN_TTL`) | 5 seconds | — (a row changed by another container is seen within this time) |
+| module syncs at a time per container | (`--pool` − 3) / 3, at least 1; a larger setting is lowered to it | `I3CM_MODULE_SYNC_SLOTS` |
+| a module sync waits for the tenant's sync lock | 30 seconds | `I3CM_MODULE_SYNC_LOCK_TIMEOUT` (seconds; then `module_sync.lock_timeout`: the sync is tried again, not counted as a failure) |
+| heartbeat of a serving instance | 10 seconds | `I3CM_INSTANCE_HEARTBEAT` (seconds) |
+| a serving instance counts as live after its last heartbeat | 60 seconds | `I3CM_INSTANCE_ALIVE` (seconds; keep it several heartbeats long) |
+| a stopped instance still supersedes tenants after it stopped counting as live | 300 seconds | `I3CM_INSTANCE_GRACE` (seconds) |
 | request body behind the bundled nginx | 200 MiB (`client_max_body_size`) | `deploy/ui/nginx.conf`; uploads send parts of at most 64 MiB |
 
 ## Server (`i3cm-server`)
@@ -32,7 +38,8 @@ the default. The image sets the variables marked "image".
 | `module install --registry` | `I3CM_REGISTRY` | — | registry (URL or file of `registry.json`) |
 | `module install --trusted` | `I3CM_TRUSTED_KEYS` | — | further trusted ed25519 public keys (hex), comma-separated; added to the built-in key of i3cm-org |
 | — | `I3CM_TRUSTED_KEYS_FILE` | — | file with further trusted keys, one hex key per line, `#` comments |
-| — | `I3CM_REGISTRY_TOKEN` | — | bearer token for private release assets when fetching packages |
+| — | `I3CM_REGISTRY_TOKEN` | — | bearer token for private release assets when fetching packages; sent to the registry's host and to `I3CM_REGISTRY_TOKEN_HOSTS` only |
+| — | `I3CM_REGISTRY_TOKEN_HOSTS` | — | further hosts (comma separated) that receive `I3CM_REGISTRY_TOKEN`, e.g. the host of release assets |
 | — | `I3CM_OPERATOR_TOKEN` | — (surface off) | secret of the operator surface over HTTP, at least 32 characters; a shorter one, or one without a modules directory, stops the start with a message |
 | — | `I3CM_ALLOW_DEVELOPMENT` | off | `true`, `1` or `yes` (any case): development tenants may be created, and module packages without a trusted signature are installed (with a warning); `false`, `0`, `no`, empty or unset: off; any other value stops every command |
 | — | `I3CM_PUBLIC_URL` | unset | address of the web interface (`https://erp.example.org`); invitation links start with it, and the online office signs its calls with it (required with `I3CM_WOPI_DISCOVERY`, in both proof modes: without it the server does not start) |
@@ -44,7 +51,7 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_NODE` | `node` | Node for source checks |
 | — | `I3CM_TYPECAT` | image: `/opt/i3cm/typecat/typecat.mjs` | `typecat` for source checks |
 | — | `I3CM_TYPES_DIR` | image: `/opt/i3cm/types` | type sources of the kernel for source checks |
-| — | `I3CM_TIMEZONE` | UTC | fixed offset for `TIME()` in display texts, e.g. `+01:00` |
+| — | `I3CM_TIMEZONE` | UTC | zone of `today()` for tenants without a `timeZone` of their own and of the clock time `TIME()` in display texts: an IANA name (`Europe/Berlin`, with summer time) or a fixed offset `±HH:MM` (`+01:00`, no summer time). Anything else (`+1`, a misspelt name, names only PostgreSQL knows such as `posix/…`) stops the start (`config.bad_value`) |
 | — | `RUST_LOG` | `info` | log filter; logs go to stderr |
 
 Settings are never dropped silently: a value the server cannot use stops the start with a message that
