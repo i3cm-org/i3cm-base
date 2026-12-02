@@ -242,15 +242,26 @@ an update is available.
 the object as it was at a version, and the differences between two versions. The frame puts it
 into the **Versions** tab of every object (see Layout).
 
-* **List:** from `GET /v1/objects/{id}/versions`, newest first: version, time (in the browser's
-  language) and account. Versions are numbers of the tenant's sequence, not counters per object,
-  so the numbers of one object are not consecutive (see [api.md](api.md#versions-and-conflicts)).
-* **Current version:** the component also reads `GET /v1/objects/{id}` and marks the version equal
-  to `_version` as current. The server's list names only the versions in which the object's own
-  readable data changed; the object's version also rises for changes of references, links or
-  parts the caller cannot read. If the current version is newer than every listed one, it is
-  shown on top without time and account, labelled "changes the list does not name"; its
-  "Changes" compares it with the newest listed version.
+* **List:** read only from `GET /v1/objects/{id}/versions?newest=true`, newest first: version, time
+  (in the browser's language), account and what changed. The server lists every version the
+  object had, so the newest entry is the current state and is marked "current"; the object
+  itself is not read for the list. Versions are numbers of the tenant's sequence, not counters
+  per object, so the numbers of one object are not consecutive (see
+  [api.md](api.md#versions-and-conflicts)).
+* **Changed:** the column shows the `kinds` of the version as words, separated by commas:
+  `created` "created", `state` "deleted or restored", `attributes` "attributes", `type` "types",
+  `content` "content", `text` "texts", `reference` "references", `hidden` "not visible to you".
+  A kind the component does not know is shown as text, as the server names it. A version whose
+  changes the caller may not read (`{"version", "at", "kinds": ["hidden"]}`) comes without
+  account and shows "—" there.
+* **Paging:** the first request reads the server's first page (no `limit`, so up to 1000
+  versions), of which `pageSize` rows are shown. "Load more" first shows `pageSize` more rows of
+  what was read; when all of it is shown and the server named a next page (header `I3cm-Next`),
+  it reads that page with `after=<I3cm-Next>`, appends it and shows `pageSize` more rows. The
+  button stays as long as rows are left or the server has a next page. The count above the list
+  is the number of versions read, as "n+ versions" while the server has more. An error while
+  loading more is shown above the list; the versions already read stay, and the next "Load
+  more" clears the error and tries again.
 * **Accounts:** shown by display name where the caller may read the account, else by its id. Per
   step of the list, the accounts not yet known are asked with `POST /v1/objects/batch`, in chunks
   of at most 200 ids. An account that cannot be read keeps its id and is not asked again.
@@ -260,8 +271,10 @@ into the **Versions** tab of every object (see Layout).
   frame's language. A deleted state is named as such in the heading.
 * **Comparing:** two versions are marked A and B with the radio buttons of the list and compared
   with "Compare A with B"; "Changes" in a row compares that version with the one before it. The
-  older version is always the left side, whichever was marked A. After loading, the newest
-  version and the one before it are marked; nothing is compared until a button is pressed.
+  oldest version read has no "Changes": while the server has more, the version before it is not
+  known until the next page is read (the object's first version never has one). The older
+  version is always the left side, whichever was marked A. After loading, the newest version
+  and the one before it are marked; nothing is compared until a button is pressed.
 * **What is compared:** the room, the deleted flag, the content's metadata (file name, media type,
   size, SHA-256; not the bytes), the text types, every type the object carries (own or implied)
   and every attribute per type. Each row is `added`, `removed`, `changed` or `same`, with a count
@@ -274,39 +287,48 @@ Properties set by the frame: `api` (the frame's authenticated fetch), `t` (the f
 English text is the key), `lang` (for the time format) and `objectId`. Set `objectId` last: it
 loads the list; setting it again clears the cached states and the marks A and B and loads the
 other object. `pageSize` (50) is the number of versions shown per step. Methods: `load()` (reads
-the list and the current version again), `open(version)`, `mark("a"|"b", version)`,
+the list again from its first page), `open(version)`, `mark("a"|"b", version)`,
 `compare(a?, b?)` and `more()`; `view` is what is shown below the list (`{version, state}` or
 `{a, b, diff}`). An answer that arrives after a newer `load`, `open` or `compare` is discarded
-(`open` and `compare` then resolve to `null`); `more()` does not render an answer that arrives
-for an older object. The radio groups are named per instance, so several histories in one
-document do not share their marks. The component fires no events and writes nothing.
+(`open` and `compare` then resolve to `null`). A page that `more()` asked for is void when
+another object was set or the list was loaded again meanwhile; an `open` or `compare` meanwhile
+does not make it void. While one `more()` runs, a second call for the same object does nothing;
+another object set meanwhile loads more at once. The radio groups are named per instance, so
+several histories in one document do not share their marks. The component fires no events and
+writes nothing.
 
 Keyboard and screen readers: the component renders itself anew on every change and puts the
 focus back on the control that had it (radio buttons, "only changes", "Show", "Changes",
 "Compare A with B", "Load more"). After a click on "Show", "Changes" or "Compare A with B" the
 focus moves to the state or comparison that was opened, a focusable section, so it is read out.
-Column headers carry `scope="col"`.
+After "Load more" the focus moves, if it is still on that button, to "Show" of the first row that was added, so the new rows are
+read out from there; if no row was added (for example after an error), it stays on "Load more". "Load more" carries
+`aria-busy="true"` while the server's next page is read. Column headers carry `scope="col"`.
 
 The logic without DOM is in `ui/lib/versions.js`: `showValue(v)` (a value as text: money, lists,
 records, null), `rows(state)` (a state as rows with unique keys: system fields, one row per type,
 one per attribute), `diffStates(a, b)` (the rows of both states with `kind`, `before` and `after`,
 ordered system fields, types, attributes), `changeCount(diff)` (`{added, removed, changed}`) and
-`versionList(list)` (newest first, each with its `previous` version). `ui/test/versions.test.mjs`
-tests these and the component itself with `fakeApi`.
+`versionList(list)` (newest first, each with its `previous` version; null for the oldest one in
+the list, also when older versions are on a page not read yet). `ui/test/versions.test.mjs`
+tests these and the component itself with `fakeApi`, including the "Changed" column, the current
+version taken from the list alone and paging (rows of the page read first, then the next page).
 
 Known limits:
 
-* Changes the list does not name (references, links, parts the caller cannot read) have no
-  entry of their own; only a newer current version shows that there were some, not which or when.
-* A comparison shows attributes, types, room, content metadata and text types, not links.
+* The list names what kind of change a version made, not the change itself. A version that is
+  "not visible to you" says only that and when.
+* A comparison shows attributes, types, room, content metadata and text types, not links: a
+  version with "references" names that a link was made or ended, the comparison does not show
+  which.
 * Texts are compared by presence (their text type) only, not by their content; contents by
   metadata, not line by line.
 * Each state is fetched once and kept in the component for as long as it shows the same object,
   so a comparison is two requests at most; the cache is not shared between components and is
   gone when the tab is built again.
-* The server pages the version list: the component asks for the newest page (`?newest=true`, up
-  to 1000 versions) and shows it 50 at a time with "Load more"; older versions of an object with
-  more than 1000 are not listed (open them with `?at=`).
+* Versions on a page not read yet are not in the list: they cannot be marked A or B, and the
+  count does not include them. Pages are read one after the other with "Load more"; there is no
+  jump to an old version (open it with `?at=`).
 
 ### Object forms
 

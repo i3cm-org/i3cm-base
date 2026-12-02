@@ -91,12 +91,16 @@ test("an old state opens as it was; an error answer is shown with its hint", asy
   assert.ok(h.textContent.includes("ask for read"));
 });
 
-test("a newer current version than the list knows is shown on top; a stale answer does not overwrite", async () => {
-  const h = history({ "GET /v1/objects/o1": { body: { ...v21, _version: 30 } }, "GET /v1/objects/o1?at=30": { body: { ...v21, _version: 30 } } });
+test("the newest version is the current one, with what changed in it; a stale answer does not overwrite", async () => {
+  const h = history({ "GET /v1/objects/o1/versions?newest=true": { body: [
+    { version: 30, at: "2026-11-29T19:40:00Z", account: "acc", kinds: ["reference"] }, { version: 29, at: "2026-11-29T19:39:00Z", kinds: ["hidden"] },
+    { version: 21, at: "2026-11-29T19:31:00Z", account: "acc", kinds: ["attributes", "text"] }] } });
   await settle(); await settle();
-  assert.ok(h.textContent.includes("30 (current)"));
-  assert.ok(h.textContent.includes("changes the list does not name"));
-  assert.ok(!h.textContent.includes("21 (current)"));
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  assert.ok(text(h).includes("30 (current)"));
+  assert.ok(!text(h).includes("21 (current)"));
+  assert.ok(text(h).includes("references") && text(h).includes("not visible to you") && text(h).includes("attributes, texts"));
+  assert.ok(!h.api.calls.some((c) => c.path === "/v1/objects/o1"), "the list alone names the current version");
   // a slow open of another object's version must not replace the newer view
   let release;
   h.api = fakeApi({ "GET /v1/objects/o1?at=18": () => new Promise((r) => (release = () => r({ body: v18 }))), "GET /v1/objects/o1?at=21": { body: v21 } });
@@ -112,4 +116,49 @@ test("an error while loading is not shown as an empty history", async () => {
   await settle(); await settle();
   assert.ok(h.textContent.includes("not allowed or not found"));
   assert.ok(!h.textContent.includes("No versions."));
+});
+
+test("more versions: first of the page read, then the server's next page", async () => {
+  const page = (from, n) => Array.from({ length: n }, (_, i) => ({ version: from - i, at: null, account: null, kinds: ["attributes"] }));
+  const h = history({
+    "GET /v1/objects/o1/versions?newest=true": { body: page(120, 100), headers: { "I3cm-Next": "21" } },
+    "GET /v1/objects/o1/versions?newest=true&after=21": { body: page(20, 20) },
+  });
+  h.pageSize = 60;
+  await settle(); await settle();
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  assert.ok(text(h).includes("100+ versions"));
+  const rows = () => (h.querySelector(".vh-list")?.children?.[1]?.children ?? []).length;
+  assert.equal(rows(), 60);
+  await h.more();
+  assert.equal(rows(), 100);
+  assert.ok(!h.api.calls.some((c) => c.path.includes("after=")), "the page read is shown first");
+  await h.more();
+  assert.ok(h.api.calls.some((c) => c.path === "/v1/objects/o1/versions?newest=true&after=21"));
+  assert.equal(rows(), 120);
+  assert.ok(text(h).includes("120 versions") && !text(h).includes("120+"));
+  const oldest = h.querySelector(".vh-list").children[1].children.at(-1);
+  assert.equal(oldest.getAttribute("data-version"), "1");
+});
+
+test("a failed next page is shown and a retry clears it; overlapping pages are merged once; unknown kinds stay text", async () => {
+  const page = (from, n) => Array.from({ length: n }, (_, i) => ({ version: from - i, at: null, account: null, kinds: ["constructor"] }));
+  let fail = true;
+  const h = history({
+    "GET /v1/objects/o1/versions?newest=true": { body: page(30, 10), headers: { "I3cm-Next": "21" } },
+    // the next page overlaps the first by one version
+    "GET /v1/objects/o1/versions?newest=true&after=21": () => (fail ? { status: 500, body: { error_id: "internal", description: "try again" } } : { body: page(21, 21), headers: { "I3cm-Next": "" } }),
+  });
+  h.pageSize = 10;
+  await settle(); await settle();
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  assert.ok(text(h).includes("constructor"), "a kind the page does not know is shown as it is");
+  await h.more();
+  assert.ok(text(h).includes("try again"));
+  fail = false;
+  await h.more();
+  assert.ok(!text(h).includes("try again"), "the error of the failed try is gone");
+  const versions = (h.querySelector(".vh-list")?.children?.[1]?.children ?? []).map((r) => r.getAttribute("data-version"));
+  assert.equal(new Set(versions).size, versions.length, "no version twice");
+  assert.ok(text(h).includes("30 versions") && !text(h).includes("+"), "an empty I3cm-Next is the end");
 });

@@ -68,7 +68,10 @@ export function changeCount(diff) {
   return c;
 }
 
-/** Versions newest first, each with the version before it (`previous`, null for the first). */
+/**
+ * Versions newest first, each with the version before it (`previous`, null for the first one in
+ * the list: also when older versions are on a page not read yet).
+ */
 export function versionList(list) {
   const asc = [...(list ?? [])].sort((a, b) => a.version - b.version);
   return asc.map((v, i) => ({ ...v, previous: i ? asc[i - 1].version : null })).reverse();
