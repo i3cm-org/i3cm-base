@@ -1,6 +1,6 @@
 import { el } from "../lib/dom.js";
 import { ApiError } from "../lib/api-error.js";
-import { rightsPreview, activationPlan, activationOrder, registryView, compareRights, mergeRights, versionOf } from "../lib/modules.js";
+import { rightsPreview, activationPlan, activationOrder, registryView, compareRights, mergeRights, versionOf, compareVersions } from "../lib/modules.js";
 
 const T0 = (s) => s;
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
@@ -83,7 +83,7 @@ export class BaseModuleConsole extends HTMLElement {
     const steps = order.order.map((n) => {
       const plan = activationPlan(this.#catalog, n), rights = rightsPreview(this.#catalog, n) ?? [];
       // a dry run needs the requirements active: later steps of a chain keep the catalog's preview
-      const runnable = !!plan && !order.missing.length && !order.cycle && (plan.requires ?? []).every((r) => active.has(r));
+      const runnable = this.dryRuns && !!plan && !order.missing.length && !order.cycle && (plan.requires ?? []).every((r) => active.has(r));
       return { name: n, plan, catalogRights: rights, rights, check: runnable ? "pending" : "catalog", server: null, checkError: null };
     });
     const p = { name, order, steps, accepted: false, checked: null };
@@ -100,12 +100,13 @@ export class BaseModuleConsole extends HTMLElement {
     for (const s of p.steps.filter((x) => x.check === "pending")) {
       try {
         const res = await this.api(`/v1/modules/${encodeURIComponent(s.name)}/activate?dry_run=true`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-        const answer = await res.json();
+        const answer = await res.json().catch(() => ({ unreadable: true }));
         if (this.#prepared !== p) return p;
-        // a server without dry runs would have activated the module: never assume it did not
-        if (answer?.dry_run !== true) throw new Error(this.t("The server did not answer with a dry run; reload the page before activating."));
+        // a server without dry runs has activated the module: say so, never assume it did not
+        if (answer?.dry_run !== true) { await this.#activatedByCheck(p, s, answer); return p; }
         s.server = answer; s.check = "server";
         s.rights = mergeRights(s.catalogRights, answer.rights ?? []);
+        this.render();
       } catch (e) {
         if (this.#prepared !== p) return p;
         s.check = "failed"; s.checkError = e;
@@ -115,15 +116,35 @@ export class BaseModuleConsole extends HTMLElement {
       }
     }
     // red rights the person had not seen yet must be accepted again
-    if (moreRed(before, redKeys())) p.accepted = false;
+    if (moreRed(before, redKeys()) && p.accepted) { p.accepted = false; p.reaccept = true; }
     if (this.#prepared === p) this.render();
     return p;
   }
+  /** A dry run answered as an activation (a server without dry runs): report it as done. */
+  async #activatedByCheck(p, s, answer) {
+    const a = answer && typeof answer === "object" ? answer : {};
+    const done = [{ ...a, module: s.name, notDry: true, differences: Array.isArray(a.rights) ? compareRights(s.rights, a.rights) : [] }];
+    this.#prepared = null;
+    this.#error = new Error(this.t("The server did not answer with a dry run; reload the page before activating."));
+    this.#result = { done, failed: null };
+    this.dispatchEvent(new CustomEvent("activated", { detail: done, bubbles: true }));
+    await this.load();
+    this.querySelector?.(".mc-result h3")?.focus?.();
+  }
+
   /** Drop the prepared activation (not while it runs: what the server did counts). */
   cancel() { if (this.#busy) return; this.#prepared = null; this.#error = null; this.render(); }
   /** Accept the red rights of the prepared activation (a click on the box, or a test). */
-  accept(yes = true) { if (this.#prepared) { this.#prepared.accepted = yes; this.render(); } }
+  accept(yes = true) { if (this.#prepared && !this.#busy) { this.#prepared.accepted = yes; this.#prepared.reaccept = false; this.render(); } }
   get prepared() { return this.#prepared; }
+  /**
+   * Whether the server knows dry runs of an activation (from 0.11.1, named by the version of
+   * `base`): a server that does not would take the dry run for an activation, so none is sent.
+   */
+  get dryRuns() {
+    const base = (this.#modules ?? []).find((m) => m.name === "base");
+    return !!base?.version && compareVersions(base.version, "0.11.1") >= 0;
+  }
   get result() { return this.#result; }
 
   /** Activate the prepared module, its inactive requirements first; stops at the first refusal. */
@@ -142,10 +163,10 @@ export class BaseModuleConsole extends HTMLElement {
         // right before each step the server checks it again: rights it would grant now that were
         // not shown (another administrator, a step before it, a later step of the chain) stop the
         // chain until they are accepted
-        const fresh = await this.#recheck(s);
+        const fresh = this.dryRuns ? await this.#recheck(s) : "ok";
         if (fresh === "active") { done.push({ module: s.name, already: true, differences: [] }); continue; }
         // a server that ignored dry_run may have activated the step: say so, and go no further
-        if (fresh?.notDry) { done.push({ ...fresh.answer, module: s.name, notDry: true, differences: [] }); throw new Error(this.t("The server did not answer with a dry run; reload the page before activating.")); }
+        if (fresh?.notDry) { done.push({ ...fresh.answer, module: s.name, notDry: true, differences: Array.isArray(fresh.answer.rights) ? compareRights(s.rights, fresh.answer.rights) : [] }); throw new Error(this.t("The server did not answer with a dry run; reload the page before activating.")); }
         if (fresh === "changed") { recheck = true; break; }
         let answer;
         try {
@@ -161,18 +182,22 @@ export class BaseModuleConsole extends HTMLElement {
       }
     } catch (e) { this.#error = e; }
     this.#busy = false;
-    this.#result = { done, failed: this.#error && !done.at(-1)?.notDry ? p.steps[done.length]?.name ?? null : null };
+    const failed = this.#error && !done.at(-1)?.notDry ? p.steps[done.length]?.name ?? null : null;
+    this.#result = done.length || failed ? { done, failed } : null;
     if (recheck) {
       // the steps not done stay prepared, with the rights the server reports now
       this.#error = new Error(this.t("The server now reports rights that were not shown: check them and accept again."));
       this.#prepared = { ...p, steps: p.steps.slice(done.length), accepted: false };
     } else this.#prepared = null;
     // what the server answered counts even if reading the list again fails
-    for (const a of done) { const m = this.#modules?.find((x) => x.name === a.module); if (m) m.active = true; }
+    for (const a of done) { if (a.notDry) continue; const m = this.#modules?.find((x) => x.name === a.module); if (m) m.active = true; }
     if (done.length) this.dispatchEvent(new CustomEvent("activated", { detail: done, bubbles: true }));
     await this.load();
     // the focus goes to the result, or to the rights to accept again
+    const last = done.at(-1);
     if (recheck) this.querySelector?.(".mc-prepare h3")?.focus?.();
+    // module names are a-z, 0-9 and "-": nothing to escape
+    else if (last?.notDry) this.querySelector?.(`[data-activated="${last.module}"] h3`)?.focus?.();
     else this.querySelector?.(".mc-result h3, .mc-result .mc-failed")?.focus?.();
     return this.#result;
   }
@@ -184,7 +209,9 @@ export class BaseModuleConsole extends HTMLElement {
   async #recheck(s) {
     let answer;
     try {
-      answer = await (await this.api(`/v1/modules/${encodeURIComponent(s.name)}/activate?dry_run=true`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).json();
+      const res = await this.api(`/v1/modules/${encodeURIComponent(s.name)}/activate?dry_run=true`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      // an ok answer that cannot be read is no dry run either
+      answer = await res.json().catch(() => ({ unreadable: true }));
     } catch (e) {
       if (e instanceof ApiError && e.error_id === "module.active") return "active";
       throw e;
@@ -281,8 +308,9 @@ export class BaseModuleConsole extends HTMLElement {
       p.steps.some((s) => s.plan?.developmentOnly) ? el("p", { class: "error-hint" }, fill(t("Only a development tenant can activate: {list}"), { list: p.steps.filter((s) => s.plan?.developmentOnly).map((s) => s.name).join(", ") })) : null,
       p.steps.length > 1 ? el("p", {}, fill(t("Activated in this order: {list}"), { list: p.steps.map((s) => s.name).join(" → ") })) : null,
       ...p.steps.map((s) => this.#renderStep(s)),
+      p.reaccept ? el("p", { class: "error", role: "alert" }, t("The server reports red rights that were not shown before: accept them again.")) : null,
       red ? el("label", { class: "mc-accept" },
-        el("input", { type: "checkbox", "data-focus": "accept", checked: p.accepted, onchange: (ev) => this.accept(!!ev.target.checked) }),
+        el("input", { type: "checkbox", "data-focus": "accept", checked: p.accepted, disabled: this.#busy, onchange: (ev) => this.accept(!!ev.target.checked) }),
         " ", t("I accept the rights marked red: they reach beyond the module's own rooms or types.")) : null,
       el("div", { class: "mc-bar" },
         el("fluent-button", { appearance: "primary", "data-focus": "activate", disabled: !!blocked || checking || (red && !p.accepted) || this.#busy, onclick: () => this.activate() }, t("Activate")),

@@ -78,7 +78,7 @@ test("the server's rights are compared with the preview", () => {
 installDom();
 const { BaseModuleConsole } = await import("../components/module-console.js");
 
-const modules = [{ name: "base", active: true, mandatory: true, requires: [] }, { name: "crm", active: false, requires: ["base"] }, { name: "sales", active: false, requires: ["crm"] }];
+const modules = [{ name: "base", active: true, mandatory: true, requires: [], version: "0.11.1" }, { name: "crm", active: false, requires: ["base"] }, { name: "sales", active: false, requires: ["crm"] }];
 const activation = (name) => ({ body: { module: name, txn: 42, rooms: [name], profiles: [], carriers: [], imprinted: 0,
   rights: (rightsPreview(catalog, name) ?? []).map(({ profile, art, types, room, color }) => ({ profile, art, types, room, color })) } });
 const dry = (name, change = (x) => x) => { const a = activation(name).body; return { body: change({ ...a, txn: 0, dry_run: true }) }; };
@@ -247,8 +247,20 @@ test("a dry run the server refuses blocks the activation; an answer that is no d
   const d = consoleWith({ "POST /v1/modules/crm/activate?dry_run=true": activation("crm") });
   document.connect(d);
   await settle();
-  const q = await d.prepare("crm").checked;
-  assert.equal(q.steps[0].check, "failed", "no dry_run: true in the answer");
+  await d.prepare("crm").checked;
+  // a server that took the dry run for an activation: the module may be active now, and it says so
+  assert.equal(d.prepared, null);
+  assert.deepEqual(d.result.done.map((a) => [a.module, !!a.notDry]), [["crm", true]]);
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  assert.ok(text(d).includes("crm may be active"));
+  assert.ok(!d.api.calls.some((x) => x.path === "/v1/modules/crm/activate"));
+  // a server before 0.11.1 is not asked for a dry run at all
+  const old = consoleWith({ "GET /v1/modules": { body: modules.map((m) => (m.name === "base" ? { ...m, version: "0.11.0" } : m)) } });
+  document.connect(old);
+  await settle();
+  const o = await old.prepare("crm").checked;
+  assert.equal(o.steps[0].check, "catalog");
+  assert.ok(!old.api.calls.some((x) => x.path.includes("dry_run")));
 });
 
 test("new red rights from the dry run must be accepted again", async () => {
@@ -349,4 +361,23 @@ test("a red row the server judges without a catalog reason says so; a loadError 
   await settle();
   const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
   assert.ok(text(c).includes("package missing"));
+});
+
+test("acceptance stays when the dry run brings no new red; the same red right twice counts twice", async () => {
+  const c = consoleWith({});
+  document.connect(c);
+  await settle();
+  const p = c.prepare("crm");
+  c.accept();
+  await p.checked;
+  assert.equal(p.accepted, true, "the dry run confirmed what was shown");
+  const twice = consoleWith({ "POST /v1/modules/crm/activate?dry_run=true": dry("crm", (a) => ({ ...a, rights: [...a.rights, ...a.rights.filter((r) => r.color === "red").slice(0, 1)] })) });
+  document.connect(twice);
+  await settle();
+  const q = twice.prepare("crm");
+  twice.accept();
+  await q.checked;
+  assert.equal(q.accepted, false, "a red right granted once more must be accepted again");
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  assert.ok(text(twice).includes("accept them again"));
 });
