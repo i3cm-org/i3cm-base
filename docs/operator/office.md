@@ -247,6 +247,22 @@ the other office within 5 minutes. `offers enable` says so; restart the server w
 (`dc up -d --force-recreate server`) so it reads the new discovery at once, otherwise sessions
 opened in those minutes fail.
 
+In this order:
+
+1. Stop and remove the old office with the Compose command line of the old offer:
+   `dc rm -s -v office`. Do this before `offers enable` of the new offer: afterwards the old command
+   line no longer works (`offers/office.env` of Collabora has no `I3CM_OFFICE_JWT`, which the
+   ONLYOFFICE overlay requires, so Compose stops with an error).
+2. Run `offers enable <new>` with the same URLs.
+3. Start with the new offer's command line (`up -d`), then restart the server as above.
+
+`rm -s -v` also removes the **anonymous volumes** of that container. ONLYOFFICE creates several
+(its data, logs, fonts); they are not removed by an `up` of another offer and stay behind otherwise.
+To find leftovers later: `docker volume ls --filter dangling=true`, then `docker volume rm <name>`
+for the ones you recognise. Never run `down -v` for the whole project: it also deletes the
+database volume. Seen live when switching from ONLYOFFICE to Collabora and back; the volume
+cleanup was **not verified** beyond that.
+
 **Going back:** the office container keeps no state the instance needs (the Collabora proof key is
 on the host). Set the old tag, `dc up -d office`, run the checks. Going back is only reasonable
 within one release series and was **not tried**. Autosaves the kernel buffered but that were not
