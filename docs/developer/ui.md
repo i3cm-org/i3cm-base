@@ -140,8 +140,18 @@ frame: the console links to the operator page (below), where the same component 
   button: it is shown when `GET /v1/workers` answers with a 2xx status; any error hides it. This
   only decides whether the button is shown. The activation itself needs the `grant` right at the
   root room, and the server decides that.
-* **Module list:** from `GET /v1/modules`: name, state (active or not), kind (mandatory,
-  development only, with code), required modules, and "Activate…" for the inactive ones.
+* **Module list:** from `GET /v1/modules`, with the columns Module, Version, State, Kind
+  (mandatory, development only, with code), Requires and Action ("Activate…" for a module that
+  is loaded and not active).
+  * **Version:** the version this server loaded ("—" if the module names none), "(bundled)" when
+    `bundled` is set, and the `sha256` of the package as tooltip. When `latest` names another
+    version, or the same version with another `sha256` (only when both packages carry one), a
+    line below says "{version} installed, in force after the next start".
+  * **State:** active, not active, or "not loaded" for a module with `"loaded": false`. Such a
+    module shows the description of its `loadError` (the `error_id` if there is none) and the
+    hint, or the `loadError` itself when it is plain text, and has no "Activate…" button.
+  * **Stale:** when a module carries `stale`, a note above the list shows its description and
+    hint (this server runs an older module state than another one started later).
 * **Preview of an activation:** per module that will be activated, the rooms, the profiles with
   their includes, the carriers with their profiles, the types that imprint themselves on existing
   objects, and every right of the module's profiles. Rights are coloured as the server colours
@@ -152,30 +162,85 @@ frame: the console links to the operator page (below), where the same component 
 * **Red beyond the rights:** the preview also marks as red what reaches beyond the module without
   being a right in the server's answer: a profile with `guardian: true` (may do everything), an
   included profile of another module, and a profile of another module given to one of the
-  module's carriers. The answer of the activation does not list these, so they are not compared
-  with it.
+  module's carriers. Neither the dry run nor the answer of the activation lists these, so they
+  stay as the catalog gives them and are not compared with the answer.
 * **Accepting red rights:** if the preview has red entries, a checkbox must be ticked before
-  "Activate" sends anything.
+  "Activate" sends anything. If a dry run brings red rights that were not shown, the acceptance
+  is reset and has to be given again; a reset in the preview is announced with "The server
+  reports red rights that were not shown before: accept them again." Red rights are counted per
+  right: the same right twice counts twice. In the preview this is checked per step as its
+  answer arrives, so red rights an earlier step's answer showed count as seen.
 * **Required modules:** inactive modules the chosen one requires are activated first, in
   dependency order, each with its own preview; the chosen module comes last. A required module
   that is not installed, a cycle (named with its members only) or a module the catalog does not
   describe blocks the activation. The chain stops at the first refusal; what was activated before
   it stays active. A step the server answers with `module.active` counts as done ("was active
   already") and the chain goes on.
-* **Preview and answer:** the preview is computed in the browser from `GET /v1/catalog`. The
-  answer of `POST /v1/modules/{name}/activate` is authoritative: the console shows the transaction,
-  rooms, carriers, the number of objects that received imprinted types and the rights the server
-  granted, and compares these rights with the preview. Differences are shown (a right only on the
-  server, only in the preview, or with another colour). An ok answer that cannot be read counts as
-  done as well, and the console says so; there is then nothing to compare. After an activation
-  the focus moves to the result. New views appear after reloading the page.
+* **Catalog first, then the server's dry run:** the preview is shown at once, computed in the
+  browser from `GET /v1/catalog`. Dry runs (here and before each step, below) are only asked
+  for when `base` in `GET /v1/modules` reports version 0.11.1-c1 or later (`dryRuns`; the
+  earlier pre-releases of 0.11.1 do not know them, a `base` without a version counts as older): an
+  older server would take a dry run for an activation, so there the console shows the catalog
+  preview only, and each step says "Preview from the catalog only: this server cannot check an
+  activation in advance." For every step whose required modules are all active already, the
+  console then asks the server for a dry run
+  (`POST /v1/modules/{name}/activate?dry_run=true`), one step after the other, and says per step
+  where its rights come from ("Checked by the server in a dry run: …" or "Preview from the
+  catalog: …"). In the preview the later steps of a chain keep the catalog preview: the server
+  cannot check a module before the modules it requires are active. No dry run is asked for when
+  a required module is not installed or the modules form a cycle. "Activate" is disabled while a
+  check runs.
+* **Rights after a dry run** (`mergeRights`): rows are matched by profile, rights, types and
+  room. A row the server lists takes the server's colour; sign, condition and the reasons of a
+  red row stay from the catalog, because the answer does not carry them. A row the server marks
+  red for which the catalog gives no reason gets the reason "the server marks it as beyond the
+  module". A row only the server lists is added (its sign shown as "—", and the reason above if
+  it is red); a row the server does not list is left out (the entries marked red beyond the
+  rights stay as they are). If the dry run reports existing objects
+  that would receive imprinted types (`imprinted`), their number is shown. The server does not
+  run the module's `activate` hooks in a dry run, so a hook that would refuse is not seen in it.
+* **Refused dry run:** if the server refuses the dry run, the step shows the server's error
+  (with its hint) and "Activate" stays disabled; no step of the chain is sent, and the remaining
+  steps are not checked (they keep the catalog preview).
+* **Dry run answered as an activation:** an ok answer without `"dry_run": true`, or one that
+  cannot be read, means the server may have activated the module. The prepared activation is
+  dropped with a message to reload the page before activating, and the step is reported as a
+  result: "{name} may be active" ("The server answered a dry run as an activation: the module
+  may be active now."), with the rights of the answer, if it carries any, compared with what was
+  shown. `activated` is fired and the list is read again; the module is not marked active before
+  the server's list says so.
+* **Checked again before each step:** right before a step is activated, the console asks the
+  server for a dry run of it again and merges the rights as above. So the later steps of a
+  chain, catalog-only in the preview, are checked by the server before they are activated. If
+  the server now reports red rights that were not shown, the chain stops before that step: the
+  steps not done stay prepared with the rights the server reports now, the acceptance is reset,
+  and an error asks to check and accept again; the focus moves to the heading of the prepared
+  activation. A check answered with `module.active` counts the step as done ("was active
+  already"); a refused check stops the chain like a refused activation. A check answered as an
+  activation (see above) stops the chain with the message to reload the page; the result lists
+  the step as "{name} may be active", not as "not activated".
+* **While an activation runs:** "Cancel" and the acceptance checkbox are disabled, and
+  `cancel()` and `accept()` are ignored, because what the server did counts; `prepare()` is
+  ignored as well.
+* **Answer of the activation:** the answer of `POST /v1/modules/{name}/activate` is
+  authoritative: the console shows the transaction, rooms, carriers, the number of objects that
+  received imprinted types and the rights the server granted, and compares these rights with the
+  merged rows of the dry run made right before the step (the catalog preview on a server
+  without dry runs). Differences are shown (a right only on the server, only in the preview, or
+  with another colour). An ok answer that cannot be read
+  counts as done as well, and the console says so; there is then nothing to compare. After an
+  activation the focus moves to the result; no result is shown when no step was done and none
+  failed (a stop for new red rights at the first step). New views appear after reloading the
+  page.
 
 Properties: `api` (the frame's authenticated fetch; not used in operator mode), `operatorApi`
 (only in operator mode, set by the operator page) and `t` (texts; the English text is the key).
 Events, both bubbling: `activated` (detail: an array with one server answer per activated module,
 each with the `differences` to the preview; after a partial chain it holds the modules that
 succeeded; for a step that was active already or whose answer could not be read the entry is a
-stub with `already` or `unreadable` set, no rights and empty `differences`) and `installed`
+stub with `already` or `unreadable` set, no rights and empty `differences`; a step whose dry
+run was answered as an activation is listed too, as that answer with `notDry` set, and in the
+preview the event is fired for it alone) and `installed`
 (detail: the server's answer). The German texts of the console are in `ui/lib/texts-de.js`
 (`CONSOLE_DE`), shared by the frame and the operator page.
 
@@ -224,17 +289,21 @@ The logic without DOM is in `ui/lib/modules.js`: `rightsPreview(catalog, name)` 
 colour and reasons, the entries beyond the rights marked `extra`), `activationPlan(catalog, name)`
 (rooms, profiles, carriers, imprinting types), `activationOrder(modules, name)`
 (`{order, missing, cycle}`), `compareRights(preview, answered)` (ignores `extra` entries),
+`mergeRights(preview, answered)` (the preview's rows as a dry run answered them, each with
+`source`: "server" or "catalog"), `versionOf(module)` (`{version, sha256, bundled, pending}`),
 `registryView(registry, installed)` and `compareVersions(a, b)` (SemVer: a release sorts above
 its prerelease, build metadata does not count). `ui/test/modules.test.mjs` tests these and the
 component itself with `fakeApi`; `ui/test/operator-page.test.mjs` checks that `operator.html` has
 no inline script, that `operator.js` imports no module code and refuses frames and openers, and
 that `deploy/ui/nginx.conf` has the policy for `/operator.html` with `frame-ancestors 'none'`.
 
-Known limits: the server has no dry run of an activation, so the preview is the client's reading
-of the catalog and not a promise; what counts is the answer of the activation, which is why the
-two are compared. `GET /v1/modules` does not report installed versions, and the operator page has
-no tenant to ask at all, so the registry table cannot say which version is installed or whether
-an update is available.
+Known limits: a server before 0.11.1-c1 is not asked for dry runs at all, a dry run does not run
+`activate` hooks, and in the preview the later steps of a chain are read from the catalog only
+(the server checks them right before they are activated, when the steps before them are active
+already), so the preview is not a promise; what counts is the answer of the activation, which
+is why the two are compared. The operator page has no tenant session and cannot ask
+`GET /v1/modules`, so its registry table cannot say which version is installed or whether an
+update is available.
 
 ### Version history
 
