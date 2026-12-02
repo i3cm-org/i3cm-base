@@ -1,8 +1,9 @@
 import { el } from "../lib/dom.js";
 import { ApiError } from "../lib/api-error.js";
+import { rightsPreview, activationPlan, activationOrder, registryView, compareRights, mergeRights, versionOf, compareVersions } from "../lib/modules.js";
+
 /** A value for an attribute selector (CSS.escape where there is one). */
 const esc = (v) => (globalThis.CSS?.escape ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
-import { rightsPreview, activationPlan, activationOrder, registryView, compareRights, mergeRights, versionOf, compareVersions } from "../lib/modules.js";
 
 const T0 = (s) => s;
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
@@ -147,8 +148,8 @@ export class BaseModuleConsole extends HTMLElement {
    */
   get dryRuns() {
     const base = (this.#modules ?? []).find((m) => m.name === "base");
-    // the core version counts: a pre-release of 0.11.1 knows them already
-    return typeof base?.version === "string" && compareVersions(base.version.split(/[-+]/)[0], "0.11.1") >= 0;
+    // the first build that knows them is 0.11.1-c1; earlier pre-releases of 0.11.1 do not
+    return typeof base?.version === "string" && compareVersions(base.version, "0.11.1-c1") >= 0;
   }
   get result() { return this.#result; }
 
@@ -221,7 +222,7 @@ export class BaseModuleConsole extends HTMLElement {
       throw e;
     }
     if (answer?.dry_run !== true) return { notDry: true, answer: answer && typeof answer === "object" ? answer : {} };
-    const now = mergeRights(s.catalogRights, answer.rights ?? []);
+    const now = mergeRights(s.catalogRights, Array.isArray(answer.rights) ? answer.rights : []);
     const added = moreRed(redCount(s.rights), redCount(now));
     s.server = answer; s.check = "server"; s.rights = now;
     return added ? "changed" : "ok";
@@ -267,7 +268,9 @@ export class BaseModuleConsole extends HTMLElement {
     const active = globalThis.document?.activeElement;
     const focus = active && this.contains?.(active) ? active.getAttribute?.("data-focus") : null;
     this.#render();
-    if (focus) this.querySelector?.(`[data-focus="${CSS.escape(focus)}"]`)?.focus();
+    // the line about a renewed acceptance is announced once, not on every render
+    if (this.#prepared?.reaccept === true) this.#prepared.reaccept = "told";
+    if (focus) this.querySelector?.(`[data-focus="${esc(focus)}"]`)?.focus();
   }
   #render() {
     if (this.operatorMode) return this.replaceChildren(el("div", { class: "mc", "aria-busy": this.#busy ? "true" : "false" }, this.#renderOperator()));
@@ -312,7 +315,7 @@ export class BaseModuleConsole extends HTMLElement {
       p.steps.some((s) => s.plan?.developmentOnly) ? el("p", { class: "error-hint" }, fill(t("Only a development tenant can activate: {list}"), { list: p.steps.filter((s) => s.plan?.developmentOnly).map((s) => s.name).join(", ") })) : null,
       p.steps.length > 1 ? el("p", {}, fill(t("Activated in this order: {list}"), { list: p.steps.map((s) => s.name).join(" → ") })) : null,
       ...p.steps.map((s) => this.#renderStep(s)),
-      p.reaccept ? el("p", { class: "error", role: "status" }, t("The server reports red rights that were not shown before: accept them again.")) : null,
+      p.reaccept ? el("p", { class: "error", role: p.reaccept === "told" ? null : "alert" }, t("The server reports red rights that were not shown before: accept them again.")) : null,
       red ? el("label", { class: "mc-accept" },
         el("input", { type: "checkbox", "data-focus": "accept", checked: p.accepted, disabled: this.#busy, onchange: (ev) => this.accept(!!ev.target.checked) }),
         " ", t("I accept the rights marked red: they reach beyond the module's own rooms or types.")) : null,

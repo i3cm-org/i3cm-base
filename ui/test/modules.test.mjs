@@ -381,3 +381,23 @@ test("acceptance stays when the dry run brings no new red; the same red right tw
   const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
   assert.ok(text(twice).includes("accept them again"));
 });
+
+test("dry runs from 0.11.1-c1 on: earlier pre-releases get the catalog preview only, with a note", async () => {
+  for (const [version, dry] of [["0.11.1-b2", false], ["0.11.1-c1", true], ["0.11.1", true], [undefined, false]]) {
+    const c = consoleWith({ "GET /v1/modules": { body: modules.map((m) => (m.name === "base" ? { ...m, version } : m)) } });
+    document.connect(c);
+    await settle();
+    const p = await c.prepare("crm").checked;
+    assert.equal(p.steps[0].check, dry ? "server" : "catalog", String(version));
+    assert.equal(c.api.calls.some((x) => x.path.includes("dry_run")), dry, String(version));
+    const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+    assert.equal(text(c).includes("this server cannot check an activation in advance"), !dry, String(version));
+  }
+});
+
+test("a pending version needs another version, or another sha256 on both sides", async () => {
+  const { versionOf } = await import("../lib/modules.js");
+  assert.equal(versionOf({ version: "1.0.0", sha256: "a", latest: { version: "1.0.0", sha256: "b" } }).pending, "1.0.0");
+  assert.equal(versionOf({ version: "1.0.0", latest: { version: "1.0.0", sha256: "b" } }).pending, null);
+  assert.equal(versionOf({ version: "1.0.0", sha256: "a", latest: { version: "1.0.0", sha256: "a" } }).pending, null);
+});
