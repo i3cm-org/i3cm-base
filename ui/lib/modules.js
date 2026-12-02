@@ -159,7 +159,7 @@ export function mergeRights(preview, answered) {
 export function versionOf(m) {
   return { version: m?.version ?? null, sha256: m?.sha256 ?? null, bundled: !!m?.bundled,
     // another package installed after the loaded one (also the same version, built anew)
-    pending: m?.latest?.version && (m.latest.version !== m.version || (m.latest.sha256 && m.latest.sha256 !== m.sha256)) ? m.latest.version : null };
+    pending: m?.latest?.version && (m.latest.version !== m.version || (m.latest.sha256 && m.sha256 && m.latest.sha256 !== m.sha256)) ? m.latest.version : null };
 }
 
 /**
