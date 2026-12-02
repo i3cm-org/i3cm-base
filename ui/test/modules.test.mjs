@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { rightsPreview, activationPlan, activationOrder, registryView, compareVersions, compareRights, moduleOf } from "../lib/modules.js";
+import { rightsPreview, activationPlan, activationOrder, registryView, compareVersions, compareRights, moduleOf, mergeRights, versionOf } from "../lib/modules.js";
 import { fakeApi, installDom, settle } from "../lib/testing.js";
 
 const catalog = {
@@ -81,11 +81,12 @@ const { BaseModuleConsole } = await import("../components/module-console.js");
 const modules = [{ name: "base", active: true, mandatory: true, requires: [] }, { name: "crm", active: false, requires: ["base"] }, { name: "sales", active: false, requires: ["crm"] }];
 const activation = (name) => ({ body: { module: name, txn: 42, rooms: [name], profiles: [], carriers: [], imprinted: 0,
   rights: (rightsPreview(catalog, name) ?? []).map(({ profile, art, types, room, color }) => ({ profile, art, types, room, color })) } });
+const dry = (name, change = (x) => x) => { const a = activation(name).body; return { body: change({ ...a, txn: 0, dry_run: true }) }; };
 
 function consoleWith(routes, operator = null) {
   const c = document.createElement("base-module-console");
   if (operator) c.setAttribute("mode", "operator");
-  c.api = fakeApi({ "GET /v1/modules": { body: modules }, "GET /v1/catalog": { body: catalog }, ...routes });
+  c.api = fakeApi({ "GET /v1/modules": { body: modules }, "GET /v1/catalog": { body: catalog }, "POST /v1/modules/crm/activate?dry_run=true": dry("crm"), ...routes });
   c.operatorApi = fakeOperator(operator ?? {});
   return c;
 }
@@ -105,12 +106,14 @@ test("red rights must be accepted before the activation is sent; requirements go
   document.connect(c);
   await settle();
   const p = c.prepare("sales");
+  await p.checked;
   assert.deepEqual(p.steps.map((s) => s.name), ["crm", "sales"]);
   assert.equal(await c.activate(), null, "not without accepting the red rights");
-  assert.ok(!c.api.calls.some((x) => x.method === "POST"));
+  const real = () => c.api.calls.filter((x) => x.method === "POST" && !x.path.includes("dry_run")).map((x) => x.path);
+  assert.deepEqual(real(), []);
   c.accept();
   const r = await c.activate();
-  assert.deepEqual(c.api.calls.filter((x) => x.method === "POST").map((x) => x.path), ["/v1/modules/crm/activate", "/v1/modules/sales/activate"]);
+  assert.deepEqual(real(), ["/v1/modules/crm/activate", "/v1/modules/sales/activate"]);
   assert.deepEqual(r.done.map((a) => [a.module, a.differences.length]), [["crm", 0], ["sales", 0]]);
   assert.equal(r.failed, null);
 });
@@ -119,7 +122,7 @@ test("a refusal stops the chain and is shown with its hint", async () => {
   const c = consoleWith({ "POST /v1/modules/crm/activate": { status: 422, body: { error_id: "profile.foreign_room", description: "a profile names a room that does not exist", hint: "activate the module the room belongs to first" } } });
   document.connect(c);
   await settle();
-  c.prepare("sales"); c.accept();
+  await c.prepare("sales").checked; c.accept();
   const r = await c.activate();
   assert.deepEqual(r, { done: [], failed: "crm" });
   assert.ok(c.textContent.includes("activate the module the room belongs to first"));
@@ -181,7 +184,7 @@ test("an activation already done counts, an unreadable answer counts as done, a 
   const c = consoleWith({ "POST /v1/modules/crm/activate": { status: 409, body: { error_id: "module.active", description: "module is already active" } }, "POST /v1/modules/sales/activate": { body: "not json" } });
   document.connect(c);
   await settle();
-  c.prepare("sales"); c.accept();
+  await c.prepare("sales").checked; c.accept();
   const r = await c.activate();
   assert.deepEqual(r.done.map((a) => [a.module, !!a.already, !!a.unreadable]), [["crm", true, false], ["sales", false, true]]);
   assert.equal(r.failed, null);
@@ -189,7 +192,87 @@ test("an activation already done counts, an unreadable answer counts as done, a 
   const d = consoleWith({ "GET /v1/catalog": { body: { modules: [], types: [] } } });
   document.connect(d);
   await settle();
-  d.prepare("crm");
+  await d.prepare("crm").checked;
   assert.equal(await d.activate(), null);
   assert.ok(!d.api.calls.some((x) => x.method === "POST"));
+});
+
+test("the dry run's colours win over the catalog's; rows only the server lists are added", () => {
+  const preview = rightsPreview(catalog, "crm");
+  const answered = preview.filter((r) => !r.extra).map(({ profile, art, types, room, color }) => ({ profile, art, types, room, color }));
+  answered[0] = { ...answered[0], color: "red" };
+  answered.pop();
+  answered.push({ profile: "crm:x", art: ["read"], types: ["crm:Contact"], room: "crm", color: "green" });
+  const m = mergeRights(preview, answered);
+  assert.equal(m.find((r) => r.profile === "crm:clerk" && r.art.includes("write")).color, "red");
+  assert.ok(!m.some((r) => r.profile === "crm:agent"), "a row the server does not list is left out");
+  assert.ok(m.some((r) => r.profile === "crm:x" && r.source === "server" && r.sign === null));
+  assert.ok(m.filter((r) => r.extra).every((r) => r.source === "catalog"), "extra rows stay");
+  assert.deepEqual(compareRights(m, answered), [], "what the dry run showed is what the activation is compared with");
+});
+
+test("versions: the loaded one, and a later installed one in force after the next start", () => {
+  assert.deepEqual(versionOf({ version: "0.4.0", sha256: "ab", latest: { version: "0.5.0", sha256: "cd" } }), { version: "0.4.0", sha256: "ab", bundled: false, pending: "0.5.0" });
+  assert.equal(versionOf({ version: "0.4.0", latest: null }).pending, null);
+  assert.equal(versionOf({}).version, null);
+});
+
+test("the dry run checks the first step; a later step of the chain keeps the catalog's preview", async () => {
+  const c = consoleWith({ "POST /v1/modules/crm/activate?dry_run=true": dry("crm", (a) => ({ ...a, imprinted: 3, rights: a.rights.map((r) => ({ ...r, color: "green" })) })) });
+  document.connect(c);
+  await settle();
+  const p = c.prepare("sales");
+  assert.equal(p.steps[0].check, "pending");
+  await p.checked;
+  assert.deepEqual(p.steps.map((s) => s.check), ["server", "catalog"]);
+  assert.ok(p.steps[0].rights.filter((r) => !r.extra).every((r) => r.color === "green"), "the server's colours");
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  assert.ok(text(c).includes("3 existing objects would receive imprinted types"));
+  assert.ok(text(c).includes("Checked by the server in a dry run") && text(c).includes("Preview from the catalog"));
+  assert.ok(!c.api.calls.some((x) => x.path === "/v1/modules/sales/activate?dry_run=true"), "sales needs crm active first");
+  assert.ok(!c.api.calls.some((x) => x.path === "/v1/modules/crm/activate"), "a dry run only");
+});
+
+test("a dry run the server refuses blocks the activation; an answer that is no dry run is not trusted", async () => {
+  const c = consoleWith({ "POST /v1/modules/crm/activate?dry_run=true": { status: 422, body: { error_id: "profile.guardian_not_allowed", description: "only base brings guardian profiles", hint: "remove the guardian profile" } } });
+  document.connect(c);
+  await settle();
+  const p = c.prepare("crm");
+  assert.equal(await c.activate(), null, "not while the server checks");
+  await p.checked;
+  c.accept();
+  assert.equal(p.steps[0].check, "failed");
+  assert.equal(await c.activate(), null);
+  assert.ok(!c.api.calls.some((x) => x.path === "/v1/modules/crm/activate"));
+  const d = consoleWith({ "POST /v1/modules/crm/activate?dry_run=true": activation("crm") });
+  document.connect(d);
+  await settle();
+  const q = await d.prepare("crm").checked;
+  assert.equal(q.steps[0].check, "failed", "no dry_run: true in the answer");
+});
+
+test("new red rights from the dry run must be accepted again", async () => {
+  const c = consoleWith({ "POST /v1/modules/crm/activate?dry_run=true": dry("crm", (a) => ({ ...a, rights: [...a.rights, { profile: "crm:x", art: ["write"], types: ["*"], room: "root", color: "red" }] })) });
+  document.connect(c);
+  await settle();
+  const p = c.prepare("crm");
+  c.accept();
+  await p.checked;
+  assert.equal(p.accepted, false);
+});
+
+test("the list shows the version, a pending one, modules not loaded and a stale state", async () => {
+  const mods = [{ name: "base", active: true, requires: [], version: "0.11.1" },
+    { name: "crm", active: false, requires: ["base"], version: "0.4.0", sha256: "ab", latest: { version: "0.5.0", sha256: "cd" }, stale: { error_id: "module.stale", description: "older module state" } },
+    { name: "sales", active: false, requires: ["crm"], loaded: false, loadError: { error_id: "module.untrusted", description: "not signed by a trusted key" } }];
+  const c = consoleWith({ "GET /v1/modules": { body: mods } });
+  document.connect(c);
+  await settle();
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  const all = text(c);
+  assert.ok(all.includes("0.4.0") && all.includes("0.5.0 installed, in force after the next start"));
+  assert.ok(all.includes("not loaded") && all.includes("not signed by a trusted key"));
+  assert.ok(all.includes("older module state"));
+  const buttons = (e) => (e?.children ?? []).flatMap((x) => (x instanceof HTMLElement ? [...(x.getAttribute("data-focus")?.startsWith("activate-") ? [x.getAttribute("data-focus")] : []), ...buttons(x)] : []));
+  assert.deepEqual(buttons(c), ["activate-crm"], "a module not loaded cannot be activated");
 });

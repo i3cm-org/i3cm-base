@@ -1,7 +1,8 @@
 // Logic of the module console without DOM: what an activation will grant, in which order
 // modules have to be activated, and what the registry offers next to what is installed.
-// The preview is read from the catalog (GET /v1/catalog lists installed modules, active or not);
-// the answer of POST /v1/modules/{m}/activate stays what counts.
+// The preview is read from the catalog (GET /v1/catalog lists installed modules, active or not) and
+// checked with a dry run of the activation where the server can run one (POST
+// /v1/modules/{m}/activate?dry_run=true); the answer of the activation itself stays what counts.
 
 /** The module a qualified name belongs to (`dms:Document` → `dms`), as the kernel reads it. */
 export const moduleOf = (name) => String(name ?? "").split(":")[0];
@@ -126,6 +127,37 @@ export function registryView(registry, installed) {
     const latest = list.find((e) => e.version === versions[0]);
     return { name, versions, latest: versions[0], requires: latest?.requires ?? [], installed: have.has(name), signedBy: latest?.key ?? null };
   });
+}
+
+/**
+ * The rights of the catalog preview as the server's dry run answered them: rows the server lists
+ * take its colour (sign, condition and reasons stay from the catalog, which the answer does not
+ * carry), rows only the server lists are added, rows the server does not list are left out.
+ * Rows marked `extra` (not listed by the server) are kept as they are. Each row says where its
+ * colour comes from (`source`: "server" or "catalog").
+ */
+export function mergeRights(preview, answered) {
+  const key = (r) => JSON.stringify([r.profile, [...(r.art ?? [])].sort(), [...(r.types ?? [])].sort(), r.room]);
+  const left = new Map();
+  for (const r of answered ?? []) (left.get(key(r)) ?? left.set(key(r), []).get(key(r))).push(r);
+  const out = [];
+  for (const r of preview ?? []) {
+    if (r.extra) { out.push({ ...r, source: "catalog" }); continue; }
+    const y = left.get(key(r))?.shift();
+    if (y) out.push({ ...r, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? r.reasons : [], source: "server" });
+  }
+  for (const list of left.values()) for (const y of list)
+    out.push({ profile: y.profile, sign: null, art: y.art ?? [], types: y.types ?? [], room: y.room, when: null, color: y.color === "red" ? "red" : "green", reasons: [], source: "server" });
+  return out;
+}
+
+/**
+ * The version state of an installed module (GET /v1/modules): the version loaded, and a later
+ * installed one that takes effect after the next start (`pending`).
+ */
+export function versionOf(m) {
+  return { version: m?.version ?? null, sha256: m?.sha256 ?? null, bundled: !!m?.bundled,
+    pending: m?.latest?.version && m.latest.version !== m.version ? m.latest.version : null };
 }
 
 /**
