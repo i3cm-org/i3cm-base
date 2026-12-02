@@ -2,6 +2,10 @@ import { el } from "../lib/dom.js";
 import { ApiError } from "../lib/api-error.js";
 import { rightsPreview, activationPlan, activationOrder, registryView, compareRights, mergeRights, versionOf, compareVersions } from "../lib/modules.js";
 
+/** The well-formed rights rows of a server answer (an answer that is not shaped as expected shows none). */
+const rightsOf = (a) => (Array.isArray(a?.rights) ? a.rights : [])
+  .filter((r) => r && typeof r === "object" && Array.isArray(r.art ?? []) && Array.isArray(r.types ?? []))
+  .map((r) => ({ ...r, art: r.art ?? [], types: r.types ?? [] }));
 /** A value for an attribute selector (CSS.escape where there is one). */
 const esc = (v) => (globalThis.CSS?.escape ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
 
@@ -109,7 +113,7 @@ export class BaseModuleConsole extends HTMLElement {
         // a server without dry runs has activated the module: say so, never assume it did not
         if (answer?.dry_run !== true) { await this.#activatedByCheck(p, s, answer); return p; }
         s.server = answer; s.check = "server";
-        s.rights = mergeRights(s.catalogRights, Array.isArray(answer.rights) ? answer.rights : []);
+        s.rights = mergeRights(s.catalogRights, rightsOf(answer));
         // red rights the person had not seen yet must be accepted again
         if (moreRed(before, redKeys()) && p.accepted) { p.accepted = false; p.reaccept = true; }
       } catch (e) {
@@ -128,7 +132,7 @@ export class BaseModuleConsole extends HTMLElement {
   /** A dry run answered as an activation (a server without dry runs): report it as done. */
   async #activatedByCheck(p, s, answer) {
     const a = answer && typeof answer === "object" ? answer : {};
-    const done = [{ ...a, module: s.name, notDry: true, differences: Array.isArray(a.rights) ? compareRights(s.rights, a.rights) : [] }];
+    const done = [{ ...a, module: s.name, notDry: true, differences: Array.isArray(a.rights) ? compareRights(s.rights, rightsOf(a)) : [] }];
     this.#prepared = null;
     this.#error = new Error(this.t("The server did not answer with a dry run; reload the page before activating."));
     const result = this.#result = { done, failed: null };
@@ -172,7 +176,7 @@ export class BaseModuleConsole extends HTMLElement {
         const fresh = this.dryRuns ? await this.#recheck(s) : "ok";
         if (fresh === "active") { done.push({ module: s.name, already: true, differences: [] }); continue; }
         // a server that ignored dry_run may have activated the step: say so, and go no further
-        if (fresh?.notDry) { done.push({ ...fresh.answer, module: s.name, notDry: true, differences: Array.isArray(fresh.answer.rights) ? compareRights(s.rights, fresh.answer.rights) : [] }); throw new Error(this.t("The server did not answer with a dry run; reload the page before activating.")); }
+        if (fresh?.notDry) { done.push({ ...fresh.answer, module: s.name, notDry: true, differences: Array.isArray(fresh.answer.rights) ? compareRights(s.rights, rightsOf(fresh.answer)) : [] }); throw new Error(this.t("The server did not answer with a dry run; reload the page before activating.")); }
         if (fresh === "changed") { recheck = true; break; }
         let answer;
         try {
@@ -184,7 +188,7 @@ export class BaseModuleConsole extends HTMLElement {
           if (e instanceof ApiError && e.error_id === "module.active") answer = { module: s.name, already: true };
           else throw e;
         }
-        done.push({ ...answer, module: answer.module ?? s.name, differences: answer.rights ? compareRights(s.rights, answer.rights) : [] });
+        done.push({ ...answer, module: answer.module ?? s.name, differences: Array.isArray(answer.rights) ? compareRights(s.rights, rightsOf(answer)) : [] });
       }
     } catch (e) { this.#error = e; }
     this.#busy = false;
@@ -222,7 +226,7 @@ export class BaseModuleConsole extends HTMLElement {
       throw e;
     }
     if (answer?.dry_run !== true) return { notDry: true, answer: answer && typeof answer === "object" ? answer : {} };
-    const now = mergeRights(s.catalogRights, Array.isArray(answer.rights) ? answer.rights : []);
+    const now = mergeRights(s.catalogRights, rightsOf(answer));
     const added = moreRed(redCount(s.rights), redCount(now));
     s.server = answer; s.check = "server"; s.rights = now;
     return added ? "changed" : "ok";
@@ -367,7 +371,7 @@ export class BaseModuleConsole extends HTMLElement {
           Array.isArray(a.carriers) && a.carriers.length ? `${t("Carriers")}: ${a.carriers.join(", ")}` : null, a.imprinted ? fill(t("{n} objects received imprinted types"), { n: a.imprinted }) : null].filter(Boolean).join(" · ")),
         a.differences.length ? el("div", { class: "error mc-diff", role: "alert" }, t("The server granted other rights than the preview showed:"),
           el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${d.preview} → ${d.server}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${d.right.room}`)))) : null,
-        this.#rightsTable((Array.isArray(a.rights) ? a.rights : []).filter((r) => r && typeof r === "object").map((r) => ({ ...r, art: Array.isArray(r.art) ? r.art : [], types: Array.isArray(r.types) ? r.types : [], reasons: [] }))))),
+        this.#rightsTable(rightsOf(a).map((r) => ({ ...r, reasons: [] }))))),
       res.failed ? el("p", { class: "error mc-failed", tabindex: "-1" }, fill(t("{name} was not activated."), { name: res.failed })) : null,
       res.done.length ? el("p", {}, t("Reload the page to see the views of the new modules."), " ",
         el("fluent-button", { size: "small", "data-focus": "reload", onclick: () => globalThis.location?.reload() }, t("Reload"))) : null);
