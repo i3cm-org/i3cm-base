@@ -15,7 +15,7 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
-import { answerOf } from "./lib/action-result.js";
+import { answerOf, writtenOf, refreshPlan } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
@@ -212,6 +212,33 @@ function treeItem(aspect, entry, parentName) {
     item.addEventListener("toggle", (ev) => { if (ev.target === item && item.expanded) expand(item); });
   }
   return item;
+}
+
+/** The tree items whose children are loaded: what an operation may have changed below them. */
+function loadedItems() {
+  const out = [];
+  for (const item of $("#tree").querySelectorAll("fluent-tree-item")) {
+    const i = info.get(item);
+    if (!i || i.more || !i.loaded) continue;
+    const childIds = [...item.children].map((c) => info.get(c)?.entry?.id).filter(Boolean);
+    out.push({ key: item, id: i.entry.id ?? null, childIds, current: current?.entry === i.entry });
+  }
+  return out;
+}
+/** Read the children of a tree item again; the item shown stays selected. */
+async function reloadItem(item) {
+  const i = info.get(item);
+  if (!i || i.more) return;
+  item.querySelectorAll(":scope > fluent-tree-item").forEach((x) => x.remove());
+  i.loaded = false;
+  item.append(el("fluent-tree-item", { slot: "item", class: "placeholder" }, "Loading…"));
+  await expand(item);
+  const shown = current?.entry;
+  if (!shown) return;
+  for (const c of item.querySelectorAll(":scope > fluent-tree-item")) {
+    const e = info.get(c)?.entry;
+    if (e && ((shown.id && e.id === shown.id) || (shown.node && e.node === shown.node))) { info.get(c).entry = shown; c.selected = true; break; }
+  }
 }
 
 async function expand(item, offset = 0) {
@@ -575,7 +602,14 @@ async function select(aspect, entry, parentName) {
     if (pending?.key === key) { b.result = pending.answer; requestAnimationFrame(() => b.out?.focusResult()); }
     b.addEventListener("started", () => { lastAction = null; });
     // kept only for the reload that follows; with a form open there is none, the answer stays where it is
-    b.addEventListener("done", (ev) => { if (current?.entry === entry && !formOpen()) { lastAction = { key, answer: ev.detail }; select(aspect, entry, parentName); } });
+    // what the operation wrote (`_written`) says what to show again: the node shown if it or what
+    // is below it changed, and the tree entries that list changed objects; without it, the node
+    b.addEventListener("done", (ev) => {
+      if (current?.entry !== entry) return;
+      const plan = refreshPlan(writtenOf(ev.detail), detail.node?.id ?? entry.id ?? null, loadedItems());
+      for (const item of plan.reload) reloadItem(item);
+      if (plan.node && !formOpen()) { lastAction = { key, answer: ev.detail }; select(aspect, entry, parentName); }
+    });
   });
   tabs([
     ...(isObject ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),

@@ -29,9 +29,47 @@ export function answerOf(text) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
-/** Read an operation's answer: { message, messageKey, messageArgs, files, open, rest } (rest: the other fields). */
+/**
+ * What an order or operation wrote, from `_written` of its answer (the server fills it, as far as
+ * the caller may read): `{created, updated, deleted, linked, unlinked, hidden, truncated}`, ids as
+ * strings; null when the answer carries none (then nothing is known about what changed).
+ */
+export function writtenOf(answer) {
+  const w = answer && typeof answer === "object" && !Array.isArray(answer) ? answer._written : null;
+  if (!w || typeof w !== "object" || Array.isArray(w)) return null;
+  const ids = (x) => (Array.isArray(x) ? x.filter((v) => typeof v === "string") : []);
+  return { created: ids(w.created), updated: ids(w.updated), deleted: ids(w.deleted), linked: ids(w.linked), unlinked: ids(w.unlinked),
+    hidden: Number.isSafeInteger(w.hidden) && w.hidden > 0 ? w.hidden : 0, truncated: w.truncated === true };
+}
+
+/**
+ * What to show again after an operation, from what it wrote:
+ *   written   writtenOf(answer), or null when the server named nothing (then: the node, as before)
+ *   currentId the object shown (null for a node without object)
+ *   items     the tree items whose children are loaded: [{key, id, childIds, current}]
+ * Returns `{node, reload}`: whether the node shown is read again, and the keys of the tree items
+ * whose children are read again. Changed or deleted objects reload the items that list them;
+ * new objects, links made or ended and writes the caller cannot see reload the item of the node
+ * shown, as do writes to its object itself (they can change what is below it). The node shown is
+ * read again when its object, its children (as far as the tree has read them) or anything not
+ * named by id (new objects, links, hidden writes) changed. An answer that wrote nothing reloads
+ * nothing.
+ */
+export function refreshPlan(written, currentId, items = []) {
+  if (!written) return { node: true, reload: [] };
+  const changed = new Set([...written.updated, ...written.deleted]);
+  const below = written.created.length > 0 || written.linked.length > 0 || written.unlinked.length > 0 || written.hidden > 0 || written.truncated;
+  const own = currentId != null && (changed.has(currentId) || written.created.includes(currentId));
+  const lists = (it) => (it.childIds ?? []).some((id) => changed.has(id));
+  // the node shown lists its children too (Contents): a changed child shows it again
+  const node = own || below || items.some((it) => it.current && lists(it));
+  const reload = items.filter((it) => lists(it) || (it.current && (below || own))).map((it) => it.key);
+  return { node, reload };
+}
+
+/** Read an operation's answer: { message, messageKey, messageArgs, files, open, written, rest } (rest: the other fields). */
 export function readResult(answer) {
-  const out = { message: null, messageKey: null, messageArgs: {}, files: [], open: null, rest: null, raw: answer };
+  const out = { message: null, messageKey: null, messageArgs: {}, files: [], open: null, written: null, rest: null, raw: answer };
   if (answer == null) return out;
   if (typeof answer !== "object" || Array.isArray(answer)) { out.rest = answer; return out; }
   const rest = { ...answer };
@@ -48,6 +86,8 @@ export function readResult(answer) {
     if (dropped.length) rest.files = dropped; else delete rest.files;
   }
   if (typeof answer.open === "string" && UUID.test(answer.open)) { out.open = answer.open; delete rest.open; }
+  // what the server says was written is not a detail of the answer
+  if ("_written" in answer) { out.written = writtenOf(answer); delete rest._written; }
   out.rest = Object.keys(rest).length ? rest : null;
   return out;
 }

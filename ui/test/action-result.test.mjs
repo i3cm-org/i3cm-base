@@ -82,3 +82,37 @@ test("the body of an answer: JSON, else text; empty is an empty answer, unreadab
   assert.equal(answerOf(null), null, "a body that could not be read shows nothing");
   assert.ok(readResult(answerOf("")), "an empty answer is shown");
 });
+
+test("_written: read from the answer, not shown under the details", async () => {
+  const { readResult, writtenOf } = await import("../lib/action-result.js");
+  const a = { message: "ok", _written: { created: [], updated: ["o1"], deleted: [], linked: [], unlinked: [], txn: 7, hidden: 0 } };
+  const r = readResult(a);
+  assert.equal(r.rest, null, "_written is no detail");
+  assert.deepEqual(r.written.updated, ["o1"]);
+  assert.equal(writtenOf({ x: 1 }), null);
+  assert.equal(writtenOf({ _written: [1] }), null);
+  assert.deepEqual(writtenOf({ _written: { updated: ["a", 3], hidden: 2, truncated: true } }), { created: [], updated: ["a"], deleted: [], linked: [], unlinked: [], hidden: 2, truncated: true });
+});
+
+test("what is shown again after an operation", async () => {
+  const { refreshPlan, writtenOf } = await import("../lib/action-result.js");
+  const w = (x) => writtenOf({ _written: x });
+  const items = [
+    { key: "root", id: null, childIds: ["p1", "p2"], current: false },
+    { key: "p1", id: "p1", childIds: ["c1", "c2"], current: true },
+    { key: "other", id: "x", childIds: ["y"], current: false },
+  ];
+  // no _written: the node, as before
+  assert.deepEqual(refreshPlan(null, "p1", items), { node: true, reload: [] });
+  // nothing written: nothing reloaded
+  assert.deepEqual(refreshPlan(w({}), "p1", items), { node: false, reload: [] });
+  // the object shown changed: it and the entries that list it
+  assert.deepEqual(refreshPlan(w({ updated: ["p1"] }), "p1", items), { node: true, reload: ["root", "p1"] });
+  // a child of the node shown deleted: the node (its contents) and its item
+  assert.deepEqual(refreshPlan(w({ deleted: ["c2"] }), "p1", items), { node: true, reload: ["p1"] });
+  // an object elsewhere changed: only the item that lists it
+  assert.deepEqual(refreshPlan(w({ updated: ["y"] }), "p1", items), { node: false, reload: ["other"] });
+  // something new or linked, or written out of sight: the node shown and its item
+  for (const x of [{ created: ["n"] }, { linked: ["l"] }, { hidden: 1 }, { truncated: true }])
+    assert.deepEqual(refreshPlan(w(x), "p1", items), { node: true, reload: ["p1"] }, JSON.stringify(x));
+});
