@@ -58,8 +58,9 @@ export function writtenOf(answer) {
  * grids, referenced values) is not known here. An answer that wrote nothing shows nothing again.
  * In the tree, after any write: the entries that list an updated or deleted object, the entries
  * without an object (views and aspect roots, whose members may have changed), and the entry of
- * the node the operation ran on when its object or something not named by id changed; after an
- * object was made or deleted also the entries above those, whose counts may have changed.
+ * the node the operation ran on when its object or something not named by id changed; and the
+ * entries above those, whose counts may have changed (always above an entry without an object;
+ * above the others after a delete or a change not named by id).
  */
 export function refreshPlan(written, currentId, items = []) {
   if (!written) return { node: true, reload: [] };
