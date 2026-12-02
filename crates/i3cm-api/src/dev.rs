@@ -27,8 +27,19 @@ fn typecat() -> PathBuf {
 fn types_dir() -> PathBuf {
     env_path("I3CM_TYPES_DIR", "types")
 }
+/// The modules directory the server was started with (`--modules-dir` or `I3CM_MODULES_DIR`).
+static MODULES_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Set the modules directory the server runs with (once, at start): templates, browser code and
+/// sources are read from there, also when it was given on the command line only.
+pub fn set_modules_dir(dir: PathBuf) {
+    let _ = MODULES_DIR.set(dir);
+}
+
+/// The modules directory: the one the server was started with, else `I3CM_MODULES_DIR`, else
+/// `deploy/modules` (development).
 pub fn modules_dir() -> PathBuf {
-    env_path("I3CM_MODULES_DIR", "deploy/modules")
+    MODULES_DIR.get().cloned().unwrap_or_else(|| env_path("I3CM_MODULES_DIR", "deploy/modules"))
 }
 
 #[derive(Deserialize)]

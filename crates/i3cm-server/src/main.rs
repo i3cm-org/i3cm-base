@@ -298,6 +298,8 @@ async fn main() -> Result<()> {
                 Err(_) => None,
             };
             if let Some(dir) = &cli.modules_dir {
+                // the API reads templates, browser code and sources from this directory
+                i3cm_api::dev::set_modules_dir(dir.clone());
                 i3cm_server::install::ensure_writable(dir)?;
                 // mandatory modules bundled with the image
                 if let Some(b) = std::env::var("I3CM_BUNDLED_MODULES").ok().filter(|b| !b.trim().is_empty()) {

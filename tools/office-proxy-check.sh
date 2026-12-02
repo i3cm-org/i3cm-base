@@ -98,7 +98,7 @@ bypasses() { # path prefix of a page that takes a WOPISrc
 
 start() { # offer
   OFFER=$1
-  "$BIN" offers enable "$OFFER" --public-url http://web --office-url http://web:9980 --dir "$D" >/dev/null
+  "$BIN" offers enable "$OFFER" --public-url http://web --office-url "${OFFICE_URL:-http://web:9980}" --dir "$D" >/dev/null
   # the check's own settings (the operator's file): no published ports, and an office subnet of
   # its own, so a running instance or another check on this host does not collide
   printf 'I3CM_OFFICE_BIND=127.0.0.1:0\nI3CM_UI_PORT=127.0.0.1:0\nI3CM_OFFICE_SUBNET=%s.0/24\nI3CM_OFFICE_DYNAMIC_RANGE=%s.128/25\nI3CM_OFFICE_PROXY_IP=%s.2\n' "$NET" "$NET" "$NET" >> "$D/offers/office.local.env"
@@ -117,7 +117,8 @@ start() { # offer
 # end to end: the kernel reads the discovery through the proxy's port and reports the office
 # configured, with the actions of the office's origin
 kernel_office() {
-  token=$(dc exec -T server /usr/local/bin/i3cm-server init-tenant "check-$OFFER" 2>/dev/null | sed -n 's/.*"token": *"\([^"]*\)".*/\1/p' | head -1)
+  want=${1:-http://web:9980}
+  token=$(dc exec -T server /usr/local/bin/i3cm-server init-tenant "check-$OFFER-$(date +%s)" 2>/dev/null | sed -n 's/.*"token": *"\([^"]*\)".*/\1/p' | head -1)
   [ -n "$token" ] || { echo "FAIL no tenant token from the kernel"; FAIL=1; return; }
   i=0
   while :; do
@@ -127,8 +128,8 @@ kernel_office() {
     sleep 5
   done
   case "$office" in
-    *'"configured":true'*'"origin":"http://web:9980"'*|*'"origin":"http://web:9980"'*'"configured":true'*)
-      echo "ok   the kernel reports the office configured: $(printf '%s' "$office" | grep -o '"[a-z]*":\["[^]]*' | wc -l) extensions, origin http://web:9980";;
+    *'"configured":true'*"\"origin\":\"$want\""*|*"\"origin\":\"$want\""*'"configured":true'*)
+      echo "ok   the kernel reports the office configured: $(printf '%s' "$office" | grep -o '"[a-z]*":\["[^]]*' | wc -l) extensions, origin $want";;
     *) echo "FAIL the kernel does not report the office configured: $(printf '%s' "$office" | head -c 300)"; FAIL=1;;
   esac
 }
@@ -201,6 +202,12 @@ start collabora && {
   dc restart office >/dev/null 2>&1; sleep 15
   case "$(docker exec "$PROJ-curl" curl -s --max-time 5 http://web:9981/hosting/discovery 2>/dev/null)" in *"<proof-key"*) echo "note proof key with 0600 (owner uid $(id -u)): announced";; *) echo "note proof key with 0600 (owner uid $(id -u)): not readable for the office (no proof key in the discovery)";; esac
 }
+
+# end to end behind TLS: an https office URL (I3CM_OFFICE_SCHEME=https, origin without :443); the
+# office is still reached over plain HTTP inside, as behind a TLS proxy in front
+OFFICE_URL=https://web
+start onlyoffice && kernel_office https://web
+OFFICE_URL=
 
 # an office network of an earlier version (no subnet): Compose must refuse, never go on silently
 dc down -v --remove-orphans >/dev/null 2>&1 || true

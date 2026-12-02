@@ -3948,6 +3948,24 @@ fn urlencode(s: &str) -> String {
 /// A signed package of the example module in `work/dist` (key in `work`); returns the package
 /// path and the public key.
 fn example_package(work: &Path, version: &str) -> (PathBuf, String) {
+    example_package_from(work, version, &root().join("examples/example-module"))
+}
+
+/// The example module packed from a copy whose `module.version` is `version` (other contents, so
+/// another checksum than [`example_package`]).
+fn example_package_changed(work: &Path, version: &str) -> (PathBuf, String) {
+    let src = work.join("example-module");
+    std::fs::create_dir_all(&src).unwrap();
+    let st = Command::new("cp").arg("-r").arg(root().join("examples/example-module/i3cm")).arg(&src).status().unwrap();
+    assert!(st.success());
+    let m = src.join("i3cm/module.ts");
+    let text = std::fs::read_to_string(&m).unwrap();
+    assert!(text.contains(r#"version: "1.0.0""#));
+    std::fs::write(&m, text.replace(r#"version: "1.0.0""#, &format!(r#"version: "{version}""#))).unwrap();
+    example_package_from(work, version, &src)
+}
+
+fn example_package_from(work: &Path, version: &str, repo: &Path) -> (PathBuf, String) {
     let root = root();
     let pack = root.join("tools/typecat/pack.mjs");
     std::fs::create_dir_all(work).unwrap();
@@ -3957,7 +3975,7 @@ fn example_package(work: &Path, version: &str) -> (PathBuf, String) {
     let st = Command::new("node")
         .arg(&pack)
         .arg(root.join("types"))
-        .arg(root.join("examples/example-module"))
+        .arg(repo)
         .arg("--wasm")
         .arg(root.join("examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm"))
         .args(["--version", version, "--out"])
@@ -4111,6 +4129,51 @@ fn guardian_profiles_cannot_be_reached_by_detours() {
     });
 }
 
+/// A container whose modules volume keeps an earlier package than the one installed last (its own
+/// volume, blue/green, a volume restored apart from the database) keeps loading it: every package
+/// installed on the instance counts, its signature checked under the current trust. A package
+/// never installed, or one whose key is no longer trusted, stays out.
+#[test]
+fn a_container_keeps_an_earlier_installed_package() {
+    use i3cm_server::install::{install_with, installed_packages, trust_check, Trust, Verdict};
+    rt().block_on(async {
+        let (_, _) = example();
+        let db = db_named("mhistory_test");
+        let work = std::env::temp_dir().join(format!("i3cm-mhistory-test-{}", uuid::Uuid::new_v4()));
+        let (v1, key1) = example_package(&work.join("v1"), "0.9.0");
+        // the later version (other contents) signed by another trusted key of the publisher
+        let (v2, key2) = example_package_changed(&work.join("v2"), "1.0.1");
+        let base = i3cm_server::default_catalog();
+        let prod = Trust { keys: vec![key1, key2], allow_unsigned: false };
+        // container A installs 0.9.0 on its own modules volume
+        let mods_a = work.join("modules-a");
+        std::fs::create_dir_all(&mods_a).unwrap();
+        install_with(&db, &base, &mods_a, &v1, &prod).await.unwrap();
+        // container B installs 1.0.1 on another volume, same database
+        let mods_b = work.join("modules-b");
+        std::fs::create_dir_all(&mods_b).unwrap();
+        install_with(&db, &base, &mods_b, &v2, &prod).await.unwrap();
+        let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let latest: String = c.query_one("SELECT version FROM module_install WHERE name='example'", &[]).await.unwrap().get(0);
+        assert_eq!(latest, "1.0.1", "the catalog's latest");
+        assert_ne!(std::fs::read(&v1).unwrap(), std::fs::read(&v2).unwrap(), "two different packages");
+        // A restarts: its kept 0.9.0 is still accepted
+        let installed = installed_packages(&db).await.unwrap();
+        let check = |mods: &std::path::Path, trust: &Trust| {
+            let p = mods.join("example.json");
+            let bytes = std::fs::read(&p).unwrap();
+            let part: i3cm_core::catalog::Catalog = serde_json::from_slice(&bytes).unwrap();
+            trust_check(mods, None, trust, &installed)(&p, &bytes, &part)
+        };
+        assert!(matches!(check(&mods_a, &prod), Verdict::Verified(_)), "A keeps its earlier package");
+        assert!(matches!(check(&mods_b, &prod), Verdict::Verified(_)), "B its later one");
+        // the key no longer trusted: dropped all the same
+        let nokey = Trust { keys: vec![], allow_unsigned: false };
+        assert!(matches!(check(&mods_a, &nokey), Verdict::Drop(ref id, _) if id == "module.untrusted"));
+    });
+}
+
 /// Modules are checked like workers at every start: a kept package signed by a key trusted now,
 /// holding the files in use; the image's bundle is trusted through the image; a module whose key
 /// was removed stays out on production (loads untrusted on development) and comes back with the
@@ -4149,8 +4212,8 @@ fn module_packages_are_checked_at_every_start() {
         assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
         // a kept package that is validly signed but not the one installed (module_install) stays
         // out: an older or never installed package does not load
-        let other = std::collections::BTreeMap::from([("example".to_string(), "0".repeat(64))]);
-        assert!(matches!(trust_check(&mods, None, &prod, &other)(&p, &bytes, &part), Verdict::Drop(_, ref h) if h.contains("not the one installed")));
+        let other = std::collections::BTreeMap::from([("example".to_string(), std::collections::BTreeSet::from(["0".repeat(64)]))]);
+        assert!(matches!(trust_check(&mods, None, &prod, &other)(&p, &bytes, &part), Verdict::Drop(_, ref h) if h.contains("not one installed")));
         assert!(matches!(trust_check(&mods, None, &prod, &std::collections::BTreeMap::new())(&p, &bytes, &part), Verdict::Drop(..)));
         // a file changed by hand no longer matches the kept package
         let wasm = std::fs::read(mods.join("example.wasm")).unwrap();

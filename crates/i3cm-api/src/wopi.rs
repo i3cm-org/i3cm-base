@@ -82,10 +82,18 @@ pub fn action_url(urlsrc: &str, wopi_src: &str) -> String {
 /// The origin (scheme, host, port) of a URL, for the content security policy.
 /// Scheme and host in lower case, the default port (80 for http, 443 for https) left out, so
 /// equal origins compare equal.
+/// No origin (so nothing matches it) for a URL with user information (`user@host`), a backslash,
+/// whitespace or control characters, or another scheme than http and https.
 pub fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
     let host = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    if host.contains('@') || host.contains('\\') || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
     let host = match (scheme.as_str(), host.rsplit_once(':')) {
         ("http", Some((h, "80"))) | ("https", Some((h, "443"))) => h.to_string(),
         _ => host,
@@ -133,7 +141,8 @@ pub fn allowed_origin(discovery_url: &str, office_origin: Option<&str>) -> Optio
 /// Only actions on the allowed origin (see [`allowed_origin`]): an office page elsewhere would
 /// stay blank, and the browser is never sent to another origin.
 pub fn same_origin(actions: Vec<Action>, want: Option<String>) -> Vec<Action> {
-    let (keep, drop): (Vec<_>, Vec<_>) = actions.into_iter().partition(|a| origin_of(&a.urlsrc) == want);
+    // fail closed: without a known origin nothing is kept
+    let (keep, drop): (Vec<_>, Vec<_>) = actions.into_iter().partition(|a| want.is_some() && origin_of(&a.urlsrc) == want);
     if !drop.is_empty() {
         tracing::warn!(dropped = drop.len(), origin = ?want, "WOPI discovery: actions on another origin than the office's are left out");
     }
@@ -671,6 +680,47 @@ mod tests {
         // only the discovery's origin (the one the CSP allows)
         let kept = same_origin(a.clone(), allowed_origin("http://o:9980/hosting/discovery", None));
         assert_eq!(kept.iter().map(|x| x.ext.as_str()).collect::<Vec<_>>(), vec!["docx"]);
+    }
+
+    /// Origins compare safely: user information, a backslash or another scheme give none (so
+    /// nothing matches), IPv6 hosts keep their brackets, a trailing dot is another host, case and
+    /// the default port do not count; without a known origin no action is kept.
+    #[test]
+    fn origins_fail_closed() {
+        let o = |u: &str| origin_of(u);
+        let table: &[(&str, Option<&str>)] = &[
+            ("http://web:9980/x", Some("http://web:9980")),
+            ("HTTP://WEB:9980/X", Some("http://web:9980")),
+            ("https://Office.Example.com:443/x", Some("https://office.example.com")),
+            ("http://[::1]:9980/x", Some("http://[::1]:9980")),
+            ("http://[::1]:80/x", Some("http://[::1]")),
+            ("http://[::1]/x", Some("http://[::1]")),
+            ("http://web.:9980/x", Some("http://web.:9980")),
+            ("http://user@web:9980/x", None),
+            ("http://user:pw@web:9980/x", None),
+            ("http://web:9980@evil.example/x", None),
+            ("http://evil.example\\@web:9980/x", None),
+            ("http://web :9980/x", None),
+            ("javascript://web:9980/x", None),
+            ("ftp://web:9980/x", None),
+            ("web:9980/x", None),
+        ];
+        for (url, want) in table {
+            assert_eq!(o(url).as_deref(), *want, "{url}");
+        }
+        assert_ne!(o("http://web.:9980/"), o("http://web:9980/"), "a trailing dot is another host");
+        let actions = parse_actions(r#"<wopi-discovery><net-zone><app name="w">
+            <action ext="docx" name="edit" urlsrc="http://web:9980/a?"/>
+            <action ext="odt" name="edit" urlsrc="http://user@web:9980/a?"/>
+            <action ext="xlsx" name="edit" urlsrc="http://web.:9980/a?"/>
+            <action ext="pptx" name="edit" urlsrc="HTTP://WEB:9980/a?"/>
+            </app></net-zone></wopi-discovery>"#)
+        .unwrap();
+        let kept = same_origin(actions.clone(), allowed_origin("http://web:9981/hosting/discovery", Some("http://web:9980")));
+        // the parser already drops an action whose scheme is not lowercase http(s): fail closed
+        assert_eq!(kept.iter().map(|a| a.ext.as_str()).collect::<Vec<_>>(), vec!["docx"]);
+        assert!(same_origin(actions, None).is_empty(), "no known origin: nothing kept");
+        assert_eq!(allowed_origin("not a url", Some("user@evil")), None);
     }
 
     /// The offers read the discovery on a port of the proxy that is not published (9981); its

@@ -76,6 +76,21 @@ Without Docker, build with `cargo build --release -p i3cm-server -p i3cm-cli` an
 > and do not repair it. Mixed operation can therefore leave tenants with the rights of the other
 > version. From 0.11.1 on, rolling deploys between versions work as described there.
 
+**Module packages and several containers.** All containers of an instance should share one
+modules volume. The database records every package ever installed per module
+(`module_install_history`, besides the latest in `module_install`): a container whose own modules
+volume keeps an earlier installed package (blue/green deployments, a volume restored apart from the
+database) still loads it, provided its signature verifies under the trust it has now; a package
+never installed on the instance, or one whose key is no longer trusted, stays out
+(`module.untrusted`). Rolling a module back means installing the old package again
+(`module install <package>`); it then is the latest again.
+
+**Modules with lifecycle hooks need a semantic version.** A module that declares `activate` or
+`upgrade` hooks must give `module.version` as `MAJOR.MINOR.PATCH` (optionally `-pre-release` and
+`+build`): the kernel runs `upgrade` only for a higher version, compared by semantic versioning,
+and typecat refuses such a module without one (`typecat.lifecycle_version`). Check this before
+upgrading a module that gains such hooks.
+
 **Order of an upgrade from 0.11.0.** Read the 0.11.1 entries of the list below and the upgrade
 notes in [CHANGELOG.md](../../CHANGELOG.md) first, and take a backup
 ([tokens-backup-fuse.md](tokens-backup-fuse.md#backups)). Steps 1, 3 and 4 concern only an instance
@@ -187,8 +202,9 @@ use: a package signed by a key that was removed from `I3CM_TRUSTED_KEYS` or `I3C
 an unsigned package, or files that differ from the kept package (`<module>.json`, `<module>.wasm`)
 keep the module out on a production instance (`module.untrusted`); a development instance loads it,
 listed with `"trusted": false`. Give the key back and restart, and it loads again. The kept package
-must also be the one recorded at installation (`module_install`): an older package, or one of a module
-never installed, keeps the module out even when it is validly signed. The mandatory modules of the
+must also be one recorded at installation on this instance (`module_install_history`): an earlier
+installed package still loads (see [Upgrades](#upgrades)), a package never installed here keeps the
+module out even when it is validly signed. The mandatory modules of the
 image need no package: a module whose catalog part is byte for byte the bundle's
 (`I3CM_BUNDLED_MODULES`), with the same files, is trusted through the image; once you install another
 version over it, its package counts.

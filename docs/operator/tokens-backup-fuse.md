@@ -22,6 +22,11 @@ modules directory (installed packages and their sources). The staging area (`sta
 unassigned uploads and need not be saved. Restore the modules directory and `blobs/` first, then the
 database, then start the server with the same catalog and modules.
 
+Back up and restore the database and the modules volume together, from the same point in time. A
+modules volume restored apart from the database still loads packages the database records as
+installed at some point (their signatures checked under the current trust); a package the restored
+database never saw installed stays out (`module.untrusted`) until it is installed again.
+
 The database holds the instance's secrets (table `instance_secret`), among them the key that
 signs precompiled workers on the modules volume (`workers/.cache`). Every database dump contains
 it: whoever has a dump and write access to the modules volume can make cache files the server

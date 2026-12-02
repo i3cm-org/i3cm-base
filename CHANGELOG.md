@@ -8,6 +8,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ### Security and correctness
 
+- A container whose modules volume keeps an earlier installed package of a module no longer leaves
+  it out as `module.untrusted`: every package installed on the instance is recorded, and its
+  signature is still checked under the current trust at every start.
+- Module templates and browser files are served from the modules directory given with
+  `--modules-dir` also when `I3CM_MODULES_DIR` is not set.
+- Office discovery: origins with user information, a backslash or another scheme than http(s)
+  match nothing; without a known origin no action is kept.
 - `attach` runs the `create` hooks of the attached type (the hook sees `op` in the shape of
   `create`, with `op.op = "attach"`), and `detach` runs its `delete` hooks; before, attaching a type
   bypassed its checking hooks. `move` still runs no hook.
@@ -182,3 +189,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - Every database dump now contains the secret that signs precompiled workers: protect dumps like
   the server.
 - Keep the modules directory writable by the server's user only.
+- All containers of an instance should share one modules volume; back up and restore the
+  database and the modules volume together. The database keeps every package installed per module
+  (`module_install_history`): a container whose volume keeps an earlier installed package still
+  loads it (signature checked under the current trust). Rolling a module back means installing the
+  old package again.
+- Modules with `activate` or `upgrade` hooks need `module.version` as `MAJOR.MINOR.PATCH`
+  (semantic versioning); typecat refuses them otherwise.

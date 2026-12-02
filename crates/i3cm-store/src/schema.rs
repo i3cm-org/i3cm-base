@@ -94,6 +94,11 @@ DO $$ BEGIN
 END $$;
 CREATE TABLE IF NOT EXISTS txn_audit (tenant_id uuid NOT NULL, txn bigint NOT NULL, seq int NOT NULL, depth int NOT NULL, module text, function text, identity uuid NOT NULL, action text NOT NULL, target text, PRIMARY KEY (tenant_id, txn, seq));
 CREATE TABLE IF NOT EXISTS module_install (name text PRIMARY KEY, version text NOT NULL, sha256 text NOT NULL, installed_at timestamptz NOT NULL DEFAULT now(), catalog jsonb NOT NULL);
+-- every package ever installed per module (module_install holds the latest): a container whose
+-- kept package is an earlier one (its own modules volume, blue/green, a volume restored apart from
+-- the database) still finds it accepted; its signature is checked under the current trust anyway
+CREATE TABLE IF NOT EXISTS module_install_history (name text NOT NULL, version text NOT NULL, sha256 text NOT NULL, installed_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (name, sha256));
+INSERT INTO module_install_history (name, version, sha256, installed_at) SELECT name, version, sha256, installed_at FROM module_install ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS module_active (tenant_id uuid NOT NULL, name text NOT NULL, activated_at timestamptz NOT NULL DEFAULT now(), txn bigint, PRIMARY KEY (tenant_id, name));
 -- the module version a tenant last ran its lifecycle hooks for (`on: activate`, `on: upgrade`)
 CREATE TABLE IF NOT EXISTS module_version (tenant_id uuid NOT NULL, name text NOT NULL, version text, PRIMARY KEY (tenant_id, name));

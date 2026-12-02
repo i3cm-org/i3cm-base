@@ -265,19 +265,31 @@ pub fn kept_package(dir: &Path, module: &str) -> (PathBuf, PathBuf) {
 /// Note shown while a missing package is fetched from the registry.
 pub const FETCHING: &str = "no kept package; it is fetched from the registry (I3CM_REGISTRY) and the module loads after the next start";
 
-/// The checksums of installed packages (`module_install`: name → SHA-256); empty when the
-/// database has none yet (a new database without the table). A database that cannot be read is
-/// an error: the start stops with the cause instead of leaving every packaged module out with a
-/// misleading reason.
-pub async fn installed_packages(db_url: &str) -> Result<BTreeMap<String, String>> {
+/// The checksums of every package installed per module (`module_install` and its history
+/// `module_install_history`: name → SHA-256s); empty when the database has none yet (a new
+/// database without the tables). A database that cannot be read is an error: the start stops with
+/// the cause instead of leaving every packaged module out with a misleading reason.
+pub async fn installed_packages(db_url: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let (client, conn) = tokio_postgres::connect(db_url, tokio_postgres::NoTls).await.context("cannot connect to the database to read the installed packages")?;
     let task = tokio::spawn(conn);
-    let exists: bool = client.query_one("SELECT to_regclass('module_install') IS NOT NULL", &[]).await.context("cannot read the installed packages")?.get(0);
-    let rows = if exists {
-        client.query("SELECT name, sha256 FROM module_install", &[]).await.context("cannot read the installed packages (module_install)")?.iter().map(|r| (r.get::<_, String>(0), r.get::<_, String>(1))).collect()
-    } else {
-        BTreeMap::new()
-    };
+    let r = client
+        .query_one("SELECT to_regclass('module_install') IS NOT NULL, to_regclass('module_install_history') IS NOT NULL", &[])
+        .await
+        .context("cannot read the installed packages")?;
+    let (latest, history): (bool, bool) = (r.get(0), r.get(1));
+    let mut rows: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut sql = vec![];
+    if latest {
+        sql.push("SELECT name, sha256 FROM module_install");
+    }
+    if history {
+        sql.push("SELECT name, sha256 FROM module_install_history");
+    }
+    for q in sql {
+        for r in client.query(q, &[]).await.context("cannot read the installed packages (module_install)")? {
+            rows.entry(r.get::<_, String>(0)).or_default().insert(r.get::<_, String>(1));
+        }
+    }
     drop(client);
     let _ = task.await;
     Ok(rows)
@@ -321,7 +333,7 @@ pub fn from_bundle(dir: &Path, bundled: Option<&Path>, name: &str) -> bool {
 /// instances load them marked untrusted. The checksums of the checked code and browser files are
 /// returned ([`Verdict::Verified`]): code is compiled, and files are served, only while they are
 /// still these.
-pub fn trust_check<'a>(dir: &'a Path, bundled: Option<&'a Path>, trust: &'a Trust, installed: &'a BTreeMap<String, String>) -> impl Fn(&Path, &[u8], &Catalog) -> Verdict + 'a {
+pub fn trust_check<'a>(dir: &'a Path, bundled: Option<&'a Path>, trust: &'a Trust, installed: &'a BTreeMap<String, BTreeSet<String>>) -> impl Fn(&Path, &[u8], &Catalog) -> Verdict + 'a {
     move |_p: &Path, bytes: &[u8], part: &Catalog| {
         let Some(name) = part.modules.first().map(|m| m.name.clone()) else { return Verdict::Drop("module.bad_part".into(), "module part without module".into()) };
         if let Some(b) = bundled
@@ -344,8 +356,11 @@ pub fn trust_check<'a>(dir: &'a Path, bundled: Option<&'a Path>, trust: &'a Trus
         if !signed_by(&pkg, &sig, &trust.keys) {
             return refuse(format!("the kept package of {name} is not signed by a key the server trusts now; install it again with a trusted signature"));
         }
-        if installed.get(&name) != Some(&hex_sha(&pkg)) {
-            return refuse(format!("the kept package of {name} is not the one installed (module_install); install it again"));
+        // any package once installed on this instance counts (an earlier version kept on its own
+        // modules volume, a rollback); one never installed does not; the signature was checked
+        // above under the current trust
+        if !installed.get(&name).is_some_and(|s| s.contains(&hex_sha(&pkg))) {
+            return refuse(format!("the kept package of {name} is not one installed on this instance (module_install); install it again"));
         }
         // the files in use are the package's: catalog part and code
         let files = match verify_with(&pkg, None, &Trust { keys: vec![], allow_unsigned: true }) {
@@ -661,6 +676,11 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     tx.execute(
         "INSERT INTO module_install (name, version, sha256, catalog) VALUES ($1,$2,$3,$4) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version, sha256=EXCLUDED.sha256, catalog=EXCLUDED.catalog, installed_at=now()",
         &[&module, &version, &sha, &serde_json::to_value(&part)?],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO module_install_history (name, version, sha256) VALUES ($1,$2,$3) ON CONFLICT (name, sha256) DO UPDATE SET installed_at=now()",
+        &[&module, &version, &sha],
     )
     .await?;
     // files: all written to temporary names before the commit, renamed after it; a failure before
