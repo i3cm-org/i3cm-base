@@ -31,7 +31,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/objects/{id}/wopi-session", "Session pass for an online office (WOPI): {mode: view|edit} -> access_token, access_token_ttl, wopiSrc, actionUrl"),
     ("get", "/v1/office", "Whether an online office is set up, its origin and the extensions it opens per action"),
     ("get", "/v1/objects/{id}/locks", "How an object is locked (mode, scope, holder, expiry; no lock ids)"),
-    ("get", "/v1/objects/{id}/wopi-buffer", "Autosave buffer of the online office after its lock ended"),
+    ("get", "/v1/objects/{id}/wopi-buffer", "Autosave buffer of the online office (kept while its lock runs and 7 days after its last write)"),
     ("delete", "/v1/objects/{id}/wopi-buffer", "Discard the autosave buffer"),
     ("post", "/v1/objects/{id}/wopi-buffer/adopt", "Take the autosave buffer as the new version"),
     ("get", "/wopi/files/{id}", "WOPI CheckFileInfo (the office calls it with access_token and proof)"),

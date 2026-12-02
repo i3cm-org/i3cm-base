@@ -183,7 +183,7 @@ impl Store {
             .map_err(db)?
             .get(0);
         if n >= MAX_OPEN_UPLOADS {
-            return Err(BaseError::conflict("upload.too_many_open", "too many open uploads for this account").hint("assign open uploads in an order or let them expire").with("limit", MAX_OPEN_UPLOADS.to_string()));
+            return Err(BaseError::conflict("upload.too_many_open", "too many open uploads for this account").hint("assign completed uploads in an order or delete them (DELETE /v1/uploads/{id}); open ones expire").with("limit", MAX_OPEN_UPLOADS.to_string()));
         }
         Ok(())
     }

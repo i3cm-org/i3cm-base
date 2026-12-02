@@ -395,10 +395,13 @@ customElements.define("base-action", BaseAction);
 const loadedModules = new Set();
 /** Active modules with browser code: name -> { ui, i18n } (from GET /v1/modules). */
 let moduleInfo = new Map();
+/** Modules the server reports without a template file (GET /v1/modules `template: false`): not asked for. */
+let noTemplate = new Set();
 async function loadModule(ns) {
   if (loadedModules.has(ns)) return;
   loadedModules.add(ns);
   try {
+    if (noTemplate.has(ns)) throw null;
     const r = await fetch(`modules/${encodeURIComponent(ns)}.html`, { cache: "no-cache" });
     if (r.ok) {
       const doc = new DOMParser().parseFromString(await r.text(), "text/html");
@@ -786,6 +789,7 @@ async function start() {
   const aspects = await (await api("/v1/aspects")).json();
   const mods = await api("/v1/modules").then((r) => r.json()).catch(() => []);
   moduleInfo = new Map(mods.filter((m) => m.active && m.ui).map((m) => [m.name, { ui: m.ui, i18n: m.i18n ?? {} }]));
+  noTemplate = new Set(mods.filter((m) => m.template === false).map((m) => m.name));
   const names = new Set([...aspects.filter((a) => a.name.includes(":")).map((a) => a.name.split(":")[0]), ...moduleInfo.keys()]);
   await Promise.all([...names].map(loadModule));
   const tree = $("#tree");

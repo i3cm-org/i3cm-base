@@ -385,7 +385,7 @@ fn proof_key(dir: &Path) -> Result<()> {
 pub fn external(dir: &Path, office_url: &str, public_url: &str) -> Result<()> {
     let env = env_file(public_url, office_url)?;
     write(dir, "office/external.yaml", include_str!("../../../deploy/offers/office/external.yaml"))?;
-    write(dir, "office.env", &env)?;
+    write_private(dir, "office.env", &env)?;
     local_files(dir)?;
     println!("start: docker compose -f compose.ui.yaml -f offers/office/external.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env up -d");
     Ok(())
@@ -536,6 +536,8 @@ mod tests {
             assert!(main.contains(r#"if ($args ~ "(^|&)[A-Za-z0-9_-]*[^A-Za-z0-9_=&-]")"#) && main.contains(r#"if ($args ~* "(^|&)wopisrc=.*&wopisrc=")"#), "{}: parameter names guarded", o.name);
             assert!(!main.contains("hosting/discovery"), "{}: discovery not from outside", o.name);
             assert!(conf.contains("listen 9981;") && yaml.contains("I3CM_WOPI_DISCOVERY: http://web:9981/hosting/discovery"), "{}: the kernel's port", o.name);
+            // the actions name the office URL, not the discovery's port: the kernel keeps them
+            assert!(yaml.split("  web:").next().unwrap().contains("I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}"), "{}: the server knows the office origin", o.name);
             assert!(!yaml.contains("9981:"), "{}: the kernel's port is not published", o.name);
             let log = conf.lines().find(|l| l.starts_with("log_format office_noquery")).unwrap();
             assert!(!log.contains("$request_uri") && !log.contains("$args") && !log.contains("$query_string") && !log.contains("\"$request\""), "{}: {log}", o.name);
@@ -544,6 +546,8 @@ mod tests {
         assert!(c.contains("$office_log_path") && c.contains("~^/cool/ /cool/-;"), "collabora: the document path (with its token) is not logged");
         assert!(c.contains("^/(cool|lool)/${I3CM_WOPI_PATH_RX}"), "collabora: document paths of this instance only");
         assert!(c.contains(r#"location ~ "^/browser/[^/]+/(?!admin/)""#) && !c.contains("location ^~ /browser/"), "collabora: the editor's assets, not the admin console");
+        assert!(c.contains(r#"location ~ "^/(cool|lool)/(ws|collab/ws|clipboard|media)$""#), "collabora: the WebSocket, clipboard and media with a WOPISrc");
+        assert!(c.contains(r#"if ($request_uri ~* "^/(cool|lool)/[^?]*(\.|%2e)(\.|%2e)")"#), "collabora: no `..` in the raw document path");
     }
 
     /// The WOPISrc filter of the proxy, as nginx applies it (`~`, case-sensitive, anchored in the template):
@@ -595,7 +599,7 @@ mod tests {
         let (_, yaml) = o.files.iter().find(|(p, _)| p.ends_with(".yaml")).unwrap();
         let (_, conf) = o.files.iter().find(|(p, _)| p.ends_with(".conf")).unwrap();
         assert!(yaml.contains("JWT_ENABLED: \"true\"") && yaml.contains("JWT_SECRET: ${I3CM_OFFICE_JWT:?"), "JWT on");
-        assert!(!conf.contains("X-Forwarded-Proto $scheme"), "the forwarded scheme of a TLS proxy is kept");
+        assert!(conf.contains("proxy_set_header X-Forwarded-Proto ${I3CM_OFFICE_SCHEME};") && !conf.contains("$http_x_forwarded_proto"), "the configured scheme, never the client's");
         assert!(conf.contains("frame-ancestors 'self' ${I3CM_PUBLIC_URL}"), "the office frames its own editor, otherwise only the WOPI host");
         // ONLYOFFICE 10 calls the WOPI host (a private address) only when its IP filter names it:
         // the proxy's fixed address in a fixed subnet, nothing broader

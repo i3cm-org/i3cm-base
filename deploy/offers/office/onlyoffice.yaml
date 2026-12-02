@@ -42,6 +42,8 @@ services:
       I3CM_PUBLIC_URL: ${I3CM_PUBLIC_URL:?set I3CM_PUBLIC_URL}
       # the discovery on the proxy's port for the kernel (not published); closed from outside
       I3CM_WOPI_DISCOVERY: http://web:9981/hosting/discovery
+      # the office's pages must be on the office URL the browser uses (not the discovery's port)
+      I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}
   web:
     environment:
       I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}

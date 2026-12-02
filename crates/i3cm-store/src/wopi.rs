@@ -19,7 +19,7 @@ pub const LOCK_TTL_SECS: f64 = 30.0 * 60.0;
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Longest lock id (WOPI with `SupportsExtendedLockLength`).
 pub const MAX_LOCK_ID: usize = 1024;
-/// How long an autosave buffer stays after its lock ended.
+/// How long an autosave buffer stays after its last write (it stays at least while its lock runs).
 pub const BUFFER_DAYS: f64 = 7.0;
 
 /// A session pass as resolved from its token.

@@ -4859,6 +4859,7 @@ fn the_live_instance_started_last_decides_which_catalog_a_tenant_follows() {
         let mods: Value = reqwest::Client::new().get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
         let example = mods.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
         assert_eq!(example["stale"]["error_id"], json!("module.stale"), "{example}");
+        assert!(example["template"].is_boolean(), "whether the module brings a template: {example}");
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert_ne!(sync_state(&c, t, &cy).await.as_deref(), Some("stale"), "Y's record stands");
         // a rollback: an instance of X started after Y brings the tenant back to X first

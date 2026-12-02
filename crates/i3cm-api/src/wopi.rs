@@ -122,13 +122,20 @@ pub fn parse_actions(xml: &str) -> Result<Vec<Action>, String> {
     }
 }
 
-/// Only actions on the origin the discovery was read from: the page's content security policy
-/// allows that one origin (`I3CM_OFFICE_ORIGIN`), an office page elsewhere would stay blank.
-pub fn same_origin(actions: Vec<Action>, discovery_url: &str) -> Vec<Action> {
-    let want = origin_of(discovery_url);
+/// The origin the office's pages must be on: the office URL the browser uses
+/// (`I3CM_OFFICE_ORIGIN`, the one origin the content security policy allows); without it, the
+/// origin of the discovery URL. The discovery may be read elsewhere (the offers read it on a port
+/// of the proxy that is not published), its pages must still be on the office's origin.
+pub fn allowed_origin(discovery_url: &str, office_origin: Option<&str>) -> Option<String> {
+    office_origin.map(str::trim).filter(|s| !s.is_empty()).and_then(origin_of).or_else(|| origin_of(discovery_url))
+}
+
+/// Only actions on the allowed origin (see [`allowed_origin`]): an office page elsewhere would
+/// stay blank, and the browser is never sent to another origin.
+pub fn same_origin(actions: Vec<Action>, want: Option<String>) -> Vec<Action> {
     let (keep, drop): (Vec<_>, Vec<_>) = actions.into_iter().partition(|a| origin_of(&a.urlsrc) == want);
     if !drop.is_empty() {
-        tracing::warn!(dropped = drop.len(), origin = ?want, "WOPI discovery: actions on another origin than the discovery are left out");
+        tracing::warn!(dropped = drop.len(), origin = ?want, "WOPI discovery: actions on another origin than the office's are left out");
     }
     keep
 }
@@ -247,7 +254,13 @@ pub async fn fetch_discovery(url: &str) -> Result<Discovery, String> {
     }
     let xml = String::from_utf8_lossy(&body);
     let (current, old) = parse_discovery(&xml)?;
-    Ok(Discovery { current, old, actions: same_origin(parse_actions(&xml)?, url) })
+    let want = allowed_origin(url, std::env::var("I3CM_OFFICE_ORIGIN").ok().as_deref());
+    let actions = same_origin(parse_actions(&xml)?, want.clone());
+    // without an action the office is not usable: an error, so the reader tries again (backoff)
+    if actions.is_empty() {
+        return Err(format!("discovery {url}: no action on the office origin {}", want.unwrap_or_default()));
+    }
+    Ok(Discovery { current, old, actions })
 }
 
 /// .NET ticks (100 ns since 0001-01-01) of 1970-01-01.
@@ -656,8 +669,27 @@ mod tests {
         assert_ne!(origin_of("https://o:80/x"), origin_of("https://o/x"));
         assert!(parse_actions(r#"<!DOCTYPE x><wopi-discovery/>"#).is_err());
         // only the discovery's origin (the one the CSP allows)
-        let kept = same_origin(a, "http://o:9980/hosting/discovery");
+        let kept = same_origin(a.clone(), allowed_origin("http://o:9980/hosting/discovery", None));
         assert_eq!(kept.iter().map(|x| x.ext.as_str()).collect::<Vec<_>>(), vec!["docx"]);
+    }
+
+    /// The offers read the discovery on a port of the proxy that is not published (9981); its
+    /// actions name the office's origin (9980). They are kept when that is the configured office
+    /// origin; actions on any other origin are still left out.
+    #[test]
+    fn discovery_on_another_port_keeps_the_office_origin() {
+        let xml = r#"<wopi-discovery><net-zone><app name="writer">
+            <action ext="docx" name="edit" urlsrc="http://web:9980/hosting/wopi/word/edit?"/>
+            <action ext="odt" name="edit" urlsrc="http://evil.example/x?"/>
+            <action ext="xlsx" name="edit" urlsrc="http://web:9981/hosting/wopi/cell/edit?"/>
+            </app></net-zone></wopi-discovery>"#;
+        let a = parse_actions(xml).unwrap();
+        let kept = same_origin(a.clone(), allowed_origin("http://web:9981/hosting/discovery", Some("http://web:9980")));
+        assert_eq!(kept.iter().map(|x| x.ext.as_str()).collect::<Vec<_>>(), vec!["docx"], "the office's origin only");
+        // https behind a TLS proxy: the default port does not count
+        assert_eq!(allowed_origin("http://web:9981/hosting/discovery", Some("https://office.example.com/")), Some("https://office.example.com".into()));
+        // without a configured origin, the discovery's own origin (the earlier behaviour)
+        assert!(same_origin(a, allowed_origin("http://web:9981/hosting/discovery", Some(" "))).iter().all(|x| x.ext == "xlsx"));
     }
 
     #[test]

@@ -249,7 +249,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("upload.part_conflict", "send each part with the same bytes when repeating it"),
     ("upload.staging_full", "complete or cancel open uploads, or try again later"),
     ("upload.too_large", "send the file in parts within the documented limit"),
-    ("upload.too_many_open", "complete or cancel open uploads first"),
+    ("upload.too_many_open", "assign completed uploads in an order or delete them (DELETE /v1/uploads/{id}); open ones expire"),
     ("value.invalid", "send a value of the attribute's type; for a choice, one of the values named in `allowed`"),
     ("value.out_of_range", "send a value within the documented range"),
     ("value.not_unique", "choose a value no other object has"),

@@ -668,6 +668,8 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 // browser code: the entry under modules/<name>/ and the texts for t(key)
                 "ui": x.ui,
                 "i18n": if x.ui.is_some() { json!(x.i18n) } else { Value::Null },
+                // the module brings a template file (modules/<name>.html): the frame asks only then
+                "template": dev::modules_dir().join("ui").join(format!("{}.html", x.name)).is_file(),
                 "loaded": true,
                 // development instances load modules whose package is not trusted, marked so
                 "trusted": !m.store.model.untrusted.contains(&x.name),
