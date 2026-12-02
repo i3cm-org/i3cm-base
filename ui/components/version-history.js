@@ -4,12 +4,16 @@ import { versionList, diffStates, changeCount, showValue } from "../lib/versions
 const T0 = (s) => s;
 let instances = 0;
 const T_VALUE = new Set(["own", "implied"]);
+/** What changed in a version (`kinds` of the list), as shown. */
+const KIND = { created: "created", state: "deleted or restored", attributes: "attributes", type: "types", content: "content", text: "texts", reference: "references", hidden: "not visible to you" };
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
 const errLine = (e) => el("div", { class: "error" }, e?.message ?? String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
 
 /**
  * <base-version-history>: the versions of one object (GET /v1/objects/{id}/versions) newest first,
- * with time and account. A version opens the object as it was then (GET /v1/objects/{id}?at=v);
+ * with time, account and what changed (`kinds`: attributes, references, content, …; a version
+ * whose changes the caller may not read shows as hidden). The server pages the list: "Load more"
+ * shows more of the page read and then reads the next page (`I3cm-Next`). A version opens the object as it was then (GET /v1/objects/{id}?at=v);
  * two versions marked A and B are compared attribute by attribute (added, removed, changed;
  * "only changes" hides the rest). Properties: `api`, `t` (texts), `objectId` (set it last: it loads).
  * Accounts are shown by display name where the caller may read them, else by id.
@@ -28,9 +32,10 @@ export class BaseVersionHistory extends HTMLElement {
   #states = new Map();
   #seq = 0;               // a newer load, open or compare makes older answers void
   #uid = ++instances;     // radio groups per instance
-  #current = null;        // _version of the current state
+  #current = null;        // the newest version: the current state
+  #next = null;           // the server's next page (I3cm-Next), null at the end
 
-  set objectId(id) { this.#id = id; this.#versions = null; this.#view = null; this.#a = this.#b = null; this.#current = null; this.#states.clear(); this.load(); }
+  set objectId(id) { this.#id = id; this.#versions = null; this.#view = null; this.#a = this.#b = null; this.#current = null; this.#next = null; this.#states.clear(); this.load(); }
   get objectId() { return this.#id; }
   get view() { return this.#view; }
 
@@ -38,26 +43,27 @@ export class BaseVersionHistory extends HTMLElement {
     const seq = ++this.#seq, id = this.#id;
     this.#error = null; this.render();
     try {
-      const [list, cur] = await Promise.all([
-        // the server pages the list: the newest page (up to 1000 versions) is the one shown
-        this.api(`/v1/objects/${encodeURIComponent(id)}/versions?newest=true`).then((r) => r.json()),
-        this.api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()),
-      ]);
+      // every version the object had, newest first; the first page holds the current one
+      const { list, next } = await this.#page(id, null);
       const vs = versionList(list);
-      // the list names versions in which the object's own data changed; a newer version of the
-      // object (e.g. a changed reference) is shown on top as the current state
-      if (cur?._version != null && !vs.some((v) => v.version === cur._version))
-        vs.unshift({ version: cur._version, at: null, account: null, previous: vs[0]?.version ?? null, unlisted: true });
       await this.#loadNames(vs.slice(0, this.pageSize));
       if (seq !== this.#seq) return;
-      this.#current = cur?._version ?? null;
+      this.#current = vs[0]?.version ?? null;
       this.#versions = vs;
+      this.#next = next;
       this.#shown = this.pageSize;
       // marked in advance: the newest version (B) and the one before it (A); compared on request
       if (vs.length > 1) { this.#a = vs[1].version; this.#b = vs[0].version; }
       else if (vs.length) this.#b = vs[0].version;
     } catch (e) { if (seq !== this.#seq) return; this.#error = e; this.#versions ??= []; }
     this.render();
+  }
+
+  /** One page of the list, newest first, and where the next one starts (null at the end). */
+  async #page(id, after) {
+    const r = await this.api(`/v1/objects/${encodeURIComponent(id)}/versions?newest=true${after != null ? `&after=${encodeURIComponent(after)}` : ""}`);
+    const next = r.headers?.get?.("I3cm-Next") ?? null;
+    return { list: await r.json(), next: next === "" ? null : next };
   }
 
   async #loadNames(vs) {
@@ -106,14 +112,28 @@ export class BaseVersionHistory extends HTMLElement {
     return this.#view;
   }
 
+  /** Show more versions: of the page read, then the next page of the server. */
   async more() {
-    const id = this.#id;
-    this.#shown += this.pageSize;
-    await this.#loadNames(this.#versions.slice(0, this.#shown));
-    // only another object makes the answer void (an open or compare meanwhile does not)
-    if (id !== this.#id || !this.#versions) return;
+    const id = this.#id, versions = this.#versions;
+    if (!versions || this.#loadingMore) return;
+    this.#loadingMore = true;
+    try {
+      if (this.#shown >= versions.length && this.#next != null) {
+        const { list, next } = await this.#page(id, this.#next);
+        // only another object (or a reload) makes the answer void (an open or compare meanwhile does not)
+        if (id !== this.#id || versions !== this.#versions) return;
+        const known = new Set(versions.map((v) => v.version));
+        this.#versions = versionList([...versions, ...list.filter((v) => !known.has(v.version))]);
+        this.#next = next;
+      }
+      this.#shown += this.pageSize;
+      await this.#loadNames(this.#versions.slice(0, this.#shown));
+      if (id !== this.#id) return;
+    } catch (e) { if (id === this.#id) this.#error = e; }
+    finally { this.#loadingMore = false; }
     this.render();
   }
+  #loadingMore = false;
 
   render() {
     const active = globalThis.document?.activeElement;
@@ -130,21 +150,22 @@ export class BaseVersionHistory extends HTMLElement {
     const who = (a) => (a ? this.#names.get(a) ?? a : "—");
     const radio = (side, v) => el("input", { type: "radio", name: `vh-${this.#uid}-${side}`, "data-focus": `${side}-${v.version}`, "aria-label": fill(t(side === "a" ? "Side A, version {v}" : "Side B, version {v}"), { v: v.version }), checked: (side === "a" ? this.#a : this.#b) === v.version, onchange: () => this.mark(side, v.version) });
     const list = el("table", { class: "vh-list" },
-      el("thead", {}, el("tr", {}, ...[t("Version"), t("Time"), t("Account"), "A", "B", t("Action")].map((h) => el("th", { scope: "col" }, h)))),
+      el("thead", {}, el("tr", {}, ...[t("Version"), t("Time"), t("Account"), t("Changed"), "A", "B", t("Action")].map((h) => el("th", { scope: "col" }, h)))),
       el("tbody", {}, vs.slice(0, this.#shown).map((v, i) => el("tr", { "data-version": v.version, class: this.#view?.version === v.version ? "vh-open" : "" },
-        el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : "", v.unlisted ? el("div", { class: "gv-info" }, t("changes the list does not name")) : null),
-        el("td", {}, when(v.at)), el("td", {}, v.unlisted ? "" : who(v.account)),
+        el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : ""),
+        el("td", {}, when(v.at)), el("td", {}, who(v.account)),
+        el("td", { class: "vh-kinds" }, (v.kinds ?? []).map((k) => t(KIND[k] ?? k)).join(", ")),
         el("td", {}, radio("a", v)), el("td", {}, radio("b", v)),
         el("td", {}, el("fluent-button", { size: "small", "data-focus": `show-${v.version}`, onclick: () => this.#reveal(this.open(v.version)) }, t("Show")), " ",
           v.previous != null ? el("fluent-button", { size: "small", "data-focus": `changes-${v.version}`, onclick: () => this.#reveal(this.compare(v.previous, v.version)) }, t("Changes")) : null)))));
     this.replaceChildren(el("div", { class: "vh" },
       vs.length ? el("div", { class: "vh-bar" },
-        el("span", { class: "gv-info" }, fill(t("{n} versions"), { n: vs.length })),
+        el("span", { class: "gv-info" }, fill(t("{n} versions"), { n: this.#next != null ? `${vs.length}+` : vs.length })),
         el("fluent-button", { size: "small", appearance: "primary", "data-focus": "compare", disabled: this.#a == null || this.#b == null || this.#a === this.#b, onclick: () => this.#reveal(this.compare()) }, t("Compare A with B")),
         el("label", {}, el("input", { type: "checkbox", "data-focus": "only", checked: this.#onlyChanges, onchange: (ev) => { this.#onlyChanges = !!ev.target.checked; this.render(); } }), " ", t("only changes"))) : this.#error ? null : el("p", { class: "empty" }, t("No versions.")),
       this.#error ? errLine(this.#error) : null,
       vs.length ? list : null,
-      vs.length > this.#shown ? el("fluent-button", { size: "small", "data-focus": "more", onclick: () => this.more() }, t("Load more")) : null,
+      vs.length > this.#shown || this.#next != null ? el("fluent-button", { size: "small", "data-focus": "more", onclick: () => this.more() }, t("Load more")) : null,
       this.#view ? (this.#view.diff ? this.#renderDiff() : this.#renderState()) : null));
   }
 
