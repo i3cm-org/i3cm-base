@@ -404,9 +404,12 @@ impl Workers {
         let mut broken = BTreeMap::new();
         let cache = Cache::new(dir, &engine, trust.cache_key);
         let mut compiled = 0u64;
-        // cache files of the workers that load (any other goes: another package, another
-        // wasmtime, a worker no longer trusted or installed)
+        // cache files of the workers that load (others go: untrusted packages at once, unused ones
+        // of this wasmtime after an hour, other wasmtimes after 30 days)
         let mut keep = std::collections::BTreeSet::new();
+        // packages whose signature check failed or that are no longer trusted: their cache files
+        // go at once, whatever their age
+        let mut revoked: Vec<String> = vec![];
         let mut names: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect()).unwrap_or_default();
         names.sort();
         for d in names {
@@ -414,7 +417,7 @@ impl Workers {
             if name.starts_with('.') {
                 continue;
             }
-            let one = || -> std::result::Result<(Loaded, bool), String> {
+            let mut one = || -> std::result::Result<(Loaded, bool), String> {
                 let manifest_bytes = std::fs::read(d.join("worker.json")).map_err(|e| format!("worker.json: {e}"))?;
                 let manifest = Manifest::parse(&manifest_bytes).map_err(|e| e.description.to_string())?;
                 if manifest.name != name {
@@ -434,6 +437,7 @@ impl Workers {
                     _ => false,
                 };
                 if sha256_hex(&pkg) != record.sha256 || sha256_hex(&wasm) != record.wasm_sha256 || sha256_hex(&manifest_bytes) != record.manifest_sha256 || !sig_ok {
+                    revoked.extend([record.sha256.clone(), sha256_hex(&pkg)]);
                     return Err("files changed since the installation (checksum mismatch); install the package again".into());
                 }
                 // the signature first: nothing of an untrusted package is unpacked or compiled
@@ -441,6 +445,7 @@ impl Workers {
                 // trust as of now: a key removed from the trust list no longer vouches for it
                 let key = sig.as_deref().and_then(|s| (trust.verify)(&pkg, s));
                 if key.is_none() && !trust.allow_untrusted {
+                    revoked.push(record.sha256.clone());
                     return Err(if sig.is_some() {
                         "the signature was not made by a key this instance trusts (was the key removed from the trust list?); install a package signed by a trusted key".into()
                     } else {
@@ -472,6 +477,9 @@ impl Workers {
                     broken.insert(name, why);
                 }
             }
+        }
+        for sha in &revoked {
+            cache.drop_package(sha, &keep);
         }
         cache.prune(&keep);
         let ticks = Arc::new(AtomicU64::new(0));
@@ -833,6 +841,20 @@ impl Cache {
         f.write_all(bytes)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
+    }
+
+    /// Remove the cache files of a package (every engine) at once: its signature check failed or
+    /// it is no longer trusted. A file a worker of this process loaded (`keep`) stays.
+    fn drop_package(&self, sha: &str, keep: &std::collections::BTreeSet<String>) {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
+        let prefix = format!("{sha}-");
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(&prefix) && n.ends_with(".cwasm") && !keep.contains(&n) {
+                tracing::info!(file = %n, "precompiled worker of a package no longer trusted removed");
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 
     /// Remove what nobody uses any more: this engine's cache files not named in `keep` once they

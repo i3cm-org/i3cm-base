@@ -5452,22 +5452,25 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
         std::fs::set_permissions(cache.join(&f), std::fs::Permissions::from_mode(0o666)).unwrap();
         assert_eq!(load(&foreign).compiled(), 1, "the writable file is compiled again");
     }
-    // the key withdrawn on a production instance: the signed worker does not load; its file
-    // stays for an hour (another live process of the engine may still use it), then goes
-    let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
-    let w = load(&with_key(&prod));
-    assert!(w.list().iter().all(|x| !x["loadError"].is_null()), "{:?}", w.list());
-    assert_eq!(cwasm().len(), 2, "young files stay: {:?}", files(&cache));
-    drop(w);
     let age = |f: &str, secs: u64| {
         let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
         std::fs::File::options().write(true).open(cache.join(f)).unwrap().set_modified(t).unwrap();
     };
-    for f in cwasm() {
-        age(&f, 2 * 3600);
-    }
+    // a file of this engine that no worker of the process uses, but of a trusted package (another
+    // live process may use it): stays while young, goes after an hour unchanged
+    let unused = format!("{}-{}", "ab".repeat(32), cwasm()[0].split_once('-').unwrap().1);
+    std::fs::copy(cache.join(cwasm()[0].clone()), cache.join(&unused)).unwrap();
+    drop(load(&with_key(&trusted)));
+    assert!(files(&cache).contains(&unused), "young unused file stays: {:?}", files(&cache));
+    age(&unused, 2 * 3600);
+    drop(load(&with_key(&trusted)));
+    assert!(!files(&cache).contains(&unused), "unused for an hour: removed: {:?}", files(&cache));
+    // the key withdrawn on a production instance: the signed worker does not load and its file
+    // goes at once (also the unsigned one's, which production refuses); the other engine's stays
+    let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
     let w = load(&with_key(&prod));
-    assert!(cwasm().is_empty(), "unused for an hour: removed: {:?}", files(&cache));
+    assert!(w.list().iter().all(|x| !x["loadError"].is_null()), "{:?}", w.list());
+    assert!(cwasm().is_empty(), "untrusted: removed at once: {:?}", files(&cache));
     assert!(files(&cache).contains(&"other-0000000000000000.cwasm".to_string()), "the other engine's file stays");
     drop(w);
     // another engine's file goes after 30 days unchanged

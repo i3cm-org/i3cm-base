@@ -28,9 +28,10 @@ hash and the code, so a file is valid only for the package and wasmtime it was m
 following links and only when it belongs to the server's user and nobody else may write it,
 checks the HMAC over the bytes read and loads the code from those bytes; a file that fails any of
 this is removed and the worker compiled again. The cache is used only after the package's
-signature check. At the start, files of this wasmtime that no worker of the process uses (trust
-withdrawn, package replaced) are removed once they are unchanged for an hour (another live
-container of the same version may still use a younger one), temporary files after an hour, and
+signature check. At the start, the files of a package whose signature check fails or that is no
+longer trusted are removed at once; other files of this wasmtime that no worker of the process
+uses (a package replaced) go once they are unchanged for an hour (another live container of the
+same version may still use a younger one), temporary files after an hour, and
 files of other wasmtime versions after 30 days unchanged, so containers of two versions can share
 the volume. `I3CM_WORKER_CACHE=off`
 turns the cache off (every start compiles).
