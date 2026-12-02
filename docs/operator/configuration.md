@@ -47,7 +47,8 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_ALLOW_DEVELOPMENT` | off | `true`, `1` or `yes` (any case): development tenants may be created, and module packages without a trusted signature are installed (with a warning); `false`, `0`, `no`, empty or unset: off; any other value stops every command |
 | — | `I3CM_PUBLIC_URL` | unset | address of the web interface (`https://erp.example.org`); invitation links start with it, and the online office signs its calls with it (required with `I3CM_WOPI_DISCOVERY`, in both proof modes: without it the server does not start) |
 | — | `I3CM_WOPI_DISCOVERY` | unset (online office off) | discovery URL of the online office (`https://office.example.com/hosting/discovery`); the server reads the office's proof keys and pages from it at start (retrying from 5 s up to every 5 minutes until it answers), every 12 hours and early after a failed proof (keys rotate; at most once a minute); no redirects, at most 1 MiB, no document type declarations. With it, `I3CM_PUBLIC_URL` is required |
-| web | `I3CM_OFFICE_ORIGIN` | empty | origin of the online office (`https://office.example.com`): added to `frame-src` and `form-action` of the page's content security policy, so the office page may be framed and receive the session form. `i3cm-server offers` sets it |
+| — | `I3CM_OFFICE_ORIGIN` (read by the server) | the discovery URL's origin | the office origin the browser uses (`https://office.example.com`): the server keeps only the discovery's pages (actions) on this origin, the one the content security policy allows; actions on any other origin are left out, and a discovery without one counts as failed (read again). Needed when the discovery is read elsewhere: the offers read it on the proxy's unpublished port `web:9981` and set this to the office URL |
+| — | `I3CM_OFFICE_ORIGIN` (read by the web proxy of `compose.ui.yaml`, not by the server) | empty | the same origin for the web proxy (`https://office.example.com`): added to `frame-src` and `form-action` of the page's content security policy, so the office page may be framed and receive the session form. `i3cm-server offers` sets it |
 | — | `I3CM_WOPI_PROOF` | `enforce` | `enforce`: WOPI calls without a valid proof of the office are refused; `log`: in development tenants a bad proof is only logged (other tenants: as `enforce`) |
 | — | `I3CM_TRUSTED_PROXIES` | unset | addresses or CIDR ranges of proxies whose `X-Real-IP` names the client (redeem limit per address); unset: the peer address counts |
 | — | `I3CM_DEV_HTTP` | off | `true`, `1` or `yes`: plain-HTTP development instance, device cookies of development tenants go without `Secure` (warning at start); never on a production instance; other values as for `I3CM_ALLOW_DEVELOPMENT` |
@@ -55,10 +56,19 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_TYPECAT` | image: `/opt/i3cm/typecat/typecat.mjs` | `typecat` for source checks |
 | — | `I3CM_TYPES_DIR` | image: `/opt/i3cm/types` | type sources of the kernel for source checks |
 | — | `I3CM_TIMEZONE` | UTC | zone of `today()` for tenants without a `timeZone` of their own and of the clock time `TIME()` in display texts: an IANA name (`Europe/Berlin`, with summer time) or a fixed offset `±HH:MM` (`+01:00`, no summer time). Anything else (`+1`, a misspelt name, names only PostgreSQL knows such as `posix/…`) stops the start (`config.bad_value`) |
+| — | `I3CM_MODULE_SYNC_SLOTS` | (`--pool` − 3) / 3, at least 1 | module syncs of tenants at the same time in this container; a larger value is lowered to the default (see [tenants-and-modules.md](tenants-and-modules.md#module-sync-and-several-containers)) |
+| — | `I3CM_MODULE_SYNC_LOCK_TIMEOUT` | `30` | seconds a module sync waits for the tenant's sync lock |
+| — | `I3CM_INSTANCE_HEARTBEAT` | `10` | seconds between the heartbeats of a serving container |
+| — | `I3CM_INSTANCE_ALIVE` | `60` | seconds after its last heartbeat a container counts as live; keep it several heartbeats long |
+| — | `I3CM_INSTANCE_GRACE` | `300` | seconds a container that stopped counting as live still decides for the tenants it synced |
+| — | `I3CM_WORKER_SLOTS` | `4` | workers computing at the same time in this container (previews and module code together); a value that is no number above 0 keeps the default |
+| — | `I3CM_WORKER_CACHE` | on | `off`: precompiled workers are neither read from nor written to the modules volume (every start compiles) |
 | — | `RUST_LOG` | `info` | log filter; logs go to stderr |
 
 Settings are never dropped silently: a value the server cannot use stops the start with a message that
-says what to change.
+says what to change. The exceptions are named in the table ("keeps the default"), and the sync and
+instance settings (`I3CM_MODULE_SYNC_SLOTS`, `I3CM_MODULE_SYNC_LOCK_TIMEOUT`, `I3CM_INSTANCE_HEARTBEAT`,
+`I3CM_INSTANCE_ALIVE`, `I3CM_INSTANCE_GRACE`): a value that is not a number takes the default.
 
 Build only: `I3CM_REV` (`docker build --build-arg I3CM_REV=$(git rev-parse --short=12 HEAD)`) stamps the
 source revision into the binaries.
@@ -94,9 +104,36 @@ one; `I3CM_TEST_CATALOG` selects the catalog for them.
 `i3cm-server offers list` names what may be added. `i3cm-server offers enable collabora|onlyoffice
 --public-url <instance URL> --office-url <office origin> [--dir <directory of compose.ui.yaml, default: the current directory>]`
 writes the overlay `offers/office/<name>.yaml` (with its proxy configuration) and the settings
-`offers/office.env`; `offers external <office origin>` does the same for an office run elsewhere. The
-command starts nothing; the operator runs
+`offers/office.env`. The command needs no database and starts nothing; the operator runs
 `docker compose -f compose.ui.yaml -f offers/office/<name>.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env up -d`.
+How to run the command (on the host, or in a one-shot container of the server image) and who
+owns the files afterwards: [office.md](office.md#running-offers-enable).
+
+`offers external <office origin> --public-url <instance URL> [--dir …]` is for an office run
+elsewhere: it writes `offers/office/external.yaml`, `offers/office.env` and the two `.local`
+files, and starts no office and no office proxy. The server then reads the discovery at
+`<office origin>/hosting/discovery` and keeps only its pages on that origin
+(`I3CM_OFFICE_ORIGIN`); the proxy rules, the office network and the pinned version below do not
+apply to it.
+
+This section is the reference of the settings and of what the proxies do. Running an office in
+production (Collabora CODE or a subscription, hardening, updates, the proof key, ONLYOFFICE's
+saving, a checklist and the manual checks) is described in [office.md](office.md).
+
+| Setting | Written to | Default | Meaning |
+|---|---|---|---|
+| `I3CM_PUBLIC_URL`, `I3CM_OFFICE_URL` | `offers/office.env` | from `--public-url`, `--office-url` | the instance (the WOPI host) and the office origin as the browser sees them |
+| `I3CM_OFFICE_HOST`, `I3CM_OFFICE_SCHEME`, `I3CM_OFFICE_TLS` | `offers/office.env` | from the office URL | host (with port), scheme and whether TLS ends in front; the proxies send host and scheme to the office |
+| `I3CM_OFFICE_BIND` | `offers/office.env` | `127.0.0.1:9980`; the bare port for an `http://` office URL with a port other than 80 | where the web proxy's office port is published |
+| `I3CM_OFFICE_TAG` | `offers/office.env` | ONLYOFFICE `10.0.0.1`, Collabora `26.04.6.2.1` | version of the office image; required, no fallback to `latest` |
+| `I3CM_OFFICE_MEMORY` | — | Collabora `2g`, ONLYOFFICE `4g` | memory limit of the office container |
+| `I3CM_OFFICE_JWT` | `offers/office.env` (ONLYOFFICE) | random, kept on later runs | secret of ONLYOFFICE's editor API |
+| `I3CM_WOPI_SRC_RX`, `I3CM_WOPI_SRC_RX_ENC`, `I3CM_WOPI_PATH_RX` | `offers/office.env` | from the public URL | the files of this instance as the proxies accept them (WOPISrc plain, URL-encoded, and inside a Collabora document path) |
+| `I3CM_OFFICE_SUBNET`, `I3CM_OFFICE_DYNAMIC_RANGE`, `I3CM_OFFICE_PROXY_IP` | `offers/office.env` | `172.31.250.0/24`, `172.31.250.128/25`, `172.31.250.2` | the office network and the proxy's fixed address in it |
+
+Change any of them in `offers/office.local.env`, never in `offers/office.env`. The overlays also set
+`I3CM_WOPI_DISCOVERY` and `I3CM_OFFICE_ORIGIN` for the server and `I3CM_OFFICE_ORIGIN` for the web
+proxy (see the server's table above).
 
 > **Plain `http://` office URL with a port:** `offers enable` then publishes that port on **all
 > addresses** of the host (`I3CM_OFFICE_BIND=<port>`). That is meant for a test without a TLS proxy;
@@ -106,7 +143,7 @@ command starts nothing; the operator runs
 * **Your settings stay yours.** `offers enable` regenerates the overlay (`offers/office/*`) and
   `offers/office.env` every time: do not edit them, your edits would be lost. It never touches
   `offers/office.local.env` and `offers/office.local.yaml`: it creates them once (if absent, in one
-  step) and leaves them as they are. Put every change there (image tag `I3CM_OFFICE_TAG`, memory
+  step, with mode 0600) and leaves them as they are. Put every change there (image tag `I3CM_OFFICE_TAG`, memory
   `I3CM_OFFICE_MEMORY`, `I3CM_OFFICE_BIND`, the office subnet; another image or limits in the
   YAML); later files win. `offers/office.env` holds the ONLYOFFICE secret `I3CM_OFFICE_JWT`: it is
   written with mode 0600 from the start, and the secret survives a new `offers enable`.
@@ -124,12 +161,16 @@ command starts nothing; the operator runs
 * The office calls the WOPI host at `I3CM_PUBLIC_URL`. The server reads the discovery (actions and
   proof keys) on a second port of the proxy, `web:9981`, which is not published; the proxy sends the
   configured office host there, so the pages the discovery names are the ones the browser reaches.
-  From outside, the discovery is closed.
+  From outside, the discovery is closed. Because the discovery is read on another address than the
+  office's, the overlays give the server the office origin (`I3CM_OFFICE_ORIGIN`): it keeps only
+  the discovery's pages on that origin, and a discovery without any counts as failed and is read
+  again.
 * Collabora signs its calls with a proof key the image does not generate: `offers enable collabora`
   writes one with `openssl` into `offers/office/keys/` (kept on later runs; the directory 0700 from
   the start). Collabora reads the key as its own user (uid 1001) through a bind mount, so the key must
   be readable for that user: run as root, `offers enable` gives it to uid 1001 with mode 0600;
-  otherwise it stays 0644, protected only by its directory.
+  otherwise it stays 0644, protected only by its directory. Rootless Docker, `userns-remap` and
+  images running as another user: [office.md](office.md#the-collabora-proof-key).
 * Tenants activate the module `office` to get "Open in office" next to files the office opens.
 * Behind TLS the outer proxy terminates it; the overlay then tells the office (`I3CM_OFFICE_TLS`).
 * **The office proxies deny by default.** Only what the editor needs passes; everything else
@@ -142,10 +183,16 @@ command starts nothing; the operator runs
     conversion, commands, the builder, info, the welcome page, discovery, capabilities and the
     WOPI access check.
   * Collabora: `/browser/` (the editor page and its assets), document paths `/cool/<document URL>/…`
-    (and `/lool/…`) whose document URL is a file of this instance (`I3CM_WOPI_PATH_RX`; the
-    WebSocket and downloads) and `/cool/clipboard` with such a WOPISrc. Closed among others:
-    conversion, thumbnails, search rendering, link targets, document structure, the admin console
-    and its WebSocket, configuration, metrics, discovery and capabilities.
+    (and `/lool/…`) whose document URL is a file of this instance (`I3CM_WOPI_PATH_RX`; downloads
+    and the WebSocket in its older form), and four paths that name their document in the query and
+    pass only with a WOPISrc, which must be a file of this instance: the editing WebSocket as
+    Collabora 26.04 opens it (`/cool/ws?WOPISrc=…`, and `/cool/collab/ws`), the clipboard
+    (`/cool/clipboard`) and media (`/cool/media`), each also under `/lool/`. Without a WOPISrc
+    they answer 403. Below `/cool/` and `/lool/` a `..` in the
+    path as the client sent it is refused in any encoding (`..`, `%2e%2e`, `%2E.`): Collabora reads
+    the raw path. Closed among others: conversion, thumbnails, search rendering, link targets,
+    document structure, the admin console (its pages under `/browser/` too) and its WebSocket,
+    configuration, metrics, discovery and capabilities.
 * **Only this instance's files.** Neither office has a list of WOPI hosts of its own. The proxy
   refuses (403) a query with an encoded, bracketed or otherwise unusual parameter name
   (`WOPISr%63=…`, `wopisrc[]=…`) and a query with `wopisrc` twice in any case; the one WOPISrc
@@ -154,9 +201,11 @@ command starts nothing; the operator runs
   `I3CM_WOPI_SRC_RX_ENC`, written by `offers enable`): `../`, `%2e%2e`, a doubled slash, another
   case or anything after the id are refused.
 * The proxies send the configured office host (`I3CM_OFFICE_HOST`) as `Host` and
-  `X-Forwarded-Host`, never the client's, keep the scheme a TLS proxy in front forwards
-  (`X-Forwarded-Proto`), and let the office and `I3CM_PUBLIC_URL` frame it (`frame-ancestors 'self'
-  <public URL>`: ONLYOFFICE frames its own editor page). Their error log is critical-only (an error
+  `X-Forwarded-Host`, never the client's. The ONLYOFFICE proxy also sends the configured scheme
+  (`I3CM_OFFICE_SCHEME`) as `X-Forwarded-Proto`, never the client's; Collabora is told through its
+  own setting whether TLS ends in front (`I3CM_OFFICE_TLS`). Only the instance may frame the
+  office: the ONLYOFFICE proxy sets `frame-ancestors 'self' <public URL>` (ONLYOFFICE frames its
+  own editor page), Collabora sets `frame-ancestors <public URL>` itself. Their error log is critical-only (an error
   line could quote a request with its token). ONLYOFFICE: `offers enable onlyoffice` writes a
   random secret (`I3CM_OFFICE_JWT`); the editor API answers only signed requests.
 * ONLYOFFICE 10 calls a WOPI host on a private address only when its IP filter names exactly that
@@ -172,21 +221,29 @@ command starts nothing; the operator runs
 * Both office overlays declare the office network the same way, so switching between them keeps it.
   A network created by an earlier version (without this subnet) is not changed by Compose: it
   refuses to start the proxy with its fixed address. Remove that network once
-  (`docker compose … down`, or `docker network rm <project>_office`) and start again.
-* **Saving with ONLYOFFICE.** ONLYOFFICE sends no autosave; on its own it saves only when the last
-  editor closes the document. The offer therefore turns on its periodic save (forcesave every
-  5 minutes while a document has changes, `offers/office/onlyoffice.local.json`, read by the image
-  after its own `local.json`). A save the kernel refuses (the lease was broken, another writer came
-  first) is kept by ONLYOFFICE as a "forgotten file" inside its container; i3cm has no copy and the
-  user is not told. Recover it from the office's data volume (`/var/lib/onlyoffice`) if needed.
-* **The ONLYOFFICE log holds access tokens.** When a WOPI call fails, ONLYOFFICE writes the URL with
-  its `access_token` (valid up to 10 hours) into `/var/log/onlyoffice` and offers no masking. Keep
-  that log on a local volume only, with a short retention, and never ship it to a log service.
+  (`docker compose … down`, never with `-v`, which would delete the data volumes; or
+  `docker network rm <project>_office` once the containers are stopped) and start again
+  ([office.md](office.md#upgrading-from-0110)).
+* **Saving with ONLYOFFICE.** A new version is created when the last editor closes the document.
+  The offer also turns on ONLYOFFICE's periodic save (forcesave every 5 minutes while a document
+  has changes, `offers/office/onlyoffice.local.json`, read by the image after its own
+  `local.json`). ONLYOFFICE marks these saves as autosaves (`X-LOOL-WOPI-IsAutosave: true`, seen
+  live), so the kernel keeps them in the object's recovery buffer and writes no version; this is
+  intended. When the closing save fails or the kernel refuses it, the buffer holds the document
+  as of the last periodic save (`GET /v1/objects/{id}/wopi-buffer`, kept 7 days; through the API
+  only). A refused save is also kept by ONLYOFFICE as a "forgotten file" inside its container;
+  the user is not told. See [office.md](office.md#onlyoffice).
+* **The ONLYOFFICE log holds access tokens** (`/var/log/onlyoffice`, when a WOPI call fails; a
+  token is valid up to 10 hours). Keep that log on a local volume only, with a short retention,
+  and never ship it to a log service ([office.md](office.md#onlyoffice)).
 * The proxies write their access log without query strings, and for Collabora without the
   document path (`/cool/-`): the editing connection carries the token there.
   `sh tools/office-proxy-check.sh <path of the server binary>` starts the generated overlays with
-  the pinned office images and checks these rules live (needs Docker).
-* `offers enable collabora` needs `openssl` (installed in the server image).
+  the pinned office images and that binary and checks these rules live (needs Docker with
+  Compose, `make catalog` and a binary that runs on Debian trixie; see
+  [office.md](office.md#the-live-check)).
+* `offers enable collabora` needs `openssl` on the machine where it runs (installed in the server
+  image).
 
 ## Tools for drones (offers)
 

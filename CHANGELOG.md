@@ -1,0 +1,184 @@
+# Changelog
+
+Release notes of i3cm-base, newest first. Versions before 0.11.1 are described by their git tags
+(`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
+deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
+
+## 0.11.1 (unreleased)
+
+### Security and correctness
+
+- `attach` runs the `create` hooks of the attached type (the hook sees `op` in the shape of
+  `create`, with `op.op = "attach"`), and `detach` runs its `delete` hooks; before, attaching a type
+  bypassed its checking hooks. `move` still runs no hook.
+- Only the module `base` brings guardian profiles: a package with one, with a profile that includes
+  one or a carrier that holds one is refused (`profile.guardian_not_allowed`), also when marked
+  `mandatory`; rows of earlier versions lose the mark at start, and a module's carrier never acts
+  as a guardian.
+- Module packages and their signatures are kept beside the module and checked at every start
+  against the trusted keys of that moment and against the files in use; an untrusted module is left
+  out on a production instance (`module.untrusted`) while the server and the other modules run.
+- Module code is read once, compared with the checksum of the checked package and compiled from
+  those bytes; a file changed after the check is refused (`module.code_changed`).
+- Browser files of modules are served only for loaded modules and, for a checked module, only
+  while they match the package; a production instance serves none for unchecked modules.
+- Modules that may not load no longer stop the start: they are listed in `GET /v1/modules` with
+  `"loaded": false` and `loadError`.
+- A right on `*` with a `_room` condition reads rooms, groups, memberships and accounts in the room
+  but no longer writes, creates or deletes them; modules may not derive types from these
+  (`type.structural_subtype`).
+- `I3CM_REGISTRY_TOKEN` is sent only to the registry's host and to `I3CM_REGISTRY_TOKEN_HOSTS`.
+- Worker packages: the signature is checked before unpacking and compiling.
+- `query` from module code: `where`, `after`, `limit` and `references` are reserved keys; without
+  `where` it pages through all readable objects instead of looking for an attribute named `limit`;
+  `equals` compares attributes; an unknown key next to them answers `query.bad_filter`.
+- List attributes in filters and rights conditions: `list = value` (contains), `!=`, `in (…)`,
+  `count()`, `empty()`, `exists()`.
+- `_room` as a path step in rights paths and filters (the object's direct room; counts against the
+  three steps), `<path>._createdBy` at the end of a path, and `may(room, "create@A+B")` for
+  creating one object with several types.
+- `today()` is the calendar day in the tenant's time zone (`timeZone`, an IANA name;
+  `PUT /v1/tenant/time-zone`, `init-tenant --time-zone`), else in `I3CM_TIMEZONE` (now also an IANA
+  name), else UTC; the database session's zone no longer matters. `I3CM_TIMEZONE` is checked at
+  start (`config.bad_value`).
+- `@uniqueIn`: `order()` from module code reports existing duplicates under `conflicts` without
+  failing; the end state of the order still decides (`integrity.not_unique`).
+- Hooks may impersonate the carrier their handler operation lists, also inside another operation.
+- Group nodes that do not exist or hold nothing readable answer `404 aspect.no_group` on every
+  aspect route.
+- Precompiled workers on the modules volume are bound to their package and engine by an HMAC under
+  a secret of the instance and are read without following links.
+- `filename*` (RFC 5987) in `Content-Disposition` for names outside ASCII, with format characters
+  removed.
+- A schema check no longer reports system columns as `attribute.type_changed`.
+
+### Module interfaces
+
+- WIT world `i3cm:module@0.7.0` adds three host functions: `call-data` (calls an operation marked
+  as a data source, `module.not_data_source` otherwise), `run-worker` (runs an installed worker
+  without tools inside the order; its output files become uploads the order assigns) and
+  `aspect-data` (the raw values of an aspect node, with the rights of the view).
+- Modules built against `i3cm:module@0.6` keep running unchanged.
+- Operations may be declared `dataSource: true`: they and everything they call run read-only
+  (`module.read_only`, with the reason in `params.reason`).
+- Lifecycle hooks `on: "activate"` and `on: "upgrade"` run as the module's carrier inside the
+  activation or the module sync, all or nothing; `upgrade` only for a higher version. Modules with
+  such hooks declare a SemVer `module.version`.
+- `GET /v1/aspects/{a}/data` answers the raw values of an aspect node.
+- `POST /v1/modules/{name}/activate?dry_run=true` runs the checks and answers what an activation
+  would create, then rolls back (lifecycle hooks do not run).
+- `GET /v1/modules` names `version`, `sha256` and `bundled` per module.
+- Answers of orders and operations carry `_written` (ids created, updated, deleted, linked,
+  unlinked, as far as the caller may read them).
+- `GET /v1/objects/{id}/versions` lists every change of an object (references, content, texts and
+  detached types included), paged; changes the reader may not see appear as `hidden`.
+- `POST /v1/objects/batch` with `references: true`; lists by `attr`, `from`, `to` combined with
+  `where`; paging of reference ends with the header `I3cm-Next`.
+- `POST /v1/modules/{m}/schedules/{op}/run` runs a schedule once, in development tenants and for
+  tenant administrators only.
+- Uploads: a carrier handle may assign an upload of the caller when its handle stands in the
+  parameters of the operation the request started (not in hooks or called operations);
+  `DELETE /v1/uploads/{id}` lets the owner delete a completed, unassigned upload (the hint of
+  `upload.too_many_open` names it).
+- Browser UI library: `open(id)`, `objectHref(id)` with a stable address form, and
+  `data-title-key` for translated page titles.
+- The `note` of `POST /v1/operator/modules/install` follows `Accept-Language`.
+
+### Operations and the sync gate
+
+- The module sync of tenants runs in the background after the server began serving; a tenant not
+  yet synced for the running catalog answers `503 tenant.syncing` with `Retry-After` (the browser
+  UI, the Rust client and the command line repeat on their own).
+- Serving containers register with a generation and a heartbeat; among containers with different
+  module states the live one started last decides, so older containers of a rolling deploy do not
+  sync tenants back (`I3CM_INSTANCE_HEARTBEAT`, `I3CM_INSTANCE_ALIVE`, `I3CM_INSTANCE_GRACE`).
+- Syncs run in slots through one queue under a per-tenant lock (`I3CM_MODULE_SYNC_SLOTS`,
+  `I3CM_MODULE_SYNC_LOCK_TIMEOUT`).
+- A module whose sync fails is held for that tenant (`module.upgrade_pending`) while the tenant
+  and the other modules go on; faults of the database keep the tenant closed and are retried.
+- `GET /v1/operator/modules/sync` shows the sync state of a container;
+  `POST /v1/operator/modules/sync` forces a sync and `GET /v1/operator/modules/sync/{job}`
+  answers its result.
+- `GET /v1/modules` carries `stale` (`module.stale`) while the answering container runs an older
+  module state than a live container started later.
+- Workers (previews and `run-worker`) compute on threads of their own in `I3CM_WORKER_SLOTS` slots
+  (default 4) instead of on the request threads; a preview without a free slot answers
+  `503 worker.busy` after 30 seconds.
+- Workers are compiled once and kept precompiled on the modules volume (`I3CM_WORKER_CACHE=off`
+  turns this off).
+- Tool calls that walk the tree (`find`, `grep -r`, `ls -R`, `tree`) stop at 20,000 entries or
+  30 seconds with `tools.too_large` instead of a timeout.
+
+### Office offers
+
+- Both office proxies deny by default and pass only what the editor needs; everything else answers
+  403 with `X-I3cm-Proxy: denied`.
+- The proxies accept as WOPISrc only a file of this instance and refuse unusual or repeated
+  parameter names; the Collabora proxy also refuses `..` in document paths.
+- The proxies log neither query strings nor Collabora's document paths, and send the configured
+  office host (ONLYOFFICE: also the scheme) instead of the client's.
+- The discovery is closed from outside; the kernel reads it on an unpublished port of the proxy
+  and keeps only its pages on the office origin (`I3CM_OFFICE_ORIGIN`, set by the offers); a
+  discovery without a page on that origin counts as failed and is read again.
+- The Collabora proxy passes the editing WebSocket of Collabora 26.04 (`/cool/ws`,
+  `/cool/collab/ws`) only with the WOPISrc of a file of this instance.
+- `offers enable` pins the office version (`I3CM_OFFICE_TAG`: ONLYOFFICE `10.0.0.1`, Collabora
+  `26.04.6.2.1`); the overlays no longer fall back to `latest`.
+- `offers enable` and `offers external` create `offers/office.local.env` and
+  `offers/office.local.yaml` once and never change them, and write `offers/office.env` with mode
+  0600; the ONLYOFFICE secret survives a new `offers enable`.
+- ONLYOFFICE 10 opens files again: the office network has a fixed subnet and the proxy a fixed
+  address that ONLYOFFICE's IP filter names; `frame-ancestors` allows the office's own frame.
+- ONLYOFFICE's periodic save (forcesave every 5 minutes) is turned on. ONLYOFFICE marks these
+  saves as autosaves, so the kernel keeps them in the object's recovery buffer
+  (`GET /v1/objects/{id}/wopi-buffer`) and writes no version; a version is created when the
+  document is closed.
+- The Collabora proof key is created in a directory of mode 0700; run as root, `offers enable`
+  gives it to the office's user (uid 1001) with mode 0600, otherwise it has mode 0644.
+  `offers enable collabora` needs `openssl` where it runs.
+- `GET /v1/modules` names `template` per module (whether it brings a template file
+  `modules/<name>.html`); the web interface asks for the file only then, so a module without one
+  no longer causes a 404 in the browser console.
+- `tools/office-proxy-check.sh` checks the generated overlays live with Docker, with the given
+  server binary as the kernel, up to `GET /v1/office` reporting the office configured.
+- New operator page [docs/operator/office.md](docs/operator/office.md): editions, hardening,
+  updates, limits and checks.
+
+### Upgrade notes
+
+- **No rolling upgrade from 0.11.0.** Stop every 0.11.0 container before the first 0.11.1
+  container starts: 0.11.0 knows nothing of the sync records and sets tenants to its own module
+  state whenever it starts. From 0.11.1 on, rolling deploys work. The whole order of the upgrade
+  is in [docs/operator/README.md](docs/operator/README.md#upgrades).
+- After the start, tenants answer `503 tenant.syncing` until their module sync ran; online offices
+  do not repeat such calls, so deploy outside editing hours.
+- Modules installed from a registry with 0.11.0 have no kept package: a production instance
+  leaves them out, fetches the packages in the background from `I3CM_REGISTRY` and loads them
+  after the next start. Install them again beforehand to avoid the second start.
+- Modules that bring guardian profiles, or derive from room, group, membership or account types,
+  no longer install or load.
+- Profiles that relied on a conditional right on `*` to write rooms, groups or accounts must name
+  those types.
+- The first start runs the `activate` hooks of active modules that declare them, once per tenant.
+- `I3CM_TIMEZONE` must be an IANA name or `±HH:MM`; anything else stops the start.
+- A private registry that serves packages from another host needs it in
+  `I3CM_REGISTRY_TOKEN_HOSTS`.
+- Office offers, in this order (details:
+  [docs/operator/office.md](docs/operator/office.md#upgrading-from-0110)):
+  1. note the office image that runs: 0.11.0 took `latest` unless a tag was set, 0.11.1 pins a
+     version that may be older;
+  2. stop everything with `docker compose … down` (never with `-v`), which also removes the old
+     office network: it has no fixed subnet, and Compose refuses to start the office proxy on it;
+  3. run `offers enable` of 0.11.1 again with the same URLs (an office run elsewhere:
+     `offers external`); it regenerates the overlays, the proxy configuration and
+     `offers/office.env`. In a one-shot container, use the project name (`-p`) and the `-f` files
+     of the running instance, or Compose builds or uses another image;
+  4. move your own changes (tag, memory, bind address) into `offers/office.local.env` and
+     `offers/office.local.yaml`, and set `I3CM_OFFICE_TAG` there if your office is newer than the
+     pin;
+  5. start with all four files on the Compose command line
+     (`-f offers/office/<name>.yaml -f offers/office.local.yaml --env-file offers/office.env
+     --env-file offers/office.local.env`).
+- Every database dump now contains the secret that signs precompiled workers: protect dumps like
+  the server.
+- Keep the modules directory writable by the server's user only.

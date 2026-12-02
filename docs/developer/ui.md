@@ -23,7 +23,8 @@ modules rely on. The frame speaks the browser's language where it has texts (Ger
 English) and asks the API for error hints in that same language (`Accept-Language`), so a page does
 not mix languages; display names of types and views follow the instance's `I3CM_LANG`. Each module delivers **one** file `modules/<namespace>.html` with `<template>`
 elements (no data) and, if it needs them, its own components (below); the frame loads both for every
-active namespace. Frame and module files do not overlap. The server serves the files of the installed
+active namespace (the template file only when `GET /v1/modules` does not report `"template": false`
+for the module, so a module without one is not asked for). Frame and module files do not overlap. The server serves the files of the installed
 modules under `/v1/ui/modules/{path}` without a token (they come from the packages); nginx maps
 `/modules/` there.
 

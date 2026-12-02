@@ -374,7 +374,9 @@ modules not active in a tenant do not exist for it.
   the checksums of the package are checked all the same. Other instances refuse them.
 * Over HTTP: with `I3CM_OPERATOR_TOKEN` (at least 32 characters) and `--modules-dir`, the server
   offers `GET /v1/operator/registry` and `POST /v1/operator/modules/install` (`{"name", "version"?}`),
-  authenticated with that secret, separate from tenant tokens. Off without the secret.
+  authenticated with that secret, separate from tenant tokens. Off without the secret. (The
+  surface has further calls, for the module sync and for removing data:
+  [the operator documentation](../operator/tenants-and-modules.md#the-operator-surface-over-http).)
 
 An update changes the tables only by adding: tables and columns of the new types, attributes and
 references are created, nothing is dropped. What a new version no longer declares stays in the

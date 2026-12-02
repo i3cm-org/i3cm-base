@@ -8,6 +8,9 @@ proxy `/` is the UI, see [operator/README.md](operator/README.md)).
 |---|---|
 | Understand how the parts fit together | [architecture.md](architecture.md), then [decisions/](decisions/README.md) for why |
 | Run an instance | [operator/README.md](operator/README.md), [operator/configuration.md](operator/configuration.md) |
+| Run several containers, deploy a new version | [operator/tenants-and-modules.md](operator/tenants-and-modules.md#module-sync-and-several-containers) (module sync), [operator/README.md](operator/README.md#upgrades) (upgrades) |
+| Add an online office (Collabora, ONLYOFFICE) | [operator/configuration.md](operator/configuration.md#online-office-offers) (settings), [operator/office.md](operator/office.md) (production) |
+| See what changed in a release | [../CHANGELOG.md](../CHANGELOG.md) |
 | Set up a tenant, groups and rights | [tenant-admin/README.md](tenant-admin/README.md), [tenant-admin/profiles-and-rights.md](tenant-admin/profiles-and-rights.md) |
 | Write a module | [developer/types.md](developer/types.md), [developer/modules.md](developer/modules.md), [developer/ui.md](developer/ui.md) |
 | Call the API from a program or an agent | [developer/api.md](developer/api.md), [developer/tools.md](developer/tools.md) |

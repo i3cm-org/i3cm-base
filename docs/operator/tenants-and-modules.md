@@ -50,7 +50,7 @@ the module (all or nothing) and puts `module.json`, `module.wasm`, texts, UI tem
 the modules directory. The module is in force after the next start of the main containers; then tenants
 can activate it.
 
-**Updates reach existing tenants at start.** When the server starts, it brings every tenant to the
+**Updates reach existing tenants after a start.** A started server brings every tenant to the
 installed version of each module that is active there (mandatory or activated): missing module rooms,
 profiles and carriers are created, the rights and includes of the module's profiles are set to those of
 the module, and missing profile assignments of carriers are added. A profile that the new version no
@@ -58,8 +58,10 @@ longer defines is kept (assignments stay valid) and logged as a warning (`module
 hand if it is no longer wanted. The step is idempotent: a start without changes changes nothing.
 Profiles of a module belong to the module (tenant administrators assign them, they do not edit them),
 so the sync sets them to the module's definition. Carrier names carry the module's namespace; a name
-already used by another module is skipped with a warning. Several containers starting at once wait for
-each other; a failed sync is logged and does not stop the server, the next start repeats it. The package format and signatures are described in
+already used by another module is skipped with a warning. The server serves while this module sync
+runs in the background; how tenants are closed until their sync ran, what several containers do and
+what happens when a sync fails is described under
+[Module sync and several containers](#module-sync-and-several-containers). The package format and signatures are described in
 [../developer/modules.md](../developer/modules.md).
 
 The UI frame loads `modules/<ns>.html` and the module's browser code (`modules/<ns>/<ns>.js`) for every
@@ -71,15 +73,228 @@ on, or set the same value. The policy allows connections only to the page's own 
 (`connect-src 'self'`): an API on another host needs that host added there. Changing `ui/index.html` changes the hash (`ui/test/csp.test.mjs` fails
 until both agree).
 
+### What module code may do with uploads
+
+An upload belongs to the account that opened it; nobody else can assign it, and module code acting
+as a carrier (`impersonate`) is "somebody else". There is one exception, so that a client can hand a
+file to a module operation that stores it under the module's rights: in the operation a request
+starts (`POST /v1/modules/{name}/ops/{op}`), a carrier handle may assign an upload **of the caller**
+whose handle stands in the request's parameters as a string `upl_…`. Nothing wider: hooks and
+operations called from module code never get this, a handle the code puts together itself or takes
+from elsewhere stays `upload.not_found`, and so does an upload of another account, also when its
+handle is in the parameters. The upload still counts as the caller's. Installing a module therefore
+does not give its code access to uploads its callers did not pass in.
+
+An account may have 100 open uploads (`upload.too_many_open` beyond; its hint names the two ways
+out, assigning or deleting). The owner frees a completed
+upload that was never assigned with `DELETE /v1/uploads/{id}` instead of waiting for it to expire
+(`I3CM_UPLOAD_TTL`); an upload still open cannot be deleted (`upload.incomplete`), it expires, and
+one already assigned answers `upload.consumed`. Details: [the API reference](../developer/api.md#uploads).
+
+## Module sync and several containers
+
+Since 0.11.1 the module sync described above no longer runs before the server answers. The server
+serves at once and syncs the tenants in the background; a **sync gate** keeps a tenant closed until
+its sync for the running module state has run, and decides which container's module state applies
+when containers with different states share the database.
+
+> **0.11.0 → 0.11.1 is not a rolling upgrade.** Stop every 0.11.0 container before the first
+> 0.11.1 container starts. See [README.md](README.md#upgrades).
+
+### What clients see
+
+A tenant whose sync has not run for the running catalog answers every request with
+`503 tenant.syncing` and `Retry-After: 5`, redeeming an invitation included (the invitation stays
+unused). The first such request moves the tenant to the front of the queue, so the wait is usually
+short. Exceptions: the read-only self-description (`GET /v1/catalog`, `/v1/types`, `/v1/types/{t}`,
+`/v1/modules`; `/v1/me` answers only the account id and the tenant, with `"syncing": true`) and
+`POST /v1/session/signout`.
+
+| Client | On `503` with `Retry-After` |
+|---|---|
+| browser UI | repeats, with a notice while it waits |
+| Rust client (`i3cm-client`), the command line `i3cm` and its file system | repeat, each call for at most a minute |
+| drones | repeat |
+| .NET client, your own integrations | see the 503: repeat after `Retry-After` seconds |
+| Collabora, ONLYOFFICE | their WOPI calls (`PutFile` among them) fail until the tenant is open |
+
+Because the offices do not repeat, plan a deploy outside editing hours, or let the start sync
+finish before users return.
+
+### Which container decides
+
+The running catalog (the module state of a container) is identified by the kernel version, the
+build revision (when the image build sets `I3CM_REV`), the catalog and the checked module code
+(packages and bundle; a modules directory without packages is not part of it).
+
+Every container that serves (`i3cm-server serve`, `dev`) registers as an instance: it draws a
+`generation` from a database sequence (strictly increasing, unique, independent of any clock) and
+writes a heartbeat every `I3CM_INSTANCE_HEARTBEAT` seconds (default 10). It counts as **live** while
+its heartbeat is younger than `I3CM_INSTANCE_ALIVE` seconds (default 60). The command line and
+tools (`init-tenant` among them) do not register; what they record counts as the oldest, and a
+running server syncs a tenant created that way at its first request, lifecycle hooks included.
+
+For every tenant and catalog the database records the sync's state (`complete`; `held_modules`:
+open, with failed modules held; `stale`: a sync of another catalog came since) and the generation of
+the latest instance that recorded it. **The live instance started last decides:**
+
+* A container finds a tenant open when its own record is `complete` or `held_modules`, or when the
+  latest record is of another catalog by a later generation and an instance of that catalog with a
+  later generation is still live. In the second case it serves the tenant as that instance left
+  it, changes no profiles and does not sync it back, also not on a request.
+* A container started after the latest record with another catalog finds the tenant closed and
+  brings it to its own catalog before it answers for it.
+* Containers of one catalog share the record: the second one finds the tenants open.
+* Two containers never interleave the sync of one tenant, whatever their catalogs (the tenant's
+  sync lock).
+
+What follows for deploys from 0.11.1 on:
+
+* **Rolling deploy X → Y:** the X containers started before Y keep serving the tenants Y synced, as
+  Y left them (mixed operation). Tenant administrators see `module.stale` on such a container (see
+  below). When the X containers are gone, nothing more happens.
+* **Rollback X, Y, X:** the new X container is the one started last; it finds the tenants closed
+  and brings them back to X. The Y containers, now the older ones, then serve them as X left them
+  while that X container is live.
+* **An old container restarts during the deploy:** it counts as started last and syncs tenants back
+  to the old state. Restart the new containers afterwards, or force a sync on them (below).
+* **A container stops.** An instance without a heartbeat still decides for
+  `I3CM_INSTANCE_GRACE` seconds (default 300) after it stopped counting as live, so a new version
+  that crashes and restarts in a loop does not make the old containers sync the tenants back after
+  every crash. Once no instance of the later catalog is live or within its grace, the remaining
+  containers keep serving the tenant as it is and sync it to their own catalog in the background
+  (at the next request, by the scheduler, or by their heartbeat; logged). The tenant switches with
+  the record and does not answer `503` in between.
+* **Timing.** A container sees a record changed by another one within 5 seconds, and the end of
+  another instance within `I3CM_INSTANCE_ALIVE` seconds plus the grace. An instance that cannot
+  reach the database counts as gone for the others once `I3CM_INSTANCE_ALIVE` has passed; when it
+  reaches the database again it goes on with the generation it drew at its start (it does not
+  count as started later).
+* **After restoring the database from a backup, restart every container.** The generation
+  sequence may be behind the instances recorded since, and a container that keeps running would
+  count as older than it is (a new container that draws a generation already taken draws again).
+* Records of catalogs not synced for 30 days are removed at a sync of the tenant; instances not
+  seen for a day are removed by the heartbeat of any running container.
+
+### Slots, queue and lock
+
+Every sync of a tenant, whoever asks for it (the start pass, a request, the scheduler, the
+operator, a new tenant), takes one of the container's slots and then the tenant's sync lock, which
+it holds to the end, its record included.
+
+* **Slots** (`I3CM_MODULE_SYNC_SLOTS`): a sync holds up to three database connections, and three
+  connections of the pool stay for requests, so the slots are at most (`--pool` − 3) / 3, at least
+  1. That is the default; a larger setting is lowered to it.
+* **Queue:** tenants asked for by a request, a new tenant and the operator's come first, then the
+  background pass, which gets at least every fourth turn. A tenant is queued once; whoever waits
+  for a tenant whose sync is under way gets a fresh sync after it.
+* **Lock** (`I3CM_MODULE_SYNC_LOCK_TIMEOUT`, default 30 seconds): a sync that does not get the
+  tenant's lock in that time (another container's sync holds it, perhaps in a hanging hook) ends
+  with `module_sync.lock_timeout` and is tried again. This is not counted as a failure; the tenant
+  stays closed until the other sync ends.
+* The lock is held by a transaction that stays idle while the modules sync on other connections.
+  A database `idle_in_transaction_session_timeout` shorter than the longest sync (module hooks
+  included) ends it, and the sync fails as a whole: leave it unset or set it well above that.
+* The scheduler skips tenants still syncing, and held modules, like a run claimed elsewhere: no
+  failure is counted. Once the background pass is over it queues a tenant still closed, and a
+  tenant with held modules, at most every five minutes each, so a module held after a passing
+  fault is released without a restart.
+
+`I3CM_MODULE_SYNC_BUDGET` and `I3CM_MODULE_SYNC_PARALLEL` are no longer used (no released version
+read them); a start that still sets one logs a warning.
+
+### When a sync fails
+
+**One module fails** (an error of its definitions or its code, a database error of one of its
+statements, a cancelled statement such as a statement timeout, an order to repeat): the failure is
+logged per module, the tenant opens all the same, and the other modules and tenants go on. The
+module is held for that tenant and catalog and answers `module.upgrade_pending` (409) there: its
+operations, its schedules, its hooks in orders of others (so such orders are refused) and calls of
+other modules to it. The same holds for a module with lifecycle hooks whose hooks have not run for
+the installed version (the server ran without module code). A held module is released inside its
+own next sync. A module without code whose sync failed keeps its profiles and rights of before;
+the log names it. A module whose lifecycle hooks reach another module still waiting for its own
+upgrade is tried again once that one synced; two modules whose upgrades each write what the other
+one's hooks see both stay held (release them one after the other with a version that drops the
+cross hook). `upgrade` hooks run only for a higher module version: a container that still runs an
+older version finds the newer version recorded, runs no hook, keeps the record and logs a warning.
+
+**The sync fails as a whole** only on a fault of the database or the connection: no connection
+within the pool's wait, a lost connection, or SQLSTATE class 08, 40, 53, 58, XX or 57P (a
+shutdown). It records nothing: the tenant stays closed and is queued again by its next request (not
+before 5 seconds after the failure). From the third such failure in a row the log has an alarm
+(`module_sync.failing`) and the status lists the tenant under `failing`. Only faults a module's own
+statements can cause count as strikes against it (SQLSTATE classes 40, 58 and XX): when the same
+module failed the sync as a whole that way three times in a row, the next sync holds that module
+instead and the tenant opens. A full pool, a lost connection, missing resources, a shutdown and
+waiting for another container's lock never strike a module. A sync of an open tenant (a retry of
+its held modules) that fails as a whole leaves the tenant open.
+
+The next start repeats an incomplete sync; the operator repeats it at once (below).
+
+### Status and a forced sync
+
+These calls belong to the operator surface (next section) and answer for **the container that
+receives them**; behind a load balancer, ask each container.
+
+`GET /v1/operator/modules/sync` answers the sync state of the container:
+
+| Field | Meaning |
+|---|---|
+| `catalog` | fingerprint of the container's running catalog |
+| `generation` | the generation it drew at its start (none when it does not serve) |
+| `liveInstances` | the live instances per catalog, as of its last heartbeat |
+| `supersededTenants` | how many tenants it serves as a later-started live instance of another catalog left them |
+| `stale` | `true` while `supersededTenants` is not 0: this container runs an older module state than a live container started later |
+| `graceSeconds` | the grace of stopped instances (`I3CM_INSTANCE_GRACE`) |
+| `reclaiming` | how many tenants it is taking back to its own catalog since no instance of the later catalog is live or within its grace; a count that does not fall points to a take-back that keeps failing |
+| `slots`, `peak`, `running` | the sync slots, the most syncs that ran at the same time since the start, and the syncs running now |
+| `queuedRequested`, `queuedBackground` | tenants waiting in the two lanes of the queue |
+| `backgroundDone` | whether the background pass after the start is over |
+| `failing` | the tenants whose syncs fail as a whole or wait, each with `tenant`, `failures`, `waits` (for another container's lock), `tenantOpen`, `since`, `module` (the module struck, if any), `error`, `alarm` (from the third failure or wait in a row of a closed tenant) and `reclaiming` |
+
+A healthy container after its start shows `backgroundDone: true`, nothing running or queued, an
+empty `failing` and `stale: false`. From the third wait for another container's lock in a row the
+log has `module_sync.waiting`.
+
+`POST /v1/operator/modules/sync` (`{"tenant": "<name>"}`, or no body for all tenants) repeats the
+module sync, lifecycle hooks included, for every named tenant whether synced already or not, in the
+background, through the container's queue (a named tenant at the front, all tenants in the
+background lane) and slots. It answers `202 {"job", "status": "running"}` at once
+(`404 tenant.not_found` for an unknown name). `GET /v1/operator/modules/sync/{job}` answers the
+status (`running`, `done`, `failed`) and, once done, per tenant what changed, what it noticed and
+which modules failed (`tenants`). Jobs live in the server process that runs them (the last 100):
+ask the same container.
+
+The forced sync always syncs to the catalog of the container that receives it, also when a
+container started later recorded another one. On an older container, while a later-started
+container of another catalog is live or within its grace, that one finds the tenant closed at its
+next request and brings it back: the forced sync does not stick until the later container is gone.
+
+### `module.stale`
+
+While a container serves a tenant as a later-started live container of another catalog left it,
+`GET /v1/modules` on that container carries, at every module, `stale` with
+`{"error_id": "module.stale", "description", "hint"}` (otherwise `null`). It is a notice, not an
+error: the container runs an older module state, serves the tenant with the profiles and rights of
+the newer one and changes no profiles. Nothing is to do while a rollout runs; it ends when the
+containers run the same module state. A `module.stale` that stays means an old container was left
+running: stop or update it.
+
 ## The operator surface over HTTP
 
-For operators without a shell, the server offers two calls when `I3CM_OPERATOR_TOKEN` (at least 32
+For operators without a shell, the server offers these calls when `I3CM_OPERATOR_TOKEN` (at least 32
 characters) and a modules directory are set:
 
 | Call | Purpose |
 |---|---|
 | `GET /v1/operator/registry` | entries of the configured registry |
 | `POST /v1/operator/modules/install` | `{"name", "version"?}`: install from the registry |
+| `GET /v1/operator/modules/sync` | sync state of the container (above) |
+| `POST /v1/operator/modules/sync` | repeat the module sync of one tenant or all (above) |
+| `GET /v1/operator/modules/sync/{job}` | state and result of such a sync |
+| `POST /v1/operator/purge/object` | remove one object for good ([README.md](README.md#removing-data-for-good)) |
+| `POST /v1/operator/gc-blobs` | remove blobs nothing refers to ([README.md](README.md#removing-data-for-good)) |
 
-Both are authenticated with `Authorization: Bearer <operator token>`, separate from tenant tokens. Without
+All are authenticated with `Authorization: Bearer <operator token>`, separate from tenant tokens. Without
 the variable the surface does not exist.

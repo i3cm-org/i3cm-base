@@ -105,7 +105,7 @@ Its task takes `pages`, `minCharsPerPage`, `maxReplacementRatio` and `minCharsTo
 ### From source to a running worker
 
 ```sh
-# needs Rust with the target wasm32-wasip2 (rustup target add wasm32-wasip2) and Node 20
+# needs Rust with the target wasm32-wasip2 (rustup target add wasm32-wasip2) and Node 22
 make worker-example                                   # builds and packs dist/workers/mdplain-0.1.0.tar.gz
 node tools/typecat/pack.mjs keygen keys               # once: keys/signing.pem (secret), keys/signing.pub
 I3CM_SIGNING_KEY="$(cat keys/signing.pem)" make worker-example   # the same, signed (…tar.gz.sig)

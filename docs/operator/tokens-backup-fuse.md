@@ -41,3 +41,10 @@ The program `i3cm` mounts the data as a file system (`i3cm-mount <dir>`). That n
 Without FUSE, the same tools work on tree paths with the `i3cm-` prefix (`i3cm-ls /dms:filing`,
 `i3cm-grep -rn …`), with `i3cm-cd` or `I3CM_PWD` as the working path. Agents can also use the tools over
 HTTP without installing anything (`POST /v1/tools/exec`, see [../developer/tools.md](../developer/tools.md)).
+
+A tool call the server runs that walks the tree (`find`, `grep -r`, `ls -R`, `tree`, and what
+`find -exec` runs) lists at most 20,000 entries and takes at most 30 seconds. Beyond either it
+answers `tools.too_large` (`params.limit` says `nodes` or `time`) and no partial result: on a
+large tenant, a `find` from the root of a big view fails with this error instead of running into
+a timeout. The limits are fixed (no setting). Users narrow the call:
+`-maxdepth N`, a deeper working directory or path (a group of a view), or a more specific view.

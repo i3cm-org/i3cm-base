@@ -48,13 +48,13 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | bytes per `read-input` call of a worker (`MAX_READ_BYTES`) | 4 MiB | the worker reads large inputs in pieces | fewer bytes returned |
 | worker package (`MAX_PACKAGE_BYTES`) | 32 MiB | | install refused |
 | unpacked size of a module or worker package (`MAX_UNPACKED_BYTES`) | 512 MiB | a small archive can unpack to anything | install refused |
-| memory of a worker instance, all its linear memories together (`MAX_MEMORY_BYTES`) | 256 MiB | protects the kernel | `worker.trap` |
+| memory of a worker instance, all its linear memories together (`MAX_MEMORY_BYTES`) | 256 MiB | protects the kernel | `worker.out_of_memory` |
 | table elements of a worker instance, all its tables together (`MAX_TABLE_ELEMENTS`) | 1,048,576 | protects the kernel | `worker.trap` |
 | linear memories, tables and core instances of a worker instance (`MAX_MEMORIES`, `MAX_TABLES`, `MAX_CORE_INSTANCES`) | 8, 64, 16 | protects the kernel | `worker.trap` |
 | time of a worker preview (`PREVIEW_TIMEOUT`) | 10 s (as module code) | long runs belong in a drone | `worker.timeout` |
 | locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 | protects from forgotten locks | `lock.too_many` |
 | WOPI session pass (`PASS_TTL_SECS`) | 10 hours | WOPI practice | 401 `wopi.session_expired` |
-| file an online office saves, and its autosave buffer (`MAX_FILE_BYTES`) | 256 MiB; one buffer per object, kept 7 days after its lock ended | storage | 413 `wopi.file_too_large` |
+| file an online office saves, and its autosave buffer (`MAX_FILE_BYTES`) | 256 MiB; one buffer per object, kept while its lock runs and 7 days after its last write | storage | 413 `wopi.file_too_large` |
 | WOPI lock id (`MAX_LOCK_ID`) | 1024 visible ASCII characters | WOPI `SupportsExtendedLockLength` | `wopi.bad_lock` |
 | WOPI lock (`LOCK_TTL_SECS`) | 30 minutes, refreshed by the office | WOPI | — |
 | event streams per tenant, Server-Sent Events and waiting long polls (`MAX_EVENT_STREAMS`) | 50 | connections of the server | 409 `events.too_many` |
@@ -286,7 +286,8 @@ as well.
 ### Workers
 
 A worker is a WebAssembly component of the world `i3cm:worker` (`wit/worker/worker.wit`, see
-`docs/developer/workers.md`). Drones run it with tools; the kernel runs it only as a preview.
+`docs/developer/workers.md`). Drones run it with tools. The kernel runs it without tools: as a preview that stores nothing
+(below), and inside an order when module code calls `run-worker`.
 
 | Request | Who | Answer |
 |---|---|---|
@@ -307,7 +308,8 @@ when the client gave up on the request. Limits: 16 inputs,
 Errors: `worker.unknown`, `worker.busy`, `worker.changed` (package replaced since the start; restart),
 `worker.needs_tools` (the worker runs tools, see its `tools`),
 `worker.failed` (422, the worker's own error in `workerErrorId`, `workerDescription`,
-`workerHint`), `worker.timeout`, `worker.trap`, `worker.too_large`.
+`workerHint`), `worker.timeout`, `worker.out_of_memory` (the worker needed more than 256 MiB),
+`worker.trap` (any other failure of the worker's code, with `detail`), `worker.too_large`.
 
 ### Generators
 
@@ -487,7 +489,7 @@ fresh key with every order.
 | `PUT /v1/aspects/{aspect}/file?node=&name=` | write a file of a node: the content or text behind it (one order) |
 | `PUT /v1/aspects/{aspect}/index?node=` | write the index of an object: changed values in the front matter become an update (one order) |
 | `POST /v1/aspects/{aspect}/drop?node=&name=` | a new file in a folder whose sub node declares `dropType`: creates an object with the bytes as content, linked over the folder's reference end |
-| `GET /v1/aspects/{aspect}/tab?node=&tab=&offset=&limit=&sort=&desc=&format=` | one tab of an object node or a group node: `{key, label, columns, total, rows: [{node, displayName, type, cells}]}`, paged (default 100, at most 1000), sorted by the server by column index `sort` (`desc=true` descending; numbers, integer and decimal attributes and amounts by value, other values (also number-like text) as lower-case text, empty cells last in both directions; in a group tab a plain attribute of the entry type sorts in the database); `format=csv` or `format=xlsx` returns **all** rows as a download (CSV: UTF-8 with BOM, RFC 4180; a tab without columns exports the display names; a group tab exports at most 20,000 rows, `aspect.tab_too_large` beyond). The node details of a group list its tabs with empty `rows`; read them here. A group without an object the caller can read is `404 aspect.no_group`, for the details and for its tabs, the same as a group that does not exist. Pages of a tab may hold fewer rows than `limit` while `total` is higher (an object that can no longer be shown is left out), so page by `offset` until `offset ≥ total`. A group export reads every row one by one and keeps them in memory; it may take a while for large groups |
+| `GET /v1/aspects/{aspect}/tab?node=&tab=&offset=&limit=&sort=&desc=&format=` | one tab of an object node or a group node: `{key, label, columns, total, rows: [{node, displayName, type, cells}]}`, paged (default 100, at most 1000), sorted by the server by column index `sort` (`desc=true` descending; numbers, integer and decimal attributes and amounts by value, other values (also number-like text) as lower-case text, empty cells last in both directions; in a group tab a plain attribute of the entry type sorts in the database); `format=csv` or `format=xlsx` returns **all** rows as a download (CSV: UTF-8 with BOM, RFC 4180; a tab without columns exports the display names; a group tab exports at most 20,000 rows, `aspect.tab_too_large` beyond). The node details of a group list its tabs with empty `rows`; read them here. A group without an object the caller can read is `404 aspect.no_group`, the same as a group that does not exist, on every route that takes the node (details, tabs, `path`, `entry`, `index`, `children`). Pages of a tab may hold fewer rows than `limit` while `total` is higher (an object that can no longer be shown is left out), so page by `offset` until `offset ≥ total`. A group export reads every row one by one and keeps them in memory; it may take a while for large groups |
 | `GET /v1/aspects/{aspect}/index?node=&name=` | the index of a node (Markdown, see below) |
 | `GET /v1/aspects/{aspect}/entry?node=&name=` | the node itself with the metadata of a listing |
 | `POST /v1/aspects/{aspect}/files` | several files at once: `{"items": [{"node", "name"}, {"node", "index": true, "name"}]}`, answers `[{"data": "<base64>"}, …]` |
@@ -734,7 +736,10 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   file answers 401, an expired one 401 `wopi.session_expired`. A `view` pass refuses every writing
   call (Lock, Unlock, RefreshLock, UnlockAndRelock, PutFile), also for someone who may write. The
   token is stored as a hash only and never logged (the shipped nginx configuration logs `/wopi/`
-  without its query).
+  without its query). The browser is outside that: Chromium writes the whole address of a refused
+  WebSocket connection into its console, for Collabora with the `access_token`, so browser test
+  logs that record the console must be handled like secrets
+  ([office.md](../operator/office.md#automated-browser-tests)).
 - `/wopi/files/{id}`: CheckFileInfo (`GET`), GetFile (`GET …/contents`), PutFile (`POST …/contents`),
   and with `X-WOPI-Override` LOCK (with `X-WOPI-OldLock`: UnlockAndRelock, atomic), UNLOCK,
   REFRESH_LOCK, GET_LOCK. PutRelativeFile answers 501 (`UserCanNotWriteRelative`).
@@ -749,9 +754,15 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   `X-WOPI-Lock`; PutFile on an unlocked file that is not empty answers 409 with an empty `X-WOPI-Lock`.
 - **Versions.** A save writes one version through an order (content hooks of module code run);
   unchanged bytes write none. An autosave (`X-COOL-WOPI-IsAutosave: true` without `IsExitSave`)
-  writes no version: it replaces the object's autosave buffer. A regular save drops the buffer. When a
-  lock ends without a save, `GET /v1/objects/{id}/wopi-buffer` (right to write) returns the buffer
-  for 7 days, `POST …/wopi-buffer/adopt` makes it the new version, `DELETE` discards it.
+  writes no version: it replaces the object's autosave buffer (the header is read as
+  `X-COOL-WOPI-…` or `X-LOOL-WOPI-…`; ONLYOFFICE's periodic save sends
+  `X-LOOL-WOPI-IsAutosave: true` and therefore fills the buffer too). A regular save drops the
+  buffer. `GET /v1/objects/{id}/wopi-buffer` (right to write) returns the buffer's bytes while the
+  lock runs and for 7 days after the buffer's last write, with `X-I3cm-Buffer-Updated` (UTC) and
+  `X-I3cm-Buffer-Locked` (`true` while the lock runs); 404 `wopi.no_buffer` without one. When a
+  lock ended without a save, or the closing save was refused,
+  `POST …/wopi-buffer/adopt` makes the buffer the new version (an order like any save) and
+  `DELETE` discards it; both answer 409 `lock.held` while the lock runs.
 - **Conflicts.** A PutFile whose `X-COOL-WOPI-Timestamp` (or `X-LOOL-WOPI-Timestamp`) differs from the
   `LastModifiedTime` of the stored content answers 409 with `{"COOLStatusCode": 1010}`.
 - **Proof keys.** Every call must carry the office's proof (`X-WOPI-Proof`, `X-WOPI-ProofOld`,
@@ -762,7 +773,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
+| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `template` (true when the module brings a template file `modules/<name>.html`; the web interface asks for the file only then); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
 | `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
 | `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of its installed package (from the installation record); a module without one carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
@@ -815,9 +826,13 @@ checker. The answer lists every issue, not only the first:
 ## Operator surface
 
 Separate from tenant tokens and off by default: with `I3CM_OPERATOR_TOKEN` (at least 32
-characters) and a modules directory, the server also offers `GET /v1/operator/registry` and
-`POST /v1/operator/modules/install` (`{"name", "version"?}`), authenticated with that secret.
-See [modules.md](modules.md) and the operator documentation.
+characters) and a modules directory, the server also offers the operator calls,
+authenticated with that secret: the registry's entries and installing from it
+(`GET /v1/operator/registry`, `POST /v1/operator/modules/install`), the module sync of tenants
+(state, a forced sync and its result), removing one object for good and removing unreferenced
+blobs. The table of all seven calls is in
+[the operator documentation](../operator/tenants-and-modules.md#the-operator-surface-over-http);
+installing is also described in [modules.md](modules.md).
 
 ### A tenant still syncing
 
