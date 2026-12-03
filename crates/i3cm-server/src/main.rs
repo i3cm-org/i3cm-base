@@ -269,6 +269,8 @@ fn spawn_discovery(url: String, mode: i3cm_api::wopi::ProofMode, public_url: Str
                     false
                 }
             };
+            // calls refused for their proof wait for this read
+            i3cm_api::wopi::discovery_read();
             if ok {
                 backoff = 5;
                 let fetched = tokio::time::Instant::now();
@@ -280,7 +282,14 @@ fn spawn_discovery(url: String, mode: i3cm_api::wopi::ProofMode, public_url: Str
                     }
                 }
             } else {
-                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                // after a failed read: the backoff, or a minute at most when a proof was refused
+                let tried = tokio::time::Instant::now();
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(backoff)) => {}
+                    _ = i3cm_api::wopi::REFRESH.notified() => {
+                        tokio::time::sleep_until(tried + std::time::Duration::from_secs(backoff.min(60))).await;
+                    }
+                }
                 backoff = (backoff * 3).min(300);
             }
         }

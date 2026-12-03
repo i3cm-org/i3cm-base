@@ -321,9 +321,25 @@ impl Store {
             };
             if let Some((lid, cur)) = lease
                 && cur == lock
-                && let Err(e) = self.wopi_adopt_lease_buffer(ctx.tenant, pass.object, &lid, Some(ctx)).await
             {
-                warn_adopt_failed(pass.object, &e, "the office's autosave was not taken as a version at unlock; it stays in the buffer");
+                // a save or autosave between reading the buffer and writing it makes the first try
+                // give way; one more try takes what is in the buffer now
+                let mut tries = 0;
+                loop {
+                    tries += 1;
+                    match self.adopt_lease_buffer(ctx.tenant, pass.object, &lid, Some(ctx)).await {
+                        Ok(Adopted::Overtaken) if tries < 2 => continue,
+                        Ok(Adopted::Overtaken) => {
+                            tracing::debug!(object = %pass.object, "the autosave was overtaken twice at unlock; it stays in the buffer");
+                            break;
+                        }
+                        Ok(_) => break,
+                        Err(e) => {
+                            warn_adopt_failed(pass.object, &e, "the office's autosave was not taken as a version at unlock; it stays in the buffer");
+                            break;
+                        }
+                    }
+                }
             }
         }
         let mut c = self.client().await?;
@@ -580,6 +596,13 @@ impl Store {
     /// this one, the version unchanged since it was read and, at expiry, no lock running; else
     /// nothing is taken (`None`), the concurrent save or lock wins.
     pub async fn wopi_adopt_lease_buffer(&self, tenant: Uuid, id: Uuid, lease: &str, ctx: Option<&Ctx>) -> Result<Option<i64>> {
+        Ok(match self.adopt_lease_buffer(tenant, id, lease, ctx).await? {
+            Adopted::Taken(t) => Some(t),
+            Adopted::Nothing | Adopted::Overtaken => None,
+        })
+    }
+
+    async fn adopt_lease_buffer(&self, tenant: Uuid, id: Uuid, lease: &str, ctx: Option<&Ctx>) -> Result<Adopted> {
         let (sha, size, media, writer, filename, version) = {
             let c = self.client().await?;
             let Some(b) = c
@@ -587,7 +610,7 @@ impl Store {
                 .await
                 .map_err(db)?
             else {
-                return Ok(None);
+                return Ok(Adopted::Nothing);
             };
             let (sha, size, media, writer): (String, i64, String, Uuid) = (b.get(0), b.get(1), b.get(2), b.get(3));
             let cur = c.query_opt("SELECT sha256, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id]).await.map_err(db)?;
@@ -600,7 +623,7 @@ impl Store {
                 tx.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &id]).await.map_err(db)?;
                 tx.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND lease_id=$3 AND sha256=$4", &[&tenant, &id, &lease, &sha]).await.map_err(db)?;
                 tx.commit().await.map_err(db)?;
-                return Ok(None);
+                return Ok(Adopted::Nothing);
             }
             (sha, size, media, writer, cur.and_then(|r| r.get::<_, Option<String>>(1)), version)
         };
@@ -625,9 +648,11 @@ impl Store {
         c.order.wopi_adopt = Some((id, lease.to_string(), sha.clone()));
         let op = Op::SetContent { id: id.to_string(), sha256: sha, media_type: media, size, filename, staged: None };
         match self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await {
-            Ok(res) => Ok(Some(res.txn)),
-            // a save, an autosave or a lock came first: nothing to take
-            Err(e) if matches!(e.error_id.as_str(), "wopi.buffer_gone" | "version.changed" | "lock.held" | "wopi.not_locked") => Ok(None),
+            Ok(res) => Ok(Adopted::Taken(res.txn)),
+            // a save or an autosave came first: what the buffer holds now may still be worth taking
+            Err(e) if matches!(e.error_id.as_str(), "wopi.buffer_gone" | "version.changed") => Ok(Adopted::Overtaken),
+            // a lock came first: nothing to take
+            Err(e) if matches!(e.error_id.as_str(), "lock.held" | "wopi.not_locked") => Ok(Adopted::Nothing),
             Err(e) => Err(e),
         }
     }
@@ -681,6 +706,16 @@ impl Store {
         c.commit().await.map_err(db)?;
         Ok(())
     }
+}
+
+/// What taking a buffer as a version came to.
+enum Adopted {
+    /// A new version (its transaction).
+    Taken(i64),
+    /// No buffer, the buffer equals the content, or a lock came first.
+    Nothing,
+    /// A save or autosave came between reading the buffer and writing it.
+    Overtaken,
 }
 
 /// Log a failed adoption at most once per object and hour (the expiry sweep retries every minute).

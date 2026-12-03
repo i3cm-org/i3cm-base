@@ -548,7 +548,7 @@ pub fn rotate_key(dir: &Path, name: &str, key_uid: Option<u32>) -> Result<()> {
     println!("wrote {} (new proof key of the office)", key.display());
     println!("next: {}", compose_line("collabora", "restart office"));
     println!("then: {}", compose_line("collabora", "exec -T server i3cm-server offers check --live"));
-    println!("then restart the server as well (`restart server`), so it reads the office's new key at once; no copy of the old key was kept");
+    println!("the server reads the office's new key at the first call it refuses for its proof (once a minute at most; otherwise within 5 minutes); no copy of the old key was kept");
     Ok(())
 }
 

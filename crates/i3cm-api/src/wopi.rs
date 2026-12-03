@@ -181,6 +181,52 @@ pub fn same_origin(actions: Vec<Action>, want: Option<String>) -> Vec<Action> {
 /// Wakes the discovery reader early (a proof failed: the office may have rotated its keys).
 pub static REFRESH: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
+/// Completed reads of the discovery (successful or not), counted by the reader: a call refused for
+/// its proof waits for the next one (see [`reread_after_bad_proof`]).
+static ROUNDS: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> = std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+/// When the discovery was last read, or a refused call last waited for a read in vain (none yet:
+/// as long ago as can be).
+static LAST_READ: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// The reader reads again at most once a minute; a refused proof waits only when that minute is over.
+const REREAD_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a refused call waits for that read: a little more than the time limit of
+/// [`fetch_discovery`] (10 s), so a slow read still counts.
+pub const REREAD_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Told by the discovery reader after every read, successful or not.
+pub fn discovery_read() {
+    *LAST_READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    ROUNDS.send_modify(|n| *n += 1);
+}
+
+/// For tests: forget when the discovery was read last.
+#[doc(hidden)]
+pub fn forget_discovery_read() {
+    *LAST_READ.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// A proof was refused: the office may have new keys. When the last read of the discovery is
+/// older than a minute, wake the reader and wait for its read (at most `wait`); calls refused at
+/// the same time share that one read. Answers whether a read happened, so the proof is worth
+/// checking once more; a read younger than a minute answers `false` at once (no more reads than
+/// one a minute, whatever callers send).
+pub async fn reread_after_bad_proof(wait: std::time::Duration) -> bool {
+    let fresh = LAST_READ.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < REREAD_AFTER);
+    // subscribed before the reader is woken: its read cannot slip past
+    let mut rx = ROUNDS.subscribe();
+    REFRESH.notify_one();
+    if fresh {
+        return false;
+    }
+    // a read that was already under way counts too: rare, and the next try comes after the minute
+    let read = matches!(tokio::time::timeout(wait, rx.changed()).await, Ok(Ok(())));
+    if !read {
+        // the reader did not answer: further refused calls within the minute do not wait again
+        *LAST_READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    }
+    read
+}
+
 static CONFIG: RwLock<Option<WopiConfig>> = RwLock::new(None);
 
 /// Switch the WOPI host on (or replace its settings, e.g. after reading the discovery again).
@@ -412,9 +458,28 @@ async fn open(s: &Store, h: &HeaderMap, uri: &axum::http::Uri, id: Uuid, q: &Tok
     // a tenant still syncing answers 503 with Retry-After, as the API does
     s.tenant_gate(ctx.tenant).await.map_err(wopi_error)?;
     let pq = uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
-    if let Err(why) = check_proof(&cfg, h, &token, &pq) {
-        // the office may have rotated its keys: read the discovery again (throttled there)
-        REFRESH.notify_one();
+    let mut proof = check_proof(&cfg, h, &token, &pq);
+    // the reader may have taken new keys while the pass was checked: the settings of now
+    if proof.is_err()
+        && let Ok(now) = config()
+    {
+        proof = check_proof(&now, h, &token, &pq);
+    }
+    // the office may have new keys (rotated, a new container, another office): read the
+    // discovery again, at most once a minute, and check the proof once more with what it says;
+    // only a caller with a valid pass gets this far. A development tenant in log mode lets the
+    // call through anyway: it only wakes the reader.
+    let let_through = cfg.mode == ProofMode::Log && ctx.development;
+    if proof.is_err() {
+        if let_through {
+            REFRESH.notify_one();
+        } else if reread_after_bad_proof(REREAD_WAIT).await
+            && let Ok(now) = config()
+        {
+            proof = check_proof(&now, h, &token, &pq);
+        }
+    }
+    if let Err(why) = proof {
         if cfg.mode == ProofMode::Log && ctx.development {
             tracing::warn!(object = %id, reason = %why, "WOPI proof failed (log mode, development tenant): let through");
         } else {

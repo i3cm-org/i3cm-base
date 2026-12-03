@@ -3191,6 +3191,8 @@ fn wopi_on(base: &str) -> Office {
         old: Some(proof_key(&old)),
         actions: vec![i3cm_api::wopi::Action { ext: "docx".into(), name: "edit".into(), urlsrc: "https://office.test/browser/x/cool.html?<ui=UI_LLCC&>".into() }],
     });
+    // just read: a refused proof does not wait for another read (tests of that say so)
+    i3cm_api::wopi::discovery_read();
     Office { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_string(), key: cur }
 }
 
@@ -3300,6 +3302,185 @@ async fn wopi_pass_carries_no_rights() {
     let r = office.call(reqwest::Method::GET, other, "", &t2, &[], vec![], None).await;
     assert_eq!(r.status().as_u16(), 401);
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
+}
+
+/// The office signs with a key the server has not read yet (rotated, a new container): the call
+/// refused for its proof makes the server read the discovery at once and passes on the first try.
+/// A second refusal within the minute waits for nothing; without an answer of the reader the call
+/// is refused after the wait, and the next one within the minute at once.
+#[tokio::test]
+async fn a_refused_proof_reads_the_discovery_again() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let t = token(&env.admin, doc, "edit").await;
+    let (cur, old) = office_keys();
+    let announce = |k: &ring::signature::RsaKeyPair| {
+        i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig {
+            public_url: PUBLIC.to_string(),
+            mode: i3cm_api::wopi::ProofMode::Enforce,
+            current: Some(proof_key(k)),
+            old: None,
+            actions: vec![i3cm_api::wopi::Action { ext: "docx".into(), name: "edit".into(), urlsrc: "https://office.test/browser/x/cool.html?<ui=UI_LLCC&>".into() }],
+        })
+    };
+    // the server still knows only the old key; the office signs with the new one (`cur`)
+    announce(&old);
+    i3cm_api::wopi::forget_discovery_read();
+    // a wake-up left by earlier refusals goes first
+    let _ = tokio::time::timeout(std::time::Duration::ZERO, i3cm_api::wopi::REFRESH.notified()).await;
+    // a reader like the server's: it reads when woken and finds the new key
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let n = reads.clone();
+    let reader = tokio::spawn(async move {
+        loop {
+            i3cm_api::wopi::REFRESH.notified().await;
+            let (cur, _) = office_keys();
+            announce(&cur);
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            i3cm_api::wopi::discovery_read();
+        }
+    });
+    let r = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await;
+    assert_eq!(r.status().as_u16(), 200, "the first call passes");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // keys change again within the minute: refused at once, no second read
+    announce(&old);
+    let at = std::time::Instant::now();
+    let r = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await;
+    assert_eq!(r.status().as_u16(), 500);
+    assert!(at.elapsed() < std::time::Duration::from_secs(3), "no wait within the minute");
+    tokio::task::yield_now().await;
+    // a caller without a valid pass reads nothing either
+    assert_eq!(office.call(reqwest::Method::GET, doc, "", "nopass", &[], vec![], None).await.status().as_u16(), 401);
+    // the reader does not answer: refused after the wait
+    reader.abort();
+    let _ = reader.await;
+    // (the refusal within the minute still woke the reader for a read after the minute)
+    announce(&old);
+    i3cm_api::wopi::forget_discovery_read();
+    let at = std::time::Instant::now();
+    let r = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await;
+    assert_eq!(r.status().as_u16(), 500);
+    assert!(at.elapsed() >= i3cm_api::wopi::REREAD_WAIT - std::time::Duration::from_millis(200), "waited for the read");
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.bad_proof");
+    // having waited in vain, the next refusal within the minute does not wait again
+    let at = std::time::Instant::now();
+    assert_eq!(office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await.status().as_u16(), 500);
+    assert!(at.elapsed() < std::time::Duration::from_secs(3));
+    let _ = tokio::time::timeout(std::time::Duration::ZERO, i3cm_api::wopi::REFRESH.notified()).await;
+    let _ = cur;
+}
+
+/// An autosave that lands between reading the buffer and writing it at Unlock makes the first
+/// try give way; the second try takes what the buffer holds now.
+#[tokio::test]
+async fn unlock_tries_the_buffer_once_more_when_overtaken() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    // content stored elsewhere in the tenant: the bytes the "later autosave" brings
+    let other = scan(&env, b"later autosave").await;
+    let t = token(&env.admin, doc, "edit").await;
+    let auto = [("X-COOL-WOPI-IsAutosave", "true")];
+    assert_eq!(office.post(doc, &t, "LOCK", "R", &[]).await.status().as_u16(), 200);
+    assert_eq!(office.put(doc, &t, "R", b"first autosave", &auto).await.status().as_u16(), 200);
+    // hold the object's row: the unlock reads the buffer, then waits to write it
+    let mut cl = env.store.client().await.unwrap();
+    let tx = cl.transaction().await.unwrap();
+    tx.query_one("SELECT 1 FROM object WHERE id=$1 FOR UPDATE", &[&doc]).await.unwrap();
+    let unlock = {
+        let (office, t) = (wopi_on(env.admin.base_url()), t.clone());
+        tokio::spawn(async move { office.post(doc, &t, "UNLOCK", "R", &[]).await.status().as_u16() })
+    };
+    let watch = env.store.client().await.unwrap();
+    let mut waited = 0;
+    let mine: i32 = tx.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    // the unlock's write of the buffer waits for the object's row (its first FOR UPDATE)
+    let waiting = "SELECT count(*) FROM pg_stat_activity WHERE pid <> $1 AND wait_event_type = 'Lock' AND query ILIKE '%FROM object%FOR UPDATE%'";
+    while watch.query_one(waiting, &[&mine]).await.unwrap().get::<_, i64>(0) == 0 {
+        waited += 1;
+        assert!(waited < 200, "the unlock never waited for the row");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // meanwhile the office autosaves again (the buffer now holds other bytes)
+    tx.execute(
+        "UPDATE wopi_buffer b SET sha256=c.sha256, size=c.size, updated_at=now() FROM content c WHERE b.object_id=$1 AND c.object_id=$2 AND c.valid_to IS NULL",
+        &[&doc, &other],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(unlock.await.unwrap(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"later autosave", "the second try took the newer buffer");
+    let left: i64 = watch.query_one("SELECT count(*) FROM wopi_buffer WHERE object_id=$1", &[&doc]).await.unwrap().get(0);
+    assert_eq!(left, 0);
+}
+
+/// Under load, API locks (over several documents and their parts) and the office's locks and
+/// saves on the same documents never wait for each other forever: every call ends within the
+/// time limit, with success or a conflict, never with an internal error.
+#[tokio::test]
+async fn api_locks_and_office_locks_do_not_deadlock() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let _ = wopi_on(env.admin.base_url());
+    let mut docs = vec![];
+    for i in 0..3 {
+        let mut o = Order::new();
+        o.create("d", None, json!({"t:Scan": {"label": format!("load {i}")}}));
+        o.content("d", b"v1", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Some("load.docx"));
+        o.create("p", None, json!({"t:Page": {"n": 1}}));
+        o.link("t:Page.scan", "p", "d");
+        docs.push(env.admin.order(&o).await.unwrap().created["d"]);
+    }
+    let mut tasks = vec![];
+    // the office: lock, save, unlock, per document, two sessions each
+    for (k, doc) in docs.iter().copied().enumerate() {
+        for s in 0..2 {
+            let office = wopi_on(env.admin.base_url());
+            let t = token(&env.admin, doc, "edit").await;
+            tasks.push(tokio::spawn(async move {
+                let mut seen = vec![];
+                for i in 0..15 {
+                    let lock = format!("L{k}-{s}-{i}");
+                    seen.push(office.post(doc, &t, "LOCK", &lock, &[]).await.status().as_u16());
+                    seen.push(office.put(doc, &t, &lock, format!("text {k} {s} {i}").as_bytes(), &[]).await.status().as_u16());
+                    seen.push(office.post(doc, &t, "UNLOCK", &lock, &[]).await.status().as_u16());
+                }
+                seen
+            }));
+        }
+    }
+    // the API: lock all documents at once (forward and backward), release
+    for dir in 0..2 {
+        let (base, tok) = (env.admin.base_url().to_string(), env.admin.token().to_string());
+        let mut ids: Vec<String> = docs.iter().map(|d| d.to_string()).collect();
+        if dir == 1 {
+            ids.reverse();
+        }
+        tasks.push(tokio::spawn(async move {
+            let http = reqwest::Client::new();
+            let mut seen = vec![];
+            for _ in 0..20 {
+                let r = http.post(format!("{base}/v1/locks")).bearer_auth(&tok).json(&json!({"objects": ids, "ttl": 30})).send().await.unwrap();
+                let code = r.status().as_u16();
+                seen.push(code);
+                if code == 200 {
+                    let v: Value = r.json().await.unwrap();
+                    let id = v["lock"].as_str().unwrap().to_string();
+                    seen.push(http.delete(format!("{base}/v1/locks/{id}")).bearer_auth(&tok).send().await.unwrap().status().as_u16());
+                }
+            }
+            seen
+        }));
+    }
+    let all = tokio::time::timeout(std::time::Duration::from_secs(120), futures_util::future::join_all(tasks)).await.expect("no call waits forever");
+    let codes: Vec<u16> = all.into_iter().flat_map(|r| r.unwrap()).collect();
+    assert!(codes.iter().all(|c| matches!(c, 200 | 204 | 409 | 503)), "only success or conflicts: {codes:?}");
+    assert!(codes.contains(&200), "work got done: {codes:?}");
 }
 
 /// Acceptance 43 (without hooks; see the module tests): one version per save, none for an

@@ -50,13 +50,26 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **`i3cm-server offers rotate-key collabora [--dir .] [--key-uid <n>]`** replaces Collabora's
   proof key: it needs an existing key, writes the new one with the old owner and mode (or
   `--key-uid`), renames it over the old one and keeps no copy. Without root it refuses when the
-  key belongs to another uid. Afterwards restart the office and the server and run
-  `offers check --live`. This replaces the manual procedure.
+  key belongs to another uid. Afterwards restart the office and run `offers check --live`. This
+  replaces the manual procedure.
+- **New office keys need no restart of the server.** When a call of the office is refused for its
+  proof and the server last read the discovery more than a minute ago, it reads the discovery at
+  once (waiting at most 12 seconds) and checks the proof once more with what it finds. So after
+  `offers rotate-key collabora` and the office's restart, the first call signed with the new key
+  makes the server read it; `rotate-key` prints that. The same helps when ONLYOFFICE comes back
+  as a new container without its data (new keys) and after switching offers without restarting
+  the server, as far as the office's calls reach the server. Within a minute of the last read a
+  refused call is refused at once; the server reads again after that minute, as before.
+- **The autosave at the end of an office session is not left behind.** At Unlock the autosave
+  buffer becomes a version. When a save or another autosave arrived in exactly that moment, the
+  buffer stayed; the server now tries once more and takes what the buffer then holds.
 
 ### Kernel
 
 - New crate i3cm-text (Markdown to mdplain via pulldown-cmark, HTML to Markdown via htmd,
   rendition verdict).
+- Tests: a load test now checks that API locks and the office's locks on the same documents do
+  not block each other forever.
 
 ### Upgrade notes
 

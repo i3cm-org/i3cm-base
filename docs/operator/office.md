@@ -252,10 +252,18 @@ Change the office and the kernel in separate steps, each followed by the checks.
 The kernel reads the discovery at its start, then every 5 minutes (taking it over only when it
 changed) and early after a failed proof, so an office update needs no restart of the kernel.
 
+When the kernel refuses a call of the office for its proof and last read the discovery more than
+a minute ago, it reads the discovery at once (waiting at most 12 seconds) and checks the proof
+once more with what it finds. So the first call signed with new keys makes the kernel read them,
+and that call succeeds. Within a minute of the last read, a refused call is refused at once; the
+kernel reads again when the minute is over.
+
 **Switching offers** (ONLYOFFICE to Collabora or back) keeps the discovery URL: the kernel notices
-the other office within 5 minutes. `offers enable` says so; restart the server with the new office
-(`dc up -d --force-recreate server`) so it reads the new discovery at once, otherwise sessions
-opened in those minutes fail.
+the other office within 5 minutes, and earlier when it refuses a call of the new office for its
+proof: it then reads the discovery at once (at most once a minute, see above). That helps only as
+far as the new office's calls reach the server; a session opened before that still gets the old
+office's pages. To switch immediately, restart the server with the new office
+(`dc up -d --force-recreate server`), so it reads the new discovery at its start.
 
 In this order:
 
@@ -692,7 +700,6 @@ maintenance window, with documents closed:
 cd <directory of compose.ui.yaml>
 i3cm-server offers rotate-key collabora [--dir .] [--key-uid <n>]
 dc restart office
-dc restart server
 dc exec -T server i3cm-server offers check --live
 ```
 
@@ -703,9 +710,11 @@ dc exec -T server i3cm-server offers check --live
 * Without root the command refuses when the key belongs (or shall belong) to another uid than
   yours: run it with `sudo`. A key written by `offers enable` as root belongs to uid 1001, so
   rotate it as root too.
-* The office reads the new key at its restart. Restart the server as well: it then reads the
-  discovery with the new key at once. Without that restart, calls signed with the new key fail
-  until the kernel has read the discovery again (after a failed proof, at most once a minute).
+* The office reads the new key at its restart. The server needs no restart: the first call signed
+  with the new key is refused for its proof, the kernel then reads the discovery at once (waiting
+  at most 12 seconds) and checks the proof once more with the new key. Only when the kernel read
+  the discovery less than a minute before is such a call refused at once; the kernel reads again
+  when the minute is over, otherwise within 5 minutes.
 * `offers check --live` must report `ok  proof key announced`. Then open, change and close a
   document (manual check 3).
 
@@ -735,6 +744,9 @@ expires and the writer may no longer write, the buffer stays. If the order fails
 its right to write, a content hook refuses), the lock still ends and the buffer stays for the
 manual adopt; the server logs a warning, at most once an hour per object. A buffer of an earlier
 lock is never taken by a later one, and a save or a new lock that comes first always wins.
+
+At Unlock, when a save or another autosave arrives in the very moment the buffer is taken, the
+kernel tries once more and takes what the buffer then holds, instead of leaving it in the buffer.
 
 Limits:
 
@@ -808,8 +820,10 @@ Limits:
   filter names exactly that address, hence the fixed office subnet and proxy address
   ([configuration.md](configuration.md#online-office-offers)). Do not switch that protection off.
 * **Proof keys.** ONLYOFFICE generates its own and keeps them in its data; a container started
-  without that data announces new keys, which the kernel picks up from the discovery after the
-  first failed proof (at most once a minute).
+  without that data announces new keys. The first call signed with them makes the kernel read
+  the discovery at once and check the proof once more, so no restart of the server is needed
+  (within a minute of the last read the call is refused at once, and the kernel reads again
+  after that minute).
 
 Editing sessions in a browser through the deny-by-default proxy rules were run with a pre-release
 build of 0.11.1: ONLYOFFICE opened, edited and saved with the generated rules unchanged and no
