@@ -10,6 +10,7 @@ description = "Text renditions for i3cm: Markdown to mdplain, HTML to Markdown, 
 pulldown-cmark = { version = "0.13", default-features = false }
 htmd = { version = "0.6", optional = true }
 html2text = "0.15"
+html5ever = "0.35"
 serde = { version = "1", features = ["derive"], optional = true }
 
 [features]
