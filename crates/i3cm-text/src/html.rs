@@ -1,7 +1,20 @@
 //! HTML to Markdown with `htmd`.
 
-/// HTML → Markdown without active or invisible content.
+/// Deeper nesting is read as plain text: htmd walks the tree recursively
+/// and overflows a 512 KiB stack at about 250 levels.
+const HTMD_MAX_DEPTH: usize = 128;
+
+/// HTML → Markdown without active or invisible content. HTML nested deeper
+/// than [`HTMD_MAX_DEPTH`] gives its plain text instead; deeper than 2 000
+/// levels it is refused (`InvalidData`).
 pub fn html_to_md(html: &str) -> std::io::Result<String> {
+    let depth = crate::html_depth(html);
+    if depth > crate::MAX_HTML_DEPTH {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "HTML nested too deeply"));
+    }
+    if depth > HTMD_MAX_DEPTH {
+        return Ok(crate::html_text(html));
+    }
     htmd::HtmlToMarkdown::builder()
         .skip_tags(vec!["script", "style", "iframe", "object", "embed", "noscript", "head", "template", "svg", "form"])
         .build()
@@ -70,6 +83,16 @@ mod tests {
         assert_eq!(promote_headers(th), th);
         let nested = "<table><tr><td><table><tr><td>x</td></tr></table></td></tr></table>";
         assert_eq!(promote_headers(nested), nested);
+    }
+
+    #[test]
+    fn deep_html_gives_plain_text() {
+        let deep = format!("{}<b>tief</b><script>x()</script>", "<div>".repeat(1_500));
+        let t = std::time::Instant::now();
+        let md = std::thread::Builder::new().stack_size(512 << 10).spawn(move || html_to_md(&deep).unwrap()).unwrap().join().unwrap();
+        assert!(md.contains("tief") && !md.contains("x()"), "{md}");
+        assert!(t.elapsed().as_secs() < 10);
+        assert!(html_to_md(&"<div>".repeat(100_000)).is_err());
     }
 
     #[test]
