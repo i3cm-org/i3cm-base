@@ -320,6 +320,8 @@ impl Store {
         if order.ops.is_empty() {
             return Err(BaseError::invalid("order.empty", "order without operations"));
         }
+        // a context used for an earlier order: its room tree is read again under the lock
+        ctx.rooms.fresh = false;
         let rooms_before = ctx.rooms.clone();
         let mut sess = self.begin(ctx, &crate::session::Audit::default()).await?;
         for (i, op) in order.ops.iter().enumerate() {

@@ -323,6 +323,8 @@ impl Session {
 
     /// Check the end state, then commit (or roll back for a dry run).
     pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
+        // the room tree read under this transaction's lock is not fresh for the next one
+        ctx.rooms.fresh = false;
         let st = std::mem::take(&mut self.state);
         let client = self.client.take().expect("session is open");
         // the last administrator first: its message says more than an integrity violation that

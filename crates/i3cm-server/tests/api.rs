@@ -4461,6 +4461,22 @@ async fn a_room_created_under_a_condition_is_hung_in_and_strangers_learn_nothing
     assert_eq!(order_as(&env, s, &o).await.unwrap_err().error_id, "rights.denied");
 }
 
+/// A context used for two orders reads the room tree again in the second: a parent changed by
+/// someone else in between is seen, and the cycle it would close is refused.
+#[tokio::test]
+async fn a_context_used_again_reads_the_room_tree_again() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let v = rooms_under(&env, root, &["a", "b", "c"]).await;
+    let (a, b, c) = (v[0], v[1], v[2]);
+    let mut ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let run = |o: &Order| serde_json::from_value::<i3cm_store::Order>(serde_json::to_value(o).unwrap()).unwrap();
+    env.store.execute(&mut ctx, &run(&reparent(c, a))).await.expect("first order on the context");
+    env.admin.order(&reparent(a, b)).await.expect("someone else hangs a under b");
+    let e = env.store.execute(&mut ctx, &run(&reparent(b, a))).await.unwrap_err();
+    assert_eq!(e.error_id, "room.cycle", "{e:?}");
+}
+
 /// A block whose condition starts with `_room`: a reader of all deadlines does not see those in
 /// rooms of projects they are a member of.
 #[tokio::test]

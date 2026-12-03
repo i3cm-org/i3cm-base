@@ -582,6 +582,8 @@ async fn execute_with(inner: &Arc<Inner>, store: &Store, ctx: &mut Ctx, order: &
 
 /// A generic order with hooks inside an already open session.
 async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &mut Ctx, order: &Order) -> IResult<OrderResult> {
+    // a context used for an earlier order: its room tree is read again under the lock
+    ctx.rooms.fresh = false;
     let rooms_before = ctx.rooms.clone();
     let shared = shared_with(inner, store, session);
     let res = async {
