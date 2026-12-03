@@ -59,8 +59,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Put room operations at the end of an order.** Moving rooms takes a lock on the tenant's room
   tree until the order commits; other orders that move rooms wait meanwhile. An order that locked
   the same objects earlier may end as `order.retry` (safe to repeat).
-- No rolling restriction: 0.11.2 can run beside 0.11.1 containers during a rolling deploy, but a
-  0.11.1 container still applies the old rules to the orders it serves until it is replaced.
+- The schema does not change. During a rolling deploy a 0.11.1 container still applies the old
+  rules to the orders it serves until it is replaced, so replace all containers promptly.
 
 ## 0.11.1 (2026-12-02)
 
