@@ -31,6 +31,10 @@ pub(crate) const MAX_DEPTH: usize = 2_000;
 /// costs its depth). Ordinary HTML needs a few per node; HTML that inserts
 /// many nodes deep down runs out and is not read.
 pub(crate) const MAX_STEPS: usize = 40_000_000;
+/// Elements the parser may create beyond two per counted tag (it adds
+/// implied ones like `tbody` and re-creates formatting elements that a
+/// block closed); more and the HTML is not read.
+pub(crate) const EXTRA_ELEMENTS: usize = 100_000;
 /// Width for html2text: raw mode does not wrap, but its table sizing adds
 /// to the width, so it must not be near `usize::MAX`.
 const WIDTH: usize = 1 << 16;
@@ -49,6 +53,7 @@ pub(crate) enum Refused {
     TooManyTags,
     TooDeep,
     TooMuchWork,
+    TooManyElements,
 }
 
 /// `<` followed by a letter or `/`: every start and end tag, and some text
@@ -63,12 +68,15 @@ fn config() -> html2text::config::Config<TrivialDecorator> {
 
 /// The parsed tree and its depth, or why it is not read.
 pub(crate) fn parse(html: &str) -> Result<(RcDom, usize), Refused> {
-    if tags(html) > MAX_TAGS {
+    let n = tags(html);
+    if n > MAX_TAGS {
         return Err(Refused::TooManyTags);
     }
+    let max_elements = 2 * n + EXTRA_ELEMENTS;
     let deepest = Rc::new(Cell::new(0usize));
     let steps = Rc::new(Cell::new(0usize));
-    let guard = DepthGuard { dom: RcDom::default(), deepest: deepest.clone(), steps: steps.clone(), templates: RefCell::new(HashMap::new()) };
+    let elements = Rc::new(Cell::new(0usize));
+    let guard = DepthGuard { dom: RcDom::default(), deepest: deepest.clone(), steps: steps.clone(), elements: elements.clone(), templates: RefCell::new(HashMap::new()) };
     // As html2text parses: scripting off.
     let opts = html5ever::ParseOpts { tree_builder: html5ever::tree_builder::TreeBuilderOpts { scripting_enabled: false, ..Default::default() }, ..Default::default() };
     let mut parser = html5ever::parse_document(guard, opts);
@@ -85,6 +93,9 @@ pub(crate) fn parse(html: &str) -> Result<(RcDom, usize), Refused> {
         }
         if steps.get() > MAX_STEPS {
             return Err(Refused::TooMuchWork);
+        }
+        if elements.get() > max_elements {
+            return Err(Refused::TooManyElements);
         }
     }
     let dom = parser.finish();
@@ -106,6 +117,8 @@ struct DepthGuard {
     /// parser re-creates formatting elements without a tag for each); above
     /// [`MAX_STEPS`] no more are taken.
     steps: Rc<Cell<usize>>,
+    /// Elements created so far.
+    elements: Rc<Cell<usize>>,
     /// Contents of a template → the template.
     templates: RefCell<HashMap<*const (), Handle>>,
 }
@@ -163,6 +176,7 @@ impl TreeSink for DepthGuard {
     }
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> Handle {
         self.steps.set(self.steps.get() + 1);
+        self.elements.set(self.elements.get() + 1);
         #[cfg(test)]
         tests::CREATED.with(|c| c.set(c.get() + 1));
         self.dom.create_element(name, attrs, flags)
@@ -290,7 +304,7 @@ mod tests {
     fn real_depth_counts_not_the_tags() {
         // Stray end tags and `/>` on ordinary elements do not close anything.
         for h in ["<div></x>".repeat(3_000), "<div/>".repeat(3_000), (0..3_000).map(|i| format!("<div><object id={i}></div>")).collect(), "<template>".repeat(3_000), (0..3_000).map(|i| format!("<b id={i}><p>")).collect::<String>() + "x"] {
-            assert!(matches!(parse(&h), Err(Refused::TooDeep | Refused::TooMuchWork)), "{}", &h[..30]);
+            assert!(matches!(parse(&h), Err(Refused::TooDeep | Refused::TooMuchWork | Refused::TooManyElements)), "{}", &h[..30]);
         }
         assert_eq!(parse(&"<p>x".repeat(MAX_TAGS + 1)).err(), Some(Refused::TooManyTags));
         let (_, d) = parse("<div><p>a<br>b</p></div>").unwrap();
@@ -344,16 +358,16 @@ mod tests {
     fn reconstructed_formatting_runs_out_of_steps() {
         // Formatting elements closed by a block end tag stay active and are
         // re-created, nested, before every later text.
-        for tail in ["<div>x</div>", "<p>x"] {
-            let open: String = (0..1_990).map(|k| format!("<div><i id={k}>x</div>")).collect();
-            let h = open + &tail.repeat(95_000);
+        for (k, tail, n) in [(1_990, "<div>x</div>", 95_000), (1_990, "<p>x", 95_000), (10, "<p>x", 390_000), (3, "<p>x", 390_000)] {
+            let open: String = (0..k).map(|k| format!("<div><i id={k}>x</div>")).collect();
+            let h = open + &tail.repeat(n);
             CREATED.with(|c| c.set(0));
             let t = std::time::Instant::now();
-            assert!(matches!(parse(&h), Err(Refused::TooMuchWork | Refused::TooDeep)));
+            assert!(matches!(parse(&h), Err(Refused::TooMuchWork | Refused::TooDeep | Refused::TooManyElements)), "{k} {tail}");
             let created = CREATED.with(|c| c.get());
-            eprintln!("reconstruction {tail}: {:?}, {created} elements", t.elapsed());
+            eprintln!("reconstruction {k} {tail}: {:?}, {created} elements", t.elapsed());
             // The budget, plus at most one piece's overshoot.
-            assert!(created < MAX_STEPS / 2 + 400_000, "{created}");
+            assert!(created < 2 * tags(&h) + EXTRA_ELEMENTS + 50_000, "{created}");
             assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
         }
     }
