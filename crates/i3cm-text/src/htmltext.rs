@@ -1,17 +1,17 @@
 //! HTML as plain text, with `html2text`, within limits for untrusted input.
 //!
 //! The parser needs time that grows with the number of tags times the
-//! depth of the tree, and the converters walk the tree recursively. So the
-//! start tags are counted first (cheap, never too few), the tree is parsed
-//! only below [`MAX_TAGS`] and its real depth measured without recursion;
-//! deeper than [`MAX_DEPTH`] it is not read.
+//! depth of the tree (start and end tags alike), and the converters walk
+//! the tree recursively. So the tags are counted first (cheap, never too
+//! few), the tree is parsed only up to [`MAX_TAGS`] and its real depth
+//! measured without recursion; deeper than [`MAX_DEPTH`] it is not read.
 
 use html2text::render::TrivialDecorator;
 use html2text::{Handle, RcDom};
 
-/// More start tags than this: the HTML is not read (parsing stays within
-/// a few seconds below it, whatever the nesting).
-pub(crate) const MAX_TAGS: usize = 50_000;
+/// More tags than this: the HTML is not read (parsing stays within a few
+/// seconds below it, whatever the nesting).
+pub(crate) const MAX_TAGS: usize = 100_000;
 /// A tree deeper than this is not read.
 pub(crate) const MAX_DEPTH: usize = 2_000;
 
@@ -23,12 +23,13 @@ const SKIP: [&str; 13] = ["script", "style", "head", "noscript", "template", "if
 pub(crate) enum Refused {
     TooManyTags,
     TooDeep,
+    Unreadable,
 }
 
-/// `<` followed by a letter: every start tag, and some text that only
-/// looks like one, so never fewer than the parser sees.
-pub(crate) fn start_tags(html: &str) -> usize {
-    html.as_bytes().windows(2).filter(|w| w[0] == b'<' && w[1].is_ascii_alphabetic()).count()
+/// `<` followed by a letter or `/`: every start and end tag, and some text
+/// that only looks like one, so never fewer than the parser sees.
+pub(crate) fn tags(html: &str) -> usize {
+    html.as_bytes().windows(2).filter(|w| w[0] == b'<' && (w[1].is_ascii_alphabetic() || w[1] == b'/')).count()
 }
 
 fn config() -> html2text::config::Config<TrivialDecorator> {
@@ -37,10 +38,10 @@ fn config() -> html2text::config::Config<TrivialDecorator> {
 
 /// The parsed tree and its depth, or why it is not read.
 pub(crate) fn parse(html: &str) -> Result<(RcDom, usize), Refused> {
-    if start_tags(html) > MAX_TAGS {
+    if tags(html) > MAX_TAGS {
         return Err(Refused::TooManyTags);
     }
-    let dom = config().parse_html(html.as_bytes()).map_err(|_| Refused::TooDeep)?;
+    let dom = config().parse_html(html.as_bytes()).map_err(|_| Refused::Unreadable)?;
     let d = depth(&dom);
     if d > MAX_DEPTH {
         return Err(Refused::TooDeep);
@@ -102,15 +103,33 @@ mod tests {
         for h in ["<div></x>".repeat(3_000), "<div/>".repeat(3_000), (0..3_000).map(|i| format!("<div><object id={i}></div>")).collect()] {
             assert_eq!(parse(&h).err(), Some(Refused::TooDeep));
         }
-        assert_eq!(parse(&"<p>x".repeat(60_000)).err(), Some(Refused::TooManyTags));
+        assert_eq!(parse(&"<p>x".repeat(110_000)).err(), Some(Refused::TooManyTags));
+        // End tags cost time too: deep spans, then end tags that close nothing.
+        let h = "<span>".repeat(49_000) + &"</p>".repeat(1_000_000);
+        assert_eq!(parse(&h).err(), Some(Refused::TooManyTags));
+        let h = "<span>".repeat(1_900) + &"</p>".repeat(98_000);
+        let t = std::time::Instant::now();
+        assert!(parse(&h).is_ok());
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
         let (_, d) = parse("<div><p>a<br>b</p></div>").unwrap();
         assert!(d < 10, "{d}");
-        assert_eq!(start_tags("a < b, <1>, <b>x</b>"), 1);
+        assert_eq!(tags("a < b, <1>, <b>x</b>"), 2);
+    }
+
+    #[test]
+    fn rendering_at_the_depth_limit_fits_a_small_stack() {
+        for h in ["<div>".repeat(1_900) + "x", "<table><tr><td>".repeat(450) + "x"] {
+            let t = std::time::Instant::now();
+            let r = std::thread::Builder::new().stack_size(512 << 10).spawn(move || text(&h)).unwrap().join().unwrap();
+            assert!(r.unwrap().contains('x'));
+            assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+        }
     }
 
     #[test]
     fn many_shallow_tags_are_quick() {
         let h = "<p>Hallo <b>Welt</b></p><table><tr><td>1</td></tr></table>".repeat(8_000);
+        assert!(tags(&h) <= MAX_TAGS);
         let t = std::time::Instant::now();
         assert!(text(&h).unwrap().contains("Welt"));
         assert!(t.elapsed().as_secs() < 20);

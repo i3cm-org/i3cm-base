@@ -18,7 +18,7 @@
 //!   active or invisible content.
 //!
 //! Untrusted input: Markdown is read in linear time. Raw HTML is read only
-//! below 50 000 start tags per document and 2 000 levels of nesting
+//! up to 100 000 tags per document and 2 000 levels of nesting
 //! (measured on the parsed tree); beyond that it is cut.
 
 use std::ops::Range;
@@ -55,7 +55,7 @@ pub fn to_mdplain(md: &str) -> String {
     let mut links: Vec<(Range<usize>, Option<Range<usize>>)> = Vec::new();
     // Depth inside an image or an HTML block: everything there goes.
     let mut skip = 0usize;
-    // Start tags all raw HTML blocks of the document may still bring to the
+    // Tags all raw HTML blocks of the document may still bring to the
     // parser; blocks beyond it are cut.
     let mut html_budget = htmltext::MAX_TAGS;
     let mut it = Parser::new_ext(md, options()).into_offset_iter();
@@ -131,7 +131,7 @@ pub fn to_mdplain(md: &str) -> String {
 /// targets, images, scripts and styles go, entities are decoded, table
 /// cells come line by line. Empty when the block is not read.
 fn html_block_text(html: &str, budget: &mut usize) -> String {
-    let tags = htmltext::start_tags(html);
+    let tags = htmltext::tags(html);
     if tags > *budget {
         *budget = 0;
         return String::new();
