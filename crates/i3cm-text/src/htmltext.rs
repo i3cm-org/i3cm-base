@@ -5,8 +5,9 @@
 //! recursively. So the tree is built through [`DepthGuard`], which measures
 //! the real depth of every inserted node; the input goes to the parser in
 //! pieces, and parsing stops after the piece that went deeper than
-//! [`MAX_DEPTH`]. The tags are counted first (cheap, never too few) and
-//! bound the rest: more than [`MAX_TAGS`] are not read.
+//! [`MAX_DEPTH`], or after the piece whose measurements together took more
+//! than [`MAX_STEPS`]. The tags are counted first (cheap, never too few)
+//! and bound the rest: more than [`MAX_TAGS`] are not read.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -20,11 +21,19 @@ use html5ever::{Attribute, QualName};
 
 /// More tags than this: the HTML is not read. Measured worst case below it
 /// (release build, `worst_case_stays_within_seconds`): 1 990 nested
-/// elements, then 398 000 end tags that close nothing, about 5 s. A sheet of
+/// elements, then 398 000 end tags that close nothing, about 3 s; nodes
+/// inserted that deep run out of [`MAX_STEPS`] first. A sheet of
 /// about 27 000 rows by 5 columns as LibreOffice writes it fits.
 pub(crate) const MAX_TAGS: usize = 400_000;
 /// A tree deeper than this is not read.
 pub(crate) const MAX_DEPTH: usize = 2_000;
+/// Steps all depth measurements of one parse may take together (each node
+/// costs its depth). Ordinary HTML needs a few per node; HTML that inserts
+/// many nodes deep down runs out and is not read.
+pub(crate) const MAX_STEPS: usize = 40_000_000;
+/// Width for html2text: raw mode does not wrap, but its table sizing adds
+/// to the width, so it must not be near `usize::MAX`.
+const WIDTH: usize = 1 << 16;
 /// The parser gets the input in pieces of this many bytes; after each the
 /// depth is checked.
 const PIECE: usize = 16 << 10;
@@ -37,6 +46,7 @@ const SKIP: [&str; 13] = ["script", "style", "head", "noscript", "template", "if
 pub(crate) enum Refused {
     TooManyTags,
     TooDeep,
+    TooMuchWork,
 }
 
 /// `<` followed by a letter or `/`: every start and end tag, and some text
@@ -55,7 +65,8 @@ pub(crate) fn parse(html: &str) -> Result<(RcDom, usize), Refused> {
         return Err(Refused::TooManyTags);
     }
     let deepest = Rc::new(Cell::new(0usize));
-    let guard = DepthGuard { dom: RcDom::default(), deepest: deepest.clone(), templates: RefCell::new(HashMap::new()) };
+    let steps = Rc::new(Cell::new(0usize));
+    let guard = DepthGuard { dom: RcDom::default(), deepest: deepest.clone(), steps: steps.clone(), templates: RefCell::new(HashMap::new()) };
     // As html2text parses: scripting off.
     let opts = html5ever::ParseOpts { tree_builder: html5ever::tree_builder::TreeBuilderOpts { scripting_enabled: false, ..Default::default() }, ..Default::default() };
     let mut parser = html5ever::parse_document(guard, opts);
@@ -69,6 +80,9 @@ pub(crate) fn parse(html: &str) -> Result<(RcDom, usize), Refused> {
         rest = &rest[cut..];
         if deepest.get() > MAX_DEPTH {
             return Err(Refused::TooDeep);
+        }
+        if steps.get() > MAX_STEPS {
+            return Err(Refused::TooMuchWork);
         }
     }
     let dom = parser.finish();
@@ -86,12 +100,19 @@ pub(crate) fn parse(html: &str) -> Result<(RcDom, usize), Refused> {
 struct DepthGuard {
     dom: RcDom,
     deepest: Rc<Cell<usize>>,
+    /// Steps of all measurements so far, and one per created element (the
+    /// parser re-creates formatting elements without a tag for each); above
+    /// [`MAX_STEPS`] no more are taken.
+    steps: Rc<Cell<usize>>,
     /// Contents of a template → the template.
     templates: RefCell<HashMap<*const (), Handle>>,
 }
 
 impl DepthGuard {
     fn measure(&self, node: &Handle) {
+        if self.steps.get() > MAX_STEPS {
+            return;
+        }
         let mut d = 0;
         let mut cur = node.clone();
         while d <= MAX_DEPTH {
@@ -106,6 +127,7 @@ impl DepthGuard {
             }
             d += 1;
         }
+        self.steps.set(self.steps.get() + d + 1);
         if d > self.deepest.get() {
             self.deepest.set(d);
         }
@@ -138,6 +160,7 @@ impl TreeSink for DepthGuard {
         self.dom.elem_name(target)
     }
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> Handle {
+        self.steps.set(self.steps.get() + 1);
         self.dom.create_element(name, attrs, flags)
     }
     fn create_comment(&self, text: StrTendril) -> Handle {
@@ -236,7 +259,7 @@ fn prune(dom: &RcDom) {
 pub(crate) fn render(dom: RcDom) -> String {
     prune(&dom);
     let cfg = config();
-    cfg.dom_to_render_tree(&dom).and_then(|t| cfg.render_to_string(t, usize::MAX >> 2)).unwrap_or_default()
+    cfg.dom_to_render_tree(&dom).and_then(|t| cfg.render_to_string(t, WIDTH)).unwrap_or_default()
 }
 
 /// The text of `html`, or why it is not read.
@@ -258,7 +281,7 @@ mod tests {
     fn real_depth_counts_not_the_tags() {
         // Stray end tags and `/>` on ordinary elements do not close anything.
         for h in ["<div></x>".repeat(3_000), "<div/>".repeat(3_000), (0..3_000).map(|i| format!("<div><object id={i}></div>")).collect(), "<template>".repeat(3_000), (0..3_000).map(|i| format!("<b id={i}><p>")).collect::<String>() + "x"] {
-            assert_eq!(parse(&h).err(), Some(Refused::TooDeep), "{}", &h[..30]);
+            assert!(matches!(parse(&h), Err(Refused::TooDeep | Refused::TooMuchWork)), "{}", &h[..30]);
         }
         assert_eq!(parse(&"<p>x".repeat(MAX_TAGS + 1)).err(), Some(Refused::TooManyTags));
         let (_, d) = parse("<div><p>a<br>b</p></div>").unwrap();
@@ -291,12 +314,40 @@ mod tests {
         let t = std::time::Instant::now();
         let (_, d) = parse(&h).unwrap();
         assert!(d < 10 && t.elapsed().as_secs() < 20, "{d} {:?}", t.elapsed());
+        // and what the callers do with it
+        let t = std::time::Instant::now();
+        let txt = text(&h).unwrap();
+        assert!(txt.matches('a').count() >= 20_000);
+        eprintln!("sheet text: {:?}", t.elapsed());
+        assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn many_nodes_deep_down_run_out_of_steps() {
+        let h = "<span>".repeat(MAX_DEPTH - 10) + &"<i></i>".repeat((MAX_TAGS - MAX_DEPTH) / 2);
+        let t = std::time::Instant::now();
+        assert_eq!(parse(&h).err(), Some(Refused::TooMuchWork));
+        eprintln!("deep inserts: {:?}", t.elapsed());
+        assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn reconstructed_formatting_runs_out_of_steps() {
+        // Formatting elements closed by a block end tag stay active and are
+        // re-created, nested, before every later text.
+        let open: String = (0..1_990).map(|k| format!("<div><i id={k}>x</div>")).collect();
+        let h = open + &"<div>x</div>".repeat(195_000);
+        let t = std::time::Instant::now();
+        assert!(matches!(parse(&h), Err(Refused::TooMuchWork | Refused::TooDeep)));
+        eprintln!("reconstruction: {:?}", t.elapsed());
+        assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
     }
 
     #[test]
     fn worst_case_stays_within_seconds() {
-        // Just under the depth limit, then end tags that close nothing, up to the tag cap.
-        let h = "<span>".repeat(MAX_DEPTH - 10) + &"</p>".repeat(MAX_TAGS - MAX_DEPTH);
+        // Just under the depth limit, then end tags that close nothing and
+        // insert nothing (a stray `</p>` inserts a `<p>`), up to the tag cap.
+        let h = "<span>".repeat(MAX_DEPTH - 10) + &"</y>".repeat(MAX_TAGS - MAX_DEPTH);
         let t = std::time::Instant::now();
         assert!(parse(&h).is_ok());
         eprintln!("worst case: {:?}", t.elapsed());

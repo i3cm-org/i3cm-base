@@ -94,6 +94,16 @@ mod tests {
     }
 
     #[test]
+    fn a_large_sheet_becomes_a_table() {
+        let row = "<tr><td>a</td><td>1</td><td>2</td><td>3</td><td>4</td></tr>";
+        let h = format!("<table>{}</table>", row.repeat(20_000));
+        let t = std::time::Instant::now();
+        let md = html_to_md(&h).unwrap();
+        eprintln!("sheet to md: {:?}", t.elapsed());
+        assert!(md.lines().filter(|l| l.starts_with("| a")).count() >= 19_999 && t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+    }
+
+    #[test]
     fn html_drops_active_and_invisible_content() {
         let md = html_to_md("<head><title>Kopf</title></head><p>Text</p><script>alert(1)</script><style>p{}</style><iframe src=x></iframe><noscript>ns</noscript><form><input value=f></form>").unwrap();
         assert!(md.contains("Text") && !md.contains("alert") && !md.contains("p{}") && !md.contains("ns") && !md.contains("Kopf"), "{md}");
