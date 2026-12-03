@@ -293,6 +293,22 @@ pub async fn refresh_discovery(url: &str, mode: ProofMode, public_url: &str, las
 /// most 1 MiB (also without a length, read piece by piece), 10 seconds (no requests to
 /// addresses taken from callers: SSRF).
 pub async fn fetch_discovery(url: &str) -> Result<Discovery, String> {
+    let body = fetch_discovery_body(url).await?;
+    let xml = String::from_utf8_lossy(&body);
+    let (current, old) = parse_discovery(&xml)?;
+    let want = allowed_origin(url, std::env::var("I3CM_OFFICE_ORIGIN").ok().as_deref());
+    let actions = same_origin(parse_actions(&xml)?, want.clone());
+    // without an action the office is not usable: an error, so the reader tries again (backoff)
+    if actions.is_empty() {
+        return Err(format!("discovery {url}: no action on the office origin {}", want.unwrap_or_default()));
+    }
+    use sha2::Digest;
+    let fingerprint = hex::encode(sha2::Sha256::digest(&body));
+    Ok(Discovery { current, old, actions, fingerprint })
+}
+
+/// The discovery document as the office serves it, with the limits of [`fetch_discovery`].
+pub async fn fetch_discovery_body(url: &str) -> Result<Vec<u8>, String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
@@ -312,17 +328,7 @@ pub async fn fetch_discovery(url: &str) -> Result<Discovery, String> {
         }
         body.extend_from_slice(&chunk);
     }
-    let xml = String::from_utf8_lossy(&body);
-    let (current, old) = parse_discovery(&xml)?;
-    let want = allowed_origin(url, std::env::var("I3CM_OFFICE_ORIGIN").ok().as_deref());
-    let actions = same_origin(parse_actions(&xml)?, want.clone());
-    // without an action the office is not usable: an error, so the reader tries again (backoff)
-    if actions.is_empty() {
-        return Err(format!("discovery {url}: no action on the office origin {}", want.unwrap_or_default()));
-    }
-    use sha2::Digest;
-    let fingerprint = hex::encode(sha2::Sha256::digest(&body));
-    Ok(Discovery { current, old, actions, fingerprint })
+    Ok(body)
 }
 
 /// .NET ticks (100 ns since 0001-01-01) of 1970-01-01.

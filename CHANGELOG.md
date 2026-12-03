@@ -4,6 +4,73 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.11.3 (unreleased)
+
+### Online office (operators)
+
+- **ONLYOFFICE is healthy only when it is ready.** The image reported itself healthy while it
+  still generated its fonts and then restarted its document service, about 2 minutes after the
+  start; an editor opened in that window lost what was typed. The overlay now has a health check
+  of its own that turns healthy only when the start script is done, and `offers enable onlyoffice`
+  prints the start line with `up -d --wait`, which returns only then. The start may take several
+  minutes (not measured yet). This replaces the advice to wait about 2 minutes.
+- **`i3cm-server offers check [collabora|onlyoffice|external] [--dir .] [--strict]`** checks the
+  files on the host, without database and network: the offer `offers/office.env` was written for
+  (the default offer), the generated files against what this version writes, mode and settings of
+  `offers/office.env`, the image (`ok` only for the checked version; `warn` for another tag, for
+  `I3CM_OFFICE_IMAGE` and for an `image:` line in `offers/office.local.yaml`; `FAIL` for `latest`,
+  an empty tag or an image without tag and digest), `I3CM_OFFICE_EXTRA` set with ONLYOFFICE
+  (`warn`: Collabora switches, ignored), the office port on the loopback address,
+  the URLs, Collabora's key directory and proof key (owner, mode, form), overlay values replaced
+  in `offers/office.local.yaml`, and a leftover overlay of the other office offer.
+- **`offers check --live`**, run inside the server container
+  (`docker compose … exec -T server i3cm-server offers check --live`), checks the running office
+  as the server sees it: the discovery, the proof key it announces, its actions on the office
+  origin, and `I3CM_WOPI_PROOF`.
+- Both print one line per check (`ok`, `warn`, `FAIL`) and end with status 1 on a `FAIL`, with
+  `--strict` also on a `warn`. They replace the manual checks of tag and port, discovery and key,
+  and origin; the container state, editing in the browser, the outer proxy and the logs stay
+  manual ([docs/operator/office.md](docs/operator/office.md#checks)).
+- **Switching offers is recoverable in either order.** `offers/office.env` keeps the ONLYOFFICE
+  secret `I3CM_OFFICE_JWT` for every offer (and the tag for `offers external`), so the old offer's
+  Compose line keeps working, and records the offer in `I3CM_OFFICE_OFFER`. `offers enable` prints,
+  once per switch and before it writes any file, the command that removes the old office's
+  container (`… -f offers/office/<old>.yaml … rm -s -v office`). When the offer changes,
+  `offers enable` and `offers external` also print a note for each of `I3CM_OFFICE_IMAGE`,
+  `I3CM_OFFICE_EXTRA` and `I3CM_OFFICE_TAG` set in `offers/office.local.env`: check that it fits
+  the new offer. Removing the old office first stays the recommended order.
+- **New variables in `offers/office.local.env`:** `I3CM_OFFICE_IMAGE` (the whole image reference
+  with tag or digest, instead of the pinned image), `I3CM_OFFICE_EXTRA` (further Collabora `--o:`
+  switches, separated by spaces; the kernel's own switches come after them and win) and
+  `I3CM_OFFICE_CPUS` (processor limit of the office container, both offers; `0` or unset: no
+  limit). `offers/office.local.yaml` remains for what has no variable.
+- **`offers enable collabora --key-uid <n>`** names the owner of a new proof key (as root only,
+  at creation only; default 1001). Creating the key falls back to `openssl genrsa 2048` where
+  `-traditional` is unknown (OpenSSL before version 3).
+- **`i3cm-server offers rotate-key collabora [--dir .] [--key-uid <n>]`** replaces Collabora's
+  proof key: it needs an existing key, writes the new one with the old owner and mode (or
+  `--key-uid`), renames it over the old one and keeps no copy. Without root it refuses when the
+  key belongs to another uid. Afterwards restart the office and the server and run
+  `offers check --live`. This replaces the manual procedure.
+
+### Kernel
+
+- New crate i3cm-text (Markdown to mdplain via pulldown-cmark, HTML to Markdown via htmd,
+  rendition verdict).
+
+### Upgrade notes
+
+- **Run `offers enable <offer>` again** after upgrading (an office run elsewhere:
+  `offers external`), with the same URLs: the overlays are new, and `offers/office.env` gains
+  `I3CM_OFFICE_OFFER`. `offers check` reports `FAIL` until then.
+- **An existing `image:` line in `offers/office.local.yaml` still wins** over the pinned version,
+  `I3CM_OFFICE_TAG` and `I3CM_OFFICE_IMAGE` (Compose override files win). `offers check` reports
+  it as `warn` and does not check that image; move it into `I3CM_OFFICE_IMAGE` and delete the
+  line. An image of your own stays a `warn` there too (not the image this version was checked
+  with): check editing and saving by hand.
+- Start ONLYOFFICE with `up -d --wait`, as `offers enable` prints it
+  ([docs/operator/office.md](docs/operator/office.md#upgrading-to-0113)).
+
 ## 0.11.2 (2026-12-03)
 
 ### Security and correctness

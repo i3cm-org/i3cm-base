@@ -39,6 +39,34 @@ enum OffersCmd {
         /// Directory of compose.ui.yaml
         #[arg(long, default_value = ".")]
         dir: std::path::PathBuf,
+        /// Owner of a new Collabora proof key (as root; default 1001, the user of collabora/code)
+        #[arg(long)]
+        key_uid: Option<u32>,
+    },
+    /// Check an office offer: the files on the host (collabora, onlyoffice, external; default: the
+    /// offer offers/office.env was written for), or with --live the running office from inside the
+    /// server container. One line per check (ok, warn, FAIL); exit status 1 on FAIL
+    Check {
+        name: Option<String>,
+        /// Directory of compose.ui.yaml
+        #[arg(long, default_value = ".")]
+        dir: std::path::PathBuf,
+        /// Check the discovery, the proof key and the origin as the server sees them (run inside the server container)
+        #[arg(long)]
+        live: bool,
+        /// Exit status 1 on a warning too
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Replace Collabora's proof key (same owner and mode, or --key-uid); restart the office afterwards
+    RotateKey {
+        name: String,
+        /// Directory of compose.ui.yaml
+        #[arg(long, default_value = ".")]
+        dir: std::path::PathBuf,
+        /// Owner of the new key (as root)
+        #[arg(long)]
+        key_uid: Option<u32>,
     },
     /// Write a tool offer for drones (ocrmypdf, docling, converter): overlay plus the runner binary
     Tool {
@@ -479,7 +507,22 @@ async fn main() -> Result<()> {
         }
         Cmd::Offers { what } => match what {
             OffersCmd::List => i3cm_server::offers::list(),
-            OffersCmd::Enable { name, public_url, office_url, dir } => i3cm_server::offers::enable(&dir, &name, &public_url, &office_url)?,
+            OffersCmd::Enable { name, public_url, office_url, dir, key_uid } => i3cm_server::offers::enable(&dir, &name, &public_url, &office_url, key_uid)?,
+            OffersCmd::Check { name, dir, live, strict } => {
+                if live && name.is_some() {
+                    eprintln!("--live checks the running office the server is set up for; the offer name is not used");
+                }
+                let findings = if live {
+                    i3cm_server::offers::check_live(&i3cm_server::offers::LiveSettings::from_env()).await
+                } else {
+                    i3cm_server::offers::check_files(&dir, name.as_deref(), &i3cm_server::offers::file_meta)
+                };
+                let code = i3cm_server::offers::report(&findings, strict);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            OffersCmd::RotateKey { name, dir, key_uid } => i3cm_server::offers::rotate_key(&dir, &name, key_uid)?,
             OffersCmd::External { office_url, public_url, dir } => i3cm_server::offers::external(&dir, &office_url, &public_url)?,
             OffersCmd::Tool { name, runner, runner_sha256, dir } => i3cm_server::offers::tool(&dir, &name, &runner, &runner_sha256)?,
         },

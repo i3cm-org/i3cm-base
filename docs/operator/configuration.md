@@ -107,7 +107,17 @@ writes the overlay `offers/office/<name>.yaml` (with its proxy configuration) an
 `offers/office.env`. The command needs no database and starts nothing; the operator runs
 `docker compose -f compose.ui.yaml -f offers/office/<name>.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env up -d`.
 How to run the command (on the host, or in a one-shot container of the server image) and who
-owns the files afterwards: [office.md](office.md#running-offers-enable).
+owns the files afterwards: [office.md](office.md#running-offers-enable). For ONLYOFFICE the
+command prints the start line with `up -d --wait`: its overlay has a health check that turns
+healthy only when the office's start script is done.
+
+`i3cm-server offers check [collabora|onlyoffice|external] [--dir …] [--strict]` checks the files
+on the host (no database, no network); `i3cm-server offers check --live`, run inside the server
+container, checks the discovery, the proof key and the office origin as the server sees them.
+Both print `ok`, `warn` and `FAIL` lines and end with status 1 on a `FAIL` (with `--strict` also
+on a `warn`). `i3cm-server offers rotate-key collabora [--dir …] [--key-uid <n>]` replaces
+Collabora's proof key. Details: [office.md](office.md#checks) and
+[office.md](office.md#rotating-the-key).
 
 `offers external <office origin> --public-url <instance URL> [--dir …]` is for an office run
 elsewhere: it writes `offers/office/external.yaml`, `offers/office.env` and the two `.local`
@@ -126,12 +136,17 @@ saving, a checklist and the manual checks) is described in [office.md](office.md
 | `I3CM_OFFICE_HOST`, `I3CM_OFFICE_SCHEME`, `I3CM_OFFICE_TLS` | `offers/office.env` | from the office URL | host (with port), scheme and whether TLS ends in front; the proxies send host and scheme to the office |
 | `I3CM_OFFICE_BIND` | `offers/office.env` | `127.0.0.1:9980`; the bare port for an `http://` office URL with a port other than 80 | where the web proxy's office port is published |
 | `I3CM_OFFICE_TAG` | `offers/office.env` | ONLYOFFICE `10.0.0.1`, Collabora `26.04.6.2.1` | version of the office image; required, no fallback to `latest` |
+| `I3CM_OFFICE_IMAGE` | — | unset | the whole image reference with tag or digest (another registry, a subscription build, a digest); replaces the pinned image, `I3CM_OFFICE_TAG` then selects nothing. `latest` or neither tag nor digest is a `FAIL` in `offers check`, any other value a `warn` (not the checked image) |
+| `I3CM_OFFICE_EXTRA` | — | empty | further Collabora `--o:` switches, separated by spaces; the kernel's own switches come after them and win (for a switch named twice the last one counts). Collabora only: ONLYOFFICE ignores it, and `offers check` warns when it is set there |
 | `I3CM_OFFICE_MEMORY` | — | Collabora `2g`, ONLYOFFICE `4g` | memory limit of the office container |
-| `I3CM_OFFICE_JWT` | `offers/office.env` (ONLYOFFICE) | random, kept on later runs | secret of ONLYOFFICE's editor API |
+| `I3CM_OFFICE_CPUS` | — | `0` (no limit) | processor limit of the office container, both offers |
+| `I3CM_OFFICE_OFFER` | `offers/office.env` | the offer the file was written for (`collabora`, `onlyoffice`, `external`) | read by `offers check` (its default offer) and by `offers enable` to tell a switch of offers; do not change it |
+| `I3CM_OFFICE_JWT` | `offers/office.env` | random when ONLYOFFICE is first enabled, kept on later runs for every offer | secret of ONLYOFFICE's editor API; kept after a switch so the old offer's Compose line still works |
 | `I3CM_WOPI_SRC_RX`, `I3CM_WOPI_SRC_RX_ENC`, `I3CM_WOPI_PATH_RX` | `offers/office.env` | from the public URL | the files of this instance as the proxies accept them (WOPISrc plain, URL-encoded, and inside a Collabora document path) |
 | `I3CM_OFFICE_SUBNET`, `I3CM_OFFICE_DYNAMIC_RANGE`, `I3CM_OFFICE_PROXY_IP` | `offers/office.env` | `172.31.250.0/24`, `172.31.250.128/25`, `172.31.250.2` | the office network and the proxy's fixed address in it |
 
-Change any of them in `offers/office.local.env`, never in `offers/office.env`. The overlays also set
+Change any of them in `offers/office.local.env`, never in `offers/office.env`; settings marked
+"—" are set only there. The overlays also set
 `I3CM_WOPI_DISCOVERY` and `I3CM_OFFICE_ORIGIN` for the server and `I3CM_OFFICE_ORIGIN` for the web
 proxy (see the server's table above).
 
@@ -143,10 +158,21 @@ proxy (see the server's table above).
 * **Your settings stay yours.** `offers enable` regenerates the overlay (`offers/office/*`) and
   `offers/office.env` every time: do not edit them, your edits would be lost. It never touches
   `offers/office.local.env` and `offers/office.local.yaml`: it creates them once (if absent, in one
-  step, with mode 0600) and leaves them as they are. Put every change there (image tag `I3CM_OFFICE_TAG`, memory
-  `I3CM_OFFICE_MEMORY`, `I3CM_OFFICE_BIND`, the office subnet; another image or limits in the
-  YAML); later files win. `offers/office.env` holds the ONLYOFFICE secret `I3CM_OFFICE_JWT`: it is
-  written with mode 0600 from the start, and the secret survives a new `offers enable`.
+  step, with mode 0600) and leaves them as they are. Put every change there (image tag `I3CM_OFFICE_TAG`
+  or the whole image `I3CM_OFFICE_IMAGE`, memory `I3CM_OFFICE_MEMORY`, processors
+  `I3CM_OFFICE_CPUS`, Collabora switches `I3CM_OFFICE_EXTRA`, `I3CM_OFFICE_BIND`, the office
+  subnet; what has no variable in the YAML); later files win, so an `image:` line in the YAML
+  still wins over the pinned version, `I3CM_OFFICE_TAG` and `I3CM_OFFICE_IMAGE` (`offers check`
+  warns about it). `offers/office.env` holds the ONLYOFFICE secret
+  `I3CM_OFFICE_JWT`: it is written with mode 0600 from the start, and the secret survives a new
+  `offers enable`, also of another offer.
+* **Switching offers.** `offers enable` of another offer prints, once per switch and before it
+  writes any file, the command that removes the old office's container
+  (`… -f offers/office/<old>.yaml … rm -s -v office`). It (and `offers external`) also prints a
+  note for each of `I3CM_OFFICE_IMAGE`, `I3CM_OFFICE_EXTRA` and `I3CM_OFFICE_TAG` set in
+  `offers/office.local.env`: they were set for the office before, check that they fit the new
+  offer. Remove the old office first when you can; the other order is recoverable
+  ([office.md](office.md#updates)).
 * **Pinned versions.** `offers enable` writes a checked version into `I3CM_OFFICE_TAG` (ONLYOFFICE
   `10.0.0.1`, Collabora `26.04.6.2.1`); the overlays have no fallback to `latest` and refuse to start
   without a tag.
@@ -169,7 +195,8 @@ proxy (see the server's table above).
   writes one with `openssl` into `offers/office/keys/` (kept on later runs; the directory 0700 from
   the start). Collabora reads the key as its own user (uid 1001) through a bind mount, so the key must
   be readable for that user: run as root, `offers enable` gives it to uid 1001 with mode 0600;
-  otherwise it stays 0644, protected only by its directory. Rootless Docker, `userns-remap` and
+  otherwise it stays 0644, protected only by its directory. `--key-uid <n>` names another owner
+  for a new key (as root only). Rootless Docker, `userns-remap` and
   images running as another user: [office.md](office.md#the-collabora-proof-key).
 * Tenants activate the module `office` to get "Open in office" next to files the office opens.
 * Behind TLS the outer proxy terminates it; the overlay then tells the office (`I3CM_OFFICE_TLS`).
@@ -243,7 +270,8 @@ proxy (see the server's table above).
   Compose, `make catalog` and a binary that runs on Debian trixie; see
   [office.md](office.md#the-live-check)).
 * `offers enable collabora` needs `openssl` on the machine where it runs (installed in the server
-  image).
+  image). It falls back to `openssl genrsa 2048` where `-traditional` is unknown (OpenSSL before
+  version 3).
 
 ## Tools for drones (offers)
 

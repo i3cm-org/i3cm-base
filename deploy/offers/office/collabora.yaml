@@ -13,15 +13,20 @@
 # (`docker network rm <project>_office`); Compose refuses to start until then.
 services:
   office:
-    # the version offers enable pinned (I3CM_OFFICE_TAG in offers/office.env); never "latest"
-    image: collabora/code:${I3CM_OFFICE_TAG:?set I3CM_OFFICE_TAG (written by i3cm-server offers enable)}
+    # the version offers enable pinned (I3CM_OFFICE_TAG in offers/office.env); never "latest".
+    # I3CM_OFFICE_IMAGE in offers/office.local.env replaces the whole image (another registry, a
+    # subscription build, a digest)
+    image: ${I3CM_OFFICE_IMAGE:-collabora/code:${I3CM_OFFICE_TAG:?set I3CM_OFFICE_TAG (written by i3cm-server offers enable)}}
     environment:
       # only this WOPI host may open files (no "first host wins")
       aliasgroup1: ${I3CM_PUBLIC_URL:?set I3CM_PUBLIC_URL}
       # host[:port] of the office as the browser sees it (from I3CM_OFFICE_URL)
       server_name: ${I3CM_OFFICE_HOST:?set I3CM_OFFICE_HOST}
       DONT_GEN_SSL_CERT: "1"
+      # the operator's switches (I3CM_OFFICE_EXTRA) come first: for a switch named twice the last
+      # one counts, so the kernel's settings below win
       extra_params: >-
+        ${I3CM_OFFICE_EXTRA:-}
         --o:ssl.enable=false --o:ssl.termination=${I3CM_OFFICE_TLS:-false}
         --o:net.content_security_policy=frame-ancestors\ ${I3CM_PUBLIC_URL}
         --o:admin_console.enable=false
@@ -36,6 +41,8 @@ services:
       resources:
         limits:
           memory: ${I3CM_OFFICE_MEMORY:-2g}
+          # CPUs for the office (0: no limit)
+          cpus: ${I3CM_OFFICE_CPUS:-0}
   server:
     environment:
       I3CM_PUBLIC_URL: ${I3CM_PUBLIC_URL}

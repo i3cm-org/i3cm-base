@@ -146,7 +146,7 @@ uses another image than the one of the instance.
 7. Restart once more if the log says `restart needed` for modules whose packages were fetched
    from the registry (see "Module packages after an upgrade from 0.11.0" below).
 8. Compare `GET /v1/version` with what you meant to deploy; with an office offer, run the
-   [manual checks](office.md#manual-checks).
+   [checks](office.md#checks).
 
 A main container serves one version (from 0.11.1 on, several main containers of different versions
 can share a database within one major version; not 0.11.0 together with 0.11.1, see the note
@@ -212,6 +212,11 @@ Checks that became stricter (a module that passed before may be refused on insta
   `place` and `remove` on rooms in the same room (not stored, not shown in the profiles), and
   `base:admin` has them everywhere. People whose profiles only wrote rooms lose these moves
   ([CHANGELOG.md](../../CHANGELOG.md)).
+- **0.11.3:** with an office offer, run `offers enable <offer>` again after the upgrade (an office
+  run elsewhere: `offers external`): the overlays are new and `offers/office.env` gains
+  `I3CM_OFFICE_OFFER`; `i3cm-server offers check` reports `FAIL` until then. An `image:` line in
+  `offers/office.local.yaml` still wins over the new `I3CM_OFFICE_IMAGE`; the check reports it as
+  `warn`. Start ONLYOFFICE with `up -d --wait` ([office.md](office.md#upgrading-to-0113)).
 
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in

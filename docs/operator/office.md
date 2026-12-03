@@ -4,7 +4,7 @@ This page is for operators who run Collabora Online or ONLYOFFICE next to i3cm t
 offers (`i3cm-server offers enable collabora|onlyoffice`). The settings, the proxy rules and the
 office network are described in [configuration.md](configuration.md#online-office-offers); this page
 covers running the command, choosing an edition, hardening, updates, the limits of the offers today
-and what to check. An office run elsewhere (`offers external`) is not covered here: i3cm then
+and the checks (`offers check` and what stays manual). An office run elsewhere (`offers external`) is not covered here: i3cm then
 starts no office and no office proxy, and that office's operation is its operator's.
 
 Statements marked **not verified** were taken from the vendor's documentation or source code, or
@@ -83,10 +83,16 @@ Who owns what afterwards depends on the user the command ran as:
 | Run as | Generated files, `offers/office.env` (0600), `.local` files (0600) | Collabora proof key |
 |---|---|---|
 | you (host binary, or the container with `--user` as above) | yours | yours, mode 0644, in a directory of mode 0700 |
-| root (`sudo` on the host, or `--user 0:0`) | root's: you edit the `.local` files with `sudo` | owner 1001:1001, mode 0600, in a directory of mode 0700 that is root's |
+| root (`sudo` on the host, or `--user 0:0`) | root's: you edit the `.local` files with `sudo` | owner 1001:1001 (or the uid given with `--key-uid`), mode 0600, in a directory of mode 0700 that is root's |
 
 Both work; what the two key layouts mean is described under
 [The Collabora proof key](#the-collabora-proof-key).
+
+At its end the command prints the Compose line to start with and the two check commands
+([`offers check`](#offers-check)). For ONLYOFFICE the start line ends with `up -d --wait`: it
+returns only when the office is ready (see [ONLYOFFICE](#onlyoffice)). When another office offer
+was enabled before, it also prints, once per switch, the command that removes the old office's
+container (see [Updates](#updates)).
 
 **Repeating it** (after every kernel upgrade, see [Updates](#updates)) takes the same URLs and the
 same directory. The URLs of the last run are in `offers/office.env`:
@@ -104,8 +110,8 @@ first one.
 | File | Written by | On the next `offers enable` |
 |---|---|---|
 | `offers/office/<name>.yaml`, `offers/office/<name>.nginx.conf`, `offers/office/onlyoffice.local.json` | `offers enable` | written again |
-| `offers/office.env` (addresses, host, bind, TLS, the WOPISrc patterns, the office network, the pinned `I3CM_OFFICE_TAG`, for ONLYOFFICE the secret `I3CM_OFFICE_JWT`; mode 0600) | `offers enable` | written again; the ONLYOFFICE secret is carried over |
-| `offers/office/keys/proof_key` (Collabora) | `offers enable collabora`, once | kept |
+| `offers/office.env` (addresses, host, bind, TLS, the WOPISrc patterns, the office network, the pinned `I3CM_OFFICE_TAG`, the offer it was written for in `I3CM_OFFICE_OFFER`, the ONLYOFFICE secret `I3CM_OFFICE_JWT`; mode 0600) | `offers enable` | written again; the ONLYOFFICE secret is carried over, whatever the offer |
+| `offers/office/keys/proof_key` (Collabora) | `offers enable collabora`, once | kept (`offers rotate-key` replaces it) |
 | `offers/office.local.env`, `offers/office.local.yaml` | created once (mode 0600), then yours | never touched |
 
 Everything you change goes into the two `.local` files. They come last on the Compose command line,
@@ -134,7 +140,8 @@ What this gives you:
 * **Production:** a subscription is what the vendor supports. CODE in production is a decision the
   operator takes knowingly: you carry the updates yourself, there is no support, and a new series
   arrives whether you planned for it or not.
-* A subscription image goes into `offers/office.local.yaml` (see [another image](#another-image)).
+* A subscription image goes into `I3CM_OFFICE_IMAGE` in `offers/office.local.env` (see
+  [another image](#another-image)).
 
 What is **not established**:
 
@@ -201,9 +208,8 @@ The CODE image is maintained in its newest series only. The last 25.04 tag is `2
 * **Memory and processors.** Collabora's own guidance is about 10 concurrent users per processor
   thread, 50 MB of memory per user and 1 GB for the system (**not verified**, from the vendor's
   FAQ). By that formula the default `I3CM_OFFICE_MEMORY=2g` fits about 20 concurrent users; for
-  40 users plan 4 threads and `3g`. Set `I3CM_OFFICE_MEMORY` in `offers/office.local.env`; a
-  processor limit needs `offers/office.local.yaml` (see
-  [options and limits](#further-collabora-options-and-a-processor-limit)).
+  40 users plan 4 threads and `3g`. Set `I3CM_OFFICE_MEMORY` and, for a processor limit,
+  `I3CM_OFFICE_CPUS` in `offers/office.local.env` (see [processor limit](#processor-limit)).
 * **Collabora's own log.** Leave `logging.level` at its default `warning`. According to the source
   of the 26.04 series, WOPI lines at that level carry a placeholder instead of the token, while
   `debug` and `trace` write request addresses unchanged (**not verified**; older series do not
@@ -226,18 +232,22 @@ version therefore comes either with a kernel release that pins it, or from you:
 I3CM_OFFICE_TAG=26.04.6.2.1
 ```
 
-A digest is stricter than a tag; it goes into `offers/office.local.yaml`
-(`image: collabora/code@sha256:…`, see [another image](#another-image)). Never use `latest`.
+A digest is stricter than a tag: set the whole image as `I3CM_OFFICE_IMAGE`
+(`collabora/code@sha256:…`, see [another image](#another-image)). Never use `latest`;
+`offers check` reports it as `FAIL`. Any image or tag of your own is a `warn` there: it is not
+what this version was checked with, so check editing and saving by hand.
 
 Change the office and the kernel in separate steps, each followed by the checks.
 
 **Updating the office** (on a test instance first, or in a maintenance window):
 
 1. Read the release notes of the target version; defaults change between releases.
-2. Set the tag in `offers/office.local.env`. `dc config --images` shows the image of the service
-   `office` with the tag or digest you expect.
-3. Ask users to save and close, then `dc up -d office`.
-4. Run the [manual checks](#manual-checks).
+2. Set the tag in `offers/office.local.env`. `i3cm-server offers check` names the version it
+   found (`warn` when it is not the one this kernel was checked with), and `dc config --images`
+   shows the image of the service `office` with the tag or digest you expect.
+3. Ask users to save and close, then `dc up -d office` (ONLYOFFICE: `dc up -d --wait office`,
+   which returns when the office is ready).
+4. Run the [checks](#checks).
 
 The kernel reads the discovery at its start, then every 5 minutes (taking it over only when it
 changed) and early after a failed proof, so an office update needs no restart of the kernel.
@@ -250,11 +260,31 @@ opened in those minutes fail.
 In this order:
 
 1. Stop and remove the old office with the Compose command line of the old offer:
-   `dc rm -s -v office`. Do this before `offers enable` of the new offer: afterwards the old command
-   line no longer works (`offers/office.env` of Collabora has no `I3CM_OFFICE_JWT`, which the
-   ONLYOFFICE overlay requires, so Compose stops with an error).
+   `dc rm -s -v office`.
 2. Run `offers enable <new>` with the same URLs.
-3. Start with the new offer's command line (`up -d`), then restart the server as above.
+3. Start with the new offer's command line (the line `offers enable` printed), then restart the
+   server as above.
+
+**If you ran `offers enable <new>` first,** the old office can still be removed. The old offer's
+command line keeps working: `offers/office.env` keeps the ONLYOFFICE secret `I3CM_OFFICE_JWT`
+for every offer (and `offers external` keeps the tag), which the old overlay needs. The file
+records the offer it was written for in `I3CM_OFFICE_OFFER`, so `offers enable` knows the offer
+enabled before and prints, once per switch, the command that removes its container. It prints
+this before it writes any file, so the note is not lost when a later step fails:
+
+```sh
+docker compose -f compose.ui.yaml -f offers/office/<old>.yaml -f offers/office.local.yaml \
+  --env-file offers/office.env --env-file offers/office.local.env rm -s -v office
+```
+
+(with your `-p <project>`, if any). Run it before you start the new office: both offers name
+their service `office`. As long as the old overlay lies in `offers/office`, `offers check` asks
+with a `warn` whether its office is removed; delete the old offer's files there afterwards.
+
+**Your settings stay when the offer changes.** `offers/office.local.env` is never touched, so an
+`I3CM_OFFICE_IMAGE`, `I3CM_OFFICE_EXTRA` or `I3CM_OFFICE_TAG` set there still names the old
+office. When the offer changes, `offers enable` (and `offers external`) prints a note for each of
+the three that is set: check that it fits the new offer, or remove the line.
 
 `rm -s -v` also removes the **anonymous volumes** of that container. ONLYOFFICE creates several
 (its data, logs, fonts); they are not removed by an `up` of another offer and stay behind otherwise.
@@ -272,9 +302,24 @@ adopted are kept for 7 days.
 `--dir`). It writes the overlay, the proxy configuration and `offers/office.env` again, with the
 office version that kernel release pins; the proof key, the ONLYOFFICE secret and your `.local`
 files stay. If `offers/office.local.env` sets `I3CM_OFFICE_TAG`, yours still wins: decide whether to
-keep it or to drop the line and follow the kernel's pin. If your `offers/office.local.yaml` copies
-lines of the overlay (`extra_params`, see below), compare them with the new overlay. Then
-`dc up -d` and the manual checks.
+keep it or to drop the line and follow the kernel's pin. If your `offers/office.local.yaml` sets
+`extra_params`, `aliasgroup1` or `image`, it replaces the overlay's value: `offers check` reports
+each as `warn`; compare them with the new overlay. Then `dc up -d` and the [checks](#checks).
+
+### Upgrading to 0.11.3
+
+* **Run `offers enable <offer>` again** (`offers external` for an office run elsewhere), with the
+  same URLs. The overlays are new (image, switches and processor limit as variables, the health
+  check of ONLYOFFICE), and `offers/office.env` gains `I3CM_OFFICE_OFFER`. Until then
+  `offers check` reports `FAIL`.
+* **An `image:` line in `offers/office.local.yaml` still wins** over the pinned version,
+  `I3CM_OFFICE_TAG` and `I3CM_OFFICE_IMAGE`: Compose override files win over the overlay.
+  `offers check` reports the line as `warn` and cannot check that image. Move the image
+  into `I3CM_OFFICE_IMAGE` in `offers/office.local.env` and delete the line (the check then
+  checks it, and still warns: it is not the checked image); the same holds for a
+  copied `extra_params` (use `I3CM_OFFICE_EXTRA` for your own switches) and a `cpus` limit
+  (`I3CM_OFFICE_CPUS`). See [Image, switches and processor limit](#image-switches-and-processor-limit).
+* **ONLYOFFICE:** start with `up -d --wait`, as `offers enable` prints it.
 
 ### Upgrading from 0.11.0
 
@@ -325,82 +370,95 @@ Steps:
 - [ ] Edition chosen and written down: CODE knowingly, or a subscription with the image source
       settled with the vendor.
 - [ ] `--public-url` and `--office-url` are the real `https://` addresses.
-- [ ] Tag (or digest), memory and every other change are in `offers/office.local.env` and
-      `offers/office.local.yaml`, none in a generated file.
-- [ ] `dc config --images` shows the expected image for `office`, not `latest`.
-- [ ] `I3CM_OFFICE_BIND` is a loopback address; the office container publishes no port.
+- [ ] Tag (or image with digest), memory and every other change are in `offers/office.local.env`
+      and `offers/office.local.yaml`, none in a generated file.
+- [ ] `i3cm-server offers check --strict` and `offers check --live` end without `FAIL` and without
+      a `warn` you did not decide on (image not `latest`, office port on the loopback address,
+      modes of `offers/office.env` and the proof key, proof key announced, `enforce`).
+- [ ] The office container publishes no port.
 - [ ] The TLS proxy passes WebSockets and 257 MiB bodies and logs neither query strings nor
       Collabora's document paths for the office origin.
 - [ ] The office reaches the instance at exactly the `--public-url`, and the TLS proxy in front
       of the instance passes path and query of `/wopi/…` unchanged: the kernel checks the office's
       proof over the public URL followed by the path and query it received.
 - [ ] The tenants that should edit have the module `office` activated.
-- [ ] `offers/office.env` has mode 0600. `offers/office/keys` has mode 0700 and the proof key is
-      readable for the office's user and for nobody who should not have it.
-- [ ] `I3CM_WOPI_PROOF` is `enforce` (the default).
+- [ ] The proof key is readable for nobody who should not have it (see
+      [The Collabora proof key](#the-collabora-proof-key)).
 - [ ] Collabora: the WOPI host pattern is as strict as you need it (see below); log level
       `warning`; no admin console credentials.
 - [ ] ONLYOFFICE: the log directory and the data directory are on local volumes with a short
       retention for the log; the log is not shipped anywhere.
 - [ ] Memory (and processors) sized for the concurrent users.
 - [ ] Someone follows the office's security advisories and releases; an update slot is planned.
-- [ ] The manual checks pass, and the previous tag is noted for the way back.
-- [ ] After every kernel upgrade: `offers enable` run again, copied overlay lines compared, checks
+- [ ] The [manual checks](#manual-checks) pass, and the previous tag is noted for the way back.
+- [ ] After every kernel upgrade: `offers enable` run again, `offers check` and the manual checks
       repeated.
+
+## Image, switches and processor limit
+
+Three variables in `offers/office.local.env` cover what earlier needed copied lines in
+`offers/office.local.yaml`. `offers enable` writes them into a new `offers/office.local.env` as
+comments; in an existing file add the lines yourself.
+
+### Another image
+
+`I3CM_OFFICE_IMAGE` is the whole image reference, with a tag or a digest. It replaces the pinned
+image: a subscription build, a mirror, a digest.
+
+```sh
+# offers/office.local.env
+I3CM_OFFICE_IMAGE=registry.example.com/collabora-online@sha256:…
+```
+
+`I3CM_OFFICE_TAG` then selects nothing. A reference with `latest` or without tag and digest is a
+`FAIL` in `offers check`. Every other reference is a `warn`, never `ok`: it is not the image this
+version was checked with, so check editing and saving by hand (ONLYOFFICE: also that the office
+becomes healthy, because the health check follows the start script of the checked version). The
+overlay's settings (environment, proof key mount, network) assume
+the layout of `collabora/code`; whether a subscription image takes them unchanged is **not
+verified**. If your image runs as another user than uid 1001, give the proof key to that user
+(see [The Collabora proof key](#the-collabora-proof-key)).
+
+### Further Collabora switches
+
+`I3CM_OFFICE_EXTRA` takes further `--o:` switches for Collabora, separated by spaces:
+
+```sh
+# offers/office.local.env
+I3CM_OFFICE_EXTRA=--o:per_document.limit_virt_mem_mb=2048 --o:per_document.idle_timeout_secs=3600
+```
+
+The overlay puts them in front of the kernel's own switches (`ssl.enable`, `ssl.termination`,
+`net.content_security_policy`, `admin_console.enable`). For a switch named twice the last one
+counts, so the kernel's settings win: you cannot switch them off this way. ONLYOFFICE does not
+read the variable. Switches named in Collabora's configuration that may be useful (**not
+verified** here, none of them was tried with this setup): `per_document.limit_virt_mem_mb`,
+`per_document.idle_timeout_secs`, `per_document.max_concurrency`,
+`logging.anonymize.anonymize_user_data`.
+
+### Processor limit
+
+`I3CM_OFFICE_CPUS` limits the processors of the office container, for both offers
+(`I3CM_OFFICE_CPUS=4`). `0` or unset means no limit. The limit is Compose's `cpus`; its effect
+was **not verified** with this setup.
+
+### What stays in `offers/office.local.yaml`
+
+The file remains for everything without a variable: a volume, a seccomp profile, another
+`aliasgroup1`. As `offers enable` creates it, it ends with the placeholder line `services: {}`:
+**replace that line** with your `services:` block, do not add a second `services:` key.
+
+An `image:` or `extra_params:` line there still wins over the variables (Compose override files
+win, and Compose replaces a scalar such as `extra_params` as a whole). Such a copy does not
+follow the overlay when a kernel release changes it. `offers check` reports `image`,
+`extra_params` and `aliasgroup1` in this file as `warn`: move the first two into the variables.
+An `image:` line also wins over the pinned version and `I3CM_OFFICE_TAG`, and the check does not
+look at the image it names.
 
 ## Limits of the offers today
 
 The offers have no setting of their own for the following; each has a workaround through the
 operator files.
-
-### Further Collabora options and a processor limit
-
-There is no variable for additional `--o:` options or for a processor limit. Both go into
-`offers/office.local.yaml`. The file as `offers enable` creates it ends with the placeholder line
-`services: {}`: **replace that line** with your `services:` block, do not add a second `services:`
-key. Compose replaces a scalar such as `extra_params` as a whole, so copy the overlay's value
-completely and append your options to it:
-
-```yaml
-# offers/office.local.yaml
-services:
-  office:
-    environment:
-      extra_params: >-
-        --o:ssl.enable=false --o:ssl.termination=${I3CM_OFFICE_TLS:-false}
-        --o:net.content_security_policy=frame-ancestors\ ${I3CM_PUBLIC_URL}
-        --o:admin_console.enable=false
-        --o:<your option>=<value>
-    deploy:
-      resources:
-        limits:
-          cpus: "4"   # Compose's processor limit; not tried with this setup
-```
-
-The first three lines of `extra_params` are the overlay's (`offers/office/collabora.yaml`); the
-fourth stands for yours (no comments inside the value: they would become part of it). **Your copy
-does not follow the overlay:** when a kernel release changes that value, your file still carries the old one.
-Compare after every `offers enable`. Options named in Collabora's configuration that may be useful
-(**not verified** here, none of them was tried with this setup, so none is in the example):
-`per_document.limit_virt_mem_mb`, `per_document.idle_timeout_secs`, `per_document.max_concurrency`,
-`logging.anonymize.anonymize_user_data`.
-
-### Another image
-
-There is no variable for the image. A subscription build, a mirror or a digest goes into
-`offers/office.local.yaml`:
-
-```yaml
-services:
-  office:
-    image: registry.example.com/collabora-online:26.04.6.2
-```
-
-`I3CM_OFFICE_TAG` must still be set (the overlay refuses to start without it); with your own `image`
-line it no longer selects anything. The overlay's settings (environment, proof key mount, network)
-assume the layout of `collabora/code`; whether a subscription image takes them unchanged is **not
-verified**. If your image runs as another user than uid 1001, give the proof key to that user (see
-below).
 
 ### The WOPI host pattern of Collabora
 
@@ -429,30 +487,6 @@ services:
 This override is **not verified** with the pinned version: run the manual checks afterwards (open,
 edit and save a document), and remove the line again if the editor no longer opens files.
 
-### Rotating the Collabora proof key
-
-There is no command for it. Rotate when the key may have leaked and when people with access to the
-host leave. In a maintenance window, with documents closed:
-
-1. Remove the old key: `rm offers/office/keys/proof_key`. With `sudo` when `offers enable` ran
-   as root: the directory is then root's with mode 0700 and the key belongs to uid 1001.
-2. Write a new one, either
-   * by running `offers enable collabora` again with the same URLs: it creates the key when none is
-     there, with the owner and mode described under [The Collabora proof key](#the-collabora-proof-key)
-     (and writes the generated files again, as always), or
-   * by hand: `openssl genrsa -traditional -out offers/office/keys/proof_key 2048`, then set owner
-     and mode yourself. `openssl` creates the file with mode 0600 for your user, which Collabora
-     cannot read: without the next step the office starts **without** a proof key.
-3. Make the key readable for the office's user (same section).
-4. `dc restart office`, then `dc restart server`. Without the kernel's restart, WOPI calls signed
-   with the new key fail until the kernel has read the discovery again; it does so after a failed
-   proof, at most once a minute.
-5. Check that the discovery announces a key and that a document opens and saves (manual checks 3
-   and 5).
-
-According to its source, Collabora announces the current key also as the old one (**not
-verified**), so there is no overlap in which both keys are valid.
-
 ### Seccomp profile
 
 The overlay starts Collabora with the capability `MKNOD` and Docker's default seccomp profile. The
@@ -477,9 +511,10 @@ Two things matter when a browser test drives an office of the offers; neither ha
 * **Collabora's welcome dialog.** On the first opening, CODE `26.04.6.2` shows a dialog that
   announces the new version (seen live). Until it is closed it takes the keyboard input, so text a
   test types does not reach the document. People close it and go on; a test has to close it
-  first. Collabora's configuration names a switch (`--o:welcome.enable=false`, appended to `extra_params`
-  as described under [options](#further-collabora-options-and-a-processor-limit)); whether it has an effect in
-  the CODE image is **not verified**.
+  first. Collabora's configuration names a switch; try it with
+  `I3CM_OFFICE_EXTRA=--o:welcome.enable=false` in `offers/office.local.env`
+  ([further switches](#further-collabora-switches)). Whether it has an effect in the CODE image
+  is still **not verified**.
 * **The access token in the browser console.** When a WebSocket connection is refused, Chromium
   writes the whole address into the browser console, and for Collabora that address contains the
   `access_token` (seen live with a refused `/cool/ws`). Neither the kernel nor the proxy can
@@ -487,42 +522,93 @@ Two things matter when a browser test drives an office of the offers; neither ha
   therefore count as secrets for as long as the token is valid (up to 10 hours): remove the token
   before storing or passing them on.
 
+## Checks
+
+Run them after enabling, after every update of the office and after every kernel upgrade:
+`offers check` first, then the manual checks it does not cover.
+
+### `offers check`
+
+The command has two parts. Each prints one line per check: `ok`, `warn` or `FAIL`, with the
+remedy. The exit status is 1 when a line is `FAIL`, with `--strict` also when one is `warn`;
+otherwise 0. No line contains a secret.
+
+**The files on the host.** No database, no network, nothing has to run:
+
+```sh
+cd <directory of compose.ui.yaml>
+i3cm-server offers check [collabora|onlyoffice|external] [--dir .] [--strict]
+```
+
+Without a name it checks the offer `offers/office.env` was written for (`I3CM_OFFICE_OFFER`).
+Run it as the user that ran `offers enable` (or as root): it must read `offers/office.env`, and
+the form of the proof key is checked only when the key is readable. With the server image, run it
+in a one-shot container like [`offers enable`](#running-offers-enable), with
+`server offers check --dir /work`.
+
+| Check | `ok` | `warn` | `FAIL` |
+|---|---|---|---|
+| Offer | `offers/office.env` was written for the offer checked | | no `offers/office.env`; written for another offer; names no offer (written by an earlier version) |
+| Generated files (overlay, proxy configuration, `onlyoffice.local.json`, `external.yaml`) | exactly as this version writes them | | changed by hand, older, or missing |
+| `offers/office.env` | mode for its owner only; every setting present | | readable for group or others; a setting missing or empty (ONLYOFFICE: also `I3CM_OFFICE_JWT`) |
+| Image (not `external`) | `I3CM_OFFICE_TAG` is the checked version, and neither `I3CM_OFFICE_IMAGE` nor an `image:` line in `offers/office.local.yaml` replaces it | `I3CM_OFFICE_IMAGE` with a tag or digest: not the image this version was checked with, check editing and saving by hand (ONLYOFFICE: and that the office becomes healthy); an `image:` line in `offers/office.local.yaml`: it wins over the pin and `I3CM_OFFICE_TAG`, move it to `I3CM_OFFICE_IMAGE`; another tag than the checked one | `I3CM_OFFICE_IMAGE` with `latest` or without tag and digest; `I3CM_OFFICE_TAG` empty or `latest` |
+| `I3CM_OFFICE_EXTRA` (ONLYOFFICE) | | set: it holds Collabora switches, ONLYOFFICE ignores it | |
+| Office port, `I3CM_OFFICE_BIND` (not `external`) | on the loopback address | published on all addresses | |
+| `I3CM_PUBLIC_URL`, `I3CM_OFFICE_URL` | `https://` on a public host | `http://`, or `localhost` or a loopback address | empty |
+| `offers/office/keys` (Collabora) | mode 0700 | | another mode; missing |
+| Proof key (Collabora) | mode 0644, or readable for its owner only (such as 0600 or 0400) and owned by uid 1001; an RSA key in PEM form | readable for its owner only and owned by another uid (right only where the office runs as that uid); not readable for you, so its form is not checked | another mode; missing; no RSA key in PEM form |
+| `offers/office.local.yaml` | | sets `extra_params` or `aliasgroup1`: it replaces the overlay's value (for `image` see the image row) | |
+| The other office offer | | its overlay lies in `offers/office` too: is its office removed? | |
+
+Values of `offers/office.local.env` win over `offers/office.env`, as for Compose. The check
+reads the files only and does not ask Compose. With `I3CM_OFFICE_IMAGE` set it reports that
+image and no longer looks at an `image:` line in `offers/office.local.yaml`, which would still
+win: `dc config --images` shows the image that will run. Without the variable, an `image:` line
+gives the `warn` of the image row in place of the line about the tag.
+
+**The running office,** as the server sees it. Run it inside the server container, after the
+start:
+
+```sh
+dc exec -T server i3cm-server offers check --live
+```
+
+It reads the server's environment and fetches the discovery the way the server does. It needs no
+database.
+
+| Check | `ok` | `warn` | `FAIL` |
+|---|---|---|---|
+| `I3CM_WOPI_PROOF` | unset or `enforce` | `log` | anything else |
+| `I3CM_PUBLIC_URL` | set | | not set |
+| Discovery (`I3CM_WOPI_DISCOVERY`) | fetched and read | | not set (not run inside the server container); the office does not answer; not a discovery |
+| Proof key | the discovery announces one | | none announced: every call of the office would be refused |
+| Office origin (`I3CM_OFFICE_ORIGIN`) | the discovery has actions on it; the line names the number of file extensions | | none of its actions is on the office origin |
+
+The command reads the discovery itself. What the running server took over is shown by
+`GET /v1/office` (manual check 2).
+
 ### Manual checks
 
-There is no `offers check` command yet. Do these by hand after enabling, after every update of the
-office and after every kernel upgrade:
+`offers check` replaces the earlier manual checks of the image tag and the office port, of the
+discovery and its proof key, and of the office origin. These stay manual:
 
-1. **Image and port:** `dc config --images` shows the expected tag or digest for `office`. In
-   the output of `dc config`, the port of `web` with `target: 9980` has `host_ip: 127.0.0.1`
-   unless you want the port on all addresses; an entry without `host_ip` is published on every
-   address of the host. (`dc config` prints published ports in this long form; on a running
-   instance `dc port web 9980` prints the address directly. The exact output was **not verified**
-   for this page.)
-2. **Running:** `dc ps` shows `office`, `web` and `server` up.
-3. **Discovery and proof key.** From outside, the discovery is closed; read it where the kernel
-   reads it, on the proxy's unpublished port:
-
-   ```sh
-   dc exec -T web wget -q -O - http://127.0.0.1:9981/hosting/discovery | grep -c '<proof-key'
-   ```
-
-   (`-T`: no terminal, so the output can go through a pipe.) It prints `1` or more. `0` means
-   that the office announces no key (Collabora: it cannot read the key file) or does not answer
-   yet; run the command without the `grep` to tell the two apart.
-4. **The kernel's view:** `GET /v1/office` with a tenant token answers `"configured": true`, the
+1. **Running:** `dc ps` shows `office`, `web` and `server` up; ONLYOFFICE as `healthy` (see
+   [ONLYOFFICE](#onlyoffice)). `dc config --images` shows the image Compose will really start
+   (it also counts an `image:` line of `offers/office.local.yaml`).
+2. **The kernel's view:** `GET /v1/office` with a tenant token answers `"configured": true`, the
    `origin` is your office URL and `extensions` names the file types (`docx`, `xlsx`, `odt`, …).
    `"configured": false` long after the start means the kernel could not read the discovery or
-   found no page on the office origin in it (`I3CM_OFFICE_ORIGIN`, which the overlay sets to the
-   office URL): it then treats the discovery as failed and reads it again. The server's log says
-   which (`WOPI discovery failed; trying again`, with the reason).
-5. **Editing:** activate the module `office` in a tenant, open a document, change it, close it: a
-   new version of the object exists. The version appears when the document is closed, not while
-   it is open (see [ONLYOFFICE](#onlyoffice) for its periodic save). The server's log shows no
-   `500` under `/wopi/` (that would be a refused proof).
-6. **Two sessions** on the same document see each other's changes.
-7. **Closed doors:** `curl -si https://<office host>/hosting/discovery` answers `403` with
-   `X-I3cm-Proxy: denied`.
-8. **Logs:** after an editing session, neither the web proxy's log (`dc logs web`) nor your TLS
+   found no page on the office origin in it; `offers check --live` says which, and so does the
+   server's log (`WOPI discovery failed; trying again`, with the reason).
+3. **Editing:** activate the module `office` in a tenant, open a document in the browser, change
+   it, close it: a new version of the object exists. The version appears when the document is
+   closed, not while it is open (see [ONLYOFFICE](#onlyoffice) for its periodic save). The
+   server's log shows no `500` under `/wopi/` (that would be a refused proof).
+4. **Two sessions** on the same document see each other's changes.
+5. **The outer proxy:** the editor loads through your TLS proxy (see [TLS by hand](#tls-by-hand)),
+   and from outside the discovery is closed: `curl -si https://<office host>/hosting/discovery`
+   answers `403` with `X-I3cm-Proxy: denied`.
+6. **Logs:** after an editing session, neither the web proxy's log (`dc logs web`) nor your TLS
    proxy's log contains `access_token`.
 
 `tools/office-proxy-check.sh` (below) automates the proxy part of this on a throwaway project; it
@@ -532,7 +618,7 @@ does not check your running instance.
 
 Collabora signs every WOPI call with an RSA key that the image does not generate.
 `offers enable collabora` writes it once with `openssl` to `offers/office/keys/proof_key` and keeps
-an existing one. The overlay mounts that single file read-only into the container
+an existing one ([`offers rotate-key`](#rotating-the-key) replaces it). The overlay mounts that single file read-only into the container
 (`/etc/coolwsd/proof_key`). The `collabora/code` image runs as **uid 1001** and reads the key as
 that user through the bind mount, so the file's owner and mode on the host decide whether the
 office has a proof key:
@@ -542,7 +628,7 @@ Which of the two rows applies follows from how you
 
 | `offers enable` run as | Directory `offers/office/keys` | Key file |
 |---|---|---|
-| root | 0700 | owner 1001:1001, mode 0600 |
+| root | 0700 | owner 1001:1001 (or `--key-uid`, see below), mode 0600 |
 | another user | 0700, yours | yours, mode 0644: readable for uid 1001 as "others", protected from other host users only by the directory |
 
 The first row was seen on a running system: after `offers enable collabora` as root the key
@@ -553,11 +639,20 @@ Without it the command stops with a message that names the remedy; the overlay, 
 configuration and `offers/office.env` are written by then, the key and (on a first run) the `.local`
 files are not. Install `openssl` and run the command
 again, or create the key by hand (`openssl genrsa -traditional -out offers/office/keys/proof_key
-2048` on any machine, then owner and mode as in the table).
+2048` on any machine, then owner and mode as in the table). An OpenSSL before version 3 does not
+know `-traditional` and writes that form anyway: there it is `openssl genrsa -out … 2048`. The
+command does the same on its own: it tries `-traditional` first and falls back to plain
+`openssl genrsa 2048`.
 
 A key with mode 0600 that belongs to another uid than the office's is not readable for it:
 Collabora then starts without a proof key, the discovery announces none, and the kernel refuses
-every WOPI call (`I3CM_WOPI_PROOF=enforce`). Check 3 above shows it.
+every WOPI call (`I3CM_WOPI_PROOF=enforce`). `offers check` warns about such a key, and
+`offers check --live` reports that no proof key is announced.
+
+**Another owner from the start:** `offers enable collabora --key-uid <n>` gives a new key to uid
+`<n>` instead of 1001 (owner and group, mode 0600). It works as root only and only when the key
+is created: an existing key is kept as it is. Without root the key stays yours with mode 0644,
+and the command says so.
 
 To tighten a key written as a normal user: `sudo chown 1001:1001 offers/office/keys/proof_key`
 and `sudo chmod 600 offers/office/keys/proof_key`, then `dc restart office`.
@@ -574,17 +669,48 @@ rootless Docker, or `dockremap` for `userns-remap`). Either
   for rootless Docker, where the container's uid 0 is your own user.)
 
 In these setups a key that `offers enable` gave to the host's uid 1001 as root is **not** the
-container's: fix the owner as described. The project's live check covers a daemon without user
+container's: fix the owner as described, or name the mapped uid with `--key-uid` when the key is
+created or rotated. The project's live check covers a daemon without user
 namespaces only (key with mode 0644, and mode 0600 owned by the calling user); the remapped cases
 are **not verified**.
 
-**Another image, another user.** If the image in `offers/office.local.yaml` runs as another uid,
-give the key to that uid (as the container sees it) instead of 1001.
+**Another image, another user.** If the image (`I3CM_OFFICE_IMAGE`) runs as another uid, give
+the key to that uid (as the container sees it) instead of 1001: `--key-uid` does it. `offers check`
+then reports the key as `warn`, because it only knows uid 1001.
 
 **Uid 1001 on the host.** A key owned by 1001 with mode 0600 is readable by whatever account has
 uid 1001 on the host. Check with `getent passwd 1001`. On office hosts, do not give uid 1001 to a
 login account; where one exists, keep the key at mode 0644 in the 0700 directory instead (the second
 row of the table).
+
+### Rotating the key
+
+Rotate when the key may have leaked and when people with access to the host leave. In a
+maintenance window, with documents closed:
+
+```sh
+cd <directory of compose.ui.yaml>
+i3cm-server offers rotate-key collabora [--dir .] [--key-uid <n>]
+dc restart office
+dc restart server
+dc exec -T server i3cm-server offers check --live
+```
+
+* The command needs an existing key (`offers enable collabora` writes the first one). It writes
+  the new key next to the old one, gives it the old key's owner and mode, and renames it over the
+  old one, so the office never reads half a key. No copy of the old key is kept.
+* `--key-uid <n>` gives the new key to uid `<n>` instead of the old owner.
+* Without root the command refuses when the key belongs (or shall belong) to another uid than
+  yours: run it with `sudo`. A key written by `offers enable` as root belongs to uid 1001, so
+  rotate it as root too.
+* The office reads the new key at its restart. Restart the server as well: it then reads the
+  discovery with the new key at once. Without that restart, calls signed with the new key fail
+  until the kernel has read the discovery again (after a failed proof, at most once a minute).
+* `offers check --live` must report `ok  proof key announced`. Then open, change and close a
+  document (manual check 3).
+
+According to its source, Collabora announces the current key also as the old one (**not
+verified**), so there is no overlap in which both keys are valid.
 
 ## Saving with Collabora
 
@@ -667,11 +793,15 @@ Limits:
   valid for up to 10 hours. Keep that log on a local volume, with a short retention, and never
   ship it to a log service or attach it to a support request unread. The kernel and the proxies
   do not log the token.
-* **Wait after the start.** ONLYOFFICE reports itself healthy but restarts its document service
-  about 2 minutes after the container started (it generates its fonts). Sessions opened in that
-  window break and their edits are lost. After `dc up -d office` (and after every update) wait
-  about 2 minutes, or until `dc logs office` stops reporting the restart, before users open
-  documents. Seen live on the pinned image.
+* **Ready only when healthy.** The image reports itself healthy while it still generates its
+  fonts, and then restarts its document service; this was seen live about 2 minutes after the
+  start. An editor opened in that window lost what was typed. The overlay therefore has a health
+  check of its own: the office is `healthy` only when the start script is done (no font
+  generation runs, the script reached its last step, the service answers). Start with
+  `dc up -d --wait` (after an update: `dc up -d --wait office`), as `offers enable onlyoffice`
+  prints it: the command returns only then. The start may take several minutes; how long was not
+  measured yet. Let users open documents only after it returned, or when `dc ps` shows `office`
+  as `healthy`.
 * **Port binding.** As for Collabora: an `http://` office URL with a port binds that port on all
   addresses of the host; set `I3CM_OFFICE_BIND=127.0.0.1:<port>` in `offers/office.local.env`.
 * **Private addresses.** ONLYOFFICE 10 calls a WOPI host on a private address only when its IP
@@ -759,7 +889,7 @@ The live check never terminates TLS. Before the first production use behind your
    `https://` and `wss://<office host>/`; mixed-content warnings in the console mean the scheme is
    wrong.
 4. `GET /v1/office` answers `"configured": true` with `"origin": "https://<office host>"`.
-5. Open, change and close a document (step 5 of the [manual checks](#manual-checks)): a new version
+5. Open, change and close a document (step 3 of the [manual checks](#manual-checks)): a new version
    exists.
 
 It ends with `office proxies: all checks passed` or with `office proxies: checks failed` and

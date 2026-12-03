@@ -17,8 +17,10 @@
 # (`docker network rm <project>_office`); Compose refuses to start until then.
 services:
   office:
-    # the version offers enable pinned (I3CM_OFFICE_TAG in offers/office.env); never "latest"
-    image: onlyoffice/documentserver:${I3CM_OFFICE_TAG:?set I3CM_OFFICE_TAG (written by i3cm-server offers enable)}
+    # the version offers enable pinned (I3CM_OFFICE_TAG in offers/office.env); never "latest".
+    # I3CM_OFFICE_IMAGE in offers/office.local.env replaces the whole image (another registry, a
+    # digest)
+    image: ${I3CM_OFFICE_IMAGE:-onlyoffice/documentserver:${I3CM_OFFICE_TAG:?set I3CM_OFFICE_TAG (written by i3cm-server offers enable)}}
     environment:
       WOPI_ENABLED: "true"
       # the editor API (conversion, commands) answers only requests signed with this secret;
@@ -33,10 +35,23 @@ services:
       - ./offers/office/onlyoffice.local.json:/etc/onlyoffice/documentserver/local-production-linux.json:ro
     networks: [office]
     restart: unless-stopped
+    # healthy only when the start script is done: the image reports healthy while it still
+    # generates the fonts and then restarts its document service, and an editor opened in that
+    # window loses what is typed. Done means: no font generation runs, the script reached its last
+    # step (it tails the logs) and the service answers its health check. `up -d --wait` returns
+    # only then.
+    healthcheck:
+      test: ["CMD-SHELL", "ps=$$(for f in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < $$f; echo; done 2>/dev/null); [ \"$$(curl -fs http://127.0.0.1/healthcheck)\" = true ] && ! printf '%s\\n' \"$$ps\" | grep -q 'generate-allfont[s]' && printf '%s\\n' \"$$ps\" | grep -q 'xargs tai[l] -F'"]
+      interval: 10s
+      timeout: 10s
+      start_period: 600s
+      retries: 3
     deploy:
       resources:
         limits:
           memory: ${I3CM_OFFICE_MEMORY:-4g}
+          # CPUs for the office (0: no limit)
+          cpus: ${I3CM_OFFICE_CPUS:-0}
   server:
     environment:
       I3CM_PUBLIC_URL: ${I3CM_PUBLIC_URL:?set I3CM_PUBLIC_URL}
