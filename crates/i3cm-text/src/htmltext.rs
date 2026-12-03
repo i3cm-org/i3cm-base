@@ -9,9 +9,10 @@
 use html2text::render::TrivialDecorator;
 use html2text::{Handle, RcDom};
 
-/// More tags than this: the HTML is not read (parsing stays within a few
-/// seconds below it, whatever the nesting).
-pub(crate) const MAX_TAGS: usize = 100_000;
+/// More tags than this: the HTML is not read. Measured worst case below it
+/// (release build): 30 000 nested elements and 30 000 end tags that close
+/// nothing, about 3.5 s; at 100 000 tags it was 8.7 s.
+pub(crate) const MAX_TAGS: usize = 60_000;
 /// A tree deeper than this is not read.
 pub(crate) const MAX_DEPTH: usize = 2_000;
 
@@ -103,11 +104,11 @@ mod tests {
         for h in ["<div></x>".repeat(3_000), "<div/>".repeat(3_000), (0..3_000).map(|i| format!("<div><object id={i}></div>")).collect()] {
             assert_eq!(parse(&h).err(), Some(Refused::TooDeep));
         }
-        assert_eq!(parse(&"<p>x".repeat(110_000)).err(), Some(Refused::TooManyTags));
+        assert_eq!(parse(&"<p>x".repeat(70_000)).err(), Some(Refused::TooManyTags));
         // End tags cost time too: deep spans, then end tags that close nothing.
         let h = "<span>".repeat(49_000) + &"</p>".repeat(1_000_000);
         assert_eq!(parse(&h).err(), Some(Refused::TooManyTags));
-        let h = "<span>".repeat(1_900) + &"</p>".repeat(98_000);
+        let h = "<span>".repeat(1_900) + &"</p>".repeat(58_000);
         let t = std::time::Instant::now();
         assert!(parse(&h).is_ok());
         assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
@@ -128,7 +129,7 @@ mod tests {
 
     #[test]
     fn many_shallow_tags_are_quick() {
-        let h = "<p>Hallo <b>Welt</b></p><table><tr><td>1</td></tr></table>".repeat(8_000);
+        let h = "<p>Hallo <b>Welt</b></p><table><tr><td>1</td></tr></table>".repeat(4_000);
         assert!(tags(&h) <= MAX_TAGS);
         let t = std::time::Instant::now();
         assert!(text(&h).unwrap().contains("Welt"));

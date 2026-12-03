@@ -18,7 +18,7 @@
 //!   active or invisible content.
 //!
 //! Untrusted input: Markdown is read in linear time. Raw HTML is read only
-//! up to 100 000 tags per document and 2 000 levels of nesting
+//! up to 60 000 tags per document and 2 000 levels of nesting
 //! (measured on the parsed tree); beyond that it is cut.
 
 use std::ops::Range;
@@ -388,7 +388,7 @@ mod tests {
         let t = std::time::Instant::now();
         let p = to_mdplain(&many);
         assert!(t.elapsed().as_secs() < 30);
-        assert_eq!(p.matches('a').count(), 25_000, "{}", p.len());
+        assert_eq!(p.matches('a').count(), 15_000, "{}", p.len());
     }
 
     #[test]
