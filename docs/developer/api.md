@@ -663,7 +663,14 @@ References have no direction; the end that declares a reference in TypeScript on
   tree inside the transaction, so two orders cannot close a cycle crosswise; the kernel refuses a
   parent that would close one (`room.cycle`). A block on `remove` in the old parent or on `place`
   in the new one stops the move. A refusal is `rights.denied` with `art` `remove` or `place`
-  (`create` for a new room) and, for `place`, the new parent as `room`.
+  (`create` for a new room) and, for `place`, the new parent as `room`; `room.has_parent` and
+  `room.root_fixed` come only after the rights (place in the new parent, read on both rooms)
+  held. A room created under a conditional `create` is hung in on that right too (decided on the
+  end state). The lock on the room tree is held until the order commits, so put room operations
+  at the end of an order: other orders that change rooms of the tenant wait meanwhile, and one
+  that locked the same objects before may end as `order.retry` (safe to repeat). A room without
+  parent can be hung in by whoever holds `place` and `remove` on rooms at the root, but what lies
+  in it gets no rights from the root until it is hung in again.
 * `place` and `remove` on rooms are meant for the module's carrier: users ask the module to move
   or link rooms through its operations, which check who may. Until modules name these rights in
   their profiles, a module's carrier holds them wherever one of its profiles gives it write on

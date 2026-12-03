@@ -213,7 +213,9 @@ fn test_model() -> Model {
                     {"sign": "block", "art": ["remove"], "types": ["base:Room"], "room": "tsub"}]},
                 {"name": "t:room-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"},
                     {"sign": "block", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
-                {"name": "t:project-deleter", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Project"], "room": "root"}]}
+                {"name": "t:project-deleter", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Project"], "room": "root"}]},
+                {"name": "t:room-cond-creator", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"},
+                    {"sign": "+", "art": ["create"], "types": ["base:Room"], "room": "root", "when": "name = 'ok'"}]}
     ])).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:keeper", "profiles": ["t:room-keeper"]})).unwrap());
     // a carrier with no profile of its own (gets rights through a group)
@@ -4429,6 +4431,34 @@ async fn a_carrier_moves_rooms_with_the_rights_of_its_groups() {
     let (p, _) = env.person(&format!("member{}", Uuid::new_v4().simple()), &[g]).await;
     refused(order_as(&env, p, &reparent(v[0], v[1])).await, "remove", "a person in the group");
     order_as(&env, helper, &reparent(v[0], v[1])).await.expect("the carrier through its group");
+}
+
+/// A room created under a conditional `create` is hung in on that right as well; the condition is
+/// decided on the end state of the order. A stranger learns nothing about a room's parent.
+#[tokio::test]
+async fn a_room_created_under_a_condition_is_hung_in_and_strangers_learn_nothing() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let y = rooms_under(&env, root, &["y"]).await[0];
+    let c = holder(&env, "t:room-cond-creator").await;
+    for (name, ok) in [("ok", true), ("no", false)] {
+        let mut o = Order::new();
+        o.create("n", None, json!({"base:Room": {"name": name}}));
+        o.link("base:Room.parent", "n", y);
+        let r = order_as(&env, c, &o).await;
+        assert_eq!(r.is_ok(), ok, "{name}: {r:?}");
+        if let Err(e) = r {
+            assert_eq!(e.error_id, "rights.denied", "{e:?}");
+        }
+    }
+    // no rights: rights.denied, whether the room has a parent or not
+    let (s, _) = env.person(&format!("stranger{}", Uuid::new_v4().simple()), &[]).await;
+    let mut o = Order::new();
+    o.link("base:Room.parent", y, root);
+    assert_eq!(order_as(&env, s, &o).await.unwrap_err().error_id, "rights.denied");
+    let mut o = Order::new();
+    o.link("base:Room.parent", root, y);
+    assert_eq!(order_as(&env, s, &o).await.unwrap_err().error_id, "rights.denied");
 }
 
 /// A block whose condition starts with `_room`: a reader of all deadlines does not see those in

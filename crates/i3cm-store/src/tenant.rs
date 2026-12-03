@@ -96,7 +96,7 @@ impl Store {
         let mut ctx = Ctx {
             tenant,
             subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), guardian: true, drone: false },
-            rooms: RoomTree { root, parent: [(root, None)].into() },
+            rooms: RoomTree { root, parent: [(root, None)].into(), fresh: false },
             inactive: Default::default(),
             development,
             time_zone: time_zone.map(String::from),

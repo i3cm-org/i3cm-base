@@ -1162,7 +1162,9 @@ impl Exec<'_> {
                 let a = self.resolve(from)?;
                 let b = self.resolve(to)?;
                 if def.name == ROOM_PARENT {
-                    // the room tree before any row: orders that change it never wait crosswise
+                    // the room tree before the rows of this operation; an order that locked other
+                    // rows earlier can still meet another one crosswise, which ends as a
+                    // deadlock the database breaks (`order.retry`, safe to repeat)
                     self.lock_room_tree().await?;
                 }
                 if def.part_of {
@@ -1511,7 +1513,7 @@ impl Exec<'_> {
                 return Err(denied(Art::Read, target));
             }
         } else if def.name == "base:Room.parent" {
-            self.check_room_parent(a.0, b, unlink).await?;
+            self.check_room_parent(a, b, unlink).await?;
         } else if self.m.is_rights_relevant(&def.name) && (a.2.contains_key(ROOM) || b.2.contains_key(ROOM)) {
             for (end, need) in [(a, holder), (b, target)] {
                 if end.2.contains_key(ROOM) {
@@ -1547,7 +1549,7 @@ impl Exec<'_> {
         if self.new_objects.contains(&end.0) {
             // create only (also under a condition, decided on the end state); write is no
             // stand-in for a room of this order
-            return Ok(self.ctx.subject.may(Art::Create, ROOM, end.1) || self.deferred.iter().any(|(d, a, t, _)| *d == end.0 && *a == Art::Create && t == ROOM));
+            return Ok(self.ctx.subject.may(Art::Create, ROOM, end.1) || self.created_under_condition(end.0));
         }
         let path = self.full_path(end.0)?;
         Ok(self.ctx.subject.may(Art::Remove, ROOM, &path))
@@ -1566,10 +1568,14 @@ impl Exec<'_> {
 
     /// Before the room tree changes: one change at a time per tenant (an advisory lock until
     /// commit), and the tree read again inside the transaction, so two orders cannot close a
-    /// cycle crosswise. Rooms deleted earlier in this order stay out.
+    /// cycle crosswise. Read once per order; the order keeps it up to date from then on (links,
+    /// unlinks, new and deleted rooms). Rooms deleted earlier in this order stay out.
     async fn fresh_room_tree(&mut self) -> Result<()> {
         let tenant = self.tenant();
         self.lock_room_tree().await?;
+        if self.ctx.rooms.fresh {
+            return Ok(());
+        }
         let mut tree = self.store.load_rooms(self.tx, tenant).await?;
         let ids: Vec<Uuid> = tree.parent.keys().copied().collect();
         let gone: BTreeSet<Uuid> = self
@@ -1582,6 +1588,7 @@ impl Exec<'_> {
             .collect();
         tree.parent.retain(|r, _| !gone.contains(r));
         tree.root = self.ctx.rooms.root;
+        tree.fresh = true;
         self.ctx.rooms = tree;
         Ok(())
     }
@@ -1610,8 +1617,10 @@ impl Exec<'_> {
     /// `create` for a room of this order, and read on the parent). Rights in a room cover its
     /// content, not the room itself, so rights at the child decide nothing. A room that still
     /// has a parent is unlinked first; an existing room without one (not unlinked in this order)
-    /// also needs `remove` on rooms in itself; the root never gets a parent.
-    async fn check_room_parent(&self, child: Uuid, parent: End3<'_>, unlink: bool) -> Result<()> {
+    /// also needs `remove` on rooms in itself; the root never gets a parent. These are reported
+    /// only after the rights (place, read on both rooms), so they tell a stranger nothing.
+    async fn check_room_parent(&self, child_end: End3<'_>, parent: End3<'_>, unlink: bool) -> Result<()> {
+        let child = child_end.0;
         let path = self.full_path(parent.0)?;
         let new = self.new_objects.contains(&child);
         if unlink {
@@ -1625,6 +1634,18 @@ impl Exec<'_> {
                 return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
             }
             return Ok(());
+        }
+        // rights first: whoever lacks them learns nothing about the room's parent
+        let created = new && (self.ctx.subject.may(Art::Create, ROOM, &path) || self.created_under_condition(child));
+        let ok = (self.ctx.subject.may(Art::Place, ROOM, &path) && self.cond_blocked(Art::Place, child, &path).await?.is_none()) || created;
+        if !ok {
+            return Err(denied(if new { Art::Create } else { Art::Place }, ROOM).with("room", parent.0.to_string()).hint(
+                "hanging a room under a parent needs `place` on rooms (`base:Room`) in the new parent (`create` on rooms there for a room of the same order); \
+                 to move a room, unlink its parent and link the new one in one order",
+            ));
+        }
+        if !self.may_read_end(ROOM, parent).await? || (!new && !self.may_read_end(ROOM, child_end).await?) {
+            return Err(denied(Art::Read, ROOM));
         }
         if child == self.ctx.rooms.root {
             return Err(BaseError::invalid("room.root_fixed", "the root room has no parent").with("room", child.to_string()));
@@ -1642,18 +1663,12 @@ impl Exec<'_> {
                 ));
             }
         }
-        let ok = (self.ctx.subject.may(Art::Place, ROOM, &path) && self.cond_blocked(Art::Place, child, &path).await?.is_none())
-            || (new && self.ctx.subject.may(Art::Create, ROOM, &path));
-        if !ok {
-            return Err(denied(if new { Art::Create } else { Art::Place }, ROOM).with("room", parent.0.to_string()).hint(
-                "hanging a room under a parent needs `place` on rooms (`base:Room`) in the new parent (`create` on rooms there for a room of the same order); \
-                 to move a room, unlink its parent and link the new one in one order",
-            ));
-        }
-        if !self.may_read_end(ROOM, parent).await? {
-            return Err(denied(Art::Read, ROOM));
-        }
         Ok(())
+    }
+
+    /// A room of this order created under a conditional `create` (decided on the end state).
+    fn created_under_condition(&self, room: Uuid) -> bool {
+        self.deferred.iter().any(|(d, a, t, _)| *d == room && *a == Art::Create && t == ROOM)
     }
 
     async fn count_end(&self, r: &RefDef, side: Side, id: Uuid) -> Result<i64> {

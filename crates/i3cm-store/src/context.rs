@@ -13,6 +13,9 @@ use uuid::Uuid;
 pub struct RoomTree {
     pub root: Uuid,
     pub parent: HashMap<Uuid, Option<Uuid>>,
+    /// Read inside the order's transaction under the room tree lock and kept up to date by the
+    /// order since: later changes of the tree in the same order need not read it again.
+    pub fresh: bool,
 }
 
 impl RoomTree {
@@ -264,7 +267,7 @@ impl Store {
             .await
             .map_err(db)?
             .get(0);
-        let mut tree = RoomTree { root: root.unwrap_or_default(), parent: HashMap::new() };
+        let mut tree = RoomTree { root: root.unwrap_or_default(), parent: HashMap::new(), fresh: false };
         for r in c
             .query(&format!("SELECT object_id FROM {room_t} WHERE tenant_id=$1 AND valid_to IS NULL AND deleted_at IS NULL"), &[&tenant])
             .await

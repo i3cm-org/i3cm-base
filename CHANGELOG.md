@@ -23,6 +23,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   order could hang a room under another, act on it there and unlink that link again. The root never
   gets a parent (`room.root_fixed`). An existing room without parent is hung in only with
   `remove` on rooms in it (rights at the root count).
+- `room.has_parent` and `room.root_fixed` are reported only after the rights held. A room
+  created under a conditional `create` may be hung in on that right. The room tree is read once
+  per order and kept up to date from then on.
 - Deleting an object ends its links to rooms with the right to delete alone (a deliberate
   exception: deleting withdraws, it hands on nothing).
 - Refusals are `rights.denied` with `art` (`remove`, `place` or `create`), the `room` where it was
