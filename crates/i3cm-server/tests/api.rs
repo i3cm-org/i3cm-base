@@ -205,9 +205,19 @@ fn test_model() -> Model {
                     {"sign": "+", "art": ["remove"], "types": ["base:Room"], "room": "tsub"}]},
                 {"name": "t:room-creator-tsub", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"},
                     {"sign": "+", "art": ["create"], "types": ["base:Room"], "room": "tsub"}]},
-                {"name": "t:room-keeper", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["base:Room"], "room": "tsub"}]}
+                {"name": "t:room-keeper", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:room-place-only", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"},
+                    {"sign": "+", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:room-remover-only", "rights": [{"sign": "+", "art": ["read", "remove"], "types": ["base:Room"], "room": "root"}]},
+                {"name": "t:room-remove-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"},
+                    {"sign": "block", "art": ["remove"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:room-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"},
+                    {"sign": "block", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:project-deleter", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Project"], "room": "root"}]}
     ])).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:keeper", "profiles": ["t:room-keeper"]})).unwrap());
+    // a carrier with no profile of its own (gets rights through a group)
+    t.carriers.push(serde_json::from_value(json!({"name": "t:helper", "profiles": []})).unwrap());
     // all modules active from the start, as before activation existed (0.6)
     for m in &mut c.modules {
         m.mandatory = true;
@@ -4235,6 +4245,190 @@ async fn a_module_carrier_moves_rooms_where_it_writes_them() {
     o.create("n", Some(tsub), json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
     o.link("base:Room.parent", "n", v[1]);
     order_as(&env, keeper, &o).await.expect("the carrier creates a room and hangs it in");
+}
+
+/// The current parent of a room, read fresh.
+async fn parent_of(env: &Env, room: Uuid) -> Option<Uuid> {
+    env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap().rooms.parent.get(&room).copied().flatten()
+}
+
+/// The id of the live link of `reference` held by `holder`.
+async fn link_id(env: &Env, reference: &str, holder: Uuid) -> Uuid {
+    let table = i3cm_store::schema::ref_table(env.store.model.ref_def(reference).unwrap());
+    let c = env.store.client().await.unwrap();
+    c.query_one(&format!("SELECT id FROM {table} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&env.init.tenant, &holder]).await.unwrap().get(0)
+}
+
+/// A room that has a parent is not linked to a second one: otherwise an order could treat it as
+/// lying below another room (write there, tie it over a rights path) and unlink that again before
+/// the end. Unlinking first and linking then stays the way to move it.
+#[tokio::test]
+async fn a_room_with_a_parent_gets_no_second_one() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let v = rooms_under(&env, root, &["a", "b"]).await;
+    let (a, b) = (v[0], v[1]);
+    let k = holder(&env, "t:room-mover").await;
+    env.admin.assign("t:room-any-writer", k).await.unwrap();
+    let mut o = Order::new();
+    o.link("base:Room.parent", b, a);
+    o.create("page", Some(b), json!({"t:Page": {"n": 1}}));
+    o.ops.push(json!({"op": "unlink", "id": b.to_string(), "end": "parent", "target": a.to_string()}));
+    let e = order_as(&env, k, &o).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), e.params.get("op_index").and_then(Value::as_i64)), ("room.has_parent", Some(0)), "{e:?}");
+    assert!(e.hint.is_some(), "{e:?}");
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("room.has_parent"), "also for the administrator: {e:?}");
+    assert_eq!(parent_of(&env, b).await, Some(root), "nothing changed");
+}
+
+/// An existing room without parent is adopted only with `remove` on rooms in it (rights at the
+/// root count, as for every room); the root never gets a parent.
+#[tokio::test]
+async fn rooms_without_parent_and_the_root() {
+    let env = env().await;
+    let (root, tsub) = (env.rooms["root"], env.rooms["tsub"]);
+    let mut o = Order::new();
+    o.create("o", None, json!({"base:Room": {"name": format!("orphan-{}", Uuid::new_v4().simple())}}));
+    let orphan = env.admin.order(&o).await.unwrap().created["o"];
+    let mut o = Order::new();
+    o.link("base:Room.parent", orphan, tsub);
+    let only = holder(&env, "t:room-place-only").await;
+    let e = refused(order_as(&env, only, &o).await, "remove", "place alone adopts nothing");
+    assert_eq!(e.params.get("room").and_then(Value::as_str), Some(orphan.to_string().as_str()), "{e:?}");
+    let placer = holder(&env, "t:room-placer-tsub").await;
+    order_as(&env, placer, &o).await.expect("remove at the root, place in tsub");
+    assert_eq!(parent_of(&env, orphan).await, Some(tsub));
+    let mut o = Order::new();
+    o.link("base:Room.parent", root, tsub);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("room.root_fixed"));
+}
+
+/// Two orders that would close a cycle crosswise: the room tree is changed one order at a time
+/// and read again inside the transaction, so one of them fails.
+#[tokio::test]
+async fn crosswise_moves_do_not_close_a_cycle() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    for _ in 0..5 {
+        let v = rooms_under(&env, root, &["a", "b"]).await;
+        let (a, b) = (v[0], v[1]);
+        let (ab, ba) = (reparent(a, b), reparent(b, a));
+        let (x, y) = tokio::join!(env.admin.order(&ab), env.admin.order(&ba));
+        assert!(x.is_ok() != y.is_ok(), "exactly one goes through: {x:?} {y:?}");
+        let e = x.err().or(y.err()).unwrap();
+        assert_eq!(e.error_id(), Some("room.cycle"), "{e:?}");
+    }
+}
+
+/// A cycle an earlier version let in is repaired by unlinking and linking: rights at the root
+/// reach rooms whose parents do not lead to it, also without the guardian role.
+#[tokio::test]
+async fn a_cycle_from_an_earlier_version_can_be_repaired() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let p = rooms_under(&env, root, &["p"]).await[0];
+    let c = rooms_under(&env, p, &["c"]).await[0];
+    let table = i3cm_store::schema::ref_table(env.store.model.ref_def("base:Room.parent").unwrap());
+    let db = env.store.client().await.unwrap();
+    db.execute(&format!("UPDATE {table} SET b_id=$3 WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&env.init.tenant, &p, &c]).await.unwrap();
+    assert_eq!(parent_of(&env, p).await, Some(c), "the cycle is in");
+    let k = holder(&env, "t:room-mover").await;
+    order_as(&env, k, &reparent(p, root)).await.expect("unlinked and linked to the root");
+    let ctx = env.store.ctx(env.init.tenant, k).await.unwrap();
+    assert_eq!(ctx.rooms.path(c).unwrap(), vec![root, p, c], "the chain reaches the root again");
+}
+
+/// Deleting an object at the other end ends its rights-relevant link to a room without `remove`
+/// in the room: deleting withdraws, it grants nothing (a deliberate exception).
+#[tokio::test]
+async fn deleting_ends_a_room_link_without_remove() {
+    let env = env().await;
+    let (room, _, _) = project_room(&env, "t:room-any-reader").await;
+    let project = env.admin.ends(room, "roomProject", 10, 0).await.unwrap()[0].id;
+    let d = holder(&env, "t:project-deleter").await;
+    let mut o = Order::new();
+    o.delete(project);
+    order_as(&env, d, &o).await.expect("delete on the project is enough");
+    assert!(env.admin.ends(room, "roomProject", 10, 0).await.unwrap().is_empty(), "the link ended");
+}
+
+/// More ways to the same checks: unlinking by link id and by end with `target`, several moves in
+/// one order, blocks on remove and place, a refused move keeps the old parent, a room of the same
+/// order that is unlinked again, and conditions that cannot give remove at all.
+#[tokio::test]
+async fn room_moves_by_every_way_of_unlinking() {
+    let env = env().await;
+    let (root, tsub) = (env.rooms["root"], env.rooms["tsub"]);
+    let v = rooms_under(&env, root, &["x", "y"]).await;
+    let (x, y) = (v[0], v[1]);
+    let editor = holder(&env, "t:project-room-editor").await;
+    let mover = holder(&env, "t:room-mover").await;
+    // by link id: parent
+    let mut o = Order::new();
+    o.unlink("base:Room.parent", link_id(&env, "base:Room.parent", x).await);
+    o.link("base:Room.parent", x, y);
+    refused(order_as(&env, editor, &o).await, "remove", "unlink by id without remove");
+    order_as(&env, mover, &o).await.expect("unlink by id with remove");
+    assert_eq!(parent_of(&env, x).await, Some(y));
+    // by end with target
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": x.to_string(), "end": "parent", "target": y.to_string()}));
+    o.link("base:Room.parent", x, root);
+    refused(order_as(&env, editor, &o).await, "remove", "unlink by end and target without remove");
+    order_as(&env, mover, &o).await.expect("by end and target with remove");
+    // by link id: a rights-relevant reference to a room
+    let mut o = Order::new();
+    o.create("p", None, json!({"t:Project": {"name": "P"}}));
+    o.link("t:Project.room", "p", y);
+    let p = env.admin.order(&o).await.unwrap().created["p"];
+    let mut o = Order::new();
+    o.unlink("t:Project.room", link_id(&env, "t:Project.room", p).await);
+    refused(order_as(&env, editor, &o).await, "remove", "unlink a room link by id without remove");
+    order_as(&env, mover, &o).await.expect("with remove");
+    // several moves in one order: x under y, then y under x
+    let mut o = reparent(x, y);
+    o.ops.extend(reparent(y, x).ops);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("room.cycle"));
+    // a refused move keeps the old parent (the unlink before it goes back too)
+    let r = holder(&env, "t:room-remover-only").await;
+    refused(order_as(&env, r, &reparent(x, y)).await, "place", "remove without place");
+    assert_eq!(parent_of(&env, x).await, Some(root), "the old parent stays");
+    // a block on remove in the old parent, a block on place in the new one
+    order_as(&env, mover, &reparent(x, tsub)).await.unwrap();
+    refused(order_as(&env, holder(&env, "t:room-remove-blocked-tsub").await, &reparent(x, root)).await, "remove", "blocked remove in tsub");
+    refused(order_as(&env, holder(&env, "t:room-place-blocked-tsub").await, &reparent(y, tsub)).await, "place", "blocked place in tsub");
+    // a room of this order, hung in and unlinked again before it lands elsewhere
+    let mut o = Order::new();
+    o.create("n", None, json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "n", y);
+    o.ops.push(json!({"op": "unlink", "id": "n", "end": "parent"}));
+    o.link("base:Room.parent", "n", root);
+    let n = order_as(&env, editor, &o).await.expect("create, link, unlink, link").created["n"];
+    assert_eq!(parent_of(&env, n).await, Some(root));
+    // a condition never gives remove, nor does a block on place take one
+    let mut c: Catalog = serde_json::from_str(&std::fs::read_to_string(i3cm_server::test_catalog()).unwrap()).unwrap();
+    c.modules.iter_mut().find(|m| m.name == "base").unwrap().profiles.push(serde_json::from_value(json!({"name": "base:cond-remover", "rights": [{"sign": "+", "art": ["remove"], "types": ["base:Room"], "room": "root", "when": "name = 'x'"}]})).unwrap());
+    assert_eq!(Model::new(c).unwrap_err().error_id, "profile.conditional_art");
+    let mut c: Catalog = serde_json::from_str(&std::fs::read_to_string(i3cm_server::test_catalog()).unwrap()).unwrap();
+    c.modules.iter_mut().find(|m| m.name == "base").unwrap().profiles.push(serde_json::from_value(json!({"name": "base:cond-place-block", "rights": [{"sign": "block", "art": ["place"], "types": ["base:Room"], "room": "root", "when": "name = 'x'"}]})).unwrap());
+    assert_eq!(Model::new(c).unwrap_err().error_id, "profile.conditional_sign");
+}
+
+/// A carrier that writes rooms only through a group it is a member of moves them all the same;
+/// a person in the same group does not.
+#[tokio::test]
+async fn a_carrier_moves_rooms_with_the_rights_of_its_groups() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let v = rooms_under(&env, tsub, &["s1", "s2"]).await;
+    let g = env.group(&format!("keepers-{}", Uuid::new_v4().simple()), None).await;
+    env.admin.assign("t:room-keeper", g).await.unwrap();
+    let helper = env.store.module_carrier(env.init.tenant, "t", "t:helper").await.unwrap();
+    env.add_member(g, helper).await;
+    let (p, _) = env.person(&format!("member{}", Uuid::new_v4().simple()), &[g]).await;
+    refused(order_as(&env, p, &reparent(v[0], v[1])).await, "remove", "a person in the group");
+    order_as(&env, helper, &reparent(v[0], v[1])).await.expect("the carrier through its group");
 }
 
 /// A block whose condition starts with `_room`: a reader of all deadlines does not see those in

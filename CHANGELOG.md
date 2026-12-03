@@ -17,12 +17,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   other was enough, so whoever could write a project and read a foreign room could tie the room to
   the project and reach what lies in it.
 - A parent that would close a cycle in the room tree is refused (`room.cycle`); before, a room
-  could be hung under its own child or grandchild.
+  could be hung under its own child or grandchild. Changes of the room tree run one at a time per
+  tenant and read the tree inside the transaction, so two orders cannot close a cycle crosswise.
+- A room that has a parent gets no second one in the same order (`room.has_parent`); before, an
+  order could hang a room under another, act on it there and unlink that link again. The root never
+  gets a parent (`room.root_fixed`). An existing room without parent is hung in only with
+  `remove` on rooms in it (rights at the root count).
+- Deleting an object ends its links to rooms with the right to delete alone (a deliberate
+  exception: deleting withdraws, it hands on nothing).
 - Refusals are `rights.denied` with `art` (`remove`, `place` or `create`), the `room` where it was
   named in the order, and a hint naming the missing right.
 - Transitional: a module's carrier holds `place` and `remove` on rooms wherever one of its
-  profiles gives it unconditional write on rooms (on `base:Room` or `*`), in the same room, until
-  modules name these rights. Persons holding the same profile do not.
+  profiles (its own or a group's) gives it unconditional write on rooms (on `base:Room` or `*`),
+  in the same room, until modules name these rights. Persons holding the same profile do not.
 
 ### Upgrade notes
 
@@ -36,8 +43,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   that profile `remove` and `place` on `base:Room` in the rooms concerned.
 - Modules that closed this gap themselves (refusing foreign rooms in their own checks) keep
   working; their checks can go once they have been checked against this release.
-- Rooms an earlier version let into a cycle are not repaired; their path does not reach the root.
-  The administrator unlinks `parent` of one of them and links it to a room outside the cycle.
+- Rooms an earlier version let into a cycle are not repaired on their own; their path does not
+  reach the root. Whoever holds `remove` and `place` on rooms at the root (the administrator)
+  unlinks `parent` of one of them and links it to a room outside the cycle, in one order.
+- Orders that linked a second parent to a room and unlinked the first one later in the same
+  order are refused now (`room.has_parent`): unlink first, then link.
 
 ## 0.11.1 (2026-12-02)
 

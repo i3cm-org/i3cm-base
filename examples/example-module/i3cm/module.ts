@@ -58,6 +58,8 @@ export const operations: OperationDef[] = [
   { name: "may" }, { name: "children" },
   { name: "refuse" },
   { name: "orderRaw" },
+  /** Runs the order it is given as the module's carrier. */
+  { name: "orderAsSystem", impersonates: ["system"] },
   { name: "orderIgnore" },
   { name: "onAttached" },
   { name: "onNoteDelete" },

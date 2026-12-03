@@ -644,21 +644,31 @@ References have no direction; the end that declares a reference in TypeScript on
   what lies in the room when it is linked and withdraws it when it is unlinked. Both need `remove`
   on rooms (`base:Room`, or `*`) in that room, without a condition, and write on the other end
   (create for an object of the same order). For a room created in the same order, `create` on
-  rooms where it is created serves instead of `remove`. Reading the room is not enough, and neither
-  is write on it. A refusal is `rights.denied` with `art` `remove` and the `room`.
+  rooms where it is created serves instead of `remove` (write does not). Reading the room is not
+  enough, and neither is write on it. A refusal is `rights.denied` with `art` `remove` and the
+  `room`. Exception: deleting the object at the other end (or the room) ends the link with the
+  right to delete alone; deleting only withdraws what the link gave, it hands on nothing.
 * **The room tree** (`base:Room.parent`): taking a room out of its parent (unlinking `parent`)
   needs `remove` on rooms in that parent; hanging it under a parent (linking `parent`) needs
   `place` on rooms in the new parent, and read on it. Moving a room is both, in one order: unlink
   `parent`, link the new one. A room created in the same order needs `create` on rooms in the new
   parent instead of `place`. Rights in a room cover what lies in it, not the room itself: write on
-  a room renames it but does not move it. The kernel refuses a parent that would close a cycle
-  (`room.cycle`). A refusal is `rights.denied` with `art` `remove` or `place` (`create` for a new
-  room) and, for `place`, the new parent as `room`.
+  a room renames it but does not move it. A room that has a parent gets no second one
+  (`room.has_parent`): unlink first, in the same order. An existing room without parent (not
+  unlinked earlier in the order) is hung in only with `remove` on rooms in it as well, since that
+  hands on what lies in it. The root never gets a parent (`room.root_fixed`). Rights at the root
+  count for every room, also for one whose chain of parents does not reach the root (no parent,
+  or a cycle left by an earlier version); a cycle is repaired by unlinking `parent` of one of its
+  rooms and linking it outside. Changes of the room tree run one at a time per tenant and read the
+  tree inside the transaction, so two orders cannot close a cycle crosswise; the kernel refuses a
+  parent that would close one (`room.cycle`). A block on `remove` in the old parent or on `place`
+  in the new one stops the move. A refusal is `rights.denied` with `art` `remove` or `place`
+  (`create` for a new room) and, for `place`, the new parent as `room`.
 * `place` and `remove` on rooms are meant for the module's carrier: users ask the module to move
   or link rooms through its operations, which check who may. Until modules name these rights in
   their profiles, a module's carrier holds them wherever one of its profiles gives it write on
-  rooms (an unconditional right on `base:Room` or `*`), in the same room; a person holding the same
-  profile does not. The tenant administrator (`base:admin`) holds them everywhere.
+  rooms (an unconditional right on `base:Room` or `*`), in the same room, also through a group it
+  is a member of; a person holding the same profile does not. The tenant administrator (`base:admin`) holds them everywhere.
 * Group memberships need `grant` on the membership.
 * **Deleting** an object ends all its references at both ends. It is refused only if an object at the
   other end would fall below the minimum of its end (`integrity.violated`, `cardinality.violated`).

@@ -2689,6 +2689,59 @@ fn k_db() -> String {
     URL.get_or_init(|| db_named("k_test")).clone()
 }
 
+/// Catalog with a profile that writes rooms below the example room (for the module's carrier).
+fn r_catalog() -> PathBuf {
+    catalog_variant("r", |cat| {
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:roomKeeper", "includes": [], "guardian": false, "rights": [
+            {"sign": "+", "art": ["read", "write", "create"], "types": ["base:Room"], "room": "example"}]}));
+    })
+}
+
+fn r_db() -> String {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| db_named("r_test")).clone()
+}
+
+/// Module code moving rooms through `order()` as its carrier: write on rooms below the module's
+/// room brings `place` and `remove` there (transitional), nothing above it; several operations
+/// in one order of the module are checked one by one.
+#[test]
+fn module_code_moves_rooms_as_its_carrier() {
+    rt().block_on(async {
+        let e = Env::with_catalog(&r_catalog(), &r_db()).await;
+        e.activate().await;
+        let sys = e.store.module_carrier(e.tenant, "example", "example:system").await.unwrap();
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "example:roomKeeper", "carrier": sys})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let home = rooms["example"].as_str().unwrap().to_string();
+        let root: uuid::Uuid = e.store.client().await.unwrap().query_one("SELECT root_room FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "a", "room": home, "types": {"base:Room": {"name": "ra"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "a", "to": home},
+            {"op": "create", "ref": "b", "room": home, "types": {"base:Room": {"name": "rb"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "b", "to": home}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (a, b) = (v["created"]["a"].as_str().unwrap().to_string(), v["created"]["b"].as_str().unwrap().to_string());
+        // a under b, and a new room under a, in one order of the carrier
+        let (code, v) = e.op("orderAsSystem", json!({"order": {"ops": [
+            {"op": "unlink", "id": a, "end": "parent"},
+            {"op": "link", "reference": "base:Room.parent", "from": a, "to": b},
+            {"op": "create", "ref": "n", "room": home, "types": {"base:Room": {"name": "rn"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "n", "to": a}]}})).await;
+        assert_eq!(code, 200, "the carrier moves rooms below its room: {v}");
+        // above its room it has no rights: the whole order goes back
+        let (code, v) = e.op("orderAsSystem", json!({"order": {"ops": [
+            {"op": "unlink", "id": b, "end": "parent"},
+            {"op": "link", "reference": "base:Room.parent", "from": b, "to": root.to_string()}]}})).await;
+        assert_ne!(code, 200, "{v}");
+        assert!(v.to_string().contains("rights.denied"), "{v}");
+        let (_, path) = e.get(&format!("/v1/rooms/{b}/path")).await;
+        assert!(path.to_string().contains(&home), "b stays below the example room: {path}");
+    });
+}
+
 /// The queue of the control panel counts what the drone may read: an object hidden from it by a
 /// block with a condition does not count.
 #[test]

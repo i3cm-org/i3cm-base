@@ -220,9 +220,10 @@ impl Store {
                     let mine = subject.rights.entry(carrier).or_default();
                     mine.extend(rs.iter().cloned());
                     // moving and linking rooms needs `place` and `remove` on rooms since 0.11.2;
-                    // a module's carrier keeps doing it where it may write rooms (transitional,
-                    // until modules name these rights themselves)
-                    if module_carriers.contains(&carrier) {
+                    // a module's carrier acting keeps doing it where it may write rooms, also
+                    // through a group it is a member of (transitional, until modules name these
+                    // rights themselves); a person never gets it
+                    if acting_as_module {
                         mine.extend(rs.iter().filter_map(carrier_room_moves));
                     }
                 }

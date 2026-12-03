@@ -228,6 +228,8 @@ impl Guest for Example {
                 }
                 conn.order(&args["order"].to_string())
             }
+            // runs "order" as the module's carrier
+            "orderAsSystem" => conn.impersonate("system")?.order(&args["order"].to_string()),
             // runs "order" and goes on when it fails: the kernel still aborts the whole order
             "orderIgnore" => {
                 if args["first"].is_array() {

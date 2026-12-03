@@ -226,6 +226,7 @@ pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i6
 
 pub(crate) const GROUP_MEMBERSHIP: &str = "base:GroupMembership";
 const ROOM: &str = "base:Room";
+const ROOM_PARENT: &str = "base:Room.parent";
 /// The type that marks a drone account.
 pub(crate) const DRONE_ACCOUNT: &str = "base:DroneAccount";
 
@@ -1160,6 +1161,10 @@ impl Exec<'_> {
                 let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
                 let a = self.resolve(from)?;
                 let b = self.resolve(to)?;
+                if def.name == ROOM_PARENT {
+                    // the room tree before any row: orders that change it never wait crosswise
+                    self.lock_room_tree().await?;
+                }
                 if def.part_of {
                     // one sorted batch first (no b-before-a), then parts that turned up meanwhile
                     let mut first = self.with_parts(a).await?;
@@ -1168,6 +1173,9 @@ impl Exec<'_> {
                     self.lock_parts(&[a], false).await?;
                 } else {
                     self.lock(&[a, b]).await?;
+                }
+                if def.name == ROOM_PARENT {
+                    self.fresh_room_tree().await?;
                 }
                 let (room_a, pa) = self.live(a).await?;
                 let (room_b, pb) = self.live(b).await?;
@@ -1191,7 +1199,7 @@ impl Exec<'_> {
                     let all = self.with_parts(a).await?;
                     self.check_content_lease(&all).await?;
                 }
-                if def.name == "base:Room.parent" {
+                if def.name == ROOM_PARENT {
                     // walk up from the new parent: reaching the child (or no end within the
                     // depth the room tree allows) would close a cycle
                     let mut cur = Some(b);
@@ -1313,6 +1321,9 @@ impl Exec<'_> {
                 let set = types_of(self.tx, tenant, obj, None).await?;
                 let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
                 let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
+                if def.name == ROOM_PARENT {
+                    self.lock_room_tree().await?;
+                }
                 let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
                 let want = target.as_deref().map(|t| self.resolve(t)).transpose()?;
                 // the object and every other end in one sorted batch (no crosswise waiting); with
@@ -1354,7 +1365,13 @@ impl Exec<'_> {
                     .map_err(db)?
                     .ok_or_else(|| BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()))?;
                 let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
+                if def.name == ROOM_PARENT {
+                    self.lock_room_tree().await?;
+                }
                 self.lock(&[a, b]).await?;
+                if def.name == ROOM_PARENT {
+                    self.fresh_room_tree().await?;
+                }
                 // the reference may have ended while this order waited for its ends
                 if self.tx.query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id]).await.map_err(db)?.is_none() {
                     return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
@@ -1528,18 +1545,74 @@ impl Exec<'_> {
     /// order, create on rooms where it was created.
     async fn may_hand_on_room(&self, end: End3<'_>) -> Result<bool> {
         if self.new_objects.contains(&end.0) {
-            return self.may_write_end(ROOM, end).await;
+            // create only (also under a condition, decided on the end state); write is no
+            // stand-in for a room of this order
+            return Ok(self.ctx.subject.may(Art::Create, ROOM, end.1) || self.deferred.iter().any(|(d, a, t, _)| *d == end.0 && *a == Art::Create && t == ROOM));
         }
-        let path = self.ctx.rooms.path(end.0)?;
+        let path = self.full_path(end.0)?;
         Ok(self.ctx.subject.may(Art::Remove, ROOM, &path))
+    }
+
+    /// The path of a room from the root, with the root put in front where the chain of parents
+    /// does not reach it (a room without parent, or one an earlier version let into a cycle):
+    /// rights at the root cover every room.
+    fn full_path(&self, room: Uuid) -> Result<Vec<Uuid>> {
+        let mut path = self.ctx.rooms.path(room)?;
+        if path.first() != Some(&self.ctx.rooms.root) {
+            path.insert(0, self.ctx.rooms.root);
+        }
+        Ok(path)
+    }
+
+    /// Before the room tree changes: one change at a time per tenant (an advisory lock until
+    /// commit), and the tree read again inside the transaction, so two orders cannot close a
+    /// cycle crosswise. Rooms deleted earlier in this order stay out.
+    async fn fresh_room_tree(&mut self) -> Result<()> {
+        let tenant = self.tenant();
+        self.lock_room_tree().await?;
+        let mut tree = self.store.load_rooms(self.tx, tenant).await?;
+        let ids: Vec<Uuid> = tree.parent.keys().copied().collect();
+        let gone: BTreeSet<Uuid> = self
+            .tx
+            .query("SELECT object_id FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND deleted_at IS NOT NULL", &[&tenant, &ids])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        tree.parent.retain(|r, _| !gone.contains(r));
+        tree.root = self.ctx.rooms.root;
+        self.ctx.rooms = tree;
+        Ok(())
+    }
+
+    /// One change of the room tree at a time per tenant, until commit (taken again within the
+    /// same order at no cost).
+    async fn lock_room_tree(&self) -> Result<()> {
+        let tenant = self.tenant();
+        self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-room-tree:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Was the parent link of `room` ended earlier in this order?
+    async fn unparented_here(&self, room: Uuid) -> Result<bool> {
+        let def = self.m.ref_def(ROOM_PARENT).ok_or_else(|| BaseError::internal("catalog lacks base:Room.parent"))?;
+        Ok(self
+            .tx
+            .query_opt(&format!("SELECT 1 FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to=$3 LIMIT 1", ref_table(def)), &[&self.tenant(), &room, &self.txn])
+            .await
+            .map_err(db)?
+            .is_some())
     }
 
     /// Rights to change the parent of room `child`: unlinking takes it out of its parent
     /// (`remove` on rooms there), linking hangs it under a new one (`place` on rooms there, or
     /// `create` for a room of this order, and read on the parent). Rights in a room cover its
-    /// content, not the room itself, so rights at the child decide nothing.
+    /// content, not the room itself, so rights at the child decide nothing. A room that still
+    /// has a parent is unlinked first; an existing room without one (not unlinked in this order)
+    /// also needs `remove` on rooms in itself; the root never gets a parent.
     async fn check_room_parent(&self, child: Uuid, parent: End3<'_>, unlink: bool) -> Result<()> {
-        let path = self.ctx.rooms.path(parent.0)?;
+        let path = self.full_path(parent.0)?;
         let new = self.new_objects.contains(&child);
         if unlink {
             // a room of this order leaves the parent it was given in the same order
@@ -1553,7 +1626,24 @@ impl Exec<'_> {
             }
             return Ok(());
         }
-        let ok = self.ctx.subject.may(Art::Place, ROOM, &path) || (new && self.ctx.subject.may(Art::Create, ROOM, &path));
+        if child == self.ctx.rooms.root {
+            return Err(BaseError::invalid("room.root_fixed", "the root room has no parent").with("room", child.to_string()));
+        }
+        if matches!(self.ctx.rooms.parent.get(&child), Some(Some(_))) {
+            return Err(BaseError::invalid("room.has_parent", "the room has a parent already").with("room", child.to_string())
+                .hint("unlink the room's parent first, in the same order, then link the new one"));
+        }
+        if !new && !self.unparented_here(child).await? {
+            // adopting a room without parent hands on what lies in it, like linking it
+            let own = self.full_path(child)?;
+            if !self.ctx.subject.may(Art::Remove, ROOM, &own) {
+                return Err(denied(Art::Remove, ROOM).with("room", child.to_string()).hint(
+                    "hanging a room without parent under another needs `remove` on rooms (`base:Room`) in that room as well as `place` in the new parent",
+                ));
+            }
+        }
+        let ok = (self.ctx.subject.may(Art::Place, ROOM, &path) && self.cond_blocked(Art::Place, child, &path).await?.is_none())
+            || (new && self.ctx.subject.may(Art::Create, ROOM, &path));
         if !ok {
             return Err(denied(if new { Art::Create } else { Art::Place }, ROOM).with("room", parent.0.to_string()).hint(
                 "hanging a room under a parent needs `place` on rooms (`base:Room`) in the new parent (`create` on rooms there for a room of the same order); \
