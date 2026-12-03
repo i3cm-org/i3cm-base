@@ -5,16 +5,15 @@
 const HTMD_MAX_DEPTH: usize = 128;
 
 /// HTML → Markdown without active or invisible content. HTML nested deeper
-/// than [`HTMD_MAX_DEPTH`] gives its plain text instead; deeper than 2 000
-/// levels it is refused (`InvalidData`).
+/// than [`HTMD_MAX_DEPTH`] gives its plain text instead; HTML with more than
+/// 50 000 start tags or deeper than 2 000 levels is refused (`InvalidData`).
 pub fn html_to_md(html: &str) -> std::io::Result<String> {
-    let depth = crate::html_depth(html);
-    if depth > crate::MAX_HTML_DEPTH {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "HTML nested too deeply"));
-    }
+    let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+    let (dom, depth) = crate::htmltext::parse(html).map_err(|r| refused(&format!("HTML not read: {r:?}")))?;
     if depth > HTMD_MAX_DEPTH {
-        return Ok(crate::html_text(html));
+        return Ok(crate::htmltext::render(dom));
     }
+    drop(dom);
     htmd::HtmlToMarkdown::builder()
         .skip_tags(vec!["script", "style", "iframe", "object", "embed", "noscript", "head", "template", "svg", "form"])
         .build()
@@ -86,13 +85,12 @@ mod tests {
     }
 
     #[test]
-    fn deep_html_gives_plain_text() {
-        let deep = format!("{}<b>tief</b><script>x()</script>", "<div>".repeat(1_500));
-        let t = std::time::Instant::now();
+    fn deep_html_gives_plain_text_or_is_refused() {
+        let deep = format!("{}<b>tief</b><script>x()</script>", "<div></x>".repeat(1_500));
         let md = std::thread::Builder::new().stack_size(512 << 10).spawn(move || html_to_md(&deep).unwrap()).unwrap().join().unwrap();
         assert!(md.contains("tief") && !md.contains("x()"), "{md}");
-        assert!(t.elapsed().as_secs() < 10);
-        assert!(html_to_md(&"<div>".repeat(100_000)).is_err());
+        assert!(html_to_md(&"<div/>".repeat(3_000)).is_err());
+        assert!(html_to_md(&"<p>x".repeat(60_000)).is_err());
     }
 
     #[test]

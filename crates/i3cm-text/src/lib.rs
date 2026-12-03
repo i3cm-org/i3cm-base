@@ -5,7 +5,8 @@
 //!   lists, strikethrough, footnotes). Cut out by their source offsets:
 //!   images, inline HTML tags and comments, link destinations and link
 //!   reference definitions; links keep their text. A raw HTML block gives
-//!   its text (`html2text`: tags, comments, scripts and styles go). Code
+//!   its text (`html2text`: tags, comments, link targets, images, scripts
+//!   and styles go). Code
 //!   blocks stay exactly as written, everything else (headings, lists,
 //!   tables) too. Control characters other than newline and tab are
 //!   dropped, as the core requires for this text type; outside code,
@@ -16,8 +17,9 @@
 //! - `html_to_md` (feature `html`): HTML to Markdown with `htmd`, without
 //!   active or invisible content.
 //!
-//! Untrusted input: the time is linear in the input; HTML nested deeper
-//! than 2 000 levels is not read.
+//! Untrusted input: Markdown is read in linear time. Raw HTML is read only
+//! below 50 000 start tags per document and 2 000 levels of nesting
+//! (measured on the parsed tree); beyond that it is cut.
 
 use std::ops::Range;
 
@@ -25,6 +27,7 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+mod htmltext;
 #[cfg(feature = "html")]
 mod html;
 #[cfg(feature = "html")]
@@ -52,6 +55,9 @@ pub fn to_mdplain(md: &str) -> String {
     let mut links: Vec<(Range<usize>, Option<Range<usize>>)> = Vec::new();
     // Depth inside an image or an HTML block: everything there goes.
     let mut skip = 0usize;
+    // Start tags all raw HTML blocks of the document may still bring to the
+    // parser; blocks beyond it are cut.
+    let mut html_budget = htmltext::MAX_TAGS;
     let mut it = Parser::new_ext(md, options()).into_offset_iter();
     for (ev, r) in it.by_ref() {
         if skip > 0 {
@@ -70,7 +76,7 @@ pub fn to_mdplain(md: &str) -> String {
             }
             // Raw HTML loses its tags, comments and active content, not its text.
             Event::Start(Tag::HtmlBlock) => {
-                let text = html_block_text(&md[r.clone()]);
+                let text = html_block_text(&md[r.clone()], &mut html_budget);
                 edits.push((r, if text.is_empty() { Edit::Cut } else { Edit::Replace(text) }));
                 skip = 1;
                 continue;
@@ -121,55 +127,17 @@ pub fn to_mdplain(md: &str) -> String {
     tidy(md, edits)
 }
 
-/// Nesting deeper than this in raw HTML is not read: a raw HTML block is
-/// cut, `html_to_md` refuses. (`html2text` needs time that grows faster
-/// than the depth: 100 000 levels take minutes.)
-pub(crate) const MAX_HTML_DEPTH: usize = 2_000;
-
-/// The text of a raw HTML block, with `html2text`: tags, comments, scripts
-/// and styles go, entities are decoded, tables give their cells line by line.
-fn html_block_text(html: &str) -> String {
-    if html_depth(html) > MAX_HTML_DEPTH {
+/// The text of a raw HTML block (see [`htmltext`]): tags, comments, link
+/// targets, images, scripts and styles go, entities are decoded, table
+/// cells come line by line. Empty when the block is not read.
+fn html_block_text(html: &str, budget: &mut usize) -> String {
+    let tags = htmltext::start_tags(html);
+    if tags > *budget {
+        *budget = 0;
         return String::new();
     }
-    html_text(html).trim_matches('\n').to_string()
-}
-
-/// HTML as plain text, `html2text` in raw mode: no wrapping, no table borders.
-pub(crate) fn html_text(html: &str) -> String {
-    let cfg = html2text::config::plain().raw_mode(true).no_table_borders().no_link_wrapping();
-    cfg.string_from_read(html.as_bytes(), usize::MAX >> 2).unwrap_or_default()
-}
-
-/// An upper bound of the element nesting of `html`: opening tags minus
-/// closing tags, void and self-closing elements not counted.
-pub(crate) fn html_depth(html: &str) -> usize {
-    const VOID: [&str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
-    let b = html.as_bytes();
-    let (mut depth, mut max) = (0usize, 0usize);
-    // The next `>` at or after the current position, found once per stretch.
-    let mut gt: Option<usize> = None;
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'<' {
-            if b.get(i + 1) == Some(&b'/') {
-                depth = depth.saturating_sub(1);
-            } else if b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
-                let name: String = b[i + 1..].iter().take_while(|c| c.is_ascii_alphanumeric()).take(16).map(|c| c.to_ascii_lowercase() as char).collect();
-                if gt.is_none_or(|g| g < i) {
-                    gt = b[i..].iter().position(|&c| c == b'>').map(|k| i + k).or(Some(usize::MAX));
-                }
-                let close = gt.filter(|&g| g != usize::MAX);
-                let selfclosing = close.is_some_and(|k| k > 0 && b[k - 1] == b'/');
-                if !VOID.contains(&name.as_str()) && !selfclosing {
-                    depth += 1;
-                    max = max.max(depth);
-                }
-            }
-        }
-        i += 1;
-    }
-    max
+    *budget -= tags;
+    htmltext::text(html).unwrap_or_default().trim_matches('\n').to_string()
 }
 
 /// The innermost open link spans `r` too.
@@ -182,8 +150,7 @@ fn widen(links: &mut [(Range<usize>, Option<Range<usize>>)], r: &Range<usize>) {
     }
 }
 
-/// Applies `edits` to `s` (cuts may overlap; code blocks and replaced HTML
-/// blocks never overlap anything), then drops control characters but
+/// Applies `edits` to `s` (they may overlap), then drops control characters but
 /// newline and tab everywhere, and outside code blocks also trailing blanks
 /// and runs of blank lines. The result ends in exactly one newline.
 fn tidy(s: &str, mut edits: Vec<(Range<usize>, Edit)>) -> String {
@@ -199,20 +166,28 @@ fn tidy(s: &str, mut edits: Vec<(Range<usize>, Edit)>) -> String {
         }
         match e {
             Edit::Cut => {}
-            Edit::Replace(t) if r.start >= pos => {
+            Edit::Replace(t) => {
                 prose.push_str(&t);
                 prose.push('\n');
             }
-            Edit::Code if r.start >= pos => {
+            // A code block an earlier cut reached into: what is left, as prose.
+            Edit::Code if r.start < pos => {
+                if r.end > pos {
+                    prose.push_str(&s[pos..r.end]);
+                }
+            }
+            Edit::Code => {
+                // The start of its line (`> `, `- `) goes with the block.
+                let lead = prose.rfind('\n').map_or(0, |i| i + 1);
+                let lead = prose.split_off(lead);
                 flush(&mut out, &mut prose, &mut blanks);
-                let code: String = s[r.clone()].chars().filter(|c| !c.is_control() || *c == '\t' || *c == '\n').collect();
+                let code: String = lead.chars().chain(s[r.clone()].chars()).filter(|c| !c.is_control() || *c == '\t' || *c == '\n').collect();
                 out.push_str(&code);
                 if !code.ends_with('\n') {
                     out.push('\n');
                 }
                 blanks = 0;
             }
-            _ => {}
         }
         pos = pos.max(r.end);
     }
@@ -405,14 +380,27 @@ mod tests {
     }
 
     #[test]
-    fn deep_html_is_cut_not_read() {
-        let deep = format!("Vorher\n\n{}tief\n\nNachher\n", "<div>".repeat(5_000));
+    fn deep_or_huge_html_is_cut_not_read() {
+        let deep = format!("Vorher\n\n{}tief\n\nNachher\n", "<div></x>".repeat(5_000));
         assert_eq!(to_mdplain(&deep), "Vorher\n\nNachher\n");
-        assert_eq!(html_depth("<p>a<br>b<img src=x/><br/></p><p>c</p>"), 1);
-        assert_eq!(html_depth("<div><div><span>x</span></div></div>"), 3);
+        // Many blocks share one budget of start tags.
+        let many = "<div><b>a</b></div>\n\n".repeat(30_000);
         let t = std::time::Instant::now();
-        assert_eq!(html_depth(&"<a".repeat(500_000)), 500_000);
-        assert!(t.elapsed().as_secs() < 5);
+        let p = to_mdplain(&many);
+        assert!(t.elapsed().as_secs() < 30);
+        assert_eq!(p.matches('a').count(), 25_000, "{}", p.len());
+    }
+
+    #[test]
+    fn html_blocks_drop_link_targets_and_images() {
+        let p = to_mdplain("<p>Ein <a href=\"https://x.y/z\">Link</a> <img src=a.png alt=\"Bild\"> Ende</p>\n");
+        assert!(p.contains("Link") && p.contains("Ende") && !p.contains("x.y") && !p.contains("Bild") && !p.contains('['), "{p}");
+    }
+
+    #[test]
+    fn code_in_quotes_and_lists_keeps_its_line() {
+        assert_eq!(to_mdplain("> ```\n> <b>x</b>\n> ```\n"), "> ```\n> <b>x</b>\n> ```\n");
+        assert_eq!(to_mdplain("- item\n\n  ```\n  code\n  ```\n"), "- item\n\n  ```\n  code\n  ```\n");
     }
 
     #[test]
