@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.11.2 (unreleased)
+## 0.11.2 (2026-12-03)
 
 ### Security and correctness
 
@@ -49,8 +49,18 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - Rooms an earlier version let into a cycle are not repaired on their own; their path does not
   reach the root. Whoever holds `remove` and `place` on rooms at the root (the administrator)
   unlinks `parent` of one of them and links it to a room outside the cycle, in one order.
-- Orders that linked a second parent to a room and unlinked the first one later in the same
-  order are refused now (`room.has_parent`): unlink first, then link.
+- **New error ids.** Orders that linked a second parent to a room and unlinked the first one
+  later in the same order are refused now (`room.has_parent`): unlink first, then link. Linking a
+  parent to the root room is refused (`room.root_fixed`). Clients that show error ids should know
+  both.
+- **Deleting stays possible.** Deleting a project (or any object at the other end of a link to a
+  room) ends that link with the right to delete alone; this is deliberate, deleting withdraws and
+  hands on nothing. Do not rely on `remove` to protect such links against deletion.
+- **Put room operations at the end of an order.** Moving rooms takes a lock on the tenant's room
+  tree until the order commits; other orders that move rooms wait meanwhile. An order that locked
+  the same objects earlier may end as `order.retry` (safe to repeat).
+- No rolling restriction: 0.11.2 can run beside 0.11.1 containers during a rolling deploy, but a
+  0.11.1 container still applies the old rules to the orders it serves until it is replaced.
 
 ## 0.11.1 (2026-12-02)
 
