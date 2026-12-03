@@ -9,6 +9,7 @@
 //   the kernel through "@i3cm/lib" and "@i3cm/base".
 import ts from "typescript";
 import { compileUi, checkUiCode, uiEntry } from "./ui.mjs";
+import { isPublished, unpackModule } from "./deps.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -93,8 +94,13 @@ function literalJson(node, consts = new Map(), seen = new Set()) {
   throw new CatError("typecat.literal_expected", "literal value expected", { text: node.getText() });
 }
 
-// A module root given from outside: the repo (with i3cm/module.ts) or the i3cm directory itself.
+// A module root given from outside: the repo (with i3cm/module.ts), the i3cm directory itself, or
+// the module's published package (`<name>-<version>.tar.gz`) or its registry entry (`.json`),
+// whose sources are unpacked after checking their checksums (deps.mjs).
 export function moduleRoot(p) {
+  if (isPublished(p)) {
+    try { return unpackModule(p); } catch (e) { throw e.id ? new CatError(e.id, e.message, e.params) : e; }
+  }
   const abs = path.resolve(p);
   for (const d of [path.join(abs, "i3cm"), abs]) if (fs.existsSync(path.join(d, "module.ts"))) return d;
   throw new CatError("typecat.module_root", "no i3cm/module.ts in module repo", { path: abs });

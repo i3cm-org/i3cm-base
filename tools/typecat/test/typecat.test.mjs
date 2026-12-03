@@ -5,6 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildCatalog, copyUi, checkUi, checkSelfService, serverCheck } from "../typecat.mjs";
+import { pack, packWit } from "../pack.mjs";
+import zlib from "node:zlib";
+import { untar } from "../deps.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const typesDir = path.resolve(here, "../../../types");
@@ -375,8 +378,6 @@ test("check mode runs the server's catalog check and reports its errors", () => 
 
 // ---- browser code of modules (i3cm/ui/**/*.ts) ----
 import { compileUi, checkUiCode } from "../ui.mjs";
-import { pack } from "../pack.mjs";
-import zlib from "node:zlib";
 const uiRepo = path.join(here, "fixtures/test-module");
 
 test("module browser code: translated per file, relative .ts imports become .js, entry in the catalog", () => {
@@ -481,4 +482,57 @@ test("operations for hooks only: kept in the catalog, need a hook, never schedul
   assert.throws(() => buildCatalog(base(`[{ name: "h", hookOnly: true }]`, `[]`)), (e) => e.id === "typecat.hook_only_unused");
   assert.throws(() => buildCatalog(base(`[{ name: "h", hookOnly: true }]`, `[{ type: "m:A", on: "update", op: "h" }]`, `[{ op: "h", rrule: "FREQ=DAILY" }]`)), (e) => e.id === "typecat.hook_only_schedule");
   assert.throws(() => buildCatalog(base(`[{ name: "h", hookOnly: true, dataSource: true }]`, `[{ type: "m:A", on: "update", op: "h" }]`)), (e) => e.id === "typecat.hook_only_data_source");
+});
+
+test("a module a run depends on is read from its package or registry entry, checked against its checksums", () => {
+  const sampleRepo = path.resolve(here, "../../../tests/modules/sample");
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pkg-"));
+  const entry = pack({ typesDir, repo: sampleRepo, version: "1.2.3", out });
+  const pkgFile = path.join(out, entry.file);
+  const fromRepo = buildCatalog(typesDir, { modules: [sampleRepo] });
+  const names = (c) => c.types.map((t) => t.name).filter((n) => n.startsWith("sample:")).sort();
+  // a module that needs sample, built against the published package only
+  const dep = tmpTypes({});
+  fs.mkdirSync(path.join(dep, "dep/i3cm"), { recursive: true });
+  fs.writeFileSync(path.join(dep, "dep/i3cm/module.ts"), `export const module = { name: "dep", requires: ["sample"] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`);
+  for (const m of [pkgFile, path.join(out, "sample-1.2.3.json")]) {
+    const cat = buildCatalog(typesDir, { modules: [m, path.join(dep, "dep")] });
+    assert.deepEqual(names(cat), names(fromRepo), m);
+    assert.ok(cat.modules.some((x) => x.name === "dep") && cat.modules.some((x) => x.name === "sample"));
+  }
+  // a registry entry naming another checksum, a package changed after packing: refused
+  const reg = JSON.parse(fs.readFileSync(path.join(out, "sample-1.2.3.json"), "utf8"));
+  fs.writeFileSync(path.join(out, "wrong.json"), JSON.stringify({ ...reg, sha256: "0".repeat(64) }));
+  assert.throws(() => buildCatalog(typesDir, { modules: [path.join(out, "wrong.json")] }), (e) => e.id === "typecat.package_checksum");
+  const files = untar(zlib.gunzipSync(fs.readFileSync(pkgFile)));
+  const tampered = files.map(([n, d]) => [n, n === "src/module.ts" ? Buffer.concat([d, Buffer.from("// changed\n")]) : d]);
+  const tarOf = (entries) => {
+    const blocks = [];
+    for (const [name, data] of entries) {
+      const h = Buffer.alloc(512, 0);
+      h.write(name, 0, 100, "utf8"); h.write("0000644\0", 100); h.write("0000000\0", 108); h.write("0000000\0", 116);
+      h.write(data.length.toString(8).padStart(11, "0") + "\0", 124); h.write("00000000000\0", 136); h.write("        ", 148); h.write("0", 156); h.write("ustar\0", 257);
+      let sum = 0; for (const b of h) sum += b; h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+      blocks.push(h, data, Buffer.alloc((512 - (data.length % 512)) % 512, 0));
+    }
+    blocks.push(Buffer.alloc(1024, 0));
+    return Buffer.concat(blocks);
+  };
+  const bad = path.join(out, "sample-bad.tar.gz");
+  fs.writeFileSync(bad, zlib.gzipSync(tarOf(tampered)));
+  assert.throws(() => buildCatalog(typesDir, { modules: [bad] }), (e) => e.id === "typecat.package_checksum");
+});
+
+test("the WIT interfaces pack into one reproducible package per kernel version", () => {
+  const repo = path.resolve(here, "../../..");
+  const a = packWit({ repo, out: fs.mkdtempSync(path.join(os.tmpdir(), "wit-a-")) });
+  const bDir = fs.mkdtempSync(path.join(os.tmpdir(), "wit-b-"));
+  const b = packWit({ repo, out: bDir });
+  assert.equal(a.sha256, b.sha256, "the same sources give the same bytes");
+  assert.match(a.file, /^i3cm-wit-.+\.tar\.gz$/);
+  assert.ok(a.packages.some((p) => p.startsWith("i3cm:module@")) && a.packages.some((p) => p.startsWith("i3cm:worker@")), a.packages.join(","));
+  const files = new Map(untar(zlib.gunzipSync(fs.readFileSync(path.join(bDir, b.file)))).map(([n, d]) => [n, d]));
+  assert.deepEqual(files.get("wit/module.wit"), fs.readFileSync(path.join(repo, "wit/module.wit")));
+  assert.ok(files.get("PACKAGES").toString().includes("wit/module.wit") && files.has("SHA256SUMS"));
+  assert.equal(fs.readFileSync(path.join(bDir, `${b.file}.sha256`), "utf8"), `${b.sha256}  ${b.file}\n`);
 });

@@ -2,7 +2,7 @@
 // Pack a module repo into a signed package for the i3cm installer.
 //
 // Usage: pack <typesDir> <moduleRepo> --wasm <component.wasm> --version <x.y.z> --out <dir>
-//             [--module <repo>]... [--key <ed25519 private key PEM file> | I3CM_SIGNING_KEY]
+//             [--module <repo | package | registry entry>]... [--key <ed25519 private key PEM file> | I3CM_SIGNING_KEY]
 //   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog), module.wasm,
 //                                   i18n/*.ftl, ui/*.html, ui/<name>/*.js (browser code, translated),
 //                                   src/ (the sources under i3cm/), SHA256SUMS
@@ -10,6 +10,12 @@
 //   <out>/<name>-<version>.json     registry entry: name, version, requires, sha256, file
 //
 // `keygen <dir>` writes signing.pem (private, keep secret) and signing.pub (hex public key).
+//
+// WIT: pack wit <kernelRepo> --out <dir>   the kernel's WIT interfaces as i3cm-wit-<version>.tar.gz
+//   (wit/ as in the repo, PACKAGES, SHA256SUMS; reproducible) and its .sha256
+//
+// A module this one depends on may be given by its package or registry entry instead of a repo:
+//   --module dms-0.4.2.tar.gz   or   --module dms-0.4.2.json
 //
 // Workers: pack worker <workerDir> --wasm <component.wasm> --out <dir> [--key <PEM>]
 //   <out>/<name>-<version>.tar.gz   worker.json (from <workerDir>), worker.wasm, SHA256SUMS
@@ -29,6 +35,7 @@ function tar(entries) {
   const blocks = [];
   for (const [name, data] of entries) {
     const h = Buffer.alloc(512, 0);
+    if (Buffer.byteLength(name, "utf8") > 99) throw new Error(`pack: file name longer than 99 bytes: ${name}`);
     h.write(name, 0, 100, "utf8");
     h.write("0000644\0", 100);
     h.write("0000000\0", 108);
@@ -147,10 +154,60 @@ export function keygen(dir) {
   return raw.toString("hex");
 }
 
+// The WIT interfaces of this kernel version as one package for module repos to pin (by tag and
+// SHA-256) instead of copying them: `pack wit <kernelRepo> --out <dir>` writes
+// <dir>/i3cm-wit-<version>.tar.gz (wit/ as in the kernel repo, PACKAGES, SHA256SUMS; files sorted,
+// mtime 0, so the same tag always gives the same bytes) and <dir>/i3cm-wit-<version>.tar.gz.sha256.
+export function packWit({ repo, out }) {
+  const root = path.resolve(repo);
+  const cargo = fs.readFileSync(path.join(root, "Cargo.toml"), "utf8");
+  // the version line of the [workspace.package] section
+  let section = null, version = null;
+  for (const line of cargo.split("\n")) {
+    const h = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+    if (h) { section = h[1].trim(); continue; }
+    const v = /^\s*version\s*=\s*"([^"]+)"/.exec(line);
+    if (v && section === "workspace.package") { version = v[1]; break; }
+  }
+  if (!version || !/^[0-9A-Za-z.+-]+$/.test(version)) throw new Error("pack wit: no usable [workspace.package] version in Cargo.toml");
+  const entries = [];
+  const walk = (d, rel) => {
+    // code-point order: the same on every machine and locale
+    for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      if (e.name.startsWith(".")) continue;
+      if (e.isDirectory()) walk(path.join(d, e.name), `${rel}${e.name}/`);
+      else if (e.name.endsWith(".wit")) entries.push([`wit/${rel}${e.name}`, fs.readFileSync(path.join(d, e.name))]);
+    }
+  };
+  walk(path.join(root, "wit"), "");
+  if (!entries.length) throw new Error("pack wit: no .wit files under wit/");
+  // the packages it holds: `<package id>  <file>` (e.g. i3cm:module@0.7.0  wit/module.wit)
+  const packages = entries.map(([n, d]) => [/^\s*package\s+([\w:.@-]+)\s*;/m.exec(d.toString("utf8"))?.[1], n]).filter(([p]) => p);
+  entries.push(["PACKAGES", Buffer.from(packages.map(([p, n]) => `${p}  ${n}\n`).join(""))]);
+  entries.push(["SHA256SUMS", Buffer.from(entries.map(([n, d]) => `${sha256(d)}  ${n}\n`).join(""))]);
+  const pkg = zlib.gzipSync(tar(entries), { level: 9 });
+  fs.mkdirSync(out, { recursive: true });
+  const file = `i3cm-wit-${version}.tar.gz`;
+  fs.writeFileSync(path.join(out, file), pkg);
+  const digest = sha256(pkg);
+  fs.writeFileSync(path.join(out, `${file}.sha256`), `${digest}  ${file}\n`);
+  return { version, file, sha256: digest, packages: packages.map(([p]) => p) };
+}
+
 if (process.argv[1]?.endsWith("pack.mjs")) {
   const a = process.argv.slice(2);
   if (a[0] === "keygen") {
     console.log(keygen(a[1] ?? "."));
+  } else if (a[0] === "wit") {
+    let repo = ".", out = "dist";
+    for (let i = 1; i < a.length; i++) {
+      if (a[i] === "--out") { out = a[++i]; if (!out) { console.error("pack wit: --out needs a directory"); process.exit(2); } }
+      else if (a[i].startsWith("--")) { console.error(`pack wit: unknown option ${a[i]}`); process.exit(2); }
+      else repo = a[i];
+    }
+    try {
+      console.log(JSON.stringify(packWit({ repo, out })));
+    } catch (e) { console.error(String(e.message ?? e)); process.exit(1); }
   } else if (a[0] === "worker") {
     const opt = (k) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : undefined; };
     const known = new Set(["--wasm", "--out", "--key"]);

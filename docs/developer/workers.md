@@ -56,6 +56,10 @@ and compiles every worker (logged).
 Components built against another minor version of the world are refused at install
 (`worker.bad_world`).
 
+The file is part of the kernel's WIT package `i3cm-wit-<version>.tar.gz` (`wit/worker/worker.wit`
+there). A worker repo can pin that archive by version and SHA-256 instead of copying the file, see
+[modules.md](modules.md#the-wit-interfaces-as-a-package).
+
 ## The package
 
 ```

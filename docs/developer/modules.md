@@ -67,6 +67,30 @@ I3CM_MODULES=/path/to/i3cm-dms:/path/to/i3cm-mail make catalog
 Without `--out` the catalog goes to stdout, which is handy for a quick check. Errors come as JSON on
 stderr (`error_id`, `description`, `params`) with exit code 2; TypeScript errors name the file and line.
 
+A module this one depends on (mail needs dms) need not be checked out. `--module` also takes the
+module's published package or its registry entry:
+
+```sh
+node tools/typecat/typecat.mjs types --module dms-0.4.2.tar.gz --module /path/to/i3cm-mail --out catalog.json
+node tools/typecat/typecat.mjs types --module dms-0.4.2.json   --module /path/to/i3cm-mail --out catalog.json
+```
+
+* `dms-0.4.2.tar.gz` is the package `pack` writes (see [Packaging and signing](#packaging-and-signing)).
+* `dms-0.4.2.json` is its registry entry. It names the package (`file`, beside the entry) and its
+  SHA-256; a package with another checksum is refused (`typecat.package_checksum`).
+* Every file of the package is checked against the package's `SHA256SUMS`
+  (`typecat.package_checksum`). `SHA256SUMS` lies inside the package, so it shows damage, not
+  origin: pin a bare `.tar.gz` by its checksum yourself (or check its signature), or give the
+  registry entry.
+* The package's sources (`src/`, the module's `i3cm/` directory) are unpacked for each run into a
+  new private temporary directory and used like a repo. `@i3cm/<name>` imports work
+  too, if the package holds an `index.ts` (see [Importing other modules](#importing-other-modules)).
+* A file that is no complete package, or a package without `SHA256SUMS` or without sources, is
+  refused with `typecat.bad_package`. Packages written by earlier versions of `pack` have no
+  `src/` and cannot be used this way; pack them again or give the repo.
+
+`pack` takes the same values for its `--module`.
+
 The UI templates of all modules, and their browser code translated per file into `<dir>/<ns>/`, are
 written with `--ui-out` (see [ui.md](ui.md), "Code of a module in the browser"):
 
@@ -330,6 +354,55 @@ mkdir -p ../modules && cp target/wasm32-wasip2/release/<crate>.wasm ../modules/<
 i3cm-server serve --modules-dir ../modules
 ```
 
+## The WIT interfaces as a package
+
+The kernel's WIT interfaces come as one package per kernel version. Module and drone repos pin it
+by version and SHA-256 and fetch it over HTTPS instead of copying the WIT files.
+
+```sh
+make wit-package                                  # in the kernel repo, or
+node tools/typecat/pack.mjs wit . --out dist
+```
+
+Both write `dist/i3cm-wit-<version>.tar.gz` and `dist/i3cm-wit-<version>.tar.gz.sha256`
+(`<version>` is the kernel version). The archive holds:
+
+| File | Content |
+|---|---|
+| `wit/module.wit` | the current world `i3cm:module` |
+| `wit/worker/worker.wit` | the world `i3cm:worker` (see [workers.md](workers.md)) |
+| `wit/compat/` | older versions of `i3cm:module` the kernel still offers |
+| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.7.0  wit/module.wit` |
+| `SHA256SUMS` | the checksum of every file above |
+
+The `wit/` tree is the one of the kernel repo, unchanged. The archive is reproducible (files
+sorted, file times 0): anyone can build it from the tag and compare the checksum. The compressed
+bytes depend on the zlib that Node brings, so another Node release may give another checksum; the
+`.sha256` published with the release is the one to pin.
+
+A release publishes the archive and its `.sha256` with the tag, as release assets:
+
+```
+https://github.com/i3cm-org/i3cm-base/releases/download/v<version>/i3cm-wit-<version>.tar.gz
+```
+
+Until a release carries the archive, build it from the tag with `make wit-package`.
+
+To pin it, name the URL and the checksum, e.g. with `wit-deps` in `wit/deps.toml` of the
+component:
+
+```toml
+i3cm = { url = "https://github.com/i3cm-org/i3cm-base/releases/download/v<version>/i3cm-wit-<version>.tar.gz", sha256 = "<hex from the .sha256 file>" }
+```
+
+This form has not been tried with `wit-deps` yet; check its documentation. The archive holds
+`wit/worker/` and `wit/compat/` beside `wit/module.wit`, so a tool that takes the whole `wit/`
+directory brings them along.
+
+
+The archive's `wit/` directory holds `i3cm:module`. A worker takes `wit/worker/worker.wit` from the
+same archive.
+
 ## Packaging and signing
 
 A module is delivered as a signed package, built by `tools/typecat/pack.mjs` of the kernel:
@@ -338,7 +411,7 @@ A module is delivered as a signed package, built by `tools/typecat/pack.mjs` of 
 node $KERNEL/tools/typecat/pack.mjs keygen keys/        # once: keys/signing.pem (secret), keys/signing.pub (hex)
 node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
      --wasm ops/target/wasm32-wasip2/release/<crate>.wasm --version 1.2.0 --out dist \
-     [--module <repo of a required module>]... [--key keys/signing.pem | I3CM_SIGNING_KEY]
+     [--module <repo, package or registry entry of a required module>]... [--key keys/signing.pem | I3CM_SIGNING_KEY]
 ```
 
 `dist/` then holds:
@@ -348,6 +421,9 @@ node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
 | `<name>-<version>.tar.gz` | `module.json` (the module's part of the catalog), `module.wasm`, `i18n/*.ftl`, `ui/*.html`, `src/` (the sources under `i3cm/`), `SHA256SUMS`; reproducible (file times 0) |
 | `<name>-<version>.tar.gz.sig` | ed25519 signature over the SHA-256 of the package, hex |
 | `<name>-<version>.json` | the registry entry for this package |
+
+A required module is given by `--module` as its repo, its package (`dms-0.4.2.tar.gz`) or its
+registry entry (`dms-0.4.2.json`), see [Building against the kernel](#building-against-the-kernel).
 
 A module without code packs without `--wasm`. The release workflow of
 `examples/example-module/.github/workflows/release.yml` packs and attaches the files to a GitHub

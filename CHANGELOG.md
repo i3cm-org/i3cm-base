@@ -86,6 +86,25 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   refused. Lifecycle hooks already worked this way.
   Details: [docs/developer/modules.md](docs/developer/modules.md#module-code-webassembly).
 
+### Module tooling
+
+- **The WIT interfaces as one package per kernel version.** `make wit-package` (or
+  `node tools/typecat/pack.mjs wit . --out dist`) writes `dist/i3cm-wit-<version>.tar.gz` and its
+  `.sha256`: the kernel's `wit/` tree as it is (`i3cm:module`, `i3cm:worker`, the older module
+  versions under `wit/compat/`), a `PACKAGES` file (package id and file) and `SHA256SUMS`. The
+  archive is reproducible, so anyone can build it from the tag and compare the checksum. Module
+  and drone repos pin it by version and SHA-256 and fetch it over HTTPS instead of copying the
+  WIT files. A release publishes it with the tag; until then build it from the tag.
+- **Required modules from their packages.** typecat and `pack` read a module another module
+  depends on from its published package (`--module dms-0.4.2.tar.gz`) or its registry entry
+  (`--module dms-0.4.2.json`), no checkout of its repo needed. Every file is checked against the
+  package's `SHA256SUMS`, the package against the SHA-256 of the registry entry
+  (`typecat.package_checksum`, `typecat.bad_package`). `@i3cm/<name>` imports work if the package
+  holds an `index.ts`. Packages written by earlier versions of `pack` without `src/` cannot be
+  used this way.
+  Details: [docs/developer/modules.md](docs/developer/modules.md#building-against-the-kernel) and
+  [the WIT package](docs/developer/modules.md#the-wit-interfaces-as-a-package).
+
 ### API
 
 - **Aspect functions the kernel runs.** A function of an aspect node may name `op: "ns:op"`, an
