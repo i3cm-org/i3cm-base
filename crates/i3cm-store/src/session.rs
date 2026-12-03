@@ -268,6 +268,7 @@ impl Session {
             promote: st.promote,
             locked: st.locked,
             deferred: st.deferred,
+            actor: Default::default(),
         };
         let res = ex.apply(op).await;
         // the order may have taken a newer number before its first write
@@ -374,6 +375,7 @@ impl Session {
                 promote: vec![],
                 locked: st.locked,
                 deferred: st.deferred,
+                actor: Default::default(),
             };
             let res = match admin {
                 Ok(()) => ex.check_end_state().await,

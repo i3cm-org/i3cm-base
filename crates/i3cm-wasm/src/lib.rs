@@ -145,14 +145,14 @@ impl Shared {
 
     /// Note a hook in phase `commit` for the end of the order (once per module, op and object).
     /// A commit hook runs once per (hook, object); every event that triggered it is listed in
-    /// `triggers` (the first one also stands at the top level, as before).
+    /// `triggers`, in the order's sequence, the same event twice when it happened twice (the first
+    /// one also stands at the top level, as before).
     fn note_commit(&self, module: &str, op: &str, id: Option<Uuid>, params: Value) {
         let mut g = self.commit.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, _, p)) = g.iter_mut().find(|(m, o, i, _)| m == module && o == op && *i == id) {
+            // every event, in the order's sequence (the same event twice counts twice)
             if let Some(t) = p.get_mut("triggers").and_then(Value::as_array_mut) {
-                if !t.contains(&params) {
-                    t.push(params);
-                }
+                t.push(params);
             }
             return;
         }
@@ -394,6 +394,11 @@ impl Runtime {
 
     /// Run an operation inside an already open session; also returns what the order wrote.
     async fn run_in_reporting(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Value, Option<i3cm_store::order::Written>)> {
+        // an operation for hooks only: no request, schedule or user function runs it
+        if hook_only(&self.inner.model, module, op) {
+            session.abort().await;
+            return Err(hook_only_error(module, op));
+        }
         // a module whose lifecycle hooks have not run for the installed version (a failed
         // upgrade) answers nothing until they have
         if let Err(e) = module_gate(&self.inner, &self.store, session.client(), ctx.tenant, module).await {
@@ -1051,8 +1056,15 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
             hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
             shared.rooms_in(ctx);
         }
+        // one event counts once per hook operation and type, however many of its hooks match it
+        let mut noted: Vec<(&str, &str, Value)> = vec![];
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "commit", types, tt.as_deref()) {
-            shared.note_commit(module, &h.op, id, json!({ "phase": "commit", "on": on, "type": h.type_name, "id": id, "textType": tt }));
+            let p = json!({ "phase": "commit", "on": on, "type": h.type_name, "id": id, "textType": tt });
+            if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
+                continue;
+            }
+            noted.push((module, &h.op, p.clone()));
+            shared.note_commit(module, &h.op, id, p);
         }
     }
     for le in &links {
@@ -1060,13 +1072,29 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
             hook_frame(rt, shared, ctx, module, &h.op, depth, true, link_params("after", h, le)).await?;
             shared.rooms_in(ctx);
         }
+        let mut noted: Vec<(&str, &str, Value)> = vec![];
         for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "commit", &le.1, &le.3) {
             let mut p = link_params("commit", h, le);
             p.as_object_mut().map(|o| o.remove("op"));
+            if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
+                continue;
+            }
+            noted.push((module, &h.op, p.clone()));
             shared.note_commit(module, &h.op, Some(le.2), p);
         }
     }
     Ok(created)
+}
+
+/// Is the operation declared `hookOnly`?
+fn hook_only(model: &Model, module: &str, op: &str) -> bool {
+    model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.hook_only))
+}
+
+fn hook_only_error(module: &str, op: &str) -> BaseError {
+    BaseError::invalid("module.hook_only", "the operation runs only as a hook of its module")
+        .with("op", format!("{module}:{op}"))
+        .hint("the operation runs only as a hook of its module; call the operation the module offers for this instead")
 }
 
 /// The error of a module whose code changed after the start check.
@@ -1281,6 +1309,9 @@ impl HostState {
         }
         if c.depth + 1 >= MAX_DEPTH {
             return Ok(Err(err(BaseError::invalid("module.depth", "call depth limit"))));
+        }
+        if hook_only(&self.rt.model, module, name) {
+            return Ok(Err(err(hook_only_error(module, name))));
         }
         if let Err(e) = module_gate_in(&self.rt, &self.order, c.ctx.tenant, module).await {
             return Ok(Err(err(e.with("op", op.clone()))));

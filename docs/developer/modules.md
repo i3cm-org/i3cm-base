@@ -215,7 +215,11 @@ export const filters: Record<string, FilterDef> = {
   the catalog, not objects of a tenant.
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
-  `impersonate` is allowed only for operations listing the carrier.
+  `impersonate` is allowed only for operations listing the carrier. What the carrier writes inside
+  the order of someone else (module code after `impersonate`, a hook acting as the carrier) needs
+  the carrier's rights only: a conditional right (`create` or `place` with a condition) is checked
+  for the carrier on the order's end state, not for the identity of the whole order. So a
+  carrier's profiles may carry conditions.
 * Moving rooms (relinking `base:Room.parent`) and linking rooms over references that rights paths
   run over need `remove` and `place` on rooms (see [api.md](api.md#references-rights-and-deletion)).
   Give these rights to the carrier and let users move rooms through operations that check who asks;
@@ -224,6 +228,16 @@ export const filters: Record<string, FilterDef> = {
 * An operation marked `dataSource: true` only reads, whoever calls it (REST, `call` from other
   code, a schedule): every write it tries, and every write of an operation it calls, is refused with
   `module.read_only` (`params.reason`: `"data source"`; a `before` hook gets `"hook"`).
+* An operation marked `hookOnly: true` runs only as a hook of its module. A request
+  (`POST /v1/modules/{m}/ops/{op}`), a schedule and a call from module code (`call`, `call-data`)
+  are refused with `module.hook_only` (400) before it runs. Mark hook handlers this way: otherwise
+  anyone who may call the module can run the handler and pass hook parameters such as `phase` of
+  their own. The handlers of lifecycle hooks may be marked too. typecat refuses such an operation
+  without a hook that runs it (`typecat.hook_only_unused`), as the target of a schedule
+  (`typecat.hook_only_schedule`) and together with `dataSource`
+  (`typecat.hook_only_data_source`). The server checks the same when it loads the catalog
+  (`operation.hook_only`), a generator cannot name such an operation (`module.hook_only`), and
+  the module list (`GET /v1/modules`) leaves it out of `operations`.
 * Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
   parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
@@ -267,8 +281,11 @@ export const filters: Record<string, FilterDef> = {
   the order, after all operations and filter hooks, with a read-only handle on the end state
   (references included): checks across several operations (schedules, fixing a record) return an
   error to refuse the whole order. Parameters `{"phase": "commit", "on", "type", "id", …,
-  "triggers"}`: `triggers` lists every event of the order that called the hook for this object
-  (`create` and `update` of one object in one order: one call, two triggers).
+  "triggers"}`: `triggers` lists every event of the order that called the hook for this object,
+  in the order's sequence (`create` and `update` of one object in one order: one call, two
+  triggers). The same event stands there twice when it happened twice: two updates of one object
+  give two `update` triggers. When several hooks with the same `op` and the same `type` match one
+  event, it counts once.
 * Lifecycle hooks (`on: "activate" | "upgrade"`, nothing else but `op`) run once per tenant as the
   module's first carrier (a module with such hooks must declare one), inside the order that
   activates the module or brings a new version into the tenant: all or nothing, a failing hook

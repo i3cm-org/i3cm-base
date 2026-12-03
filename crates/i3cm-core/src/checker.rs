@@ -266,6 +266,12 @@ pub fn check(m: &Model) -> Result<()> {
             }
             check_hook(m, &module.name, h)?;
         }
+        // operations for hooks only: run by a hook, never scheduled, no data source (as typecat)
+        for o in module.operations.iter().filter(|o| o.hook_only) {
+            if o.data_source || !module.hooks.iter().any(|h| h.op == o.name) || module.schedules.iter().any(|s| s.op == o.name) {
+                return Err(err("operation.hook_only", "an operation for hooks only needs a hook that runs it, is no data source and no schedule target").with("module", module.name.clone()).with("op", o.name.clone()));
+            }
+        }
     }
     for a in m.aspects() {
         check_aspect(m, a)?;

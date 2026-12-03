@@ -469,3 +469,16 @@ test("refuses a guardian profile outside the module base, also with mandatory: t
   // base keeps its guardian
   assert.ok(buildCatalog(typesDir).modules.find((m) => m.name === "base").profiles.some((p) => p.guardian));
 });
+
+test("operations for hooks only: kept in the catalog, need a hook, never scheduled, no data source", () => {
+  const base = (ops, hooks, schedules = "[]") => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = ${ops};\nexport const hooks = ${hooks};\nexport const schedules = ${schedules};\n`,
+    "modules/m/t.ts": `import { ns } from "../../lib";\n@ns("m") export class A { s?: string; }\n`,
+  });
+  const cat = buildCatalog(base(`[{ name: "h", hookOnly: true }, { name: "g" }]`, `[{ type: "m:A", on: "update", op: "h" }]`));
+  const ops = cat.modules.find((m) => m.name === "m").operations;
+  assert.deepEqual(ops.map((o) => [o.name, o.hookOnly ?? false]), [["h", true], ["g", false]]);
+  assert.throws(() => buildCatalog(base(`[{ name: "h", hookOnly: true }]`, `[]`)), (e) => e.id === "typecat.hook_only_unused");
+  assert.throws(() => buildCatalog(base(`[{ name: "h", hookOnly: true }]`, `[{ type: "m:A", on: "update", op: "h" }]`, `[{ op: "h", rrule: "FREQ=DAILY" }]`)), (e) => e.id === "typecat.hook_only_schedule");
+  assert.throws(() => buildCatalog(base(`[{ name: "h", hookOnly: true, dataSource: true }]`, `[{ type: "m:A", on: "update", op: "h" }]`)), (e) => e.id === "typecat.hook_only_data_source");
+});

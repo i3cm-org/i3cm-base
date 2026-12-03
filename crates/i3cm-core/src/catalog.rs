@@ -63,6 +63,11 @@ pub struct OperationDef {
     /// write it or what it calls tries is refused with `module.read_only`.
     #[serde(rename = "dataSource", default, skip_serializing_if = "std::ops::Not::not")]
     pub data_source: bool,
+    /// Runs only as a hook of its module: a request, a schedule, a user function or another
+    /// operation (`call`, `call-data`) calling it is refused with `module.hook_only`, so nobody can
+    /// pass it hook parameters (`phase`, `on`, …) of their own.
+    #[serde(rename = "hookOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    pub hook_only: bool,
 }
 
 /// A named filter: a condition in the filter language on objects of a type (and its subtypes).

@@ -267,14 +267,31 @@ pub(crate) struct Exec<'a> {
     /// Rights granted only under a condition (`create`/`place` with `when`): checked on the end
     /// state of the order, per object, art, type and the room path the right was asked for.
     pub(crate) deferred: Vec<Deferred>,
+    /// The acting identity, shared by the deferred rights it records (taken once).
+    pub(crate) actor: std::sync::OnceLock<std::sync::Arc<i3cm_core::rights::Subject>>,
 }
 
-/// A conditional right to decide on the end state: object, art, type, room path asked for.
-pub(crate) type Deferred = (Uuid, Art, String, Vec<Uuid>);
+/// A conditional right to decide on the end state: object, art, type, room path asked for, and
+/// the identity that used it (a module's carrier inside an order of someone else, say).
+pub(crate) type Deferred = (Uuid, Art, String, Vec<Uuid>, std::sync::Arc<i3cm_core::rights::Subject>);
 
-/// Check conditional rights recorded in an order against the identity `ctx` that used them.
+/// Check conditional rights recorded in an order on its end state, each for the identity that
+/// used it: `ctx` (the order's identity, as the order ends) or, for entries of another
+/// account (a carrier), `ctx` with that account's rights as they were when it acted.
 pub(crate) async fn check_deferred_list(store: &Store, tx: &tokio_postgres::Client, ctx: &Ctx, new_objects: &BTreeSet<Uuid>, list: &[Deferred]) -> Result<()> {
-    for (id, art, t, path) in list {
+    // each right is checked for the identity that used it, on the order's end state: a carrier's
+    // conditional right holds for the carrier, not for whoever called the module
+    let mut others: HashMap<Uuid, Ctx> = HashMap::new();
+    for (id, art, t, path, who) in list {
+        let ctx = if who.account == ctx.subject.account {
+            ctx
+        } else {
+            &*others.entry(who.account).or_insert_with(|| {
+                let mut c = ctx.clone();
+                c.subject = (**who).clone();
+                c
+            })
+        };
         // the condition is evaluated for the room it was asked for, on the object as it is at
         // the end; an object deleted again in the order cannot show that the condition held
         let live = matches!(state_of(tx, ctx.tenant, *id, None).await?, Some((_, None)));
@@ -419,7 +436,7 @@ impl Exec<'_> {
                     let cond = !self.ctx.subject.conds(Art::Place, t, to).is_empty() || (new && t != ANY && !self.ctx.subject.conds(Art::Create, t, to).is_empty());
                     if cond && t != ANY {
                         // place first; for a new object the end state may also show create
-                        deferred.push((x, if new && self.ctx.subject.conds(Art::Place, t, to).is_empty() { Art::Create } else { Art::Place }, t.to_string(), to.to_vec()));
+                        deferred.push((x, if new && self.ctx.subject.conds(Art::Place, t, to).is_empty() { Art::Create } else { Art::Place }, t.to_string(), to.to_vec(), self.actor()));
                         continue;
                     }
                     return Err(denied(Art::Place, t));
@@ -462,6 +479,11 @@ impl Exec<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The identity acting in this part of the order, for rights decided at its end.
+    fn actor(&self) -> std::sync::Arc<i3cm_core::rights::Subject> {
+        self.actor.get_or_init(|| std::sync::Arc::new(self.ctx.subject.clone())).clone()
     }
 
     async fn check_deferred(&self) -> Result<()> {
@@ -949,7 +971,7 @@ impl Exec<'_> {
                     if let Err(e) = self.check(create_art(t), t, &path) {
                         // a conditional right decides on the end state of the order (after its links)
                         if create_art(t) == Art::Create && !self.ctx.subject.conds(Art::Create, t, &path).is_empty() {
-                            self.deferred.push((id, Art::Create, t.clone(), path.clone()));
+                            self.deferred.push((id, Art::Create, t.clone(), path.clone(), self.actor()));
                             continue;
                         }
                         return Err(e);
@@ -1016,7 +1038,7 @@ impl Exec<'_> {
                 for t in need {
                     if let Err(e) = self.check(create_art(t), t, &path) {
                         if create_art(t) == Art::Create && !self.ctx.subject.conds(Art::Create, t, &path).is_empty() {
-                            self.deferred.push((id, Art::Create, t.clone(), path.clone()));
+                            self.deferred.push((id, Art::Create, t.clone(), path.clone(), self.actor()));
                             continue;
                         }
                         return Err(e);
@@ -1467,7 +1489,9 @@ impl Exec<'_> {
                 // created under a condition: the end state decides (checked before commit)
                 self.ctx.subject.may(Art::Create, &t, path)
                     || self.ctx.subject.may(Art::Write, &t, path)
-                    || self.deferred.iter().any(|(d, a, dt, _)| *d == id && *a == Art::Create && (dt == &t || self.m.is_a(dt, &t)))
+                    // only a conditional create of this identity: one recorded by another (a
+                    // carrier) is checked for that one, not for whoever links here
+                    || self.deferred.iter().any(|(d, a, dt, _, who)| *d == id && *a == Art::Create && who.account == self.ctx.subject.account && (dt == &t || self.m.is_a(dt, &t)))
             } else {
                 self.allowed_on(Art::Write, &t, path, id).await?
             };
@@ -1670,7 +1694,7 @@ impl Exec<'_> {
 
     /// A room of this order created under a conditional `create` (decided on the end state).
     fn created_under_condition(&self, room: Uuid) -> bool {
-        self.deferred.iter().any(|(d, a, t, _)| *d == room && *a == Art::Create && t == ROOM)
+        self.deferred.iter().any(|(d, a, t, _, who)| *d == room && *a == Art::Create && t == ROOM && who.account == self.ctx.subject.account)
     }
 
     async fn count_end(&self, r: &RefDef, side: Side, id: Uuid) -> Result<i64> {

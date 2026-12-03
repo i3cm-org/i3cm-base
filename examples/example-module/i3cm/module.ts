@@ -42,7 +42,10 @@ export const operations: OperationDef[] = [
   { name: "tick" },
   { name: "crash" },
   { name: "spin" },
-  { name: "onUpdate" },
+  /** A hook handler: only hooks run it (a request or a call is refused). */
+  { name: "onUpdate", hookOnly: true },
+  /** Calls the operation it is given (`op`, `params`). */
+  { name: "callAny" },
   { name: "findOpen" },
   { name: "refs" },
   { name: "onEnter" },

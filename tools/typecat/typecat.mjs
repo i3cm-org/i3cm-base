@@ -371,7 +371,12 @@ export function buildCatalog(typesDir, opts = {}) {
         for (const c of imp)
           if (!mod.carriers.some((x) => x.name === c))
             throw new CatError("typecat.foreign_carrier", "an operation may only impersonate carriers of its own module", { module: mod.name, operation: o.name, carrier: c });
-        return o.dataSource === true ? { name: o.name, impersonates: imp, dataSource: true } : { name: o.name, impersonates: imp };
+        if (o.hookOnly === true && o.dataSource === true)
+          throw new CatError("typecat.hook_only_data_source", "an operation for hooks only is no data source", { module: mod.name, operation: o.name });
+        const out = { name: o.name, impersonates: imp };
+        if (o.dataSource === true) out.dataSource = true;
+        if (o.hookOnly === true) out.hookOnly = true;
+        return out;
       });
       mod.hooks = mod.hooks.map((h) => ({ ...h, phase: h.phase ?? "after" }));
       for (const h of mod.hooks) {
@@ -389,8 +394,13 @@ export function buildCatalog(typesDir, opts = {}) {
       // versioning, so a module with such hooks needs a version it can order
       if (mod.hooks.some((h) => h.on === "activate" || h.on === "upgrade") && !(typeof mod.version === "string" && /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(mod.version)))
         throw new CatError("typecat.lifecycle_version", "a module with activate or upgrade hooks needs module.version as MAJOR.MINOR.PATCH (semantic versioning)", { module: mod.name, version: mod.version ?? null });
+      for (const o of mod.operations.filter((o) => o.hookOnly))
+        if (!mod.hooks.some((h) => h.op === o.name))
+          throw new CatError("typecat.hook_only_unused", "an operation for hooks only needs a hook that runs it", { module: mod.name, operation: o.name });
       for (const sc of mod.schedules) {
         if (!opNames.has(sc.op)) throw new CatError("typecat.unknown_operation", "schedule names an operation the module does not declare", { module: mod.name, op: sc.op });
+        if (mod.operations.some((o) => o.name === sc.op && o.hookOnly))
+          throw new CatError("typecat.hook_only_schedule", "a schedule cannot run an operation for hooks only", { module: mod.name, op: sc.op });
         if (!/^FREQ=/.test(sc.rrule)) throw new CatError("typecat.bad_rrule", "schedule needs an RRULE starting with FREQ=", { module: mod.name, op: sc.op });
       }
     }, path.join(dir, "module.ts"));

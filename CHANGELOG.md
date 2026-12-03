@@ -64,6 +64,28 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   buffer becomes a version. When a save or another autosave arrived in exactly that moment, the
   buffer stayed; the server now tries once more and takes what the buffer then holds.
 
+### Modules
+
+- **Operations for hooks only.** An operation declared `hookOnly: true` in `module.ts` runs only
+  as a hook of its module. A request (`POST /v1/modules/{m}/ops/{op}`), a schedule and a call from
+  module code (`call`, `call-data`) are refused with `module.hook_only` (400). Before, anyone who
+  might call the module could run a hook handler and pass hook parameters such as `phase` of
+  their own. Mark hook handlers this way, those of lifecycle hooks included. typecat refuses such
+  an operation without a hook that runs it (`typecat.hook_only_unused`), as the target of a
+  schedule (`typecat.hook_only_schedule`) and together with `dataSource`
+  (`typecat.hook_only_data_source`). The server checks the same when it loads the catalog
+  (`operation.hook_only`), a generator cannot name such an operation (`module.hook_only`), and
+  the module list (`GET /v1/modules`) leaves it out of `operations`.
+- **Commit hooks see every event.** `triggers` lists every event of the order in its sequence,
+  the same event twice when it happened twice: two updates of one object give two `update`
+  triggers. Before, equal events were merged into one.
+- **Conditional rights of carriers work inside orders of others.** A conditional right (`create`
+  or `place` with a condition) that a module's carrier uses inside someone else's order (module
+  code after `impersonate`, a hook acting as the carrier) is checked for the carrier on the
+  order's end state, no longer for the identity of the whole order. Before, such orders were
+  refused. Lifecycle hooks already worked this way.
+  Details: [docs/developer/modules.md](docs/developer/modules.md#module-code-webassembly).
+
 ### Kernel
 
 - New crate i3cm-text (Markdown to mdplain via pulldown-cmark, HTML to Markdown via htmd,
@@ -83,6 +105,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   with): check editing and saving by hand.
 - Start ONLYOFFICE with `up -d --wait`, as `offers enable` prints it
   ([docs/operator/office.md](docs/operator/office.md#upgrading-to-0113)).
+- **Module authors: `triggers` of a commit hook may hold equal entries now.** A handler that
+  counted on one entry per kind of event (the length of `triggers`, say) must count or merge them
+  itself.
+- **Module authors: declare hook handlers `hookOnly: true`** unless something else calls them on
+  purpose. typecat refuses a `hookOnly` operation that no hook runs or that a schedule targets.
+- **Module authors: carriers no longer need unconditional rights** for what they create or place
+  inside orders of others. Profiles that were widened for that reason can carry their conditions
+  again.
 
 ## 0.11.2 (2026-12-03)
 

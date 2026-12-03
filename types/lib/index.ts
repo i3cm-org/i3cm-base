@@ -88,8 +88,10 @@ export interface ProfileDef { name: string; guardian?: boolean; includes?: strin
 /* ---------- module code (WebAssembly component) ---------- */
 /** An operation exported by the module's component. `impersonates`: carriers of this module the
  *  operation may swap to with `conn.impersonate`. `dataSource`: it only reads, whoever calls it;
- *  every write it (or what it calls) tries is refused with `module.read_only`. */
-export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean }
+ *  every write it (or what it calls) tries is refused with `module.read_only`. `hookOnly`: only
+ *  the module's hooks run it; requests, schedules, user functions and calls are refused with
+ *  `module.hook_only`. */
+export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean; hookOnly?: boolean }
 /** A hook: the module's operation `op` runs `before` or `after` (default) `create`, `update`,
  *  `delete` of objects carrying `type`, or a write of their `content` or a `text` (only `textType`
  *  if given). A `before` hook may reject the order. A filter hook runs `op` after an order in which

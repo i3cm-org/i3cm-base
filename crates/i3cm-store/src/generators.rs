@@ -490,9 +490,12 @@ fn check_target(store: &Store, ctx: &Ctx, target: &Value) -> Result<Value> {
     let o = target.as_object().ok_or_else(|| BaseError::invalid("generator.bad_target", "the target is an object").hint("{\"op\": \"ns:op\", \"params\": {}} or {\"clone\": true, \"room\": \"<room id>\"}"))?;
     if let Some(op) = o.get("op").and_then(Value::as_str) {
         let (m, name) = op.split_once(':').ok_or_else(|| BaseError::invalid("generator.bad_target", "an operation is named ns:op").with("op", op))?;
-        let declared = store.model.catalog.modules.iter().any(|md| md.name == m && md.operations.iter().any(|x| x.name == name));
-        if !declared || ctx.inactive.contains(m) {
+        let def = store.model.catalog.modules.iter().find(|md| md.name == m).and_then(|md| md.operations.iter().find(|x| x.name == name));
+        if def.is_none() || ctx.inactive.contains(m) {
             return Err(BaseError::not_found("module.unknown_operation", "no such operation in an active module").with("op", op));
+        }
+        if def.is_some_and(|d| d.hook_only) {
+            return Err(BaseError::invalid("module.hook_only", "the operation runs only as a hook of its module").with("op", op).hint("the operation runs only as a hook of its module; call the operation the module offers for this instead"));
         }
         let params = o.get("params").cloned().unwrap_or(json!({}));
         if !params.is_object() {

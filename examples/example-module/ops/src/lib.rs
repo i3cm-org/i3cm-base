@@ -186,6 +186,7 @@ impl Guest for Example {
                 Ok(json!({ "as": sys.me() }).to_string())
             }
             "callGreet" => conn.call("example:greet", &json!({ "name": "nested" }).to_string()),
+            "callAny" => conn.call(args["op"].as_str().unwrap_or_default(), &args["params"].to_string()),
             // data source: reading works; with `write: true` it tries to write and is refused
             "noteData" => {
                 if args["write"].as_bool() == Some(true) {

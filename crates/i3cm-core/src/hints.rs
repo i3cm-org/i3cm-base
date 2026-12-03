@@ -144,6 +144,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("module.stale", "nothing to do while the rollout runs; once the containers run the same module state the tenant is synced to it"),
     ("tools.too_large", "narrow the call: -maxdepth N, a deeper working directory or path, or a more specific aspect"),
     ("module.not_data_source", "mark the operation `dataSource: true` in its module, or call it with call()"),
+    ("module.hook_only", "the operation runs only as a hook of its module; call the operation the module offers for this instead"),
     ("instance.no_generation", "start the instance again; if it keeps failing, check the server_generation sequence of the database"),
     ("worker.out_of_memory", "give the worker smaller inputs; work that needs more memory belongs in a drone"),
     ("module.requires_inactive", "activate the modules this one requires first"),

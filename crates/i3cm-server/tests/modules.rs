@@ -2742,6 +2742,48 @@ fn module_code_moves_rooms_as_its_carrier() {
     });
 }
 
+/// An operation for hooks only runs as a hook, never by request or by a call of other module code,
+/// whatever parameters (`phase`, `on`) the caller passes.
+#[test]
+fn hook_only_operations_run_only_as_hooks() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.op("onUpdate", json!({"phase": "after", "on": "update", "type": "example:Note", "id": uuid::Uuid::new_v4()})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.hook_only")), "{v}");
+        let (code, v) = e.op("callAny", json!({"op": "example:onUpdate", "params": {"phase": "after"}})).await;
+        assert_ne!(code, 200, "{v}");
+        assert!(v.to_string().contains("module.hook_only"), "{v}");
+        // as a hook it runs: an update whose title asks the hook to fail is refused by it
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "fine"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "please fail"}}}]})).await;
+        assert!(v.to_string().contains("example.after_failed"), "the hook ran: {code} {v}");
+    });
+}
+
+/// A conditional right a module's carrier uses inside someone else's order holds for the carrier:
+/// a person without any right on labels has the module create one as its carrier (the carrier
+/// may create labels with code 'ok'); the condition is checked on the end state, for the carrier.
+#[test]
+fn a_carriers_conditional_right_is_checked_for_the_carrier() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, tok) = person(&e, "nolabels", &[]).await;
+        let label = |code: &str| json!({"order": {"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": code}}}]}});
+        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/orderAsSystem", Some(label("ok"))).await;
+        assert_eq!(code, 200, "the carrier's conditional create holds: {v}");
+        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/orderAsSystem", Some(label("no"))).await;
+        assert_ne!(code, 200, "{v}");
+        assert!(v.to_string().contains("rights.denied"), "the condition fails for the carrier too: {v}");
+        // the person itself still may not
+        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/orders", Some(json!({"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": "ok"}}}]}))).await;
+        assert_ne!(code, 200, "{v}");
+    });
+}
+
 /// The queue of the control panel counts what the drone may read: an object hidden from it by a
 /// block with a condition does not count.
 #[test]
@@ -2942,6 +2984,14 @@ fn commit_hooks_list_their_triggers_and_leave_hooks_get_the_old_references() {
         let mut ons: Vec<String> = v["params"]["on"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
         ons.sort();
         assert_eq!(ons, vec!["create".to_string(), "update".to_string()], "{v}");
+        // every event counts, also the same event twice: the triggers are the order's sequence
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "whytriggered"}}},
+            {"op": "update", "id": "n", "types": {"example:Note": {"author": "x"}}},
+            {"op": "update", "id": "n", "types": {"example:Note": {"author": "y"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.triggers")), "{v}");
+        let ons: Vec<&str> = v["params"]["on"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+        assert_eq!(ons, vec!["create", "update", "update"], "{v}");
         // a leave caused by a delete carries the references the object had
         let (code, v) = e.post("/v1/orders", json!({"ops": [
             {"op": "create", "ref": "p", "types": {"example:Note": {"title": "the parent"}}},

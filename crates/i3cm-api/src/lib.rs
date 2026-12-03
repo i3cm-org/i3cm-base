@@ -682,7 +682,8 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
             json!({
                 "name": x.name, "requires": x.requires, "mandatory": x.mandatory || x.name == "base", "developmentOnly": x.development_only,
                 "active": !r.ctx.inactive.contains(&x.name),
-                "operations": x.operations.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
+                // operations a caller may start (those for hooks only are not)
+                "operations": x.operations.iter().filter(|o| !o.hook_only).map(|o| o.name.clone()).collect::<Vec<_>>(),
                 "code": m.rt.is_some() && !x.operations.is_empty() && !changed.contains(&x.name),
                 "loadError": load_error,
                 "stale": stale,
