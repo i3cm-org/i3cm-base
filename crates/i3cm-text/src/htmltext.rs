@@ -35,8 +35,10 @@ pub(crate) const MAX_STEPS: usize = 40_000_000;
 /// to the width, so it must not be near `usize::MAX`.
 const WIDTH: usize = 1 << 16;
 /// The parser gets the input in pieces of this many bytes; after each the
-/// depth is checked.
-const PIECE: usize = 16 << 10;
+/// depth and the steps are checked. Small, because one piece can make the
+/// parser re-create many formatting elements (512 bytes: at most about
+/// 250 000 nodes beyond the budget).
+const PIECE: usize = 512;
 
 /// Elements whose content is not text a reader sees, or is active.
 const SKIP: [&str; 13] = ["script", "style", "head", "noscript", "template", "iframe", "object", "embed", "svg", "math", "form", "img", "picture"];
@@ -161,6 +163,8 @@ impl TreeSink for DepthGuard {
     }
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> Handle {
         self.steps.set(self.steps.get() + 1);
+        #[cfg(test)]
+        tests::CREATED.with(|c| c.set(c.get() + 1));
         self.dom.create_element(name, attrs, flags)
     }
     fn create_comment(&self, text: StrTendril) -> Handle {
@@ -271,6 +275,11 @@ pub(crate) fn text(html: &str) -> Result<String, Refused> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Elements created by the parser in this test thread.
+        pub(super) static CREATED: Cell<usize> = const { Cell::new(0) };
+    }
+
     #[test]
     fn links_images_and_active_content_leave_no_trace() {
         let t = text("<p>Ein <a href=\"https://x.y/z\">Link</a> und <img src=a.png alt=\"Bild\"> Ende</p><noscript>ns</noscript><form>f<input value=v></form><svg><text>s</text></svg><script>x()</script>").unwrap();
@@ -335,23 +344,31 @@ mod tests {
     fn reconstructed_formatting_runs_out_of_steps() {
         // Formatting elements closed by a block end tag stay active and are
         // re-created, nested, before every later text.
-        let open: String = (0..1_990).map(|k| format!("<div><i id={k}>x</div>")).collect();
-        let h = open + &"<div>x</div>".repeat(195_000);
-        let t = std::time::Instant::now();
-        assert!(matches!(parse(&h), Err(Refused::TooMuchWork | Refused::TooDeep)));
-        eprintln!("reconstruction: {:?}", t.elapsed());
-        assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+        for tail in ["<div>x</div>", "<p>x"] {
+            let open: String = (0..1_990).map(|k| format!("<div><i id={k}>x</div>")).collect();
+            let h = open + &tail.repeat(95_000);
+            CREATED.with(|c| c.set(0));
+            let t = std::time::Instant::now();
+            assert!(matches!(parse(&h), Err(Refused::TooMuchWork | Refused::TooDeep)));
+            let created = CREATED.with(|c| c.get());
+            eprintln!("reconstruction {tail}: {:?}, {created} elements", t.elapsed());
+            // The budget, plus at most one piece's overshoot.
+            assert!(created < MAX_STEPS / 2 + 400_000, "{created}");
+            assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+        }
     }
 
     #[test]
     fn worst_case_stays_within_seconds() {
         // Just under the depth limit, then end tags that close nothing and
         // insert nothing (a stray `</p>` inserts a `<p>`), up to the tag cap.
-        let h = "<span>".repeat(MAX_DEPTH - 10) + &"</y>".repeat(MAX_TAGS - MAX_DEPTH);
-        let t = std::time::Instant::now();
-        assert!(parse(&h).is_ok());
-        eprintln!("worst case: {:?}", t.elapsed());
-        assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+        for end in ["</y>", "</td>", "</tr>"] {
+            let h = "<span>".repeat(MAX_DEPTH - 10) + &end.repeat(MAX_TAGS - MAX_DEPTH);
+            let t = std::time::Instant::now();
+            assert!(parse(&h).is_ok());
+            eprintln!("worst case {end}: {:?}", t.elapsed());
+            assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+        }
     }
 
     #[test]
