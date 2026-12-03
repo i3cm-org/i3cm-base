@@ -6,7 +6,7 @@ const HTMD_MAX_DEPTH: usize = 128;
 
 /// HTML → Markdown without active or invisible content. HTML nested deeper
 /// than [`HTMD_MAX_DEPTH`] gives its plain text instead; HTML with more than
-/// 60 000 tags or deeper than 2 000 levels is refused (`InvalidData`).
+/// 400 000 tags or deeper than 2 000 levels is refused (`InvalidData`).
 pub fn html_to_md(html: &str) -> std::io::Result<String> {
     let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
     let (dom, depth) = crate::htmltext::parse(html).map_err(|r| refused(&format!("HTML not read: {r:?}")))?;
@@ -90,7 +90,17 @@ mod tests {
         let md = std::thread::Builder::new().stack_size(512 << 10).spawn(move || html_to_md(&deep).unwrap()).unwrap().join().unwrap();
         assert!(md.contains("tief") && !md.contains("x()"), "{md}");
         assert!(html_to_md(&"<div/>".repeat(3_000)).is_err());
-        assert!(html_to_md(&"<p>x".repeat(70_000)).is_err());
+        assert!(html_to_md(&"<p>x".repeat(400_001)).is_err());
+    }
+
+    #[test]
+    fn a_large_sheet_becomes_a_table() {
+        let row = "<tr><td>a</td><td>1</td><td>2</td><td>3</td><td>4</td></tr>";
+        let h = format!("<table>{}</table>", row.repeat(20_000));
+        let t = std::time::Instant::now();
+        let md = html_to_md(&h).unwrap();
+        eprintln!("sheet to md: {:?}", t.elapsed());
+        assert!(md.lines().filter(|l| l.starts_with("| a")).count() >= 19_999 && t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
     }
 
     #[test]

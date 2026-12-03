@@ -18,7 +18,7 @@
 //!   active or invisible content.
 //!
 //! Untrusted input: Markdown is read in linear time. Raw HTML is read only
-//! up to 60 000 tags per document and 2 000 levels of nesting
+//! up to 400 000 tags per document and 2 000 levels of nesting
 //! (measured on the parsed tree); beyond that it is cut.
 
 use std::ops::Range;
@@ -384,11 +384,11 @@ mod tests {
         let deep = format!("Vorher\n\n{}tief\n\nNachher\n", "<div></x>".repeat(5_000));
         assert_eq!(to_mdplain(&deep), "Vorher\n\nNachher\n");
         // Many blocks share one budget of start tags.
-        let many = "<div><b>a</b></div>\n\n".repeat(30_000);
+        let many = "<div><b>a</b></div>\n\n".repeat(110_000);
         let t = std::time::Instant::now();
         let p = to_mdplain(&many);
         assert!(t.elapsed().as_secs() < 30);
-        assert_eq!(p.matches('a').count(), 15_000, "{}", p.len());
+        assert_eq!(p.matches('a').count(), 100_000, "{}", p.len());
     }
 
     #[test]
