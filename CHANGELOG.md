@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.11.3 (unreleased)
+## 0.11.3 (2026-12-03)
 
 ### Online office (operators)
 
@@ -12,8 +12,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   still generated its fonts and then restarted its document service, about 2 minutes after the
   start; an editor opened in that window lost what was typed. The overlay now has a health check
   of its own that turns healthy only when the start script is done, and `offers enable onlyoffice`
-  prints the start line with `up -d --wait`, which returns only then. The start may take several
-  minutes (not measured yet). This replaces the advice to wait about 2 minutes.
+  prints the start line with `up -d --wait`, which returns only then. On a test host ONLYOFFICE
+  10.0.0.1 turned healthy after about 3 minutes. This replaces the advice to wait about 2 minutes.
 - **`i3cm-server offers check [collabora|onlyoffice|external] [--dir .] [--strict]`** checks the
   files on the host, without database and network: the offer `offers/office.env` was written for
   (the default offer), the generated files against what this version writes, mode and settings of
@@ -179,6 +179,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   again.
 - **Locks taken before the upgrade still count their parts** against the limit of locked
   objects until they end. Nothing needs to be done.
+- **i3cm-text is new in this release** (its second revision, with the limits for HTML). It
+  carries the kernel's version (0.11.3) and parses HTML with html5ever 0.35 as a direct
+  dependency; repos that use the crate pin it by the tag `v0.11.3`. HTML beyond its limits
+  (nesting depth, 400 000 tags, created elements) is cut, not read.
+- **After switching offers without restarting the server**, `offers check --live` reads the new
+  office's discovery itself and can report `ok` while the running server still holds the old one
+  (it takes the new one within 5 minutes). Restart the server with `--force-recreate server` as
+  `offers enable` prints it, then check.
+- No statement on rolling deploys is made for this release: it was not tested beside 0.11.2
+  containers. Replace all containers of an instance together.
 
 ## 0.11.2 (2026-12-03)
 

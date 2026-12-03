@@ -811,8 +811,8 @@ Limits:
   check of its own: the office is `healthy` only when the start script is done (no font
   generation runs, the script reached its last step, the service answers). Start with
   `dc up -d --wait` (after an update: `dc up -d --wait office`), as `offers enable onlyoffice`
-  prints it: the command returns only then. The start may take several minutes; how long was not
-  measured yet. Let users open documents only after it returned, or when `dc ps` shows `office`
+  prints it: the command returns only then. The start takes a few minutes; on a test host
+  ONLYOFFICE 10.0.0.1 turned healthy after about 3 minutes (Collabora: about 30 seconds). Let users open documents only after it returned, or when `dc ps` shows `office`
   as `healthy`.
 * **Port binding.** As for Collabora: an `http://` office URL with a port binds that port on all
   addresses of the host; set `I3CM_OFFICE_BIND=127.0.0.1:<port>` in `offers/office.local.env`.
