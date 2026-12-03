@@ -129,9 +129,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   cannot read is `null`, and `reference` is `null` when `from` is) and `ended: true` for a link ended in the order. `linked` and `unlinked`
   stay as they were.
   Details: [docs/developer/api.md](docs/developer/api.md#functions-of-a-node).
+- **Parts no longer count against the limit of locked objects.** The limit of 1000 locked
+  objects per account (`lock.too_many`) counts the objects a lock names or a filter lock picks,
+  not the parts (`@partOf`) locked with them. A document with many pages counts once, so filter
+  locks over documents with many parts (archives, scanned files) no longer fail early with
+  `lock.too_many`. The parts are still locked and guarded. The office's locks count the same way
+  ([docs/developer/api.md](docs/developer/api.md#locks)). Objects with their parts have a cap of
+  their own (100 000 per account). Releasing an object out of a lock releases its parts with it,
+  unless another object of the lock has them too; an order that releases what it wrote drops
+  parts left without any object of their lock.
 
 ### Operators
-
 - **`GET /v1/operator/packages`** (operator token) lists the installed module packages: name,
   version, SHA-256 and time of installation, every package installed (`history`, the current one included, newest
   first) and whether this server's catalog holds the module (`inCatalog`)
@@ -169,6 +177,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Module authors: carriers no longer need unconditional rights** for what they create or place
   inside orders of others. Profiles that were widened for that reason can carry their conditions
   again.
+- **Locks taken before the upgrade still count their parts** against the limit of locked
+  objects until they end. Nothing needs to be done.
 
 ## 0.11.2 (2026-12-03)
 

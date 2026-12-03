@@ -21,6 +21,8 @@ pub const LOCK_TTL_MAX: u64 = 3600;
 /// Objects one request may lock (parts not counted) and locked objects one account may hold.
 pub const MAX_LOCK_OBJECTS: usize = 100;
 pub const MAX_LOCKS_PER_ACCOUNT: i64 = 1000;
+/// Locked objects per account with their parts (`@partOf`), which the limit above leaves out.
+pub const MAX_LOCKED_ROWS_PER_ACCOUNT: i64 = 100_000;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LockRequest {
@@ -303,19 +305,28 @@ impl Store {
                 .with("mode", m)
                 .hint("wait until the lock expires"));
         }
+        // the limit counts the objects asked for (and found by a filter), not the parts that come
+        // with them: a document with many pages counts once
         let held: i64 = tx
-            .query_one("SELECT count(*) FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now()", &[&ctx.tenant, &ctx.me()])
+            .query_one("SELECT count(*) FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now() AND NOT part", &[&ctx.tenant, &ctx.me()])
             .await
             .map_err(db)?
             .get(0);
-        if held + all.len() as i64 > MAX_LOCKS_PER_ACCOUNT {
+        // an object asked for that is also a part of another one counts once, as asked for
+        let wholes: std::collections::BTreeSet<Uuid> = chosen.iter().copied().collect();
+        // all rows, parts included, have a cap of their own, so huge parts cannot pile up
+        let rows: i64 = tx.query_one("SELECT count(*) FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now()", &[&ctx.tenant, &ctx.me()]).await.map_err(db)?.get(0);
+        if rows + all.len() as i64 > MAX_LOCKED_ROWS_PER_ACCOUNT {
+            return Err(BaseError::conflict("lock.too_many", "this account holds too many locked objects and parts").with("max", MAX_LOCKS_PER_ACCOUNT.to_string()).with("maxWithParts", MAX_LOCKED_ROWS_PER_ACCOUNT.to_string()).hint("release locks you no longer need"));
+        }
+        if held + wholes.len() as i64 > MAX_LOCKS_PER_ACCOUNT {
             return Err(BaseError::conflict("lock.too_many", "this account holds too many locked objects").with("max", MAX_LOCKS_PER_ACCOUNT.to_string()).hint("release locks you no longer need"));
         }
         let id = format!("lk_{}", Uuid::new_v4().simple());
         for o in &all {
             tx.execute(
-                "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at) VALUES ($1,$2,$3,$4,$5, now() + make_interval(secs => $6))",
-                &[&ctx.tenant, &id, o, &mode, &ctx.me(), &(ttl as f64)],
+                "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part) VALUES ($1,$2,$3,$4,$5, now() + make_interval(secs => $6), $7)",
+                &[&ctx.tenant, &id, o, &mode, &ctx.me(), &(ttl as f64), &!wholes.contains(o)],
             )
             .await
             .map_err(db)?;
@@ -434,7 +445,24 @@ impl Store {
                     return Err(BaseError::invalid("lock.not_in_lock", "the object is not part of this lock").with("id", x.to_string()).with("lock", lock));
                 }
                 tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id = ANY($3)", &[&ctx.tenant, &lock, &ids]).await.map_err(db)?;
-                Ok(held.len() as i64 - ids.iter().collect::<std::collections::BTreeSet<_>>().len() as i64)
+                // the parts that came with a released object go with it, unless another object
+                // still held in this lock has them as parts too (parts do not count against the
+                // limit, so none may stay behind)
+                let wholes: Vec<Uuid> = tx
+                    .query("SELECT object_id FROM lease WHERE tenant_id=$1 AND id=$2 AND NOT part", &[&ctx.tenant, &lock])
+                    .await
+                    .map_err(db)?
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect();
+                let mut keep: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+                for w in &wholes {
+                    keep.extend(self.lock_closure(tx, ctx.tenant, *w).await?);
+                }
+                let keep: Vec<Uuid> = keep.into_iter().collect();
+                tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2 AND part AND NOT (object_id = ANY($3))", &[&ctx.tenant, &lock, &keep]).await.map_err(db)?;
+                let left: i64 = tx.query_one("SELECT count(*) FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lock]).await.map_err(db)?.get(0);
+                Ok(left)
             }
         }
     }

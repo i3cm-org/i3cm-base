@@ -1231,7 +1231,7 @@ impl Store {
                 &format!(
                     "SELECT a.\"login\", coalesce(a.\"deactivated\", false), \
                      (SELECT max(last_used) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id), \
-                     (SELECT count(*) FROM lease l WHERE l.tenant_id=a.tenant_id AND l.holder=a.object_id AND l.expires_at > now()), \
+                     (SELECT count(*) FROM lease l WHERE l.tenant_id=a.tenant_id AND l.holder=a.object_id AND l.expires_at > now() AND NOT l.part), \
                      (SELECT count(*) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now()) \
                      AND coalesce(t.last_used, t.created_at) >= now() - interval '90 days') \
                      FROM {acc} a WHERE a.tenant_id=$1 AND a.object_id=$2 AND a.valid_to IS NULL"

@@ -52,7 +52,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | table elements of a worker instance, all its tables together (`MAX_TABLE_ELEMENTS`) | 1,048,576 | protects the kernel | `worker.trap` |
 | linear memories, tables and core instances of a worker instance (`MAX_MEMORIES`, `MAX_TABLES`, `MAX_CORE_INSTANCES`) | 8, 64, 16 | protects the kernel | `worker.trap` |
 | time of a worker preview (`PREVIEW_TIMEOUT`) | 10 s (as module code) | long runs belong in a drone | `worker.timeout` |
-| locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 | protects from forgotten locks | `lock.too_many` |
+| locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 (parts not counted) | protects from forgotten locks | `lock.too_many` |
+| locked objects per account with their parts (`MAX_LOCKED_ROWS_PER_ACCOUNT`) | 100 000 | bounds parts, which the limit above leaves out | `lock.too_many` |
 | WOPI session pass (`PASS_TTL_SECS`) | 10 hours | WOPI practice | 401 `wopi.session_expired` |
 | file an online office saves, and its autosave buffer (`MAX_FILE_BYTES`) | 256 MiB; one buffer per object, kept while its lock runs and 7 days after its last write | storage | 413 `wopi.file_too_large` |
 | WOPI lock id (`MAX_LOCK_ID`) | 1024 visible ASCII characters | WOPI `SupportsExtendedLockLength` | `wopi.bad_lock` |
@@ -151,6 +152,10 @@ names the lock (`lock`), the objects and when it expires:
 filter that finds nothing to lock creates no lock and answers `{"lock": null, "objects": [],
 "expires": null}`. `GET /v1/locks` lists the caller's locks that have not expired
 (`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts).
+An account holds at most 1000 locked objects (409 `lock.too_many`). The limit counts the objects
+a lock names or a filter picks, not the parts (`@partOf`) locked with them: a document with many
+pages counts once. The parts are locked and guarded all the same. The locks of an online office
+count the same way.
 `GET /v1/objects/{id}/locks` shows a reader of the object how it is locked, without lock ids:
 `{"locks": [{"mode", "scope", "holder", "mine", "expires"}]}` (`scope: "content"`: an online office
 edits the file; attributes stay writable). Orders present the locks they hold with

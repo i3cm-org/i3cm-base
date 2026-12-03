@@ -453,6 +453,14 @@ impl Session {
             )
             .await
             .map_err(db)?;
+            // parts left without any object of their lock go too (they do not count against the
+            // limit; rows with parts have a cap of their own)
+            c.execute(
+                "DELETE FROM lease l WHERE l.tenant_id=$1 AND l.id = ANY($2) AND l.part AND NOT EXISTS (SELECT 1 FROM lease w WHERE w.tenant_id=l.tenant_id AND w.id=l.id AND NOT w.part)",
+                &[&ctx.tenant, &ctx.order.locks],
+            )
+            .await
+            .map_err(db)?;
         }
         for a in freed {
             c.execute("DELETE FROM lease WHERE tenant_id=$1 AND holder=$2", &[&ctx.tenant, a]).await.map_err(db)?;

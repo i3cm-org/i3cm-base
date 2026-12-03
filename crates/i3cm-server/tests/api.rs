@@ -3483,6 +3483,57 @@ async fn api_locks_and_office_locks_do_not_deadlock() {
     assert!(codes.contains(&200), "work got done: {codes:?}");
 }
 
+/// The limit of locked objects per account counts the objects asked for, not their parts: an
+/// account near the limit still locks a document with several pages.
+#[tokio::test]
+async fn parts_do_not_count_against_the_lock_limit() {
+    let env = env().await;
+    let base = env.admin.base_url().to_string();
+    let tok = env.init.token.clone();
+    let http = reqwest::Client::new();
+    let mut o = Order::new();
+    o.create("d", None, json!({"t:Scan": {"label": "many pages"}}));
+    for n in 0..3 {
+        let p = format!("p{n}");
+        o.create(&p, None, json!({"t:Page": {"n": n}}));
+        o.link("t:Page.scan", p.as_str(), "d");
+    }
+    let doc = env.admin.order(&o).await.unwrap().created["d"];
+    // the account already holds 998 locked objects (one each)
+    let me: Value = http.get(format!("{base}/v1/me")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    let account = Uuid::parse_str(me["account"].as_str().or(me["id"].as_str()).unwrap()).unwrap();
+    let c = env.store.client().await.unwrap();
+    c.execute(
+        "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at) SELECT $1, 'lk_many', gen_random_uuid(), 'write', $2, now() + interval '10 minutes' FROM generate_series(1, 998)",
+        &[&env.init.tenant, &account],
+    )
+    .await
+    .unwrap();
+    let lock = |ids: Vec<String>| http.post(format!("{base}/v1/locks")).bearer_auth(&tok).json(&json!({"objects": ids, "ttl": 30})).send();
+    let r = lock(vec![doc.to_string()]).await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "the document counts once, its pages not: {}", r.text().await.unwrap());
+    // the parts are locked all the same, and only the document counts
+    let counted: i64 = c.query_one("SELECT count(*) FROM lease WHERE holder=$1 AND NOT part AND id <> 'lk_many'", &[&account]).await.unwrap().get(0);
+    let parts: i64 = c.query_one("SELECT count(*) FROM lease WHERE holder=$1 AND part", &[&account]).await.unwrap().get(0);
+    assert_eq!((counted, parts), (1, 3));
+    // the next object goes over the limit
+    let mut o = Order::new();
+    o.create("x", None, json!({"t:Scan": {"label": "one more"}}));
+    o.create("y", None, json!({"t:Scan": {"label": "and another"}}));
+    let cr = env.admin.order(&o).await.unwrap().created;
+    let r = lock(vec![cr["x"].to_string()]).await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let r = lock(vec![cr["y"].to_string()]).await.unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "lock.too_many");
+    // releasing the document out of its lock takes its pages along
+    let lid: String = c.query_one("SELECT id FROM lease WHERE holder=$1 AND object_id=$2", &[&account, &doc]).await.unwrap().get(0);
+    let r = http.post(format!("{base}/v1/locks/{lid}/release")).bearer_auth(&tok).json(&json!({"ids": [doc]})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    let parts: i64 = c.query_one("SELECT count(*) FROM lease WHERE holder=$1 AND part", &[&account]).await.unwrap().get(0);
+    assert_eq!(parts, 0, "the pages went with their document");
+}
+
 /// Acceptance 43 (without hooks; see the module tests): one version per save, none for an
 /// autosave or unchanged bytes; the buffer after the lock ended.
 #[tokio::test]

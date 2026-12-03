@@ -275,8 +275,8 @@ impl Store {
                 for o in &all {
                     let lock_id: Option<&str> = (*o == id).then_some(lock);
                     tx.execute(
-                        "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, scope, wopi_lock_id) VALUES ($1,$2,$3,'write',$4, now() + make_interval(secs => $5),'content',$6)",
-                        &[&ctx.tenant, &lid, o, &ctx.me(), &LOCK_TTL_SECS, &lock_id],
+                        "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, scope, wopi_lock_id, part) VALUES ($1,$2,$3,'write',$4, now() + make_interval(secs => $5),'content',$6,$7)",
+                        &[&ctx.tenant, &lid, o, &ctx.me(), &LOCK_TTL_SECS, &lock_id, &(*o != id)],
                     )
                     .await
                     .map_err(db)?;
