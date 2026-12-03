@@ -4,6 +4,41 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.11.2 (unreleased)
+
+### Security and correctness
+
+- Moving a room (relinking `base:Room.parent`) needs `remove` on rooms in the old parent and
+  `place` on rooms in the new one; write on the room no longer moves it. A room created in the
+  same order needs `create` on rooms in the new parent.
+- Linking or unlinking a room over a rights-relevant reference (one a rights path runs over, such
+  as a project's room) needs `remove` on rooms in that room and write on the other end; a room
+  created in the same order needs `create` on rooms. Before, write on one end and read on the
+  other was enough, so whoever could write a project and read a foreign room could tie the room to
+  the project and reach what lies in it.
+- A parent that would close a cycle in the room tree is refused (`room.cycle`); before, a room
+  could be hung under its own child or grandchild.
+- Refusals are `rights.denied` with `art` (`remove`, `place` or `create`), the `room` where it was
+  named in the order, and a hint naming the missing right.
+- Transitional: a module's carrier holds `place` and `remove` on rooms wherever one of its
+  profiles gives it unconditional write on rooms (on `base:Room` or `*`), in the same room, until
+  modules name these rights. Persons holding the same profile do not.
+
+### Upgrade notes
+
+- **New rights for module carriers.** A carrier whose profile writes rooms (`base:Room` or `*`,
+  without a condition) gets `place` and `remove` on rooms in the same room, so the module keeps
+  moving and linking its rooms. Nothing is written to the database; the profiles stay as they are.
+  The administrator profile `base:admin` holds both rights everywhere already.
+- **Rights that people lose.** A person (or a group, an agent or a drone) whose profile writes
+  rooms but holds no `place` and `remove` on rooms can no longer move rooms or tie rooms to
+  objects over rights paths. Let the module do it through its operations, or, by exception, give
+  that profile `remove` and `place` on `base:Room` in the rooms concerned.
+- Modules that closed this gap themselves (refusing foreign rooms in their own checks) keep
+  working; their checks can go once they have been checked against this release.
+- Rooms an earlier version let into a cycle are not repaired; their path does not reach the root.
+  The administrator unlinks `parent` of one of them and links it to a room outside the cycle.
+
 ## 0.11.1 (2026-12-02)
 
 ### Security and correctness

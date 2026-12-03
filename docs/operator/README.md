@@ -206,6 +206,12 @@ Checks that became stricter (a module that passed before may be refused on insta
 - **0.11.1:** rolling deploys: `upgrade` hooks run only for a higher module version. A container
   that still runs an older version finds the newer version recorded, runs no hook, keeps the
   record and logs a warning; the module stays usable.
+- **0.11.2:** moving a room needs `remove` on rooms in the old parent and `place` in the new one,
+  and tying a room to an object over a reference that rights paths run over needs `remove` on
+  rooms in that room; write on rooms is no longer enough. Module carriers that write rooms get
+  `place` and `remove` on rooms in the same room (not stored, not shown in the profiles), and
+  `base:admin` has them everywhere. People whose profiles only wrote rooms lose these moves
+  ([CHANGELOG.md](../../CHANGELOG.md)).
 
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in

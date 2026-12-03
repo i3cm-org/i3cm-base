@@ -38,6 +38,14 @@ impl RoomTree {
     }
 }
 
+/// For a module's carrier: an unconditional plus or minus right that writes rooms
+/// (`base:Room`, also through `*`) brings `place` and `remove` on rooms in the same room with the
+/// same sign. Blocks name exactly what they stop and bring nothing.
+fn carrier_room_moves(r: &EffRight) -> Option<EffRight> {
+    (r.cond.is_none() && r.sign != Sign::Block && r.covers(Art::Write, "base:Room") && !(r.covers(Art::Place, "base:Room") && r.covers(Art::Remove, "base:Room")))
+        .then(|| EffRight { sign: r.sign, arts: vec![Art::Place, Art::Remove], types: vec!["base:Room".into()], room: r.room, profile: r.profile.clone(), cond: None })
+}
+
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub tenant: Uuid,
@@ -209,7 +217,14 @@ impl Store {
                     subject.guardian = true;
                 }
                 if let Some(rs) = profile_rights.get(&x) {
-                    subject.rights.entry(carrier).or_default().extend(rs.iter().cloned());
+                    let mine = subject.rights.entry(carrier).or_default();
+                    mine.extend(rs.iter().cloned());
+                    // moving and linking rooms needs `place` and `remove` on rooms since 0.11.2;
+                    // a module's carrier keeps doing it where it may write rooms (transitional,
+                    // until modules name these rights themselves)
+                    if module_carriers.contains(&carrier) {
+                        mine.extend(rs.iter().filter_map(carrier_room_moves));
+                    }
                 }
             }
         }
@@ -264,5 +279,27 @@ impl Store {
             tree.parent.insert(r.get(0), Some(r.get(1)));
         }
         Ok(tree)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn right(sign: Sign, arts: &[Art], types: &[&str], cond: Option<&str>) -> EffRight {
+        EffRight { sign, arts: arts.to_vec(), types: types.iter().map(|t| t.to_string()).collect(), room: Uuid::nil(), profile: "m:carrier".into(), cond: cond.map(String::from) }
+    }
+
+    #[test]
+    fn carriers_that_write_rooms_may_move_them() {
+        let d = carrier_room_moves(&right(Sign::Plus, &[Art::Write], &["base:Room"], None)).expect("write on rooms");
+        assert_eq!((d.sign, d.arts.clone(), d.types.clone()), (Sign::Plus, vec![Art::Place, Art::Remove], vec!["base:Room".to_string()]));
+        assert!(carrier_room_moves(&right(Sign::Plus, &[Art::Write], &["*"], None)).is_some(), "`*` covers rooms");
+        assert_eq!(carrier_room_moves(&right(Sign::Minus, &[Art::Write], &["base:Room"], None)).map(|d| d.sign), Some(Sign::Minus), "a minus stays a minus");
+        assert!(carrier_room_moves(&right(Sign::Plus, &[Art::Create, Art::Read], &["base:Room"], None)).is_none(), "create alone moves nothing");
+        assert!(carrier_room_moves(&right(Sign::Plus, &[Art::Write], &["x:Doc"], None)).is_none());
+        assert!(carrier_room_moves(&right(Sign::Plus, &[Art::Write], &["base:Room"], Some("a = %me"))).is_none(), "conditions give no remove");
+        assert!(carrier_room_moves(&right(Sign::Block, &[Art::Write], &["base:Room"], None)).is_none());
+        assert!(carrier_room_moves(&right(Sign::Plus, &[Art::Write, Art::Place, Art::Remove], &["*"], None)).is_none(), "already there");
     }
 }

@@ -568,10 +568,14 @@ and queries. It translates into SQL; what does not translate is refused when the
   `base:Carrier` and the account types (`base:Account`, `base:PersonAccount`, `base:AgentAccount`,
   `base:DroneAccount`, `base:DroneConfig`): writing, creating or deleting those needs a right that
   names them (otherwise a room member could move a subroom, and the rights that hang on it, by
-  relinking `parent`). Known limit: this does not cover the reference the path runs over when its
-  holder is not a structural type. Whoever may write the object at the start of the path and read
-  the room may change that reference (where the reference allows it) and with it the room the
-  condition reaches. Other conditions need named types. The same limit holds for plus rights only: a block or minus right on
+  relinking `parent`). The reference from the room to the object the path goes on to
+  (`roomProject` above) needs `remove` on rooms in that room to link or unlink (see
+  [References, rights and deletion](#references-rights-and-deletion)). Known limit: references
+  further along the path that touch no room (`projectMembers` above) are linked like any other
+  reference, with write on one end and read on the other. Whoever may write the project may add
+  members to it, himself included, and with that reach what lies in its room. Give write on such
+  objects only to those who may decide this, or let the module change these references through an
+  operation that checks who asks. Other conditions need named types. The same limit holds for plus rights only: a block or minus right on
   `*` with a condition stops the structural types as well. It counts as one of the 3 steps; there is no search up the room tree
   (`_room.parent…` names the parent, so a member list two room levels up takes 4 steps and is
   refused: keep a reference from the inner room to its project instead). A room is never `%me`
@@ -621,7 +625,8 @@ References have no direction; the end that declares a reference in TypeScript on
 
 * **Linking or unlinking** a reference needs write on one of the two objects (create for an object of
   the same order; rights paths count) and read on the other, from either side. An end at the caller's
-  own account (or one of its groups) needs no read right.
+  own account (or one of its groups) needs no read right. References to rooms over rights paths and
+  the room tree need more (below).
 * **Unlinking without link ids:** `{"op": "unlink", "id": "<object>", "end": "duplicateOf"}` ends
   every link at that end of the object (seen from it), `"target": "<object>"` only the one to that
   object (`reference.not_found` if there is none). The form with `reference` and the link `id` stays.
@@ -629,12 +634,32 @@ References have no direction; the end that declares a reference in TypeScript on
   the type in the same room, checked on the end state of the order (`integrity.not_unique` with
   `existing`, the id of the other object, if the caller may read it).
 * A reference is **rights-relevant** when a condition of some profile runs over it. Linking or
-  unlinking it needs nothing more than any other reference: writing data never grants rights. The
-  profiles decide who may write which object (who may set `Team.leader` is whoever may write the
-  team), and the tenant administrator decides who gets a profile. A module should therefore not give
-  write on objects its own rights paths depend on to the people those paths favour.
-* Group memberships need `grant` on the membership; the room tree (`base:Room.parent`) needs write on
-  the child room.
+  unlinking it needs nothing more than any other reference, unless one of its ends is a room:
+  writing data never grants rights. The profiles decide who may write which object (who may set
+  `Team.leader` is whoever may write the team), and the tenant administrator decides who gets a
+  profile. A module should therefore not give write on objects its own rights paths depend on to
+  the people those paths favour.
+* **A rights-relevant reference with a room at one end** (`Project.room` with a condition
+  `_room.roomProject.projectMembers = %me`, or a reference to `*` whose end is a room) passes on
+  what lies in the room when it is linked and withdraws it when it is unlinked. Both need `remove`
+  on rooms (`base:Room`, or `*`) in that room, without a condition, and write on the other end
+  (create for an object of the same order). For a room created in the same order, `create` on
+  rooms where it is created serves instead of `remove`. Reading the room is not enough, and neither
+  is write on it. A refusal is `rights.denied` with `art` `remove` and the `room`.
+* **The room tree** (`base:Room.parent`): taking a room out of its parent (unlinking `parent`)
+  needs `remove` on rooms in that parent; hanging it under a parent (linking `parent`) needs
+  `place` on rooms in the new parent, and read on it. Moving a room is both, in one order: unlink
+  `parent`, link the new one. A room created in the same order needs `create` on rooms in the new
+  parent instead of `place`. Rights in a room cover what lies in it, not the room itself: write on
+  a room renames it but does not move it. The kernel refuses a parent that would close a cycle
+  (`room.cycle`). A refusal is `rights.denied` with `art` `remove` or `place` (`create` for a new
+  room) and, for `place`, the new parent as `room`.
+* `place` and `remove` on rooms are meant for the module's carrier: users ask the module to move
+  or link rooms through its operations, which check who may. Until modules name these rights in
+  their profiles, a module's carrier holds them wherever one of its profiles gives it write on
+  rooms (an unconditional right on `base:Room` or `*`), in the same room; a person holding the same
+  profile does not. The tenant administrator (`base:admin`) holds them everywhere.
+* Group memberships need `grant` on the membership.
 * **Deleting** an object ends all its references at both ends. It is refused only if an object at the
   other end would fall below the minimum of its end (`integrity.violated`, `cardinality.violated`).
   Parts (`@partOf`) are deleted with their whole; the right to delete the whole suffices.

@@ -216,6 +216,11 @@ export const filters: Record<string, FilterDef> = {
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
   `impersonate` is allowed only for operations listing the carrier.
+* Moving rooms (relinking `base:Room.parent`) and linking rooms over references that rights paths
+  run over need `remove` and `place` on rooms (see [api.md](api.md#references-rights-and-deletion)).
+  Give these rights to the carrier and let users move rooms through operations that check who asks;
+  user profiles keep `create`, `read` and `write`. Until a module names them, its carrier holds
+  `place` and `remove` on rooms wherever one of its profiles gives it unconditional write on rooms.
 * An operation marked `dataSource: true` only reads, whoever calls it (REST, `call` from other
   code, a schedule): every write it tries, and every write of an operation it calls, is refused with
   `module.read_only` (`params.reason`: `"data source"`; a `before` hook gets `"hook"`).

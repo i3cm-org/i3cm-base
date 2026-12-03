@@ -72,6 +72,11 @@ Deleting an object needs `delete` on `*` or on each type the object carries (imp
 
 Writing data never grants rights: setting a reference a path runs over (making someone a team
 leader, assigning a task) needs only write on one object and read on the other, like any reference.
+Rooms are the exception. Tying a room to an object over such a reference (a project's room), or
+untying it, needs `remove` on rooms in that room and write on the object; moving a room under
+another parent needs `remove` on rooms in the old parent and `place` on rooms in the new one. Write
+on a room does not move it. These rights belong to the modules' carriers and to `base:admin`; give
+them to a person only by exception, since that person can then pass on what lies in a room.
 Rights come from profiles alone. The module's profiles decide who may write which object (who may
 change a team's leader is whoever may write the team), the tenant administrator decides who gets a
 profile, and the data (who leads which team) decides where it applies. A module author should not

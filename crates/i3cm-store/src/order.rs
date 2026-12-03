@@ -225,6 +225,7 @@ pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i6
 }
 
 pub(crate) const GROUP_MEMBERSHIP: &str = "base:GroupMembership";
+const ROOM: &str = "base:Room";
 /// The type that marks a drone account.
 pub(crate) const DRONE_ACCOUNT: &str = "base:DroneAccount";
 
@@ -1178,7 +1179,7 @@ impl Exec<'_> {
                 if !self.m.set_is_a(tb.keys(), &def.target.type_name) {
                     return Err(BaseError::invalid("reference.wrong_type", "target lacks the required type").with("reference", reference.clone()).with("type", def.target.type_name.clone()));
                 }
-                self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb)).await?;
+                self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await?;
                 // parts live in the room of their whole: linking a part moves it (with its own
                 // parts), which needs the same rights as moving it; checked before anything is
                 // written, so a refused link leaves nothing behind even if module code goes on
@@ -1191,10 +1192,16 @@ impl Exec<'_> {
                     self.check_content_lease(&all).await?;
                 }
                 if def.name == "base:Room.parent" {
-                    let mut tree = self.ctx.rooms.clone();
-                    tree.parent.insert(a, Some(b));
-                    if tree.path(a).map(|p| p.len() > 255).unwrap_or(true) {
-                        return Err(BaseError::invalid("room.cycle", "rooms must form a tree"));
+                    // walk up from the new parent: reaching the child (or no end within the
+                    // depth the room tree allows) would close a cycle
+                    let mut cur = Some(b);
+                    let mut depth = 0;
+                    while let Some(x) = cur {
+                        depth += 1;
+                        if x == a || depth > 255 {
+                            return Err(BaseError::invalid("room.cycle", "rooms must form a tree").with("room", a.to_string()));
+                        }
+                        cur = self.ctx.rooms.parent.get(&x).copied().flatten();
                     }
                 }
                 let rid = Uuid::new_v4();
@@ -1356,7 +1363,7 @@ impl Exec<'_> {
                 let (_, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb_types = types_of(self.tx, tenant, b, None).await?;
-                self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types)).await?;
+                self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await?;
                 self.tx
                     .execute(&format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id, &self.txn])
                     .await
@@ -1466,24 +1473,42 @@ impl Exec<'_> {
     }
 
     /// Rights to link or unlink: references have no direction.
-    /// - any reference, rights-relevant or not: write (create for an object of this order) on one
-    ///   of the two objects and read on the other. Writing data never grants rights: profiles
-    ///   decide who may write which object, and the tenant administrator who gets a profile;
-    /// - technical group memberships need the right to grant rights on the membership, and the
-    ///   room tree (`base:Room.parent`) needs write on the child room, as before.
-    async fn check_link_rights(&self, def: &RefDef, a: End3<'_>, b: End3<'_>) -> Result<()> {
+    /// - any reference that touches no room over a rights path: write (create for an object of
+    ///   this order) on one of the two objects and read on the other. Writing data never grants
+    ///   rights: profiles decide who may write which object, and the tenant administrator who
+    ///   gets a profile;
+    /// - a rights-relevant reference with a room at one end (a rights path runs over it into the
+    ///   room): `remove` on rooms in that room, whose content the link passes on or withdraws
+    ///   (`create` on rooms for a room of this order), and write on the other end;
+    /// - the room tree (`base:Room.parent`): `remove` on rooms in the current parent to take a
+    ///   room out, `place` on rooms in the new parent to hang it in (`create` on rooms there for
+    ///   a room of this order), and read on the new parent;
+    /// - technical group memberships need the right to grant rights on the membership.
+    async fn check_link_rights(&self, def: &RefDef, a: End3<'_>, b: End3<'_>, unlink: bool) -> Result<()> {
         let (holder, target) = (&def.holder.type_name, &def.target.type_name);
-        if holder == GROUP_MEMBERSHIP || def.name == "base:Room.parent" {
-            let art = if holder == GROUP_MEMBERSHIP { Art::Grant } else { Art::Write };
-            let ok = match art {
-                Art::Grant => self.ctx.subject.may(art, holder, a.1),
-                _ => self.may_write_end(holder, a).await?,
-            };
-            if !ok {
-                return Err(denied(art, holder));
+        if holder == GROUP_MEMBERSHIP {
+            if !self.ctx.subject.may(Art::Grant, holder, a.1) {
+                return Err(denied(Art::Grant, holder));
             }
             if !self.may_read_end(target, b).await? {
                 return Err(denied(Art::Read, target));
+            }
+        } else if def.name == "base:Room.parent" {
+            self.check_room_parent(a.0, b, unlink).await?;
+        } else if self.m.is_rights_relevant(&def.name) && (a.2.contains_key(ROOM) || b.2.contains_key(ROOM)) {
+            for (end, need) in [(a, holder), (b, target)] {
+                if end.2.contains_key(ROOM) {
+                    if !self.may_hand_on_room(end).await? {
+                        let art = if self.new_objects.contains(&end.0) { Art::Create } else { Art::Remove };
+                        return Err(denied(art, ROOM).with("room", end.0.to_string()).hint(
+                            "linking or unlinking a room over a reference that rights paths run over passes on or withdraws what lies in it: \
+                             it needs `remove` on rooms (`base:Room`) in that room (`create` on rooms for a room of the same order) and write on the other end",
+                        ));
+                    }
+                } else if !self.may_write_end(need, end).await? {
+                    let art = if self.new_objects.contains(&end.0) { Art::Create } else { Art::Write };
+                    return Err(denied(art, need).hint("linking or unlinking a room over a reference that rights paths run over needs write on the end that is not the room"));
+                }
             }
         } else {
             let (wa, wb) = (self.may_write_end(holder, a).await?, self.may_write_end(target, b).await?);
@@ -1494,6 +1519,49 @@ impl Exec<'_> {
             if !ok {
                 return Err(denied(Art::Read, if wa { target } else { holder }));
             }
+        }
+        Ok(())
+    }
+
+    /// May the caller pass on or withdraw what lies in this room (an end of a rights-relevant
+    /// reference)? `remove` on rooms in the room itself, without a condition; for a room of this
+    /// order, create on rooms where it was created.
+    async fn may_hand_on_room(&self, end: End3<'_>) -> Result<bool> {
+        if self.new_objects.contains(&end.0) {
+            return self.may_write_end(ROOM, end).await;
+        }
+        let path = self.ctx.rooms.path(end.0)?;
+        Ok(self.ctx.subject.may(Art::Remove, ROOM, &path))
+    }
+
+    /// Rights to change the parent of room `child`: unlinking takes it out of its parent
+    /// (`remove` on rooms there), linking hangs it under a new one (`place` on rooms there, or
+    /// `create` for a room of this order, and read on the parent). Rights in a room cover its
+    /// content, not the room itself, so rights at the child decide nothing.
+    async fn check_room_parent(&self, child: Uuid, parent: End3<'_>, unlink: bool) -> Result<()> {
+        let path = self.ctx.rooms.path(parent.0)?;
+        let new = self.new_objects.contains(&child);
+        if unlink {
+            // a room of this order leaves the parent it was given in the same order
+            let ok = if new {
+                self.ctx.subject.may(Art::Create, ROOM, &path) || self.ctx.subject.may(Art::Remove, ROOM, &path)
+            } else {
+                self.ctx.subject.may(Art::Remove, ROOM, &path) && self.cond_blocked(Art::Remove, child, &path).await?.is_none()
+            };
+            if !ok {
+                return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
+            }
+            return Ok(());
+        }
+        let ok = self.ctx.subject.may(Art::Place, ROOM, &path) || (new && self.ctx.subject.may(Art::Create, ROOM, &path));
+        if !ok {
+            return Err(denied(if new { Art::Create } else { Art::Place }, ROOM).with("room", parent.0.to_string()).hint(
+                "hanging a room under a parent needs `place` on rooms (`base:Room`) in the new parent (`create` on rooms there for a room of the same order); \
+                 to move a room, unlink its parent and link the new one in one order",
+            ));
+        }
+        if !self.may_read_end(ROOM, parent).await? {
+            return Err(denied(Art::Read, ROOM));
         }
         Ok(())
     }

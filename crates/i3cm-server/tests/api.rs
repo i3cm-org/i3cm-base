@@ -188,6 +188,26 @@ fn test_model() -> Model {
         }))
         .unwrap(),
     );
+    // moving and linking rooms (`place` and `remove` on rooms), and a carrier that writes rooms
+    // below `tsub` (and so may move them there)
+    let t = c.modules.last_mut().unwrap();
+    t.profiles.extend(serde_json::from_value::<Vec<i3cm_core::catalog::ProfileDef>>(json!([
+                {"name": "t:project-editor", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["t:Project"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"}]},
+                {"name": "t:project-room-editor", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["t:Project", "base:Room"], "room": "root"}]},
+                {"name": "t:room-mover", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["t:Project"], "room": "root"},
+                    {"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"}]},
+                {"name": "t:room-handler", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Project"], "room": "root"},
+                    {"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"}]},
+                {"name": "t:room-placer-tsub", "rights": [{"sign": "+", "art": ["read", "remove"], "types": ["base:Room"], "room": "root"},
+                    {"sign": "+", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:room-remover-tsub", "rights": [{"sign": "+", "art": ["read", "place"], "types": ["base:Room"], "room": "root"},
+                    {"sign": "+", "art": ["remove"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:room-creator-tsub", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"},
+                    {"sign": "+", "art": ["create"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:room-keeper", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["base:Room"], "room": "tsub"}]}
+    ])).unwrap());
+    t.carriers.push(serde_json::from_value(json!({"name": "t:keeper", "profiles": ["t:room-keeper"]})).unwrap());
     // all modules active from the start, as before activation existed (0.6)
     for m in &mut c.modules {
         m.mandatory = true;
@@ -3995,6 +4015,226 @@ async fn room_any_right_leaves_structural_types_alone() {
     o.create("r2", Some(room), json!({"base:Room": {"name": format!("r2-{}", Uuid::new_v4().simple())}}));
     o.link("base:Room.parent", "r2", room);
     assert!(cm.order(&o).await.is_err(), "does not create a room");
+}
+
+/// Runs an order as `account` through the store, so the error keeps its hint.
+async fn order_as(env: &Env, account: Uuid, o: &Order) -> Result<i3cm_store::OrderResult, i3cm_core::BaseError> {
+    let mut ctx = env.store.ctx(env.init.tenant, account).await.unwrap();
+    let order: i3cm_store::Order = serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
+    env.store.execute(&mut ctx, &order).await
+}
+
+/// A refused right: `rights.denied` for `art` on rooms, with a hint naming that right.
+fn refused(r: Result<i3cm_store::OrderResult, i3cm_core::BaseError>, art: &str, what: &str) -> i3cm_core::BaseError {
+    let e = r.err().unwrap_or_else(|| panic!("{what}: refused"));
+    assert_eq!(e.error_id, "rights.denied", "{what}: {e:?}");
+    assert_eq!(e.params.get("art").and_then(Value::as_str), Some(art), "{what}: {e:?}");
+    assert!(e.hint.as_deref().is_some_and(|h| h.contains(&format!("`{art}`"))), "{what}: the hint names `{art}`: {e:?}");
+    e
+}
+
+/// Rooms below `parent` (and lying in it), created by the administrator.
+async fn rooms_under(env: &Env, parent: Uuid, names: &[&str]) -> Vec<Uuid> {
+    let mut o = Order::new();
+    for n in names {
+        o.create(n, Some(parent), json!({"base:Room": {"name": format!("{n}-{}", Uuid::new_v4().simple())}}));
+        o.link("base:Room.parent", *n, parent);
+    }
+    let r = env.admin.order(&o).await.unwrap();
+    names.iter().map(|n| r.created[*n]).collect()
+}
+
+/// A person holding `profile`.
+async fn holder(env: &Env, profile: &str) -> Uuid {
+    let (id, _) = env.person(&format!("holder{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign(profile, id).await.unwrap();
+    id
+}
+
+/// Moving a room: unlink its parent, link the new one, in one order.
+fn reparent(child: Uuid, parent: impl i3cm_client::IdRef) -> Order {
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": child.to_string(), "end": "parent"}));
+    o.link("base:Room.parent", child, parent);
+    o
+}
+
+/// Changing the parent of a room needs `remove` on rooms in the old parent and `place` in the new
+/// one; write on the room no longer does. A room of the same order needs `create` on rooms in the
+/// new parent. Cycles stay refused.
+#[tokio::test]
+async fn moving_a_room_needs_remove_in_the_old_parent_and_place_in_the_new() {
+    let env = env().await;
+    let (root, tsub) = (env.rooms["root"], env.rooms["tsub"]);
+    let v = rooms_under(&env, root, &["x", "y"]).await;
+    let (x, y) = (v[0], v[1]);
+    // write on rooms (enough before 0.11.2) moves nothing
+    let editor = holder(&env, "t:project-room-editor").await;
+    refused(order_as(&env, editor, &reparent(x, y)).await, "remove", "write on rooms only");
+    // remove at root, place only in tsub: into tsub yes, from there into y no
+    let placer = holder(&env, "t:room-placer-tsub").await;
+    order_as(&env, placer, &reparent(x, tsub)).await.expect("remove in root, place in tsub");
+    let e = refused(order_as(&env, placer, &reparent(x, y)).await, "place", "no place in y");
+    assert_eq!(e.params.get("room").and_then(Value::as_str), Some(y.to_string().as_str()), "names the new parent: {e:?}");
+    // place everywhere, remove only in tsub: out of tsub yes, out of root no
+    let remover = holder(&env, "t:room-remover-tsub").await;
+    refused(order_as(&env, remover, &reparent(y, tsub)).await, "remove", "no remove in root");
+    order_as(&env, remover, &reparent(x, root)).await.expect("remove in tsub, place in root");
+    // only taking a room out needs remove as well
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": x.to_string(), "end": "parent"}));
+    refused(order_as(&env, editor, &o).await, "remove", "unlink only");
+    // a room of the same order: create on rooms in the new parent
+    let mut o = Order::new();
+    o.create("n", None, json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "n", y);
+    order_as(&env, editor, &o).await.expect("create on rooms at root covers y");
+    let creator = holder(&env, "t:room-creator-tsub").await;
+    let mut o = Order::new();
+    o.create("n", Some(tsub), json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "n", tsub);
+    order_as(&env, creator, &o).await.expect("create on rooms in tsub, hung into tsub");
+    let mut o = Order::new();
+    o.create("n", Some(tsub), json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "n", y);
+    refused(order_as(&env, creator, &o).await, "create", "created in tsub, hung under y");
+    // cycles: a room under its own child, a room under itself
+    let v = rooms_under(&env, root, &["p"]).await;
+    let p = v[0];
+    let c = rooms_under(&env, p, &["c"]).await[0];
+    let e = env.admin.order(&reparent(p, c)).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("room.cycle"), "under its own child: {e:?}");
+    let e = env.admin.order(&reparent(p, p)).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("room.cycle"), "under itself: {e:?}");
+    let g = rooms_under(&env, c, &["g"]).await[0];
+    let e = env.admin.order(&reparent(p, g)).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("room.cycle"), "under its grandchild: {e:?}");
+    env.admin.order(&reparent(g, p)).await.expect("the administrator moves a grandchild up");
+}
+
+/// The case that led to the rule: a manager of project A (writes A) who only reads in B may not
+/// tie the room of B to A, nor hang it under A's room, and so cannot write in B. A rights-relevant
+/// reference to a room needs `remove` in that room and write on the other end, to link and to
+/// unlink; a room created in the same order needs `create` on rooms.
+#[tokio::test]
+async fn linking_a_room_over_a_rights_path_needs_remove_in_the_room() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    // B's room with B's page, which the manager may read
+    let rb = rooms_under(&env, root, &["b"]).await[0];
+    let mut o = Order::new();
+    o.create("page", Some(rb), json!({"t:Page": {"n": 1}}));
+    o.create("a", None, json!({"t:Project": {"name": "A"}}));
+    let made = env.admin.order(&o).await.unwrap().created;
+    let (page, a) = (made["page"], made["a"]);
+    let (m, cm) = env.person(&format!("manager{}", Uuid::new_v4().simple()), &[]).await;
+    for p in ["t:project-editor", "t:room-any-writer", "t:read-persons"] {
+        env.admin.assign(p, m).await.unwrap();
+    }
+    let mut o = Order::new();
+    o.link("t:Project.members", a, m);
+    env.admin.order(&o).await.unwrap();
+    // tying B's room to A: refused, the room is named
+    let mut o = Order::new();
+    o.link("t:Project.room", a, rb);
+    let e = refused(order_as(&env, m, &o).await, "remove", "write on A, read on B's room");
+    assert_eq!(e.params.get("room").and_then(Value::as_str), Some(rb.to_string().as_str()), "{e:?}");
+    // nor through a new project of his own
+    let mut o = Order::new();
+    o.create("p2", None, json!({"t:Project": {"name": "mine"}}));
+    o.link("t:Project.room", "p2", rb).link("t:Project.members", "p2", m);
+    refused(order_as(&env, m, &o).await, "remove", "a new project of his own");
+    // so B's page stays out of reach
+    let mut o = Order::new();
+    o.update(page, json!({"t:Page": {"n": 2}}));
+    assert!(cm.order(&o).await.is_err(), "B's page stays unwritable");
+    // hanging B's room under A's room: refused as well, even with write on rooms
+    let ra = rooms_under(&env, root, &["a"]).await[0];
+    let mut o = Order::new();
+    o.link("t:Project.room", a, ra);
+    env.admin.order(&o).await.unwrap();
+    env.admin.assign("t:project-room-editor", m).await.unwrap();
+    refused(order_as(&env, m, &reparent(rb, ra)).await, "remove", "B's room under A's room");
+    // with remove on rooms (and write on the project) linking and unlinking work
+    let mut o = Order::new();
+    o.create("c", None, json!({"t:Project": {"name": "C"}}));
+    let c = env.admin.order(&o).await.unwrap().created["c"];
+    let (k, _) = env.person(&format!("keeper{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign("t:room-mover", k).await.unwrap();
+    let mut o = Order::new();
+    o.link("t:Project.room", c, rb);
+    order_as(&env, k, &o).await.expect("remove in the room, write on the project");
+    // unlinking withdraws what lies in the room: the manager may not, the keeper may
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": c.to_string(), "end": "room"}));
+    refused(order_as(&env, m, &o).await, "remove", "unlinking without remove");
+    order_as(&env, k, &o).await.expect("unlinking with remove");
+    // remove on rooms without write on the other end is not enough
+    let (h, _) = env.person(&format!("handler{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign("t:room-handler", h).await.unwrap();
+    let mut o = Order::new();
+    o.link("t:Project.room", c, rb);
+    let e = order_as(&env, h, &o).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), e.params.get("art").and_then(Value::as_str), e.params.get("type").and_then(Value::as_str)), ("rights.denied", Some("write"), Some("t:Project")), "{e:?}");
+    // a room created in the same order (as a module does) needs create on rooms only
+    let mut o = Order::new();
+    o.create("own", None, json!({"base:Room": {"name": format!("own-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "own", root);
+    o.create("p", None, json!({"t:Project": {"name": "own"}}));
+    o.link("t:Project.room", "p", "own");
+    order_as(&env, m, &o).await.expect("creating the room and the project together");
+    // without create on rooms: refused
+    let (ed, _) = env.person(&format!("ed{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign("t:project-editor", ed).await.unwrap();
+    assert!(order_as(&env, ed, &o).await.is_err(), "no room without create on rooms");
+    // the administrator holds remove and place on everything
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": a.to_string(), "end": "room"}));
+    o.link("t:Project.room", a, rb);
+    env.admin.order(&o).await.expect("the administrator relinks");
+}
+
+/// Known limit until rights paths go: a rights-relevant reference in the middle of a path that
+/// touches no room (`t:Project.members` in `_room.roomProject.projectMembers`) still needs only
+/// write on one end and read on the other. Whoever may write a project adds himself as a member.
+#[tokio::test]
+async fn references_in_the_middle_of_a_rights_path_stay_open() {
+    let env = env().await;
+    let (room, _, _) = project_room(&env, "t:room-any-reader").await;
+    let mut o = Order::new();
+    o.create("page", Some(room), json!({"t:Page": {"n": 1}}));
+    let page = env.admin.order(&o).await.unwrap().created["page"];
+    let (e, ce) = env.person(&format!("editor{}", Uuid::new_v4().simple()), &[]).await;
+    for p in ["t:project-editor", "t:room-any-reader"] {
+        env.admin.assign(p, e).await.unwrap();
+    }
+    assert!(ce.get_object(page, None).await.is_err(), "not a member: the page is hidden");
+    // the project of the room: the one whose room end is this room
+    let ends = env.admin.ends(room, "roomProject", 10, 0).await.unwrap();
+    let project = ends[0].id;
+    let mut o = Order::new();
+    o.link("t:Project.members", project, e);
+    ce.order(&o).await.expect("write on the project is enough for a member link");
+    assert!(ce.get_object(page, None).await.is_ok(), "known limit: membership gained by writing the project");
+}
+
+/// A module's carrier that writes rooms keeps moving them where it writes them: until modules
+/// name `place` and `remove` themselves, a carrier's unconditional write on rooms brings both in
+/// the same room. A person holding the same profile gets nothing of it.
+#[tokio::test]
+async fn a_module_carrier_moves_rooms_where_it_writes_them() {
+    let env = env().await;
+    let (root, tsub) = (env.rooms["root"], env.rooms["tsub"]);
+    let v = rooms_under(&env, tsub, &["s1", "s2"]).await;
+    let keeper = env.store.module_carrier(env.init.tenant, "t", "t:keeper").await.unwrap();
+    order_as(&env, keeper, &reparent(v[0], v[1])).await.expect("the carrier moves a room within tsub");
+    refused(order_as(&env, keeper, &reparent(v[1], root)).await, "place", "the carrier has no rights at root");
+    let person = holder(&env, "t:room-keeper").await;
+    refused(order_as(&env, person, &reparent(v[0], tsub)).await, "remove", "a person with the carrier's profile");
+    let mut o = Order::new();
+    o.create("n", Some(tsub), json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "n", v[1]);
+    order_as(&env, keeper, &o).await.expect("the carrier creates a room and hangs it in");
 }
 
 /// A block whose condition starts with `_room`: a reader of all deadlines does not see those in
