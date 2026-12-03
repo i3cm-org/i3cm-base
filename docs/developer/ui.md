@@ -684,7 +684,8 @@ tests are in `ui/test/action-result.test.mjs`.
 ### Shown again after an operation
 
 After success the frame reads `_written` of the answer (see [api.md](api.md#orders)): `created`,
-`updated`, `deleted` (object ids), `linked`, `unlinked` (link ids), `hidden` (the number of
+`updated`, `deleted` (object ids), `linked`, `unlinked` (link ids), `linkEnds` (those links with
+their ends), `hidden` (the number of
 written objects and links the caller cannot read) and `truncated` (the lists are cut). From it
 the frame decides what to read again. A change the tree cannot place by id is called an
 *unplaced change* below: an object was created, a link was made or ended, `hidden` is above 0

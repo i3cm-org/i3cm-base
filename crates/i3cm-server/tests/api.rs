@@ -4994,6 +4994,13 @@ async fn written_batch_references_combined_filters_and_end_paging() {
     assert_eq!(w["linked"].as_array().map(Vec::len), Some(3), "{v}");
     assert!(w["txn"].as_i64().is_some_and(|t| t > 0), "{v}");
     let scan = v["created"]["s"].as_str().unwrap().to_string();
+    // the links with their ends: reference, holder (from) and target (to)
+    let ends = w["linkEnds"].as_array().unwrap();
+    assert_eq!(ends.len(), 3, "{v}");
+    for n in 1..=3 {
+        let p = v["created"][format!("p{n}")].as_str().unwrap();
+        assert!(ends.iter().any(|l| l["reference"] == "t:Page.scan" && l["from"] == p && l["to"] == scan.as_str() && l.get("ended").is_none()), "{v}");
+    }
     let p1 = v["created"]["p1"].as_str().unwrap().to_string();
     // a dry run names what it would write
     let r = post("/v1/orders?dryRun=true", json!({"ops": [{"op": "update", "id": p1, "types": {"t:Page": {"n": 7}}}]})).await.unwrap();

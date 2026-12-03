@@ -135,11 +135,28 @@ pub struct Written {
     pub deleted: Vec<Uuid>,
     pub linked: Vec<Uuid>,
     pub unlinked: Vec<Uuid>,
+    /// The links of `linked` and `unlinked` with their ends: reference, `from` (the holder's end)
+    /// and `to`; an end the caller cannot read is `null`.
+    #[serde(rename = "linkEnds", default)]
+    pub link_ends: Vec<LinkEnds>,
     pub txn: i64,
     pub hidden: usize,
     /// More objects or links than reported one by one ([`WRITTEN_MAX`] each); the lists are cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+/// A link in `_written` with its ends.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct LinkEnds {
+    pub id: Uuid,
+    /// The reference; none when the holder's end is not readable (the name tells its type).
+    pub reference: Option<String>,
+    pub from: Option<Uuid>,
+    pub to: Option<Uuid>,
+    /// Ended in this order (`unlinked`), else made.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// Objects reported one by one in `_written`; a larger order reports the first ones.
@@ -164,11 +181,13 @@ pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i6
     if !links.is_empty() || !unlinked.is_empty() {
         let ids: Vec<Uuid> = links.iter().chain(unlinked).copied().collect();
         let mut ends: HashMap<Uuid, (Uuid, Uuid)> = HashMap::new();
-        let tables: Vec<String> = store.model.catalog.references.iter().map(crate::schema::ref_table).collect();
-        for chunk in tables.chunks(50) {
-            let sql = chunk.iter().map(|t| format!("SELECT id, a_id, b_id FROM {t} WHERE tenant_id=$1 AND id = ANY($2)")).collect::<Vec<_>>().join(" UNION ");
+        let mut names: HashMap<Uuid, String> = HashMap::new();
+        let refs: Vec<(String, String)> = store.model.catalog.references.iter().map(|r| (crate::schema::ref_table(r), r.name.clone())).collect();
+        for chunk in refs.chunks(50) {
+            let sql = chunk.iter().map(|(t, n)| format!("SELECT id, a_id, b_id, '{}'::text FROM {t} WHERE tenant_id=$1 AND id = ANY($2)", n.replace('\'', "''"))).collect::<Vec<_>>().join(" UNION ");
             for r in c.query(&sql, &[&ctx.tenant, &ids]).await.map_err(db)? {
                 ends.insert(r.get(0), (r.get(1), r.get(2)));
+                names.insert(r.get(0), r.get(3));
             }
         }
         let mut seen: HashMap<Uuid, bool> = HashMap::new();
@@ -186,10 +205,8 @@ pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i6
                                     x
                                 }
                             };
-                            if ok {
-                                v = true;
-                                break;
-                            }
+                            // both ends are judged: `linkEnds` names each end the caller can read
+                            v |= ok;
                         }
                         v
                     }
@@ -197,6 +214,12 @@ pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i6
                 };
                 if visible {
                     if out == 0 { w.linked.push(*l) } else { w.unlinked.push(*l) }
+                    if let Some((a, b)) = ends.get(l) {
+                        // an end the caller cannot read stays unnamed
+                        let shown = |o: &Uuid| seen.get(o).copied().unwrap_or(false).then_some(*o);
+                        let from = shown(a);
+                        w.link_ends.push(LinkEnds { id: *l, reference: from.and_then(|_| names.get(l).cloned()), from, to: shown(b), ended: out == 1 });
+                    }
                 } else {
                     w.hidden += 1;
                 }

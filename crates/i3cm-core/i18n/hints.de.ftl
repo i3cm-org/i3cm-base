@@ -287,3 +287,6 @@ type-structural_subtype = hänge einen eigenen Typ mit @requires an den Basistyp
 module-schedule_running = warte, bis der laufende Zeitplan fertig ist, und frage dann erneut
 module-upgrade_pending = die Lebenszyklus-Hooks des Moduls sind für seine installierte Version in diesem Mandanten gescheitert oder nicht gelaufen; der Betreiber wiederholt sie mit POST /v1/operator/modules/sync, sobald die Ursache behoben ist
 module-hook_only = die Operation läuft nur als Hook ihres Moduls; rufe stattdessen die Operation auf, die das Modul dafür anbietet
+aspect-unknown_function = der Knoten hat keine Funktion dieses Namens, die der Kern ausführt; siehe die Funktionen des Knotens (die mit op)
+aspect-bad_params = sende die Parameter einer Funktion als JSON-Objekt
+aspect-too_many_ids = suche höchstens 100 Objekte je Anfrage

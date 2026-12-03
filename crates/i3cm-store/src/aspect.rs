@@ -941,7 +941,14 @@ impl Store {
         let functions = n
             .functions
             .iter()
-            .map(|f| serde_json::json!({"name": f.name, "label": self.i18n.label(&a.name, lang, &f.name), "url": f.url}))
+            .map(|f| {
+                let mut o = serde_json::json!({"name": f.name, "label": self.i18n.label(&a.name, lang, &f.name)});
+                match &f.op {
+                    Some(op) => o["op"] = serde_json::json!(op),
+                    None => o["url"] = serde_json::json!(f.url),
+                }
+                o
+            })
             .collect();
         Ok(NodeDetail { node: out, attributes, tabs, files, functions })
     }

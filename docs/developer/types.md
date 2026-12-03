@@ -98,11 +98,18 @@ export const mailbox = aspect("mailbox", {
       subNodes: { attachments: { path: "attachments", folder: true } },
       files: { "mail.eml": "_content", "mail.md": "_texts.`mail.md`" },
       tabs: { attachments: { path: "attachments", columns: { file: "filename" } } },
-      functions: { reply: { url: "/modules/mail/reply" } },
+      functions: { reply: { url: "/modules/mail/reply" }, archive: { op: "mail:archive" } },
     },
   },
 });
 ```
+
+A function names exactly one of `url` and `op`. With `url` it opens a page of the module. With
+`op: "ns:op"` the kernel runs an operation of the aspect's own module on the node
+(`POST /v1/aspects/{aspect}/function`, see [api.md](api.md#functions-of-a-node)); the operation
+must not be `hookOnly`. typecat refuses both or neither with `aspect.bad_function` and an
+operation of another module, an unknown one or a `hookOnly` one with `aspect.foreign_function`;
+the server checks the same when it loads the catalog (`aspect.bad_function`).
 
 Group nodes carry tabs too: `entry.groupTabs` is a list with one record per `groupBy` level (first
 level first, `{}` for a level without tabs, at most as many entries as levels). The rows of a group

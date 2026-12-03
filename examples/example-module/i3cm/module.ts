@@ -46,6 +46,8 @@ export const operations: OperationDef[] = [
   { name: "onUpdate", hookOnly: true },
   /** Calls the operation it is given (`op`, `params`). */
   { name: "callAny" },
+  /** Answers its parameters (a user function of the `notes` aspect). */
+  { name: "echo" },
   { name: "findOpen" },
   { name: "refs" },
   { name: "onEnter" },

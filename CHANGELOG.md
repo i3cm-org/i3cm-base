@@ -86,10 +86,44 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   refused. Lifecycle hooks already worked this way.
   Details: [docs/developer/modules.md](docs/developer/modules.md#module-code-webassembly).
 
+### API
+
+- **Aspect functions the kernel runs.** A function of an aspect node may name `op: "ns:op"`, an
+  operation of the aspect's own module that is not `hookOnly`, instead of `url`; exactly one of
+  both (typecat: `aspect.bad_function`, `aspect.foreign_function`; the server checks the same
+  when it loads the catalog, `aspect.bad_function`). `GET /v1/aspects/{aspect}/node` lists each
+  function with `op` or `url`. `POST /v1/aspects/{aspect}/function?node=&name=` runs such a
+  function: the node is resolved with the caller's rights, the operation runs in the caller's
+  identity with the JSON body as parameters and `_context` (`aspect`, `node`, `object`, `type`)
+  set by the kernel (`object` is `null` at a group node), and the answer carries `_written`. An
+  `Idempotency-Key` is honoured as for module operations. New error ids: `aspect.unknown_function`
+  (404), `aspect.bad_params` (400).
+- **`_context` is the kernel's.** `POST /v1/modules/{m}/ops/{op}` drops a `_context` the caller
+  sends; the key is set only for a function run at its node.
+- **`POST /v1/aspects/{aspect}/locate`** (`{"ids": [...]}`, at most 100, `aspect.too_many_ids`)
+  answers per object the chain of nodes from the top of the view down to its node, `null` for an
+  object that cannot be shown (not found, not readable). A client loads again the nodes above
+  changed objects without knowing the tree. Known limit: the view's filter (`where`) is not
+  applied when locating, and functions run at any node of an object the caller can read.
+- **`_written` names the ends of links.** `linkEnds` holds, per link of `linked` and `unlinked`,
+  `{id, reference, from, to}` (`from` is the end that declares the reference; an end the caller
+  cannot read is `null`, and `reference` is `null` when `from` is) and `ended: true` for a link ended in the order. `linked` and `unlinked`
+  stay as they were.
+  Details: [docs/developer/api.md](docs/developer/api.md#functions-of-a-node).
+
+### Operators
+
+- **`GET /v1/operator/packages`** (operator token) lists the installed module packages: name,
+  version, SHA-256 and time of installation, every package installed (`history`, the current one included, newest
+  first) and whether this server's catalog holds the module (`inCatalog`)
+  ([docs/operator/tenants-and-modules.md](docs/operator/tenants-and-modules.md#the-operator-surface-over-http)).
+
 ### Kernel
 
 - New crate i3cm-text (Markdown to mdplain via pulldown-cmark, HTML to Markdown via htmd,
-  rendition verdict).
+  rendition verdict). HTML is parsed with html5ever (a direct dependency) within limits: the
+  nesting depth is measured while parsing, at most 400 000 tags are read, and the elements created
+  are capped; larger or deeper input is cut, not read.
 - Tests: a load test now checks that API locks and the office's locks on the same documents do
   not block each other forever.
 
@@ -105,6 +139,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   with): check editing and saving by hand.
 - Start ONLYOFFICE with `up -d --wait`, as `offers enable` prints it
   ([docs/operator/office.md](docs/operator/office.md#upgrading-to-0113)).
+- **Callers of module operations: `_context` in the parameters is dropped.** A client that sent
+  `_context` itself to `POST /v1/modules/{m}/ops/{op}` loses it; pass such values under another
+  key.
 - **Module authors: `triggers` of a commit hook may hold equal entries now.** A handler that
   counted on one entry per kind of event (the length of `triggers`, say) must count or merge them
   itself.

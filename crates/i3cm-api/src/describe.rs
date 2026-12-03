@@ -116,6 +116,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/aspects/{a}/node", "Details of a node"),
     ("get", "/v1/aspects/{a}/data", "Data of an object node as raw values (attributes and tabs by key), rights as the view"),
     ("get", "/v1/aspects/{a}/path", "Chain of nodes from the root to a node"),
+    ("post", "/v1/aspects/{a}/locate", "Chains of nodes down to objects (at most 100 ids)"),
+    ("post", "/v1/aspects/{a}/function", "Run a user function of a node (?node=&name=; body: parameters, _context set by the kernel)"),
     ("get", "/v1/aspects/{a}/entry", "One entry with size, time and inode"),
     ("get", "/v1/aspects/{a}/index", "Index of a node (Markdown)"),
     ("put", "/v1/aspects/{a}/index", "Write the front matter of an object index"),

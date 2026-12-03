@@ -410,6 +410,27 @@ fn check_path(m: &Model, aspect: &str, focus: Option<&str>, path: &str) -> Resul
 }
 
 fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
+    // user functions: a page (url) or an operation of the aspect's own module that callers may start
+    let own = Model::module_of(&a.name);
+    for (t, n) in &a.nodes {
+        for f in &n.functions {
+            let bad = |why: &str| err("aspect.bad_function", "a function names either a url or an operation of the aspect's module that is not for hooks only").with("aspect", a.name.clone()).with("type", t.clone()).with("function", f.name.clone()).with("detail", why.to_string());
+            match &f.op {
+                Some(op) => {
+                    if !f.url.is_empty() {
+                        return Err(bad("url and op"));
+                    }
+                    let (ns, name) = op.split_once(':').ok_or_else(|| bad("op is ns:op"))?;
+                    let def = m.catalog.modules.iter().find(|x| x.name == ns).and_then(|x| x.operations.iter().find(|o| o.name == name));
+                    if ns != own || def.is_none_or(|d| d.hook_only) {
+                        return Err(bad("op is no operation of the aspect's module a caller may start"));
+                    }
+                }
+                None if f.url.is_empty() => return Err(bad("neither url nor op")),
+                None => {}
+            }
+        }
+    }
     let entry = &a.entry.type_name;
     if m.type_def(entry).is_none() {
         return Err(err("aspect.unknown_type", "aspect names an unknown type").with("aspect", a.name.clone()).with("type", entry.clone()));

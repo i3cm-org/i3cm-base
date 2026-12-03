@@ -419,6 +419,41 @@ impl Store {
         Ok(c.query("SELECT name, version, sha256 FROM module_install", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), (r.get(1), r.get(2)))).collect())
     }
 
+    /// The installed packages for the operator: per module the current package (version,
+    /// SHA-256, when installed), every package installed (`history`, the current one included,
+    /// newest first) and whether
+    /// this server's catalog holds the module. Empty before the tables exist.
+    pub async fn package_report(&self) -> Result<Vec<serde_json::Value>> {
+        let c = self.client().await?;
+        let (cur, hist): (bool, bool) = {
+            let r = c.query_one("SELECT to_regclass('module_install') IS NOT NULL, to_regclass('module_install_history') IS NOT NULL", &[]).await.map_err(db)?;
+            (r.get(0), r.get(1))
+        };
+        if !cur {
+            return Ok(vec![]);
+        }
+        let mut out = vec![];
+        for r in c.query(&format!("SELECT name, version, sha256, {} FROM module_install ORDER BY name", INSTALLED_UTC), &[]).await.map_err(db)? {
+            let name: String = r.get(0);
+            let earlier: Vec<serde_json::Value> = if hist {
+                c.query(&format!("SELECT version, sha256, {} FROM module_install_history WHERE name=$1 ORDER BY installed_at DESC", INSTALLED_UTC), &[&name])
+                    .await
+                    .map_err(db)?
+                    .iter()
+                    .map(|h| serde_json::json!({"version": h.get::<_, String>(0), "sha256": h.get::<_, String>(1), "installedAt": h.get::<_, String>(2)}))
+                    .collect()
+            } else {
+                vec![]
+            };
+            let in_catalog = self.model.catalog.modules.iter().any(|m| m.name == name);
+            out.push(serde_json::json!({
+                "name": name, "version": r.get::<_, String>(1), "sha256": r.get::<_, String>(2), "installedAt": r.get::<_, String>(3),
+                "inCatalog": in_catalog, "history": earlier,
+            }));
+        }
+        Ok(out)
+    }
+
     /// Every package installed per module (`module_install_history`): (name, SHA-256) → version.
     /// Empty before the table exists.
     pub async fn package_history(&self) -> Result<std::collections::BTreeMap<(String, String), String>> {
@@ -1073,6 +1108,9 @@ impl Store {
 fn guardian_of(p: &i3cm_core::catalog::ProfileDef) -> bool {
     p.guardian && i3cm_core::Model::module_of(&p.name) == "base"
 }
+
+/// `installed_at` as UTC text (RFC 3339).
+const INSTALLED_UTC: &str = r#"to_char(installed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')"#;
 
 #[cfg(test)]
 mod guardian_tests {

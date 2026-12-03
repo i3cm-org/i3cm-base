@@ -214,7 +214,13 @@ pub struct TabDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionDef {
     pub name: String,
+    /// A page of the module the user interface opens.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// Or an operation of the aspect's module (`ns:op`) the kernel runs at the node
+    /// (`POST /v1/aspects/{aspect}/function`), with the node as `_context`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

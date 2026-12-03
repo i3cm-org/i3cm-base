@@ -394,6 +394,11 @@ export function buildCatalog(typesDir, opts = {}) {
       // versioning, so a module with such hooks needs a version it can order
       if (mod.hooks.some((h) => h.on === "activate" || h.on === "upgrade") && !(typeof mod.version === "string" && /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(mod.version)))
         throw new CatError("typecat.lifecycle_version", "a module with activate or upgrade hooks needs module.version as MAJOR.MINOR.PATCH (semantic versioning)", { module: mod.name, version: mod.version ?? null });
+      for (const a of mod.aspects)
+        for (const n of Object.values(a.nodes ?? {}))
+          for (const f of n.functions ?? [])
+            if (f.op && !mod.operations.some((o) => `${mod.name}:${o.name}` === f.op && !o.hookOnly))
+              throw new CatError("aspect.foreign_function", "a function runs an operation of the aspect's own module that callers may start", { aspect: a.name, function: f.name, op: f.op });
       for (const o of mod.operations.filter((o) => o.hookOnly))
         if (!mod.hooks.some((h) => h.op === o.name))
           throw new CatError("typecat.hook_only_unused", "an operation for hooks only needs a hook that runs it", { module: mod.name, operation: o.name });
@@ -645,7 +650,13 @@ function aspectOf(name, def) {
         return { name, path: path[0], ...(path.length > 1 ? { fallback: path.slice(1) } : {}) };
       }),
       tabs: pairs(n.tabs).map(([label, v]) => ({ label, path: v.path, columns: pairs(v.columns).map(([l, p]) => ({ label: l, path: p })) })),
-      functions: pairs(n.functions).map(([name, v]) => ({ name, url: v.url })),
+      // a page of the module (url) or an operation of the aspect's module run at the node (op)
+      functions: pairs(n.functions).map(([fname, v]) => {
+        if (!!v.url === !!v.op) throw new CatError("aspect.bad_function", "a function names either a url or an op", { aspect: name, function: fname });
+        if (v.op && !(typeof v.op === "string" && v.op.split(":").length === 2))
+          throw new CatError("aspect.foreign_function", "a function runs an operation of the aspect's own module (ns:op)", { aspect: name, function: fname, op: v.op });
+        return v.op ? { name: fname, op: v.op } : { name: fname, url: v.url };
+      }),
       filesFirst: !("subNodes" in n) || !("files" in n) || Object.keys(n).indexOf("files") < Object.keys(n).indexOf("subNodes"),
     };
   }

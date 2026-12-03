@@ -197,6 +197,7 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .route("/v1/modules", get(modules))
         .route("/v1/modules/{m}/activate", post(activate))
         .route("/v1/modules/{m}/ops/{op}", post(module_op))
+        .route("/v1/aspects/{a}/function", post(aspect_function))
         .route("/v1/modules/{m}/schedules/{op}/run", post(schedule_run))
         .route("/v1/modules/{m}/sources", get(module_sources))
         .route("/v1/catalog/check", post(catalog_check))
@@ -409,6 +410,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/aspects/{a}/node", get(aspect_node))
         .route("/v1/aspects/{a}/data", get(aspect_data))
         .route("/v1/aspects/{a}/path", get(aspect_path))
+        .route("/v1/aspects/{a}/locate", post(aspect_locate))
         .route("/v1/aspects/{a}/file", get(aspect_file).put(put_aspect_file))
         .route("/v1/aspects/{a}/tab", get(aspect_tab))
         .route("/v1/objects/{id}/eval", get(eval_path))
@@ -769,7 +771,11 @@ async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(
     if r.ctx.inactive.contains(&name) {
         return Err(BaseError::not_found("module.inactive", "module is not active in the tenant").with("module", name).into());
     }
-    let params = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let mut params = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    // `_context` is the kernel's, set only for a user function at its node
+    if let Value::Object(o) = &mut params {
+        o.remove("_context");
+    }
     let idem = files::idem_start(&m.store, &r.ctx, &h, &format!("op:{name}/{op}"), &serde_json::to_vec(&params).unwrap_or_default()).await?;
     let (rt, mut ctx) = (rt.clone(), r.ctx.clone());
     presented_locks(&h, &mut ctx);
@@ -1582,9 +1588,90 @@ async fn aspect_path(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>
     Ok(Json(serde_json::to_value(s.aspect_path(&r.ctx, &a, &q.node, &r.lang).await?).unwrap_or_default()))
 }
 
+#[derive(Deserialize)]
+struct LocateBody {
+    ids: Vec<Uuid>,
+}
+
+/// `POST /v1/aspects/{a}/locate` `{"ids": [...]}` (at most 100): per object the chain of nodes
+/// from the top of the view down to its node, as `GET /v1/aspects/{a}/path` gives it, so a client
+/// reloads the nodes above changed objects without knowing the tree; `null` for an object the
+/// caller cannot read or the view does not show. An object under several groups (a list
+/// attribute) is located under the first.
+async fn aspect_locate(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Json(b): Json<LocateBody>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    // a view of a module not active in the tenant does not exist for it
+    if r.ctx.inactive.contains(i3cm_core::Model::module_of(&a)) {
+        return Err(BaseError::not_found("aspect.unknown", "unknown aspect").with("aspect", a).into());
+    }
+    if b.ids.len() > 100 {
+        return Err(BaseError::invalid("aspect.too_many_ids", "at most 100 objects at once").with("max", 100).into());
+    }
+    let mut out = serde_json::Map::new();
+    for id in b.ids {
+        let chain = match s.aspect_path(&r.ctx, &a, &format!("o:{id}"), &r.lang).await {
+            Ok(v) if v.last().is_some_and(|n| n.id == Some(id)) => serde_json::to_value(v).unwrap_or_default(),
+            Ok(_) => Value::Null,
+            // an unknown view stays an error, so does a failure; an object that cannot be shown
+            // (not found, not readable) is null
+            Err(e) if e.error_id == "aspect.unknown" || e.kind != i3cm_core::ErrorKind::NotFound => return Err(e.into()),
+            Err(_) => Value::Null,
+        };
+        out.insert(id.to_string(), chain);
+    }
+    Ok(Json(Value::Object(out)))
+}
+
 async fn aspect_node(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(serde_json::to_value(s.aspect_node(&r.ctx, &a, &q.node, &r.lang).await?).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct FunctionQ {
+    #[serde(default)]
+    node: String,
+    name: String,
+}
+
+/// `POST /v1/aspects/{a}/function?node=&name=`: run the user function `name` of the node: the
+/// operation it names (of the aspect's module), in the caller's identity, with the body as its
+/// parameters and `_context` (`aspect`, `node`, `object`, `type`) set by the kernel. The node is
+/// resolved with the caller's rights first; a function the node does not declare is
+/// `aspect.unknown_function`. The answer is the operation's, with `_written`.
+async fn aspect_function(State(m): State<Mods>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<FunctionQ>, body: Option<Json<Value>>) -> R<Response> {
+    let r = auth(&m.store, &h).await?;
+    let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("module.no_runtime", "this server runs without module code"))?;
+    let detail = m.store.aspect_node(&r.ctx, &a, &q.node, &r.lang).await?;
+    let unknown = || BaseError::not_found("aspect.unknown_function", "the node has no such function").with("aspect", a.clone()).with("function", q.name.clone());
+    let f = detail.functions.iter().find(|f| f["name"] == q.name.as_str()).ok_or_else(unknown)?;
+    // a function with a url is a page of the module, not run by the kernel
+    let op = f["op"].as_str().ok_or_else(|| unknown().hint("this function opens a page of the module (its url); the kernel runs only functions with an op"))?;
+    let (module, name) = op.split_once(':').ok_or_else(unknown)?;
+    let mut params = match body.map(|Json(v)| v) {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err(BaseError::invalid("aspect.bad_params", "the parameters of a function are an object").into()),
+    };
+    // the kernel's: a caller's own `_context` is replaced
+    params.insert("_context".into(), json!({"aspect": a, "node": detail.node.node, "object": detail.node.id, "type": detail.node.type_name}));
+    let params = Value::Object(params);
+    // a repeat with the same Idempotency-Key answers the first run, as for operations
+    let idem = files::idem_start(&m.store, &r.ctx, &h, &format!("fn:{a}/{}/{}", q.node, q.name), &serde_json::to_vec(&params).unwrap_or_default()).await?;
+    let (rt, mut ctx) = (rt.clone(), r.ctx.clone());
+    presented_locks(&h, &mut ctx);
+    if let files::Idem::Key(k) = &idem {
+        ctx.order.idem = Some(k.clone());
+    }
+    let (module, name) = (module.to_string(), name.to_string());
+    files::idem_run(m.store.clone(), r.ctx, idem, async move {
+        match rt.run_op(&ctx, &module, &name, &params, Some("api")).await {
+            Err(e) if e.error_id == "order.retry" => rt.run_op(&ctx, &module, &name, &params, Some("api")).await,
+            other => other,
+        }
+        .map_err(ApiError::from)
+    })
+    .await
 }
 
 /// `GET /v1/aspects/{a}/data?node=o:<id>`: the node's data as raw values, rights as the view.

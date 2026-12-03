@@ -129,7 +129,10 @@ export interface NodeDef {
   files?: Record<string, string | string[]>;
   /** Objects reached by `path`; with `columns` shown as a grid, without as a list. */
   tabs?: Record<string, { path: string; columns?: Record<string, string> }>;
-  functions?: Record<string, { url: string }>;
+  /** User functions at the node: a page of the module (`url`) or an operation of the aspect's
+   *  module the kernel runs at the node (`op`, `ns:op`; `POST /v1/aspects/{aspect}/function`,
+   *  parameters plus `_context`: aspect, node, object, type). */
+  functions?: Record<string, { url: string } | { op: string }>;
 }
 export interface AspectDef {
   /** `where`: condition in the filter language or a named filter `@name` (runs in SQL). */

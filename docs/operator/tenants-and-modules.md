@@ -290,6 +290,7 @@ characters) and a modules directory are set:
 |---|---|
 | `GET /v1/operator/registry` | entries of the configured registry |
 | `POST /v1/operator/modules/install` | `{"name", "version"?}`: install from the registry |
+| `GET /v1/operator/packages` | the installed module packages (below) |
 | `GET /v1/operator/modules/sync` | sync state of the container (above) |
 | `POST /v1/operator/modules/sync` | repeat the module sync of one tenant or all (above) |
 | `GET /v1/operator/modules/sync/{job}` | state and result of such a sync |
@@ -298,3 +299,17 @@ characters) and a modules directory are set:
 
 All are authenticated with `Authorization: Bearer <operator token>`, separate from tenant tokens. Without
 the variable the surface does not exist.
+
+`GET /v1/operator/packages` answers the installed packages, one entry per module:
+
+```json
+{"packages": [{"name": "mail", "version": "1.4.0", "sha256": "…", "installedAt": "2026-12-01T09:30:00Z",
+  "inCatalog": true,
+  "history": [{"version": "1.4.0", "sha256": "…", "installedAt": "2026-12-01T09:30:00Z"},
+              {"version": "1.3.2", "sha256": "…", "installedAt": "2026-11-12T14:05:00Z"}]}]}
+```
+
+`version`, `sha256` and `installedAt` (UTC) describe the current package. `history` lists every
+package installed for the module, the current one included, newest first. `inCatalog` says whether the catalog this server has
+loaded holds the module; `false` means the package is recorded but this container does not run
+it. The list is empty before the first package is installed.

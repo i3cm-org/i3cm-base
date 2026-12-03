@@ -195,11 +195,15 @@ for small contents (see [Limits](#limits)) and answered with the warning `conten
 
 Response: `{"txn": 123, "dry_run": false, "created": {"e": "<id>", ...}, "links": [...], "warnings": [...], "_written": {...}}`
 (`warnings` only when there are any). `_written` names what the order wrote, in a dry run what it
-would write: `created`, `updated`, `deleted` (object ids), `linked`, `unlinked` (link ids), `txn`,
+would write: `created`, `updated`, `deleted` (object ids), `linked`, `unlinked` (link ids), `linkEnds`, `txn`,
 and `hidden`, the number of written objects and links the caller cannot read (they are left out of
 the lists; a link counts as readable when one of its ends is; an object created and deleted in the
 same order is in none). The lists stop at 1000 objects and 1000 links; links beyond are
-neither listed nor counted (`"truncated": true`). Answers of module operations (`POST /v1/modules/{m}/ops/{op}`) carry
+neither listed nor counted (`"truncated": true`). `linkEnds` names the links of `linked` and
+`unlinked` with their ends: `{"id", "reference", "from", "to"}` per link, `from` the end that
+declares the reference, `to` the other one; an end the caller cannot read is `null`, `reference` is `null`
+when `from` is not readable (the name would tell its type), and a link
+ended in the order carries `"ended": true`. Answers of module operations (`POST /v1/modules/{m}/ops/{op}`) carry
 `_written` at the top of an object answer, with the same filter for the caller (also what the
 module wrote as its carrier); it is not part of an idempotent answer recorded for a repeat, and
 operations run by a schedule or from other module code get none.
@@ -483,7 +487,9 @@ fresh key with every order.
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
 | `GET /v1/aspects/{aspect}/path?node=` | the chain of nodes from the top of the view down to `node` (to open a tree at a node) |
-| `GET /v1/aspects/{aspect}/node?node=` | details: name, description, attributes, files, tabs, functions |
+| `GET /v1/aspects/{aspect}/node?node=` | details: name, description, attributes, files, tabs, functions (each `{name, label}` with `op` or `url`) |
+| `POST /v1/aspects/{aspect}/function?node=&name=` | run a function of a node that names an operation, see [Functions of a node](#functions-of-a-node) |
+| `POST /v1/aspects/{aspect}/locate` | where objects stand in the view: `{"ids": [...]}`, see [Locating objects](#locating-objects) |
 | `GET /v1/aspects/{aspect}/data?node=o:<id>` | the data of an object node as raw values, with the rights of the view: `{"aspect", "node", "id", "types", "attributes": {key: [values]}, "tabs": {key: [{"node", "id", "cells": {key: [values]}}]}}`, keys as the aspect names its attributes, tabs and columns; rows the caller cannot read are absent; a group node is `aspect.bad_node` |
 | `GET /v1/aspects/{aspect}/file?node=&name=` | a file of a node |
 | `PUT /v1/aspects/{aspect}/file?node=&name=` | write a file of a node: the content or text behind it (one order) |
@@ -494,6 +500,44 @@ fresh key with every order.
 | `GET /v1/aspects/{aspect}/entry?node=&name=` | the node itself with the metadata of a listing |
 | `POST /v1/aspects/{aspect}/files` | several files at once: `{"items": [{"node", "name"}, {"node", "index": true, "name"}]}`, answers `[{"data": "<base64>"}, …]` |
 | `POST /v1/tools/{tool}`, `POST /v1/tools/exec` | the Unix tools on the data, see [tools.md](tools.md) |
+
+### Functions of a node
+
+The details of a node list its functions. A function with `url` is a page of the module; the
+client opens it. A function with `op` is run by the kernel:
+
+```
+POST /v1/aspects/{aspect}/function?node=<node>&name=<function>
+{"comment": "done"}
+```
+
+The body is optional; when sent it is a JSON object, the parameters of the operation
+(`400 aspect.bad_params` otherwise). The kernel resolves the node with the caller's rights, so
+the usual rights and node errors apply (`aspect.bad_node`, `aspect.no_group`, …). It then runs
+the operation in the caller's identity, as one order, and adds `_context` to the parameters:
+`{"aspect", "node", "object", "type"}` (`object` is the id of the object the node stands for,
+`type` its type; at a group node `object` is `null`). A `_context` the caller sends is replaced. `node` is opaque for the operation
+too: it may return it, but not interpret it. The answer is the operation's answer, with
+`_written` as for `POST /v1/modules/{m}/ops/{op}`. An `Idempotency-Key` is honoured as there: a
+repeat with the same key answers the first run.
+
+A function runs at any node of an object the caller can read; the view's filter (`where`) is
+not applied (a known limit).
+
+A function the node does not declare is `404 aspect.unknown_function`, as is a function with a
+`url`. `module.hook_only` cannot occur: a function cannot name a `hookOnly` operation, which is
+checked when the catalog is loaded. On a server running without module code the call answers `404 module.no_runtime`.
+
+### Locating objects
+
+`POST /v1/aspects/{aspect}/locate` with `{"ids": ["<id>", ...]}` (at most 100,
+`400 aspect.too_many_ids` beyond) answers an object with one entry per id: the chain of nodes from
+the top of the view down to the object's node, as `GET /v1/aspects/{aspect}/path` gives it, or
+`null` for an object that cannot be shown (not found, not readable). Other failures answer as
+errors; a view of a module that is not active in the tenant is `404 aspect.unknown`. Known limit:
+the view's filter (`where`) is not applied when locating. An object that stands
+under several groups (a list attribute in `groupBy`) is located under the first. Use it to load
+again the nodes above changed objects (the ids of `_written`) without knowing the tree.
 
 Every entry is either a **node** (`"file": false`: it has details and children, possibly none)
 or a **file** (`"file": true`: bytes, fetched with `file?node=&name=`). `node` is an opaque id:
@@ -830,7 +874,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 | `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module without one carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
-| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)) |
+| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)) |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
 
 With module code loaded (`--modules-dir`), every write runs the hooks of the modules around each

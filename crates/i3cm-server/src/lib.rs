@@ -232,7 +232,7 @@ pub fn operator_router(op: Operator) -> axum::Router {
 pub fn purge_router(token: String, store: Store) -> axum::Router {
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use axum::Json;
     use serde_json::{json, Value};
     #[derive(Clone)]
@@ -266,6 +266,18 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
         (StatusCode::UNAUTHORIZED, Json(json!({"error_id": "operator.denied", "description": "operator secret required", "params": {}})))
     }
     axum::Router::new()
+        .route(
+            "/v1/operator/packages",
+            get(|State(st): State<St>, h: HeaderMap| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                match st.store.package_report().await {
+                    Ok(p) => (StatusCode::OK, Json(json!({"packages": p}))),
+                    Err(e) => fail(e),
+                }
+            }),
+        )
         .route(
             "/v1/operator/purge/object",
             post(|State(st): State<St>, h: HeaderMap, Json(b): Json<Value>| async move {

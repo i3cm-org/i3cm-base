@@ -691,6 +691,15 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
         let code = r.status().as_u16();
         assert_eq!(code, 200, "{}", r.text().await.unwrap());
         assert!(mods2.join("example.wasm").exists());
+        // the operator lists what is installed: version, checksum, history, whether this server's catalog has it
+        let r = http.get(format!("http://{addr}/v1/operator/packages")).bearer_auth("wrong").send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 401);
+        let r = http.get(format!("http://{addr}/v1/operator/packages")).bearer_auth("x".repeat(40)).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: Value = r.json().await.unwrap();
+        let ex = v["packages"].as_array().unwrap().iter().find(|p| p["name"] == "example").cloned().unwrap_or_default();
+        assert_eq!((ex["version"].as_str(), ex["sha256"].as_str()), (Some("0.6.0"), entry["sha256"].as_str()), "{v}");
+        assert!(ex["installedAt"].as_str().is_some_and(|t| t.ends_with('Z')) && ex["history"].as_array().is_some_and(|h| !h.is_empty()), "{v}");
         // a registry entry with a wrong checksum is refused before anything is installed
         std::fs::write(&reg, json!({"format": 1, "modules": [{
             "name": "example", "version": "0.6.0", "sha256": "00", "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())
@@ -2739,6 +2748,56 @@ fn module_code_moves_rooms_as_its_carrier() {
         assert!(v.to_string().contains("rights.denied"), "{v}");
         let (_, path) = e.get(&format!("/v1/rooms/{b}/path")).await;
         assert!(path.to_string().contains(&home), "b stays below the example room: {path}");
+    });
+}
+
+/// A user function at a node runs the operation it names in the caller's identity, with the node
+/// as `_context` (set by the kernel); a function with a url, an unknown one, or a node the caller
+/// cannot read is refused. `locate` names the chain of nodes above objects.
+#[test]
+fn user_functions_run_at_their_node_and_locate_finds_nodes() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "with functions"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["created"]["n"].as_str().unwrap().to_string();
+        let node = format!("o:{id}");
+        let (code, v) = e.get(&format!("/v1/aspects/example:notes/node?node={node}")).await;
+        assert_eq!(code, 200, "{v}");
+        let fs = v["functions"].as_array().unwrap();
+        assert!(fs.iter().any(|f| f["name"] == "echo" && f["op"] == "example:echo" && f.get("url").is_none()), "{v}");
+        assert!(fs.iter().any(|f| f["name"] == "help" && f["url"] == "/modules/example/help"), "{v}");
+        let (code, v) = e.post(&format!("/v1/aspects/example:notes/function?node={node}&name=echo"), json!({"x": 1, "_context": {"object": "forged"}})).await;
+        assert_eq!(code, 200, "{v}");
+        let ctx = &v["params"]["_context"];
+        assert_eq!((ctx["aspect"].as_str(), ctx["node"].as_str(), ctx["object"].as_str(), ctx["type"].as_str()), (Some("example:notes"), Some(node.as_str()), Some(id.as_str()), Some("example:Note")), "the kernel's context: {v}");
+        assert_eq!(v["params"]["x"], 1, "{v}");
+        let (code, v) = e.post(&format!("/v1/aspects/example:notes/function?node={node}&name=help"), json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("aspect.unknown_function")), "{v}");
+        let (code, v) = e.post(&format!("/v1/aspects/example:notes/function?node={node}&name=nope"), json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("aspect.unknown_function")), "{v}");
+        let (code, v) = e.post(&format!("/v1/aspects/example:notes/function?node={node}&name=echo"), json!([1])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("aspect.bad_params")), "{v}");
+        // the operation called directly gets no `_context` of the caller's
+        let (code, v) = e.op("echo", json!({"_context": {"object": "forged"}, "y": 2})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v["params"].get("_context").is_none() && v["params"]["y"] == 2, "{v}");
+        let many: Vec<String> = (0..101).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        let (code, v) = e.post("/v1/aspects/example:notes/locate", json!({"ids": many})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("aspect.too_many_ids")), "{v}");
+        // a person who cannot read the note cannot run its functions
+        let (_, tok) = person(&e, "nofunctions", &[]).await;
+        let (code, _) = call(&e, reqwest::Method::POST, &tok, &format!("/v1/aspects/example:notes/function?node={node}&name=echo"), Some(json!({}))).await;
+        assert_eq!(code, 404);
+        // locate: the chain above the note; unknown or unreadable objects are null
+        let other = uuid::Uuid::new_v4().to_string();
+        let (code, v) = e.post("/v1/aspects/example:notes/locate", json!({"ids": [id, other]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v[&id].as_array().and_then(|c| c.last()).and_then(|n| n["node"].as_str()), Some(node.as_str()), "{v}");
+        assert!(v[&other].is_null(), "{v}");
+        let (_, v) = call(&e, reqwest::Method::POST, &tok, "/v1/aspects/example:notes/locate", Some(json!({"ids": [id]}))).await;
+        assert!(v[&id].is_null(), "not readable for this person: {v}");
     });
 }
 
