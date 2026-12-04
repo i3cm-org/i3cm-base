@@ -16,6 +16,12 @@
 //!   replacement characters, empty.
 //! - `html_to_md` (feature `html`): HTML to Markdown with `htmd`, without
 //!   active or invisible content.
+//! - [`template`] (feature `template`): named objects as JSON through a
+//!   template into Text, HTML, Markdown, Typst or LaTeX, every value escaped
+//!   for the target.
+//! - [`merge`] (feature `merge`, mail merge): the HTML and text parts of a
+//!   mail from a template, a letterhead and one data set, ready for e-mail
+//!   clients; built on `template`.
 //!
 //! Untrusted input: Markdown is read in linear time. Raw HTML is read only
 //! up to 400 000 tags per document and 2 000 levels of nesting
@@ -30,6 +36,10 @@ use serde::{Deserialize, Serialize};
 mod htmltext;
 #[cfg(feature = "html")]
 mod html;
+#[cfg(feature = "merge")]
+pub mod merge;
+#[cfg(feature = "template")]
+pub mod template;
 #[cfg(feature = "html")]
 pub use html::{html_to_md, promote_headers};
 

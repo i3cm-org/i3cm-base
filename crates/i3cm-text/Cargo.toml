@@ -12,9 +12,24 @@ htmd = { version = "0.6", optional = true }
 html2text = "0.15"
 html5ever = "0.35"
 serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+# feature `template` (and `merge`)
+minijinja = { version = "3", default-features = false, features = ["builtins", "macros", "fuel", "serde"], optional = true }
+# feature `merge`
+css-inline = { version = "0.23", default-features = false, optional = true }
+imagesize = { version = "0.15", optional = true }
+lol_html = { version = "3", optional = true }
+resvg = { version = "0.49", default-features = false, features = ["text", "raster-images"], optional = true }
 
 [features]
 default = ["serde"]
 serde = ["dep:serde"]
 # HTML -> Markdown (htmd); off for slim WASM workers.
 html = ["dep:htmd"]
+# Templates: named objects as JSON through a template (MiniJinja) into Text, HTML, Markdown,
+# Typst or LaTeX, values escaped for the target.
+template = ["dep:minijinja", "dep:serde_json"]
+# Mail merge (Serienbrief) on top of `template`: a mail body per data set, framed by a
+# letterhead, Markdown to HTML, CSS inlined, images embedded (SVG rasterized), text part.
+# Off by default: it is large.
+merge = ["template", "pulldown-cmark/html", "dep:css-inline", "dep:imagesize", "dep:lol_html", "dep:resvg"]
