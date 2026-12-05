@@ -44,8 +44,8 @@ The frame fills `data-attr="<key>"` with the values of the aspect attribute `<ke
 the server sends them as `display` beside `values` in the node details
 (`GET /v1/aspects/{aspect}/node`); values without display texts are shown as they are. The Details
 tab shows the same texts. Components still get the raw values in `context.attrs`, and `{<key>}` in
-the `params` of a `<base-action>` is filled with the raw value. `modules/base.html` holds the templates of the module `base`
-(mailbox, recipients).
+the `params` of a `<base-action>` is filled with the raw value. `modules/base.html` holds the
+templates of the module `base` (mailbox, recipients).
 
 ## Code of a module in the browser
 
@@ -605,7 +605,10 @@ it is not kept for a later reload, so it does not reappear after the form is sav
 `confirm` (optional) asks first, `appearance` sets the button style. `data-confirm-label="<key>"`
 names the question as a text of the module's `.ftl` files (the module of `op`), asked in the user's
 language; `confirm` is the fallback when the key has no text. If neither gives a text, the key
-itself is asked: a confirmation is never skipped.
+itself is asked: a confirmation is never skipped. The frame takes a module's texts from
+`GET /v1/modules` (`i18n`); the server currently sends them only for modules with browser code, so
+for a module with templates only, `confirm` is what is asked (the same holds for `data-label` in
+tool pages and `data-title-key`).
 
 ### Answer of an operation
 
@@ -750,7 +753,8 @@ property its authenticated `fetch`, so all data still comes from the public API.
 offered when its module has at least one aspect in the tenant (inactive modules have none).
 
 An element with `data-label="<key>"` inside a page template gets the module's text for that key
-(from its `.ftl` files, in the user's language); without such a text it keeps its own content.
+(from its `.ftl` files, in the user's language), which replaces the element's whole content;
+without such a text the element keeps its own content.
 This differs from node templates, where `data-label` names the label of an aspect attribute (or
 the text `<ns>-<aspect>--label-<key>`).
 
@@ -821,8 +825,8 @@ Files are previewed by type (text, Markdown, sandboxed HTML, images, PDF) or dow
 
 A folder of an object (a sub node declared with `folder: true`, node id `f:<id>:<key>`) has no
 details on the server, so the frame does not ask for them and shows only Contents and Index. When
-the details of any other node cannot be read, the error is shown above the tabs (in place of the
-module template); the tabs are still offered.
+the details of any other node cannot be read, the error is shown above the tabs in place of the
+module template; the tabs are still offered, for an object without Details and Files.
 
 Known limits: the tree has no virtual scrolling (Fluent's tree renders every loaded item; paging
 keeps it bounded); opening a node by link or address does not expand the tree to it; columns

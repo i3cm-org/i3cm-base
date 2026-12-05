@@ -184,7 +184,7 @@ async function signOut() {
 function resetSession() {
   token = null; store("token");
   // nothing of the previous session stays: catalog, module code state, templates, load errors
-  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); lastAction = null;
+  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); lastAction = null;
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
   current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
@@ -480,6 +480,8 @@ customElements.define("base-action", BaseAction);
 const loadedModules = new Set();
 /** Active modules with browser code: name -> { ui, i18n } (from GET /v1/modules). */
 let moduleInfo = new Map();
+/** Texts of every active module the server sends them for: name -> { lang: ftl }. */
+let moduleI18n = new Map();
 /** Modules the server reports without a template file (GET /v1/modules `template: false`): not asked for. */
 let noTemplate = new Set();
 async function loadModule(ns) {
@@ -521,7 +523,7 @@ const nsOf = (tag) => [...moduleInfo.keys()].filter((ns) => tag.startsWith(`${ns
 /** The translator of a module's texts (cached per module). */
 const moduleTexts = new Map();
 function textsOf(ns) {
-  if (!moduleTexts.has(ns)) moduleTexts.set(ns, translator(moduleInfo.get(ns)?.i18n ?? {}, navigator.language || "en"));
+  if (!moduleTexts.has(ns)) moduleTexts.set(ns, translator(moduleI18n.get(ns) ?? {}, navigator.language || "en"));
   return moduleTexts.get(ns);
 }
 /** An error as shown in the frame: the message and, below it, the next step (`hint`). */
@@ -642,7 +644,8 @@ async function select(aspect, entry, parentName) {
   $("#hint").hidden = true; $("#view").hidden = false;
   $("#title").textContent = entry.displayName || aspect;
   $("#meta").textContent = [entry.type, entry.id, entry.changedAt && new Date(entry.changedAt).toLocaleString(), entry.size != null && `${entry.size} bytes`].filter(Boolean).join(" · ");
-  if (entry.file) return tabs([["Preview", () => preview(aspect, entry.node, entry.name || entry.displayName)]]);
+  // a file has no template: what the node before showed above the tabs goes
+  if (entry.file) { $("#summary").replaceChildren(); return tabs([["Preview", () => preview(aspect, entry.node, entry.name || entry.displayName)]]); }
   let detail;
   // the entry of a view and a folder of an object have no details; everything else asks the server
   try { detail = entry.node && hasDetails(entry.node) ? await nodeDetail(aspect, entry.node) : { attributes: [], tabs: [], files: [] }; }
@@ -650,8 +653,8 @@ async function select(aspect, entry, parentName) {
   if (current?.entry !== entry) return;
   if (detail.node?.displayName) $("#title").textContent = detail.node.displayName;
   const isObject = !!(detail.node?.id || entry.id);
-  const summary = moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
-  // a node the server could not show says so (the tabs below may still work)
+  // a node the server could not show says so instead of its template (the tabs below may still work)
+  const summary = detail.error ? null : moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
   $("#summary").replaceChildren(summary ?? (detail.error ? errorView(detail.error) : ""));
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // after an operation the node is shown again once; its answer stays under the button that ran it
@@ -675,11 +678,12 @@ async function select(aspect, entry, parentName) {
     });
   });
   tabs([
-    ...(isObject ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),
+    // without its details an object offers no Details and Files (they would be empty), only its versions
+    ...(isObject && !detail.error ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),
     ...(detail.tabs || []).map((t) => [t.label, async () => tabView(aspect, entry.node, t)]),
     [T("Contents"), async () => contentsView(aspect, entry)],
     [T("Index"), async () => indexView(aspect, entry, await nodeIndex(aspect, entry.node, entry.name))],
-    ...(isObject ? [[T("Files"), async () => filesView(aspect, entry.node, detail.files || [], detail.node?.id ?? entry.id)]] : []),
+    ...(isObject && !detail.error ? [[T("Files"), async () => filesView(aspect, entry.node, detail.files || [], detail.node?.id ?? entry.id)]] : []),
     ...(isObject ? [[T("Versions"), async () => versionsView(detail.node?.id ?? entry.id)]] : []),
   ]);
   if (isObject) showLocks(detail.node?.id ?? entry.id, entry);
@@ -837,7 +841,7 @@ function moduleFileActions(id, name, out) {
       if (!yes) return;
       box.append(el("fluent-button", { size: "small", onclick: async () => {
         // what the action shows is wired like any module element (api, texts, language, theme)
-        try { await a.run({ id, name, api, show: (e) => { out.replaceChildren(e); wireModules(out, {}); } }); }
+        try { await a.run({ id, name, api, show: (e) => { out.replaceChildren(...[e].filter((x) => x != null)); wireModules(out, {}); } }); }
         catch (e) { out.replaceChildren(errorView(e)); }
       } }, label && label !== a.labelKey ? label : a.label));
     }).catch(() => {});
@@ -886,6 +890,8 @@ async function start() {
   const aspects = await (await api("/v1/aspects")).json();
   const mods = await api("/v1/modules").then((r) => r.json()).catch(() => []);
   moduleInfo = new Map(mods.filter((m) => m.active && m.ui).map((m) => [m.name, { ui: m.ui, i18n: m.i18n ?? {} }]));
+  // texts also of modules without browser code (templates, actions, tool pages), where the server sends them
+  moduleI18n = new Map(mods.filter((m) => m.active && m.i18n).map((m) => [m.name, m.i18n]));
   noTemplate = new Set(mods.filter((m) => m.template === false).map((m) => m.name));
   const names = new Set([...aspects.filter((a) => a.name.includes(":")).map((a) => a.name.split(":")[0]), ...moduleInfo.keys()]);
   await Promise.all([...names].map(loadModule));
