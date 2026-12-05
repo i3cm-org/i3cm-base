@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readPages, placePages, pageKey, parsePageKey, legacyPages, templateOf } from "../lib/pages.js";
+import { readPages, placePages, pageKey, parsePageKey, templateOf } from "../lib/pages.js";
 
 // A mock of GET /v1/ui/pages for a tenant administrator who also connects mailboxes.
 const ANSWER = [
@@ -49,13 +49,6 @@ test("addresses of pages", () => {
   assert.deepEqual(parsePageKey("_/admin"), { frame: true, module: null, name: "admin" });
   assert.deepEqual(parsePageKey("_/profiles/mail"), { frame: true, module: "mail", name: "profiles" });
   for (const bad of ["", "a/b/c", "_/", "_/Bad", "A/b", "../x", "_/a/b/c", null]) assert.equal(parsePageKey(bad), null, String(bad));
-});
-
-test("a server without the list (0.11): tool page templates, devices, admin pages by the probe", () => {
-  const t = [{ page: "studio", title: "Studio" }, { page: "tasks", name: "main", title: "Calendar" }, { page: "x y" }, { page: "postzugang", name: "drone" }];
-  assert.deepEqual(legacyPages(t, false).map((p) => [p.key, p.level, p.title]), [
-    ["studio/main", "work", "Studio"], ["tasks/main", "work", "Calendar"], ["_/devices", "self", "Devices"]]);
-  assert.deepEqual(legacyPages([], true).map((p) => p.key), ["_/devices", "_/modules", "_/drones"]);
 });
 
 test("the template of a page", () => {

@@ -74,23 +74,6 @@ export function placePages(pages) {
   return { work: pages.filter((p) => p.level === "work"), self: [...self.filter((p) => p.frame), ...self.filter((p) => !p.frame)], admin: groups };
 }
 
-/**
- * The pages of a server without GET /v1/ui/pages (0.11): one `work` page per tool page template
- * (`templates`: [{page, name?, title}]) without `data-name` or named `main` (the others belong to
- * levels such a server cannot check), Devices for everyone, Modules and Drones for tenant
- * administrators (`admin`: the frame's probe).
- */
-export function legacyPages(templates, admin) {
-  const out = [];
-  for (const t of templates) {
-    if (!NAME.test(t.page ?? "") || (t.name && t.name !== "main")) continue;
-    out.push({ module: t.page, name: "main", level: "work", title: t.title || t.page });
-  }
-  out.push({ frame: true, name: "devices", level: "self", title: "Devices" });
-  if (admin) out.push({ frame: true, name: "modules", level: "tenantadmin", title: "Modules" }, { frame: true, name: "drones", level: "tenantadmin", title: "Drones" });
-  return readPages(out);
-}
-
 /** The template of a page among the module templates ([{page, name}]): `data-name`, for `main` also one without. */
 export function templateOf(templates, module, name) {
   return templates.find((t) => t.page === module && (t.name || "main") === name) ?? null;

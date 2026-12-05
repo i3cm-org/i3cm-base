@@ -17,10 +17,10 @@ import "./components/object-form.js";
 import "./components/action-result.js";
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
-import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
+import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
-import { readPages, placePages, parsePageKey, legacyPages, templateOf, ADMIN_LEVELS } from "./lib/pages.js";
+import { readPages, placePages, parsePageKey, templateOf, ADMIN_LEVELS } from "./lib/pages.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -191,7 +191,7 @@ function resetSession() {
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
-  current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#admin").hidden = true; $("#self-pages").replaceChildren(); pages = []; closeMenu(); hidePage();
+  current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#self-pages").replaceChildren(); pages = []; closeMenu(); hidePage();
   show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
@@ -202,7 +202,6 @@ $("#login form").addEventListener("submit", async (ev) => {
   catch (e) { $("#login-error").textContent = e.error_id === "auth.not_signed_in" ? T("The token was not accepted.") : e.message; }
 });
 $("#logout").addEventListener("click", () => signOut());
-$("#admin").addEventListener("click", () => openPage("_/admin", { push: true }));
 // the person menu closes with Escape and with a click elsewhere
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("#person").open) { closeMenu(); $("#user").focus(); } });
 document.addEventListener("click", (e) => { if (!$("#person").contains(e.target)) closeMenu(); });
@@ -336,6 +335,7 @@ $("#tree").addEventListener("change", (ev) => {
   const item = ev.target.closest?.("fluent-tree-item");
   if (!item?.selected) return;
   const i = info.get(item);
+  if (i?.page) return openPage(i.page, { push: true });
   if (!i || i.more || !i.entry) return;
   select(i.aspect, i.entry, i.parentName);
 });
@@ -606,15 +606,8 @@ function moduleSummary(aspect, type, detail) {
 /** The pages listed for the caller (lib/pages.js readPages). */
 let pages = [];
 function pageTemplates() { return [...$("#module-templates").querySelectorAll("template[data-page]")].map((t) => ({ page: t.dataset.page, name: t.dataset.name, el: t })); }
-/** The pages of this server: its list, or (a server without it) the tool page templates and the frame's pages. */
-async function loadPages(admin) {
-  try { return readPages(await (await api("/v1/ui/pages")).json()); }
-  catch (e) {
-    // only a server without the list; a lapsed session or a failing server is not hidden behind the old pages
-    if (e?.status !== 404) throw e;
-    return legacyPages(pageTemplates().map((t) => ({ page: t.page, name: t.name, title: toolPageTitle(t.el, textsOf(t.page)) })), await admin());
-  }
-}
+/** The pages the server lists for the caller; the frame ships with its server, so a failure stops the start (no silent fallback). */
+async function loadPages() { return readPages(await (await api("/v1/ui/pages")).json()); }
 /** The title of a page: the module's text for its key in the user's language, else the server's title; the frame's own in the frame's language. */
 function pageTitle(p) { return p.frame ? T(p.title) : moduleText(p.titleKey, textsOf(p.module)) ?? p.title; }
 /** A link to a page; a link to the page already in the address opens it again (no hashchange then). */
@@ -626,8 +619,19 @@ function renderPages() {
   const { work, self, admin } = placePages(pages);
   $("#pages").replaceChildren(...work.map((p) => el("fluent-button", { appearance: "transparent", onclick: () => openPage(p.key, { push: true }) }, pageTitle(p))));
   $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { class: "menu-item" })));
-  $("#admin").hidden = admin.length === 0;
+  // the administration levels: a node "Administration" at the end of the tree, one child per module
+  // (the frame's own pages first), the pages below; the node itself opens the overview
+  $("#tree").querySelector(":scope > .admin-node")?.remove();
+  if (admin.length) {
+    const leaf = (p) => { const it = el("fluent-tree-item", {}, pageTitle(p)); info.set(it, { page: p.key }); return it; };
+    const node = el("fluent-tree-item", { class: "admin-node" }, T("Administration"),
+      ...admin.map((g) => { const it = el("fluent-tree-item", { slot: "item" }, g.module ?? T("This tenant"), ...g.pages.map((p) => { const l = leaf(p); l.slot = "item"; return l; })); info.set(it, { page: "_/admin" }); return it; }));
+    info.set(node, { page: "_/admin" });
+    $("#tree").append(node);
+  }
 }
+/** Whether the caller has any page of the administration levels. */
+const hasAdmin = () => pages.some((p) => ADMIN_LEVELS.includes(p.level));
 /** The frame's own pages. */
 const FRAME_PAGES = {
   admin: () => showAdmin(),
@@ -653,7 +657,7 @@ function pageArea() {
 function openPage(key, { push = false } = {}) {
   const k = parsePageKey(key);
   const listed = k && pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name);
-  const isAdmin = k?.frame && !k.module && k.name === "admin" && !$("#admin").hidden;
+  const isAdmin = k?.frame && !k.module && k.name === "admin" && hasAdmin();
   current = null;
   if (!listed && !isAdmin) { pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available."))); return; }
   const h = `#${q({ p: isAdmin ? "_/admin" : listed.key })}`;
@@ -996,9 +1000,7 @@ async function start() {
   await Promise.all([...names].map(loadModule));
   const tree = $("#tree");
   tree.replaceChildren(...aspects.map((a) => treeItem(a.name, { node: "", file: false, displayName: a.displayName || a.name, name: a.displayName || a.name }, "")));
-  // without a list of pages on the server: the control panel only for tenant administrators (others get 404)
-  const admin = () => fetch(config.apiBase + "/v1/workers", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false);
-  pages = await loadPages(admin);
+  pages = await loadPages();
   // the templates of listed pages also of modules whose aspects the caller does not read
   await Promise.all([...new Set(pages.filter((p) => !p.frame && !names.has(p.module)).map((p) => p.module))].map(loadModule));
   renderPages();
@@ -1139,4 +1141,5 @@ function showModules() {
 const invite = inviteFromHash(location.hash);
 if (invite) redeemInvite(invite).catch(() => show("#login"));
 // signed in by the device cookie, or not
-else start().catch(() => show("#login"));
+// a start that fails for another reason than a missing session says why (no silent fallback)
+else start().catch((e) => { show("#login"); if (e?.status && e.status !== 401) $("#login-error").textContent = e.message; });
