@@ -424,13 +424,6 @@ class BaseGridView extends HTMLElement {
 }
 customElements.define("base-grid-view", BaseGridView);
 
-/**
- * <base-action op="tasks/complete" params='{"id": "{id}"}' confirm="…">Done</base-action>: a button in a
- * module snippet that runs an operation of a module (POST /v1/modules/{module}/ops/{op}) without code
- * of its own. `{id}` and `{<attribute key>}` in `params` take values of the shown node (a whole string
- * "{x}" keeps the value's type). Errors of the server are shown next to the button; after success it
- * fires `done` and the frame reloads the node. The server checks everything, as for any order.
- */
 /** The answer area of an operation `op` (`module/op`): texts of its module, downloads, "Open". */
 function actionResult(op, call = api) {
   const out = el("base-action-result");
@@ -439,6 +432,13 @@ function actionResult(op, call = api) {
   out.addEventListener("open", (ev) => { location.hash = q({ a: "_id", n: `o:${ev.detail}` }); });
   return out;
 }
+/**
+ * <base-action op="tasks/complete" params='{"id": "{id}"}' confirm="…">Done</base-action>: a button in a
+ * module snippet that runs an operation of a module (POST /v1/modules/{module}/ops/{op}) without code
+ * of its own. `{id}` and `{<attribute key>}` in `params` take values of the shown node (a whole string
+ * "{x}" keeps the value's type). Errors of the server are shown next to the button; after success it
+ * fires `done` and the frame reloads the node. The server checks everything, as for any order.
+ */
 class BaseAction extends HTMLElement {
   // properties set before the upgrade (snippets are filled while still detached) are kept
   constructor() { super(); this.context ??= { id: null, attrs: {} }; this.api ??= api; }
