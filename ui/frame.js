@@ -15,7 +15,7 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
-import { answerOf, writtenOf, refreshPlan, matchEntries } from "./lib/action-result.js";
+import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
@@ -548,7 +548,12 @@ document.addEventListener("i3cm-changed", (ev) => {
   // an open form keeps its edits and its lock: only its own save shows the object again
   const form = formOpen();
   if (form && !form.contains(ev.target) && ev.target !== form) return;
-  if (current) select(current.aspect, current.entry, current.parentName);
+  if (!current) return;
+  // the tree too: names and counts of the entries that show the node, and what lies below it
+  const { aspect, entry, parentName } = current;
+  const id = entry.id ?? (entry.node?.startsWith("o:") ? entry.node.slice(2) : null);
+  for (const item of refreshPlan(unknownWrite(id), id, loadedItems(aspect, entry)).reload) refreshItem(item);
+  select(aspect, entry, parentName);
 });
 /** Fill a module template: `data-attr` takes the attribute values by key (enum values as their texts), `data-field` a field of the node. */
 function moduleSummary(aspect, type, detail) {
