@@ -16,14 +16,14 @@ use minijinja::Value;
 use serde::{Deserialize, Serialize};
 
 use super::fill::{fill, has_content_slot, normalize_newlines};
-use super::{Assets, Data, Error, html_to_text, is_remote};
+use super::{Assets, Data, Error, ErrorKind, html_to_text, is_remote};
 use crate::markdown::{link_allowed, markdown_to_html, markdown_to_text};
 use crate::template::{Target, escape_html};
 
 type Result<T> = std::result::Result<T, Error>;
 
 macro_rules! bail {
-    ($($t:tt)*) => { return Err(Error(format!($($t)*))) };
+    ($kind:ident, $($t:tt)*) => { return Err(Error::new(ErrorKind::$kind, format!($($t)*))) };
 }
 
 /// The format of a body.
@@ -43,7 +43,7 @@ impl Format {
             "md" | "markdown" => Ok(Format::Md),
             "html" | "htm" => Ok(Format::Html),
             "txt" | "text" => Ok(Format::Txt),
-            other => bail!("cannot tell the body format from `{other}`; use md, html or txt"),
+            other => bail!(Content, "cannot tell the body format from `{other}`; use md, html or txt"),
         }
     }
 }
@@ -73,10 +73,10 @@ impl Letterhead {
         let html = normalize_newlines(html);
         let txt = txt.map(normalize_newlines);
         if !has_content_slot(&html) {
-            bail!("letterhead layout.html lacks {{{{ content }}}}");
+            bail!(Content, "letterhead layout.html lacks {{{{ content }}}}");
         }
         if txt.as_deref().is_some_and(|t| !has_content_slot(t)) {
-            bail!("letterhead layout.txt lacks {{{{ content }}}}");
+            bail!(Content, "letterhead layout.txt lacks {{{{ content }}}}");
         }
         Ok(Self { html, txt })
     }
@@ -123,7 +123,7 @@ impl Body {
     pub fn fields(&self) -> Result<Vec<String>> {
         let mut v = Vec::new();
         let mut add = |s: &str, what: &str| -> Result<()> {
-            v.extend(super::variables(s).map_err(|e| Error(format!("{what}: {e}")))?);
+            v.extend(super::variables(s).map_err(|e| e.within(what))?);
             Ok(())
         };
         if self.placeholders {
@@ -249,7 +249,7 @@ fn settings<'h, 's>(handlers: Vec<Handler<'h, 's>>) -> RewriteStrSettings<'h, 's
 }
 
 fn rewrite_err(e: lol_html::errors::RewritingError) -> Error {
-    Error(format!("HTML: {e}"))
+    Error::new(ErrorKind::Content, format!("HTML: {e}"))
 }
 
 /// The content of an HTML document's body, and its head's `<style>` blocks and stylesheet links
@@ -330,7 +330,41 @@ fn strip_font_rules(css: &str) -> (String, bool) {
     // ASCII lowercasing keeps byte offsets, so one lowercase copy serves the whole scan; the next
     // position of each token is searched again only once the scan has passed it (linear)
     let lower = css.to_ascii_lowercase();
-    let find = |token: &str, from: usize| lower[from..].find(token).map(|i| from + i);
+    // positions inside strings and comments do not count (`content: "@import"`)
+    let mut quoted = vec![false; css.len()];
+    {
+        let b = css.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let start = i;
+            let end = match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'*') => css[i + 2..].find("*/").map(|e| i + 2 + e + 2).unwrap_or(b.len()),
+                q @ (b'"' | b'\'') => {
+                    let mut j = i + 1;
+                    while j < b.len() && b[j] != q && !css_newline(b[j]) {
+                        j += if b[j] == b'\\' { escape_len(css, j) } else { 1 };
+                    }
+                    (j + 1).min(b.len())
+                }
+                b'\\' => (i + escape_len(css, i)).min(b.len()),
+                _ => i + 1,
+            };
+            if end > start + 1 || b[start] == b'\\' {
+                quoted[start..end].iter_mut().for_each(|q| *q = true);
+            }
+            i = end;
+        }
+    }
+    let find = |token: &str, from: usize| {
+        let mut from = from;
+        while let Some(i) = lower[from..].find(token).map(|i| from + i) {
+            if !quoted[i] {
+                return Some(i);
+            }
+            from = i + 1;
+        }
+        None
+    };
     let mut out = String::new();
     let mut removed = false;
     let mut pos = 0;
@@ -347,11 +381,13 @@ fn strip_font_rules(css: &str) -> (String, bool) {
             break;
         };
         out.push_str(&css[pos..i]);
+        // a blank where the rule was: the pieces around it must not join (`</sty` + `le>`)
+        out.push(' ');
         removed = true;
         let end = if Some(i) == import {
-            css[i..].find(';').map(|e| i + e + 1)
+            (i..css.len()).find(|&e| css.as_bytes()[e] == b';' && !quoted[e]).map(|e| e + 1)
         } else {
-            css[i..].find('{').and_then(|o| css[i + o..].find('}').map(|e| i + o + e + 1))
+            (i..css.len()).find(|&e| css.as_bytes()[e] == b'}' && !quoted[e]).map(|e| e + 1)
         };
         pos = end.unwrap_or(css.len()).max(i + 1);
     }
@@ -447,51 +483,182 @@ pub(crate) fn decode_entities(s: &str) -> String {
     out
 }
 
-/// The first remote target of `url(…)` or `@import` in CSS (escapes `\` read as the character).
-fn remote_in_css(css: &str) -> Option<String> {
-    let css: String = {
-        // CSS escapes: `\68 ttp` and `\h` are `h`
-        let mut out = String::new();
-        let mut it = css.chars().peekable();
-        while let Some(c) = it.next() {
-            if c != '\\' {
-                out.push(c);
-                continue;
+/// CSS with its escapes read: `\68 ttp` and `\h` are `h`.
+fn unescape_css(css: &str) -> String {
+    let mut out = String::new();
+    let mut it = css.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 && it.peek().is_some_and(char::is_ascii_hexdigit) {
+            hex.push(it.next().unwrap_or('0'));
+        }
+        if hex.is_empty() {
+            if let Some(n) = it.next() {
+                out.push(n);
             }
-            let mut hex = String::new();
-            while hex.len() < 6 && it.peek().is_some_and(char::is_ascii_hexdigit) {
-                hex.push(it.next().unwrap_or('0'));
-            }
-            if hex.is_empty() {
-                if let Some(n) = it.next() {
-                    out.push(n);
-                }
-            } else {
-                out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));
-                if it.peek().is_some_and(|c| c.is_whitespace()) {
-                    it.next();
-                }
+        } else {
+            out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));
+            if it.peek().is_some_and(|c| c.is_whitespace()) {
+                it.next();
             }
         }
-        out
+    }
+    out
+}
+
+/// CSS read as a browser tokenizes it, as far as references go: the `url(…)` (byte range of the
+/// argument and its target, blanks and quotes removed), and the text outside comments and
+/// strings.
+#[derive(Default)]
+struct CssScan {
+    /// per `url(…)`: the byte range of its argument, its target, and whether it is a quoted
+    /// target closed by its quote and then `)`
+    urls: Vec<(std::ops::Range<usize>, String, bool)>,
+    plain: String,
+    /// An escape outside strings that reads as a letter, digit, quote, `/`, `*`, `(` or `)`, or a
+    /// backslash in a `url()` target: a reference could hide behind it.
+    escaped: bool,
+}
+
+/// CSS whitespace (not Unicode blanks such as NBSP, which CSS reads as part of a name).
+const CSS_BLANKS: [char; 5] = [' ', '\t', '\n', '\r', '\x0c'];
+
+/// A newline for CSS: it ends a bad string.
+fn css_newline(b: u8) -> bool {
+    matches!(b, b'\n' | b'\r' | 0x0c)
+}
+
+/// The length of an escape starting at the backslash at `j`: the backslash and the character
+/// after it (none at the end), so that indices stay on character boundaries.
+fn escape_len(s: &str, j: usize) -> usize {
+    1 + s[j + 1..].chars().next().map_or(0, char::len_utf8)
+}
+
+fn css_scan(css: &str) -> CssScan {
+    let bytes = css.as_bytes();
+    let mut out = CssScan::default();
+    let mut i = 0;
+    let mut plain_from = 0;
+    let cut = |out: &mut CssScan, upto: usize, from: &mut usize| {
+        out.plain.push_str(&css[*from..upto]);
     };
-    let lower = css.to_ascii_lowercase();
-    let mut targets = Vec::new();
-    for (i, _) in lower.match_indices("url(") {
-        let rest = &css[i + 4..];
-        let end = rest.find(')').unwrap_or(rest.len());
-        targets.push(rest[..end].trim().trim_matches(['"', '\'']).trim().to_string());
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                cut(&mut out, i, &mut plain_from);
+                out.plain.push(' ');
+                i = css[i + 2..].find("*/").map(|e| i + 2 + e + 2).unwrap_or(bytes.len());
+                plain_from = i;
+            }
+            q @ (b'"' | b'\'') => {
+                cut(&mut out, i, &mut plain_from);
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != q && !css_newline(bytes[j]) {
+                    j += if bytes[j] == b'\\' { escape_len(css, j) } else { 1 };
+                }
+                let j = j.min(bytes.len());
+                out.plain.push_str("\"\"");
+                i = j + 1;
+                plain_from = i.min(bytes.len());
+            }
+            b'\\' => {
+                // an escape is always part of a name for CSS, never a quote, comment or
+                // parenthesis; what matters is a letter or `-` it stands for, which could spell
+                // `url`, `image-set` or `import` (`\72`, `\u`, `\2d`); `\:`, `\/`, `\32`, `\9` are fine
+                let hex: String = css[i + 1..].chars().take_while(char::is_ascii_hexdigit).take(6).collect();
+                let c = if hex.is_empty() { css[i + 1..].chars().next() } else { u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) };
+                if c.is_some_and(|c| c.is_ascii_alphabetic() || c == '-') {
+                    out.escaped = true;
+                }
+                i += escape_len(css, i);
+            }
+            b'u' | b'U'
+                if css.get(i..i + 4).is_some_and(|w| w.eq_ignore_ascii_case("url("))
+                    && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-' || bytes[i - 1] == b'_')) =>
+            {
+                let start = i + 4;
+                let rest = &css[start..];
+                let lead = rest.len() - rest.trim_start_matches(CSS_BLANKS).len();
+                let arg_str = &rest[lead..];
+                let arg = arg_str.as_bytes();
+                // a quoted target may hold `)`; it ends at its quote or a newline
+                let mut clean = false;
+                let end = match arg.first() {
+                    Some(&q) if q == b'"' || q == b'\'' => {
+                        let mut j = 1;
+                        while j < arg.len() && arg[j] != q && !css_newline(arg[j]) {
+                            j += if arg[j] == b'\\' { escape_len(arg_str, j) } else { 1 };
+                        }
+                        let after = (lead + j + 1).min(rest.len());
+                        let close = rest[after..].find(')').map(|k| after + k);
+                        clean = j < arg.len() && arg[j] == q && close.is_some_and(|c| rest[after..c].trim_matches(CSS_BLANKS).is_empty());
+                        close.unwrap_or(rest.len())
+                    }
+                    _ => rest.find(')').unwrap_or(rest.len()),
+                };
+                let target = rest[..end].trim_matches(CSS_BLANKS).trim_matches(['"', '\'']).trim_matches(CSS_BLANKS).to_string();
+                if target.contains('\\') {
+                    out.escaped = true;
+                }
+                out.urls.push((start..start + end, target, clean));
+                i = start + end + 1;
+            }
+            _ => i += 1,
+        }
     }
-    // every quoted string too: `@import "…"`, `image-set("…")`, `src("…")`
-    let mut rest = css.as_str();
-    while let Some(i) = rest.find(['"', '\'']) {
-        let q = &rest[i..i + 1];
-        let inner = &rest[i + 1..];
-        let end = inner.find(q).unwrap_or(inner.len());
-        targets.push(inner[..end].trim().to_string());
-        rest = inner.get(end + 1..).unwrap_or("");
+    if plain_from < bytes.len() {
+        cut(&mut out, bytes.len(), &mut plain_from);
     }
-    targets.into_iter().find(|t| is_remote(t))
+    out
+}
+
+/// A reference as a URL parser reads it: escapes read, tabs and line breaks gone.
+fn css_reference(s: &str) -> String {
+    unescape_css(s).chars().filter(|c| !matches!(c, '\t' | '\n' | '\r' | '\x0c')).collect::<String>().trim().to_string()
+}
+
+/// The first CSS construct that refers to a file by a string (`@import "…"`, `image-set("…")`,
+/// `src("…")`), in the text outside comments and strings, escapes read.
+fn string_reference(css: &str) -> Option<&'static str> {
+    let plain: String = unescape_css(&css_scan(css).plain).to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    [("@import", "@import"), ("image-set(", "image-set()"), ("src(", "src()")].into_iter().find(|(k, _)| plain.contains(k)).map(|(_, n)| n)
+}
+
+/// The first remote target of a `url(…)` of CSS (references by string, `@import "…"` or
+/// `image-set("…")`, are refused as such when embedding, see [`string_reference`]).
+fn remote_in_css(css: &str) -> Option<String> {
+    css_scan(css).urls.into_iter().map(|(_, t, _)| css_reference(&t)).find(|t| is_remote(t))
+}
+
+/// CSS with each `url(…)` target passed through `f`: `Some` replaces it, `None` keeps it. A
+/// target hidden by escapes (`u\72l(`, `url(\6a avascript:…)`) is refused, as the check could not
+/// see it.
+fn rewrite_css_urls(css: &str, f: &mut dyn FnMut(&str) -> Option<String>) -> Result<String> {
+    let scan = css_scan(css);
+    if scan.escaped {
+        bail!(Content, "CSS: an escape that could hide a url() (`\\72`, `\\22`, `\\` in url()); write it plainly");
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut pos = 0;
+    for (range, target, clean) in scan.urls {
+        match f(&target) {
+            Some(new) => {
+                out.push_str(&css[pos..range.start]);
+                out.push_str(&new);
+                pos = range.end;
+            }
+            // a kept target holding `)` or a quote may have been read across a construct a
+            // browser ends earlier (`url(\u{a0}"#)"…`), swallowing what follows
+            None if !clean && target.contains(['(', ')', '"', '\'']) => bail!(Content, "CSS: url({target}) is not a plain target"),
+            None => {}
+        }
+    }
+    out.push_str(&css[pos..]);
+    Ok(out)
 }
 
 /// SVG to PNG at twice the display size; returns PNG and display size.
@@ -508,7 +675,7 @@ fn rasterize_svg(
         resolve_string: Box::new(|_, _| None),
     };
     let opt = resvg::usvg::Options { fontdb: fonts.clone(), resources_dir: None, image_href_resolver, ..Default::default() };
-    let tree = resvg::usvg::Tree::from_data(bytes, &opt).map_err(|e| Error(format!("invalid SVG: {e}")))?;
+    let tree = resvg::usvg::Tree::from_data(bytes, &opt).map_err(|e| Error::new(ErrorKind::Asset, format!("invalid SVG: {e}")))?;
     let size = tree.size();
     let (sw, sh) = (size.width(), size.height());
     let (dw, dh) = match (width, height) {
@@ -520,16 +687,16 @@ fn rasterize_svg(
     let pw = (dw * 2.0).round().max(1.0) as u32;
     let ph = (dh * 2.0).round().max(1.0) as u32;
     if u64::from(pw) * u64::from(ph) > MAX_SVG_PIXELS {
-        bail!("SVG too large to rasterize ({pw}×{ph} pixels)");
+        bail!(Limit, "SVG too large to rasterize ({pw}×{ph} pixels)");
     }
     *pixels += u64::from(pw) * u64::from(ph);
     if *pixels > MAX_SVG_PIXELS_TOTAL {
-        bail!("the SVG images of the mail need more than {MAX_SVG_PIXELS_TOTAL} pixels together");
+        bail!(Limit, "the SVG images of the mail need more than {MAX_SVG_PIXELS_TOTAL} pixels together");
     }
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or_else(|| Error("SVG too large".into()))?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or_else(|| Error::new(ErrorKind::Limit, "SVG too large"))?;
     let t = resvg::tiny_skia::Transform::from_scale(pw as f32 / sw, ph as f32 / sh);
     resvg::render(&tree, t, &mut pixmap.as_mut());
-    let png = pixmap.encode_png().map_err(|e| Error(format!("PNG encoding: {e}")))?;
+    let png = pixmap.encode_png().map_err(|e| Error::new(ErrorKind::Asset, format!("PNG encoding: {e}")))?;
     Ok((png, dw.round() as u32, dh.round() as u32))
 }
 
@@ -582,9 +749,9 @@ fn load_image(
         Some((b, m)) => (b, Some(m)),
         None => {
             if is_remote(src) {
-                bail!("is a remote reference; add the image as an asset or use images as links");
+                bail!(Asset, "is a remote reference; add the image as an asset or use images as links");
             }
-            let a = assets.get(src).ok_or_else(|| Error("is not among the assets".into()))?;
+            let a = assets.get(src).ok_or_else(|| Error::new(ErrorKind::Asset, "is not among the assets"))?;
             (a.bytes.clone(), a.media_type.clone())
         }
     };
@@ -598,13 +765,13 @@ fn load_image(
         };
         return Ok((img, dw, dh));
     }
-    let size = imagesize::blob_size(&bytes).map_err(|_| Error("not an image".into()))?;
+    let size = imagesize::blob_size(&bytes).map_err(|_| Error::new(ErrorKind::Asset, "not an image"))?;
     let mime = match imagesize::image_type(&bytes) {
         Ok(imagesize::ImageType::Png) => "image/png",
         Ok(imagesize::ImageType::Jpeg) => "image/jpeg",
         Ok(imagesize::ImageType::Gif) => "image/gif",
         Ok(imagesize::ImageType::Webp) => "image/webp",
-        _ => bail!("unsupported image type (PNG, JPEG, GIF, WebP or SVG)"),
+        _ => bail!(Asset, "unsupported image type (PNG, JPEG, GIF, WebP or SVG)"),
     };
     let ext = if mime == "image/jpeg" { "jpg" } else { &mime[6..] };
     let (iw, ih) = (size.width as u32, size.height as u32);
@@ -720,9 +887,9 @@ pub fn render(t: &Body, values: &Data, assets: &Assets) -> Result<Parts> {
 pub(crate) fn html_depth(what: &str, html: &str) -> Result<()> {
     match crate::htmltext::parse(html) {
         Ok((_, d)) if d <= MAX_HTML_DEPTH => Ok(()),
-        Ok((_, d)) => bail!("{what}: HTML nested {d} levels deep; at most {MAX_HTML_DEPTH}"),
-        Err(crate::htmltext::Refused::TooDeep) => bail!("{what}: HTML nested more than {} levels deep; at most {MAX_HTML_DEPTH}", crate::htmltext::MAX_DEPTH),
-        Err(r) => bail!("{what}: HTML too large to read ({r:?})"),
+        Ok((_, d)) => bail!(Limit, "{what}: HTML nested {d} levels deep; at most {MAX_HTML_DEPTH}"),
+        Err(crate::htmltext::Refused::TooDeep) => bail!(Limit, "{what}: HTML nested more than {} levels deep; at most {MAX_HTML_DEPTH}", crate::htmltext::MAX_DEPTH),
+        Err(r) => bail!(Limit, "{what}: HTML too large to read ({r:?})"),
     }
 }
 
@@ -801,9 +968,9 @@ fn postprocess(
     let mut extra_css = String::new();
     for href in stylesheets.into_inner() {
         if is_remote(&href) {
-            bail!("stylesheet {href} is a remote reference; add it as an asset");
+            bail!(Asset, "stylesheet {href} is a remote reference; add it as an asset");
         }
-        let a = assets.get(&href).ok_or_else(|| Error(format!("stylesheet {href} is not among the assets")))?;
+        let a = assets.get(&href).ok_or_else(|| Error::new(ErrorKind::Asset, format!("stylesheet {href} is not among the assets")))?;
         let raw = String::from_utf8_lossy(&a.bytes);
         let (css, stripped) = strip_font_rules(&raw);
         if stripped {
@@ -822,7 +989,7 @@ fn postprocess(
         .keep_link_tags(!embed)
         .extra_css((!extra_css.is_empty()).then(|| extra_css.into()))
         .build();
-    let inlined = inliner.inline(&pass1).map_err(|e| Error(format!("CSS inlining failed: {e}")))?;
+    let inlined = inliner.inline(&pass1).map_err(|e| Error::new(ErrorKind::Content, format!("CSS inlining failed: {e}")))?;
 
     // pass 3: images and preheader
     let preheader = match &t.preheader {
@@ -843,6 +1010,91 @@ fn postprocess(
         if f.is_none() {
             *f = Some(e);
         }
+    };
+    // an image as an inline part: its content id and display size (one part per source and size)
+    let embed_image = |src: &str, w: Option<u32>, h: Option<u32>| -> Result<(String, u32, u32)> {
+        // `./a.png` and `a.png` are one asset, so one part
+        let name = if src.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) { src.to_string() } else { super::normalize_name(src) };
+        let key = format!("{name}|{w:?}|{h:?}");
+        let mut c = cache.borrow_mut();
+        if !c.contains_key(&key) {
+            let n = c.len() + 1;
+            if n > MAX_IMAGES {
+                bail!(Limit, "more than {MAX_IMAGES} different images");
+            }
+            let (img, dw, dh) = load_image(src, w, h, n, assets, &fonts, &mut pixels.borrow_mut())?;
+            if img.filename.ends_with(".png") && is_svg(&[], None, src) {
+                *svg_seen.borrow_mut() = true;
+            }
+            let mut u = used.borrow_mut();
+            u.push(img);
+            c.insert(key.clone(), (u.len() - 1, dw, dh));
+        }
+        let (i, dw, dh) = c[&key];
+        Ok((used.borrow()[i].cid.clone(), dw, dh))
+    };
+    // the url() targets of CSS: dangerous ones emptied; when embedding, local images embedded and
+    // remote ones an error (as links, both are left as they are)
+    let css = |css: &str, block: bool| -> Result<String> {
+        // line ends as CSS preprocessing has them (CRLF, CR and FF are LF), so that `\` CR LF in
+        // a string reads as one continuation here as in a browser
+        let css = css.replace("\r\n", "\n").replace(['\r', '\x0c'], "\n");
+        let css = css.as_str();
+        // web fonts and imports of a <style> block go when embedding, as in stylesheet assets
+        let stripped;
+        let css = if block && embed {
+            let (c, any) = strip_font_rules(css);
+            if any {
+                removed.borrow_mut().push("web-font rules of <style>".into());
+            }
+            stripped = c;
+            stripped.as_str()
+        } else {
+            css
+        };
+        let mut err = None;
+        let out = rewrite_css_urls(css, &mut |raw| {
+            // as a URL parser reads it: without tabs and line breaks
+            let t: String = raw.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r' | '\x0c')).collect();
+            let t = t.as_str();
+            let lower = t.to_ascii_lowercase();
+            let scheme = t.find(':').filter(|&c| !t[..c].contains('/')).map(|c| &lower[..c]);
+            if lower.starts_with("data:image/") {
+                // an image as data, also SVG: CSS does not run it
+                None
+            } else if !link_allowed(t) {
+                removed.borrow_mut().push("dangerous CSS url()".into());
+                Some(String::new())
+            } else if t.is_empty() || t.starts_with('#') || matches!(scheme, Some("cid" | "about" | "tel" | "mailto")) || !embed {
+                // with images as links a local or remote target is left as it is
+                None
+            } else if is_remote(t) || scheme.is_some() {
+                // any other scheme (`https:/x`, `ftp:`) leaves the mail
+                err.get_or_insert(Error::new(ErrorKind::Asset, format!("CSS url({t}) is a remote reference; add it as an asset or use images as links")));
+                None
+            } else {
+                match embed_image(t, None, None) {
+                    Ok((cid, _, _)) => Some(format!("cid:{cid}")),
+                    Err(e) => {
+                        err.get_or_insert(e.within(&format!("CSS url({t})")));
+                        None
+                    }
+                }
+            }
+        })?;
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if embed {
+            if let Some(u) = remote_in_css(&out) {
+                bail!(Asset, "CSS url({u}) is a remote reference; add it as an asset or use images as links");
+            }
+            // references by string are not followed: only url() is embedded
+            if let Some(f) = string_reference(&out) {
+                bail!(Content, "CSS {f} is not supported when embedding images; use url()");
+            }
+        }
+        Ok(out)
     };
     // after inlining: the HTML parser has decoded every attribute once and written it again, so
     // what is checked here is what a mail client reads (`&#106;avascript:` was decoded there)
@@ -869,24 +1121,36 @@ fn postprocess(
                             removed.borrow_mut().push(format!("dangerous {l}="));
                             el.remove_attribute(&n);
                         } else if embed && LOADED_ATTRS.contains(&l.as_str()) && el.tag_name() != "img" && is_remote(&value) {
-                            fail(Error(format!("{l} {value} is a remote reference; add it as an asset or use images as links")));
+                            fail(Error::new(ErrorKind::Asset, format!("{l} {value} is a remote reference; add it as an asset or use images as links")));
                         }
-                    } else if l == "style"
-                        && embed
-                        && let Some(u) = remote_in_css(&value)
-                    {
-                        fail(Error(format!("CSS url({u}) is a remote reference; add it as an asset or use images as links")));
+                    } else if l == "style" {
+                        match css(&value, false) {
+                            // lol_html escapes only `"` here: `&` is escaped so the client does not
+                            // decode what was checked as text (`&amp;#117;rl(` stays text)
+                            Ok(new) if new != value => el.set_attribute(&n, &new.replace('&', "&amp;"))?,
+                            Ok(_) => {}
+                            Err(e) => fail(e),
+                        }
                     }
                 }
                 Ok(())
             }),
             text!("style", |t| {
+                // the text of a <style> comes in pieces: collected, then written as one
                 style_text.borrow_mut().push_str(t.as_str());
                 if t.last_in_text_node() {
-                    let css = std::mem::take(&mut *style_text.borrow_mut());
-                    if embed && let Some(u) = remote_in_css(&decode_entities(&css)) {
-                        fail(Error(format!("CSS url({u}) is a remote reference; add it as an asset or use images as links")));
+                    let raw = std::mem::take(&mut *style_text.borrow_mut());
+                    match css(&raw, true) {
+                        // the text is written raw: it must not end the element itself
+                        Ok(new) if new.to_ascii_lowercase().contains("</style") => {
+                            fail(Error::new(ErrorKind::Content, "a <style> block would end early after rewriting"));
+                            t.remove();
+                        }
+                        Ok(new) => t.replace(&new, ContentType::Html),
+                        Err(e) => fail(e),
                     }
+                } else {
+                    t.remove();
                 }
                 Ok(())
             }),
@@ -901,36 +1165,18 @@ fn postprocess(
                 if !embed {
                     if !is_remote(&src) && !src.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
                         *failure.borrow_mut() =
-                            Some(Error(format!("image {src}: as a link, an image needs an absolute URL")));
+                            Some(Error::new(ErrorKind::Asset, format!("image {src}: as a link, an image needs an absolute URL")));
                     }
                     return Ok(());
                 }
                 let (w, h) = (px(el.get_attribute("width")), px(el.get_attribute("height")));
-                let key = format!("{src}|{w:?}|{h:?}");
-                let mut c = cache.borrow_mut();
-                if !c.contains_key(&key) {
-                    let n = c.len() + 1;
-                    if n > MAX_IMAGES {
-                        *failure.borrow_mut() = Some(Error(format!("more than {MAX_IMAGES} different images")));
+                let (cid, dw, dh) = match embed_image(&src, w, h) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        fail(e.within(&format!("image {src}")));
                         return Ok(());
                     }
-                    match load_image(&src, w, h, n, assets, &fonts, &mut pixels.borrow_mut()) {
-                        Ok((img, dw, dh)) => {
-                            if img.filename.ends_with(".png") && is_svg(&[], None, &src) {
-                                *svg_seen.borrow_mut() = true;
-                            }
-                            let mut u = used.borrow_mut();
-                            u.push(img);
-                            c.insert(key.clone(), (u.len() - 1, dw, dh));
-                        }
-                        Err(e) => {
-                            *failure.borrow_mut() = Some(Error(format!("image {src}: {e}")));
-                            return Ok(());
-                        }
-                    }
-                }
-                let (i, dw, dh) = c[&key];
-                let cid = used.borrow()[i].cid.clone();
+                };
                 el.set_attribute("width", &dw.to_string())?;
                 el.set_attribute("height", &dh.to_string())?;
                 el.set_attribute("src", &format!("cid:{cid}"))?;
@@ -1045,7 +1291,7 @@ mod tests {
         let r = render(&t, &serde_json::json!({ "sender": { "name": "A&B" } }), &Assets::default()).unwrap();
         assert!(r.html.unwrap().contains("<p>A&amp;B</p>"));
         let e = render(&t, &Data::Null, &Assets::default()).unwrap_err();
-        assert!(e.0.starts_with("layout.html: "), "{e}");
+        assert!(e.message.starts_with("layout.html: "), "{e}");
     }
 
     #[test]
@@ -1111,16 +1357,14 @@ mod tests {
     #[test]
     fn remote_css_is_an_error_when_embedding() {
         for body in [
-            "<style>@import url(http://evil.example/x.css);</style><p>x</p>",
             "<style>p { background: url('https://evil.example/t.gif') }</style><p>x</p>",
             "<p style=\"background:url(//evil.example/t.gif)\">x</p>",
-            "<p style=\"background:url(\\68 ttps://evil.example/t.gif)\">x</p>",
             "<table background=\"https://evil.example/t.gif\"><tr><td>x</td></tr></table>",
             "<style>p { background: image-set('https://evil.example/t.gif' 1x) }</style><p>x</p>",
             "<video poster=\"https://evil.example/t.gif\"></video>",
         ] {
             let e = render(&Body::new(Format::Html, body), &Data::Null, &Assets::default()).unwrap_err();
-            assert!(e.0.contains("remote reference"), "{body}: {e}");
+            assert!(e.message.contains("remote reference") || e.message.contains("not supported when embedding"), "{body}: {e}");
             let mut t = Body::new(Format::Html, body);
             t.images = Images::Link;
             render(&t, &Data::Null, &Assets::default()).unwrap();
@@ -1128,10 +1372,183 @@ mod tests {
     }
 
     #[test]
+    fn css_urls_are_checked_embedded_or_refused() {
+        let mut a = Assets::default();
+        a.insert("bg.png", PNG_1X1.to_vec(), None);
+        // dangerous targets go, in style attributes and blocks, also behind entities
+        let body = "<style>p { background: url( \"javascript:alert(1)\" ) } td { background: url(vbscript:x) }</style>\
+                    <p style=\"background:url(&#106;avascript:x)\">a</p><td style=\"background-image:url('data:text/html,x')\">b</td>";
+        let r = render(&Body::new(Format::Html, body), &Data::Null, &a).unwrap();
+        let h = r.html.unwrap().to_ascii_lowercase();
+        assert!(!h.contains("javascript") && !h.contains("vbscript") && !h.contains("data:text"), "{h}");
+        assert!(r.warnings.iter().any(|w| w.contains("dangerous CSS url()")), "{:?}", r.warnings);
+        // a local image is embedded, once, in both places
+        let body = "<style>@media (min-width: 600px) { .x { background: url(bg.png) } }</style><p class=\"y\" style=\"background:url('./bg.png')\">a</p>";
+        let r = render(&Body::new(Format::Html, body), &Data::Null, &a).unwrap();
+        let h = r.html.unwrap();
+        assert_eq!(r.images.len(), 1);
+        assert_eq!(h.matches("url(cid:img1)").count(), 2, "{h}");
+        // missing, or local as links: errors with their kind
+        let e = render(&Body::new(Format::Html, "<p style=\"background:url(nope.png)\">a</p>"), &Data::Null, &a).unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Asset, "CSS url(nope.png): is not among the assets"));
+        let mut t = Body::new(Format::Html, "<p style=\"background:url(bg.png)\">a</p>");
+        t.images = Images::Link;
+        assert!(render(&t, &Data::Null, &a).unwrap().html.unwrap().contains("url(bg.png)"));
+        // fonts and imports of a <style> block go when embedding, comments and strings are no references
+        a.insert("f.woff2", b"wOF2".to_vec(), None);
+        let body = "<style>@import url(https://fonts.example/css);@font-face{font-family:F;src:url(f.woff2)}\
+                    /* old: url(old.png) */ p{color:red;font-family:\"url(x.png)\"}</style><p>x</p>";
+        let r = render(&Body::new(Format::Html, body), &Data::Null, &a).unwrap();
+        assert!(!r.html.as_ref().unwrap().contains("@font-face") && r.images.is_empty(), "{:?}", r.html);
+        assert!(r.warnings.iter().any(|w| w.contains("web-font rules of <style>")), "{:?}", r.warnings);
+        // SVG as data and schemes stay
+        let body = "<p style=\"background:url('data:image/svg+xml,%3Csvg%3E%3C/svg%3E');cursor:url(about:blank)\">a</p>";
+        let h = render(&Body::new(Format::Html, body), &Data::Null, &a).unwrap().html.unwrap();
+        assert!(h.contains("data:image/svg+xml") && h.contains("about:blank"), "{h}");
+        // fragments and data: images stay
+        let body = "<p style=\"filter:url(#f);background:url(data:image/png;base64,iVBORw0KGgo=)\">a</p>";
+        let h = render(&Body::new(Format::Html, body), &Data::Null, &a).unwrap().html.unwrap();
+        assert!(h.contains("url(#f)") && h.contains("url(data:image/png"), "{h}");
+        // escapes hiding a target are refused in either mode
+        for images in [Images::Embed, Images::Link] {
+            let mut t = Body::new(Format::Html, "<p style=\"background:url(\\68 ttps://evil.example/t.gif)\">x</p>");
+            t.images = images;
+            assert_eq!(render(&t, &Data::Null, &a).unwrap_err().kind, ErrorKind::Content);
+            let mut t = Body::new(Format::Html, "<style>p{background:u\\72l(javascript:x)}</style><p>x</p>");
+            t.images = images;
+            assert_eq!(render(&t, &Data::Null, &a).unwrap_err().kind, ErrorKind::Content);
+        }
+    }
+
+    #[test]
+    fn css_references_cannot_hide_behind_comments_strings_or_entities() {
+        let mut a = Assets::default();
+        a.insert("logo.png", PNG_1X1.to_vec(), None);
+        for body in [
+            "<style>/* url(# */ a{background:url(https://evil.example/p.png)}</style><p>x</p>",
+            "<style>/* url(cid: */ a{background:url(https://evil.example/p.png)}</style><p>x</p>",
+            "<style>b{content:\"url(#\"} a{background:url(https://evil.example/p.png)}</style><p>x</p>",
+            "<p style=\"/* url(# */ background:url(https://evil.example/p.png)\">x</p>",
+            "<p style=\"font-family:'url(#'; background:url(https://evil.example/p.png)\">x</p>",
+            "<style>a{background:url(\"#\n);} b{background:url(https://evil.example/p.png)} c{d:\"}</style><p>x</p>",
+            "<p style=\"background:url(https:/evil.example/p.png)\">x</p>",
+            "<p style=\"background:url(ht\ttps://evil.example/p.png)\">x</p>",
+            "<style>/* don't */ @\\69mport \"https://evil.example/a.css\";</style><p>x</p>",
+            "<p style=\"background:image-set('https:/evil.example/p.png' 1x)\">x</p>",
+            "<p style=\"background:image-set('logo.png' 1x)\">x</p>",
+        ] {
+            let e = render(&Body::new(Format::Html, body), &Data::Null, &a);
+            assert!(e.is_err(), "{body}: {:?}", e.map(|p| p.html));
+        }
+        for body in [
+            "<style>/* url(# */ a{background:url(javascript:alert(1))}</style><p>x</p>",
+            "<p style=\"color:url(javascript:1);background:&amp;#117;rl(javascript:alert(1))\">x</p>",
+            "<p style=\"list-style:url(logo.png);background:&amp;#117;rl(javascript:alert(1))\">x</p>",
+        ] {
+            for images in [Images::Embed, Images::Link] {
+                let mut t = Body::new(Format::Html, body);
+                t.images = images;
+                if let Ok(p) = render(&t, &Data::Null, &a) {
+                    // as a mail client reads the attribute: entities decoded once
+                    let h = decode_entities(&p.html.unwrap()).to_ascii_lowercase();
+                    assert!(!h.contains("url(javascript"), "{body}: {h}");
+                }
+            }
+        }
+        for body in [
+            "<style>a{}</sty@import x;le><img src=https://evil.example/p.png onerror=alert(1)><script>alert(2)</script> </style><p>x</p>",
+            "<style>a{}</sty@font-face{}le><script>alert(2)</script> </style><p>x</p>",
+        ] {
+            if let Ok(p) = render(&Body::new(Format::Html, body), &Data::Null, &a) {
+                // what follows stays text of the <style>: its end comes after it
+                let h = p.html.unwrap().to_ascii_lowercase();
+                assert!(h.find("<script") < h.find("</style>"), "{body}: {h}");
+            }
+        }
+        for body in [
+            "<style>a{content:\"x\x0c} b{background:url(https://evil.example/p.png)} c{d:\"}</style><p>x</p>",
+            "<p style=\"content:'x&#12;;background:url(https://evil.example/p.png);d:'\">x</p>",
+            "<p style=\"content:'x&#13;;background:url(https://evil.example/p.png);d:'\">x</p>",
+            "<style>/* ' */ a{content:\"/*\";background-image:image-set(\"https://evil.example/p.png\" 1x);x:\"*/\"}</style><p>x</p>",
+            "<style>a{content:\"/*\\\"\";background-image:image-set(\"https://evil.example/p.png\" 1x);x:\"*/\"}</style><p>x</p>",
+            "<style>/* ' */ @x \"/*\"; @\\69mport \"https://evil.example/a.css\"; @y \"*/\";</style><p>x</p>",
+        ] {
+            let e = render(&Body::new(Format::Html, body), &Data::Null, &a);
+            assert!(e.is_err(), "{body}: {:?}", e.map(|p| p.html));
+        }
+        for images in [Images::Embed, Images::Link] {
+            for body in [
+                "<p style=\"x:\\22;background:u\\72l(https://evil.example/p.png)\">x</p>",
+                "<style>a{x:\\22;background:u\\72l(https://evil.example/p.png)}</style><p>x</p>",
+                "<p style=\"x:\\2f\\2a;background:u\\72l(https://evil.example/p.png)\">x</p>",
+                "<style>a{background:image\\-set('https://evil.example/p.png' 1x)}</style><p>x</p>",
+                "<p style=\"background:\u{e4}url(# url(https://evil.example/p.png))\">x</p>",
+                "<p style=\"x:\\22;background:u\\72l(javascript:alert(1))\">x</p>",
+                "<style>a{background:url(\u{a0}\"#)\"\n;} b{background:url(https://evil.example/p.png)}</style><p>x</p>",
+                "<p style=\"background:url(\u{b}'#)'&#10;;background:url(https://evil.example/p.png)\">x</p>",
+            ] {
+                let mut t = Body::new(Format::Html, body);
+                t.images = images;
+                let e = render(&t, &Data::Null, &a);
+                assert!(e.is_err(), "{body}: {:?}", e.map(|p| p.html));
+            }
+        }
+        for images in [Images::Embed, Images::Link] {
+            for body in [
+                "<p style=\"content:'a\\&#13;&#10;b'; background:url(https://evil.example/p.png) /*'*/\">x</p>",
+                "<p style=\"content:'a\\&#13;&#10;b'; background:url(javascript:alert(1)) /*'*/\">x</p>",
+            ] {
+                let mut t = Body::new(Format::Html, body);
+                t.images = images;
+                if let Ok(p) = render(&t, &Data::Null, &a) {
+                    let h = decode_entities(&p.html.unwrap());
+                    assert!(!h.contains("javascript") && (images == Images::Link || !h.contains("evil.example")), "{body}: {h}");
+                }
+            }
+        }
+        // what mail frameworks write passes
+        for (body, images) in [
+            ("<style>.w-1\\/2{width:50%} .\\32xl\\:block{display:block} p{color:red\\9}</style><p>x</p>", Images::Embed),
+            ("<p style=\"background:url(&quot;data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'></svg>&quot;)\">x</p>", Images::Embed),
+            ("<p style=\"background:url('https://x.example/a(1).png')\">x</p>", Images::Link),
+            ("<p style=\"background:url(&quot;https://x.example/it's.png&quot;)\">x</p>", Images::Link),
+        ] {
+            let mut t = Body::new(Format::Html, body);
+            t.images = images;
+            render(&t, &Data::Null, &a).unwrap_or_else(|e| panic!("{body}: {e}"));
+        }
+        // legitimate escapes pass; an @import string with `;` is stripped whole
+        let r = render(&Body::new(Format::Html, "<style>.sm\\:block{display:block} p::before{content:\"\\201C\"}</style><p class=\"y\" style=\"background:url(logo.png)\">x</p>"), &Data::Null, &a).unwrap();
+        assert_eq!(r.images.len(), 1);
+        let r = render(&Body::new(Format::Html, "<style>@import url(\"a;b\");c{background:url(logo.png)}</style><p>x</p>"), &Data::Null, &a).unwrap();
+        assert!(r.html.unwrap().contains("c{background:url(cid:img1)}"));
+        // strings are no rules and no references
+        let r = render(&Body::new(Format::Html, "<style>p::before{content:\"@import https://x.example\"} p{color:red}</style><p>x</p>"), &Data::Null, &a).unwrap();
+        assert!(r.html.unwrap().contains("p{color:red}") && r.warnings.is_empty(), "{:?}", r.warnings);
+        // a url( in a string is no reference
+        render(&Body::new(Format::Html, "<style>a::after{content:\"see url(x) there\"}</style><p>x</p>"), &Data::Null, &a).unwrap();
+    }
+
+    #[test]
+    fn errors_have_a_kind() {
+        let mut b = Body::new(Format::Md, "Hallo {{ name }}");
+        b.placeholders = true;
+        assert_eq!(render(&b, &serde_json::json!({}), &Assets::default()).unwrap_err().kind, ErrorKind::Missing);
+        let mut b = Body::new(Format::Md, "Hallo {{ name ");
+        b.placeholders = true;
+        assert_eq!(render(&b, &serde_json::json!({}), &Assets::default()).unwrap_err().kind, ErrorKind::Template);
+        let e = render(&Body::new(Format::Html, "<img src=\"x.png\" alt=\"\">"), &Data::Null, &Assets::default()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Asset);
+        let deep = format!("{}x", "<div>".repeat(300));
+        assert_eq!(render(&Body::new(Format::Html, &deep), &Data::Null, &Assets::default()).unwrap_err().kind, ErrorKind::Limit);
+        assert_eq!(Format::detect("pdf").unwrap_err().kind, ErrorKind::Content);
+    }
+
+    #[test]
     fn deep_html_is_refused_and_deep_markdown_flattened() {
         let deep = format!("{}x{}", "<div>".repeat(3000), "</div>".repeat(3000));
         let e = render(&Body::new(Format::Html, &deep), &Data::Null, &Assets::default()).unwrap_err();
-        assert!(e.0.contains("nested"), "{e}");
+        assert!(e.message.contains("nested"), "{e}");
         assert!(super::super::html_to_text(&deep, 78).is_err());
         let r = render(&Body::new(Format::Md, &format!("{}x\n", ">".repeat(3000))), &Data::Null, &Assets::default()).unwrap();
         assert!(r.html.unwrap().contains("x"));
@@ -1165,14 +1582,14 @@ mod tests {
     fn remote_and_missing_images_are_errors() {
         let t = Body::new(Format::Html, "<img src=\"https://x/a.png\" alt=\"\">");
         let e = render(&t, &Data::Null, &Assets::default()).unwrap_err();
-        assert!(e.0.contains("remote reference"), "{e}");
+        assert!(e.message.contains("remote reference"), "{e}");
         let t = Body::new(Format::Html, "<img src=\"b.png\" alt=\"\">");
         let e = render(&t, &Data::Null, &Assets::default()).unwrap_err();
-        assert_eq!(e.0, "image b.png: is not among the assets");
+        assert_eq!(e.message, "image b.png: is not among the assets");
         let mut t = Body::new(Format::Txt, "x");
         t.letterhead = Some(Letterhead::new("<html><head><link rel=\"stylesheet\" href=\"a.css\"></head><body>{{ content }}</body></html>", None).unwrap());
         let e = render(&t, &Data::Null, &Assets::default()).unwrap_err();
-        assert_eq!(e.0, "stylesheet a.css is not among the assets");
+        assert_eq!(e.message, "stylesheet a.css is not among the assets");
     }
 
     #[test]

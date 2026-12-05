@@ -21,7 +21,9 @@
 //! display name that is not plain ASCII, or holds a word too long to fold, is written as
 //! RFC 2047 encoded words.
 
-use super::{Error, Parts};
+use std::borrow::Cow;
+
+use super::{Error, ErrorKind, Parts};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -181,7 +183,7 @@ fn clean_media_type(m: &str) -> String {
 
 fn no_control(field: &str, value: &str) -> Result<()> {
     if value.chars().any(char::is_control) {
-        return Err(Error(format!("{field}: control character")));
+        return Err(Error::new(ErrorKind::Field, format!("{field}: control character")));
     }
     Ok(())
 }
@@ -201,7 +203,7 @@ fn id_ok(id: &str) -> bool {
 
 fn check_id(field: &str, id: &str) -> Result<String> {
     if !id_ok(id) || id.len() > MAX_ADDRESS {
-        return Err(Error(format!("{field}: not a message id (left@right, without <>, blanks or control characters)")));
+        return Err(Error::new(ErrorKind::Field, format!("{field}: not a message id (left@right, without <>, blanks or control characters)")));
     }
     Ok(format!("<{id}>"))
 }
@@ -252,7 +254,7 @@ fn display_name(name: &str) -> Option<String> {
 
 fn mailbox(field: &str, a: &Address) -> Result<String> {
     if !address_ok(&a.email) || a.email.len() > MAX_ADDRESS {
-        return Err(Error(format!("{field}: not an address")));
+        return Err(Error::new(ErrorKind::Field, format!("{field}: not an address")));
     }
     if let Some(n) = &a.name {
         no_control(field, n)?;
@@ -435,6 +437,78 @@ fn file_part(media: &str, disposition: &str, name: &str, cid: Option<&str>, data
     s
 }
 
+/// A message to attach as `message/rfc822` in 7bit, as RFC 2046 wants it (no base64): ASCII,
+/// lines ending in CRLF (the last may lack it) and at most 998 characters, no control characters but tab, no line
+/// beginning like a boundary of this message. Anything else goes as `application/octet-stream`.
+fn rfc822_7bit(data: &[u8], seed: u64) -> bool {
+    // the boundary text anywhere (not only at a line start, which lenient readers do not insist
+    // on), and a message needs at least a header line
+    let mark = format!("=_i3cm_{seed:016x}");
+    let lines: Vec<&[u8]> = data.split(|b| *b == b'\n').collect();
+    !data.windows(mark.len()).any(|w| w == mark.as_bytes())
+        // a header field name first: printable, no blank, then `:`
+        && lines.first().is_some_and(|l| l.iter().position(|b| *b == b':').is_some_and(|c| c > 0 && l[..c].iter().all(|b| b.is_ascii_graphic())))
+        && data.is_ascii()
+        && lines.iter().enumerate().all(|(i, line)| {
+            let last = i + 1 == lines.len();
+            // every line but a final empty one ends in CR before the LF
+            // the last line has no LF, so a CR there would stand alone
+            let (body, cr) = match line.split_last() {
+                Some((b'\r', rest)) if !last => (rest, true),
+                _ => (*line, false),
+            };
+            (cr || last)
+                && body.len() <= 998
+                && body.iter().all(|b| *b == b'\t' || !b.is_ascii_control())
+
+        })
+}
+
+fn message_part(name: &str, data: &[u8]) -> String {
+    let mut s = format!(
+        "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: 7bit\r\nContent-Disposition: attachment;\r\n {}\r\n\r\n",
+        filename_param("filename", name)
+    );
+    s.push_str(&String::from_utf8_lossy(data));
+    if !s.ends_with("\r\n") {
+        s.push_str("\r\n");
+    }
+    s
+}
+
+/// The content ids `render` gives (`img1`, `img2`, …) made unique per mail: `img1.<seed>@<domain
+/// of the message id>` (a domain that is not a plain dot-atom gives `i3cm.invalid`), in the image
+/// parts and where the HTML refers to them (`"cid:img1"`, `'cid:img1'`, `(cid:img1)`). Other ids
+/// are the caller's and stay as they are.
+fn qualify_cids(html: &str, images: &[super::InlineImage], seed: u64, message_id: &str) -> (String, Vec<String>) {
+    let ours = |c: &str| c.strip_prefix("img").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let domain = message_id
+        .rsplit_once('@')
+        .map(|(_, d)| d)
+        .filter(|d| !d.is_empty() && d.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')))
+        .unwrap_or("i3cm.invalid");
+    let ids: Vec<String> = images.iter().map(|i| if ours(&i.cid) { format!("{}.{seed:016x}@{domain}", i.cid) } else { i.cid.clone() }).collect();
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find("cid:img") {
+        let quoted = i > 0 && matches!(rest.as_bytes()[i - 1], b'"' | b'\'' | b'(');
+        out.push_str(&rest[..i + 4]);
+        rest = &rest[i + 4..];
+        let end = 3 + rest[3..].bytes().take_while(u8::is_ascii_digit).count();
+        let id = &rest[..end];
+        let k = images.iter().position(|img| img.cid == id).filter(|_| quoted && ours(id));
+        // `cid:img12` must not be read as `cid:img1` followed by `2`; nor `cid:img1.x` as ours
+        let next = rest.as_bytes().get(end).copied();
+        match k {
+            Some(k) if !matches!(next, Some(b) if b.is_ascii_alphanumeric() || b"._@-".contains(&b)) => out.push_str(&ids[k]),
+            _ => out.push_str(id),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    (out, ids)
+}
+
 /// FNV-1a over the message id: the seed of the boundaries.
 fn seed(id: &str) -> u64 {
     id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
@@ -484,7 +558,7 @@ pub fn build(m: &Message, parts: &Parts, attachments: &[Attachment]) -> Result<V
     header(&mut h, "Subject", &unstructured(&m.subject));
     // years 1900 to 9999
     if !(-2_208_988_800..=253_402_300_799).contains(&m.date) {
-        return Err(Error("date: not between the years 1900 and 9999".into()));
+        return Err(Error::new(ErrorKind::Field, "date: not between the years 1900 and 9999"));
     }
     header(&mut h, "Date", &rfc2822(m.date));
     header(&mut h, "Message-ID", &check_id("message_id", &m.message_id)?);
@@ -498,10 +572,10 @@ pub fn build(m: &Message, parts: &Parts, attachments: &[Attachment]) -> Result<V
     for (name, value) in &m.headers {
         let lower = name.to_ascii_lowercase();
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            return Err(Error(format!("header {name}: not a header name")));
+            return Err(Error::new(ErrorKind::Field, format!("header {name}: not a header name")));
         }
         if OWN_HEADERS.contains(&lower.as_str()) || lower.starts_with("content-") {
-            return Err(Error(format!("header {name}: written by the builder itself")));
+            return Err(Error::new(ErrorKind::Field, format!("header {name}: written by the builder itself")));
         }
         no_control(&format!("header {name}"), value)?;
         // other headers are structured (List-Unsubscribe): ASCII, written as given and folded at
@@ -511,10 +585,10 @@ pub fn build(m: &Message, parts: &Parts, attachments: &[Attachment]) -> Result<V
         } else if lower.starts_with("x-") {
             encoded_words(value)
         } else {
-            return Err(Error(format!("header {name}: not ASCII")));
+            return Err(Error::new(ErrorKind::Field, format!("header {name}: not ASCII")));
         };
         if name.len() > 76 || v.split(' ').any(|w| w.len() > MAX_WORD) || v.contains(&" ".repeat(100)) {
-            return Err(Error(format!("header {name}: longer than a header line may be")));
+            return Err(Error::new(ErrorKind::Field, format!("header {name}: longer than a header line may be")));
         }
         header(&mut h, name, &v);
     }
@@ -531,17 +605,20 @@ pub fn build(m: &Message, parts: &Parts, attachments: &[Attachment]) -> Result<V
         None => text,
         Some(html) if no_text && parts.images.is_empty() => text_body("text/html", html),
         Some(html) => {
-            let html_part = text_body("text/html", html);
+            for (i, img) in parts.images.iter().enumerate() {
+                if !cid_ok(&img.cid) {
+                    return Err(Error::new(ErrorKind::Field, format!("images[{i}]: not a content id")));
+                }
+            }
+            let (html, cids) = qualify_cids(html, &parts.images, seed, &m.message_id);
+            let html_part = text_body("text/html", &html);
             let html_part = if parts.images.is_empty() {
                 html_part
             } else {
                 let mut related = vec![html_part];
                 for (i, img) in parts.images.iter().enumerate() {
-                    if !cid_ok(&img.cid) {
-                        return Err(Error(format!("images[{i}]: not a content id")));
-                    }
                     no_control(&format!("images[{i}]"), &img.filename)?;
-                    related.push(file_part(&clean_media_type(&img.media_type), "inline", &img.filename, Some(&img.cid), &img.bytes));
+                    related.push(file_part(&clean_media_type(&img.media_type), "inline", &img.filename, Some(&cids[i]), &img.bytes));
                 }
                 multipart("related", &boundary(2), &related)
             };
@@ -554,8 +631,28 @@ pub fn build(m: &Message, parts: &Parts, attachments: &[Attachment]) -> Result<V
         let mut mixed = if content.is_empty() { Vec::new() } else { vec![content] };
         for (i, a) in attachments.iter().enumerate() {
             no_control(&format!("attachments[{i}]"), &a.name)?;
-            let media = clean_media_type(a.media_type.as_deref().unwrap_or_else(|| media_type_for(&a.name)));
-            mixed.push(file_part(&media, "attachment", &a.name, None, &a.data));
+            let given = a.media_type.as_deref().unwrap_or_else(|| media_type_for(&a.name));
+            let base = given.split(';').next().unwrap_or_default().trim();
+            if base.eq_ignore_ascii_case("message/rfc822") {
+                // a message saved with bare LF line ends gets CRLF, as MIME wants
+                let data: Cow<[u8]> = if a.data.contains(&b'\r') {
+                    Cow::Borrowed(&a.data)
+                } else {
+                    let mut v = Vec::with_capacity(a.data.len() + a.data.len() / 32);
+                    for &b in &a.data {
+                        if b == b'\n' {
+                            v.push(b'\r');
+                        }
+                        v.push(b);
+                    }
+                    Cow::Owned(v)
+                };
+                if rfc822_7bit(&data, seed) {
+                    mixed.push(message_part(&a.name, &data));
+                    continue;
+                }
+            }
+            mixed.push(file_part(&clean_media_type(given), "attachment", &a.name, None, &a.data));
         }
         multipart("mixed", &boundary(0), &mixed)
     };
@@ -616,7 +713,7 @@ mod tests {
         let plain = t.find("text/plain").unwrap();
         let html = t.find("text/html").unwrap();
         assert!(mixed < alt && alt < plain && plain < rel && rel < html, "{t}");
-        assert!(t.contains("Content-ID: <img2>"), "{t}");
+        assert!(t.contains(&format!("Content-ID: <img2.{:016x}@club.example>", seed(&msg().message_id))), "{t}");
         assert!(t.contains("filename*=UTF-8''Einladung%20M%C3%A4rz.pdf"), "{t}");
         let p = MessageParser::default().parse(&b).unwrap();
         assert_eq!(p.subject(), Some("Einladung zur Versammlung"));
@@ -654,22 +751,22 @@ mod tests {
         let p = parts(None, "x", 0);
         let mut m = msg();
         m.subject = "a\r\nBcc: evil@x.example".into();
-        assert_eq!(build(&m, &p, &[]).unwrap_err().0, "subject: control character");
+        assert_eq!(build(&m, &p, &[]).unwrap_err().message, "subject: control character");
         let mut m = msg();
         m.to.push(Address::new("not an address"));
-        assert_eq!(build(&m, &p, &[]).unwrap_err().0, "to[2]: not an address");
+        assert_eq!(build(&m, &p, &[]).unwrap_err().message, "to[2]: not an address");
         let mut m = msg();
         m.headers.push(("X-Tag".into(), "a\nb".into()));
-        assert_eq!(build(&m, &p, &[]).unwrap_err().0, "header X-Tag: control character");
+        assert_eq!(build(&m, &p, &[]).unwrap_err().message, "header X-Tag: control character");
         let mut m = msg();
         m.headers.push(("Content-Type".into(), "text/html".into()));
-        assert!(build(&m, &p, &[]).unwrap_err().0.contains("written by the builder"));
+        assert!(build(&m, &p, &[]).unwrap_err().message.contains("written by the builder"));
         let mut m = msg();
         m.message_id = "<x@y>".into();
-        assert!(build(&m, &p, &[]).unwrap_err().0.starts_with("message_id: "));
+        assert!(build(&m, &p, &[]).unwrap_err().message.starts_with("message_id: "));
         let mut m = msg();
         m.from.name = Some("A\u{7}".into());
-        assert_eq!(build(&m, &p, &[]).unwrap_err().0, "from: control character");
+        assert_eq!(build(&m, &p, &[]).unwrap_err().message, "from: control character");
     }
 
     #[test]
@@ -735,16 +832,16 @@ mod tests {
         assert!(t.contains("X-Note: =?UTF-8?B?"), "{t}");
         let mut m = msg();
         m.headers = vec![("List-Id".into(), "Verein Grün <grün.club.example>".into())];
-        assert_eq!(build(&m, &p, &[]).unwrap_err().0, "header List-Id: not ASCII");
+        assert_eq!(build(&m, &p, &[]).unwrap_err().message, "header List-Id: not ASCII");
         let mut m = msg();
         m.to = vec![Address::new(format!("{}@x.example", "a".repeat(2000)))];
-        assert_eq!(build(&m, &p, &[]).unwrap_err().0, "to[0]: not an address");
+        assert_eq!(build(&m, &p, &[]).unwrap_err().message, "to[0]: not an address");
         let mut m = msg();
         m.date = i64::MAX;
-        assert!(build(&m, &p, &[]).unwrap_err().0.starts_with("date: "));
+        assert!(build(&m, &p, &[]).unwrap_err().message.starts_with("date: "));
         let mut bad = parts(Some("<p>x</p>"), "x", 1);
         bad.images[0].cid = "x>\r\nBcc: evil@x.example".into();
-        assert_eq!(build(&msg(), &bad, &[]).unwrap_err().0, "images[0]: not a content id");
+        assert_eq!(build(&msg(), &bad, &[]).unwrap_err().message, "images[0]: not a content id");
         // a long non-ASCII file name in continuations, lines short, read back whole
         let name = format!("{}.pdf", "ä".repeat(500));
         let b = build(&msg(), &parts(None, "x", 0), &[Attachment { name: name.clone(), media_type: None, data: b"%PDF".to_vec() }]).unwrap();
@@ -780,6 +877,49 @@ mod tests {
         let mut m = msg();
         m.headers = vec![("X-Foo".into(), format!("A{}B", " ".repeat(1500)))];
         assert!(build(&m, &parts(None, "x", 0), &[]).is_err());
+    }
+
+    #[test]
+    fn content_ids_are_unique_per_mail_and_messages_attach_as_7bit() {
+        let mut p = parts(Some("<p><img src=\"cid:img1\"><img src=\"cid:img10\"></p>"), "x", 1);
+        p.images.push(InlineImage { cid: "img10".into(), ..p.images[0].clone() });
+        let t = s(&build(&msg(), &p, &[]).unwrap());
+        let seed = format!("{:016x}", seed(&msg().message_id));
+        assert!(t.contains(&format!("Content-ID: <img1.{seed}@club.example>")), "{t}");
+        assert!(t.contains(&format!("Content-ID: <img10.{seed}@club.example>")), "{t}");
+        let parsed = MessageParser::default().parse(t.as_bytes()).unwrap();
+        let html = parsed.body_html(0).unwrap();
+        assert!(html.contains(&format!("cid:img1.{seed}@club.example\"")) && html.contains(&format!("cid:img10.{seed}@club.example\"")), "{html}");
+        // caller ids stay; visible text is no reference; an odd domain is not copied
+        let mut q = parts(Some("<p><img src=\"cid:a+b\"> write cid:img1 to us</p>"), "x", 1);
+        q.images[0].cid = "a+b".into();
+        q.images.push(InlineImage { cid: "img1".into(), ..q.images[0].clone() });
+        let t = s(&build(&msg(), &q, &[]).unwrap());
+        assert!(t.contains("Content-ID: <a+b>") && t.contains("cid:a+b") && t.contains("write cid:img1 to us"), "{t}");
+        let mut odd = msg();
+        odd.message_id = "m1@a\"onerror=\"x\"".into();
+        let t = s(&build(&odd, &parts(Some("<img src=\"cid:img1\">"), "x", 1), &[]).unwrap());
+        assert!(t.contains("@i3cm.invalid>") && !t.contains("onerror=\"x\"\">"), "{t}");
+        let mut other = msg();
+        other.message_id = "i3cm.other@club.example".into();
+        assert!(!s(&build(&other, &p, &[]).unwrap()).contains(&format!("img1.{seed}")));
+
+        let eml = b"From: a@x.example\r\nSubject: hi\r\n\r\nbody\r\n".to_vec();
+        let att = [Attachment { name: "fwd.eml".into(), media_type: None, data: eml.clone() }];
+        let t = s(&build(&msg(), &parts(None, "see attached", 0), &att).unwrap());
+        assert!(t.contains("Content-Type: message/rfc822\r\nContent-Transfer-Encoding: 7bit"), "{t}");
+        assert!(t.contains("\r\n\r\nFrom: a@x.example\r\nSubject: hi\r\n\r\nbody\r\n"), "{t}");
+        let parsed = MessageParser::default().parse(t.as_bytes()).unwrap();
+        let inner = parsed.attachment(0).unwrap().message().unwrap();
+        assert_eq!(inner.subject(), Some("hi"));
+        let lf = [Attachment { name: "fwd.eml".into(), media_type: None, data: b"Subject: lf\n\nbody".to_vec() }];
+        let t = s(&build(&msg(), &parts(None, "x", 0), &lf).unwrap());
+        assert!(t.contains("message/rfc822") && t.contains("Subject: lf\r\n\r\nbody\r\n--"), "{t}");
+        for bad in [b"".to_vec(), b":\r\n".to_vec(), b"From a@b Mon Jan 1 00:00:00 2026\r\n\r\nx\r\n".to_vec(), b"From: a@b\r\n\r\nbody\r".to_vec(), format!("Subject: a\r\n\r\nsee --=_i3cm_{seed}_0\r\n").into_bytes(), b"Subject: \xc3\xa4\r\n\r\nx\r\n".to_vec(), b"Subject: a\r\n\nx\r\n".to_vec(), b"Subject: a\r\n\x0cx\r\n".to_vec(), format!("Subject: a\r\n\r\n--=_i3cm_{seed}_0\r\n").into_bytes()] {
+            let att = [Attachment { name: "fwd.eml".into(), media_type: None, data: bad }];
+            let t = s(&build(&msg(), &parts(None, "x", 0), &att).unwrap());
+            assert!(t.contains("Content-Type: application/octet-stream") && !t.contains("message/rfc822"), "{t}");
+        }
     }
 
     #[test]

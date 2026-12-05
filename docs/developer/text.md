@@ -122,8 +122,10 @@ target like any other value.
 `Missing::Error` (default): a name or attribute the data lacks is an error
 (`ErrorKind::Missing`). The error does not name the value: its message is
 `a value the data lacks`, with the line of the template. To learn which names are missing, ask
-`check(&data)` before rendering. This also holds for `{% if x %}`; ask `{% if x is defined %}` or
-use `|default`. `Missing::Empty`: nothing is written, and `{% if x %}` is false.
+`check(&data)` before rendering. This also holds for `{% if x %}` (ask `{% if x is defined %}` or
+use `|default`), for a missing value given to `|e`, `|escape` or `|tojson`, and for an operation
+on one (`nope + 1`, `range(nope)`). `Missing::Empty`: nothing is written, and `{% if x %}` is
+false.
 
 ```rust
 let t = t.with_missing(Missing::Empty)?;
@@ -166,8 +168,8 @@ authors also bounds memory and time.
 | `Data` | the data is not an object of names |
 | `Other` | anything else: a wrong type in an expression, a value `url` refused |
 
-A caller rendering many data sets with `Template` skips the set on `Missing` and stops on the
-others. `compose` and `merge` do not pass the kind on (see [Errors of a mail](#errors-of-a-mail)).
+A caller rendering many data sets skips the set on `Missing` and stops on the others. `compose`
+and `merge` have kinds of their own (see [Errors of a mail](#errors-of-a-mail)).
 
 ## `compose`
 
@@ -205,17 +207,26 @@ own. The data is an object of name → value, or `Null` for none.
 
 ### Errors of a mail
 
-Everything in `compose` and `merge` fails with `compose::Error`, one line of text
-(`Error(pub String)`) naming the part or field and what went wrong. It has no kind.
+Everything in `compose` and `merge` fails with `compose::Error { kind, message }`. The message is
+one line naming the part or field and what went wrong (`subject: …`, `to[2]: not an address`,
+`image logo.png: …`). `ErrorKind` is `#[non_exhaustive]`:
+
+| `ErrorKind` | About |
+|---|---|
+| `Missing` | a placeholder names a value the data lacks |
+| `Template` | a template (subject, body, own text, preheader, letterhead) does not parse or fails while rendering; the data is not an object of names, or has a value named as the letterhead's slot |
+| `Content` | the body or letterhead: an unknown format, a letterhead without its slot, HTML or CSS the post-processing cannot handle |
+| `Asset` | an image, stylesheet or font: not among the assets, remote while embedding, relative while linking, not an image, of an unsupported type, an invalid SVG |
+| `Limit` | HTML nested too deep or too large, too many images, an SVG too large |
+| `Field` | a field of the message: an address, a message id, the date, a header, a content id, a control character |
 
 - A missing value is always an error; there is no `Missing::Empty` here. So an empty column must
   be present in the data as `""` or `null`, and an optional value needs `|default` or
   `is defined` in the template.
-- The message is `body: a value the data lacks (line 1)` (or `subject:`, `text:`, `preheader:`,
-  `layout.html:`, `layout.txt:`). It does not name the value, and a caller cannot tell it from
-  other errors except by the text.
-- So a mailing loop does not skip on "missing". It compares `fields()` with the columns of the
-  list before the first mail, and treats any error of a data set as an error.
+- Its message is `body: a value the data lacks (line 1)` (or `subject:`, `text:`, `preheader:`,
+  `layout.html:`, `layout.txt:`). It names the part and the line, not the value.
+- A mailing loop skips a data set on `ErrorKind::Missing` and stops on the others: a broken
+  template or a missing asset fails for every data set.
 
 ### `Letterhead` and `Assets`
 
@@ -225,8 +236,8 @@ values of the data too (`{{ sender.name }}`), with or without `placeholders`. Wi
 `layout.txt` the text part is the content alone.
 
 With a letterhead the name `content` is reserved for the slot: a data set that has a value of
-that name is refused (the error says that `content` is the letterhead's slot and asks to rename
-it). A column `content` of a CSV list is the usual cause. Without a letterhead the name is free.
+that name is refused (`ErrorKind::Template`; the error says that `content` is the letterhead's
+slot and asks to rename it). A column `content` of a CSV list is the usual cause. Without a letterhead the name is free.
 
 With a letterhead, an HTML body gives the content of its `<body>`; the `<style>` blocks and
 stylesheet links of its `<head>` move into the letterhead's head. Without a letterhead an HTML
@@ -298,14 +309,32 @@ Applied to the HTML part of every format:
   sizes in CSS are ignored. The result is written back as `width` and `height`, and for SVG it
   sets the size of the raster.
 - With `Embed`, a remote reference (`http:`, `https:`, `//`) is an error: an `<img>`, a linked
-  stylesheet, an attribute a client loads without a click on any other element (`src`, `poster`,
-  `background`, `data`, `srcset`, `dynsrc`, `lowsrc`, `icon`), and in CSS (`style` attributes and
-  `<style>` blocks) `url(…)` and any quoted string (`@import "…"`, `image-set("…")`, `src("…")`).
+  stylesheet, and an attribute a client loads without a click on any other element (`src`,
+  `poster`, `background`, `data`, `srcset`, `dynsrc`, `lowsrc`, `icon`).
 - With `Link`: an `<img>` needs `http://`, `https://`, `//…` or `data:`, else it is an error; an
   empty `src` and a `cid:` one are left alone. A linked stylesheet stays a `<link>` for the mail
   client to load; it is not inlined.
 - Tables get `border="0" cellpadding="0" cellspacing="0"` where they lack them (Outlook).
 - The preheader is put first into `<body>` as a hidden `<div>`.
+
+CSS `url(…)` in `style` attributes and `<style>` blocks (after inlining, so rules of stylesheet
+assets too). Comments and strings are no references and no rules (`content: "@import x"` stays). An escape outside strings that stands for a letter or `-` (`\72`, `\u`, `\2d`), which could
+spell `url`, `image-set` or `import`, and any backslash in a `url()` target, is refused
+(`Content`); `\:`, `\/`, `\32` or `\9` as frameworks write them are fine. Line ends are read as
+CSS reads them (CRLF, CR and FF as LF).
+
+| Target of `url(…)` | `Embed` | `Link` |
+|---|---|---|
+| one `link_allowed` refuses (`javascript:`, `data:text/html`, …) | emptied to `url()`, with a warning | the same |
+| `#id`, `cid:`, `about:`, `tel:`, `mailto:`, `data:image/…`, empty | stays | stays |
+| a local name (`bg.png`) | embedded as a `cid:` part, shared with an `<img>` of the same asset that has no `width` or `height`; `Asset` error when it is not among the assets or not an image | stays |
+| remote, or any other scheme (`ftp:`) | `Asset` error | stays |
+| hidden by CSS escapes (`u\72l(`), or a kept unquoted target holding a parenthesis or a quote | `Content` error | `Content` error |
+
+With `Embed`, `@import` and `@font-face` rules of a `<style>` block are stripped with a warning,
+as in stylesheet assets. What then remains of `@import`, `image-set()` or `src()` is refused
+(`Content`): only `url()` is embedded. With `Link` nothing is stripped or embedded; only the
+rows marked "the same" and `Content` above apply.
 
 Everything removed is named in `Parts::warnings`; it is not an error.
 
@@ -335,8 +364,17 @@ a recipient: without `to`, `cc` and `bcc` the message has no `To` header (a draf
 sends checks `recipients()` itself.
 
 An `Attachment` has `name`, `media_type: Option<String>` (from the name with `media_type_for` when
-`None`) and `data`. Attachments are always base64, so `message/*` and `multipart/*` (an `.eml`
-file too) and a media type that is not `type/subtype` are written as `application/octet-stream`.
+`None`) and `data`. Attachments are base64, with one exception: `message/rfc822` (given, or an
+`.eml` by its name) is written as `message/rfc822` in `7bit` when it is ASCII with lines up to
+998 characters, has no control characters but tab, starts with a header line, has CRLF line ends
+(a message with LF only is converted) and does not contain the boundary text. Otherwise it goes
+as `application/octet-stream` in base64, as do other `message/*`, `multipart/*` and a media type
+that is not `type/subtype`.
+
+**Content ids.** `render` names the images `img1`, `img2`, … in every mail. `build` makes these
+unique per mail: `img1.<seed>@<domain of the Message-ID>` (`i3cm.invalid` when the domain is not
+a plain dot-atom), in the `Content-ID` headers and where the HTML refers to them. Ids of another
+form in `Parts::images` are the caller's and stay as they are.
 
 **Deterministic.** `Date` and `Message-ID` come from the caller and are never made up. The
 boundaries derive from the `Message-ID` (`=_i3cm_<hash>_<n>`). The same input gives the same
@@ -353,7 +391,7 @@ bytes, so a caller can fingerprint a message and compare it later.
 | with attachments | `multipart/mixed` around the lot; nothing but attachments has no body part |
 
 Text parts are `7bit` when they are ASCII with lines up to 76 characters, `quoted-printable`
-otherwise. Images and attachments are `base64`. Header lines are folded at 78 characters. A subject
+otherwise. Images and attachments are `base64` (but see `message/rfc822` above). Header lines are folded at 78 characters. A subject
 or display name that is not plain ASCII, or has 10 or more blanks in a row, is written as RFC 2047
 encoded words, a file name as RFC 2231.
 
@@ -434,12 +472,12 @@ let bytes: Vec<u8> = compose::build(&m, &parts, &[agenda])?;
 preheader, images and own text on `template.body`.
 
 - `fields()`: the top-level names subject and body take from the data, sorted, without `content`.
-  Compare them with the columns of the list before anything is rendered: a missing value later
-  is an error that neither names the value nor has a kind to skip on (see
-  [Errors of a mail](#errors-of-a-mail)).
+  Compare them with the columns of the list before anything is rendered: that names what is
+  missing, which the error of a render does not.
 - `merge::render(&template, &data, &assets) -> Result<Rendered, Error>`: the mail of one data set.
   `Rendered` has `subject: String` and `parts: Parts`. The subject is filled with target Text; a
-  control character in it is an error.
+  control character in it is an error (`ErrorKind::Field`). On `ErrorKind::Missing` skip the data
+  set; on any other kind stop (see [Errors of a mail](#errors-of-a-mail)).
 - The message itself is `compose::build` with the rendered subject, once per recipient.
 
 In a Markdown body a line break of a value is a line break of the mail. In an HTML body use `|br`,
@@ -482,15 +520,12 @@ for (i, row) in rows.iter().enumerate() {
   some images and link others.
 - **`merge` prepares nothing once per mailing.** Each data set renders fully: templates are parsed,
   CSS is inlined, images are loaded and SVG is rasterized again for every mail.
-- **CSS `url()` of a local file** (`background: url(bg.png)`) is neither embedded nor an error. It
-  stays in the mail and points nowhere. Only remote targets are refused (with `Embed`).
 - **Linked stylesheets with `Images::Link`** stay links; only `<style>` blocks are inlined there,
   and many mail clients do not load a linked stylesheet.
 - **An unclosed `<svg>` or `<math>`** (or another container that is removed) takes everything
   after it along: the rest of the mail is gone. The warning names the element.
-- **Remote fonts.** A `<style>` block that imports a remote font (`@import url(…)` of Google
-  Fonts, `@font-face` with a remote `src`) is an error with `Embed`. In a linked stylesheet that
-  is an asset, the same rules are stripped with a warning.
-- **`url(javascript:…)` in CSS** is not removed. Mail clients do not run it.
-- **Content ids** are `img1`, `img2`, … in every mail, in the order of first use. They are not
-  unique across mails.
+- **Relative `url()` in a stylesheet asset.** The rules are inlined first, so `url(bg.png)` in
+  `css/site.css` names the asset `bg.png` at the root of the mail, not `css/bg.png`.
+- **The kind `Missing` is imperfect in two cases.** `{{ [nope] }}`, a list holding a missing
+  value, is no error and writes `[undefined]`. `{{ 'lit'.nope }}`, an attribute of a literal, is
+  `Missing` although no value of the data is concerned.

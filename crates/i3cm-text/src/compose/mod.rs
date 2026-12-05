@@ -44,29 +44,62 @@ pub use mime::{Address, Attachment, Message, build, media_type_for};
 
 pub use crate::markdown::{link_allowed, markdown_to_html, markdown_to_text};
 
-/// Why a mail could not be built: one line naming the part or field (`subject: …`,
+/// What kind of input an [`Error`] is about, for a caller deciding what to do with it (a mail
+/// merge skips a data set that lacks a value and stops on a broken template).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// A placeholder names a value the data lacks.
+    Missing,
+    /// A template (subject, body, own text, preheader, letterhead) does not parse or fails while
+    /// rendering; the data is not an object of names, or has a value named as the letterhead's
+    /// slot.
+    Template,
+    /// The body or letterhead: an unknown format, a letterhead without its slot, HTML or CSS the
+    /// post-processing cannot handle.
+    Content,
+    /// An image, stylesheet or font: not among the assets, remote while embedding, relative
+    /// while linking, not an image, of an unsupported type, an invalid SVG.
+    Asset,
+    /// A limit: HTML nested too deep or too large, too many images, an SVG too large.
+    Limit,
+    /// A field of the message: an address, a message id, the date, a header, a content id, a
+    /// control character.
+    Field,
+}
+
+/// Why a mail could not be built: its kind, and one line naming the part or field (`subject: …`,
 /// `to[2]: not an address`, `image logo.png: …`) and what went wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error(pub String);
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Error { kind, message: message.into() }
+    }
+
+    /// The same error, its message prefixed with the part it is about (`image a.png: …`).
+    pub(crate) fn within(self, prefix: &str) -> Self {
+        Error { kind: self.kind, message: format!("{prefix}: {}", self.message) }
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for Error {}
 
-impl From<String> for Error {
-    fn from(s: String) -> Self {
-        Error(s)
-    }
-}
-
-impl From<&str> for Error {
-    fn from(s: &str) -> Self {
-        Error(s.to_string())
-    }
+/// A template error as the error of a mail part: a missing value stays [`ErrorKind::Missing`],
+/// everything else is [`ErrorKind::Template`].
+pub(crate) fn template_error(part: &str, e: &crate::template::Error) -> Error {
+    let kind = if e.kind == crate::template::ErrorKind::Missing { ErrorKind::Missing } else { ErrorKind::Template };
+    Error::new(kind, format!("{part}: {e}"))
 }
 
 /// The values placeholders take: a JSON object of name → value (the columns of a row, or named
@@ -134,7 +167,7 @@ pub fn html_to_text(html: &str, width: usize) -> Result<String, Error> {
     let s = html2text::config::plain_no_decorate()
         .link_footnotes(true)
         .string_from_read(html.as_bytes(), width.clamp(20, 998))
-        .map_err(|e| Error(format!("text part: {e}")))?;
+        .map_err(|e| Error::new(ErrorKind::Content, format!("text part: {e}")))?;
     Ok(html::underline_headings(&s).trim_end().to_string())
 }
 
@@ -142,7 +175,10 @@ pub fn html_to_text(html: &str, width: usize) -> Result<String, Error> {
 /// mail, or to edit an HTML body as Markdown. HTML nested deeper than 128 levels comes back as
 /// plain text; beyond 2 000 levels or 400 000 tags it is an error.
 pub fn html_to_markdown(html: &str) -> Result<String, Error> {
-    crate::html_to_md(html).map_err(|e| Error(format!("HTML: {e}")))
+    crate::html_to_md(html).map_err(|e| {
+        let kind = if e.to_string().starts_with("HTML not read") { ErrorKind::Limit } else { ErrorKind::Content };
+        Error::new(kind, format!("HTML: {e}"))
+    })
 }
 
 #[cfg(test)]

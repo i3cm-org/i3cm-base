@@ -284,6 +284,8 @@ fn convert(e: &minijinja::Error) -> Error {
     let kind = match e.kind() {
         K::SyntaxError | K::BadEscape => ErrorKind::Syntax,
         K::UndefinedError => ErrorKind::Missing,
+        // an operation on a missing value (`nope + 1`, `range(nope)`) is about the missing value
+        K::InvalidOperation if e.to_string().contains("undefined") => ErrorKind::Missing,
         K::OutOfFuel | K::WriteFailure => ErrorKind::Budget,
         _ => ErrorKind::Other,
     };
@@ -345,9 +347,24 @@ impl Template {
         });
         // filters that would write a value unescaped (`escape` falls back to HTML, `tojson`
         // marks its result safe) leave the escaping to the target instead
-        env.add_filter("escape", |v: Value| if v.is_safe() { v } else { Value::from(v.to_string()) });
-        env.add_filter("e", |v: Value| if v.is_safe() { v } else { Value::from(v.to_string()) });
-        env.add_filter("tojson", tojson);
+        // a missing value given to them stays an error (with Missing::Error), as when it is written
+        let strict = missing == Missing::Error;
+        let undefined = move |v: &Value| -> Result<(), minijinja::Error> {
+            if strict && v.is_undefined() {
+                return Err(minijinja::Error::from(minijinja::ErrorKind::UndefinedError));
+            }
+            Ok(())
+        };
+        let escape = move |v: Value| -> Result<Value, minijinja::Error> {
+            undefined(&v)?;
+            Ok(if v.is_safe() { v } else { Value::from(v.to_string()) })
+        };
+        env.add_filter("escape", escape);
+        env.add_filter("e", escape);
+        env.add_filter("tojson", move |v: Value| -> Result<String, minijinja::Error> {
+            undefined(&v)?;
+            tojson(&v)
+        });
         env.add_filter("oneline", oneline);
         env.add_filter("url", url);
         env.add_filter("br", move |v: String| match target {
@@ -567,6 +584,16 @@ mod tests {
         assert_eq!(render("{{ m.fee }}|{{ m.note }}|{% for t in m.tags %}{{ t }};{% endfor %}", Target::Latex, &d).unwrap(), "12.5||a;b\\_c;");
         assert_eq!(render("{% if m.note %}x{% else %}y{% endif %}", Target::Text, &d).unwrap(), "y");
         assert_eq!(render("{% if m.nope is defined %}x{% else %}y{% endif %}|{{ m.nope|default('-') }}", Target::Text, &d).unwrap(), "y|-");
+    }
+
+    #[test]
+    fn missing_values_through_filters_and_operations_stay_missing() {
+        for src in ["{{ nope|e }}", "{{ nope|escape }}", "{{ nope|tojson }}", "{{ nope + 1 }}", "{{ range(nope) }}"] {
+            let e = Template::new(src, Target::Html).unwrap().render(&json!({})).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Missing, "{src}: {e}");
+        }
+        let t = Template::new("[{{ nope|e }}]", Target::Html).unwrap().with_missing(Missing::Empty).unwrap();
+        assert_eq!(t.render(&json!({})).unwrap(), "[]");
     }
 
     #[test]

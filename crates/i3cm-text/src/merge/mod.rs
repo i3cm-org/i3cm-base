@@ -9,7 +9,7 @@
 //! the placeholders (letterhead, Markdown rules, CSS, images, text part) is [`compose::render`];
 //! the message itself is [`compose::build`] with the subject rendered here.
 
-use crate::compose::{self, Assets, Body, Error, Parts, fill};
+use crate::compose::{self, Assets, Body, Error, ErrorKind, Parts, fill};
 use crate::template::Target;
 
 pub use crate::compose::{Data, Format, Images, Letterhead, has_content_slot, normalize_newlines, variables};
@@ -34,7 +34,7 @@ impl Template {
     /// The names the template takes from the data at the top level, sorted; each data set must
     /// have them. `content` (the slot of the letterhead) is not among them.
     pub fn fields(&self) -> Result<Vec<String>> {
-        let mut v = variables(&self.subject).map_err(|e| Error(format!("subject: {e}")))?;
+        let mut v = variables(&self.subject).map_err(|e| e.within("subject"))?;
         v.extend(self.body.fields()?);
         v.sort();
         v.dedup();
@@ -53,7 +53,7 @@ pub struct Rendered {
 pub fn render(t: &Template, data: &Data, assets: &Assets) -> Result<Rendered> {
     let subject = fill(&t.subject, "subject", data, Target::Text, None)?;
     if subject.chars().any(char::is_control) {
-        return Err(Error("subject: control character".into()));
+        return Err(Error::new(ErrorKind::Field, "subject: control character"));
     }
     let parts = compose::render(&t.body, data, assets)?;
     Ok(Rendered { subject, parts })
@@ -87,12 +87,12 @@ mod tests {
     #[test]
     fn errors_name_the_part() {
         let t = Template::new(Format::Txt, "x", "{{ Nope }}");
-        assert!(render(&t, &json!({}), &Assets::default()).unwrap_err().0.starts_with("subject: "));
+        assert!(render(&t, &json!({}), &Assets::default()).unwrap_err().message.starts_with("subject: "));
         let t = Template::new(Format::Txt, "x", "{{ S }}");
-        assert_eq!(render(&t, &json!({ "S": "a\nBcc: x" }), &Assets::default()).unwrap_err().0, "subject: control character");
+        assert_eq!(render(&t, &json!({ "S": "a\nBcc: x" }), &Assets::default()).unwrap_err().message, "subject: control character");
         let t = Template::new(Format::Md, "{{ content }}", "s");
         let mut t2 = t.clone();
         t2.body.letterhead = Some(Letterhead::new("{{ content }}", None).unwrap());
-        assert!(render(&t2, &json!({ "content": "x" }), &Assets::default()).unwrap_err().0.contains("slot"));
+        assert!(render(&t2, &json!({ "content": "x" }), &Assets::default()).unwrap_err().message.contains("slot"));
     }
 }

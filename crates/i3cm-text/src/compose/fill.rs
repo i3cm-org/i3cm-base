@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use minijinja::Value;
 use minijinja::value::Serde;
 
-use super::{Data, Error};
+use super::{Data, Error, ErrorKind, template_error};
 use crate::template::{Target, Template as Engine};
 
 /// Convert CRLF and lone CR to LF (templates edited on Windows).
@@ -18,19 +18,19 @@ pub fn normalize_newlines(s: &str) -> String {
 /// Fill the placeholders of one part from the data (an object of name → value); a missing value
 /// is an error. `extra` adds one value of the module's own (the letterhead's `content`).
 pub fn fill(template: &str, name: &str, data: &Data, target: Target, extra: Option<(&str, Value)>) -> Result<String, Error> {
-    let t = Engine::new(template, target).map_err(|e| Error(format!("{name}: {e}")))?;
+    let t = Engine::new(template, target).map_err(|e| template_error(name, &e))?;
     let mut ctx: BTreeMap<String, Value> = match data {
         Data::Object(m) => m.iter().map(|(k, v)| (k.clone(), Value::from(Serde(v)))).collect(),
         Data::Null => BTreeMap::new(),
-        _ => return Err(Error("the data of a mail must be a JSON object of names".into())),
+        _ => return Err(Error::new(ErrorKind::Template, "the data of a mail must be a JSON object of names")),
     };
     if let Some((k, v)) = extra {
         if ctx.contains_key(k) {
-            return Err(Error(format!("{name}: the data has a value `{k}`, which is the letterhead's slot; rename it")));
+            return Err(Error::new(ErrorKind::Template, format!("{name}: the data has a value `{k}`, which is the letterhead's slot; rename it")));
         }
         ctx.insert(k.to_string(), v);
     }
-    t.render_value(Value::from(ctx)).map_err(|e| Error(format!("{name}: {e}")))
+    t.render_value(Value::from(ctx)).map_err(|e| template_error(name, &e))
 }
 
 /// Whether a letterhead uses `content` (`{{ content }}`, `{{- content -}}`, `{{ content|safe }}`;
@@ -42,7 +42,7 @@ pub fn has_content_slot(s: &str) -> bool {
 /// The names a template takes from the data (`{{ Name }}`, `{% if Name %}`, `member` of
 /// `{{ member.name }}`), for a check against the columns of a list before anything is rendered.
 pub fn variables(template: &str) -> Result<Vec<String>, Error> {
-    Ok(Engine::new(template, Target::Text).map_err(|e| Error(e.to_string()))?.names())
+    Ok(Engine::new(template, Target::Text).map_err(|e| Error::new(ErrorKind::Template, e.to_string()))?.names())
 }
 
 #[cfg(test)]
@@ -66,13 +66,13 @@ mod tests {
     #[test]
     fn missing_field_is_an_error_naming_the_part() {
         let e = fill("{{ Nope }}", "subject", &json!({}), Target::Text, None).unwrap_err();
-        assert!(e.0.starts_with("subject: "), "{e}");
+        assert!(e.message.starts_with("subject: "), "{e}");
     }
 
     #[test]
     fn a_value_named_content_is_refused() {
         let e = fill("{{ content }}", "layout.html", &json!({ "content": "x" }), Target::Html, Some(("content", Value::from("y")))).unwrap_err();
-        assert!(e.0.contains("slot"), "{e}");
+        assert!(e.message.contains("slot"), "{e}");
     }
 
     #[test]
