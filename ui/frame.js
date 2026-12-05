@@ -19,6 +19,7 @@ import { answerOf, writtenOf, refreshPlan, matchEntries } from "./lib/action-res
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
+import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -365,7 +366,7 @@ class BaseListView extends HTMLElement {
     }
     this.foot.replaceChildren(
       this.items.length ? el("span", { class: "gv-info" }, `${this.items.length} shown`) : el("span", { class: "empty" }, T("No entries.")),
-      page.length === this.pageSize ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : null);
+      page.length === this.pageSize ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : "");
   }
   choose(li, it, open) {
     this.ul.querySelectorAll("li").forEach((x) => { x.setAttribute("aria-selected", x === li ? "true" : "false"); x.tabIndex = x === li ? 0 : -1; });
@@ -452,8 +453,9 @@ class BaseAction extends HTMLElement {
     const name = splitOp(this.getAttribute("op"));
     if (!name) { this.msg.textContent = "op must be module/op"; return; }
     const [module, op] = name;
-    const confirmText = this.getAttribute("confirm");
-    if (confirmText && !window.confirm(confirmText)) return;
+    // the question in the user's language: data-confirm-label names a text of the module
+    const question = confirmText(this.getAttribute("data-confirm-label"), this.getAttribute("confirm"), textsOf(module));
+    if (question && !window.confirm(question)) return;
     let params = {};
     try { params = fillParams(JSON.parse(this.getAttribute("params") || "{}"), this.context); }
     catch { this.msg.textContent = "params is not JSON"; return; }
@@ -541,7 +543,7 @@ document.addEventListener("i3cm-changed", (ev) => {
   if (form && !form.contains(ev.target) && ev.target !== form) return;
   if (current) select(current.aspect, current.entry, current.parentName);
 });
-/** Fill a module template: `data-attr` takes the attribute values by key, `data-field` a field of the node. */
+/** Fill a module template: `data-attr` takes the attribute values by key (enum values as their texts), `data-field` a field of the node. */
 function moduleSummary(aspect, type, detail) {
   // data-aspect names the aspect with or without its namespace ("tasks:mine" or "mine")
   const local = aspect.includes(":") ? aspect.slice(aspect.indexOf(":") + 1) : aspect;
@@ -549,7 +551,7 @@ function moduleSummary(aspect, type, detail) {
   if (!t) return null;
   const frag = t.content.cloneNode(true);
   const attrs = Object.fromEntries((detail.attributes || []).map((a) => [a.key, a]));
-  frag.querySelectorAll("[data-attr]").forEach((e) => (e.textContent = fmt(attrs[e.dataset.attr]?.values)));
+  frag.querySelectorAll("[data-attr]").forEach((e) => (e.textContent = fmt(shownValues(attrs[e.dataset.attr]))));
   // a label of an attribute, or (no such attribute) the module's text <ns>-<aspect>--label-<key>
   const ns = aspect.includes(":") ? aspect.slice(0, aspect.indexOf(":")) : (type || "").split(":")[0];
   const tr = ns ? textsOf(ns) : null;
@@ -585,6 +587,9 @@ function showPage(ns) {
   if (location.hash !== h) history.replaceState(null, "", h);
   const page = $("#page");
   page.replaceChildren(t.content.cloneNode(true));
+  // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
+  const tr = textsOf(ns);
+  for (const e of page.querySelectorAll("[data-label]")) { const s = moduleText(e.dataset.label, tr); if (s != null) e.textContent = s; }
   for (const e of page.querySelectorAll("*")) if ("api" in e) e.api = api;
   wireModules(page, null);
   document.querySelector("main").hidden = true;
@@ -639,14 +644,15 @@ async function select(aspect, entry, parentName) {
   $("#meta").textContent = [entry.type, entry.id, entry.changedAt && new Date(entry.changedAt).toLocaleString(), entry.size != null && `${entry.size} bytes`].filter(Boolean).join(" · ");
   if (entry.file) return tabs([["Preview", () => preview(aspect, entry.node, entry.name || entry.displayName)]]);
   let detail;
-  // the entry of a view has no details; everything else asks the server
-  try { detail = entry.node ? await nodeDetail(aspect, entry.node) : { attributes: [], tabs: [], files: [] }; }
-  catch (e) { detail = { attributes: [], tabs: [], files: [], error: e.message }; }
+  // the entry of a view and a folder of an object have no details; everything else asks the server
+  try { detail = entry.node && hasDetails(entry.node) ? await nodeDetail(aspect, entry.node) : { attributes: [], tabs: [], files: [] }; }
+  catch (e) { detail = { attributes: [], tabs: [], files: [], error: e }; }
   if (current?.entry !== entry) return;
   if (detail.node?.displayName) $("#title").textContent = detail.node.displayName;
   const isObject = !!(detail.node?.id || entry.id);
   const summary = moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
-  $("#summary").replaceChildren(summary ?? "");
+  // a node the server could not show says so (the tabs below may still work)
+  $("#summary").replaceChildren(summary ?? (detail.error ? errorView(detail.error) : ""));
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
@@ -688,7 +694,7 @@ function detailsView(detail, id) {
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
     el("div", { class: "of-bar" }, el("fluent-button", { size: "small", onclick: edit }, T("Edit"))),
-    table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : r.values)));
+    table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : shownValues(r))));
   const edit = () => {
     const f = el("base-object-form");
     Object.assign(f, { api, t: T, lang: navigator.language || "en" });

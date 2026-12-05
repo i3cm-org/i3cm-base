@@ -40,7 +40,11 @@ A module template is chosen by `data-aspect` (the aspect with or without its nam
 `mine`) and `data-type` and shown above the tabs of a node.
 The frame fills `data-attr="<key>"` with the values of the aspect attribute `<key>`,
 `data-label="<key>"` with its display label and `data-field="<field>"` with a field of the node
-(`displayName`, `type`, ...). `modules/base.html` holds the templates of the module `base`
+(`displayName`, `type`, ...). Enum values are shown with their display texts in the user's language:
+the server sends them as `display` beside `values` in the node details
+(`GET /v1/aspects/{aspect}/node`); values without display texts are shown as they are. The Details
+tab shows the same texts. Components still get the raw values in `context.attrs`, and `{<key>}` in
+the `params` of a `<base-action>` is filled with the raw value. `modules/base.html` holds the templates of the module `base`
 (mailbox, recipients).
 
 ## Code of a module in the browser
@@ -584,7 +588,8 @@ Known limits:
 ```html
 <template data-aspect="tasks:mine" data-type="tasks:Task">
   <span data-attr="subject"></span>
-  <base-action op="tasks/complete" params='{"id": "{id}"}' confirm="Mark as done?">Done</base-action>
+  <base-action op="tasks/complete" params='{"id": "{id}"}'
+    data-confirm-label="tasks-confirm-complete" confirm="Mark as done?">Done</base-action>
 </template>
 ```
 
@@ -597,7 +602,10 @@ again what the operation changed (see "Shown again after an operation"). When th
 node, it is loaded again and the answer is shown once more under the same button. While a form
 is open in the detail pane, the node is not loaded again and the answer stays under the button;
 it is not kept for a later reload, so it does not reappear after the form is saved or cancelled.
-`confirm` (optional) asks first, `appearance` sets the button style.
+`confirm` (optional) asks first, `appearance` sets the button style. `data-confirm-label="<key>"`
+names the question as a text of the module's `.ftl` files (the module of `op`), asked in the user's
+language; `confirm` is the fallback when the key has no text. If neither gives a text, the key
+itself is asked: a confirmation is never skipped.
 
 ### Answer of an operation
 
@@ -741,6 +749,11 @@ The page is built from components (see the recommendation above on code in snipp
 property its authenticated `fetch`, so all data still comes from the public API. A page is
 offered when its module has at least one aspect in the tenant (inactive modules have none).
 
+An element with `data-label="<key>"` inside a page template gets the module's text for that key
+(from its `.ftl` files, in the user's language); without such a text it keeps its own content.
+This differs from node templates, where `data-label` names the label of an aspect attribute (or
+the text `<ns>-<aspect>--label-<key>`).
+
 ```html
 <template data-page="studio" data-title="Studio">
   <base-source-workbench container-type="studio:ModuleSource" name-attr="name"
@@ -805,6 +818,11 @@ is one, and tabs:
 | Versions | `GET /v1/objects/{id}/versions`, past states from `GET /v1/objects/{id}?at=<version>` (objects only) |
 
 Files are previewed by type (text, Markdown, sandboxed HTML, images, PDF) or downloaded.
+
+A folder of an object (a sub node declared with `folder: true`, node id `f:<id>:<key>`) has no
+details on the server, so the frame does not ask for them and shows only Contents and Index. When
+the details of any other node cannot be read, the error is shown above the tabs (in place of the
+module template); the tabs are still offered.
 
 Known limits: the tree has no virtual scrolling (Fluent's tree renders every loaded item; paging
 keeps it bounded); opening a node by link or address does not expand the tree to it; columns
