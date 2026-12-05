@@ -20,6 +20,7 @@ import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
+import { readPages, placePages, parsePageKey, legacyPages, templateOf } from "./lib/pages.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -81,6 +82,9 @@ const UI_DE = {
   "Issue a new token? The old one stops working at once.": "Ein neues Token ausstellen? Das alte wirkt sofort nicht mehr.",
   "The new token is shown only now:": "Das neue Token wird nur jetzt angezeigt:", "Used by": "Genutzt von", "installed": "installiert",
   "not installed": "nicht installiert", "Settings": "Einstellungen", "Version": "Version", "Signature": "Signatur", "signed": "signiert", "signed, not trusted": "signiert, nicht vertraut", "unsigned": "unsigniert", "not loaded": "nicht geladen", "No drones.": "Keine Drohnen.", "No workers.": "Keine Worker.", "more than": "mehr als",
+  "Administration": "Verwaltung", "Users": "Benutzer", "Settings": "Einstellungen", "Tenant": "Mandant", "This tenant": "Dieser Mandant",
+  "This page is not available.": "Diese Seite ist nicht verfügbar.", "This page is not available in this version of the frame.": "Diese Seite gibt es in dieser Version des Rahmens nicht.",
+  "This page of the module is missing:": "Diese Seite des Moduls fehlt:", "Person menu": "Personenmenü",
 };
 /** A text of the frame in its language (English is the key). */
 const T = (en) => (uiLang === "de" && UI_DE[en]) || en;
@@ -187,7 +191,7 @@ function resetSession() {
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
-  current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
+  current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#admin").hidden = true; $("#self-pages").replaceChildren(); pages = [];
   show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
@@ -198,6 +202,9 @@ $("#login form").addEventListener("submit", async (ev) => {
   catch (e) { $("#login-error").textContent = e.error_id === "auth.not_signed_in" ? T("The token was not accepted.") : e.message; }
 });
 $("#logout").addEventListener("click", () => signOut());
+$("#admin").addEventListener("click", () => openPage("_/admin"));
+/** Close the person menu (a <details>). */
+function closeMenu() { $("#person").open = false; }
 $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); });
 
 // ---- tree --------------------------------------------------------------------------------
@@ -588,32 +595,93 @@ function moduleSummary(aspect, type, detail) {
   return frag;
 }
 
-// ---- tool pages: a module template <template data-page="<ns>" data-title="…"> built from frame components ----
-function pageTemplates() { return [...$("#module-templates").querySelectorAll("template[data-page]")]; }
-function pageButtons() {
-  $("#pages").replaceChildren(...pageTemplates().map((t) =>
-    el("fluent-button", { appearance: "transparent", onclick: () => showPage(t.dataset.page) }, pageTitle(t))));
+// ---- pages: of modules (<template data-page="<ns>" data-name="<name>">) and of the frame, by level ----
+// The server lists the pages the caller may see (GET /v1/ui/pages); the frame only places them:
+// work in the header, own settings in the person menu, the administration levels under Administration.
+/** The pages listed for the caller (lib/pages.js readPages). */
+let pages = [];
+function pageTemplates() { return [...$("#module-templates").querySelectorAll("template[data-page]")].map((t) => ({ page: t.dataset.page, name: t.dataset.name, el: t })); }
+/** The pages of this server: its list, or (a server without it) the tool page templates and the frame's pages. */
+async function loadPages(admin) {
+  try { return readPages(await (await api("/v1/ui/pages")).json()); }
+  catch (e) {
+    if (e?.status !== 404) console.warn("i3cm: GET /v1/ui/pages", e);
+    return legacyPages(pageTemplates().map((t) => ({ page: t.page, name: t.name, title: toolPageTitle(t.el, textsOf(t.page)) })), await admin());
+  }
 }
-/** The title of a tool page, from the module's texts when the template names a key. */
-function pageTitle(t) { return toolPageTitle(t, textsOf(t.dataset.page)); }
-/** Show a tool page; every element of it with an `api` property gets the authenticated fetch. */
-function showPage(ns) {
-  const t = pageTemplates().find((x) => x.dataset.page === ns);
-  if (!t) return;
+/** The title of a page: the module's text for its key in the user's language, else the server's title; the frame's own in the frame's language. */
+function pageTitle(p) { return p.frame ? T(p.title) : moduleText(p.titleKey, textsOf(p.module)) ?? p.title; }
+/** A link to a page; a link to the page already in the address opens it again (no hashchange then). */
+function pageLink(p, attrs = {}) {
+  const href = `#${q({ p: p.key })}`;
+  return el("a", { href, ...attrs, onclick: (e) => { closeMenu(); if (location.hash === href) { e.preventDefault(); openPage(p.key); } } }, pageTitle(p));
+}
+function renderPages() {
+  const { work, self, admin } = placePages(pages);
+  $("#pages").replaceChildren(...work.map((p) => el("fluent-button", { appearance: "transparent", onclick: () => openPage(p.key) }, pageTitle(p))));
+  $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { role: "menuitem", class: "menu-item" })));
+  $("#admin").hidden = admin.length === 0;
+}
+/** The frame's own pages. */
+const FRAME_PAGES = {
+  admin: () => showAdmin(),
+  devices: () => showDevices().catch((e) => { pageArea().replaceChildren(errorView(e)); }),
+  drones: () => showDrones().catch((e) => { pageArea().replaceChildren(errorView(e)); }),
+  modules: () => showModules(),
+};
+/** The bar above the next page shown (back to Administration); taken by pageArea. */
+let pageBar = null;
+/** Show #page instead of tree and detail pane; returns the element the page goes into. */
+function pageArea() {
+  const page = $("#page"), body = el("div", { class: "page-body" });
+  page.replaceChildren(...(pageBar ? [pageBar] : []), body);
+  pageBar = null;
+  document.querySelector("main").hidden = true;
+  page.hidden = false;
+  return body;
+}
+/** Open a page by its address (`p` of the hash; `<ns>` alone is the page main of 0.11). */
+function openPage(key) {
+  const k = parsePageKey(key);
+  const listed = k && pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name);
+  const isAdmin = k?.frame && k.name === "admin" && !$("#admin").hidden;
   current = null;
-  const h = `#${q({ p: ns })}`;
+  if (!listed && !isAdmin) { pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available."))); return; }
+  const h = `#${q({ p: isAdmin ? "_/admin" : listed.key })}`;
   if (location.hash !== h) history.replaceState(null, "", h);
-  const page = $("#page");
+  // a page of the administration has its way back
+  if (listed && ["useradmin", "moduleadmin", "tenantadmin"].includes(listed.level))
+    pageBar = el("nav", { class: "page-bar", "aria-label": T("Administration") }, el("a", { href: `#${q({ p: "_/admin" })}` }, T("Administration")), " › ", pageTitle(listed));
+  if (isAdmin || listed.frame) {
+    const show = FRAME_PAGES[k.name];
+    if (show) return show();
+    pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available in this version of the frame.")));
+    return;
+  }
+  const t = templateOf(pageTemplates(), listed.module, listed.name)?.el;
+  if (!t) { pageArea().replaceChildren(el("p", { class: "empty" }, `${T("This page of the module is missing:")} ${listed.module}/${listed.name}`)); return; }
+  showPage(listed.module, t);
+}
+/** Show the template of a module page; every element of it with an `api` property gets the authenticated fetch. */
+function showPage(ns, t) {
+  const page = pageArea();
   page.replaceChildren(t.content.cloneNode(true));
   // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
   const tr = textsOf(ns);
   for (const e of page.querySelectorAll("[data-label]")) { const s = moduleText(e.dataset.label, tr); if (s != null) e.textContent = s; }
   for (const e of page.querySelectorAll("*")) if ("api" in e) e.api = api;
   wireModules(page, null);
-  document.querySelector("main").hidden = true;
-  page.hidden = false;
 }
-function hidePage() { $("#page").hidden = true; $("#page").replaceChildren(); document.querySelector("main").hidden = false; }
+/** Administration: the pages of the administration levels, the frame's first, then by module. */
+function showAdmin() {
+  const levelName = { useradmin: T("Users"), moduleadmin: T("Settings"), tenantadmin: T("Tenant") };
+  const groups = placePages(pages).admin;
+  pageArea().replaceChildren(el("h2", {}, T("Administration")),
+    ...groups.map((g) => el("section", { class: "admin-group" },
+      el("h3", {}, g.module ?? T("This tenant")),
+      el("ul", {}, g.pages.map((p) => el("li", {}, pageLink(p), el("span", { class: "count" }, levelName[p.level])))))));
+}
+function hidePage() { $("#page").hidden = true; $("#page").replaceChildren(); pageBar = null; document.querySelector("main").hidden = false; }
 
 // ---- detail pane with tabs -----------------------------------------------------------------
 let tabSeq = 0;
@@ -743,7 +811,7 @@ let savedNote = null;
 /** A page to create an object: types and room, then the form. */
 async function showCreate() {
   current = null;
-  const page = $("#page");
+  const page = pageArea();
   const msg = el("div", { class: "error", role: "status" });
   document.querySelector("main").hidden = true;
   page.hidden = false;
@@ -921,14 +989,14 @@ async function start() {
   await Promise.all([...names].map(loadModule));
   const tree = $("#tree");
   tree.replaceChildren(...aspects.map((a) => treeItem(a.name, { node: "", file: false, displayName: a.displayName || a.name, name: a.displayName || a.name }, "")));
-  pageButtons();
-  // the control panel only for tenant administrators (others get 404 and see no button)
-  const admin = await fetch(config.apiBase + "/v1/workers", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false);
-  $("#drones").hidden = !admin; $("#modules").hidden = !admin;
+  // without a list of pages on the server: the control panel only for tenant administrators (others get 404)
+  const admin = () => fetch(config.apiBase + "/v1/workers", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false);
+  pages = await loadPages(admin);
+  renderPages();
   $("#new").hidden = false;
   show("#app");
   const h = new URLSearchParams(location.hash.slice(1));
-  if (h.get("p")) showPage(h.get("p"));
+  if (h.get("p")) openPage(h.get("p"));
   else if (h.get("a")) select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 }
 window.addEventListener("hashchange", () => {
@@ -936,7 +1004,7 @@ window.addEventListener("hashchange", () => {
   const inv = inviteFromHash(location.hash);
   if (inv) return redeemInvite(inv).catch(() => show("#login"));
   const h = new URLSearchParams(location.hash.slice(1));
-  if (h.get("p")) return showPage(h.get("p"));
+  if (h.get("p")) return openPage(h.get("p"));
   if (h.get("a") && (h.get("a") !== current?.aspect || h.get("n") !== current?.entry.node))
     select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 });
@@ -965,7 +1033,7 @@ const fmtTime = (t) => (t ? new Date(t).toLocaleString(navigator.language) : "�
 /** Devices of this account, an invitation for another device, open invitations. */
 async function showDevices() {
   current = null;
-  const page = $("#page");
+  const page = pageArea();
   const msg = el("div", { class: "error", role: "status" });
   const render = async () => {
     const devices = await (await api("/v1/devices")).json();
@@ -1000,7 +1068,6 @@ async function showDevices() {
   page.hidden = false;
   await render();
 }
-$("#devices").addEventListener("click", () => showDevices().catch((e) => { $("#page").textContent = e.message; }));
 
 // ---- control panel (tenant administrators) -----------------------------------------------
 const errText = (e) => `${e.message}${e.hint ? " — " + e.hint : ""}`;
@@ -1008,7 +1075,7 @@ const queueText = (q) => q.errorId ? `${q.filter}: ${q.errorId}` : `${q.filter}:
 /** Drones with state, contact, locks, queue and errors; switch off/on, new token; workers. */
 async function showDrones(openId) {
   current = null;
-  const page = $("#page");
+  const page = pageArea();
   const msg = el("div", { class: "error", role: "status" });
   const render = async (detailId) => {
     const drones = await (await api("/v1/drones")).json();
@@ -1054,19 +1121,14 @@ async function showDrones(openId) {
   page.hidden = false;
   await render(openId);
 }
-$("#drones").addEventListener("click", () => showDrones().catch((e) => { $("#page").textContent = errText(e); }));
 
 // ---- module console (tenant administrators); installing is on operator.html, a page without module code ----
 function showModules() {
   current = null;
-  const page = $("#page");
   const c = el("base-module-console");
   Object.assign(c, { api, t: T });
-  page.replaceChildren(c);
-  document.querySelector("main").hidden = true;
-  page.hidden = false;
+  pageArea().replaceChildren(c);
 }
-$("#modules").addEventListener("click", () => showModules());
 
 const invite = inviteFromHash(location.hash);
 if (invite) redeemInvite(invite).catch(() => show("#login"));
