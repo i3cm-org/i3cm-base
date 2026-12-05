@@ -19,6 +19,7 @@ import { answerOf, writtenOf, refreshPlan, matchEntries } from "./lib/action-res
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
+import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -183,7 +184,7 @@ async function signOut() {
 function resetSession() {
   token = null; store("token");
   // nothing of the previous session stays: catalog, module code state, templates, load errors
-  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); lastAction = null;
+  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); lastAction = null;
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
   current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
@@ -365,7 +366,7 @@ class BaseListView extends HTMLElement {
     }
     this.foot.replaceChildren(
       this.items.length ? el("span", { class: "gv-info" }, `${this.items.length} shown`) : el("span", { class: "empty" }, T("No entries.")),
-      page.length === this.pageSize ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : null);
+      page.length === this.pageSize ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : "");
   }
   choose(li, it, open) {
     this.ul.querySelectorAll("li").forEach((x) => { x.setAttribute("aria-selected", x === li ? "true" : "false"); x.tabIndex = x === li ? 0 : -1; });
@@ -423,6 +424,14 @@ class BaseGridView extends HTMLElement {
 }
 customElements.define("base-grid-view", BaseGridView);
 
+/** The answer area of an operation `op` (`module/op`): texts of its module, downloads, "Open". */
+function actionResult(op, call = api) {
+  const out = el("base-action-result");
+  Object.assign(out, { api: call, t: T, mt: textsOf(splitOp(op)?.[0] ?? ""), save: (blob, name) => (save(blob, name), true) });
+  // through the address, so that Back returns here and the link can be kept
+  out.addEventListener("open", (ev) => { location.hash = q({ a: "_id", n: `o:${ev.detail}` }); });
+  return out;
+}
 /**
  * <base-action op="tasks/complete" params='{"id": "{id}"}' confirm="…">Done</base-action>: a button in a
  * module snippet that runs an operation of a module (POST /v1/modules/{module}/ops/{op}) without code
@@ -439,10 +448,7 @@ class BaseAction extends HTMLElement {
     this.textContent = "";
     this.btn = el("fluent-button", { appearance: this.getAttribute("appearance") || "outline", onclick: () => this.run() }, label);
     this.msg = el("span", { class: "action-msg", role: "status" });
-    this.out = el("base-action-result");
-    Object.assign(this.out, { api: this.api, t: T, mt: textsOf(splitOp(this.getAttribute("op"))?.[0] ?? ""), save: (blob, name) => (save(blob, name), true) });
-    // through the address, so that Back returns here and the link can be kept
-    this.out.addEventListener("open", (ev) => { location.hash = q({ a: "_id", n: `o:${ev.detail}` }); });
+    this.out = actionResult(this.getAttribute("op"), this.api);
     this.append(this.btn, this.msg, this.out);
     if (this._pending !== undefined) { this.out.result = this._pending; this._pending = undefined; }
   }
@@ -452,8 +458,9 @@ class BaseAction extends HTMLElement {
     const name = splitOp(this.getAttribute("op"));
     if (!name) { this.msg.textContent = "op must be module/op"; return; }
     const [module, op] = name;
-    const confirmText = this.getAttribute("confirm");
-    if (confirmText && !window.confirm(confirmText)) return;
+    // the question in the user's language: data-confirm-label names a text of the module
+    const question = confirmText(this.getAttribute("data-confirm-label"), this.getAttribute("confirm"), textsOf(module));
+    if (question && !window.confirm(question)) return;
     let params = {};
     try { params = fillParams(JSON.parse(this.getAttribute("params") || "{}"), this.context); }
     catch { this.msg.textContent = "params is not JSON"; return; }
@@ -478,6 +485,8 @@ customElements.define("base-action", BaseAction);
 const loadedModules = new Set();
 /** Active modules with browser code: name -> { ui, i18n } (from GET /v1/modules). */
 let moduleInfo = new Map();
+/** Texts of every active module the server sends them for: name -> { lang: ftl }. */
+let moduleI18n = new Map();
 /** Modules the server reports without a template file (GET /v1/modules `template: false`): not asked for. */
 let noTemplate = new Set();
 async function loadModule(ns) {
@@ -519,7 +528,7 @@ const nsOf = (tag) => [...moduleInfo.keys()].filter((ns) => tag.startsWith(`${ns
 /** The translator of a module's texts (cached per module). */
 const moduleTexts = new Map();
 function textsOf(ns) {
-  if (!moduleTexts.has(ns)) moduleTexts.set(ns, translator(moduleInfo.get(ns)?.i18n ?? {}, navigator.language || "en"));
+  if (!moduleTexts.has(ns)) moduleTexts.set(ns, translator(moduleI18n.get(ns) ?? {}, navigator.language || "en"));
   return moduleTexts.get(ns);
 }
 /** An error as shown in the frame: the message and, below it, the next step (`hint`). */
@@ -541,7 +550,7 @@ document.addEventListener("i3cm-changed", (ev) => {
   if (form && !form.contains(ev.target) && ev.target !== form) return;
   if (current) select(current.aspect, current.entry, current.parentName);
 });
-/** Fill a module template: `data-attr` takes the attribute values by key, `data-field` a field of the node. */
+/** Fill a module template: `data-attr` takes the attribute values by key (enum values as their texts), `data-field` a field of the node. */
 function moduleSummary(aspect, type, detail) {
   // data-aspect names the aspect with or without its namespace ("tasks:mine" or "mine")
   const local = aspect.includes(":") ? aspect.slice(aspect.indexOf(":") + 1) : aspect;
@@ -549,7 +558,7 @@ function moduleSummary(aspect, type, detail) {
   if (!t) return null;
   const frag = t.content.cloneNode(true);
   const attrs = Object.fromEntries((detail.attributes || []).map((a) => [a.key, a]));
-  frag.querySelectorAll("[data-attr]").forEach((e) => (e.textContent = fmt(attrs[e.dataset.attr]?.values)));
+  frag.querySelectorAll("[data-attr]").forEach((e) => (e.textContent = fmt(shownValues(attrs[e.dataset.attr]))));
   // a label of an attribute, or (no such attribute) the module's text <ns>-<aspect>--label-<key>
   const ns = aspect.includes(":") ? aspect.slice(0, aspect.indexOf(":")) : (type || "").split(":")[0];
   const tr = ns ? textsOf(ns) : null;
@@ -585,6 +594,9 @@ function showPage(ns) {
   if (location.hash !== h) history.replaceState(null, "", h);
   const page = $("#page");
   page.replaceChildren(t.content.cloneNode(true));
+  // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
+  const tr = textsOf(ns);
+  for (const e of page.querySelectorAll("[data-label]")) { const s = moduleText(e.dataset.label, tr); if (s != null) e.textContent = s; }
   for (const e of page.querySelectorAll("*")) if ("api" in e) e.api = api;
   wireModules(page, null);
   document.querySelector("main").hidden = true;
@@ -637,24 +649,34 @@ async function select(aspect, entry, parentName) {
   $("#hint").hidden = true; $("#view").hidden = false;
   $("#title").textContent = entry.displayName || aspect;
   $("#meta").textContent = [entry.type, entry.id, entry.changedAt && new Date(entry.changedAt).toLocaleString(), entry.size != null && `${entry.size} bytes`].filter(Boolean).join(" · ");
-  if (entry.file) return tabs([["Preview", () => preview(aspect, entry.node, entry.name || entry.displayName)]]);
+  // a file has no template: what the node before showed above the tabs goes
+  if (entry.file) { $("#summary").replaceChildren(); return tabs([["Preview", () => preview(aspect, entry.node, entry.name || entry.displayName)]]); }
   let detail;
-  // the entry of a view has no details; everything else asks the server
-  try { detail = entry.node ? await nodeDetail(aspect, entry.node) : { attributes: [], tabs: [], files: [] }; }
-  catch (e) { detail = { attributes: [], tabs: [], files: [], error: e.message }; }
+  // the entry of a view and a folder of an object have no details; everything else asks the server
+  try { detail = entry.node && hasDetails(entry.node) ? await nodeDetail(aspect, entry.node) : { attributes: [], tabs: [], files: [] }; }
+  catch (e) { detail = { attributes: [], tabs: [], files: [], error: e }; }
   if (current?.entry !== entry) return;
   if (detail.node?.displayName) $("#title").textContent = detail.node.displayName;
   const isObject = !!(detail.node?.id || entry.id);
-  const summary = moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
-  $("#summary").replaceChildren(summary ?? "");
+  // a node the server could not show says so instead of its template (the tabs below may still work)
+  const summary = detail.error ? null : moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
+  $("#summary").replaceChildren(summary ?? (detail.error ? errorView(detail.error) : ""));
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
   // its edits and its lock, so then the node is not shown again
   const pending = lastAction;
   lastAction = null;
+  // the node could not be read again after an operation (it may be gone): its answer stays, under the error
+  const nodeKey = `${aspect}|${entry.node ?? entry.id ?? entry.name ?? ""}|`;
+  if (detail.error && pending?.key.startsWith(nodeKey)) {
+    const out = actionResult(pending.op);
+    $("#summary").append(out);
+    out.result = pending.answer;
+    requestAnimationFrame(() => out.focusResult());
+  }
   $("#summary").querySelectorAll("base-action").forEach((b, i) => {
-    const key = `${aspect}|${entry.node ?? entry.id ?? entry.name ?? ""}|${i}|${b.getAttribute("op")}|${b.getAttribute("params") ?? ""}`;
+    const key = `${nodeKey}${i}|${b.getAttribute("op")}|${b.getAttribute("params") ?? ""}`;
     if (pending?.key === key) { b.result = pending.answer; requestAnimationFrame(() => b.out?.focusResult()); }
     b.addEventListener("started", () => { lastAction = null; });
     // kept only for the reload that follows; with a form open there is none, the answer stays where it is
@@ -665,15 +687,16 @@ async function select(aspect, entry, parentName) {
       const shown = current?.entry === entry;
       const plan = refreshPlan(writtenOf(ev.detail), detail.node?.id ?? entry.id ?? null, loadedItems(aspect, entry));
       for (const item of plan.reload) refreshItem(item);
-      if (shown && plan.node && !formOpen()) { lastAction = { key, answer: ev.detail }; select(aspect, entry, parentName); }
+      if (shown && plan.node && !formOpen()) { lastAction = { key, answer: ev.detail, op: b.getAttribute("op") }; select(aspect, entry, parentName); }
     });
   });
   tabs([
-    ...(isObject ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),
+    // without its details an object offers no Details and Files (they would be empty), only its versions
+    ...(isObject && !detail.error ? [[T("Details"), async () => detailsView(detail, detail.node?.id ?? entry.id)]] : []),
     ...(detail.tabs || []).map((t) => [t.label, async () => tabView(aspect, entry.node, t)]),
     [T("Contents"), async () => contentsView(aspect, entry)],
     [T("Index"), async () => indexView(aspect, entry, await nodeIndex(aspect, entry.node, entry.name))],
-    ...(isObject ? [[T("Files"), async () => filesView(aspect, entry.node, detail.files || [], detail.node?.id ?? entry.id)]] : []),
+    ...(isObject && !detail.error ? [[T("Files"), async () => filesView(aspect, entry.node, detail.files || [], detail.node?.id ?? entry.id)]] : []),
     ...(isObject ? [[T("Versions"), async () => versionsView(detail.node?.id ?? entry.id)]] : []),
   ]);
   if (isObject) showLocks(detail.node?.id ?? entry.id, entry);
@@ -688,7 +711,7 @@ function detailsView(detail, id) {
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
     el("div", { class: "of-bar" }, el("fluent-button", { size: "small", onclick: edit }, T("Edit"))),
-    table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : r.values)));
+    table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : shownValues(r))));
   const edit = () => {
     const f = el("base-object-form");
     Object.assign(f, { api, t: T, lang: navigator.language || "en" });
@@ -831,7 +854,7 @@ function moduleFileActions(id, name, out) {
       if (!yes) return;
       box.append(el("fluent-button", { size: "small", onclick: async () => {
         // what the action shows is wired like any module element (api, texts, language, theme)
-        try { await a.run({ id, name, api, show: (e) => { out.replaceChildren(e); wireModules(out, {}); } }); }
+        try { await a.run({ id, name, api, show: (e) => { out.replaceChildren(...[e].filter((x) => x != null)); wireModules(out, {}); } }); }
         catch (e) { out.replaceChildren(errorView(e)); }
       } }, label && label !== a.labelKey ? label : a.label));
     }).catch(() => {});
@@ -880,6 +903,8 @@ async function start() {
   const aspects = await (await api("/v1/aspects")).json();
   const mods = await api("/v1/modules").then((r) => r.json()).catch(() => []);
   moduleInfo = new Map(mods.filter((m) => m.active && m.ui).map((m) => [m.name, { ui: m.ui, i18n: m.i18n ?? {} }]));
+  // texts also of modules without browser code (templates, actions, tool pages), where the server sends them
+  moduleI18n = new Map(mods.filter((m) => m.active && m.i18n).map((m) => [m.name, m.i18n]));
   noTemplate = new Set(mods.filter((m) => m.template === false).map((m) => m.name));
   const names = new Set([...aspects.filter((a) => a.name.includes(":")).map((a) => a.name.split(":")[0]), ...moduleInfo.keys()]);
   await Promise.all([...names].map(loadModule));

@@ -63,7 +63,8 @@ export class BaseActionResult extends HTMLElement {
     // a key the module does not know falls back to the plain message
     const keyed = r.messageKey && this.mt ? this.mt(r.messageKey, r.messageArgs) : null;
     const msg = keyed && keyed !== r.messageKey ? keyed : r.message ?? keyed;
-    this.#status.replaceChildren(
+    // only what is there: the DOM would show a null argument as the text "null"
+    this.#status.replaceChildren(...[
       msg ? el("div", { class: "ar-msg" }, msg) : null,
       r.files.length ? el("ul", { class: "ar-files" }, r.files.map((f, i) => el("li", {},
         f.kind === "too-large" ? el("span", { class: "error" }, `${f.name}: ${t("too large to show here")}`)
@@ -73,7 +74,7 @@ export class BaseActionResult extends HTMLElement {
       r.open ? el("fluent-button", { size: "small", "aria-label": `${t("Open")} ${r.open}`, title: r.open,
         onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: r.open, bubbles: true })) }, t("Open")) : null,
       r.rest != null ? el("details", { class: "ar-rest" }, el("summary", {}, t("Details")), el("pre", {}, typeof r.rest === "string" ? r.rest : JSON.stringify(r.rest, null, 2))) : null,
-      !msg && !r.files.length && !r.open && r.rest == null ? el("div", { class: "ar-msg" }, t("Done.")) : null);
+      !msg && !r.files.length && !r.open && r.rest == null ? el("div", { class: "ar-msg" }, t("Done.")) : null].filter(Boolean));
     if (focusFile != null) this.querySelector?.(`[data-file="${focusFile}"]`)?.focus?.();
   }
 }

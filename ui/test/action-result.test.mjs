@@ -66,6 +66,15 @@ test("the result shows the message (module text for messageKey) and downloads th
   assert.ok(text(c).includes("Plain"), "a key the module does not know falls back to message");
 });
 
+test("parts of an answer that are not there leave nothing behind (no text \"null\")", () => {
+  const c = document.createElement("base-action-result");
+  const nulls = (e) => (e?.children ?? []).reduce((n, k) => n + (k == null || k === "null" ? 1 : nulls(k)), 0);
+  for (const r of [{ message: "ok" }, {}, { files: [{ name: "a.txt", base64: "YQ==" }] }, { open: ID }, { rest: 1 }]) {
+    c.result = r;
+    assert.equal(nulls(c), 0, JSON.stringify(r));
+  }
+});
+
 test("a download the browser cannot offer is reported, not counted as done", async () => {
   const c = document.createElement("base-action-result");
   c.save = () => false;
