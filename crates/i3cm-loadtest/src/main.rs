@@ -42,6 +42,12 @@ struct Args {
     batch: usize,
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// Repeated-read benchmark: requests per query (0 = off), after a tenth of that as warm-up
+    #[arg(long, default_value_t = 0)]
+    read_requests: usize,
+    /// Parallel clients in the read benchmark
+    #[arg(long, default_value_t = 8)]
+    read_concurrency: usize,
 }
 
 struct Stats {
@@ -82,6 +88,8 @@ async fn main() -> Result<()> {
         (args.server.clone().context("--server or --embedded")?, args.token.clone().context("--token")?)
     };
     let admin = Client::new(&base, &token);
+    // fibu is not mandatory: activate it (an already active module answers without change)
+    admin.post_value("/modules/fibu/activate", &json!({})).await.context("activate fibu")?;
     let rooms = admin.rooms().await?;
     let fibu = *rooms.get("fibu").context("module room fibu missing")?;
     let mut rng = StdRng::seed_from_u64(args.seed);
@@ -181,6 +189,13 @@ async fn main() -> Result<()> {
     }
     let secs = t0.elapsed().as_secs_f64();
     let mut lat = stats.lat.lock().unwrap().clone();
+    let write_summary = json!({
+        "entries_per_s": args.entries as f64 / secs,
+        "p50_ms": pct(&mut lat, 0.5).as_secs_f64() * 1000.0,
+        "p95_ms": pct(&mut lat, 0.95).as_secs_f64() * 1000.0,
+        "p99_ms": pct(&mut lat, 0.99).as_secs_f64() * 1000.0,
+        "errors": errors.load(Ordering::Relaxed),
+    });
     println!(
         "{} journal entries ({} lines) by {} accountants in {:.1} s: {:.0} entries/s; order latency p50 {:.1} ms, p95 {:.1} ms, p99 {:.1} ms; errors {}",
         args.entries,
@@ -236,9 +251,84 @@ async fn main() -> Result<()> {
         }
     }
     println!("    the {} entries of {} were created by {} different accountants", day.len().min(50), d.key, creators.len());
+    if args.read_requests > 0 {
+        let reads = read_bench(&admin, nav, fibu, e, acc[0].id, &d.key, args.read_requests, args.read_concurrency).await?;
+        println!("BENCH {}", json!({"write": write_summary, "read": reads}));
+    }
     if let Some((db, task)) = _keep {
         task.abort();
         db.stop().await?;
     }
     Ok(())
+}
+
+/// One read query of the benchmark, run against a client.
+type Query = Arc<dyn Fn(Client) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> + Send + Sync>;
+
+fn query<F, Fut>(f: F) -> Query
+where
+    F: Fn(Client) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    Arc::new(move |c| Box::pin(f(c)))
+}
+
+/// Runs each read query `n` times (after `n / 10` warm-up requests) with `conc` parallel clients and
+/// reports p50, p95 and p99 of the latency per query and reader.
+#[allow(clippy::too_many_arguments)]
+async fn read_bench(admin: &Client, acct: &Client, fibu: Uuid, entry: Uuid, account: Uuid, day: &str, n: usize, conc: usize) -> Result<serde_json::Value> {
+    let day = day.to_string();
+    let queries: Vec<(&str, Query)> = vec![
+        ("get_object", query(move |c: Client| async move { c.get_object(entry, None).await?; Ok(()) })),
+        ("list_page1", query(|c: Client| async move {
+            c.list("fibu:JournalEntry", &ListQuery { limit: Some(100), ..Default::default() }).await?;
+            Ok(())
+        })),
+        ("list_page10", query(|c: Client| async move {
+            c.list("fibu:JournalEntry", &ListQuery { limit: Some(100), offset: Some(900), ..Default::default() }).await?;
+            Ok(())
+        })),
+        ("list_where", query(move |c: Client| {
+            let day = day.clone();
+            async move {
+                c.list("fibu:JournalEntry", &ListQuery { attr: Some("postingDate".into()), eq: Some(day), limit: Some(100), ..Default::default() }).await?;
+                Ok(())
+            }
+        })),
+        ("ends_entry_lines", query(move |c: Client| async move { c.ends(entry, "lines", 10, 0).await?; Ok(()) })),
+        ("ends_account_lines", query(move |c: Client| async move { c.ends(account, "lines", 50, 0).await?; Ok(()) })),
+        ("room_objects", query(move |c: Client| async move { c.room_objects(fibu, 100, 0).await?; Ok(()) })),
+        ("group_years", query(|c: Client| async move { c.group_counts("fibu:JournalEntry", "postingDate", "year", None, None).await?; Ok(()) })),
+    ];
+    let mut out = serde_json::Map::new();
+    for (reader, client) in [("admin", admin), ("accountant", acct)] {
+        for (name, q) in &queries {
+            for (phase, count) in [("warm", n / 10), ("measure", n)] {
+                let next = Arc::new(AtomicUsize::new(0));
+                let lat = Arc::new(Mutex::new(Vec::with_capacity(count)));
+                let mut tasks = vec![];
+                for _ in 0..conc {
+                    let (next, lat, q, c) = (next.clone(), lat.clone(), q.clone(), client.clone());
+                    tasks.push(tokio::spawn(async move {
+                        while next.fetch_add(1, Ordering::Relaxed) < count {
+                            let t = Instant::now();
+                            q(c.clone()).await?;
+                            lat.lock().unwrap().push(t.elapsed());
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    }));
+                }
+                for t in tasks {
+                    t.await??;
+                }
+                if phase == "measure" {
+                    let mut v = lat.lock().unwrap().clone();
+                    let (p50, p95, p99) = (pct(&mut v, 0.5), pct(&mut v, 0.95), pct(&mut v, 0.99));
+                    println!("  read {reader:<10} {name:<20} p50 {:>7.2} ms  p95 {:>7.2} ms  p99 {:>7.2} ms", p50.as_secs_f64() * 1e3, p95.as_secs_f64() * 1e3, p99.as_secs_f64() * 1e3);
+                    out.insert(format!("{reader}.{name}"), json!({"p50_ms": p50.as_secs_f64() * 1e3, "p95_ms": p95.as_secs_f64() * 1e3, "p99_ms": p99.as_secs_f64() * 1e3}));
+                }
+            }
+        }
+    }
+    Ok(serde_json::Value::Object(out))
 }
