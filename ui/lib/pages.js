@@ -19,7 +19,8 @@ export function readPages(answer) {
   for (const p of answer) {
     if (!p || typeof p !== "object" || !NAME.test(p.name ?? "") || !LEVELS.includes(p.level) || p.level === "operator") continue;
     const frame = p.frame === true;
-    const module = typeof p.module === "string" && NAME.test(p.module) ? p.module : null;
+    if (p.module != null && !(typeof p.module === "string" && NAME.test(p.module))) continue;
+    const module = p.module ?? null;
     if (!frame && !module) continue;
     const key = pageKey({ frame, module, name: p.name });
     if (seen.has(key)) continue;
@@ -75,14 +76,15 @@ export function placePages(pages) {
 
 /**
  * The pages of a server without GET /v1/ui/pages (0.11): one `work` page per tool page template
- * (`templates`: [{page, name?, title}]), Devices for everyone, Modules and Drones for tenant
+ * (`templates`: [{page, name?, title}]) without `data-name` or named `main` (the others belong to
+ * levels such a server cannot check), Devices for everyone, Modules and Drones for tenant
  * administrators (`admin`: the frame's probe).
  */
 export function legacyPages(templates, admin) {
   const out = [];
   for (const t of templates) {
-    if (!NAME.test(t.page ?? "")) continue;
-    out.push({ module: t.page, name: t.name && NAME.test(t.name) ? t.name : "main", level: "work", title: t.title || t.page });
+    if (!NAME.test(t.page ?? "") || (t.name && t.name !== "main")) continue;
+    out.push({ module: t.page, name: "main", level: "work", title: t.title || t.page });
   }
   out.push({ frame: true, name: "devices", level: "self", title: "Devices" });
   if (admin) out.push({ frame: true, name: "modules", level: "tenantadmin", title: "Modules" }, { frame: true, name: "drones", level: "tenantadmin", title: "Drones" });

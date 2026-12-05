@@ -513,6 +513,8 @@ async function loadModule(ns) {
         const code = [...t.content.querySelectorAll("script, iframe, object, embed")].length +
           [...t.content.querySelectorAll("*")].filter((x) => [...x.attributes].some((a) => /^on/i.test(a.name) || /^\s*javascript:/i.test(a.value))).length;
         if (code) console.warn(`i3cm: modules/${ns}.html: ${code} element(s) with code in template ${t.dataset.page ?? `${t.dataset.aspect}/${t.dataset.type}`}; put code into a component (ui/*.ts)`);
+        // a module brings only its own pages
+        if (t.dataset.page != null && t.dataset.page !== ns) { console.warn(`i3cm: modules/${ns}.html: page template of another module (${t.dataset.page}) ignored`); continue; }
         $("#module-templates").append(document.importNode(t, true));
       }
     }
@@ -651,7 +653,7 @@ function pageArea() {
 function openPage(key, { push = false } = {}) {
   const k = parsePageKey(key);
   const listed = k && pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name);
-  const isAdmin = k?.frame && k.name === "admin" && !$("#admin").hidden;
+  const isAdmin = k?.frame && !k.module && k.name === "admin" && !$("#admin").hidden;
   current = null;
   if (!listed && !isAdmin) { pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available."))); return; }
   const h = `#${q({ p: isAdmin ? "_/admin" : listed.key })}`;
@@ -660,7 +662,8 @@ function openPage(key, { push = false } = {}) {
   if (listed && ADMIN_LEVELS.includes(listed.level))
     pageBar = el("nav", { class: "page-bar", "aria-label": T("Administration") }, el("a", { href: `#${q({ p: "_/admin" })}` }, T("Administration")), " › ", pageTitle(listed));
   if (isAdmin || listed.frame) {
-    if (Object.hasOwn(FRAME_PAGES, k.name)) return FRAME_PAGES[k.name]();
+    // the frame's pages for the whole tenant; pages about one module (`_/<name>/<module>`) are not built yet
+    if (!k.module && Object.hasOwn(FRAME_PAGES, k.name)) return FRAME_PAGES[k.name]();
     pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available in this version of the frame.")));
     return;
   }
@@ -996,6 +999,8 @@ async function start() {
   // without a list of pages on the server: the control panel only for tenant administrators (others get 404)
   const admin = () => fetch(config.apiBase + "/v1/workers", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false);
   pages = await loadPages(admin);
+  // the templates of listed pages also of modules whose aspects the caller does not read
+  await Promise.all([...new Set(pages.filter((p) => !p.frame && !names.has(p.module)).map((p) => p.module))].map(loadModule));
   renderPages();
   $("#new").hidden = false;
   show("#app");
@@ -1011,6 +1016,7 @@ window.addEventListener("hashchange", () => {
   if (h.get("p")) return openPage(h.get("p"));
   if (h.get("a") && (h.get("a") !== current?.aspect || h.get("n") !== current?.entry.node))
     select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
+  else if (!h.get("a") && !$("#page").hidden) hidePage();
 });
 
 // ---- invitation and devices --------------------------------------------------------------

@@ -19,7 +19,7 @@ const ANSWER = [
 
 test("the answer: keys, titles; malformed, unknown levels, operator pages and repeats are dropped", () => {
   const pages = readPages([...ANSWER, { module: "x", name: "Bad Name", level: "work" }, { module: "x", name: "p", level: "boss" },
-    { name: "orphan", level: "work" }, { module: "tasks", name: "calendar", level: "work", title: "again" }, null, "x"]);
+    { name: "orphan", level: "work" }, { frame: true, module: "Bad", name: "profiles", level: "useradmin" }, { module: "tasks", name: "calendar", level: "work", title: "again" }, null, "x"]);
   assert.deepEqual(pages.map((p) => p.key), ["postzugang/connect", "tasks/calendar", "postzugang/settings", "_/devices",
     "postzugang/drone", "mail/mailboxes", "_/profiles/mail", "_/modules", "_/drones", "postzugang/tenant"]);
   assert.equal(pages[0].titleKey, "postzugang-page-connect");
@@ -52,7 +52,7 @@ test("addresses of pages", () => {
 });
 
 test("a server without the list (0.11): tool page templates, devices, admin pages by the probe", () => {
-  const t = [{ page: "studio", title: "Studio" }, { page: "tasks", title: "Calendar" }, { page: "x y" }];
+  const t = [{ page: "studio", title: "Studio" }, { page: "tasks", name: "main", title: "Calendar" }, { page: "x y" }, { page: "postzugang", name: "drone" }];
   assert.deepEqual(legacyPages(t, false).map((p) => [p.key, p.level, p.title]), [
     ["studio/main", "work", "Studio"], ["tasks/main", "work", "Calendar"], ["_/devices", "self", "Devices"]]);
   assert.deepEqual(legacyPages([], true).map((p) => p.key), ["_/devices", "_/modules", "_/drones"]);
