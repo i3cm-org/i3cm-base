@@ -82,9 +82,9 @@ A module may bring its own web components and further code for the browser:
   and `catalog()` (the catalog, fetched once on request). Extending `I3cmElement` turns these into one
   `update()` call per change.
 * **After a write** a component dispatches `i3cm-changed` (`this.changed()`); the frame shows the
-  selected node again and reads again the tree entries that show it (its name and count in the
-  entry above it, its own children, views and aspect roots), as after an operation whose answer
-  names the node as changed (see "Shown again after an operation").
+  selected node again and reads again the tree entries that show it: its name and count in the
+  entry above it, its own children, and every loaded entry without an object (views, groups,
+  aspect roots), whose members may have changed. Writes within 300 ms read the tree once.
 * **Opening an object:** `open(id)` from `@i3cm/ui` shows an object in the `_id` view (a calendar
   entry, a row of a page). Its address `#a=_id&n=o:<id>` (`objectHref(id)`, for links) is stable:
   it keeps working across kernel versions. Anything that is not an object id is refused
