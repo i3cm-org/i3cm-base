@@ -431,6 +431,14 @@ customElements.define("base-grid-view", BaseGridView);
  * "{x}" keeps the value's type). Errors of the server are shown next to the button; after success it
  * fires `done` and the frame reloads the node. The server checks everything, as for any order.
  */
+/** The answer area of an operation `op` (`module/op`): texts of its module, downloads, "Open". */
+function actionResult(op, call = api) {
+  const out = el("base-action-result");
+  Object.assign(out, { api: call, t: T, mt: textsOf(splitOp(op)?.[0] ?? ""), save: (blob, name) => (save(blob, name), true) });
+  // through the address, so that Back returns here and the link can be kept
+  out.addEventListener("open", (ev) => { location.hash = q({ a: "_id", n: `o:${ev.detail}` }); });
+  return out;
+}
 class BaseAction extends HTMLElement {
   // properties set before the upgrade (snippets are filled while still detached) are kept
   constructor() { super(); this.context ??= { id: null, attrs: {} }; this.api ??= api; }
@@ -440,10 +448,7 @@ class BaseAction extends HTMLElement {
     this.textContent = "";
     this.btn = el("fluent-button", { appearance: this.getAttribute("appearance") || "outline", onclick: () => this.run() }, label);
     this.msg = el("span", { class: "action-msg", role: "status" });
-    this.out = el("base-action-result");
-    Object.assign(this.out, { api: this.api, t: T, mt: textsOf(splitOp(this.getAttribute("op"))?.[0] ?? ""), save: (blob, name) => (save(blob, name), true) });
-    // through the address, so that Back returns here and the link can be kept
-    this.out.addEventListener("open", (ev) => { location.hash = q({ a: "_id", n: `o:${ev.detail}` }); });
+    this.out = actionResult(this.getAttribute("op"), this.api);
     this.append(this.btn, this.msg, this.out);
     if (this._pending !== undefined) { this.out.result = this._pending; this._pending = undefined; }
   }
@@ -665,9 +670,7 @@ async function select(aspect, entry, parentName) {
   // the node could not be read again after an operation (it may be gone): its answer stays, under the error
   const nodeKey = `${aspect}|${entry.node ?? entry.id ?? entry.name ?? ""}|`;
   if (detail.error && pending?.key.startsWith(nodeKey)) {
-    const out = el("base-action-result");
-    Object.assign(out, { api, t: T, mt: textsOf(splitOp(pending.op)?.[0] ?? ""), save: (blob, name) => (save(blob, name), true) });
-    out.addEventListener("open", (ev) => { location.hash = q({ a: "_id", n: `o:${ev.detail}` }); });
+    const out = actionResult(pending.op);
     $("#summary").append(out);
     out.result = pending.answer;
     requestAnimationFrame(() => out.focusResult());

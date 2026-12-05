@@ -593,16 +593,15 @@ Known limits:
 </template>
 ```
 
-`op` is `module/op`; `params` is JSON where `{id}` (the node's object) and `{<key>}` (an attribute of
-the aspect node) are filled in; a string that is exactly one placeholder keeps the value's type.
-The button calls `POST /v1/modules/{module}/ops/{op}`; the server checks the operation as any
-order. An error is shown next to the button with its hint. After success the answer of the
-operation is shown under the button (events `started`, `done` and `failed`), and the frame reads
-again what the operation changed (see "Shown again after an operation"). When that includes the
-node, it is loaded again and the answer is shown once more under the same button (when the node
-cannot be read any more, for example because the operation deleted it, the answer is shown under
-the error). While a form
-is open in the detail pane, the node is not loaded again and the answer stays under the button;
+`op` is `module/op`; `params` is JSON where `{id}` (the node's object) and `{<key>}` (an attribute
+of the aspect node) are filled in; a string that is exactly one placeholder keeps the value's type.
+The button calls `POST /v1/modules/{module}/ops/{op}`; the server checks the operation as any order.
+An error is shown next to the button with its hint. After success the answer of the operation is
+shown under the button (events `started`, `done` and `failed`), and the frame reads again what the
+operation changed (see "Shown again after an operation"). When that includes the node, it is loaded
+again and the answer is shown once more under the same button (when the node cannot be read any
+more, for example because the operation deleted it, the answer is shown under the error). While a
+form is open in the detail pane, the node is not loaded again and the answer stays under the button;
 it is not kept for a later reload, so it does not reappear after the form is saved or cancelled.
 `confirm` (optional) asks first, `appearance` sets the button style. `data-confirm-label="<key>"`
 names the question as a text of the module's `.ftl` files (the module of `op`), asked in the user's
