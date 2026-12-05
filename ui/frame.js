@@ -662,8 +662,18 @@ async function select(aspect, entry, parentName) {
   // its edits and its lock, so then the node is not shown again
   const pending = lastAction;
   lastAction = null;
+  // the node could not be read again after an operation (it may be gone): its answer stays, under the error
+  const nodeKey = `${aspect}|${entry.node ?? entry.id ?? entry.name ?? ""}|`;
+  if (detail.error && pending?.key.startsWith(nodeKey)) {
+    const out = el("base-action-result");
+    Object.assign(out, { api, t: T, mt: textsOf(splitOp(pending.op)?.[0] ?? ""), save: (blob, name) => (save(blob, name), true) });
+    out.addEventListener("open", (ev) => { location.hash = q({ a: "_id", n: `o:${ev.detail}` }); });
+    $("#summary").append(out);
+    out.result = pending.answer;
+    requestAnimationFrame(() => out.focusResult());
+  }
   $("#summary").querySelectorAll("base-action").forEach((b, i) => {
-    const key = `${aspect}|${entry.node ?? entry.id ?? entry.name ?? ""}|${i}|${b.getAttribute("op")}|${b.getAttribute("params") ?? ""}`;
+    const key = `${nodeKey}${i}|${b.getAttribute("op")}|${b.getAttribute("params") ?? ""}`;
     if (pending?.key === key) { b.result = pending.answer; requestAnimationFrame(() => b.out?.focusResult()); }
     b.addEventListener("started", () => { lastAction = null; });
     // kept only for the reload that follows; with a form open there is none, the answer stays where it is
@@ -674,7 +684,7 @@ async function select(aspect, entry, parentName) {
       const shown = current?.entry === entry;
       const plan = refreshPlan(writtenOf(ev.detail), detail.node?.id ?? entry.id ?? null, loadedItems(aspect, entry));
       for (const item of plan.reload) refreshItem(item);
-      if (shown && plan.node && !formOpen()) { lastAction = { key, answer: ev.detail }; select(aspect, entry, parentName); }
+      if (shown && plan.node && !formOpen()) { lastAction = { key, answer: ev.detail, op: b.getAttribute("op") }; select(aspect, entry, parentName); }
     });
   });
   tabs([
