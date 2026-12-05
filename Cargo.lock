@@ -1964,6 +1964,7 @@ name = "i3cm-text"
 version = "0.11.3"
 dependencies = [
  "css-inline",
+ "cssparser 0.38.0",
  "htmd",
  "html2text",
  "html5ever 0.35.0",

@@ -28,11 +28,14 @@ module needs `serde_json` itself.
 | `serde` (default) | `Serialize`/`Deserialize` on `Target`, `Format`, `Images` (names in lowercase) | | `serde` |
 | `html` | `html_to_md` (HTML to Markdown), `promote_headers` | crate root | `htmd` |
 | `template` | templates | `i3cm_text::template` | `minijinja`, `serde_json` |
-| `compose` | mail parts and MIME message; includes `template` and `html` | `i3cm_text::compose` | `css-inline`, `lol_html`, `resvg`, `imagesize` |
+| `compose` | mail parts and MIME message; includes `template` and `html` | `i3cm_text::compose` | `css-inline`, `cssparser`, `lol_html`, `imagesize` |
+| `svg` | SVG images rasterized in `compose`; includes `compose` | | `resvg` |
 | `merge` | mail merge; includes `compose` | `i3cm_text::merge` | none |
 
-`compose` and `merge` are off by default because they are large (CSS inliner, HTML rewriter, SVG
-rasterizer). A module that only fills templates takes `template` alone.
+`compose`, `svg` and `merge` are off by default because they are large (CSS inliner, HTML
+rewriter, SVG rasterizer). A module that only fills templates takes `template` alone; one that
+builds mails without SVG images takes `compose` without `svg`, and an SVG image is then an
+`Asset` error.
 
 ## `template`
 
@@ -123,9 +126,11 @@ target like any other value.
 (`ErrorKind::Missing`). The error does not name the value: its message is
 `a value the data lacks`, with the line of the template. To learn which names are missing, ask
 `check(&data)` before rendering. This also holds for `{% if x %}` (ask `{% if x is defined %}` or
-use `|default`), for a missing value given to `|e`, `|escape` or `|tojson`, and for an operation
-on one (`nope + 1`, `range(nope)`). `Missing::Empty`: nothing is written, and `{% if x %}` is
-false.
+use `|default`), for a missing value given to `|e`, `|escape`, `|tojson`, `|list` or `|join`, for
+a list or map holding one when it is written or given to those filters (`{{ [nope] }}`, `{'a':
+nope}`, down to 32 levels and 1 000 items), for an item lacking the attribute `join` is given
+(`users|join(',', attribute='nick')`), and for an operation on one (`nope + 1`, `range(nope)`).
+`Missing::Empty`: a missing value writes nothing, and `{% if x %}` is false.
 
 ```rust
 let t = t.with_missing(Missing::Empty)?;
@@ -249,7 +254,7 @@ goes through `text_to_html`: escaped, a blank line is a paragraph, a line break 
 `Assets` holds every image, stylesheet and font by the name the body or letterhead uses
 (`assets.insert(name, bytes, media_type)`). `./a.png`, `a.png` and `/a.png` name the same asset;
 query and fragment are ignored (`normalize_name`). Font files (`.ttf`, `.otf`, `.ttc`) are used for
-text in SVG images.
+text in SVG images (feature `svg`).
 
 ### `render` → `Parts`
 
@@ -298,10 +303,11 @@ Applied to the HTML part of every format:
   `&#106;avascript:` is caught.
 - CSS is inlined into `style` attributes; `<style>` blocks stay for media queries. With `Embed`,
   linked stylesheets are assets and are inlined too; `@import` and `@font-face` rules in them are
-  dropped.
+  dropped, and a relative `url()` in a stylesheet in a folder (`css/site.css`: `url(img/bg.png)`)
+  names the asset relative to that folder (`css/img/bg.png`).
 - With `Embed`: every `<img>` is loaded from the assets (or its `data:` URL) and its `src`
   becomes `cid:imgN`. PNG, JPEG, GIF and WebP pass as they are; SVG is rasterized to PNG at twice
-  the display size; any other type is an error (`image a.bmp: unsupported image type …`), as is
+  the display size (with the feature `svg`, else an `Asset` error); any other type is an error (`image a.bmp: unsupported image type …`), as is
   an image that is not among the assets. `srcset`, `sizes` and `<picture><source>` go. An empty
   `src` and a `cid:` one are left alone.
 - The display size comes from the `width` and `height` attributes only, as whole numbers with an
@@ -309,32 +315,60 @@ Applied to the HTML part of every format:
   sizes in CSS are ignored. The result is written back as `width` and `height`, and for SVG it
   sets the size of the raster.
 - With `Embed`, a remote reference (`http:`, `https:`, `//`) is an error: an `<img>`, a linked
-  stylesheet, and an attribute a client loads without a click on any other element (`src`,
-  `poster`, `background`, `data`, `srcset`, `dynsrc`, `lowsrc`, `icon`).
+  stylesheet, and an attribute a client loads without a click (`src` outside `<img>`, `poster`,
+  `background`, `data`, `dynsrc`, `lowsrc`, `icon`). For those attributes a reference is remote
+  as a URL parser reads it: any scheme but `cid:` and `data:`, or `//`, after leading blanks and
+  controls, tabs and line breaks are dropped and with `\` read as `/` (`https:/x`, `\\host`,
+  `ftp:`); a local name there (`<td background="bg.png">`) is embedded like an image. URL
+  attributes and an image's `src` are decoded as an HTML5 parser decodes them; one that cannot be
+  read safely goes (an image `src`: `Content` error). `<image>` goes. Also with `Embed` only, `srcset`, `imagesrcset`, `sizes`, `ping` and `attributionsrc`
+  are removed from every element, and every `<link>` left after the stylesheets are inlined is removed (`preload`,
+  `icon`, a `rel` the stylesheet selector did not match), each with a warning.
 - With `Link`: an `<img>` needs `http://`, `https://`, `//…` or `data:`, else it is an error; an
   empty `src` and a `cid:` one are left alone. A linked stylesheet stays a `<link>` for the mail
   client to load; it is not inlined.
 - Tables get `border="0" cellpadding="0" cellspacing="0"` where they lack them (Outlook).
 - The preheader is put first into `<body>` as a hidden `<div>`.
+- Comments are removed. A conditional comment (`<!--[if mso]>…<![endif]-->`), which Outlook
+  reads as HTML, is removed with a warning when embedding. With `Link` it stays when its markup,
+  parsed as HTML, is harmless: no element the body may not hold (and no `link`, `style`), no
+  `on…` attribute, every URL attribute readable, allowed by `link_allowed` and not a UNC path, and
+  CSS in `style` attributes with allowed targets, plain property names and no `expression()`,
+  `behavior` or `-moz-binding` (also with comments taken out, as old IE reads it). The pair
+  `<!--[if !mso]><!-->` … `<!--<![endif]-->` stays with `Link`.
 
 CSS `url(…)` in `style` attributes and `<style>` blocks (after inlining, so rules of stylesheet
-assets too). Comments and strings are no references and no rules (`content: "@import x"` stays). An escape outside strings that stands for a letter or `-` (`\72`, `\u`, `\2d`), which could
-spell `url`, `image-set` or `import`, and any backslash in a `url()` target, is refused
-(`Content`); `\:`, `\/`, `\32` or `\9` as frameworks write them are fine. Line ends are read as
-CSS reads them (CRLF, CR and FF as LF).
+assets too). References are found with the CSS tokenizer css-inline uses (`cssparser`), so they
+are read as a browser reads them: escapes resolved (`u\72l(` is `url(`, `\68 ttps:` is `https:`),
+comments, strings, `<!--` and bad urls as the CSS syntax specification has them, and a function
+whose name only ends in `url` (`\41 url(`) is no `url(`. Comments and strings are no references
+and no rules (`content: "@import x"` stays). A target is judged without its tabs and line breaks,
+as a URL parser reads it. CSS nested deeper than 64 blocks is refused (`Limit`). A property name
+that after its escapes holds a blank, a control or one of `" ' < > & = \ `` ` `` (`x\22 href:`) is
+refused (`Content`) in `style` attributes, `<style>` blocks and stylesheet assets, each and all
+`<style>` blocks and assets read as one text (as css-inline joins them), before inlining. A name
+counts in declaration position only (first in a block or after `;` or `}`, then `:`), so an
+escaped class name before `:hover` is fine. The reason: css-inline writes merged names unescaped into the `style` attribute, where such a
+character would end it. A `style`
+attribute is decoded as an HTML5 parser decodes it (`&#39z` is `'z`, `&quot=` stays) and always
+written back with `&` escaped, so the client reads the text that was checked. Where the decoding
+cannot be told without the full table of named references (`&eacute;`, a legacy name such as
+`&quot` without `;` before a blank) and the value still holds such a reference after inlining
+(css-inline usually writes it decoded), it is refused (`Content`): write the character itself.
 
 | Target of `url(…)` | `Embed` | `Link` |
 |---|---|---|
-| one `link_allowed` refuses (`javascript:`, `data:text/html`, …) | emptied to `url()`, with a warning | the same |
+| one `link_allowed` refuses (`javascript:`, `data:text/html`, …) | emptied (`url()`, or `url("")` when quoted), with a warning | the same |
 | `#id`, `cid:`, `about:`, `tel:`, `mailto:`, `data:image/…`, empty | stays | stays |
 | a local name (`bg.png`) | embedded as a `cid:` part, shared with an `<img>` of the same asset that has no `width` or `height`; `Asset` error when it is not among the assets or not an image | stays |
 | remote, or any other scheme (`ftp:`) | `Asset` error | stays |
-| hidden by CSS escapes (`u\72l(`), or a kept unquoted target holding a parenthesis or a quote | `Content` error | `Content` error |
 
-With `Embed`, `@import` and `@font-face` rules of a `<style>` block are stripped with a warning,
-as in stylesheet assets. What then remains of `@import`, `image-set()` or `src()` is refused
-(`Content`): only `url()` is embedded. With `Link` nothing is stripped or embedded; only the
-rows marked "the same" and `Content` above apply.
+A string a loader takes (`image-set("…")`, `image()`, `cross-fade()`, `src()`, `element()`, with
+`-webkit-` or `-moz-`, and `@import "…"`) is emptied to `""` with a warning when `link_allowed`
+refuses it, in either mode. With `Embed`, `@import` and `@font-face` rules of a `<style>` block
+are stripped with a warning, as in stylesheet assets. What then remains of `@import` or such a
+function is refused (`Content`): only `url()` is embedded. With `Link` nothing is stripped or
+embedded; only the rows marked "the same" above apply.
 
 Everything removed is named in `Parts::warnings`; it is not an error.
 
@@ -373,8 +407,10 @@ that is not `type/subtype`.
 
 **Content ids.** `render` names the images `img1`, `img2`, … in every mail. `build` makes these
 unique per mail: `img1.<seed>@<domain of the Message-ID>` (`i3cm.invalid` when the domain is not
-a plain dot-atom), in the `Content-ID` headers and where the HTML refers to them. Ids of another
-form in `Parts::images` are the caller's and stay as they are.
+a plain dot-atom), in the `Content-ID` headers and where the HTML refers to them: in the
+attributes `src`, `style`, `background`, `poster`, `dynsrc` and `lowsrc` and in `<style>` blocks,
+the scheme in any case (`CID:img1`). Other attributes (`href`, `alt`) and text stay. Ids of
+another form in `Parts::images` are the caller's and stay as they are.
 
 **Deterministic.** `Date` and `Message-ID` come from the caller and are never made up. The
 boundaries derive from the `Message-ID` (`=_i3cm_<hash>_<n>`). The same input gives the same
@@ -524,8 +560,18 @@ for (i, row) in rows.iter().enumerate() {
   and many mail clients do not load a linked stylesheet.
 - **An unclosed `<svg>` or `<math>`** (or another container that is removed) takes everything
   after it along: the rest of the mail is gone. The warning names the element.
-- **Relative `url()` in a stylesheet asset.** The rules are inlined first, so `url(bg.png)` in
-  `css/site.css` names the asset `bg.png` at the root of the mail, not `css/bg.png`.
-- **The kind `Missing` is imperfect in two cases.** `{{ [nope] }}`, a list holding a missing
-  value, is no error and writes `[undefined]`. `{{ 'lit'.nope }}`, an attribute of a literal, is
-  `Missing` although no value of the data is concerned.
+- **Missing values in edge cases.** `{{ 'lit'.nope }}` is `Missing` although no value of the
+  data is concerned. A list holding a missing value that is turned into text another way
+  (`[nope]|string`, `'a' ~ [nope]`, `[nope]|safe`), and with `Missing::Empty` any list or map
+  holding one, writes `undefined` for it; so does a list or map with more than 1 000 items
+  before the one that is missing.
+- **Missing values behind an iterator.** `[1, nope]|reverse|join(',')` writes an empty piece:
+  values a filter yields one by one are not looked into.
+- **Loads outside CSS and URL attributes.** The legacy IE `filter:progid:…(src='https://…')`
+  stays with `Embed`; no current mail client loads it. With `Link`, a string reaching a loader
+  through `var()` (`--x:'javascript:…'; background:image-set(var(--x) 1x)`) is not judged; no
+  current engine runs it.
+- **Strings rewritten by css-inline.** Inlined CSS has `"` turned into `'`, so a string holding
+  `'` (`content:"a'b"`) can come out broken. The result is checked again after inlining.
+- **Inlining cost.** css-inline matches every rule against every element; a body with many
+  thousands of both takes seconds.

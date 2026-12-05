@@ -476,11 +476,15 @@ fn message_part(name: &str, data: &[u8]) -> String {
     s
 }
 
+/// Attributes that refer to an inline image.
+const REFERRING: &[&str] = &["src", "style", "background", "poster", "dynsrc", "lowsrc"];
+
 /// The content ids `render` gives (`img1`, `img2`, …) made unique per mail: `img1.<seed>@<domain
 /// of the message id>` (a domain that is not a plain dot-atom gives `i3cm.invalid`), in the image
-/// parts and where the HTML refers to them (`"cid:img1"`, `'cid:img1'`, `(cid:img1)`). Other ids
-/// are the caller's and stay as they are.
-fn qualify_cids(html: &str, images: &[super::InlineImage], seed: u64, message_id: &str) -> (String, Vec<String>) {
+/// parts and where the HTML can refer to them: in the attributes of `REFERRING` and in `<style>`
+/// blocks, never in text. Other ids are the caller's and stay as they are.
+fn qualify_cids(html: &str, images: &[super::InlineImage], seed: u64, message_id: &str) -> Result<(String, Vec<String>)> {
+    use lol_html::{element, rewrite_str, text};
     let ours = |c: &str| c.strip_prefix("img").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let domain = message_id
         .rsplit_once('@')
@@ -488,25 +492,68 @@ fn qualify_cids(html: &str, images: &[super::InlineImage], seed: u64, message_id
         .filter(|d| !d.is_empty() && d.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')))
         .unwrap_or("i3cm.invalid");
     let ids: Vec<String> = images.iter().map(|i| if ours(&i.cid) { format!("{}.{seed:016x}@{domain}", i.cid) } else { i.cid.clone() }).collect();
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(i) = rest.find("cid:img") {
-        let quoted = i > 0 && matches!(rest.as_bytes()[i - 1], b'"' | b'\'' | b'(');
-        out.push_str(&rest[..i + 4]);
-        rest = &rest[i + 4..];
-        let end = 3 + rest[3..].bytes().take_while(u8::is_ascii_digit).count();
-        let id = &rest[..end];
-        let k = images.iter().position(|img| img.cid == id).filter(|_| quoted && ours(id));
-        // `cid:img12` must not be read as `cid:img1` followed by `2`; nor `cid:img1.x` as ours
-        let next = rest.as_bytes().get(end).copied();
-        match k {
-            Some(k) if !matches!(next, Some(b) if b.is_ascii_alphanumeric() || b"._@-".contains(&b)) => out.push_str(&ids[k]),
-            _ => out.push_str(id),
-        }
-        rest = &rest[end..];
+    if !images.iter().any(|i| ours(&i.cid)) || !html.contains("img") {
+        return Ok((html.to_string(), ids));
     }
-    out.push_str(rest);
-    (out, ids)
+    // `cid:imgN` with the digits whole (`cid:img12` is not `cid:img1`) and nothing of an id after
+    let qualify = |v: &str| -> String {
+        // the scheme in any case (`CID:img1`), the id as written; ASCII lowercase keeps offsets
+        let lower = v.to_ascii_lowercase();
+        let mut out = String::with_capacity(v.len());
+        let mut pos = 0;
+        let mut from = 0;
+        while let Some(i) = lower[from..].find("cid:").map(|i| from + i) {
+            from = i + 4;
+            let rest = &v[from..];
+            if !rest.starts_with("img") {
+                continue;
+            }
+            let end = 3 + rest[3..].bytes().take_while(u8::is_ascii_digit).count();
+            let id = &rest[..end];
+            let next = rest.as_bytes().get(end).copied();
+            if let Some(k) = images.iter().position(|img| img.cid == id).filter(|_| ours(id))
+                && !matches!(next, Some(b) if b.is_ascii_alphanumeric() || b"._@-".contains(&b))
+            {
+                out.push_str(&v[pos..from]);
+                out.push_str(&ids[k]);
+                pos = from + end;
+            }
+            from += end;
+        }
+        out.push_str(&v[pos..]);
+        out
+    };
+    let style = std::cell::RefCell::new(String::new());
+    let out = rewrite_str(
+        html,
+        super::html::settings(vec![
+                element!("*", |el| {
+                    let attrs: Vec<(String, String)> = el.attributes().iter().map(|a| (a.name(), a.value())).collect();
+                    for (n, v) in attrs {
+                        if REFERRING.iter().any(|r| n.eq_ignore_ascii_case(r)) && v.contains("img") {
+                            let q = qualify(&v);
+                            if q != v {
+                                // the value is the raw text (entities as written) and goes back so
+                                el.set_attribute(&n, &q)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                }),
+                text!("style", |t| {
+                    style.borrow_mut().push_str(t.as_str());
+                    if t.last_in_text_node() {
+                        let css = std::mem::take(&mut *style.borrow_mut());
+                        t.replace(&qualify(&css), lol_html::html_content::ContentType::Html);
+                    } else {
+                        t.remove();
+                    }
+                    Ok(())
+                }),
+        ]),
+    )
+    .map_err(|e| Error::new(ErrorKind::Content, format!("HTML: {e}")))?;
+    Ok((out, ids))
 }
 
 /// FNV-1a over the message id: the seed of the boundaries.
@@ -610,7 +657,7 @@ pub fn build(m: &Message, parts: &Parts, attachments: &[Attachment]) -> Result<V
                     return Err(Error::new(ErrorKind::Field, format!("images[{i}]: not a content id")));
                 }
             }
-            let (html, cids) = qualify_cids(html, &parts.images, seed, &m.message_id);
+            let (html, cids) = qualify_cids(html, &parts.images, seed, &m.message_id)?;
             let html_part = text_body("text/html", &html);
             let html_part = if parts.images.is_empty() {
                 html_part
@@ -890,6 +937,17 @@ mod tests {
         let parsed = MessageParser::default().parse(t.as_bytes()).unwrap();
         let html = parsed.body_html(0).unwrap();
         assert!(html.contains(&format!("cid:img1.{seed}@club.example\"")) && html.contains(&format!("cid:img10.{seed}@club.example\"")), "{html}");
+        // references in attributes (not href) and <style>; never in text
+        let p = parts(Some("<style>.x{background:url(cid:img1)}</style><p style=\"background:url( 'cid:img1' )\">\"cid:img1\" url(cid:img1) src=cid:img1 \
+                            <a href=\"cid:img1\">a</a><img SRC = cid:img1><table background=\"cid:img1\"></table><video poster=\"cid:img1\"></video><img src=\"CID:img1\">\
+                            <i style=\"background:url(&quot;cid:img1&quot;)\"></i></p>"), "x", 1);
+        let t = s(&build(&msg(), &p, &[]).unwrap());
+        let html = MessageParser::default().parse(t.as_bytes()).unwrap().body_html(0).unwrap().into_owned();
+        let q = format!("cid:img1.{seed}@club.example");
+        assert_eq!(html.matches(&q).count(), 6, "{html}");
+        assert!(html.contains(&format!("CID:img1.{seed}@club.example")) && html.contains(&format!("url(&quot;{q}&quot;)")), "{html}");
+        assert!(html.contains("\"cid:img1\" url(cid:img1) src=cid:img1 \
+                            <a href=\"cid:img1\">"), "{html}");
         // caller ids stay; visible text is no reference; an odd domain is not copied
         let mut q = parts(Some("<p><img src=\"cid:a+b\"> write cid:img1 to us</p>"), "x", 1);
         q.images[0].cid = "a+b".into();

@@ -317,6 +317,60 @@ fn url(v: String) -> Result<String, minijinja::Error> {
     }
 }
 
+/// MiniJinja's `join`, refusing a missing item when missing values are errors.
+fn join(
+    state: &mut minijinja::State,
+    value: &Value,
+    joiner: Option<minijinja::value::StringInput<'_>>,
+    attribute: Option<&str>,
+    kwargs: minijinja::value::Kwargs,
+) -> Result<Value, minijinja::Error> {
+    let strict = state.undefined_behavior() == UndefinedBehavior::Strict;
+    if strict && (value.is_undefined() || holds_undefined(value, 0)) {
+        return Err(minijinja::Error::from(minijinja::ErrorKind::UndefinedError));
+    }
+    // a missing attribute of an item, too (`users|join(',', attribute='nick')`)
+    let attr = kwargs.peek::<Option<&str>>("attribute")?.or(attribute);
+    if strict && let Some(path) = attr && value.as_str().is_none() && !value.is_none() {
+        for item in value.try_iter()? {
+            let v = path.split('.').try_fold(item, |v, p| match p.parse::<usize>() {
+                Ok(i) => v.get_item(&Value::from(i)),
+                Err(_) => v.get_attr(p),
+            });
+            if v.is_ok_and(|v| v.is_undefined()) {
+                return Err(minijinja::Error::from(minijinja::ErrorKind::UndefinedError));
+            }
+        }
+    }
+    minijinja::filters::join(state, value, joiner, attribute, kwargs)
+}
+
+/// Whether a list or map holds a missing value, down to 32 levels and 1 000 items per call. Data
+/// from JSON holds none; what a template builds from literals does, and it is small.
+fn holds_undefined(v: &Value, depth: usize) -> bool {
+    use minijinja::value::ValueKind;
+    const MAX_ITEMS: usize = 1_000;
+    fn walk(v: &Value, depth: usize, seen: &mut usize) -> bool {
+        if depth >= 32 || !matches!(v.kind(), ValueKind::Seq | ValueKind::Map) {
+            return false;
+        }
+        let map = v.kind() == ValueKind::Map;
+        let Ok(it) = v.try_iter() else { return false };
+        for k in it {
+            *seen += 1;
+            if *seen > MAX_ITEMS {
+                return false;
+            }
+            let x = if map { v.get_item(&k).unwrap_or_default() } else { k };
+            if x.is_undefined() || walk(&x, depth + 1, seen) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(v, depth, &mut 0)
+}
+
 /// `tojson` that is not safe: the JSON text is escaped for the target like any other value.
 fn tojson(v: &Value) -> Result<String, minijinja::Error> {
     serde_json::to_string(v).map_err(|e| minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e.to_string()))
@@ -336,10 +390,15 @@ impl Template {
         });
         env.set_fuel(Some(fuel));
         env.set_auto_escape_callback(|_| AutoEscape::Custom(MODE.into()));
+        let strict = missing == Missing::Error;
         env.set_formatter(move |out, _state, value| {
             // none and undefined (with Missing::Empty) write nothing
             if value.is_none() || value.is_undefined() {
                 return Ok(());
+            }
+            // a list or map holding a missing value (`[nope]`) is no less missing
+            if strict && holds_undefined(value, 0) {
+                return Err(minijinja::Error::from(minijinja::ErrorKind::UndefinedError));
             }
             let raw = value.to_string();
             let s = if value.is_safe() { raw } else { target.escape(&raw) };
@@ -348,9 +407,8 @@ impl Template {
         // filters that would write a value unescaped (`escape` falls back to HTML, `tojson`
         // marks its result safe) leave the escaping to the target instead
         // a missing value given to them stays an error (with Missing::Error), as when it is written
-        let strict = missing == Missing::Error;
         let undefined = move |v: &Value| -> Result<(), minijinja::Error> {
-            if strict && v.is_undefined() {
+            if strict && (v.is_undefined() || holds_undefined(v, 0)) {
                 return Err(minijinja::Error::from(minijinja::ErrorKind::UndefinedError));
             }
             Ok(())
@@ -365,6 +423,12 @@ impl Template {
             undefined(&v)?;
             tojson(&v)
         });
+        env.add_filter("list", move |state: &minijinja::State, v: Value| -> Result<Value, minijinja::Error> {
+            undefined(&v)?;
+            minijinja::filters::list(state, v)
+        });
+        // the built-in join, but a missing item is an error (not an empty piece) with Missing::Error
+        env.add_filter("join", join);
         env.add_filter("oneline", oneline);
         env.add_filter("url", url);
         env.add_filter("br", move |v: String| match target {
@@ -588,12 +652,34 @@ mod tests {
 
     #[test]
     fn missing_values_through_filters_and_operations_stay_missing() {
-        for src in ["{{ nope|e }}", "{{ nope|escape }}", "{{ nope|tojson }}", "{{ nope + 1 }}", "{{ range(nope) }}"] {
+        for src in [
+            "{{ nope|e }}",
+            "{{ nope|escape }}",
+            "{{ nope|tojson }}",
+            "{{ nope + 1 }}",
+            "{{ range(nope) }}",
+            "{{ [nope] }}",
+            "{{ {'a': nope} }}",
+            "{{ [1, nope]|join(',') }}",
+            "{{ nope|list }}",
+            "{{ [[nope]]|tojson }}",
+        ] {
             let e = Template::new(src, Target::Html).unwrap().render(&json!({})).unwrap_err();
             assert_eq!(e.kind, ErrorKind::Missing, "{src}: {e}");
         }
         let t = Template::new("[{{ nope|e }}]", Target::Html).unwrap().with_missing(Missing::Empty).unwrap();
         assert_eq!(t.render(&json!({})).unwrap(), "[]");
+        // join as before
+        let t = Template::new("{{ xs|join(', ') }}|{{ 'ab'|join('-') }}|{{ users|join('/', attribute='n') }}|{{ xs|join }}", Target::Html).unwrap();
+        assert_eq!(t.render(&json!({"xs": ["<a>", "b"], "users": [{"n": "x"}, {"n": "y"}]})).unwrap(), "&lt;a&gt;, b|a-b|x/y|&lt;a&gt;b");
+        let t = Template::new("{{ xs|join('<br>'|safe) }}|{{ ['<b>'|safe, none, 'x']|join(',') }}", Target::Html).unwrap();
+        assert_eq!(t.render(&json!({"xs": ["<a>", "b"]})).unwrap(), "&lt;a&gt;<br>b|<b>,,x");
+        let e = Template::new("{{ users|join(',', attribute='nick') }}", Target::Text).unwrap().render(&json!({"users": [{"nick": "a"}, {}]})).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Missing);
+        let e = Template::new("{{ users|join(',', attribute='a.b') }}", Target::Text).unwrap().render(&json!({"users": [{"a": {"b": 1}}, {"a": {}}]})).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Missing);
+        let t = Template::new("{{ users|join(',', attribute='a.b') }}", Target::Text).unwrap();
+        assert_eq!(t.render(&json!({"users": [{"a": {"b": 1}}, {"a": {"b": 2}}]})).unwrap(), "1,2");
     }
 
     #[test]
