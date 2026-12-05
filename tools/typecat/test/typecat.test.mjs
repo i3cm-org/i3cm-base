@@ -276,6 +276,16 @@ test("@rightsRelevant is ignored with a warning", () => {
   assert.ok(issues.some((i) => i.severity === "warning" && i.error_id === "ref.rights_relevant_ignored"));
 });
 
+test("@mutual makes both ends data; next to @partOf it is implied", () => {
+  const dir = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, mutual, partOf, Ref } from "../../lib";\n@ns("x")\nexport class A { @mutual peer?: Ref<A, "peerOf">; plain?: Ref<A, "plainOf">; @mutual @partOf whole?: Ref<A, "parts">; }\n` });
+  const issues = [];
+  const cat = buildCatalog(dir, { issues });
+  assert.equal(cat.references.find((x) => x.name === "x:A.peer").mutual, true);
+  assert.ok(!("mutual" in cat.references.find((x) => x.name === "x:A.plain")));
+  assert.ok(!("mutual" in cat.references.find((x) => x.name === "x:A.whole")), "partOf carries it already");
+  assert.ok(issues.some((i) => i.severity === "warning" && i.error_id === "reference.mutual_implied"));
+});
+
 test("warns when a profile may write what its own condition depends on (self service)", () => {
   const types = `import { ns, Ref } from "../../lib";\n@ns("m") export class Team { leader?: string; name!: string; }\n@ns("m") export class Request { status!: string; team?: Ref<Team, "requests">; }\n`;
   const profiles = (selfService) => `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [

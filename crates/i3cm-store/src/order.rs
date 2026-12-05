@@ -287,6 +287,9 @@ pub(crate) struct Exec<'a> {
     pub(crate) local: HashMap<String, Uuid>,
     pub(crate) new_objects: BTreeSet<Uuid>,
     pub(crate) touched: BTreeSet<Uuid>,
+    /// Objects at a lookup end of a link made or ended in this order: they get no version, only
+    /// their cardinalities are checked on the end state.
+    pub(crate) ends: BTreeSet<Uuid>,
     pub(crate) detached: BTreeSet<Uuid>,
     pub(crate) links: Vec<Uuid>,
     /// Links ended in this order.
@@ -803,12 +806,16 @@ impl Exec<'_> {
             for id in ids {
                 all.extend(self.with_parts(*id).await?);
             }
+            let mut lookups = vec![];
             if neighbours {
                 for x in all.clone() {
-                    all.extend(self.neighbours(x).await?);
+                    let (datum, lookup) = self.neighbours_split(x).await?;
+                    all.extend(datum);
+                    lookups.extend(lookup);
                 }
             }
             if all.iter().all(|i| self.locked.contains(i) || self.new_objects.contains(i)) {
+                self.hold(&lookups).await?;
                 return Ok(());
             }
             self.lock(&all).await?;
@@ -1008,18 +1015,53 @@ impl Exec<'_> {
     }
 
     /// All objects on the other side of active references of `id`.
-    async fn neighbours(&self, id: Uuid) -> Result<Vec<Uuid>> {
-        let mut out = vec![];
+    /// The objects at the other end of every current link of `id`, split by the kind of their
+    /// end: (datum ends, whose objects get a version when the link ends; lookup ends, which get
+    /// none).
+    async fn neighbours_split(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
+        let (mut datum, mut lookup) = (vec![], vec![]);
         for r in &self.m.catalog.references {
+            // `a_id = $2`: the neighbour is the target; otherwise the holder (always a datum)
             let sql = format!(
-                "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END FROM {} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NULL",
+                "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END, a_id=$2 FROM {} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NULL",
                 ref_table(r)
             );
             for row in self.tx.query(&sql, &[&self.tenant(), &id]).await.map_err(db)? {
-                out.push(row.get(0));
+                let side = if row.get::<_, bool>(1) { Side::Target } else { Side::Holder };
+                if r.is_datum(side) { datum.push(row.get(0)) } else { lookup.push(row.get(0)) }
             }
         }
-        Ok(out)
+        Ok((datum, lookup))
+    }
+
+    /// Hold existing objects at lookup ends until commit (shared row lock: they cannot be deleted
+    /// meanwhile) without giving them a version; they count for the cardinality checks at the
+    /// end of the order. A write lock of someone else on them does not stop the link.
+    pub(crate) async fn hold(&mut self, ids: &[Uuid]) -> Result<()> {
+        let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
+        want.sort();
+        want.dedup();
+        if want.is_empty() {
+            return Ok(());
+        }
+        let tenant = self.tenant();
+        let n = self.tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR SHARE", &[&tenant, &want]).await.map_err(db)?.len();
+        if n < want.len() {
+            return Err(BaseError::not_found("object.not_found", "object not found"));
+        }
+        self.ends.extend(want);
+        Ok(())
+    }
+
+    /// Lock the objects of a link by the kind of their ends: the holder (and a datum target)
+    /// get a version, a lookup target is only held.
+    async fn lock_link(&mut self, def: &RefDef, a: Uuid, b: Uuid) -> Result<()> {
+        if def.is_datum(Side::Target) {
+            self.lock(&[a, b]).await
+        } else {
+            self.lock(&[a]).await?;
+            self.hold(&[b]).await
+        }
     }
 
     /// The object whose content an operation writes, after the checks (exists, has a type with
@@ -1254,9 +1296,9 @@ impl Exec<'_> {
                 }
                 self.touched.insert(id);
                 self.detached.insert(id);
-                for n in self.neighbours(id).await? {
-                    self.touched.insert(n);
-                }
+                let (datum, lookup) = self.neighbours_split(id).await?;
+                self.touched.extend(datum);
+                self.ends.extend(lookup);
             }
             Op::Delete { id } => {
                 let id = self.resolve(id)?;
@@ -1321,9 +1363,9 @@ impl Exec<'_> {
                 while let Some(x) = todo.pop() {
                     self.version_state(x, true).await?;
                     self.touched.insert(x);
-                    for n in self.neighbours(x).await? {
-                        self.touched.insert(n);
-                    }
+                    let (datum, lookup) = self.neighbours_split(x).await?;
+                    self.touched.extend(datum);
+                    self.ends.extend(lookup);
                     todo.extend(self.parts_of(x).await?);
                     self.end_references(x).await?;
                 }
@@ -1392,7 +1434,7 @@ impl Exec<'_> {
                     self.lock(&first).await?;
                     self.lock_parts(&[a], false).await?;
                 } else {
-                    self.lock(&[a, b]).await?;
+                    self.lock_link(&def, a, b).await?;
                 }
                 let (rooms_a, pa) = self.live(a).await?;
                 let (rooms_b, pb) = self.live(b).await?;
@@ -1432,7 +1474,7 @@ impl Exec<'_> {
                 }
                 self.links.push(rid);
                 self.touched.insert(a);
-                self.touched.insert(b);
+                if def.is_datum(Side::Target) { self.touched.insert(b) } else { self.ends.insert(b) };
             }
             Op::Content { id, media_type, filename, upload, base64 } => match (upload, base64) {
                 (Some(u), None) => {
@@ -1531,9 +1573,18 @@ impl Exec<'_> {
                 // the object locked no link can be added at it, so the links read afterwards are
                 // exactly the ones ended (and the ones the hooks saw)
                 let others_sql = format!("SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL", ref_table(&def));
-                let mut all: Vec<Uuid> = self.tx.query(&others_sql, &[&tenant, &obj, &want]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                let others: Vec<Uuid> = self.tx.query(&others_sql, &[&tenant, &obj, &want]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                let mut all = others.clone();
                 all.push(obj);
-                self.lock(&all).await?;
+                // ends of the other side are data when the object holds the reference and the
+                // target end is a datum, or when the object is the target (the others hold it)
+                let others_datum = !st.from_holder || def.is_datum(Side::Target);
+                let this_datum = st.from_holder || def.is_datum(Side::Target);
+                let (mut lock, mut hold) = (vec![], vec![]);
+                if this_datum { lock.push(obj) } else { hold.push(obj) }
+                if others_datum { lock.extend(others) } else { hold.extend(others) }
+                self.lock(&lock).await?;
+                self.hold(&hold).await?;
                 let (_, _) = self.live(obj).await?;
                 let rows = self
                     .tx
@@ -1548,7 +1599,7 @@ impl Exec<'_> {
                 }
                 // an end linked meanwhile (before the object was locked) is locked as well
                 let late: Vec<Uuid> = rows.iter().map(|r| r.get::<_, Uuid>(1)).filter(|o| !all.contains(o)).collect();
-                self.lock(&late).await?;
+                if others_datum { self.lock(&late).await? } else { self.hold(&late).await? }
                 for r in rows {
                     let lid: Uuid = r.get(0);
                     Box::pin(self.apply(&Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None })).await?;
@@ -1586,7 +1637,7 @@ impl Exec<'_> {
                     self.touched.insert(a);
                     return Ok(());
                 }
-                self.lock(&[a, b]).await?;
+                self.lock_link(&def, a, b).await?;
                 // the reference may have ended while this order waited for its ends
                 if self.tx.query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id]).await.map_err(db)?.is_none() {
                     return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
@@ -1605,7 +1656,7 @@ impl Exec<'_> {
                 }
                 self.unlinked.push(*id);
                 self.touched.insert(a);
-                self.touched.insert(b);
+                if def.is_datum(Side::Target) { self.touched.insert(b) } else { self.ends.insert(b) };
             }
         }
         Ok(())
@@ -1868,7 +1919,7 @@ impl Exec<'_> {
     ///   read on the other. Writing data never grants rights: profiles at rooms decide who may
     ///   write which object, and the tenant administrator who gets a profile;
     /// - technical group memberships need the right to grant rights on the membership.
-    async fn check_link_rights(&self, def: &RefDef, a: End3<'_>, b: End3<'_>, _unlink: bool) -> Result<()> {
+    async fn check_link_rights(&self, def: &RefDef, a: End3<'_>, b: End3<'_>, unlink: bool) -> Result<()> {
         let (holder, target) = (&def.holder.type_name, &def.target.type_name);
         if holder == GROUP_MEMBERSHIP {
             if !self.ctx.subject.may(Art::Grant, holder, a.1) {
@@ -1878,13 +1929,19 @@ impl Exec<'_> {
                 return Err(denied(Art::Read, target));
             }
         } else {
-            let (wa, wb) = (self.may_write_end(holder, a).await?, self.may_write_end(target, b).await?);
-            if !wa && !wb {
-                return Err(denied(if self.new_objects.contains(&a.0) { Art::Create } else { Art::Write }, holder));
+            // a datum end is part of its object's data: write (create for an object of this
+            // order) to link and to unlink; a lookup end is a search aid: read to link (none at
+            // the caller's own account or groups), nothing to unlink
+            let art = |id: Uuid| if self.new_objects.contains(&id) { Art::Create } else { Art::Write };
+            if !self.may_write_end(holder, a).await? {
+                return Err(denied(art(a.0), holder));
             }
-            let ok = (wa && self.may_read_end(target, b).await?) || (wb && self.may_read_end(holder, a).await?);
-            if !ok {
-                return Err(denied(Art::Read, if wa { target } else { holder }));
+            if def.is_datum(Side::Target) {
+                if !self.may_write_end(target, b).await? {
+                    return Err(denied(art(b.0), target));
+                }
+            } else if !unlink && !self.may_read_end(target, b).await? {
+                return Err(denied(Art::Read, target));
             }
         }
         Ok(())
@@ -1948,7 +2005,8 @@ impl Exec<'_> {
         self.check_unique_in_room().await?;
         let tenant = self.tenant();
         let mut violations: Vec<Value> = vec![];
-        for id in self.touched.clone() {
+        let checked: BTreeSet<Uuid> = self.touched.union(&self.ends).copied().collect();
+        for id in checked {
             match state_of(self.tx, tenant, id, None).await? {
                 Some(st) if st.deleted.is_none() => {}
                 _ => continue, // deleted objects only matter for their neighbours

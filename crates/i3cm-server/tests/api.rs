@@ -95,8 +95,12 @@ fn test_model() -> Model {
     c.references.push(rf("t:Staff.team", "t:Staff", "team", "t:Team", "members"));
     c.references.push(rf("t:Team.leader", "t:Team", "leader", "base:Person", "leads"));
     c.references.push(rf("t:LeaveRequest.applicant", "t:LeaveRequest", "applicant", "base:Person", "leaveRequests"));
-    // not used by any rights path: an ordinary reference
-    c.references.push(rf("t:Team.mascot", "t:Team", "mascot", "base:Person", "mascotOf"));
+    // not used by any rights path: an ordinary reference, a datum of both ends (`@mutual`)
+    c.references.push({
+        let mut r: i3cm_core::catalog::RefDef = rf("t:Team.mascot", "t:Team", "mascot", "base:Person", "mascotOf");
+        r.mutual = true;
+        r
+    });
     // pages are parts of a scan (deleted and moved with it)
     c.references.push(serde_json::from_value(json!({"name": "t:Page.scan", "holder": {"type": "t:Page", "end": "scan", "min": 0, "max": 1}, "target": {"type": "t:Scan", "end": "pages", "min": 0, "max": null},
         "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
@@ -377,8 +381,13 @@ async fn versions_only_for_changed_parts() {
 async fn versions_list_every_change_and_hide_unreadable_ones() {
     let env = env().await;
     let (id, vera) = env.person("vera", &[]).await;
-    let g = env.group("gv", None).await;
-    env.add_member(g, id).await;
+    // a reference that is a datum of the person too (`@mutual`), from a team vera cannot read
+    let mut o = Order::new();
+    o.create("team", None, json!({"t:Team": {"name": "v"}}));
+    let team = env.admin.order(&o).await.unwrap().created["team"];
+    let mut o = Order::new();
+    o.link("t:Team.mascot", team, id);
+    env.admin.order(&o).await.unwrap();
     let cur = env.admin.get_object(id, None).await.unwrap().version;
     let all = env.admin.versions(id).await.unwrap();
     let last = all.last().unwrap();
@@ -1009,7 +1018,7 @@ async fn group_tab_export_has_a_limit() {
 
 
 #[tokio::test]
-async fn rights_relevant_links_need_only_write_and_references_have_no_direction() {
+async fn rights_relevant_links_need_only_write_at_the_datum_end() {
     let env = env().await;
     let mut o = Order::new();
     o.create("team", None, json!({"t:Team": {"name": "x"}}));
@@ -1032,25 +1041,22 @@ async fn rights_relevant_links_need_only_write_and_references_have_no_direction(
     let mut o = Order::new();
     o.link("t:Team.leader", team, n);
     assert!(cn.order(&o).await.is_err(), "read on both sides is not enough");
-    // an ordinary reference: write on either object and read on the other, from either side
+    // a reference that is a datum of both ends (`@mutual`): write on both objects
     let (pw, cpw) = env.person("pw", &[]).await;
     env.admin.assign("t:person-writer", pw).await.unwrap();
     let mut o = Order::new();
     o.link("t:Team.mascot", team, pw);
-    let link = cpw.order(&o).await.expect("write on the person, read on the team").links[0];
+    assert!(cpw.order(&o).await.is_err(), "write on the person alone is not enough for a mutual reference");
+    assert!(cw.order(&o).await.is_err(), "write on the team alone is not enough for a mutual reference");
+    let link = env.admin.order(&o).await.unwrap().links[0];
     let mut o = Order::new();
     o.unlink("t:Team.mascot", link);
-    assert!(cpw.order(&o).await.is_ok());
-    let mut o = Order::new();
-    o.link("t:Team.mascot", team, n);
-    assert!(cn.order(&o).await.is_err(), "read on both sides is not enough");
-    // the other orientation of a rights-relevant reference: write on the person, read on the team
+    assert!(cpw.order(&o).await.is_err(), "unlinking a mutual reference needs write on both ends");
+    assert!(env.admin.order(&o).await.is_ok());
+    // the person is a lookup end of the leader: write on the person does not set the leader
     let mut o = Order::new();
     o.link("t:Team.leader", team, pw);
-    let link = cpw.order(&o).await.expect("write on the person end, read on the team").links[0];
-    let mut o = Order::new();
-    o.unlink("t:Team.leader", link);
-    assert!(cpw.order(&o).await.is_ok());
+    assert!(cpw.order(&o).await.is_err(), "write on the lookup end is not enough");
     // group memberships still need the right to grant rights
     let g = env.group("club", None).await;
     let (mw, cmw) = env.person("mw", &[]).await;

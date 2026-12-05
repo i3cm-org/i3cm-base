@@ -729,13 +729,22 @@ The details are in [Profiles, rooms and rights](../tenant-admin/profiles-and-rig
 
 ## References, rights and deletion
 
-References have no direction; the end that declares a reference in TypeScript only names it.
+References are directed: each end is a **datum** of its object or a **lookup** (`kind` per end in
+`GET /v1/catalog` and `GET /v1/types/{t}`). The end that declares a reference (the holder) is a
+datum; the opposite end is a lookup, unless the reference is `@mutual` or `@partOf`, where both
+ends are data.
 
-* **Linking or unlinking** a reference needs write on one of the two objects (create for an object of
-  the same order) and read on the other, from either side. An end at the caller's own account (or
-  one of its groups) needs no read right. Writing data never grants rights: the profiles decide who
-  may write which object, and the tenant administrator decides who gets a profile. Two references
-  need more: `@partOf` and the parent of a room (see [Rooms and placements](#rooms-and-placements)).
+* **Linking** a reference needs write on the object at a datum end (create for an object of the
+  same order) and read on the object at a lookup end. An end at the caller's own
+  account (or one of its groups) needs no read right. **Unlinking** needs write at a datum end and
+  nothing at a lookup end. With `@mutual` and `@partOf` both linking and unlinking need write on
+  both objects. Two references need more: `@partOf` and the parent of a room (see
+  [Rooms and placements](#rooms-and-placements)).
+* **Versions:** only objects at a datum end get a version when a link is made or ended
+  (`_version`, kind `reference` in the version list). An object at a lookup end keeps its version,
+  and a write lock someone else holds on it does not stop linking to it; its cardinalities are
+  still checked on the end state of the order. Deleting an object ends its links at both kinds of
+  ends; the objects at datum ends of those links get a version.
 * **Unlinking without link ids:** `{"op": "unlink", "id": "<object>", "end": "duplicateOf"}` ends
   every link at that end of the object (seen from it), `"target": "<object>"` only the one to that
   object (`reference.not_found` if there is none). The form with `reference` and the link `id` stays.

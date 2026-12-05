@@ -381,10 +381,30 @@ pub struct RefDef {
     #[serde(rename = "inheritRights", default, skip_serializing_if = "std::ops::Not::not")]
     pub inherit_rights: bool,
     pub ordered: bool,
+    /// Both ends are data of their objects (`@mutual`): linking needs write on both, and both
+    /// get a version. Otherwise only the holder's end is a datum; the target's end is a lookup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mutual: bool,
     /// Former `@rightsRelevant` marker; ignored. Which references are rights-relevant follows from
     /// the rights paths of the profiles (`Model::is_rights_relevant`).
     #[serde(rename = "rightsRelevant", default, skip_serializing_if = "std::ops::Not::not")]
     pub rights_relevant: bool,
+}
+
+impl RefDef {
+    /// Is the end on this side a datum of its object (else a lookup)? The holder's end always
+    /// is; the target's end with `@mutual` or `@partOf`.
+    pub fn is_datum(&self, side: Side) -> bool {
+        match side {
+            Side::Holder => true,
+            Side::Target => self.mutual || self.part_of,
+        }
+    }
+
+    /// `datum` or `lookup`, as the catalog and the type descriptions name an end.
+    pub fn end_kind(&self, side: Side) -> &'static str {
+        if self.is_datum(side) { "datum" } else { "lookup" }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,6 +414,10 @@ pub struct End {
     pub end: String,
     pub min: u32,
     pub max: Option<u32>,
+    /// `datum` (part of the object's data: linking needs write, the object gets a version) or
+    /// `lookup` (a search aid: linking needs read only, no version). Set when the model is built.
+    #[serde(default)]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,7 +535,11 @@ pub fn guardian_reached_with(part: &Catalog, others: &[&Catalog]) -> Option<(Str
 }
 
 impl Model {
-    pub fn new(catalog: Catalog) -> Result<Model> {
+    pub fn new(mut catalog: Catalog) -> Result<Model> {
+        for r in catalog.references.iter_mut() {
+            r.holder.kind = r.end_kind(Side::Holder).to_string();
+            r.target.kind = r.end_kind(Side::Target).to_string();
+        }
         if let Some((module, how)) = guardian_outside_base(&catalog) {
             return Err(BaseError::invalid("profile.guardian_not_allowed", "only the module base brings guardian profiles").with("module", module).with("profile", how));
         }

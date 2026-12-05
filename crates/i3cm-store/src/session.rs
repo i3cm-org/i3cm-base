@@ -22,6 +22,8 @@ struct State {
     local: HashMap<String, Uuid>,
     new_objects: BTreeSet<Uuid>,
     touched: BTreeSet<Uuid>,
+    /// Objects at lookup ends of links made or ended (no version; cardinalities checked).
+    ends: BTreeSet<Uuid>,
     detached: BTreeSet<Uuid>,
     links: Vec<Uuid>,
     /// Links ended in this order (their ids).
@@ -245,6 +247,7 @@ impl Session {
             local: st.local,
             new_objects: st.new_objects,
             touched: st.touched,
+            ends: st.ends,
             detached: st.detached,
             links: st.links,
             unlinked: st.unlinked,
@@ -258,7 +261,7 @@ impl Session {
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -349,6 +352,7 @@ impl Session {
                 local: st.local,
                 new_objects: st.new_objects,
                 touched: st.touched,
+                ends: st.ends,
                 detached: st.detached,
                 links: st.links,
             unlinked: st.unlinked,

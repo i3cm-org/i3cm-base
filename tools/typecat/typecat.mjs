@@ -301,13 +301,18 @@ export function buildCatalog(typesDir, opts = {}) {
               const [target, end, back] = tn.typeArguments ?? [];
               if (!target || !end) throw new CatError("typecat.ref_args", "Ref<T, End> needs two arguments", { type: full, attribute: name });
               for (const d of decos) {
-                if (!["partOf", "inheritsRights", "ordered", "rightsRelevant", "min"].includes(d.name))
+                if (!["partOf", "inheritsRights", "mutual", "ordered", "rightsRelevant", "min"].includes(d.name))
                   throw new CatError("typecat.unknown_decorator", "decorator not allowed on reference", { type: full, attribute: name, decorator: d.name });
               }
               if (has("rightsRelevant") && issues) {
                 // no longer needed: a reference is rights-relevant when a profile's rights path runs over it
                 issues.push({ severity: "warning", source: "typecat", error_id: "ref.rights_relevant_ignored",
                   description: "@rightsRelevant is ignored: rights paths may run over any reference", params: { type: full, attribute: name }, ...(posOf(m) ?? {}) });
+              }
+              if (has("mutual") && has("partOf") && issues) {
+                // a part and its whole are data of each other anyway
+                issues.push({ severity: "warning", source: "typecat", error_id: "reference.mutual_implied",
+                  description: "@mutual is implied by @partOf: both ends of a part reference are data", params: { type: full, attribute: name }, ...(posOf(m) ?? {}) });
               }
               if (has("inheritsRights") && !has("partOf"))
                 throw new CatError("typecat.inherits_without_part", "@inheritsRights needs @partOf: only a part takes the rights of its whole", { type: full, attribute: name });
@@ -318,7 +323,7 @@ export function buildCatalog(typesDir, opts = {}) {
                 name: `${full}.${name}`,
                 holder: { type: full, end: name, min: holderMin, max: list ? null : 1 },
                 target: { type: classFullName(target.typeName ?? target), end: literalStrings(end)[0], ...targetCard },
-                partOf: has("partOf"), ...(has("inheritsRights") ? { inheritRights: true } : {}), ordered: has("ordered"),
+                partOf: has("partOf"), ...(has("inheritsRights") ? { inheritRights: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
               });
             }
             const vt = valueType(tn, full, name);

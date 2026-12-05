@@ -35,12 +35,20 @@ export class JournalLine {
   count, not every document in the room; a second one gives `409 integrity.not_unique`).
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
   on the end state of an order); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`),
-  `@ordered`, `@min`.
+  `@mutual`, `@ordered`, `@min`.
   `@rightsRelevant` is no longer needed and ignored (`typecat check` warns).
-* References have no direction: both ends are named, and rights and deletion treat both ends alike
-  (see the API reference, "References, rights and deletion"). `@partOf` makes the object a part of
-  the referenced whole: parts lie in every room the whole lies in (they may have rooms of their own
-  in addition) and are deleted with it. With `@inheritsRights` the
+* References are directed: both ends are named, but each end is either a **datum** of its object
+  or a **lookup**. The end that declares the reference (the holder) is a datum: the link is part of
+  the holder's data, linking and unlinking need write on it, and the holder gets a version. The
+  opposite end is a lookup: a search aid, linking to it needs read only, unlinking needs nothing
+  there, and the target gets no version (see the API reference, "References, rights and
+  deletion"). `@mutual` makes both ends data (write on both, both get a version); `@partOf` does
+  so as well (`@mutual` next to `@partOf` is redundant, `typecat check` warns
+  `reference.mutual_implied`). The catalog names the kind of each end (`"kind": "datum"` or
+  `"lookup"`). Declare a reference on the object whose data it is: a document that concerns a
+  project declares `concerns`, the project only finds its documents. `@partOf` makes the object a part of
+  the referenced whole: parts lie in every room the whole lies in (they may have
+  rooms of their own in addition) and are deleted with it. With `@inheritsRights` the
   part is also read and written with the rights the caller has on the whole (catalog
   `"inheritRights": true`): read and write only, never delete, move, attach or grant; over a chain
   of parts only where every level carries it; a block on the part's type still stops it.

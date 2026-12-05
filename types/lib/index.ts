@@ -61,6 +61,10 @@ export const partOf: FieldDeco = noopF;
 export const inheritsRights: FieldDeco = noopF;
 /** @deprecated Ignored (typecat warns): a reference is rights-relevant when a profile's rights path runs over it. */
 export const rightsRelevant: FieldDeco = noopF;
+/** Both ends are data: linking and unlinking need write on both objects, and both get a version.
+ *  Without it only the declaring end is a datum; the other end is a lookup (read suffices to link
+ *  to it, and it gets no version). */
+export const mutual: FieldDeco = noopF;
 /** Ordered reference (rank per target). */
 export const ordered: FieldDeco = noopF;
 /** Index the attribute for listing and range queries. */

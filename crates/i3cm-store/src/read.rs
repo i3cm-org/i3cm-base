@@ -43,6 +43,12 @@ pub async fn count_trips<F: std::future::Future>(f: F) -> (F::Output, u64) {
         .await
 }
 
+/// Condition on a reference table for the links where object `$2` has a datum end: the holder
+/// always, the target only when its end is a datum too (`@mutual`, `@partOf`).
+pub(crate) fn datum_side(r: &i3cm_core::catalog::RefDef) -> &'static str {
+    if r.is_datum(Side::Target) { "(a_id=$2 OR b_id=$2)" } else { "a_id=$2" }
+}
+
 /// The state of an object: its deletion mark and where it lies.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State {
@@ -393,9 +399,10 @@ impl Store {
                 for t in &tables {
                     unions.push(format!("SELECT valid_from FROM {} WHERE tenant_id=$1 AND object_id=$2", type_table(self.model.require_type(t)?)));
                 }
+                // links count where the object has a datum end (a lookup end gives it no version)
                 for r in &self.model.catalog.references {
-                    unions.push(format!("SELECT valid_from FROM {} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2)", ref_table(r)));
-                    unions.push(format!("SELECT valid_to FROM {} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2)", ref_table(r)));
+                    unions.push(format!("SELECT valid_from FROM {} WHERE tenant_id=$1 AND {}", ref_table(r), datum_side(r)));
+                    unions.push(format!("SELECT valid_to FROM {} WHERE tenant_id=$1 AND {}", ref_table(r), datum_side(r)));
                 }
                 let sql = format!("SELECT max(t) FROM ({}) u(t) WHERE t <= $3", unions.join(" UNION ALL "));
                 let m: Option<i64> = c.query_one(&sql, &[&ctx.tenant, &id, &v]).await.map_err(db)?.get(0);
@@ -825,16 +832,17 @@ impl Store {
             add("attributes", &rs);
         }
         // only references whose ends fit a type the object ever carried, in one query
-        let mut ref_tables: Vec<String> = self.model.ends_for(&ever).into_iter().map(|(r, _)| ref_table(r)).collect();
+        // (links count only where the object has a datum end: a lookup end gives no version)
+        let mut ref_tables: Vec<(String, &'static str)> = self.model.ends_for(&ever).into_iter().map(|(r, _)| (ref_table(r), datum_side(r))).collect();
         ref_tables.sort();
         ref_tables.dedup();
         if !ref_tables.is_empty() {
             let sql = ref_tables
                 .iter()
-                .map(|t| {
+                .map(|(t, side)| {
                     format!(
-                        "SELECT valid_from AS t, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text AS o FROM {t} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) \
-                         UNION ALL SELECT valid_to, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text FROM {t} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NOT NULL"
+                        "SELECT valid_from AS t, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text AS o FROM {t} WHERE tenant_id=$1 AND {side} \
+                         UNION ALL SELECT valid_to, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text FROM {t} WHERE tenant_id=$1 AND {side} AND valid_to IS NOT NULL"
                     )
                 })
                 .collect::<Vec<_>>()
