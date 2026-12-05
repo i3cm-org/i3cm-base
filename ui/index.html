@@ -45,7 +45,8 @@
   }
   header .title { font-weight: var(--fontWeightSemibold); font-size: var(--fontSizeBase400); }
   header .spacer { flex: 1; }
-  header .user { opacity: .9; cursor: pointer; padding: 4px 8px; border-radius: var(--borderRadiusMedium); }
+  header .user { opacity: .9; cursor: pointer; list-style: none; padding: 4px 8px; border-radius: var(--borderRadiusMedium); }
+  header .user::-webkit-details-marker { display: none; }
   header .user:hover { background: var(--colorBrandBackgroundHover); }
   .person { position: relative; }
   .person .menu {
@@ -283,9 +284,9 @@
     <!-- the person menu: own settings of the frame and the modules, then Sign out -->
     <details class="person" id="person">
       <summary class="user" id="user" title="Person menu" data-t-title></summary>
-      <div class="menu" role="menu">
+      <div class="menu">
         <div id="self-pages"></div>
-        <button type="button" class="menu-item" role="menuitem" id="logout" data-t>Sign out</button>
+        <button type="button" class="menu-item" id="logout" data-t>Sign out</button>
       </div>
     </details>
   </header>

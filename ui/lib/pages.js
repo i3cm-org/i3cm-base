@@ -51,7 +51,7 @@ export function parsePageKey(p) {
 }
 
 /**
- * Where the frame shows the pages: `work` in the header, `self` in the person menu, the
+ * Where the frame shows the pages: `work` in the header, `self` in the person menu (the frame's first), the
  * administration levels grouped: the frame's own pages without a module first, then one group per
  * module in the order of the answer, each in level order (the answer's order within a level).
  */
@@ -68,7 +68,9 @@ export function placePages(pages) {
     g.pages.push(p);
   }
   for (const g of groups) g.pages.sort(byLevel);
-  return { work: pages.filter((p) => p.level === "work"), self: pages.filter((p) => p.level === "self"), admin: groups };
+  // own settings: the frame's (Devices) first, then the modules' in the answer's order
+  const self = pages.filter((p) => p.level === "self");
+  return { work: pages.filter((p) => p.level === "work"), self: [...self.filter((p) => p.frame), ...self.filter((p) => !p.frame)], admin: groups };
 }
 
 /**

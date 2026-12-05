@@ -20,7 +20,7 @@ import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
-import { readPages, placePages, parsePageKey, legacyPages, templateOf } from "./lib/pages.js";
+import { readPages, placePages, parsePageKey, legacyPages, templateOf, ADMIN_LEVELS } from "./lib/pages.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -82,7 +82,7 @@ const UI_DE = {
   "Issue a new token? The old one stops working at once.": "Ein neues Token ausstellen? Das alte wirkt sofort nicht mehr.",
   "The new token is shown only now:": "Das neue Token wird nur jetzt angezeigt:", "Used by": "Genutzt von", "installed": "installiert",
   "not installed": "nicht installiert", "Settings": "Einstellungen", "Version": "Version", "Signature": "Signatur", "signed": "signiert", "signed, not trusted": "signiert, nicht vertraut", "unsigned": "unsigniert", "not loaded": "nicht geladen", "No drones.": "Keine Drohnen.", "No workers.": "Keine Worker.", "more than": "mehr als",
-  "Administration": "Verwaltung", "Users": "Benutzer", "Settings": "Einstellungen", "Tenant": "Mandant", "This tenant": "Dieser Mandant",
+  "Administration": "Verwaltung", "Users": "Benutzer", "Tenant": "Mandant", "This tenant": "Dieser Mandant",
   "This page is not available.": "Diese Seite ist nicht verfügbar.", "This page is not available in this version of the frame.": "Diese Seite gibt es in dieser Version des Rahmens nicht.",
   "This page of the module is missing:": "Diese Seite des Moduls fehlt:", "Person menu": "Personenmenü",
 };
@@ -191,7 +191,7 @@ function resetSession() {
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
-  current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#admin").hidden = true; $("#self-pages").replaceChildren(); pages = [];
+  current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#admin").hidden = true; $("#self-pages").replaceChildren(); pages = []; closeMenu(); hidePage();
   show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
@@ -202,7 +202,10 @@ $("#login form").addEventListener("submit", async (ev) => {
   catch (e) { $("#login-error").textContent = e.error_id === "auth.not_signed_in" ? T("The token was not accepted.") : e.message; }
 });
 $("#logout").addEventListener("click", () => signOut());
-$("#admin").addEventListener("click", () => openPage("_/admin"));
+$("#admin").addEventListener("click", () => openPage("_/admin", { push: true }));
+// the person menu closes with Escape and with a click elsewhere
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("#person").open) { closeMenu(); $("#user").focus(); } });
+document.addEventListener("click", (e) => { if (!$("#person").contains(e.target)) closeMenu(); });
 /** Close the person menu (a <details>). */
 function closeMenu() { $("#person").open = false; }
 $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); });
@@ -605,7 +608,8 @@ function pageTemplates() { return [...$("#module-templates").querySelectorAll("t
 async function loadPages(admin) {
   try { return readPages(await (await api("/v1/ui/pages")).json()); }
   catch (e) {
-    if (e?.status !== 404) console.warn("i3cm: GET /v1/ui/pages", e);
+    // only a server without the list; a lapsed session or a failing server is not hidden behind the old pages
+    if (e?.status !== 404) throw e;
     return legacyPages(pageTemplates().map((t) => ({ page: t.page, name: t.name, title: toolPageTitle(t.el, textsOf(t.page)) })), await admin());
   }
 }
@@ -618,15 +622,15 @@ function pageLink(p, attrs = {}) {
 }
 function renderPages() {
   const { work, self, admin } = placePages(pages);
-  $("#pages").replaceChildren(...work.map((p) => el("fluent-button", { appearance: "transparent", onclick: () => openPage(p.key) }, pageTitle(p))));
-  $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { role: "menuitem", class: "menu-item" })));
+  $("#pages").replaceChildren(...work.map((p) => el("fluent-button", { appearance: "transparent", onclick: () => openPage(p.key, { push: true }) }, pageTitle(p))));
+  $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { class: "menu-item" })));
   $("#admin").hidden = admin.length === 0;
 }
 /** The frame's own pages. */
 const FRAME_PAGES = {
   admin: () => showAdmin(),
-  devices: () => showDevices().catch((e) => { pageArea().replaceChildren(errorView(e)); }),
-  drones: () => showDrones().catch((e) => { pageArea().replaceChildren(errorView(e)); }),
+  devices: () => showDevices(),
+  drones: () => showDrones(),
   modules: () => showModules(),
 };
 /** The bar above the next page shown (back to Administration); taken by pageArea. */
@@ -640,21 +644,23 @@ function pageArea() {
   page.hidden = false;
   return body;
 }
-/** Open a page by its address (`p` of the hash; `<ns>` alone is the page main of 0.11). */
-function openPage(key) {
+/**
+ * Open a page by its address (`p` of the hash; `<ns>` alone is the page main of 0.11). `push`: a
+ * new entry in the history (a click), else the address is only normalised in place.
+ */
+function openPage(key, { push = false } = {}) {
   const k = parsePageKey(key);
   const listed = k && pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name);
   const isAdmin = k?.frame && k.name === "admin" && !$("#admin").hidden;
   current = null;
   if (!listed && !isAdmin) { pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available."))); return; }
   const h = `#${q({ p: isAdmin ? "_/admin" : listed.key })}`;
-  if (location.hash !== h) history.replaceState(null, "", h);
+  if (location.hash !== h) history[push ? "pushState" : "replaceState"](null, "", h);
   // a page of the administration has its way back
-  if (listed && ["useradmin", "moduleadmin", "tenantadmin"].includes(listed.level))
+  if (listed && ADMIN_LEVELS.includes(listed.level))
     pageBar = el("nav", { class: "page-bar", "aria-label": T("Administration") }, el("a", { href: `#${q({ p: "_/admin" })}` }, T("Administration")), " › ", pageTitle(listed));
   if (isAdmin || listed.frame) {
-    const show = FRAME_PAGES[k.name];
-    if (show) return show();
+    if (Object.hasOwn(FRAME_PAGES, k.name)) return FRAME_PAGES[k.name]();
     pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available in this version of the frame.")));
     return;
   }
@@ -813,8 +819,6 @@ async function showCreate() {
   current = null;
   const page = pageArea();
   const msg = el("div", { class: "error", role: "status" });
-  document.querySelector("main").hidden = true;
-  page.hidden = false;
   let types = [], rooms = {};
   try { [types, rooms] = await Promise.all([api("/v1/types").then((r) => r.json()), api("/v1/rooms").then((r) => r.json())]); }
   catch (e) { page.replaceChildren(errorView(e)); return; }
@@ -978,7 +982,7 @@ function save(blob, name) {
 // ---- start -------------------------------------------------------------------------------
 async function start() {
   const me = await (await api("/v1/me")).json();
-  $("#user").textContent = me.displayName || me.types?.[0]?.displayName || "";
+  $("#user").textContent = me.displayName || me.types?.[0]?.displayName || T("Account");
   const aspects = await (await api("/v1/aspects")).json();
   const mods = await api("/v1/modules").then((r) => r.json()).catch(() => []);
   moduleInfo = new Map(mods.filter((m) => m.active && m.ui).map((m) => [m.name, { ui: m.ui, i18n: m.i18n ?? {} }]));
@@ -1064,9 +1068,7 @@ async function showDevices() {
       ...invitations.map((i) => el("div", {}, `${T("until")} ${fmtTime(i.expiresAt)} `, el("fluent-button", { size: "small", onclick: revoke(`/v1/invitations/${i.id}`) }, T("Revoke")))),
     );
   };
-  document.querySelector("main").hidden = true;
-  page.hidden = false;
-  await render();
+  try { await render(); } catch (e) { page.replaceChildren(errorView(e)); }
 }
 
 // ---- control panel (tenant administrators) -----------------------------------------------
@@ -1117,9 +1119,7 @@ async function showDrones(openId) {
           el("td", {}, w.drones.map((id) => drones.find((d) => d.id === id)?.name || id).join(", "))))) : el("p", {}, T("No workers.")),
     );
   };
-  document.querySelector("main").hidden = true;
-  page.hidden = false;
-  await render(openId);
+  try { await render(openId); } catch (e) { page.replaceChildren(errorView(e)); }
 }
 
 // ---- module console (tenant administrators); installing is on operator.html, a page without module code ----

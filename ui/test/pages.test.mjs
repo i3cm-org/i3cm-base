@@ -31,7 +31,7 @@ test("the answer: keys, titles; malformed, unknown levels, operator pages and re
 test("places: work in the header, self in the person menu, administration grouped by module", () => {
   const { work, self, admin } = placePages(readPages(ANSWER));
   assert.deepEqual(work.map((p) => p.key), ["postzugang/connect", "tasks/calendar"]);
-  assert.deepEqual(self.map((p) => p.key), ["postzugang/settings", "_/devices"]);
+  assert.deepEqual(self.map((p) => p.key), ["_/devices", "postzugang/settings"], "the frame's own settings first");
   assert.deepEqual(admin.map((g) => [g.module, g.pages.map((p) => p.name)]), [
     [null, ["modules", "drones"]],
     ["postzugang", ["drone", "tenant"]],
