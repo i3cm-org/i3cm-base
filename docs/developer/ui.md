@@ -142,11 +142,10 @@ activates them. The frame opens it as its page **Modules** (`#p=_/modules`, unde
 modules from the registry is not in the frame: the console links to the operator page (below),
 where the same component runs with `mode="operator"`.
 
-* **Who sees the page:** tenant administrators. From 0.12 the server lists it for them
-  (`GET /v1/ui/pages`). On a server without that list the frame uses the same probe as for the
-  Drones page: it is offered when `GET /v1/workers` answers with a 2xx status; any error hides it.
-  This only decides whether the page is offered. The activation itself needs the `grant` right at
-  the root room, and the server decides that.
+* **Who sees the page:** tenant administrators: the server lists it for them
+  (`GET /v1/ui/pages`), and the frame offers what is listed. This only decides whether the page
+  is offered. The activation itself needs the `grant` right at the root room, and the server
+  decides that.
 * **Module list:** from `GET /v1/modules`, with the columns Module, Version, State, Kind
   (mandatory, development only, with code), Requires and Action ("Activate…" for a module that
   is loaded and not active).
@@ -752,10 +751,10 @@ Known limit:
 
 Besides templates for nodes, a module brings **pages**: whole views that the frame shows instead of
 tree and detail pane. Each page belongs to one **level**, which says whom it is for and where the
-frame places it. From 0.12 the server lists the pages a caller may see (`GET /v1/ui/pages`), the
+frame places it. The server lists the pages a caller may see (`GET /v1/ui/pages`, from 0.12), the
 frame's own pages (Modules, Drones, Devices) among them; the frame places them and decides nothing
-itself. Before 0.12 the frame builds the list itself (see Servers without the list). The single
-tool page of 0.11 is the page `main` at the level `work`.
+itself. The frame ships with its server and needs this list: there is no other source of pages.
+The single tool page of 0.11 is the page `main` at the level `work`.
 
 ### Levels
 
@@ -763,9 +762,9 @@ tool page of 0.11 is the page `main` at the level `work`.
 |---|---|---|---|
 | Work | `work` | the module's users | a button in the header |
 | Own settings | `self` | every person, for themselves | the person menu |
-| User administration | `useradmin` | who assigns the module's profiles | **Administration** |
-| Module administration | `moduleadmin` | who sets up the module | **Administration** |
-| Tenant administration | `tenantadmin` | tenant administrators | **Administration** |
+| User administration | `useradmin` | who assigns its profiles | **Administration** in the tree |
+| Module administration | `moduleadmin` | who sets up the module | **Administration** in the tree |
+| Tenant administration | `tenantadmin` | tenant administrators | **Administration** in the tree |
 | Operation | `operator` | the operator of the instance | not in the tenant frame |
 
 A module needs none of the levels; most have a `work` page at most. A level is a place and an
@@ -779,8 +778,7 @@ module has to build itself, are planned.
 
 With the kernel 0.12 a module declares its pages in `module.ts`, beside `profiles` and
 `operations`, and the server answers `GET /v1/ui/pages`. Before 0.12 there is neither. The
-templates (next section) are the same on all versions, and the frame works with both kinds of
-server.
+templates (next section) are written the same way on all versions.
 
 ```ts
 export const pages: PageDef[] = [
@@ -840,13 +838,10 @@ browser console. A template **without** `data-name` is the page `main`, the tool
 * **Without a declaration:** from 0.12, when a module declares no `pages` but has such a template,
   the server lists it as `main` at the level `work`, with the visibility of 0.11. A module of 0.11
   needs no change.
-* **Title with the list (from 0.12):** the frame shows the module's text for the `titleKey` of the
-  entry in the user's language, else the `title` of the entry. It does not read the title
-  attributes of the template then; for a page without a declaration the server takes the title
-  from them.
-* **Title without the list (0.11):** the frame reads the template (`toolPageTitle` in `@i3cm/ui`):
-  with `data-title-key="<key>"` that text of the module's `.ftl` files in the user's language,
-  else `data-title`, else the module's name.
+* **Title:** the server resolves it. The frame shows the module's text for the `titleKey` of the
+  listed entry in the user's language, else the `title` of the entry; it does not read the
+  template for it. `data-title-key="<key>"` (a text of the module's `.ftl` files) and `data-title`
+  (plain text) on the template are what the server reads for a page without a declaration.
 * **Content:** the page is built from components (see the recommendation above on code in
   snippets). The frame hands every element of the page that has an `api` property its authenticated
   `fetch`, so all data still comes from the public API. Custom elements of the module also get
@@ -898,6 +893,11 @@ table above); within a level the frame's own pages come first, then the modules'
 The frame reads the list **once, at its start** (`loadPages` in `ui/frame.js`). A module activated
 meanwhile, or a profile assigned meanwhile, shows its pages after the page is reloaded.
 
+There is no fallback: if the request fails (also with 404, a server without the list), the frame
+does not start, as when `GET /v1/me` or `GET /v1/aspects` fails, and the sign-in screen shows the
+error.
+A 401 (the session has lapsed) ends the session in the browser and shows the sign-in screen.
+
 The frame takes the answer as it is (`readPages` in `ui/lib/pages.js`) and leaves out what it
 cannot place: an entry without a well-formed `name`, with a `module` that is not a module name,
 with an unknown level or the level `operator`, with neither `module` nor `"frame": true`, and the
@@ -909,7 +909,7 @@ page does not depend on an aspect.
 
 ### Where the frame shows pages
 
-`placePages` in `ui/lib/pages.js` sorts the list into the three places; `renderPages` in
+`placePages` in `ui/lib/pages.js` sorts the list into its three places; `renderPages` in
 `ui/frame.js` fills them.
 
 * **Header:** one button per `work` page (`#pages`), in the order of the answer.
@@ -919,14 +919,17 @@ page does not depend on an aspect.
   (`#logout`). The menu closes when an entry is chosen, with Escape (the focus goes back to the
   name), with a click outside of it and on sign-out. It is a plain disclosure with links and a
   button, without menu roles.
-* **Administration:** one button in the header (`#admin`), shown when the list has at least one
-  page of the levels `useradmin`, `moduleadmin` or `tenantadmin`. It opens the page Administration
-  (`showAdmin`, address `#p=_/admin`), a list of links in groups: first the frame's pages for the
-  whole tenant under "This tenant", then one group per module in the order of the answer, with
-  the module's name as heading. Within a group the pages are in level order, within a level in the
-  order of the answer. Every entry names its level (Users, Settings, Tenant).
-* **A page of the administration** replaces the list and has a line above it that leads back to
-  Administration. The page Administration itself has no such line.
+* **Administration:** a node "Administration" at the end of the navigation tree, after the
+  aspects. It exists only when the list has at least one page of the levels `useradmin`,
+  `moduleadmin` or `tenantadmin`. Below it is one node per group: first "This tenant" with the
+  frame's pages for the whole tenant (if the list has any), then one per module in the order of the answer, named by the
+  module. The pages are the leaves below their group, in level order, within a level in the order
+  of the answer. Selecting a leaf opens its page.
+* **Overview:** selecting the node Administration or one of its groups opens the page
+  Administration (`showAdmin`, address `#p=_/admin`): the same groups as a list of links, each
+  entry with its level (Users, Settings, Tenant).
+* **A page of the administration** has a line above it that leads back to the overview. The
+  overview itself has no such line.
 * **Showing a page** (`openPage`): the frame looks up the template with `data-page="<module>"` and
   `data-name="<name>"` (for `main` also the one without `data-name`; `templateOf`) and puts a copy
   into the page area (`pageArea`), which hides tree and detail pane. The frame's own pages are
@@ -946,13 +949,12 @@ A page has an address in the fragment, so it can be linked and Back works:
 `pageKey` and `parsePageKey` in `ui/lib/pages.js` write and read these. The frame shows the full
 form in the address bar, so `#p=studio` becomes `#p=studio/main`.
 
-* **History:** the buttons in the header (a `work` page, Administration) and the links of the
-  person menu and of Administration add an entry to the browser's history. An address that is
-  only brought into its full form replaces the entry. Back to an address without a page and
-  without a node closes the page and shows tree and detail pane again.
-* **`#p=_/admin`** is not in the list. It is accepted only while the Administration button is
-  shown, so a caller without a page of the administration levels gets "This page is not
-  available."
+* **History:** the buttons of the `work` pages, the entries under Administration in the tree and
+  the links of the person menu and of the overview add an entry to the browser's history. An
+  address that is only brought into its full form replaces the entry. Back to an address without
+  a page and without a node closes the page and shows tree and detail pane again.
+* **`#p=_/admin`** is not in the list. It is accepted only when the list has a page of an
+  administration level, so a caller without one gets "This page is not available."
 * **Not listed:** an address of a page that is not in the list (unknown, not for this caller, not
   any more, or not an address at all) shows "This page is not available." The frame does not tell
   these cases apart, as the server does not.
@@ -960,25 +962,6 @@ form in the address bar, so `#p=studio` becomes `#p=studio/main`.
   "This page of the module is missing: `<module>/<name>`" instead of a blank page.
 * **Listed frame page the frame does not have:** "This page is not available in this version of the
   frame." Today this holds for every frame page about one module (`_/<name>/<module>`).
-
-### Servers without the list (0.11)
-
-A server before 0.12 answers `GET /v1/ui/pages` with 404. The frame then builds the list itself
-(`legacyPages` in `ui/lib/pages.js`) and behaves as with 0.11:
-
-* one `work` page `main` per module with a `<template data-page>` that has no `data-name` or
-  `data-name="main"`, with the title from the template. Templates with another `data-name` are not
-  offered: such a server cannot say for whom they are. The frame loads the file of a module here
-  only when the caller has at least one aspect of it or it brings browser code, so the page of an
-  inactive module is not offered;
-* **Devices** (`self`) for everyone;
-* **Modules** and **Drones** (`tenantadmin`) when `GET /v1/workers` answers with a 2xx status.
-
-Places and addresses are the same as with the list.
-
-Only a 404 leads to this fallback. Any other failure of the request is not hidden behind the old
-pages: the frame does not start and shows the sign-in screen, as when another request of the start
-fails. A 401 (the session has lapsed) ends the session in the browser the same way.
 
 ### Operator pages
 

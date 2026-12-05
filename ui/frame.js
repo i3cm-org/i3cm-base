@@ -1142,4 +1142,4 @@ const invite = inviteFromHash(location.hash);
 if (invite) redeemInvite(invite).catch(() => show("#login"));
 // signed in by the device cookie, or not
 // a start that fails for another reason than a missing session says why (no silent fallback)
-else start().catch((e) => { show("#login"); if (e?.status && e.status !== 401) $("#login-error").textContent = e.message; });
+else start().catch((e) => { show("#login"); if (e?.status !== 401) $("#login-error").textContent = e?.message ?? String(e); });
