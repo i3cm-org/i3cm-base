@@ -15,7 +15,7 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
-import { answerOf, writtenOf, refreshPlan, matchEntries } from "./lib/action-result.js";
+import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
@@ -184,7 +184,7 @@ async function signOut() {
 function resetSession() {
   token = null; store("token");
   // nothing of the previous session stays: catalog, module code state, templates, load errors
-  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); lastAction = null;
+  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
   current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
@@ -548,8 +548,19 @@ document.addEventListener("i3cm-changed", (ev) => {
   // an open form keeps its edits and its lock: only its own save shows the object again
   const form = formOpen();
   if (form && !form.contains(ev.target) && ev.target !== form) return;
-  if (current) select(current.aspect, current.entry, current.parentName);
+  if (!current) return;
+  const { aspect, entry, parentName } = current;
+  // the tree too: names and counts of the entries that show the node, and what lies below it;
+  // writes in quick succession (a component that saves as one types) read the tree once
+  const id = entry.id ?? (entry.node?.startsWith("o:") ? entry.node.slice(2) : null);
+  for (const item of refreshPlan(unknownWrite(id), id, loadedItems(aspect, entry)).reload) treeAfterChange.add(item);
+  clearTimeout(treeTimer);
+  treeTimer = setTimeout(() => { const items = [...treeAfterChange]; treeAfterChange.clear(); items.forEach(refreshItem); }, 300);
+  select(aspect, entry, parentName);
 });
+/** Tree items to read again after components wrote, collected over a short pause. */
+const treeAfterChange = new Set();
+let treeTimer = null;
 /** Fill a module template: `data-attr` takes the attribute values by key (enum values as their texts), `data-field` a field of the node. */
 function moduleSummary(aspect, type, detail) {
   // data-aspect names the aspect with or without its namespace ("tasks:mine" or "mine")

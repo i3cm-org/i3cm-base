@@ -159,3 +159,17 @@ test("tree entries are matched by key: server order, new ones, gone ones unless 
   const items = [{ key: "view", id: null, childIds: ["t"], current: false, parentKey: "project" }];
   assert.deepEqual(refreshPlan(writtenOf({ _written: { updated: ["t"] } }), null, items).reload, ["view", "project"]);
 });
+
+test("a component wrote (i3cm-changed): the entries that list the node, its own entry, views, counts above", async () => {
+  const { refreshPlan, unknownWrite } = await import("../lib/action-result.js");
+  const items = [
+    { key: "root", id: null, childIds: ["P1"], current: false, parentKey: null },
+    { key: "p1", id: "P1", childIds: ["c1"], current: true, parentKey: "root" },
+    { key: "other", id: "x", childIds: ["y"], current: false, parentKey: "root" },
+  ];
+  // the name of the node shown is matched in the entry above it ("root" lists P1, ids without case)
+  assert.deepEqual(refreshPlan(unknownWrite("P1"), "P1", items), { node: true, reload: ["root", "p1"] });
+  // a node without object: its own entry and views, and the entries above them
+  assert.deepEqual(refreshPlan(unknownWrite(null), null, items), { node: true, reload: ["root", "p1"] });
+  assert.deepEqual(unknownWrite("AB").updated, ["ab"]);
+});

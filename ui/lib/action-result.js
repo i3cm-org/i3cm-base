@@ -82,6 +82,15 @@ export function refreshPlan(written, currentId, items = []) {
 }
 
 /**
+ * What a component's write (`i3cm-changed`) is taken for: the server named nothing, so the object
+ * shown (currentId, null for a node without object) and anything below it may have changed.
+ * For refreshPlan.
+ */
+export function unknownWrite(currentId) {
+  return { created: [], updated: currentId == null ? [] : [String(currentId).toLowerCase()], deleted: [], linked: [], unlinked: [], txn: null, hidden: 0, truncated: true };
+}
+
+/**
  * Match the children a tree entry shows (`have`, keys in their order) with the entries the server
  * lists now (`page`, keys in its order): `order` the keys to show, in the server's order (each
  * once), `add` the keys not shown yet, `remove` the keys gone (except those in `keep`, e.g. the
