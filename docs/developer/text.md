@@ -270,7 +270,7 @@ fonts, an HTML part above 102 KB (Gmail clips there).
 
 ### Markdown rules
 
-The rules are those of imap-service. `markdown_to_html`, `markdown_to_text` and `link_allowed` are
+The rules below are the ones mail drafts use. `markdown_to_html`, `markdown_to_text` and `link_allowed` are
 public.
 
 - CommonMark with tables and strikethrough. Task lists are off: `- [ ] a` stays text.
@@ -550,7 +550,7 @@ for (i, row) in rows.iter().enumerate() {
 ## Known differences and open points
 
 - **HTML blocks in Markdown** are escaped as a whole. Markdown inside them is not rendered:
-  `<div>` / `**x**` / `</div>` shows `**x**` literally. markdown-it (imap-service) renders it.
+  `<div>` / `**x**` / `</div>` shows `**x**` literally. Other renderers such as markdown-it render it.
 - **Strikethrough** also takes a single tilde: `~x~` is struck through, as `~~x~~` is.
 - **No mixed image mode.** `Images` is `Embed` or `Link` for the whole mail; one mail cannot embed
   some images and link others.

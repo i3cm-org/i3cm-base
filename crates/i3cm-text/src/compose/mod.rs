@@ -1,17 +1,17 @@
 //! Building a mail (feature `compose`): Markdown, text or HTML, optionally framed by a
 //! letterhead, becomes the HTML and text parts of a mail ([`render`]), and those become the
 //! finished RFC 5322 message ([`build`]). Mail drafts and sent mails of the module `mail` and the
-//! mail merge of [`crate::merge`] use this one function (DEC-198).
+//! mail merge of [`crate::merge`] use this one function.
 //!
 //! ```text
-//! md   → markdown_to_html (imap-service rules) ─┐
+//! md   → markdown_to_html ──────────────────────┐
 //! txt  → text as HTML ──────────────────────────┼→ letterhead → HTML post-processing → Parts
 //! html → (as is; with a letterhead its body) ───┘
 //! text part: markdown_to_text (md), the text itself (txt), html_to_text (html), or own text
 //! Parts + Message (+ attachments) → build → message bytes
 //! ```
 //!
-//! Markdown follows the rules of imap-service (see [`markdown_to_html`]): raw HTML escaped, a
+//! Markdown follows the rules of the mail drafts (see [`markdown_to_html`]): raw HTML escaped, a
 //! single line break as `<br>`, dangerous link targets left as literal text. The HTML
 //! post-processing removes scripts and other active content, inlines stylesheets (keeping
 //! `<style>` blocks for media queries), embeds images as `cid:` parts (SVG rasterized to PNG,

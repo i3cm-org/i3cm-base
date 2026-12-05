@@ -31,7 +31,7 @@ html = ["dep:htmd"]
 # Templates: named objects as JSON through a template (MiniJinja) into Text, HTML, Markdown,
 # Typst or LaTeX, values escaped for the target.
 template = ["dep:minijinja", "dep:serde_json"]
-# Building a mail: Markdown (rules of imap-service), text or HTML, optionally in a letterhead,
+# Building a mail: Markdown (raw HTML escaped), text or HTML, optionally in a letterhead,
 # to the HTML part (CSS inlined, images embedded, SVG rasterized with `svg`) and the text part, and those
 # to the MIME message; HTML to text and Markdown. No I/O, deterministic, WASM. Off by default:
 # it is large.

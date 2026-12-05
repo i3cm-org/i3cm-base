@@ -1,6 +1,6 @@
 //! The finished message (RFC 5322 and MIME) from the parts of a mail.
 //!
-//! The structure is that of imap-service (WRK-03): text alone is `text/plain`; text and HTML are
+//! The structure: text alone is `text/plain`; text and HTML are
 //! `multipart/alternative` with the text first; an HTML part with images is
 //! `multipart/related`; attachments wrap the lot in `multipart/mixed`, their filenames per
 //! RFC 2231 and their media type from the name when none is given. An empty text part is left
@@ -643,7 +643,7 @@ pub fn build(m: &Message, parts: &Parts, attachments: &[Attachment]) -> Result<V
 
     let seed = seed(&m.message_id);
     let boundary = |n: u8| format!("=_i3cm_{seed:016x}_{n}");
-    // as imap-service: HTML alone is a single text/html part; nothing but attachments has no body
+    // HTML alone is a single text/html part; nothing but attachments has no body
     // part of its own
     let text = text_body("text/plain", &parts.text);
     let no_text = parts.text.trim().is_empty();
@@ -750,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn text_html_images_and_attachments_nest_as_imap_service_does() {
+    fn text_html_images_and_attachments_nest_alternative_related_mixed() {
         let a = [Attachment { name: "Einladung März.pdf".into(), media_type: None, data: b"%PDF-1.4".to_vec() }];
         let b = build(&msg(), &parts(Some("<p>Grüße</p>"), "Grüße", 2), &a).unwrap();
         let t = s(&b);

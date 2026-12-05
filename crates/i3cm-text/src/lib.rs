@@ -19,8 +19,8 @@
 //! - [`template`] (feature `template`): named objects as JSON through a
 //!   template into Text, HTML, Markdown, Typst or LaTeX, every value escaped
 //!   for the target.
-//! - [`compose`] (feature `compose`): building a mail. Markdown (by the
-//!   rules of imap-service), text or HTML, optionally framed by a letterhead,
+//! - [`compose`] (feature `compose`): building a mail. Markdown (with
+//!   raw HTML escaped), text or HTML, optionally framed by a letterhead,
 //!   becomes the HTML part (CSS inlined, images embedded) and the text part,
 //!   and those the finished MIME message; HTML back to text and Markdown.
 //! - [`merge`] (feature `merge`, mail merge): one mail per data set from a

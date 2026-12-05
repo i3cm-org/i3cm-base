@@ -1580,7 +1580,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_follows_the_rules_of_imap_service() {
+    fn markdown_escapes_html_and_breaks_lines() {
         let t = Body::new(Format::Md, "Hallo <b>x</b>\nGrüße\n\n[a](javascript:alert(1)) ![p](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==)");
         let r = render(&t, &Data::Null, &Assets::default()).unwrap();
         let h = r.html.unwrap();

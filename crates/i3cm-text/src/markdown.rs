@@ -1,5 +1,4 @@
-//! Markdown to the HTML and the text part of a mail (feature `compose`), by the rules of
-//! imap-service (`core/markdown.py`, API-13, D-30):
+//! Markdown to the HTML and the text part of a mail (feature `compose`), by these rules:
 //!
 //! - **Raw HTML in the source is escaped**, never passed through: CommonMark passes it, so the
 //!   parser's HTML events are turned into text here. An HTML block becomes a paragraph of its
@@ -25,8 +24,8 @@ use std::ops::Range;
 
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, html::push_html};
 
-/// Tables and strikethrough, as markdown-it's `default` preset; no task lists (the reference
-/// writes `[ ] a` as text, and mail clients drop `<input>` unpredictably).
+/// Tables and strikethrough, as markdown-it's `default` preset; no task lists (markdown-it
+/// leaves `[ ] a` as text, and mail clients drop `<input>` unpredictably).
 fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH
 }
@@ -152,7 +151,7 @@ pub fn markdown_to_text(md: &str) -> String {
     b.joined()
 }
 
-/// Collects text blocks with the markers of what encloses them (as `_Blocks` of imap-service).
+/// Collects text blocks with the markers of what encloses them (block kinds such as list item or quote).
 #[derive(Default)]
 struct Blocks {
     /// `(text, the list it belongs to)`: items of one list join with one newline, everything
@@ -322,8 +321,8 @@ impl Blocks {
 
 #[cfg(test)]
 mod tests {
-    //! The cases of imap-service `tests/core/test_markdown.py` and `test_markdown_text.py`.
-    //! Not taken over: that a source that is not UTF-8 raises (the source here is `&str`).
+    //! Cases for the rules above, Markdown to HTML and to text.
+    //! Not covered: a source that is not UTF-8 (the source here is `&str`).
 
     use super::*;
 
