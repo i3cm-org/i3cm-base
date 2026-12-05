@@ -1,132 +1,98 @@
-//! Mail merge (Serienbrief, feature `merge`): mails from a template, a letterhead and one data
-//! set per mail (an object of name → value: the columns of a row of a list, or named objects).
+//! Mail merge (Serienbrief, feature `merge`): one mail per data set (an object of name → value:
+//! the columns of a row of a list, or named objects such as `member` and `club`), built with
+//! [`crate::compose`].
 //!
-//! ```text
-//! md   → placeholders (Markdown-escaped) → pulldown-cmark ─┐
-//! html → placeholders (HTML-escaped) ──────────────────────┼→ letterhead → HTML post-processing
-//! txt  → placeholders → text as HTML ──────────────────────┘
-//! text part: own text, the text itself (txt) or derived from the HTML (html2text)
-//! ```
-//!
-//! Placeholders are those of [`crate::template`] (MiniJinja: `{{ Name }}`, `{{ member.name }}`,
-//! `{% if Name %}`); a value is escaped for the body format, so it cannot bring Markdown or HTML
-//! of its own. In a Markdown body a line break of a value is a line break of the mail; in an HTML
-//! body use `|br`, in a heading `|oneline`. The HTML post-processing removes
-//! scripts and other active content, inlines stylesheets (keeping `<style>` blocks for media
-//! queries), embeds images as `cid:` references (SVG rasterized to PNG, text in SVG with the font
-//! assets), adds the table attributes Outlook needs and an optional preheader.
-//!
-//! Nothing is fetched: every image, stylesheet or font a template names is an [`Asset`], looked
-//! up by that name. A remote reference is an error unless images are links ([`Images::Link`]).
-//! Building the MIME message is the caller's part; [`Rendered`] holds what goes into it.
+//! The subject, the body and the own text part are templates of [`crate::template`] (MiniJinja:
+//! `{{ Name }}`, `{{ member.name }}`, `{% if Name %}`); a value is escaped for the body format,
+//! so it cannot bring Markdown or HTML of its own. In a Markdown body a line break of a value is
+//! a line break of the mail; in an HTML body use `|br`, in a heading `|oneline`. Everything after
+//! the placeholders (letterhead, Markdown rules, CSS, images, text part) is [`compose::render`];
+//! the message itself is [`compose::build`] with the subject rendered here.
 
-mod html;
-mod template;
+use crate::compose::{self, Assets, Body, Error, Parts, fill};
+use crate::template::Target;
 
-use std::collections::BTreeMap;
+pub use crate::compose::{Data, Format, Images, Letterhead, has_content_slot, normalize_newlines, variables};
 
-pub use html::{Format, Images, InlineImage, Letterhead, Rendered, Template, render, text_to_html};
-pub use template::{has_content_slot, normalize_newlines, variables};
+type Result<T> = std::result::Result<T, Error>;
 
-/// Why a mail could not be rendered: one line naming the part (`subject: placeholder: …`,
-/// `image logo.png: …`) and what went wrong.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error(pub String);
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<String> for Error {
-    fn from(s: String) -> Self {
-        Error(s)
-    }
-}
-
-impl From<&str> for Error {
-    fn from(s: &str) -> Self {
-        Error(s.to_string())
-    }
-}
-
-/// The values of one recipient: column name → value.
-/// The data of one mail: a JSON object of name → value (the columns of a row of a list, or
-/// named objects such as `member` and `club`).
-pub type Data = serde_json::Value;
-
-/// One named input: an image, a stylesheet or a font.
+/// What is the same for all mails of a mailing: the subject template and the body (with
+/// [`Body::placeholders`] on).
 #[derive(Clone, Debug)]
-pub struct Asset {
-    pub bytes: Vec<u8>,
-    pub media_type: Option<String>,
+pub struct Template {
+    pub subject: String,
+    pub body: Body,
 }
 
-/// Inputs by the name a template uses for them (`logo.png`, `css/site.css`).
-#[derive(Clone, Debug, Default)]
-pub struct Assets(pub BTreeMap<String, Asset>);
-
-impl Assets {
-    pub fn insert(&mut self, name: impl Into<String>, bytes: Vec<u8>, media_type: Option<String>) {
-        self.0.insert(normalize_name(&name.into()), Asset { bytes, media_type });
+impl Template {
+    pub fn new(format: Format, body: &str, subject: &str) -> Self {
+        let mut b = Body::new(format, body);
+        b.placeholders = true;
+        Template { subject: subject.to_string(), body: b }
     }
 
-    /// The asset a reference names: `./a.png`, `a.png` and `/a.png` are the same.
-    pub fn get(&self, reference: &str) -> Option<&Asset> {
-        self.0.get(&normalize_name(reference))
-    }
-
-    /// Font files among the assets (`.ttf`, `.otf`, `.ttc`), for text in SVG images.
-    pub fn fonts(&self) -> impl Iterator<Item = &Asset> {
-        self.0.iter().filter_map(|(n, a)| {
-            let l = n.to_ascii_lowercase();
-            (l.ends_with(".ttf") || l.ends_with(".otf") || l.ends_with(".ttc")).then_some(a)
-        })
+    /// The names the template takes from the data at the top level, sorted; each data set must
+    /// have them. `content` (the slot of the letterhead) is not among them.
+    pub fn fields(&self) -> Result<Vec<String>> {
+        let mut v = variables(&self.subject).map_err(|e| Error(format!("subject: {e}")))?;
+        v.extend(self.body.fields()?);
+        v.sort();
+        v.dedup();
+        Ok(v)
     }
 }
 
-/// `./x`, `/x` and `x` name the same asset; query and fragment are ignored, `..` goes up.
-pub fn normalize_name(reference: &str) -> String {
-    let r = reference.trim();
-    let r = r.split(['?', '#']).next().unwrap_or("");
-    let mut parts: Vec<&str> = Vec::new();
-    for p in r.split('/') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            p => parts.push(p),
-        }
-    }
-    parts.join("/")
+/// The mail of one data set: its subject and its parts.
+#[derive(Clone, Debug)]
+pub struct Rendered {
+    pub subject: String,
+    pub parts: Parts,
 }
 
-/// True for references that leave the mail: `http:`, `https:` and protocol-relative `//`.
-pub fn is_remote(reference: &str) -> bool {
-    let r = reference.trim().to_ascii_lowercase();
-    r.starts_with("http://") || r.starts_with("https://") || r.starts_with("//")
+/// Render the mail of one data set.
+pub fn render(t: &Template, data: &Data, assets: &Assets) -> Result<Rendered> {
+    let subject = fill(&t.subject, "subject", data, Target::Text, None)?;
+    if subject.chars().any(char::is_control) {
+        return Err(Error("subject: control character".into()));
+    }
+    let parts = compose::render(&t.body, data, assets)?;
+    Ok(Rendered { subject, parts })
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::compose::{Address, Message, build};
 
     #[test]
-    fn names_are_normalized() {
-        assert_eq!(normalize_name("./img/a.png?x=1"), "img/a.png");
-        assert_eq!(normalize_name("/img/../a.png"), "a.png");
-        assert_eq!(normalize_name("a.png#f"), "a.png");
+    fn one_mail_per_data_set() {
+        let mut t = Template::new(Format::Md, "Hallo **{{ m.first }}**,\n\nIhr Beitrag: {{ m.fee }} €\nGrüße", "Beitrag {{ m.year }} für {{ m.first }}");
+        t.body.letterhead = Some(Letterhead::new("<html><body><h1>{{ club }}</h1>{{ content }}</body></html>", Some("{{ club }}\n\n{{ content }}")).unwrap());
+        assert_eq!(t.fields().unwrap(), vec!["club", "m"]);
+        let d = json!({ "m": { "first": "Ann*", "fee": 12.5, "year": 2027 }, "club": "TV <1860>" });
+        let r = render(&t, &d, &Assets::default()).unwrap();
+        assert_eq!(r.subject, "Beitrag 2027 für Ann*");
+        let h = r.parts.html.as_deref().unwrap();
+        assert!(h.contains("<h1>TV &lt;1860&gt;</h1>"), "{h}");
+        assert!(h.contains("Hallo <strong>Ann*</strong>,"), "{h}");
+        assert!(h.contains("Ihr Beitrag: 12.5 €<br>"), "{h}");
+        assert_eq!(r.parts.text, "TV <1860>\n\nHallo Ann*,\n\nIhr Beitrag: 12.5 €\nGrüße");
+        let mut m = Message::new(Address::new("info@club.example"), r.subject.clone(), 0, "m1@club.example");
+        m.to = vec![Address::new("ann@x.example")];
+        assert!(!build(&m, &r.parts, &[]).unwrap().is_empty());
     }
 
     #[test]
-    fn remote_references() {
-        assert!(is_remote("https://x/a.png"));
-        assert!(is_remote("//cdn/a.png"));
-        assert!(!is_remote("a.png"));
-        assert!(!is_remote("cid:img1"));
+    fn errors_name_the_part() {
+        let t = Template::new(Format::Txt, "x", "{{ Nope }}");
+        assert!(render(&t, &json!({}), &Assets::default()).unwrap_err().0.starts_with("subject: "));
+        let t = Template::new(Format::Txt, "x", "{{ S }}");
+        assert_eq!(render(&t, &json!({ "S": "a\nBcc: x" }), &Assets::default()).unwrap_err().0, "subject: control character");
+        let t = Template::new(Format::Md, "{{ content }}", "s");
+        let mut t2 = t.clone();
+        t2.body.letterhead = Some(Letterhead::new("{{ content }}", None).unwrap());
+        assert!(render(&t2, &json!({ "content": "x" }), &Assets::default()).unwrap_err().0.contains("slot"));
     }
 }

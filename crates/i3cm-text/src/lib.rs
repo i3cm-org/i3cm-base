@@ -19,9 +19,12 @@
 //! - [`template`] (feature `template`): named objects as JSON through a
 //!   template into Text, HTML, Markdown, Typst or LaTeX, every value escaped
 //!   for the target.
-//! - [`merge`] (feature `merge`, mail merge): the HTML and text parts of a
-//!   mail from a template, a letterhead and one data set, ready for e-mail
-//!   clients; built on `template`.
+//! - [`compose`] (feature `compose`): building a mail. Markdown (by the
+//!   rules of imap-service), text or HTML, optionally framed by a letterhead,
+//!   becomes the HTML part (CSS inlined, images embedded) and the text part,
+//!   and those the finished MIME message; HTML back to text and Markdown.
+//! - [`merge`] (feature `merge`, mail merge): one mail per data set from a
+//!   template, built with `compose`.
 //!
 //! Untrusted input: Markdown is read in linear time. Raw HTML is read only
 //! up to 400 000 tags per document and 2 000 levels of nesting
@@ -33,9 +36,13 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "compose")]
+pub mod compose;
 mod htmltext;
 #[cfg(feature = "html")]
 mod html;
+#[cfg(feature = "compose")]
+mod markdown;
 #[cfg(feature = "merge")]
 pub mod merge;
 #[cfg(feature = "template")]

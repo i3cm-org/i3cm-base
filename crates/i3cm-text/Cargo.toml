@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Text renditions for i3cm: Markdown to mdplain, HTML to Markdown, and the verdict on a rendition"
+description = "Text renditions for i3cm: Markdown to mdplain, HTML to Markdown, the verdict on a rendition, templates per target format, and building mails"
 
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -15,7 +15,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 # feature `template` (and `merge`)
 minijinja = { version = "3", default-features = false, features = ["builtins", "macros", "fuel", "serde"], optional = true }
-# feature `merge`
+# feature `compose` (and `merge`)
 css-inline = { version = "0.23", default-features = false, optional = true }
 imagesize = { version = "0.15", optional = true }
 lol_html = { version = "3", optional = true }
@@ -29,7 +29,13 @@ html = ["dep:htmd"]
 # Templates: named objects as JSON through a template (MiniJinja) into Text, HTML, Markdown,
 # Typst or LaTeX, values escaped for the target.
 template = ["dep:minijinja", "dep:serde_json"]
-# Mail merge (Serienbrief) on top of `template`: a mail body per data set, framed by a
-# letterhead, Markdown to HTML, CSS inlined, images embedded (SVG rasterized), text part.
-# Off by default: it is large.
-merge = ["template", "pulldown-cmark/html", "dep:css-inline", "dep:imagesize", "dep:lol_html", "dep:resvg"]
+# Building a mail: Markdown (rules of imap-service), text or HTML, optionally in a letterhead,
+# to the HTML part (CSS inlined, images embedded, SVG rasterized) and the text part, and those
+# to the MIME message; HTML to text and Markdown. No I/O, deterministic, WASM. Off by default:
+# it is large.
+compose = ["template", "html", "pulldown-cmark/html", "dep:css-inline", "dep:imagesize", "dep:lol_html", "dep:resvg"]
+# Mail merge (Serienbrief): one mail per data set from a template, built with `compose`.
+merge = ["compose"]
+
+[dev-dependencies]
+mail-parser = "0.11"

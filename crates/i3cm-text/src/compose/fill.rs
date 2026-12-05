@@ -1,6 +1,6 @@
-//! Placeholders of a mail merge: the template engine of [`crate::template`] with the target of
-//! each part (Markdown or HTML body, text subject and text part), plus the slot `{{ content }}`
-//! of a letterhead.
+//! Placeholders of a mail: the template engine of [`crate::template`] with the target of each
+//! part (Markdown or HTML body, text subject and text part), plus the slot `{{ content }}` of a
+//! letterhead.
 
 use std::collections::BTreeMap;
 
