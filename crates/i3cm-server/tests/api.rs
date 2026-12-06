@@ -161,6 +161,7 @@ fn test_model() -> Model {
                 {"name": "t:attach-sub", "rights": [{"sign": "+", "art": ["create", "write", "read"], "types": ["sample:MailAttachment"], "room": "tsub"},
                     {"sign": "+", "art": ["read", "write"], "types": ["sample:MailAttachment"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
+                {"name": "t:write-mail", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sample:Mail"], "room": "root"}]},
                 {"name": "t:read-mail", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Mail", "sample:MailAttachment"], "room": "root"}]},
                 {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveNote"], "room": "root"}]},
                 {"name": "t:read-persons", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
@@ -1954,7 +1955,7 @@ async fn subtype_rights_and_move_per_type() {
 }
 
 /// Linking a part to a whole in another room moves the part: it needs remove (existing part)
-/// and place (or create, for a part created in the same order) like a move.
+/// and place like a move; a part created in the same order needs create, and write on the whole.
 #[tokio::test]
 async fn part_of_link_needs_move_rights() {
     let env = env().await;
@@ -1973,12 +1974,15 @@ async fn part_of_link_needs_move_rights() {
     o.unlink("sample:MailAttachment.mail", link);
     o.link("sample:MailAttachment.mail", r.created["a"], r.created["m"]);
     assert!(cu.order(&o).await.is_err(), "linking an existing part moves it: remove and place needed");
-    // a new part created in tsub: creating it suffices, it comes along into the whole's rooms
-    // (SPEC-017 §2.1.5); a dry run, so the rest of the test sees the old state
+    // a new part created in tsub: both ends of `@partOf` are data, so linking it needs write on
+    // the whole; no place in the whole's rooms, the part comes along into them. Dry runs, so the
+    // rest of the test sees the old state
     let mut o = Order::new().dry_run();
     o.create("n", Some(sub), json!({"sample:MailAttachment": {"filename": "n.pdf"}}));
     o.link("sample:MailAttachment.mail", "n", r.created["m"]);
-    cu.order(&o).await.expect("a part created in the same order needs only create");
+    assert!(cu.order(&o).await.is_err(), "a new part needs write on the whole");
+    env.admin.assign("t:write-mail", u).await.unwrap();
+    cu.order(&o).await.expect("a part created in the same order needs create and write on the whole, no place");
     // the admin may: the part and its whole share the room afterwards
     let mut o = Order::new();
     o.unlink("sample:MailAttachment.mail", link);
