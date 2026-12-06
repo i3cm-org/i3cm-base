@@ -1,5 +1,6 @@
 // Pages of modules and of the frame, by level: what GET /v1/ui/pages lists, where the frame
 // places it, and the addresses of pages (#p=<module>/<name>, the frame's own as #p=_/<name>).
+import { ShapeError } from "./failure.js";
 
 /** The levels in their order; `operator` pages never come to the tenant frame. */
 export const LEVELS = ["work", "self", "useradmin", "moduleadmin", "tenantadmin", "operator"];
@@ -8,26 +9,47 @@ export const ADMIN_LEVELS = ["useradmin", "moduleadmin", "tenantadmin"];
 
 const NAME = /^[a-z][a-z0-9-]*$/;
 
+/** A short text naming an entry of an answer (for the warning about dropped entries). */
+const named = (p) => { let s; try { s = JSON.stringify(p); } catch { s = String(p); } s = s ?? String(p); return s.length > 200 ? `${s.slice(0, 199)}…` : s; };
+
 /**
- * The pages of an answer of GET /v1/ui/pages, as the frame uses them: entries that are not
- * well-formed, of an unknown level or of the level `operator` are dropped (the server decides what
- * is listed; the frame does not show what it cannot place). Each page gets its `key`.
+ * The pages of an answer of GET /v1/ui/pages, as the frame uses them. The answer must be a list;
+ * anything else is thrown (a ShapeError), never taken as an empty list. Entries that are not
+ * well-formed, of an unknown level or of the level `operator`, and repeats, are dropped (the server
+ * decides what is listed; the frame does not show what it cannot place); the result names them in
+ * its non-enumerable `dropped` (texts), for one warning per answer. Each page gets its `key`;
+ * `moduleTitle` falls back to the module name, `title` to the page name.
  */
 export function readPages(answer) {
-  if (!Array.isArray(answer)) return [];
-  const out = [], seen = new Set();
+  if (!Array.isArray(answer)) throw new ShapeError("the answer is not a list of pages");
+  const out = [], seen = new Set(), dropped = [];
   for (const p of answer) {
-    if (!p || typeof p !== "object" || !NAME.test(p.name ?? "") || !LEVELS.includes(p.level) || p.level === "operator") continue;
-    const frame = p.frame === true;
-    if (p.module != null && !(typeof p.module === "string" && NAME.test(p.module))) continue;
-    const module = p.module ?? null;
-    if (!frame && !module) continue;
-    const key = pageKey({ frame, module, name: p.name });
-    if (seen.has(key)) continue;
+    const ok = p && typeof p === "object" && NAME.test(p.name ?? "") && LEVELS.includes(p.level) && p.level !== "operator"
+      && (p.module == null || (typeof p.module === "string" && NAME.test(p.module))) && (p.frame === true || p.module != null);
+    const key = ok ? pageKey({ frame: p.frame === true, module: p.module ?? null, name: p.name }) : null;
+    if (!ok || seen.has(key)) { dropped.push(named(p)); continue; }
     seen.add(key);
-    out.push({ key, frame, module, name: p.name, level: p.level, title: typeof p.title === "string" && p.title ? p.title : p.name, titleKey: typeof p.titleKey === "string" ? p.titleKey : null });
+    const module = p.module ?? null;
+    out.push({
+      key, frame: p.frame === true, module, name: p.name, level: p.level,
+      title: typeof p.title === "string" && p.title ? p.title : p.name,
+      moduleTitle: module ? (typeof p.moduleTitle === "string" && p.moduleTitle ? p.moduleTitle : module) : null,
+      titleKey: typeof p.titleKey === "string" ? p.titleKey : null,
+      icon: typeof p.icon === "string" && p.icon ? p.icon : null,
+    });
   }
+  Object.defineProperty(out, "dropped", { value: dropped });
   return out;
+}
+
+/**
+ * The operator pages of GET /v1/operator/ui/pages (`module`, `name`, `title`; the frame's own with
+ * `frame: true`), for the list on the operator page. Not a list: thrown. Malformed entries are left out.
+ */
+export function readOperatorPages(answer) {
+  if (!Array.isArray(answer)) throw new ShapeError("the answer is not a list of pages");
+  return answer.filter((p) => p && typeof p === "object" && NAME.test(p.name ?? "") && (p.frame === true || (typeof p.module === "string" && NAME.test(p.module))))
+    .map((p) => ({ frame: p.frame === true, module: p.module ?? null, name: p.name, title: typeof p.title === "string" && p.title ? p.title : p.name }));
 }
 
 /** The address part of a page: `<module>/<name>`; the frame's own `_/<name>` (`_/<name>/<module>` for one about a module). */
@@ -52,26 +74,38 @@ export function parsePageKey(p) {
 }
 
 /**
- * Where the frame shows the pages: `work` in the header, `self` in the person menu (the frame's first), the
- * administration levels grouped: the frame's own pages without a module first, then one group per
- * module in the order of the answer, each in level order (the answer's order within a level).
+ * Pages of one place (header or person menu) with their `label`: the title, or, when two entries
+ * of the place have the same title, "<title> · <moduleTitle>" for each of them.
  */
-export function placePages(pages) {
+export function labelled(list) {
+  const count = new Map();
+  for (const p of list) count.set(p.title, (count.get(p.title) ?? 0) + 1);
+  return list.map((p) => ({ ...p, label: count.get(p.title) > 1 && p.moduleTitle ? `${p.title} · ${p.moduleTitle}` : p.title }));
+}
+
+/**
+ * Where the frame shows the pages: `work` in the header (the answer's order), `self` in the person
+ * menu (the frame's first), both with their `label`; the administration levels grouped: the frame's
+ * own pages without a module first ("This tenant"), then one group per module sorted by its
+ * `moduleTitle` in the language `lang` (ties by module name), each in level order (the answer's
+ * order within a level). A group: `{module, title, pages}` (`title` null for the frame's own).
+ */
+export function placePages(pages, lang = "en") {
   const byLevel = (a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level);
   const admin = pages.filter((p) => ADMIN_LEVELS.includes(p.level));
-  const groups = [];
   const own = admin.filter((p) => p.frame && !p.module);
-  if (own.length) groups.push({ module: null, pages: [...own].sort(byLevel) });
+  const byModule = new Map();
   for (const p of admin) {
     if (p.frame && !p.module) continue;
-    let g = groups.find((x) => x.module === p.module);
-    if (!g) groups.push((g = { module: p.module, pages: [] }));
-    g.pages.push(p);
+    if (!byModule.has(p.module)) byModule.set(p.module, { module: p.module, title: p.moduleTitle ?? p.module, pages: [] });
+    byModule.get(p.module).pages.push(p);
   }
+  const collator = new Intl.Collator(lang);
+  const groups = [...byModule.values()].sort((a, b) => collator.compare(a.title, b.title) || (a.module < b.module ? -1 : a.module > b.module ? 1 : 0));
+  if (own.length) groups.unshift({ module: null, title: null, pages: own });
   for (const g of groups) g.pages.sort(byLevel);
-  // own settings: the frame's (Devices) first, then the modules' in the answer's order
   const self = pages.filter((p) => p.level === "self");
-  return { work: pages.filter((p) => p.level === "work"), self: [...self.filter((p) => p.frame), ...self.filter((p) => !p.frame)], admin: groups };
+  return { work: labelled(pages.filter((p) => p.level === "work")), self: labelled([...self.filter((p) => p.frame), ...self.filter((p) => !p.frame)]), admin: groups };
 }
 
 /** The template of a page among the module templates ([{page, name}]): `data-name`, for `main` also one without. */

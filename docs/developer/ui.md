@@ -838,14 +838,15 @@ browser console. A template **without** `data-name` is the page `main`, the tool
 * **Without a declaration:** from 0.12, when a module declares no `pages` but has such a template,
   the server lists it as `main` at the level `work`, with the visibility of 0.11. A module of 0.11
   needs no change.
-* **Title:** the server resolves it. The frame shows the module's text for the `titleKey` of the
-  listed entry in the user's language, else the `title` of the entry; it does not read the
-  template for it. `data-title-key="<key>"` (a text of the module's `.ftl` files) and `data-title`
+* **Title:** the server resolves it, in the language the frame sends as `Accept-Language`. The
+  frame shows the `title` of the listed entry as it is (`titleKey` is only a hint) and does not
+  read the template for it. `data-title-key="<key>"` (a text of the module's `.ftl` files) and `data-title`
   (plain text) on the template are what the server reads for a page without a declaration.
 * **Content:** the page is built from components (see the recommendation above on code in
   snippets). The frame hands every element of the page that has an `api` property its authenticated
   `fetch`, so all data still comes from the public API. Custom elements of the module also get
-  `context` (`null` on pages), `lang`, `theme`, `t` and `catalog` (see "What a component gets").
+  `context` (`null` on pages, except for a page opened for a node, see Addresses), `lang`,
+  `theme`, `t` and `catalog` (see "What a component gets").
 * **`data-label`:** an element with `data-label="<key>"` inside a page template gets the module's
   text for that key (from its `.ftl` files, in the user's language), which replaces the element's
   whole content; without such a text the element keeps its own content. This differs from node
@@ -875,11 +876,11 @@ table above); within a level the frame's own pages come first, then the modules'
 
 * `module`, `name`, `level`: as declared.
 * `title`: the title as the server resolved it; `titleKey`: the key of that text in the module's
-  texts (see the title rules above).
+  texts (see the title rules above); `moduleTitle`: the module's title (the frame falls back to
+  the module name).
 * `"frame": true` marks a page whose code is in the frame, not in a module. The frame has `devices`
   (`self`, for everyone) and `modules` and `drones` (`tenantadmin`, for tenant administrators). The
-  server lists them so that one rule decides who sees a page; the frame shows their titles in its
-  own language.
+  server lists them so that one rule decides who sees a page, with their titles.
 * A frame entry may also carry `module`: a page of the frame about one module. The planned generic
   pages are listed this way, as `{"frame": true, "module": "<ns>", "name": "profiles"}` (user
   administration) and `"name": "module"` (tenant administration). The frame places such entries
@@ -887,21 +888,37 @@ table above); within a level the frame's own pages come first, then the modules'
 * **Not listed:** pages of inactive modules, pages whose `requires` do not hold, and pages of the
   level `operator`, which never come to the tenant frame. A page the caller may not see is simply
   absent; there is no refusal that would reveal it.
-* The server computes the answer for every request (profiles may change) and does not let it be
-  cached (`Cache-Control: no-store`).
+* The answer carries an `ETag`; a request with `If-None-Match` is answered 304 when the list is
+  unchanged (`Cache-Control: private, no-cache`).
 
-The frame reads the list **once, at its start** (`loadPages` in `ui/frame.js`). A module activated
-meanwhile, or a profile assigned meanwhile, shows its pages after the page is reloaded.
+The frame reads the list with a loader of its own (`ui/lib/pagelist.js`), not with `api()`: `fetch`
+with `cache: "no-store"` and the `If-None-Match` of the last 200, kept in memory for the session
+and forgotten on sign-out. A 304 changes nothing; a 200 renders navigation and menus anew. The
+list is re-checked (one request at a time; a trigger while one runs joins it):
 
-There is no fallback: if the request fails (also with 404, a server without the list), the frame
-does not start, as when `GET /v1/me` or `GET /v1/aspects` fails, and the sign-in screen shows the
-error.
-A 401 (the session has lapsed) ends the session in the browser and shows the sign-in screen.
+* before the frame says "This page is not available.", unless the list was loaded or confirmed
+  less than 10 seconds ago (so the start makes one request, also for an unlisted address);
+* when the tab becomes visible after more than 60 seconds hidden;
+* after the module console reports `activated`, or the event `install-active` arrives: then the
+  frame first reads `GET /v1/modules` and `GET /v1/aspects` again, adds new aspects to the tree and
+  loads templates, code and texts of modules not loaded yet. Code once loaded is not loaded again:
+  a module whose version changed says "<module> was updated. Reload the page to use the new
+  version." in the error bar.
 
-The frame takes the answer as it is (`readPages` in `ui/lib/pages.js`) and leaves out what it
-cannot place: an entry without a well-formed `name`, with a `module` that is not a module name,
-with an unknown level or the level `operator`, with neither `module` nor `"frame": true`, and the
-second entry for the same page.
+A failed re-check keeps the current list and says "The list of pages could not be checked: …" in
+the error bar; the next trigger asks again. A 401 ends the session and shows the sign-in screen.
+
+There is no fallback at the start: if `GET /v1/me`, `GET /v1/aspects`, `GET /v1/modules` or the
+list of pages fails (also with 404, a server without the list), the frame does not start and the
+sign-in screen names the request and the failure: the server's `error_id` and `description`,
+"HTTP <status>, no error body", "network failure", or "the answer is not a list of pages"
+(`describeFailure` in `ui/lib/failure.js`).
+
+The frame takes the answer as it is (`readPages` in `ui/lib/pages.js`): an answer that is not a
+list is an error, never an empty list. It leaves out what it cannot place: an entry without a
+well-formed `name`, with a `module` that is not a module name, with an unknown level or the level
+`operator`, with neither `module` nor `"frame": true`, and the second entry for the same page; one
+`console.warn` per answer names the entries left out.
 
 After reading the list, the frame loads the module files of the listed pages also for modules it
 did not load before (modules without browser code whose aspects the caller does not read), so a
@@ -912,28 +929,37 @@ page does not depend on an aspect.
 `placePages` in `ui/lib/pages.js` sorts the list into its three places; `renderPages` in
 `ui/frame.js` fills them.
 
-* **Header:** one button per `work` page (`#pages`), in the order of the answer.
+* **Header:** one button per `work` page (`#pages`), in the order of the answer. Buttons that do
+  not fit the width go, in the same order, into a menu "More" (`#more`) after them.
 * **Person menu:** the name of the person in the header ("Account" when the server gives none)
   opens a menu (`<details id="person">`): the `self` pages as links (`#self-pages`), the frame's
-  own first (Devices), then the modules' in the order of the answer, and last **Sign out**
-  (`#logout`). The menu closes when an entry is chosen, with Escape (the focus goes back to the
+  own first (Devices), then the modules' in the order of the answer, then Light/Dark
+  (`#theme-toggle`) and last **Sign out** (`#logout`).
+* **Equal titles:** when two entries of the header or of the person menu have the same title,
+  each shows "<title> · <moduleTitle>". The menu closes when an entry is chosen, with Escape (the focus goes back to the
   name), with a click outside of it and on sign-out. It is a plain disclosure with links and a
   button, without menu roles.
 * **Administration:** a node "Administration" at the end of the navigation tree, after the
   aspects. It exists only when the list has at least one page of the levels `useradmin`,
   `moduleadmin` or `tenantadmin`. Below it is one node per group: first "This tenant" with the
-  frame's pages for the whole tenant (if the list has any), then one per module in the order of the answer, named by the
-  module. The pages are the leaves below their group, in level order, within a level in the order
+  frame's pages for the whole tenant (if the list has any), then one per module, named by its
+  `moduleTitle` and sorted by it (ties by module name). The pages are the leaves below their group, in level order, within a level in the order
   of the answer. Selecting a leaf opens its page.
 * **Overview:** selecting the node Administration or one of its groups opens the page
   Administration (`showAdmin`, address `#p=_/admin`): the same groups as a list of links, each
-  entry with its level (Users, Settings, Tenant).
+  entry with its level (User administration, Module administration, Tenant administration).
 * **A page of the administration** has a line above it that leads back to the overview. The
   overview itself has no such line.
 * **Showing a page** (`openPage`): the frame looks up the template with `data-page="<module>"` and
   `data-name="<name>"` (for `main` also the one without `data-name`; `templateOf`) and puts a copy
   into the page area (`pageArea`), which hides tree and detail pane. The frame's own pages are
   functions of the frame (`FRAME_PAGES`).
+* **`data-module`:** the page container of a module's page, the detail pane of a module's aspect,
+  the tree branch of a module's aspect and a module's group under Administration carry
+  `data-module="<ns>"`; the frame's pages without a module carry none.
+* **A shown page that drops out of the list** stays (unsaved input is kept), with the bar "This
+  page is no longer available to you. Changes may be refused." above it. Navigating away removes
+  it; coming back shows "This page is not available.".
 
 ### Addresses
 
@@ -945,6 +971,7 @@ A page has an address in the fragment, so it can be linked and Back works:
 | `#p=_/<name>` | a page of the frame: `_/devices`, `_/modules`, `_/drones`, `_/admin` |
 | `#p=_/<name>/<module>` | a page of the frame about one module (the planned generic pages) |
 | `#p=<ns>` | the address of 0.11; it means `#p=<ns>/main` and stays valid |
+| `#p=<module>/<name>&a=<aspect>&n=<node>` | a module's page opened for a node |
 
 `pageKey` and `parsePageKey` in `ui/lib/pages.js` write and read these. The frame shows the full
 form in the address bar, so `#p=studio` becomes `#p=studio/main`.
@@ -956,8 +983,13 @@ form in the address bar, so `#p=studio` becomes `#p=studio/main`.
 * **`#p=_/admin`** is not in the list. It is accepted only when the list has a page of an
   administration level, so a caller without one gets "This page is not available."
 * **Not listed:** an address of a page that is not in the list (unknown, not for this caller, not
-  any more, or not an address at all) shows "This page is not available." The frame does not tell
-  these cases apart, as the server does not.
+  any more, or not an address at all) shows "This page is not available.", after a re-check of the
+  list unless it is fresh (a malformed address without one). The frame does not tell these cases
+  apart, as the server does not.
+* **Node context:** with `&a=<aspect>&n=<node>` the frame reads the node
+  (`GET /v1/aspects/{aspect}/node?node=`) and gives the page's components the `context`
+  `{id, aspect, type, node, attrs}`. A node the caller cannot read gives `context` null and the
+  notice "This object is not available to you." above the page, which is still shown.
 * **Listed, but no template:** a page the server lists whose template the frame did not find shows
   "This page of the module is missing: `<module>/<name>`" instead of a blank page.
 * **Listed frame page the frame does not have:** "This page is not available in this version of the
