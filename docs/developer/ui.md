@@ -633,7 +633,8 @@ Known limits:
   edited loses its stored seconds.
 * Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
 * The filter of the picker looks only at the entries already loaded; there is no search on the
-  server. A far entry is reached with "Load more".
+  server. A far entry is reached with "Load more". Planned: once the kernel has its full-text search
+  (0.12), the picker and a search on the main view use it.
 * At most 2000 links of a reference are read, counted as the server counts them, targets the
   caller may not read included: the form stops when `I3cm-Next` names an offset of 2000 or
   more. Further targets are not shown and not touched, and only then the field says "Only the
@@ -993,6 +994,16 @@ content is shown there is not decided yet.
   tenant administrators installing from the Modules page; for "Invite an agent", the validity
   period of an invitation, a list of the person's agents and invitations with "Extend" and
   "Revoke", and a page around the dialog.
+
+## Planned: search (0.12)
+
+Planned, nothing of it is available yet. The kernel gets a full-text search over the texts and
+explicit attributes of all objects, checked per hit against the caller's rights. The frame is
+planned to offer it on the main view: one search field, hits shown with their type, label and
+description and expandable to their most important views as links. The reference picker of the
+object form is planned to search through the same route instead of filtering only the entries
+already loaded. The route, the answer format and how hits are described per type follow the
+kernel's specification.
 
 ## Running it
 
