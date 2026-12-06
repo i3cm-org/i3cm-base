@@ -113,7 +113,10 @@ impl Store {
             a.own_rooms = ctx.subject.assigned_rooms.clone();
         }
         if art.on_object() && !a.sets.all {
-            a.wholes = self.whole_access(ctx, art, t);
+            // a branch through wholes whose rooms the direct right covers adds nothing: such a
+            // placement lies below a room of the direct right already
+            let direct = &a.sets.grant;
+            a.wholes = self.whole_access(ctx, art, t).into_iter().filter(|w| !(direct.contains(&a.root) || (!w.all && w.grant.iter().all(|r| direct.contains(r))))).collect();
         }
         Ok(a)
     }
