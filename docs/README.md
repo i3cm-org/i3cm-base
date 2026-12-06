@@ -59,7 +59,8 @@ curl -s -H "$H" $SERVER/v1/filters             # named filters you can use (for 
 ```
 
 A file goes through an upload, then one order creates the document and attaches the file with the
-ticket the upload answered:
+ticket the upload answered (one request takes up to 64 MiB; larger files go through a session, see
+*Uploads*):
 
 ```sh
 UT=$(curl -s -H "$H" -X POST $SERVER/v1/upload-tokens)

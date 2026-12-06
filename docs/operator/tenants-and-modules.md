@@ -291,7 +291,7 @@ characters) and a modules directory are set:
 | `POST /v1/operator/modules/sync` | repeat the module sync of one tenant or all (above) |
 | `GET /v1/operator/modules/sync/{job}` | state and result of such a sync |
 | `POST /v1/operator/purge/object` | remove one object for good ([README.md](README.md#removing-data-for-good)) |
-| `POST /v1/operator/gc-blobs` | remove blobs nothing refers to ([README.md](README.md#removing-data-for-good)) |
+| `POST /v1/operator/gc-blobs` | remove blobs nothing refers to, and stray files ([README.md](README.md#removing-data-for-good)) |
 
 All are authenticated with `Authorization: Bearer <operator token>`, separate from tenant tokens. Without
 the variable the surface does not exist.

@@ -244,7 +244,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("type.not_attached", "attach the type first"),
     ("type.structural_subtype", "attach an own type with @requires to the base type instead of deriving from it"),
     ("type.unknown", "use a type of an active module; GET /v1/types lists them"),
-    ("upload.bad_checksum", "send the sha256 as 64 hexadecimal characters"),
+    ("upload.bad_checksum", "send the sha256 as 64 lowercase hexadecimal characters"),
     ("upload.bad_filename", "use a file name without path separators"),
     ("upload.bad_media_type", "send a media type like type/subtype"),
     ("upload.bad_part", "send parts numbered from 1 within the upload's size"),

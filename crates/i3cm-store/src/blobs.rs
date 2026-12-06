@@ -331,7 +331,7 @@ impl Store {
     }
 
     /// The tenant of an upload token still exists and its account may still act: a token is
-    /// checked without the database, so the writing transaction asks (`token.invalid`). The
+    /// checked without the database, so the writing transaction asks (`upload.bad_token`). The
     /// tenant row is held until commit, so a purge waits.
     async fn token_alive<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<()> {
         let alive = c.query_opt("SELECT 1 FROM tenant WHERE id=$1 FOR KEY SHARE", &[&tenant]).await.map_err(db)?.is_some();

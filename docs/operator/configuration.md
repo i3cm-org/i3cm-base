@@ -10,11 +10,11 @@ Changeable by the operator:
 |---|---|---|
 | a pickup ticket not yet attached expires | 24 hours | `I3CM_TICKET_TTL` (seconds) |
 | an upload token is accepted after it was issued | 1 hour | `I3CM_UPLOAD_TOKEN_MAX_AGE` (seconds) |
-| uploads one token runs at the same time (counted per process) | 8 | `I3CM_UPLOADS_PER_TOKEN` |
+| uploads one token runs at the same time: running requests, completing a session included (counted per process), plus its open sessions for a single file or a new session | 8 | `I3CM_UPLOADS_PER_TOKEN` |
 | bytes uploaded but not attached, per account / per tenant | 8 GiB / 64 GiB | `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT` (bytes) |
 | content no row names any more stays before the collector removes it | 1 hour | `I3CM_BLOB_GC_GRACE` (seconds) |
-| time the collector spends per run (further tenants wait for the next run) | 60 seconds | `I3CM_BLOB_GC_BUDGET` (seconds) |
-| daily run of the collector in a serving instance (local time of the server) | 03:30 | `I3CM_BLOB_GC_AT` (`HH:MM`; empty turns it off) |
+| time the collector spends per tenant in a run (the rest of that tenant waits for the next run; the run goes on with the next tenant) | 60 seconds | `I3CM_BLOB_GC_BUDGET` (seconds) |
+| daily run of the collector in a serving instance, stray files included (local time of the server) | 03:30 | `I3CM_BLOB_GC_AT` (`HH:MM`; empty turns it off) |
 | tenant and user generators per tenant (`DEFAULT_TENANT_LIMIT`) | 500 | `I3CM_GENERATORS_PER_TENANT` |
 | a container trusts a tenant it saw open (`OPEN_TTL`) | 5 seconds | — (a row changed by another container is seen within this time) |
 | module syncs at a time per container | (`--pool` − 3) / 3, at least 1; a larger setting is lowered to it | `I3CM_MODULE_SYNC_SLOTS` |
@@ -35,10 +35,10 @@ the default. The image sets the variables marked "image".
 
 | Option | Variable | Default | Meaning |
 |---|---|---|---|
-| `--db` | `I3CM_DATABASE_URL` | — (required) | PostgreSQL URL |
+| `--db` | `I3CM_DATABASE_URL` | — (required) | PostgreSQL URL (version 14 or later) |
 | `--catalog` | `I3CM_CATALOG` | `catalog.json` at the root of the source tree the server was built from; image: `/etc/i3cm/catalog.json` | catalog of the kernel, built by `typecat` |
 | `--data-dir` | `I3CM_DATA_DIR` | — (required to serve); image: `/var/lib/i3cm/data` (a volume) | file store: contents per tenant addressed by SHA-256 (`blobs/<tenant>/`) and the staging area of upload sessions (`staging/`); must be writable, else the server does not start |
-| — | `I3CM_TICKET_TTL` | `86400` | seconds a pickup ticket stays valid unattached; with the other upload and collector variables above, a non-number stops the start |
+| — | `I3CM_TICKET_TTL` | `86400` | seconds a pickup ticket stays valid unattached; with the other upload and collector variables above it must be a positive whole number: anything else (a non-number, zero, a negative number) stops the start (`config.bad_value`) |
 | — | `I3CM_GENERATORS_PER_TENANT` | `500` | tenant and user generators a tenant may have (module generators not counted); a non-number keeps the default |
 | `--modules-dir` | `I3CM_MODULES_DIR` | none (module code, hooks and schedules off); image: `/var/lib/i3cm/modules` (a volume) | installed modules: `<module>.json`, `<module>.wasm`, `ui/`, `src/`; must be writable, else the server does not start |
 | — | `I3CM_BUNDLED_MODULES` | image: `/opt/i3cm/bundled-modules` | modules shipped with the image; copied into the modules directory at start (see [README.md](README.md#upgrades)) |

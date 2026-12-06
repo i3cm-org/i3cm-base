@@ -33,6 +33,9 @@ yourself, mount volumes there that uid 10001 can write; the server refuses to st
 right owner with `docker run --rm -v <volume>:/d debian chown -R 10001:10001 /d`. The image has a health check (`i3cm-server health`, which asks the
 local `GET /health`); compose restarts the server unless it was stopped.
 
+The database is PostgreSQL 14 or later (the compose file ships 17). On an older server the start
+fails while the schema is set up: its triggers are written with `CREATE OR REPLACE TRIGGER`.
+
 `init-tenant` prints a start token for the login `admin` that is valid for one day. A token issued
 with it over the API (`POST /v1/tokens`) never outlives it; a lasting token comes from the command
 line: `i3cm-server create-token <tenant> <login>` (see [tokens-backup-fuse.md](tokens-backup-fuse.md)). The server listens on port 8480.
@@ -348,6 +351,10 @@ safe to repeat and to run while the server serves). Run it only when every conta
 database runs this version or later: an older container reads contents only from the database. Several
 containers of one instance share one data volume.
 
+Upgrading to 0.12: the first start counts once, per tenant, the contents, office buffers, templates
+and tickets that exist already, so the collector knows what each tenant still uses. Writes to these
+tables wait meanwhile; nothing is to be run by hand. The database must be PostgreSQL 14 or later.
+
 ## Removing data for good
 
 These commands bypass versioning; they record who removed what and when in `purge_log`, never content.
@@ -364,14 +371,23 @@ These commands bypass versioning; they record who removed what and when in `purg
   objects (`purge.room_in_use`), and the carrier accounts of modules (`purge.carrier_in_use`). With the operator surface:
   `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`.
 * `i3cm-server gc-blobs [--tenant <name>] [--files]` (or `POST /v1/operator/gc-blobs`) first
-  removes expired pickup tickets, then per tenant the blobs no row names any more (no content
+  removes expired pickup tickets, upload sessions and autosave buffers past their time (the
+  server does the same every minute), then per tenant the blobs no row names any more (no content
   version, office buffer, template or valid ticket) for longer than `I3CM_BLOB_GC_GRACE`. Every
   blob carries a counter the database keeps; before removing one the collector counts the rows
   again, and when they disagree it corrects the counter, removes nothing and logs
-  `blob.refs_mismatch`. It stops after `I3CM_BLOB_GC_BUDGET` (`unfinishedTenants` in the answer)
-  and runs once per instance at a time (a second run answers `{"skipped": true}`). `--files` also
-  removes files in a tenant's blob directory that have no row and are older than the grace period.
-  A serving instance runs it daily at `I3CM_BLOB_GC_AT`.
+  `blob.refs_mismatch`. It leaves a tenant after `I3CM_BLOB_GC_BUDGET` and goes on with the next
+  (`unfinishedTenants` in the answer counts the tenants cut off; a run over many tenants can take
+  that many times the budget)
+  and runs once per instance at a time (a second run answers `{"skipped": true}`; a run that is
+  cut off, by a shutdown or a dropped request, frees the instance at once). Stray files are files
+  in a tenant's blob directory that have no row and are older than the grace period, left for
+  example by an order that was rolled back (`strayFiles` in the answer). The operator endpoint and
+  the daily run remove them, always for all tenants; the command line does so with `--files` and
+  can be limited to one tenant with `--tenant`. A serving instance runs the
+  collector daily at `I3CM_BLOB_GC_AT`; a run that failed is tried again a minute later.
+  Without a file store (contents still in the database table `blob`), bytes are removed only when
+  no tenant names them any more.
 * `i3cm-server upload-key` prints the public key upload tokens are checked with (hex, Ed25519).
   Its private part lives in the database (as the other secrets of the instance); every container
   of the instance signs and checks with the same key.

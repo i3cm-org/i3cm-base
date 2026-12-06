@@ -24,14 +24,14 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | Limit | Value | Reason | Error |
 |---|---|---|---|
 | request body (JSON and direct content) | 64 MiB | memory of the server | 413 |
-| part of an upload session (`MAX_UPLOAD_PART`) | 64 MiB; any size below, recommended 8 MiB | fits under usual proxy limits | `upload.part_too_large` |
+| part of an upload session, and a file sent in one request with `?single=1` (`MAX_UPLOAD_PART`) | 64 MiB; any size below, recommended 8 MiB for parts; a larger file goes through a session | fits under usual proxy limits | `upload.part_too_large` |
 | file (`MAX_UPLOAD_SIZE`) | 16 GiB | protects the storage from accidents | `upload.too_large` |
 | parts of one session (`MAX_SESSION_PARTS`) | 100 000 | | `upload.bad_part` |
 | age of an upload token (operator: `I3CM_UPLOAD_TOKEN_MAX_AGE`) | 1 hour; a token is checked by its signature only, without the database | a leaked token is useless soon | `upload.token_expired` |
-| uploads in flight per token (operator: `I3CM_UPLOADS_PER_TOKEN`) | 8 | one token cannot fill the server | `upload.too_many` |
-| ticket not yet attached (operator: `I3CM_TICKET_TTL`) | expires after 24 hours; an open session as well | interrupted transfers can be resumed within a day | `ticket.invalid`, `upload.session_not_found` |
-| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; open sessions count | protects the storage | `upload.staging_full` |
-| tickets not yet attached per account | 1 000 | protects from forgotten tickets | `ticket.too_many` |
+| uploads in flight per token (operator: `I3CM_UPLOADS_PER_TOKEN`) | 8: running requests (single files, parts, `complete`) plus, for a single file and for opening a session, the token's open sessions | one token cannot fill the server | 409 `upload.too_many` |
+| ticket not yet attached (operator: `I3CM_TICKET_TTL`) | expires after 24 hours; an open session as well | interrupted transfers can be resumed within a day | 409 `ticket.invalid`, 404 `upload.session_not_found` |
+| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; open sessions count | protects the storage | 409 `upload.staging_full` |
+| tickets not yet attached per account | 1 000 | protects from forgotten tickets | 409 `ticket.too_many` |
 | content as base64 in an order of a client (`MAX_INLINE_CONTENT`) | 1 MiB (transition; module code is not limited yet) | files go through uploads | `content.inline_too_large` |
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
 | longest `Retry-After` the drones' client (`i3cm-core-client`) waits before repeating (`MAX_RETRY_AFTER`) | 60 s | a drone keeps working through a short outage | — (a longer `Retry-After` is cut to this; after 3 attempts the call ends as an infrastructure error) |
@@ -109,7 +109,8 @@ objects never wait; an order on the same objects waits up to `LOCK_WAIT_SECS`. R
 If a later order committed an object first, an order that has written nothing yet takes a newer
 number and goes on; one that already wrote something is refused with `order.retry` and nothing is
 written; the server repeats such an order once by itself, clients may repeat it with the
-same `Idempotency-Key`. Versions therefore form a clean chain per object, and each committed
+same `Idempotency-Key`. Linking can end the same way, also for the object at a lookup end (see
+[References](#references-rights-and-deletion)). Versions therefore form a clean chain per object, and each committed
 writing transaction gets the next number of its tenant's sequence, taken right before the commit
 (gap-free, in commit order; read-only orders and refused orders take none). A dry run reports
 the number it would have taken; it is not committed and never becomes a version. Keep orders
@@ -420,7 +421,7 @@ assignment. If the order fails, the ticket stays valid.
 ```sh
 T=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" $SERVER/v1/upload-tokens)
 URL=$(echo "$T" | jq -r .url); UT=$(echo "$T" | jq -r .token)
-# small files: one request
+# files up to 64 MiB: one request (optionally &sha256=<64 lowercase hex> to have the bytes checked)
 curl -X POST -H "Authorization: Upload $UT" -H "X-Filename: r-1.pdf" --data-binary @r-1.pdf "$URL?single=1&mediaType=application/pdf"
 # large files: open a session, send parts (any order, a repeat of the same part changes nothing), complete
 curl -X POST -H "Authorization: Upload $UT" $URL/sessions
@@ -432,20 +433,44 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   is `upload.wrong_tenant`, a forged or broken one `upload.bad_token`, a too old one
   `upload.token_expired` (all 401). The token is a bearer credential for uploads only; it reads
   nothing and attaches nothing.
+* Each request that stores something (a single file, opening a session, a part, `complete`) then
+  asks the database whether the tenant still exists and the account is active. A token of a purged
+  tenant, or of a deleted or deactivated account, is `upload.bad_token` (401), also within its hour.
 * A ticket is a bearer credential as well: whoever holds it may attach the content once, the
-  rights on the object decide (`ticket.invalid` for an unknown, used or expired ticket, also one
+  rights on the object decide (409 `ticket.invalid` for an unknown, used or expired ticket, also one
   of another tenant). Only a hash of the ticket is stored. A checksum alone attaches nothing.
+* A file in one request (`?single=1`) is at most 64 MiB (`upload.part_too_large` above that);
+  larger files go through a session.
 * `mediaType` (query, or `complete` body) and the file name (header `X-Filename`, percent-encoded
-  UTF-8 allowed; never in the address) are optional. A `content` operation that names no
+  UTF-8 allowed, or `filename` in the `complete` body, which wins over the header; never in the
+  address) are optional. A `content` operation that names no
   `mediaType` or `filename` takes them from the ticket (`content.media_type_missing` if neither has
-  one). A `sha256` that is not 64 hexadecimal characters is `upload.bad_checksum`; one that does not
-  match the bytes is `upload.checksum_mismatch`.
+  one). A `sha256` (query `sha256` with `?single=1`, or `complete` body) is checked against the
+  bytes. One that is not 64 lowercase hexadecimal characters is `upload.bad_checksum` (an uppercase
+  digest too); one that does not match the bytes is `upload.checksum_mismatch`.
 * Parts are numbered from 1 without gaps and may have any size up to the part limit. `complete`
   with `parts` names missing parts (`upload.incomplete`, `missing`); a checksum mismatch keeps the
-  session open (send a missing or wrong part and complete again). Other bytes under a part number
+  session open (send a missing or wrong part and complete again). Always send `parts`, or `sha256`:
+  without `parts` the highest part received counts as the last one, so a missing last part is not
+  noticed and a shorter file gets a ticket. A part received above `parts` is put in as well. Other bytes under a part number
   already sent are `upload.part_conflict`. `GET $URL/sessions/<id>` lists the parts received, so an
   interrupted transfer resumes with the missing ones. Sessions belong to the account that opened
   them (`upload.session_not_found` otherwise).
+* The limit of uploads per token counts running requests. A single file and opening a session
+  also count the token's open sessions: a token with 8 open sessions gets 409 `upload.too_many`
+  for both, but still sends parts and completes. `complete` takes one slot while it puts the parts
+  together. A session is completed by one request at a time: a second
+  `complete` meanwhile is 409 `upload.completing`. Wait for the running one; its answer carries the
+  ticket.
+* Repeat later: `upload.too_many`, `upload.staging_full`, `ticket.too_many` and `upload.completing`
+  (all 409) pass when uploads end, tickets are attached or expire. Not by repeating:
+  `ticket.invalid` (409; upload again or ask for a new ticket) and the token errors (401; ask for
+  a new token).
+* The drones' client (`i3cm-core-client`) repeats `upload.too_many`, `upload.staging_full` and
+  `ticket.too_many` as infrastructure errors. It resumes a session with the missing parts. It skips a part
+  only when its size fits this attempt, and when `complete` of a resumed session answers
+  `upload.checksum_mismatch` (the file changed between attempts) it opens a new session and sends
+  the whole file.
 * The answer for content the tenant has already looks like any other: an upload tells nothing about
   what else is stored.
 * `POST /v1/objects/{id}/content/ticket` gives a fresh ticket for the content of an object the
@@ -456,11 +481,12 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   is sent (as HTTP allows), an unsatisfiable one gives 416.
 * Bytes are kept per tenant; the same content in two tenants is stored twice. Content no row names
   any more (no object, buffer, template or valid ticket) is removed by the collector after a grace
-  period (see the operator documentation, `gc-blobs`).
+  period (see the operator documentation, `gc-blobs`). An autosave buffer past its time is removed
+  as well, and its content with it.
 
 ## Idempotent requests
 
-`POST /v1/orders` and `POST /v1/modules/{name}/ops/{op}` take a header `Idempotency-Key` (1 to 255 visible characters, e.g. a
+`POST /v1/orders` and `POST /v1/modules/{name}/ops/{op}` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, e.g. a
 UUID). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
 writes nothing. For orders and module operations the answer is stored in the same transaction as
@@ -755,6 +781,14 @@ ends are data.
   and a write lock someone else holds on it does not stop linking to it; its cardinalities are
   still checked on the end state of the order. Deleting an object ends its links at both kinds of
   ends; the objects at datum ends of those links get a version.
+* **Concurrent links at a lookup end:** when the end has a minimum above 0 or a maximum, orders
+  that link to or unlink from the same object run one after the other, as do orders that delete an
+  object linked to it. Two links at once cannot both take the last free place: the second is
+  `integrity.violated` (`cardinality.violated`). An order waits for the other up to
+  `LOCK_WAIT_SECS`. A lookup end without bounds (`0..n`) makes no link wait for another.
+* **`order.retry` when linking:** if a later order changed the object at a lookup end first, an
+  order that has written nothing yet takes a newer number and goes on; one that already wrote
+  something is `order.retry` (see [Orders](#orders)). Repeat it with the same `Idempotency-Key`.
 * **Unlinking without link ids:** `{"op": "unlink", "id": "<object>", "end": "duplicateOf"}` ends
   every link at that end of the object (seen from it), `"target": "<object>"` only the one to that
   object (`reference.not_found` if there is none). The form with `reference` and the link `id` stays.
@@ -897,7 +931,8 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   There is one buffer per object: an autosave of a co-editing session replaces it.
   `GET /v1/objects/{id}/wopi-buffer` (right to write) returns the buffer's bytes while the
   lock runs and for 7 days after the buffer's last write, with `X-I3cm-Buffer-Updated` (UTC) and
-  `X-I3cm-Buffer-Locked` (`true` while the lock runs); 404 `wopi.no_buffer` without one. When a
+  `X-I3cm-Buffer-Locked` (`true` while the lock runs); 404 `wopi.no_buffer` without one. After
+  the 7 days the server removes the buffer; the collector then removes its bytes. When a
   buffer was not taken at the end of its lock, or the closing save was refused,
   `POST …/wopi-buffer/adopt` makes the buffer the new version (an order like any save) and
   `DELETE` discards it; both answer 409 `lock.held` while the lock runs.
