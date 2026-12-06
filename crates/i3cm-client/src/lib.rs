@@ -197,6 +197,9 @@ pub struct Part {
 pub struct ObjectView {
     pub id: Uuid,
     pub room: Uuid,
+    /// Every room the object lies in that the reader may read (0.12).
+    #[serde(default)]
+    pub rooms: Vec<Uuid>,
     pub deleted: bool,
     pub created_by: Option<Uuid>,
     pub created_at: String,
@@ -605,6 +608,11 @@ impl Client {
     }
     pub async fn assign(&self, profile: &str, carrier: Uuid) -> Result<Uuid> {
         let v: Value = self.post("/assignments", &json!({"profile": profile, "carrier": carrier})).await?;
+        Ok(serde_json::from_value(v["id"].clone()).unwrap_or_default())
+    }
+    /// Assign a profile in a room: its rights act from that room down.
+    pub async fn assign_in(&self, profile: &str, carrier: Uuid, room: Uuid) -> Result<Uuid> {
+        let v: Value = self.post("/assignments", &json!({"profile": profile, "carrier": carrier, "room": room})).await?;
         Ok(serde_json::from_value(v["id"].clone()).unwrap_or_default())
     }
     /// Current profile assignments (`carrier` filters).

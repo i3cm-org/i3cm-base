@@ -470,7 +470,7 @@ fn origin_error(g: &Generator) -> BaseError {
 }
 
 fn admin(ctx: &Ctx) -> bool {
-    ctx.subject.may(Art::Grant, ANY, &[ctx.rooms.root])
+    ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]])
 }
 
 fn may_change(ctx: &Ctx, g: &Generator) -> bool {
@@ -486,7 +486,7 @@ fn may_resume(ctx: &Ctx, g: &Generator) -> bool {
 }
 
 /// Check and normalize a target: an operation of an active module, or cloning (with a room).
-fn check_target(store: &Store, ctx: &Ctx, target: &Value) -> Result<Value> {
+async fn check_target(store: &Store, ctx: &Ctx, target: &Value) -> Result<Value> {
     let o = target.as_object().ok_or_else(|| BaseError::invalid("generator.bad_target", "the target is an object").hint("{\"op\": \"ns:op\", \"params\": {}} or {\"clone\": true, \"room\": \"<room id>\"}"))?;
     if let Some(op) = o.get("op").and_then(Value::as_str) {
         let (m, name) = op.split_once(':').ok_or_else(|| BaseError::invalid("generator.bad_target", "an operation is named ns:op").with("op", op))?;
@@ -508,7 +508,7 @@ fn check_target(store: &Store, ctx: &Ctx, target: &Value) -> Result<Value> {
             None | Some(Value::Null) => None,
             Some(Value::String(r)) => {
                 let id = Uuid::parse_str(r).map_err(|_| BaseError::invalid("generator.bad_target", "room is a room id").with("room", r.clone()))?;
-                ctx.rooms.path(id)?;
+                crate::read::anc_path(&**store.client().await?, ctx.tenant, id).await?;
                 Some(id.to_string())
             }
             Some(_) => return Err(BaseError::invalid("generator.bad_target", "room is a room id")),
@@ -586,7 +586,7 @@ impl Store {
         };
         check_rrule(&b.rrule, origin)?;
         check_rules(&b.rules)?;
-        let target = check_target(self, ctx, &b.target)?;
+        let target = check_target(self, ctx, &b.target).await?;
         let mut gen_module: Option<String> = None;
         let (identity, owner) = match origin {
             Origin::User => {
@@ -731,7 +731,7 @@ impl Store {
         }
         let target = match &p.target {
             Some(t) => {
-                let t = check_target(self, ctx, t)?;
+                let t = check_target(self, ctx, t).await?;
                 if let (Origin::Tenant, Some(m)) = (g.origin, &g.module) {
                     same_module(&t, m)?;
                 }
@@ -937,7 +937,7 @@ impl Store {
                 }
                 let rrule = req.get("rrule").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("generator.bad_request", "create needs rrule"))?;
                 check_rrule(rrule, Origin::Module)?;
-                let target = check_target(self, ctx, req.get("target").unwrap_or(&Value::Null))?;
+                let target = check_target(self, ctx, req.get("target").unwrap_or(&Value::Null)).await?;
                 let op = target.get("op").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("generator.bad_target", "module code schedules operations"))?;
                 check_op(op)?;
                 let rules = req.get("rules").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -974,7 +974,7 @@ impl Store {
                 }
                 let target = match req.get("target") {
                     Some(t) => {
-                        let t = check_target(self, ctx, t)?;
+                        let t = check_target(self, ctx, t).await?;
                         check_op(t.get("op").and_then(Value::as_str).unwrap_or(""))?;
                         Some(t)
                     }

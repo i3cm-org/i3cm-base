@@ -6,7 +6,7 @@ type compiler `typecat` reads it next to the kernel's own types and produces one
 ## Limits
 
 For module code: an order of module code (operation, hook, schedule) has 10 s (`ORDER_TIMEOUT`,
-`module.timeout`), chains of hooks and calls end at depth 16 (`module.depth`), rights paths have at
+`module.timeout`), chains of hooks and calls end at depth 16 (`module.depth`), paths in filters have at
 most 3 steps (`MAX_RIGHTS_STEPS`). Content module code reads or hands over (`content`, `text`,
 `upload`, `put-upload`) is at most 16 MiB (`MAX_MODULE_CONTENT`, `module.content_too_large`), at
 most 200 new uploads per order (`MAX_ORDER_PUT_UPLOADS`). Contents written as base64 are not
@@ -161,8 +161,8 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore", "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor` (a page can be shorter and still carry `next`); child rooms only under `rooms`, with the first page, at most 500 (`roomsMore` when there are more) (0.6.6) |
 | `put-upload(data)` | stores bytes as a completed upload of the handle's identity and returns its handle; an `order` assigns it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "upload": "<handle>"}`; not on a read-only handle |
 
-In `order`, the `room` of `create` and `move` may also be the name of one of the module's own
-rooms (`"room": "example"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
+In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`) may
+also be the name of one of the module's own rooms (`"room": "example"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
 (0.6.5): if one of the objects changed since it was read (`_version` from `get`), the whole order is
 aborted with `version.changed`, as in `POST /v1/orders`. Without `expectVersions` the last writer
 wins; to protect work across several orders, lock the objects first (`POST /v1/locks`) and call the
@@ -200,10 +200,7 @@ object whether it may be created in that object's room (e.g. the next task besid
 one). Both need create on the type and on each further type whose rows get a required attribute
 (a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
-an object it cannot read at all gives `false`. A create right under a condition that starts with
-`_room` counts: it is followed from the room the object would lie in (asked on a room: that room). A
-create right under any other condition answers `false`, because it depends on the object the order
-would write; so does a block with a condition there. With `+`, a type needing a host also finds it
+an object it cannot read at all gives `false`. With `+`, a type needing a host also finds it
 among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
 document); `remove@` and `delete@` hold only for a type of the object itself.
@@ -233,22 +230,23 @@ export const filters: Record<string, FilterDef> = {
 };
 ```
 
-* A named filter is a condition in the filter language ([api](api.md#filters-and-rights-conditions))
-  on a type and its subtypes; profiles (`when: "@open and owner = %me"`) and aspects
-  (`where: "@open"`) refer to it, so a view and a right use the same rule. Named filters are part of
-  the catalog, not objects of a tenant.
+* A named filter is a condition in the filter language ([api](api.md#filters))
+  on a type and its subtypes; aspects (`where: "@open"`), queries and hooks refer to it, so they
+  use the same rule. Named filters are part of the catalog, not objects of a tenant.
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
   `impersonate` is allowed only for operations listing the carrier. What the carrier writes inside
   the order of someone else (module code after `impersonate`, a hook acting as the carrier) needs
-  the carrier's rights only: a conditional right (`create` or `place` with a condition) is checked
-  for the carrier on the order's end state, not for the identity of the whole order. So a
-  carrier's profiles may carry conditions.
-* Moving rooms (relinking `base:Room.parent`) and linking rooms over references that rights paths
-  run over need `remove` and `place` on rooms (see [api.md](api.md#references-rights-and-deletion)).
+  the carrier's rights only, not those of the identity of the whole order.
+* Profiles carry no conditions and no minus rights: a right with `when` (also a path that starts
+  with `_room`) or with the sign `-` refuses the module at load (`module.conditions_unsupported`).
+  Rights act at rooms. To give people access to a set of objects, put the objects into a room
+  (`place`, `move`) and let the tenant administrator assign the profile there.
+* Moving a room (`move` on the room, or linking `base:Room.parent`) needs `remove` on rooms in the
+  old parent and `place` on rooms in the new one (see [api.md](api.md#rooms-and-placements)).
   Give these rights to the carrier and let users move rooms through operations that check who asks;
-  user profiles keep `create`, `read` and `write`. Until a module names them, its carrier holds
-  `place` and `remove` on rooms wherever one of its profiles gives it unconditional write on rooms.
+  user profiles keep `create`, `read` and `write`. The carrier's profile must name `place` and
+  `remove` on `base:Room` itself: write on rooms does not bring them.
 * An operation marked `dataSource: true` only reads, whoever calls it (REST, `call` from other
   code, a schedule): every write it tries, and every write of an operation it calls, is refused with
   `module.read_only` (`params.reason`: `"data source"`; a `before` hook gets `"hook"`).
@@ -279,8 +277,8 @@ export const filters: Record<string, FilterDef> = {
   them apart looks at `op.op` (`"create"` or `"attach"`; with `attach`, `id` is set already in
   `before`). Detaching a type (`detach`) runs the `delete` hooks of that type only (`op` is
   `{"op": "detach", "id", "type"}`); the object stays, so hooks of its other types do not run.
-  Moving an object (`move`) runs no hook: it sets no values, and the rights `remove` and `place`
-  decide it. Limit: the hooks run for the type named in the operation only. Types attached or
+  Placing, removing and moving an object (`place`, `remove`, `move`) run no hook: they set no
+  values, and the rights `place` and `remove` decide them. Limit: the hooks run for the type named in the operation only. Types attached or
   detached along with it (imprinted or implied by rules) and the parts deleted with a whole run no
   hooks of their own; a check that must hold for them belongs on the named type or on the whole. Links have their own events (below). Content and text hooks run on every way of writing: orders,
   `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
@@ -319,8 +317,7 @@ export const filters: Record<string, FilterDef> = {
   installed version, the module's operations and schedules in that tenant answer
   `module.upgrade_pending` (409), and so do orders of others that would run its hooks and calls
   of other modules to it; the tenant itself stays open. A module with lifecycle hooks needs
-  `module.version` as `MAJOR.MINOR.PATCH` (typecat: `typecat.lifecycle_version`). The hooks write with the carrier's rights: conditional rights
-  are checked on the end state against the carrier, and each run is in the audit trail (action
+  `module.version` as `MAJOR.MINOR.PATCH` (typecat: `typecat.lifecycle_version`). The hooks write with the carrier's rights, and each run is in the audit trail (action
   `lifecycle`, the carrier as identity). `upgrade` runs only for a higher version (semantic
   versioning; a version that is not one counts as higher when it differs): a recorded version
   above the installed one, as from an older container during a rolling deploy, runs nothing and
@@ -481,7 +478,7 @@ references are created, nothing is dropped. What a new version no longer declare
 database but is gone for the API: values of a dropped attribute are not read, listed or written
 (`attribute.unknown`), and the next version of an object no longer carries them (they stay in
 the closed versions only); links of a dropped reference are not shown, not followed by
-conditions and not ended when one of their objects is deleted. An attribute declared again under
+filters and not ended when one of their objects is deleted. An attribute declared again under
 the same name keeps its old column: with another value type the install is refused
 (`attribute.type_changed`), give it a new name. Moving values from a dropped attribute or
 reference to a new one is the module's work, in an operation run after the update.

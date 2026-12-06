@@ -67,46 +67,6 @@
      "guardian": false
     },
     {
-     "name": "dms:sourceReader",
-     "rights": [
-      {
-       "sign": "+",
-       "art": [
-        "read"
-       ],
-       "types": [
-        "dms:Document"
-       ],
-       "room": "dms",
-       "when": "source.readers = %me"
-      },
-      {
-       "sign": "+",
-       "art": [
-        "read"
-       ],
-       "types": [
-        "dms:Image"
-       ],
-       "room": "dms",
-       "when": "document.source.readers = %me"
-      },
-      {
-       "sign": "+",
-       "art": [
-        "read"
-       ],
-       "types": [
-        "dms:ScanSource"
-       ],
-       "room": "dms",
-       "when": "readers = %me"
-      }
-     ],
-     "includes": [],
-     "guardian": false
-    },
-    {
      "name": "dms:importer",
      "rights": [
       {

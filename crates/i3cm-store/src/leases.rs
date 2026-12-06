@@ -94,8 +94,7 @@ impl Store {
     /// May the caller lock this object: write on one of its types, or create or write on a type
     /// that requires one of its types (an annotation such as a processing note may be attached).
     async fn may_lock<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
-        let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
-        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         let tables = self.model.table_types(&types.keys().cloned().collect());
         for t in &tables {
@@ -426,8 +425,7 @@ impl Store {
             }
             for r in &rows {
                 let oid: Uuid = r.get(0);
-                let room = state_of(tx, ctx.tenant, oid, None).await?.map(|s| s.0).unwrap_or(ctx.rooms.root);
-                let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![ctx.rooms.root]);
+                let path = state_of(tx, ctx.tenant, oid, None).await?.map(|s| s.places).filter(|p| !p.is_empty()).unwrap_or_else(|| vec![vec![ctx.root]]);
                 if !ctx.subject.may(Art::Grant, ANY, &path) {
                     return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
                 }

@@ -36,11 +36,11 @@ export class JournalLine {
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
   on the end state of an order); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`),
   `@ordered`, `@min`.
-  `@rightsRelevant` is no longer needed and ignored (`typecat check` warns): a reference is
-  rights-relevant when a rights path of some profile runs over it.
+  `@rightsRelevant` is no longer needed and ignored (`typecat check` warns).
 * References have no direction: both ends are named, and rights and deletion treat both ends alike
   (see the API reference, "References, rights and deletion"). `@partOf` makes the object a part of
-  the referenced whole: parts move with the whole and are deleted with it. With `@inheritsRights` the
+  the referenced whole: parts lie in every room the whole lies in (they may have rooms of their own
+  in addition) and are deleted with it. With `@inheritsRights` the
   part is also read and written with the rights the caller has on the whole (catalog
   `"inheritRights": true`): read and write only, never delete, move, attach or grant; over a chain
   of parts only where every level carries it; a block on the part's type still stops it.
@@ -73,8 +73,12 @@ export const profiles: ProfileDef[] = [
 ];
 ```
 
-`art`: read, write (includes read), create, place, remove, delete, grant. `types`: type names
-or `*`. `room`: `root` or a room of the module. `includes` lists profiles that a profile contains.
+`sign`: `+` or `block`. `art`: read, write (includes read), create, place, remove, delete, grant.
+`types`: type names or `*`. `room`: `root` or a room of the module. `includes` lists profiles that
+a profile contains. A right acts at its room and on everything that lies below it. Rights carry no
+conditions: a right with `when` or with the sign `-` refuses the module at load
+(`module.conditions_unsupported`). Write on rooms does not include `place` and `remove`; a profile
+that moves rooms names them on `base:Room`.
 
 ## Aspects (views)
 
@@ -84,7 +88,8 @@ appears under each of them, and group counts are occurrences. An aspect has an e
 and per type the attributes, sub nodes (direct or in folders), files, tabs and functions. Paths
 are FHIRPath expressions (strict standard; profile "views": `where`, `ofType`, `first`, `last`,
 `count`, `exists`, `empty`, `not`, `toString`, `substring`, `upper`, `lower`). Names starting with
-`_` are reserved: `_content`, `_texts` (with one entry per text type), `_id`, `_room`,
+`_` are reserved: `_content`, `_texts` (with one entry per text type), `_id`, `_room` (the first room the object
+lies in),
 `_createdBy`, `_createdAt`, `_changedBy`, `_changedAt` (last change of any readable part),
 `_version` (the version to send back as `expectVersions`, e.g. as a column of a tab). The
 order of keys is the display order, also between the `subNodes` and `files` blocks.

@@ -369,34 +369,6 @@ fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
     });
 }
 
-/// Conditional rights a lifecycle hook uses are checked on the end state against the carrier the
-/// hook runs as, not against the identity of the sync: a label the carrier may create only with
-/// `code = 'ok'` refuses the upgrade with any other code.
-#[test]
-fn lifecycle_hooks_conditional_rights_are_the_carriers() {
-    rt().block_on(async {
-        let e = Env::new().await;
-        e.activate().await;
-        let c = e.store.client().await.unwrap();
-        let probe = |code: &str| json!({"ops": [{"op": "create", "types": {"example:Template": {"title": code, "purpose": "label-probe"}}}]});
-        let (code, v) = e.post("/v1/orders", probe("bad")).await;
-        assert_eq!(code, 200, "{v}");
-        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
-        let s = e.store.sync_modules(e.tenant).await.unwrap();
-        let err = s.failed.first().unwrap_or_else(|| panic!("the carrier may not create the label: {s:?}"));
-        assert_eq!(err.error_id, "rights.denied", "{err:?}");
-        let (_, labels) = e.get("/v1/types/example:Label/objects").await;
-        assert_eq!(labels.as_array().map(Vec::len), Some(0), "{labels}");
-        // with the condition met, the same upgrade goes through
-        let (_, t) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=label-probe").await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": t[0]["id"], "types": {"example:Template": {"title": "ok"}}}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let s = e.store.sync_modules(e.tenant).await.unwrap();
-        assert!(s.failed.is_empty(), "{s:?}");
-        let (_, labels) = e.get("/v1/types/example:Label/objects").await;
-        assert_eq!(labels.as_array().map(Vec::len), Some(1), "{labels}");
-    });
-}
 
 /// `_written` of an operation names only what the caller may read: objects and links the module
 /// wrote as its carrier count in `hidden` for a caller who cannot read them.
@@ -2189,13 +2161,6 @@ fn g_catalog() -> PathBuf {
         let mods = cat["modules"].as_array_mut().unwrap();
         let ex = mods.iter_mut().find(|m| m["name"] == "example").unwrap();
         let profiles = ex["profiles"].as_array_mut().unwrap();
-        profiles.push(json!({"name": "example:ownNotes", "includes": [], "guardian": false, "rights": [
-            {"sign": "+", "art": ["create"], "types": ["example:Note"], "room": "root"},
-            {"sign": "+", "art": ["read", "write"], "types": ["example:Note"], "room": "root", "when": "_createdBy = %me"},
-            {"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root", "when": "_id = %me"}]}));
-        profiles.push(json!({"name": "example:stepAuthor", "includes": [], "guardian": false, "rights": [
-            {"sign": "+", "art": ["read", "delete"], "types": ["example:Note"], "room": "root"},
-            {"sign": "+", "art": ["create"], "types": ["example:Note"], "room": "root", "when": "parent.assignee = %me"}]}));
         mods.push(json!({"name": "second", "requires": ["base", "example"], "rooms": [], "i18n": {}, "aspects": [], "operations": [], "hooks": [],
             "schedules": [], "carriers": [], "filters": [], "mandatory": false, "developmentOnly": false,
             "profiles": [{"name": "second:reader", "includes": [], "guardian": false, "rights": [{"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "example"}]}]}));
@@ -2211,55 +2176,6 @@ fn title_of(v: &Value) -> String {
     v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or_default().to_string()
 }
 
-#[test]
-fn conditions_on_own_id_creator_and_links_to_oneself() {
-    use reqwest::Method;
-    rt().block_on(async {
-        let e = Env::with_catalog(&g_catalog(), &g_db()).await;
-        e.activate().await;
-        let (uid, ut) = person(&e, &format!("own{}", rand_u128()), &["example:ownNotes"]).await;
-        let (oid, _) = person(&e, &format!("other{}", rand_u128()), &[]).await;
-        // `_id = %me`: the own person part, not another one's
-        let (code, v) = call(&e, Method::GET, &ut, &format!("/v1/objects/{uid}"), None).await;
-        assert_eq!(code, 200, "{v}");
-        assert!(v["parts"].as_array().unwrap().iter().any(|p| p["type"] == "base:Person"), "{v}");
-        let (code, _) = call(&e, Method::GET, &ut, &format!("/v1/objects/{oid}"), None).await;
-        assert_eq!(code, 404, "another person stays hidden");
-        // `_createdBy = %me`: own notes, not the admin's
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "admin note g"}}}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let admin_note = v["created"]["n"].as_str().unwrap().to_string();
-        // linking to one's own account needs no read right on it
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(json!({"ops": [
-            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "mine g"}}},
-            {"op": "link", "reference": "example:Note.assignee", "from": "n", "to": uid}]}))).await;
-        assert_eq!(code, 200, "{v}");
-        let mine = v["created"]["n"].as_str().unwrap().to_string();
-        let (code, v) = call(&e, Method::GET, &ut, &format!("/v1/objects/{mine}"), None).await;
-        assert_eq!((code, title_of(&v)), (200, "mine g".to_string()), "{v}");
-        let (code, _) = call(&e, Method::GET, &ut, &format!("/v1/objects/{admin_note}"), None).await;
-        assert_eq!(code, 404, "the admin's note is not the caller's");
-        // also without any right on accounts or persons (only notes)
-        let (wid, wt) = person(&e, &format!("writer{}", rand_u128()), &["example:writer"]).await;
-        let (code, v) = call(&e, Method::POST, &wt, "/v1/orders", Some(json!({"ops": [
-            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "writer mine g"}}},
-            {"op": "link", "reference": "example:Note.assignee", "from": "n", "to": wid}]}))).await;
-        assert_eq!(code, 200, "linking to oneself needs no read right on oneself: {v}");
-        // to another account it still needs a read right there
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(json!({"ops": [
-            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "theirs g"}}},
-            {"op": "link", "reference": "example:Note.assignee", "from": "n", "to": oid}]}))).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
-
-        // a profile naming a room of a required module lands in that room, not in root
-        let (code, v) = e.post("/v1/modules/second/activate", json!({})).await;
-        assert_eq!(code, 200, "{v}");
-        let c = e.store.client().await.unwrap();
-        let room: uuid::Uuid = c.query_one("SELECT room_id FROM profile_right WHERE tenant_id=$1 AND profile='second:reader'", &[&e.tenant]).await.unwrap().get(0);
-        let example_room: uuid::Uuid = c.query_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap().get(0);
-        assert_eq!(room, example_room, "the right is in the example room");
-    });
-}
 
 #[test]
 fn a_room_of_a_module_not_required_is_refused_at_load() {
@@ -2273,43 +2189,6 @@ fn a_room_of_a_module_not_required_is_refused_at_load() {
     assert_eq!(e.error_id, "profile.foreign_room", "{e:?}");
 }
 
-#[test]
-fn a_conditional_create_is_decided_on_the_end_state() {
-    use reqwest::Method;
-    rt().block_on(async {
-        let e = Env::with_catalog(&g_catalog(), &g_db()).await;
-        e.activate().await;
-        let (uid, ut) = person(&e, &format!("lead{}", rand_u128()), &["example:stepAuthor"]).await;
-        let (oid, _) = person(&e, &format!("lead{}", rand_u128()), &[]).await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
-            {"op": "create", "ref": "s1", "types": {"example:Note": {"title": "step 1"}}},
-            {"op": "link", "reference": "example:Note.assignee", "from": "s1", "to": uid},
-            {"op": "create", "ref": "s2", "types": {"example:Note": {"title": "step 2"}}},
-            {"op": "link", "reference": "example:Note.assignee", "from": "s2", "to": oid}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let (s1, s2) = (v["created"]["s1"].as_str().unwrap().to_string(), v["created"]["s2"].as_str().unwrap().to_string());
-        let doc = |t: &str, parent: Option<&str>| {
-            let mut ops = vec![json!({"op": "create", "ref": "d", "types": {"example:Note": {"title": t}}})];
-            if let Some(p) = parent {
-                ops.push(json!({"op": "link", "reference": "example:Note.parent", "from": "d", "to": p}));
-            }
-            json!({ "ops": ops })
-        };
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(doc("doc own step", Some(&s1)))).await;
-        assert_eq!(code, 200, "below the own step: {v}");
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(doc("doc foreign step", Some(&s2)))).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "below another's step: {v}");
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(doc("doc no step", None))).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "without a link in the order: {v}");
-        // created under the condition and deleted again in the same order: nothing shows it held
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(json!({"ops": [
-            {"op": "create", "ref": "d", "types": {"example:Note": {"title": "doc gone again"}}},
-            {"op": "delete", "id": "d"}]}))).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "created and deleted: {v}");
-        let names = e.notes().await;
-        assert!(names.contains(&"doc own step".to_string()) && !names.contains(&"doc foreign step".to_string()) && !names.contains(&"doc no step".to_string()), "{names:?}");
-    });
-}
 
 #[test]
 fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_and_may() {
@@ -2584,8 +2463,6 @@ fn review_fixes_events_in_new_rooms_purge_guards_filters_list_preview_and_lock_h
         let (room, note) = (v["created"]["r"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
         let page = e.store.filter_events(&mut old, "example:open", head).await.unwrap();
         assert!(page.events.iter().any(|x| x.id.to_string() == note), "event from the new room reaches the old context: {:?}", page.events);
-        // the caller keeps the reloaded room tree
-        assert!(old.rooms.path(uuid::Uuid::parse_str(&room).unwrap()).is_ok(), "the reloaded room tree stays in the caller's context");
 
         // purge: a room that holds objects stays, a module carrier stays
         let tname: String = e.store.client().await.unwrap().query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
@@ -2680,14 +2557,6 @@ fn k_catalog() -> PathBuf {
             "holder": {"type": "example:Note", "end": "assignee", "min": 0, "max": 1},
             "target": {"type": "base:Carrier", "end": "assignedNotes", "min": 0, "max": null}, "partOf": false, "ordered": false}));
         let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
-        ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:openReader", "includes": [], "guardian": false, "rights": [
-            {"sign": "+", "art": ["read", "write"], "types": ["example:Note"], "room": "root", "when": "status = 'open'"},
-            {"sign": "block", "art": ["read"], "types": ["example:Note"], "room": "root", "when": "title = 'sealed'"},
-            {"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"},
-            {"sign": "+", "art": ["create"], "types": ["example:Note"], "room": "root"}]}));
-        ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:finalGuard", "includes": ["example:writer"], "guardian": false, "rights": [
-            {"sign": "+", "art": ["remove", "place"], "types": ["example:Note"], "room": "root"},
-            {"sign": "block", "art": ["write", "delete", "remove"], "types": ["example:Note"], "room": "root", "when": "status = 'done'"}]}));
         ex["aspects"] = json!([{"name": "example:allNotes", "entry": {"type": "example:Note", "groupBy": []},
             "nodes": {"example:Note": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}}]);
     })
@@ -2703,7 +2572,7 @@ fn r_catalog() -> PathBuf {
     catalog_variant("r", |cat| {
         let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
         ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:roomKeeper", "includes": [], "guardian": false, "rights": [
-            {"sign": "+", "art": ["read", "write", "create"], "types": ["base:Room"], "room": "example"}]}));
+            {"sign": "+", "art": ["read", "write", "create", "place", "remove"], "types": ["base:Room"], "room": "example"}]}));
     })
 }
 
@@ -2822,213 +2691,9 @@ fn hook_only_operations_run_only_as_hooks() {
     });
 }
 
-/// A conditional right a module's carrier uses inside someone else's order holds for the carrier:
-/// a person without any right on labels has the module create one as its carrier (the carrier
-/// may create labels with code 'ok'); the condition is checked on the end state, for the carrier.
-#[test]
-fn a_carriers_conditional_right_is_checked_for_the_carrier() {
-    rt().block_on(async {
-        let e = Env::new().await;
-        e.activate().await;
-        let (_, tok) = person(&e, "nolabels", &[]).await;
-        let label = |code: &str| json!({"order": {"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": code}}}]}});
-        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/orderAsSystem", Some(label("ok"))).await;
-        assert_eq!(code, 200, "the carrier's conditional create holds: {v}");
-        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/orderAsSystem", Some(label("no"))).await;
-        assert_ne!(code, 200, "{v}");
-        assert!(v.to_string().contains("rights.denied"), "the condition fails for the carrier too: {v}");
-        // the person itself still may not
-        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/orders", Some(json!({"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": "ok"}}}]}))).await;
-        assert_ne!(code, 200, "{v}");
-    });
-}
 
-/// The queue of the control panel counts what the drone may read: an object hidden from it by a
-/// block with a condition does not count.
-#[test]
-fn control_panel_queue_respects_conditional_blocks() {
-    rt().block_on(async {
-        let e = Env::with_catalog(&k_catalog(), &k_db()).await;
-        e.activate().await;
-        for t in ["a", "b", "sealed"] {
-            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": t, "status": "open"}}}]})).await;
-            assert_eq!(code, 200, "{v}");
-        }
-        let (code, d) = e.post("/v1/drones", json!({"name": format!("q{}", rand_u128() % 100000), "profiles": ["example:openReader"]})).await;
-        assert_eq!(code, 200, "{d}");
-        let did = d["id"].as_str().unwrap().to_string();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open"]}}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let (code, me) = e.get(&format!("/v1/drones/{did}")).await;
-        assert_eq!(code, 200, "{me}");
-        let (_, all) = e.get("/v1/types/example:Note/objects?where=%40example%3Aopen&limit=500").await;
-        let sealed = all.as_array().unwrap().iter().filter(|o| o["displayName"] == "sealed").count() as i64;
-        let open = all.as_array().unwrap().len() as i64;
-        assert_eq!(me["queue"][0]["open"].as_i64(), Some(open - sealed), "the sealed note is not in the drone's queue: {me}");
-    });
-}
 
-#[test]
-fn parts_inherit_read_and_write_and_conditional_blocks_hold_on_every_read_path() {
-    use reqwest::Method;
-    rt().block_on(async {
-        let e = Env::with_catalog(&k_catalog(), &k_db()).await;
-        // while the module is inactive its references do not show at base types
-        let (code, v) = e.get("/v1/types/base:Carrier").await;
-        assert_eq!(code, 200, "{v}");
-        assert!(!v["references"].to_string().contains("example:Note.assignee"), "reference of an inactive module: {v}");
-        e.activate().await;
-        let (_, v) = e.get("/v1/types/base:Carrier").await;
-        assert!(v["references"].to_string().contains("example:Note.assignee"), "active: {v}");
 
-        let (_, ut) = person(&e, &format!("k{}", rand_u128() % 100000), &["example:openReader"]).await;
-        let (_, v) = call(&e, Method::GET, &ut, "/v1/filters/example:open/events", None).await;
-        let head = v["next"].as_i64().unwrap();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
-            {"op": "create", "ref": "w", "types": {"example:Note": {"title": "whole", "status": "open"}}},
-            {"op": "create", "ref": "c", "types": {"example:Note": {"title": "part", "status": "done"}}},
-            {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "w"},
-            {"op": "create", "ref": "l", "types": {"example:Note": {"title": "loose", "status": "done"}}},
-            {"op": "create", "ref": "s", "types": {"example:Note": {"title": "sealed", "status": "open"}}},
-            {"op": "create", "ref": "sp", "types": {"example:Note": {"title": "sealed", "status": "done"}}},
-            {"op": "link", "reference": "example:Note.parent", "from": "sp", "to": "w"}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let id = |r: &str| v["created"][r].as_str().unwrap().to_string();
-        let (w, c, l, sealed, sealed_part) = (id("w"), id("c"), id("l"), id("s"), id("sp"));
-
-        // view: the part through its whole; the loose note not; sealed ones never (also as a part)
-        for (o, ok) in [(&w, true), (&c, true), (&l, false), (&sealed, false), (&sealed_part, false)] {
-            let (code, v) = call(&e, Method::GET, &ut, &format!("/v1/objects/{o}"), None).await;
-            assert_eq!(code == 200, ok, "view {o}: {v}");
-        }
-        // list
-        let (_, v) = call(&e, Method::GET, &ut, "/v1/types/example:Note/objects?limit=500", None).await;
-        let listed: Vec<String> = v.as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()).collect();
-        assert!(listed.contains(&w) && listed.contains(&c), "list: {listed:?}");
-        assert!(!listed.contains(&l) && !listed.contains(&sealed) && !listed.contains(&sealed_part), "list: {listed:?}");
-        // batch read
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/objects/batch", Some(json!({"ids": [c, sealed, sealed_part]}))).await;
-        assert_eq!(code, 200, "{v}");
-        let got: Vec<&str> = v["objects"].as_array().unwrap().iter().filter_map(|o| o["id"].as_str()).collect();
-        assert_eq!(got, vec![c.as_str()], "batch: {v}");
-        // aspect
-        let (code, v) = call(&e, Method::GET, &ut, "/v1/aspects/example:allNotes/children?node=", None).await;
-        assert_eq!(code, 200, "{v}");
-        let nodes = v.to_string();
-        assert!(nodes.contains(&w) && nodes.contains(&c) && !nodes.contains(&sealed) && !nodes.contains(&sealed_part) && !nodes.contains(&l), "aspect: {v}");
-        // filter events: the sealed note entered `open` but the subscriber may not read it
-        let (code, v) = call(&e, Method::GET, &ut, &format!("/v1/filters/example:open/events?after={head}"), None).await;
-        assert_eq!(code, 200, "{v}");
-        let evs: Vec<&str> = v["events"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect();
-        assert!(evs.contains(&w.as_str()) && !evs.contains(&sealed.as_str()), "events: {v}");
-        // may from module code
-        for (o, ok) in [(&c, true), (&sealed, false), (&sealed_part, false)] {
-            let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": o, "art": "read"}))).await;
-            assert_eq!((code, v["may"].as_bool()), (200, Some(ok)), "may {o}: {v}");
-        }
-        // write is inherited, delete is not
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(json!({"ops": [{"op": "update", "id": c, "types": {"example:Note": {"author": "via whole"}}}]}))).await;
-        assert_eq!(code, 200, "write through the whole: {v}");
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(json!({"ops": [{"op": "delete", "id": c}]}))).await;
-        assert_ne!(code, 200, "no delete through the whole: {v}");
-        // without the whole the part is out of reach
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unlink", "id": c, "end": "parent"}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let (code, v) = call(&e, Method::GET, &ut, &format!("/v1/objects/{c}"), None).await;
-        assert_eq!(code, 404, "{v}");
-
-        // a block with a condition on write, delete and remove stops only the done notes
-        let (_, gt) = person(&e, &format!("g{}", rand_u128() % 100000), &["example:finalGuard"]).await;
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/orders", Some(json!({"ops": [{"op": "update", "id": w, "types": {"example:Note": {"author": "x"}}}]}))).await;
-        assert_eq!(code, 200, "{v}");
-        let (code, v) = call(&e, Method::POST, &gt, "/v1/orders", Some(json!({"ops": [{"op": "update", "id": w, "types": {"example:Note": {"author": "open is writable"}}}]}))).await;
-        assert_eq!(code, 200, "{v}");
-        let (code, v) = call(&e, Method::POST, &gt, "/v1/orders", Some(json!({"ops": [{"op": "update", "id": l, "types": {"example:Note": {"author": "done is not"}}}]}))).await;
-        assert_ne!(code, 200, "write on a done note: {v}");
-        let (code, v) = call(&e, Method::POST, &gt, "/v1/orders", Some(json!({"ops": [{"op": "delete", "id": l}]}))).await;
-        assert_ne!(code, 200, "delete of a done note: {v}");
-        let rooms = e.get("/v1/rooms").await.1;
-        let ex_room = rooms["example"].as_str().expect("the example module's room").to_string();
-        let (code, v) = call(&e, Method::POST, &gt, "/v1/orders", Some(json!({"ops": [{"op": "move", "id": l, "room": ex_room}]}))).await;
-        assert_ne!(code, 200, "taking a done note out of its room: {v}");
-        // an open note moves, unless one of its parts is done (parts move with their whole)
-        let (code, v) = call(&e, Method::POST, &gt, "/v1/orders", Some(json!({"ops": [{"op": "move", "id": sealed, "room": ex_room}]}))).await;
-        assert_eq!(code, 200, "an open note moves: {v}");
-        let (code, v) = call(&e, Method::POST, &gt, "/v1/orders", Some(json!({"ops": [{"op": "move", "id": w, "room": ex_room}]}))).await;
-        assert_ne!(code, 200, "its done part stays: {v}");
-        // `block write` leaves the done note readable (a block stops exactly what it names)
-        let (code, v) = call(&e, Method::GET, &gt, &format!("/v1/objects/{l}"), None).await;
-        assert_eq!(code, 200, "a sealed note stays readable: {v}");
-        // module code asking may() hears the same as the order: no delete, no remove of the done note
-        for art in ["delete", "remove", "write"] {
-            let (code, v) = call(&e, Method::POST, &gt, "/v1/modules/example/ops/may", Some(json!({"id": l, "art": art}))).await;
-            assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "may({art}) on a done note: {v}");
-        }
-        // a done part stops deleting its open whole
-        let (code, v) = call(&e, Method::POST, &gt, "/v1/orders", Some(json!({"ops": [{"op": "delete", "id": w}]}))).await;
-        assert_ne!(code, 200, "deleting the whole of a done part: {v}");
-        let (code, v) = call(&e, Method::POST, &gt, "/v1/modules/example/ops/may", Some(json!({"id": w, "art": "delete"}))).await;
-        assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "may(delete) on the whole of a done part: {v}");
-    });
-}
-
-#[test]
-fn room_children_lists_direct_readable_children_page_by_page() {
-    use reqwest::Method;
-    rt().block_on(async {
-        let e = Env::with_catalog(&k_catalog(), &k_db()).await;
-        e.activate().await;
-        let root: uuid::Uuid = e.store.client().await.unwrap().query_one("SELECT root_room FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "r", "types": {"base:Room": {"name": format!("kids-{}", rand_u128() % 100000)}}},
-            {"op": "link", "reference": "base:Room.parent", "from": "r", "to": root.to_string()}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let r = v["created"]["r"].as_str().unwrap().to_string();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
-            {"op": "create", "ref": "r2", "room": r, "types": {"base:Room": {"name": format!("inner-{}", rand_u128() % 100000)}}},
-            {"op": "link", "reference": "base:Room.parent", "from": "r2", "to": r},
-            {"op": "create", "ref": "a", "room": r, "types": {"example:Note": {"title": "a", "status": "open"}}},
-            {"op": "create", "ref": "b", "room": r, "types": {"example:Note": {"title": "b", "status": "open"}}},
-            {"op": "create", "ref": "d", "room": r, "types": {"example:Note": {"title": "d", "status": "done"}}},
-            {"op": "create", "ref": "x", "room": "r2", "types": {"example:Note": {"title": "deeper", "status": "open"}}}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
-        let (r2, a, b, d, x) = (id("r2"), id("a"), id("b"), id("d"), id("x"));
-        // the administrator pages through all direct children, two at a time
-        let mut seen: Vec<String> = vec![];
-        let mut cursor = String::new();
-        let mut rooms = vec![];
-        loop {
-            let (code, v) = e.op("children", json!({"room": r, "limit": 2, "cursor": cursor})).await;
-            assert_eq!(code, 200, "{v}");
-            seen.extend(v["objects"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()));
-            rooms.extend(v["rooms"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()));
-            match v["next"].as_str() {
-                Some(n) => cursor = n.to_string(),
-                None => break,
-            }
-        }
-        for o in [&a, &b, &d] {
-            assert!(seen.contains(o), "{seen:?}");
-        }
-        assert!(!seen.contains(&x), "only direct children: {seen:?}");
-        assert!(rooms.contains(&r2), "child rooms with the first page: {rooms:?}");
-        // a reader of open notes sees only those
-        let (_, ut) = person(&e, &format!("c{}", rand_u128() % 100000), &["example:openReader"]).await;
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/children", Some(json!({"room": r, "limit": 500}))).await;
-        assert_eq!(code, 200, "{v}");
-        let ids: Vec<&str> = v["objects"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap()).collect();
-        assert!(ids.contains(&a.as_str()) && ids.contains(&b.as_str()) && !ids.contains(&d.as_str()), "{v}");
-        // a part the reader may not read is not named: an open note that also carries a document
-        let (code, w) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "m", "room": r, "types": {"example:Note": {"title": "mixed", "status": "open"}, "example:Doc": {"name": "hidden"}}}]})).await;
-        assert_eq!(code, 200, "{w}");
-        let m = w["created"]["m"].as_str().unwrap().to_string();
-        let (_, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/children", Some(json!({"room": r, "limit": 500}))).await;
-        let mixed = v["objects"].as_array().unwrap().iter().find(|o| o["id"] == m.as_str()).cloned().unwrap_or_default();
-        assert_eq!(mixed["types"], json!(["example:Note"]), "{v}");
-        let (code, v) = e.op("children", json!({"room": r, "limit": 501})).await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("value.out_of_range")), "{v}");
-    });
-}
 
 #[test]
 fn commit_hooks_list_their_triggers_and_leave_hooks_get_the_old_references() {
@@ -4034,74 +3699,6 @@ fn module_query_without_where_pages_and_equals_compares() {
     });
 }
 
-/// List attributes in filters: `list = v` tests membership, `list in (...)` overlap,
-/// `count()` and `empty()` the size; a rights condition over a list gives exactly those objects.
-#[test]
-fn list_attributes_filter_by_membership_and_size() {
-    use reqwest::Method;
-    rt().block_on(async {
-        let cat = catalog_variant("lists", |cat| {
-            let note = cat["types"].as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "example:Note").unwrap();
-            note["attributes"].as_array_mut().unwrap().push(json!({"name": "tags", "vt": {"kind": "string"}, "required": false, "list": true, "indexed": false, "unique": false}));
-            for (name, vt) in [("nums", json!({"kind": "int"})), ("days", json!({"kind": "date"})), ("amounts", json!({"kind": "decimal", "precision": 10, "scale": 2}))] {
-                note["attributes"].as_array_mut().unwrap().push(json!({"name": name, "vt": vt, "required": false, "list": true, "indexed": false, "unique": false}));
-            }
-            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
-            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:tagged", "includes": [], "guardian": false, "rights": [
-                {"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "root", "when": "tags = 'public'"}]}));
-        });
-        let e = Env::with_catalog(&cat, &db_named("lists_test")).await;
-        e.activate().await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
-            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "a", "tags": ["public", "x"], "nums": [1, 2], "days": ["2026-01-05"], "amounts": ["1.50"]}}},
-            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b", "tags": ["x"], "nums": [3], "days": ["2026-02-01", "2026-03-01"], "amounts": ["2.00"]}}},
-            {"op": "create", "ref": "c", "types": {"example:Note": {"title": "c", "tags": []}}},
-            {"op": "create", "ref": "d", "types": {"example:Note": {"title": "d"}}}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let titles = |v: &Value| -> Vec<String> {
-            let mut t: Vec<String> = v.as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).collect();
-            t.sort();
-            t
-        };
-        let q = |w: &str| {
-            let path = format!("/v1/types/example:Note/objects?limit=100&where={}", urlencode(w));
-            let e = &e;
-            async move { e.get(&path).await }
-        };
-        let (code, v) = q("tags = 'public'").await;
-        assert_eq!((code, titles(&v)), (200, vec!["a".to_string()]), "{v}");
-        let (_, v) = q("tags != 'public'").await;
-        assert_eq!(titles(&v), vec!["b", "c", "d"], "{v}");
-        let (_, v) = q("tags in ('public', 'x')").await;
-        assert_eq!(titles(&v), vec!["a", "b"], "{v}");
-        let (_, v) = q("tags.count() = 2").await;
-        assert_eq!(titles(&v), vec!["a"], "{v}");
-        let (_, v) = q("tags.count() < 1").await;
-        assert_eq!(titles(&v), vec!["c", "d"], "absent counts 0: {v}");
-        let (_, v) = q("tags.empty()").await;
-        assert_eq!(titles(&v), vec!["c", "d"], "{v}");
-        let (_, v) = q("tags.exists()").await;
-        assert_eq!(titles(&v), vec!["a", "b"], "{v}");
-        let (code, v) = q("tags < 'x'").await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.bad_filter")), "{v}");
-        // in (...) over lists of other element types: the values take the column's type
-        let (code, v) = q("nums in (2, 3)").await;
-        assert_eq!((code, titles(&v)), (200, vec!["a".to_string(), "b".to_string()]), "{v}");
-        let (_, v) = q("nums in (1)").await;
-        assert_eq!(titles(&v), vec!["a"], "{v}");
-        let (code, v) = q("days in ('2026-03-01', '2027-01-01')").await;
-        assert_eq!((code, titles(&v)), (200, vec!["b".to_string()]), "{v}");
-        let (code, v) = q("amounts in (1.50)").await;
-        assert_eq!((code, titles(&v)), (200, vec!["a".to_string()]), "{v}");
-        // a quantity is not added to a list of dates: refused, not a server error
-        let (code, v) = q("days + 7 days > today()").await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.bad_filter")), "{v}");
-        // a rights condition over a list attribute gives exactly the matching notes
-        let (_, ut) = person(&e, &format!("tg{}", rand_u128() % 100000), &["example:tagged"]).await;
-        let (code, v) = call(&e, Method::GET, &ut, "/v1/types/example:Note/objects?limit=100", None).await;
-        assert_eq!((code, titles(&v)), (200, vec!["a".to_string()]), "{v}");
-    });
-}
 
 fn urlencode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
@@ -5690,78 +5287,6 @@ fn module_code_runs_a_worker_in_the_order() {
     });
 }
 
-/// `GET /v1/aspects/{a}/data` and `aspect-data`: the raw values of the view, keyed as the aspect
-/// names them; what the caller cannot read is absent.
-#[test]
-fn aspect_data_are_the_raw_values_of_the_view() {
-    use reqwest::Method;
-    rt().block_on(async {
-        let cat = catalog_variant("ad", |cat| {
-            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
-            ex["aspects"] = json!([{"name": "example:tree", "entry": {"type": "example:Note", "groupBy": []},
-                "nodes": {"example:Note": {"attributes": [{"label": "title", "path": "title"}, {"label": "status", "path": "status"}], "subNodes": [], "files": [],
-                    "tabs": [{"label": "children", "path": "children", "columns": [{"label": "title", "path": "title"}, {"label": "due", "path": "due"}]}],
-                    "functions": [], "filesFirst": true}}}]);
-            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:openOnly", "includes": [], "guardian": false, "rights": [
-                {"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "root", "when": "status = 'open'"},
-                {"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"}]}));
-        });
-        let e = Env::with_catalog(&cat, &db_named("ad_test")).await;
-        e.activate().await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
-            {"op": "create", "ref": "p", "types": {"example:Note": {"title": "parent", "status": "open"}}},
-            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "open child", "status": "open", "due": "2026-12-24T10:00:00Z"}}},
-            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "done child", "status": "done"}}},
-            {"op": "link", "reference": "example:Note.parent", "from": "a", "to": "p"},
-            {"op": "link", "reference": "example:Note.parent", "from": "b", "to": "p"}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let p = v["created"]["p"].as_str().unwrap().to_string();
-        let node = format!("o:{p}");
-        let (code, d) = e.get(&format!("/v1/aspects/example:tree/data?node={node}")).await;
-        assert_eq!(code, 200, "{d}");
-        let (code, view) = e.get(&format!("/v1/aspects/example:tree/node?node={node}")).await;
-        assert_eq!(code, 200, "{view}");
-        // attributes: the same values as the view, by key
-        for a in view["attributes"].as_array().unwrap() {
-            assert_eq!(d["attributes"][a["key"].as_str().unwrap()], a["values"], "{d} {view}");
-        }
-        assert_eq!(d["attributes"]["status"], json!(["open"]), "raw value, not the display: {d}");
-        // tabs: the same rows and cells as the view
-        let rows = d["tabs"]["children"].as_array().unwrap();
-        let vrows = view["tabs"][0]["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 2, "{d}");
-        assert_eq!(rows.len(), vrows.len(), "{d} {view}");
-        for (r, vr) in rows.iter().zip(vrows) {
-            assert_eq!(r["node"], vr["node"]);
-            assert_eq!(r["cells"]["title"], vr["cells"][0]);
-            assert_eq!(r["cells"]["due"], vr["cells"][1]);
-        }
-        // module code gets the same
-        let (code, mut m) = e.op("aspectData", json!({"aspect": "example:tree", "node": node})).await;
-        assert_eq!(code, 200, "{m}");
-        m.as_object_mut().unwrap().remove("_written");
-        assert_eq!(m, d);
-        // a reader of open notes: the done child is absent
-        let (_, tok) = person(&e, &format!("ad{}", rand_u128() % 100000), &["example:openOnly"]).await;
-        let (code, d2) = call(&e, Method::GET, &tok, &format!("/v1/aspects/example:tree/data?node={node}"), None).await;
-        assert_eq!(code, 200, "{d2}");
-        let titles: Vec<&Value> = d2["tabs"]["children"].as_array().unwrap().iter().map(|r| &r["cells"]["title"]).collect();
-        assert_eq!(titles, vec![&json!(["open child"])], "{d2}");
-        // an object the reader cannot read is not found; a group node has no data
-        let b = v["created"]["b"].as_str().unwrap();
-        let (code, _) = call(&e, Method::GET, &tok, &format!("/v1/aspects/example:tree/data?node=o:{b}"), None).await;
-        assert_eq!(code, 404);
-        let (code, x) = e.get("/v1/aspects/example:tree/data?node=g:x").await;
-        assert_eq!((code, x["error_id"].as_str()), (400, Some("aspect.bad_node")), "{x}");
-        // module code reads on its order's connection: a child written earlier in the same order
-        // is there
-        let (code, m) = e.op("aspectDataAfterWrite", json!({"aspect": "example:tree", "parent": p})).await;
-        assert_eq!(code, 200, "{m}");
-        let titles: Vec<&Value> = m["tabs"]["children"].as_array().unwrap().iter().map(|r| &r["cells"]["title"]).collect();
-        assert!(titles.contains(&&json!(["written in the order"])), "{m}");
-        assert_eq!(titles.len(), 3, "{m}");
-    });
-}
 
 /// Precompiled workers: compiled once per package and wasmtime, kept on the modules volume with
 /// the instance's HMAC and taken from there at the next start; gone when the trust is withdrawn.

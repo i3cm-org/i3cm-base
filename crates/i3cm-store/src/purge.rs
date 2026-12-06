@@ -3,7 +3,7 @@
 //! record who removed what and when, never the content.
 
 use crate::context::db;
-use crate::schema::{ref_table, type_table};
+use crate::schema::ref_table;
 use crate::Store;
 use i3cm_core::{BaseError, Result};
 use serde_json::{json, Value};
@@ -152,7 +152,8 @@ impl Store {
         // a room that still holds objects or rooms (other than the purged ones) stays
         let inside: i64 = tx
             .query_one(
-                "SELECT count(*) FROM object_state WHERE tenant_id=$1 AND room_id = ANY($2) AND NOT (object_id = ANY($2)) AND valid_to IS NULL AND deleted_at IS NULL",
+                "SELECT count(DISTINCT p.object_id) FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE p.tenant_id=$1 AND p.room_id = ANY($2) AND NOT (p.object_id = ANY($2)) AND p.valid_to IS NULL",
                 &[&tenant, &ids],
             )
             .await
@@ -165,14 +166,10 @@ impl Store {
         }
         // a room with child rooms stays: the children would lose their parent and become
         // unreachable (a child room is never a part, so it is not in the purged set)
-        let room_t = type_table(self.model.require_type("base:Room")?);
-        let parent_t = ref_table(self.model.ref_def("base:Room.parent").ok_or_else(|| BaseError::internal("catalog lacks base:Room.parent"))?);
         let children: i64 = tx
             .query_one(
-                &format!(
-                    "SELECT count(*) FROM {parent_t} p JOIN {room_t} r ON r.tenant_id=p.tenant_id AND r.object_id=p.a_id AND r.valid_to IS NULL AND r.deleted_at IS NULL \
-                     WHERE p.tenant_id=$1 AND p.b_id = ANY($2) AND NOT (p.a_id = ANY($2)) AND p.valid_to IS NULL"
-                ),
+                "SELECT count(*) FROM room_anc a JOIN object_state s ON s.tenant_id=a.tenant_id AND s.object_id=a.room_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE a.tenant_id=$1 AND a.anc_id = ANY($2) AND a.depth=1 AND NOT (a.room_id = ANY($2))",
                 &[&tenant, &ids],
             )
             .await
@@ -189,6 +186,9 @@ impl Store {
                 .hint("carriers belong to their module; remove the module from the tenant instead"));
         }
         let mut counts = BTreeMap::new();
+        // the room tree and placements in purged rooms (of objects deleted earlier) go with them
+        tx.execute("DELETE FROM room_anc WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+        tx.execute("DELETE FROM object_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         for t in tables_with(&*tx, &["tenant_id", "object_id"]).await? {
             let n = tx.execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND object_id = ANY($2)", quote(&t)), &[&tenant, &ids]).await.map_err(db)?;
             if n > 0 {

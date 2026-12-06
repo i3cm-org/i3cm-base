@@ -138,6 +138,8 @@ struct UpdateBody {
 #[derive(Deserialize)]
 struct MoveBody {
     room: String,
+    #[serde(default)]
+    from: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +154,9 @@ struct LinkBody {
 struct AssignBody {
     profile: String,
     carrier: Uuid,
+    /// The room the profile acts from (default: the root).
+    #[serde(default)]
+    room: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -729,7 +734,7 @@ async fn catalog_check(State(m): State<Mods>, h: HeaderMap, Json(b): Json<dev::C
         return Err(BaseError::invalid("check.not_development", "checking sources is only available in a development tenant").into());
     }
     let may = r.ctx.subject.guardian
-        || (!r.ctx.inactive.contains("studio") && r.ctx.subject.may(i3cm_core::Art::Write, "studio:SourceFile", &[r.ctx.rooms.root]));
+        || (!r.ctx.inactive.contains("studio") && r.ctx.subject.may(i3cm_core::Art::Write, "studio:SourceFile", &[vec![r.ctx.root]]));
     if !may {
         return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("type", "studio:SourceFile").into());
     }
@@ -863,7 +868,7 @@ async fn detach(State(s): State<Store>, h: HeaderMap, Path((id, t)): Path<(Uuid,
 }
 
 async fn move_object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<MoveBody>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Move { id: id.to_string(), room: b.room }], ..Default::default() }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Move { id: id.to_string(), room: b.room, from: b.from }], ..Default::default() }).await
 }
 
 async fn link(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Json(b): Json<LinkBody>) -> R<Json<Value>> {
@@ -1520,7 +1525,7 @@ async fn profiles(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
 
 async fn assign(State(s): State<Store>, h: HeaderMap, Json(b): Json<AssignBody>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let id = s.assign(&r.ctx, &b.profile, b.carrier).await?;
+    let id = s.assign_in(&r.ctx, &b.profile, b.carrier, b.room).await?;
     Ok(Json(json!({"id": id})))
 }
 

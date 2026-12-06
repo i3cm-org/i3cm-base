@@ -72,7 +72,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | errors kept per drone account (`DRONE_ERRORS_KEPT`) | the last 20, at most 7 days | control panel | — |
 | wait for a database connection (`POOL_WAIT_SECS`) | 30 s | a request fails instead of waiting forever | 500 `pool` error |
 | chain of hooks and calls | depth 16 | stops loops between hooks | `module.depth` |
-| path in a filter or rights condition (`MAX_RIGHTS_STEPS`) | 3 steps | cost in SQL | `path.too_long` (catalog) |
+| path in a filter (`MAX_RIGHTS_STEPS`) | 3 steps | cost in SQL | `path.too_long` (catalog) |
 | terms of a filter, named filters expanded (`MAX_FILTER_TERMS`) | 32 | SQL plans | `filter.too_complex` (catalog) |
 | reference joins of a filter (`MAX_FILTER_JOINS`) | 6 | SQL plans | `filter.too_complex` (catalog) |
 | named filters referring to named filters (`MAX_FILTER_DEPTH`) | 4 levels | stops cycles | `filter.too_deep` (catalog) |
@@ -183,6 +183,8 @@ belongs together goes into one order.
   {"op": "attach", "id": "<id>", "type": "base:PersonAccount", "values": {"login": "x"}},
   {"op": "detach", "id": "<id>", "type": "base:PersonAccount"},
   {"op": "move", "id": "<id>", "room": "<room id>"},
+  {"op": "place", "id": "<id>", "room": "<room id>"},
+  {"op": "remove", "id": "<id>", "room": "<room id>"},
   {"op": "unlink", "reference": "fibu:JournalLine.account", "id": "<link id>"},
   {"op": "content", "id": "e", "mediaType": "application/pdf", "filename": "r-1.pdf", "upload": "upl_…"},
   {"op": "text", "id": "e", "textType": "dms:mdplain", "content": "..."},
@@ -219,15 +221,15 @@ back as `integrity.violated` with a list of violations.
 
 `GET /v1/filters` lists the named filters of the active modules whose type the caller may read:
 `{"filters": [{"name", "type", "where", "events"}]}` (`events: false` for filters with `%me`, time
-or reference paths, which work in queries and rights conditions only).
+or reference paths, which work in queries and views only).
 
 `GET /v1/filters/{ns:name}/events` reports objects that entered or left a named filter (the same
 detection as filter hooks of modules: only filters without `%me`, time or reference paths). Each
 event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers grow per tenant in the
 order in which orders committed; they are not contiguous and need not start small. A filter whose type the caller cannot read anywhere, or
 whose module is not active, is `404 filter.unknown`; a subscriber gets only events of
-objects it may read (a leave of a deleted object: if it could read objects of the type in that
-room). Two ways to receive them:
+objects it may read (a leave of a deleted object: if it may read objects of the type where the
+object lay). Two ways to receive them:
 
 * Long poll: `?after=<seq>&wait=<s>` answers `{"events": [...], "next": <seq>}` as soon as there is
   something, at the latest after `wait` seconds (at most 60). Without `after` the answer starts at
@@ -286,8 +288,8 @@ environment of the drone. A drone reads its own entry (configuration, state, err
 | `POST /v1/drones/{id}/rotate-token` | body `{"ttl": 90}` optional; answers a new token once (`token.token`) and revokes every other token of the drone at once (`revoked`: how many) |
 | `GET /v1/workers` | installed workers and workers named in drone configurations: `name`, `version`, `description`, `tools`, `previewable`, `installed`, `signature` (`signed`: the package came with a signature; `trusted`: a key this instance trusts made it, with `key`), `sha256`, `loadError` (why an installed worker did not load), `drones` (ids). For tenant administrators only (it names the drones); a drone learns its worker from `GET /v1/drones/me` and the version from the package |
 
-The queue counts what a listing of the filter would show the drone (its rights, blocks with a
-condition included), at most for the first 10 configured filters of a drone. It takes any named
+The queue counts what a listing of the filter would show the drone (its rights, blocks
+included), at most for the first 10 configured filters of a drone. It takes any named
 filter a drone can poll with `POST /v1/locks {"filter": …}`, also one with paths, `now()` or
 `today()` (those serve no events, but polling works). Unusable filters are reported and kept 30 s
 as well.
@@ -380,17 +382,20 @@ The single-operation shortcuts take the same fields as the operations of an orde
   parts the object has; attributes not named stay as they are. `If-Match: "<version>"` makes it
   conditional.
 * `DELETE /v1/objects/{id}`, `POST`/`DELETE /v1/objects/{id}/types/{type}` (body: the attributes),
-  `POST /v1/objects/{id}/move {"room": "<id>"}`, `POST /v1/references {"reference", "from", "to"}`.
+  `POST /v1/objects/{id}/move {"room": "<id>", "from"?: "<id>"}`, `POST /v1/references {"reference", "from", "to"}`.
 
 `GET /v1/objects/{id}` answers the current state with the readable parts only:
 
 ```json
-{"id": "<id>", "room": "<room id>", "deleted": false, "created_by": "<account>", "created_at": "2026-11-29T09:00:00Z",
+{"id": "<id>", "room": "<room id>", "rooms": ["<room id>"], "deleted": false, "created_by": "<account>", "created_at": "2026-11-29T09:00:00Z",
  "types": [{"type": "tasks:Task", "implied": false, "displayName": "First task", "displayDescription": ""}],
  "parts": [{"type": "tasks:Task", "attributes": {"subject": "First task", "status": "open"}}],
  "content": null, "texts": [], "_version": 17}
 ```
 
+`rooms` names the rooms the object lies in that the caller may read (a version read with `?at=`
+names all of them). `room` is kept for now as the first of them; read `rooms`. When the caller may read none of the
+rooms, `rooms` is empty and `room` still names the object's first placement (only its id).
 `content` is `{"sha256", "size", "mediaType", "filename"}` when the object has content; `texts`
 names the text types it has. Lists (`GET /v1/types/{type}/objects`, `…/ends/{end}`,
 `GET /v1/rooms/{id}/objects`) answer an array of summaries
@@ -460,7 +465,7 @@ fresh key with every order.
 |---|---|
 | `POST /v1/objects`, `PATCH`/`DELETE /v1/objects/{id}` | single-operation shortcuts (`?dry_run=true`) |
 | `POST`/`DELETE /v1/objects/{id}/types/{type}` | attach / detach a type |
-| `POST /v1/objects/{id}/move` | move to a room |
+| `POST /v1/objects/{id}/move` | `{"room", "from"?}`: move to a room (see [Rooms and placements](#rooms-and-placements)) |
 | `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for history |
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
 | `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created` and `state` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
@@ -581,14 +586,14 @@ Built-in views need no definition and are listed before the module aspects:
   `_changedAt` and all attributes.
 
 
-## Filters and rights conditions
+## Filters
 
-One filter language serves the condition `when` of a right, the `where` of an aspect, named filters
-and queries. It translates into SQL; what does not translate is refused when the catalog is loaded.
+One filter language serves the `where` of an aspect, named filters, queries and the triggers of
+hooks. It translates into SQL; what does not translate is refused when the catalog is loaded.
 
 * `today()` is the calendar day in the tenant's time zone (`timeZone`, see `PUT /v1/tenant/time-zone`;
-  else `I3CM_TIMEZONE`; else UTC), in every query, view, named filter and rights condition alike:
-  a right with `due <= today()` changes at midnight local time. `now()` is a point in time and does
+  else `I3CM_TIMEZONE`; else UTC), in every query, view and named filter alike:
+  a filter with `due <= today()` changes at midnight local time. `now()` is a point in time and does
   not depend on a zone. Arithmetic goes on the right side (`due < today() - 14 days`);
   A day (`today()`, a date attribute, a day plus a quantity) compared with a point in time
   (`now()`, `_createdAt`, a date-time attribute) is read as midnight (or that time) in the same zone,
@@ -605,32 +610,14 @@ and queries. It translates into SQL; what does not translate is refused when the
   (also when the list is absent), `list in ('a', 'b')` when it contains one of the values;
   `list.count()` compares the number of values like a whole number (an absent list counts 0);
   `list.empty()` is true for an absent or empty list, `exists()` for one with a value; other
-  comparisons of a list (`<`, `>`, a list with another attribute) are refused (`path.bad_filter`).
-  This holds in rights conditions as well;
+  comparisons of a list (`<`, `>`, a list with another attribute) are refused (`path.bad_filter`);
 * paths over reference ends with at most 3 steps, to `%me` (`applicant.team.leader = %me`) or to an
   attribute of the object reached (`applicant.team.name = 'a'`, true when some object reached matches);
-  `_room` is a step to the room the object lies in directly (a `base:Room`), from there on over
-  ordinary references: `_room.roomProject.projectMembers = %me` gives a right on every object in a
-  project's room, and none after it was moved out (checked at reading). A right on `*` may carry such
-  a condition (a path that starts with `_room`): it then holds for every type in the room, except
-  that it only reads the structural types `base:Room`, `base:Group`, `base:GroupMembership`,
-  `base:Carrier` and the account types (`base:Account`, `base:PersonAccount`, `base:AgentAccount`,
-  `base:DroneAccount`, `base:DroneConfig`): writing, creating or deleting those needs a right that
-  names them (otherwise a room member could move a subroom, and the rights that hang on it, by
-  relinking `parent`). The reference from the room to the object the path goes on to
-  (`roomProject` above) needs `remove` on rooms in that room to link or unlink (see
-  [References, rights and deletion](#references-rights-and-deletion)). Known limit: references
-  further along the path that touch no room (`projectMembers` above) are linked like any other
-  reference, with write on one end and read on the other. Whoever may write the project may add
-  members to it, himself included, and with that reach what lies in its room. Give write on such
-  objects only to those who may decide this, or let the module change these references through an
-  operation that checks who asks. Other conditions need named types. The same limit holds for plus rights only: a block or minus right on
-  `*` with a condition stops the structural types as well. It counts as one of the 3 steps; there is no search up the room tree
-  (`_room.parent…` names the parent, so a member list two room levels up takes 4 steps and is
-  refused: keep a reference from the inner room to its project instead). A room is never `%me`
-  (`_room = %me` is `path.bad_room_step`). `_room` in the middle of a path is the room of the object
-  reached. Moving an object out of a room needs `remove` without a condition there; rights that hold
-  only through `_room` do not let anyone take things out;
+  `_room` is a step to a room the object lies in directly (a `base:Room`; with several placements,
+  any of them), from there on over ordinary references. It counts as one of the 3 steps; there is
+  no search up the room tree (`_room.parent…` names the parent). A room is never `%me`
+  (`_room = %me` is `path.bad_room_step`). `_room` in the middle of a path is a room of the object
+  reached;
 * `<path>._createdBy = %me`: the object reached was created by the caller
   (`applicant._createdBy = %me`);
 * texts and content: `_texts.<text type>.exists()` / `.empty()`, `_content.exists()`,
@@ -644,94 +631,125 @@ and queries. It translates into SQL; what does not translate is refused when the
   attached the attribute is absent (`empty()` is true, comparisons are false); attributes of hosts an
   object is guaranteed to carry (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one
   type) are names of the type itself, in filters as in name rules (display names);
-* named filters: `@name` (a filter of the module that writes the condition, view or filter) or
+* named filters: `@name` (a filter of the module that writes the view or filter) or
   `@ns:name`, defined in the module's catalog (see [modules](modules.md)); a named filter on a type
   applies to its subtypes as well. Named filters and attachable types of modules not active in the
   tenant do not exist for its filters.
 
-`%me` is the account or any of its groups. A **right with a condition** applies only to objects for
-which it holds; conditions are plus rights on named types and grant read, write and delete on existing
-objects, and create and place on the **end state of the order**: a conditional `create` (or `place`)
-is decided after all operations of the order, on the object as it then is (with its links), so
-"create documents below a step whose lead I am" is one order of `create` and `link`; a refused one
-answers `rights.denied` with the object's `id`. Remove and grant need unconditional rights. A right on a type applies to that
-type's part of every object carrying it, also of objects of a subtype; the subtype's own part needs a
-right on the subtype. A **query** over the API or from module code (`where` of `query`) may follow one
+`%me` is the account or any of its groups. Rights carry no conditions: they come from profiles
+assigned at rooms (see [Rooms and placements](#rooms-and-placements)), and a filter never grants or
+takes a right. A **query** over the API or from module code (`where` of `query`) may follow one
 reference to `%me` but no longer paths (`query.path_not_allowed`), also not inside a named filter it
 refers to: paths in queries could reveal objects the caller cannot read. For the same reason values of
 other type parts of the object (supertype, host and attached types, their texts) count in a query, and
 in the attribute filter of `find`, only where the caller may read that part; elsewhere they are
 absent. Module code can ask `query` for the references of each result with `"references": true`.
 
-Lists combine the rooms with unconditional rights and each condition as separate branches of one
-`UNION` (no `OR` in a query) and page by key, so every page costs the same. Measured with 100,000
-objects, pages of 50, a condition with `or`, `not()` and a path of three steps: p95 3.8 ms (2.9 ms
-when nothing matches).
+Lists check rights on the placements of each object and the ancestors of those rooms, and page by
+key, so every page costs the same.
+
+## Rooms and placements
+
+An object lies in one or more rooms; each is a **placement**. `create` puts it into exactly one
+room. Rooms lie in their parent and form a tree under the root room.
+
+### Placing, removing, moving
+
+* `{"op": "place", "id": "<id>", "room": "<room id>"}` puts the object into one more room. It needs
+  `place` in the target room for each explicit type of the object (a right on `*` covers every
+  type; a right on a supertype does not place an object of a subtype). The caller must be able to
+  read the object, otherwise the answer is `object.not_found`. An object created in the same order
+  is placed with `create` in the target room as well.
+* `{"op": "remove", "id": "<id>", "room": "<room id>"}` ends a placement. It needs `remove` in
+  that room for each explicit type. The last placement is never removed (`object.last_room`), and
+  neither is one the object has through its whole (`placement.owned`). A room the object does not
+  lie in answers `object.not_in_room`. An unknown or deleted target room answers `room.unknown`.
+* `{"op": "move", "id": "<id>", "room": "<room id>", "from": "<room id>"}` is `place`, then
+  `remove` from `from`. `from` may be left out when the object has exactly one placement of its
+  own; otherwise the answer is `move.from_required`. A `from` the object does not lie in answers
+  `object.not_in_room`; `from` equal to `room` changes nothing. `POST /v1/objects/{id}/move` takes
+  `{"room", "from"?}`.
+* A block on `place` or `remove` that names any type of the object (implied types and supertypes
+  included) stops the operation.
+* Placing and removing change no data of the object: its `_version` stays.
+* Rooms, groups and group memberships lie in exactly one room. They take neither `place` nor
+  `remove` (`object.fixed_room`); a room is moved with `move`, and `move` on a group or a membership
+  is refused the same way (a membership lies in the room of its group). `base:Room` (or a subtype)
+  is neither attached to an existing object nor detached from one (`object.fixed_room`): an object
+  is a room from its creation to its deletion.
+
+### Moving a room
+
+A room lies in its parent. `move` on a room, or linking `base:Room.parent`, hangs the room under
+the new parent, with its whole subtree. `from` is ignored for a room. Both ends of
+`base:Room.parent` are rooms; a link from or to anything else is `reference.wrong_type`.
+
+* It needs `remove` on `base:Room` in the old parent and `place` on `base:Room` in the new one. For
+  a room created in the same order, `create` on rooms in the new parent suffices. It also needs
+  read on the new parent.
+* A refusal is `rights.denied` with `art` `remove` or `place` (`create` for a new room) and, for
+  `place`, the new parent as `room`; `art` `read` when the caller cannot read the new parent.
+* The root room never gets a parent (`room.root_fixed`), and a room is not hung below itself
+  (`room.cycle`). Both are reported only after the rights held.
+* Ending the parent link alone does not move the room: it stays where it is, and the link is there
+  again when the order ends, unless the same order links a new parent. Unlinking still needs
+  `remove` on rooms in the parent.
+* Write on a room renames it but does not move it. `place` and `remove` on rooms are meant for the
+  module's carrier: users ask the module to move rooms through its operations, which check who
+  may. A carrier's profile must name `place` and `remove` itself; write on rooms does not bring
+  them. The tenant administrator (`base:admin`) holds them everywhere.
+* Changes of the room tree run one at a time per tenant, and the lock is held until the order
+  commits. Put room operations at the end of an order: other orders that change rooms of the
+  tenant wait meanwhile, and one that locked the same objects before may end as `order.retry`
+  (safe to repeat).
+
+### Parts
+
+Parts (`@partOf`) lie where their whole lies: in every room of the whole, at every level of parts.
+They keep their own placements in addition.
+
+* Attaching an existing object as a part needs `place` in each room of the whole where the object
+  does not lie yet. A part created in the same order needs only `create`.
+* A placement that comes from the whole is not removed on its own (`placement.owned`). It ends when
+  the whole leaves the room or the part is detached.
+* A part that would then lie in no room refuses the order (`object.last_room`), also when it is
+  detached or its link to the whole is ended: place it in a room of its own first.
+
+### Rights
+
+Rights come only from profiles assigned to accounts and groups, and act downwards from a room: a
+right at room R covers every object with a placement in R or in a room below R.
+
+* One placement in reach of a plus right is enough.
+* A block at any placement of the object stops the action, whatever else allows it.
+* A granted `write` covers `read`. A block stops exactly the kinds it names.
+* A carrier of an assignment may read the room the assignment lies in.
+
+The details are in [Profiles, rooms and rights](../tenant-admin/profiles-and-rights.md).
 
 ## References, rights and deletion
 
 References have no direction; the end that declares a reference in TypeScript only names it.
 
 * **Linking or unlinking** a reference needs write on one of the two objects (create for an object of
-  the same order; rights paths count) and read on the other, from either side. An end at the caller's
-  own account (or one of its groups) needs no read right. References to rooms over rights paths and
-  the room tree need more (below).
+  the same order) and read on the other, from either side. An end at the caller's own account (or
+  one of its groups) needs no read right. Writing data never grants rights: the profiles decide who
+  may write which object, and the tenant administrator decides who gets a profile. Two references
+  need more: `@partOf` and the parent of a room (see [Rooms and placements](#rooms-and-placements)).
 * **Unlinking without link ids:** `{"op": "unlink", "id": "<object>", "end": "duplicateOf"}` ends
   every link at that end of the object (seen from it), `"target": "<object>"` only the one to that
   object (`reference.not_found` if there is none). The form with `reference` and the link `id` stays.
 * **Unique per room:** an attribute with `@uniqueIn("room")` is unique among the current objects of
-  the type in the same room, checked on the end state of the order (`integrity.not_unique` with
-  `existing`, the id of the other object, if the caller may read it).
-* A reference is **rights-relevant** when a condition of some profile runs over it. Linking or
-  unlinking it needs nothing more than any other reference, unless one of its ends is a room:
-  writing data never grants rights. The profiles decide who may write which object (who may set
-  `Team.leader` is whoever may write the team), and the tenant administrator decides who gets a
-  profile. A module should therefore not give write on objects its own rights paths depend on to
-  the people those paths favour.
-* **A rights-relevant reference with a room at one end** (`Project.room` with a condition
-  `_room.roomProject.projectMembers = %me`, or a reference to `*` whose end is a room) passes on
-  what lies in the room when it is linked and withdraws it when it is unlinked. Both need `remove`
-  on rooms (`base:Room`, or `*`) in that room, without a condition, and write on the other end
-  (create for an object of the same order). For a room created in the same order, `create` on
-  rooms where it is created serves instead of `remove` (write does not). Reading the room is not
-  enough, and neither is write on it. A refusal is `rights.denied` with `art` `remove` and the
-  `room`. Exception: deleting the object at the other end (or the room) ends the link with the
-  right to delete alone; deleting only withdraws what the link gave, it hands on nothing.
-* **The room tree** (`base:Room.parent`): taking a room out of its parent (unlinking `parent`)
-  needs `remove` on rooms in that parent; hanging it under a parent (linking `parent`) needs
-  `place` on rooms in the new parent, and read on it. Moving a room is both, in one order: unlink
-  `parent`, link the new one. A room created in the same order needs `create` on rooms in the new
-  parent instead of `place`. Rights in a room cover what lies in it, not the room itself: write on
-  a room renames it but does not move it. A room that has a parent gets no second one
-  (`room.has_parent`): unlink first, in the same order. An existing room without parent (not
-  unlinked earlier in the order) is hung in only with `remove` on rooms in it as well, since that
-  hands on what lies in it. The root never gets a parent (`room.root_fixed`). Rights at the root
-  count for every room, also for one whose chain of parents does not reach the root (no parent,
-  or a cycle left by an earlier version); a cycle is repaired by unlinking `parent` of one of its
-  rooms and linking it outside. Changes of the room tree run one at a time per tenant and read the
-  tree inside the transaction, so two orders cannot close a cycle crosswise; the kernel refuses a
-  parent that would close one (`room.cycle`). A block on `remove` in the old parent or on `place`
-  in the new one stops the move. A refusal is `rights.denied` with `art` `remove` or `place`
-  (`create` for a new room) and, for `place`, the new parent as `room`; `room.has_parent` and
-  `room.root_fixed` come only after the rights (place in the new parent, read on both rooms)
-  held. A room created under a conditional `create` is hung in on that right too (decided on the
-  end state). The lock on the room tree is held until the order commits, so put room operations
-  at the end of an order: other orders that change rooms of the tenant wait meanwhile, and one
-  that locked the same objects before may end as `order.retry` (safe to repeat). A room without
-  parent can be hung in by whoever holds `place` and `remove` on rooms at the root, but what lies
-  in it gets no rights from the root until it is hung in again.
-* `place` and `remove` on rooms are meant for the module's carrier: users ask the module to move
-  or link rooms through its operations, which check who may. Until modules name these rights in
-  their profiles, a module's carrier holds them wherever one of its profiles gives it write on
-  rooms (an unconditional right on `base:Room` or `*`), in the same room, also through a group it
-  is a member of; a person holding the same profile does not. The tenant administrator (`base:admin`) holds them everywhere.
+  the type in each room the object lies in, checked on the end state of the order
+  (`integrity.not_unique` with `existing`, the id of the other object, if the caller may read it).
 * Group memberships need `grant` on the membership.
 * **Deleting** an object ends all its references at both ends. It is refused only if an object at the
   other end would fall below the minimum of its end (`integrity.violated`, `cardinality.violated`).
   Parts (`@partOf`) are deleted with their whole; the right to delete the whole suffices.
-* A **room** is deleted only when it is empty: no live object in it and no child room
+* A **room** is deleted only without child rooms and without live objects that lie only there
   (`room.not_empty` with the counts); objects deleted or moved earlier in the same order no longer
-  count.
+  count. Objects that also lie elsewhere lose this placement, and so do their parts. The root room
+  is never deleted (`room.root_fixed`).
 
 ## Writing through views
 
@@ -761,7 +779,7 @@ reactivation they work again.
 **The last administrator is protected.** An order, or the end of an assignment, that would leave the
 tenant without an active account able to grant rights at the root room is refused with 409
 `tenant.last_admin` (deleting, deactivating or detaching that account, deleting or unlinking its group
-or membership, ending the profile assignment or adding one with `-` or `block` rights). A deactivated
+or membership, ending the profile assignment or adding one with `block` rights). A deactivated
 account cannot act through module code either (impersonation, schedules). Add another administrator first.
 
 ## Signing in people

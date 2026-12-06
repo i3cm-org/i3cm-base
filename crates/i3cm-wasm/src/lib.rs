@@ -105,9 +105,6 @@ struct Shared {
     store: Store,
     session: Mutex<Option<Session>>,
     deadline_tick: u64,
-    /// Room tree of the open transaction, once an operation changed it: every frame, handle and
-    /// hook of the order works on this one (rooms created anywhere stay known everywhere).
-    rooms: std::sync::Mutex<Option<i3cm_store::context::RoomTree>>,
     /// Bound filters an object written in this order belonged to when the order first touched
     /// it (empty for objects created in it), later the state last reported to filter hooks.
     trans: std::sync::Mutex<BTreeMap<Uuid, BTreeSet<usize>>>,
@@ -161,19 +158,6 @@ impl Shared {
             o.insert("triggers".into(), json!([params]));
         }
         g.push((module.to_string(), op.to_string(), id, p));
-    }
-}
-
-impl Shared {
-    /// Take the order's current room tree into `ctx`.
-    fn rooms_in(&self, ctx: &mut Ctx) {
-        if let Some(r) = self.rooms.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            ctx.rooms = r.clone();
-        }
-    }
-    /// Publish the room tree of `ctx` as the order's current one.
-    fn rooms_out(&self, ctx: &Ctx) {
-        *self.rooms.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.rooms.clone());
     }
 }
 
@@ -567,7 +551,6 @@ fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
         store: store.clone(),
         session: Mutex::new(Some(session)),
         deadline_tick: now + ORDER_TIMEOUT.as_millis() as u64 / TICK_MS,
-        rooms: std::sync::Mutex::new(None),
         trans: std::sync::Mutex::new(BTreeMap::new()),
         puts: std::sync::atomic::AtomicU32::new(0),
         worker_running: std::sync::atomic::AtomicBool::new(false),
@@ -587,9 +570,6 @@ async fn execute_with(inner: &Arc<Inner>, store: &Store, ctx: &mut Ctx, order: &
 
 /// A generic order with hooks inside an already open session.
 async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &mut Ctx, order: &Order) -> IResult<OrderResult> {
-    // a context used for an earlier order: its room tree is read again under the lock
-    ctx.rooms.fresh = false;
-    let rooms_before = ctx.rooms.clone();
     let shared = shared_with(inner, store, session);
     let res = async {
         // the first failed order or call of a hook comes first, and nothing runs on after it: a
@@ -622,9 +602,6 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
             Err(e)
         }
     };
-    if out.is_err() || order.dry_run {
-        ctx.rooms = rooms_before;
-    }
     out
 }
 
@@ -669,9 +646,6 @@ impl i3cm_store::OrderRunner for HookRunner {
             };
             let mut session = session;
             session.mark_lifecycle();
-            // conditional rights the carrier uses are checked against the carrier, not against
-            // the identity of the activation or sync the hooks run in
-            let mark = session.deferred_mark();
             for h in hooks {
                 // the audit names the carrier the hook runs as, beside the order's own identity
                 if let Err(e) = session.audit(&ctx, 0, Some(module), Some(&h.op), "lifecycle", Some(on)).await {
@@ -679,11 +653,6 @@ impl i3cm_store::OrderRunner for HookRunner {
                     return Err(e);
                 }
                 session = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, false).await?.0;
-            }
-            if let Err(e) = session.check_deferred_since(store, &ctx, mark).await {
-                session.discard_staged(store);
-                session.abort().await;
-                return Err(e.with("module", module));
             }
             Ok(session)
         })
@@ -823,7 +792,6 @@ fn hooks_for_link<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, p
 async fn run_commit_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
     let todo: Vec<CommitHook> = shared.commit.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for (module, op, _, params) in todo {
-        shared.rooms_in(ctx);
         hook_frame(rt, shared, ctx, &module, &op, 0, false, params).await?;
     }
     Ok(())
@@ -995,7 +963,6 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                         }
                     }
                     hook_frame(rt, shared, ctx, module, &h.op, round, true, params).await?;
-                    shared.rooms_in(ctx);
                 }
             }
         }
@@ -1019,7 +986,6 @@ fn hook_op_json(op: &Op) -> Value {
 /// Before hooks get read-only handles and may reject the order; after hooks may write in the
 /// same order. Any failing hook aborts the order.
 async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: &Op, depth: u32) -> IResult<Option<Uuid>> {
-    shared.rooms_in(ctx);
     let ev = hook_event(shared, ctx, op).await?;
     let links = link_events(shared, ctx, &rt.model, op).await?;
     let op_json = hook_op_json(op);
@@ -1043,7 +1009,6 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
         let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
         let r = s.apply(&shared.store, ctx, op).await;
         // also after a failed operation: what it did stays in the open transaction
-        shared.rooms_out(ctx);
         r?
     };
     if let Some(c) = created {
@@ -1054,7 +1019,6 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "after", types, tt.as_deref()) {
             let params = json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
             hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
-            shared.rooms_in(ctx);
         }
         // one event counts once per hook operation and type, however many of its hooks match it
         let mut noted: Vec<(&str, &str, Value)> = vec![];
@@ -1070,7 +1034,6 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     for le in &links {
         for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "after", &le.1, &le.3) {
             hook_frame(rt, shared, ctx, module, &h.op, depth, true, link_params("after", h, le)).await?;
-            shared.rooms_in(ctx);
         }
         let mut noted: Vec<(&str, &str, Value)> = vec![];
         for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "commit", &le.1, &le.3) {
@@ -1219,10 +1182,8 @@ impl HostState {
             .hint("name the object differently"))));
         }
         let mut created = Map::new();
-        // rooms created or moved anywhere in this order (other calls, hooks, other handles)
-        self.order.rooms_in(&mut ctx);
         // `room` may name a room of this module
-        let named = ops.iter().any(|o| matches!(o, Op::Create { room: Some(r), .. } | Op::Move { room: r, .. } if Uuid::parse_str(r).is_err()));
+        let named = ops.iter().any(|o| matches!(o, Op::Create { room: Some(r), .. } | Op::Move { room: r, .. } | Op::Place { room: r, .. } | Op::Remove { room: r, .. } if Uuid::parse_str(r).is_err()));
         let ops: Vec<Op> = if named {
             let rooms = {
                 let g = self.order.session.lock().await;
@@ -1235,7 +1196,12 @@ impl HostState {
             ops.into_iter()
                 .map(|o| match o {
                     Op::Create { local, room: Some(r), types } if rooms.contains_key(&r) => Op::Create { local, room: Some(rooms[&r].to_string()), types },
-                    Op::Move { id, room } if rooms.contains_key(&room) => Op::Move { id, room: rooms[&room].to_string() },
+                    Op::Move { id, room, from } if rooms.contains_key(&room) || from.as_ref().is_some_and(|f| rooms.contains_key(f)) => {
+                        let named = |r: String| rooms.get(&r).map(|u| u.to_string()).unwrap_or(r);
+                        Op::Move { id, room: named(room), from: from.map(named) }
+                    }
+                    Op::Place { id, room } if rooms.contains_key(&room) => Op::Place { id, room: rooms[&room].to_string() },
+                    Op::Remove { id, room } if rooms.contains_key(&room) => Op::Remove { id, room: rooms[&room].to_string() },
                     o => o,
                 })
                 .collect()
@@ -1257,7 +1223,6 @@ impl HostState {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    self.table.get_mut(&s)?.ctx.rooms = ctx.rooms.clone();
                     return Ok(Err(err(e.with("op_index", i))));
                 }
             }
@@ -1267,8 +1232,6 @@ impl HostState {
                 let _ = sess.audit(&ctx, depth as i32, Some(&module), Some(&op_name), "order", target.as_deref()).await;
             }
         }
-        // rooms created or moved by this call stay known to later calls of the same operation
-        self.table.get_mut(&s)?.ctx.rooms = ctx.rooms.clone();
         // a look ahead without judgement: values unique per room (`@uniqueIn`) the objects of this
         // call share with an existing object now; the check at the end of the order decides
         // without any attribute unique per room in the catalog there is nothing to look for
@@ -1405,12 +1368,9 @@ impl HostState {
         Ok(v.to_string())
     }
 
-    /// The handle, with the order's current room tree (rooms created by other frames, hooks or
-    /// handles of the same order are known to reads and writes alike).
+    /// The handle.
     fn conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
-        let mut c = self.table.get(r)?.clone();
-        self.order.rooms_in(&mut c.ctx);
-        Ok(c)
+        Ok(self.table.get(r)?.clone())
     }
 }
 
@@ -1697,8 +1657,7 @@ impl HostConnection for HostState {
     }
 
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let mut ctx = self.conn(&s)?.ctx;
-        self.order.rooms_in(&mut ctx);
+        let ctx = self.conn(&s)?.ctx;
         let Ok(rid) = Uuid::parse_str(&room) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", room)))) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };

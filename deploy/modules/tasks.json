@@ -61,26 +61,6 @@
       }
      ],
      "guardian": false
-    },
-    {
-     "name": "tasks:assignee",
-     "rights": [
-      {
-       "sign": "+",
-       "art": [
-        "read",
-        "write"
-       ],
-       "types": [
-        "tasks:Task",
-        "tasks:Deadline"
-       ],
-       "room": "root",
-       "when": "assignees = %me"
-      }
-     ],
-     "includes": [],
-     "guardian": false
     }
    ],
    "i18n": {

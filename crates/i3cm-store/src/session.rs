@@ -33,8 +33,8 @@ struct State {
     promote: Vec<(String, String)>,
     /// Existing objects this order has locked (row lock until commit).
     locked: BTreeSet<Uuid>,
-    /// Conditional rights to decide on the end state.
-    deferred: Vec<crate::order::Deferred>,
+    /// Locked objects whose version this order has raised (placements alone do not).
+    bumped: BTreeSet<Uuid>,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.
@@ -55,7 +55,6 @@ pub struct PendingEvent {
     pub object: Uuid,
     pub kind: String,
     pub type_name: String,
-    pub room: Option<Uuid>,
 }
 
 /// Room for the events of one order within a tenant's commit number.
@@ -219,20 +218,6 @@ impl Session {
             .with("objects", serde_json::Value::Array(objects)))
     }
 
-    /// How many conditional rights this order has recorded so far (see `check_deferred_since`).
-    pub fn deferred_mark(&self) -> usize {
-        self.state.deferred.len()
-    }
-
-    /// Check the conditional rights recorded since `from` against `ctx`, the identity that used
-    /// them (a lifecycle hook runs as a carrier inside an order of someone else), and take them
-    /// out of the end-of-order check, which runs with the order's own identity.
-    pub async fn check_deferred_since(&mut self, store: &Store, ctx: &Ctx, from: usize) -> Result<()> {
-        let tail = self.state.deferred.split_off(from.min(self.state.deferred.len()));
-        let client = self.client.as_ref().expect("session is open");
-        crate::order::check_deferred_list(store, client, ctx, &self.state.new_objects, &tail).await
-    }
-
     pub fn resolve_id(&self, s: &str) -> Option<Uuid> {
         self.state.local.get(s).copied().or_else(|| Uuid::parse_str(s).ok())
     }
@@ -267,14 +252,13 @@ impl Session {
             warnings: st.warnings,
             promote: st.promote,
             locked: st.locked,
-            deferred: st.deferred,
-            actor: Default::default(),
+            bumped: st.bumped,
         };
         let res = ex.apply(op).await;
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, deferred: ex.deferred };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -324,8 +308,6 @@ impl Session {
 
     /// Check the end state, then commit (or roll back for a dry run).
     pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
-        // the room tree read under this transaction's lock is not fresh for the next one
-        ctx.rooms.fresh = false;
         let st = std::mem::take(&mut self.state);
         let client = self.client.take().expect("session is open");
         // the last administrator first: its message says more than an integrity violation that
@@ -374,8 +356,7 @@ impl Session {
                 warnings: vec![],
                 promote: vec![],
                 locked: st.locked,
-                deferred: st.deferred,
-                actor: Default::default(),
+                bumped: st.bumped,
             };
             let res = match admin {
                 Ok(()) => ex.check_end_state().await,
@@ -414,6 +395,7 @@ impl Session {
                 }
                 store.promote_uploads(&uploads);
                 discard(store, &inline);
+                store.note_commit();
                 Ok(result)
             }
             Ok(()) => {
@@ -482,8 +464,8 @@ impl Session {
             }
             for (i, e) in events.iter().enumerate() {
                 c.execute(
-                    "INSERT INTO filter_event (tenant_id, filter, seq, object_id, kind, type_name, room_id) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-                    &[&ctx.tenant, &e.filter, &(seq * EVENTS_PER_ORDER + i as i64), &e.object, &e.kind, &e.type_name, &e.room],
+                    "INSERT INTO filter_event (tenant_id, filter, seq, object_id, kind, type_name) VALUES ($1,$2,$3,$4,$5,$6)",
+                    &[&ctx.tenant, &e.filter, &(seq * EVENTS_PER_ORDER + i as i64), &e.object, &e.kind, &e.type_name],
                 )
                 .await
                 .map_err(db)?;

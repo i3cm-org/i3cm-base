@@ -43,16 +43,59 @@ pub async fn count_trips<F: std::future::Future>(f: F) -> (F::Output, u64) {
         .await
 }
 
-/// (room, deleted_at) of an object.
-pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at: Option<i64>) -> Result<Option<(Uuid, Option<chrono::DateTime<chrono::Utc>>)>> {
+/// The state of an object: its deletion mark and where it lies.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct State {
+    pub deleted: Option<chrono::DateTime<chrono::Utc>>,
+    /// The rooms the object lies in (its placements, each room once), in a stable order.
+    pub rooms: Vec<Uuid>,
+    /// Per room in `rooms`, that room and its ancestors, root first.
+    pub places: Vec<Vec<Uuid>>,
+}
+
+impl State {
+    /// The places (ancestor lists) of the room object `rooms[i]` itself: the room lies in its
+    /// parent, so its ancestors without itself; a root lies nowhere.
+    pub fn room_places(&self, i: usize) -> Vec<Vec<Uuid>> {
+        let mut p = self.places[i].clone();
+        p.pop();
+        if p.is_empty() { vec![] } else { vec![p] }
+    }
+}
+
+/// State of an object (current, or at a version), in one query: deletion mark, placements and
+/// their ancestors. The ancestors are those of the room tree as it is now.
+pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at: Option<i64>) -> Result<Option<State>> {
     trip();
-    let sql = format!("SELECT room_id, deleted_at FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND {}", at_cond("", at, 3));
-    let row = match at {
-        None => c.query_opt(&sql, &[&tenant, &id]).await,
-        Some(v) => c.query_opt(&sql, &[&tenant, &id, &v]).await,
+    let rows = match at {
+        None => c.query("SELECT * FROM i3cm_state($1, $2)", &[&tenant, &id]).await,
+        Some(v) => c.query("SELECT * FROM i3cm_state_at($1, $2, $3)", &[&tenant, &id, &v]).await,
     }
     .map_err(db)?;
-    Ok(row.map(|r| (r.get(0), r.get(1))))
+    let Some(first) = rows.first() else { return Ok(None) };
+    let mut st = State { deleted: first.get(0), ..Default::default() };
+    for r in &rows {
+        let (Some(room), Some(anc)) = (r.get::<_, Option<Uuid>>(1), r.get::<_, Option<Uuid>>(2)) else { continue };
+        if st.rooms.last() != Some(&room) {
+            st.rooms.push(room);
+            st.places.push(vec![]);
+        }
+        let p = st.places.last_mut().expect("pushed");
+        if !p.contains(&anc) {
+            p.push(anc);
+        }
+    }
+    Ok(Some(st))
+}
+
+/// A room and its ancestors, root first (where something is created or placed in `room`).
+pub(crate) async fn anc_path<C: GenericClient>(c: &C, tenant: Uuid, room: Uuid) -> Result<Vec<Uuid>> {
+    trip();
+    let rows = c.query("SELECT anc_id FROM room_anc WHERE tenant_id=$1 AND room_id=$2 ORDER BY depth DESC", &[&tenant, &room]).await.map_err(db)?;
+    if rows.is_empty() {
+        return Err(BaseError::invalid("room.unknown", "unknown room").with("room", room.to_string()));
+    }
+    Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 
 /// Attached types (type -> implied) of an object.
@@ -101,7 +144,12 @@ const VERSIONS_OTHER_ENDS: usize = 200;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectView {
     pub id: Uuid,
+    /// The first of `rooms` (kept for clients of earlier versions).
     pub room: Uuid,
+    /// The rooms the object lies in that the caller may read (all of them for an object read at
+    /// an earlier version or by a guardian).
+    #[serde(default)]
+    pub rooms: Vec<Uuid>,
     pub deleted: bool,
     pub created_by: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -244,13 +292,14 @@ impl Store {
 
     pub(crate) async fn view<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, at: Option<i64>, lang: &str) -> Result<ObjectView> {
         let nf = || BaseError::not_found("object.not_found", "object not found").with("id", id.to_string());
-        let (room, deleted) = state_of(c, ctx.tenant, id, at).await?.ok_or_else(nf)?;
-        if deleted.is_some() && at.is_none() {
+        let st = state_of(c, ctx.tenant, id, at).await?.ok_or_else(nf)?;
+        if st.deleted.is_some() && at.is_none() {
             return Err(nf());
         }
+        let deleted = st.deleted;
         // `me` may always read its own login parts (me can always be queried after login)
         let own = id == ctx.me();
-        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        let path = st.places.clone();
         let mut set = types_of(c, ctx.tenant, id, at).await?;
         set.retain(|t, _| !ctx.inactive.contains(i3cm_core::Model::module_of(t)));
         let tables = self.model.table_types(&set.keys().cloned().collect());
@@ -353,7 +402,16 @@ impl Store {
                 m.unwrap_or_else(|| obj.get(2))
             }
         };
-        Ok(ObjectView { id, room, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version })
+        // the rooms the caller may read (an earlier state shows all of them)
+        let rooms: Vec<Uuid> = (0..st.rooms.len())
+            // only rooms the caller can see (at a version too: the room tree is the current one)
+            .filter(|i| ctx.subject.assigned_rooms.contains(&st.rooms[*i]) || ctx.subject.may(Art::Read, "base:Room", &st.room_places(*i)))
+            .map(|i| st.rooms[i])
+            .collect();
+        // the first visible room; none visible: the first placement (0.11 always named the room;
+        // only its id, no data of it)
+        let room = rooms.first().or(st.rooms.first()).copied().unwrap_or_default();
+        Ok(ObjectView { id, room, rooms, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version })
     }
 
     /// The type that names an object: an attached (not implied) type that is not a facet of
@@ -695,8 +753,8 @@ impl Store {
     pub async fn versions_page_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, after: Option<i64>, limit: i64, newest_first: bool) -> Result<(Vec<Value>, Option<i64>)> {
         use std::collections::{BTreeMap, BTreeSet};
         let limit = limit.clamp(1, MAX_VERSIONS_PAGE) as usize;
-        let v = self.view(c, ctx, id, None, "en").await?;
-        let path = ctx.rooms.path(v.room).unwrap_or_else(|_| vec![v.room]);
+        self.view(c, ctx, id, None, "en").await?;
+        let path = state_of(c, ctx.tenant, id, None).await?.map(|s| s.places).unwrap_or_default();
         // every type the object ever carried (also detached ones), as far as the catalog knows
         // it and its module is active in the tenant
         let ever: BTreeSet<String> = c
@@ -744,7 +802,7 @@ impl Store {
         let p: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&ctx.tenant, &id];
         for (sql, kind) in [
             ("SELECT created_txn FROM object WHERE tenant_id=$1 AND id=$2", "created"),
-            ("SELECT txn FROM object_change WHERE tenant_id=$1 AND object_id=$2", ""),
+            ("SELECT txn FROM object_change WHERE tenant_id=$1 AND object_id=$2 AND kind = 0", ""),
             ("SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id=$2", "state"),
             ("SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2 UNION SELECT valid_to FROM content WHERE tenant_id=$1 AND object_id=$2", "content"),
         ] {
@@ -1163,8 +1221,13 @@ impl Store {
     pub async fn room_children(&self, ctx: &Ctx, room: Uuid, lang: &str) -> Result<Vec<Summary>> {
         let c = self.client().await?;
         let mut out = vec![];
-        let mut kids: Vec<Uuid> = ctx.rooms.parent.iter().filter(|(_, p)| **p == Some(room)).map(|(k, _)| *k).collect();
-        kids.sort();
+        let kids: Vec<Uuid> = c
+            .query("SELECT room_id FROM room_anc WHERE tenant_id=$1 AND anc_id=$2 AND depth=1 ORDER BY room_id", &[&ctx.tenant, &room])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         for k in kids {
             if let Some(s) = self.summary(&**c, ctx, k, lang).await? {
                 out.push(s);
@@ -1177,7 +1240,11 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                "SELECT object_id FROM object_state WHERE tenant_id=$1 AND room_id=$2 AND valid_to IS NULL AND deleted_at IS NULL AND object_id<>$2 ORDER BY valid_from, object_id LIMIT $3 OFFSET $4",
+                // each object once: its earliest placement in the room (in the order of the index)
+                "SELECT p.object_id FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id AND q.valid_to IS NULL AND (q.valid_from, q.origin) < (p.valid_from, p.origin)) \
+                 ORDER BY p.valid_from, p.object_id LIMIT $3 OFFSET $4",
                 &[&ctx.tenant, &room, &limit, &offset],
             )
             .await
@@ -1193,11 +1260,14 @@ impl Store {
 
     pub async fn room_path(&self, ctx: &Ctx, room: Uuid, lang: &str) -> Result<Vec<Summary>> {
         let c = self.client().await?;
+        // the room itself must be readable; ancestors the caller cannot read are left out
+        if self.summary(&**c, ctx, room, lang).await?.is_none() {
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", room.to_string()));
+        }
         let mut out = vec![];
-        for r in ctx.rooms.path(room)? {
-            match self.summary(&**c, ctx, r, lang).await? {
-                Some(s) => out.push(s),
-                None => out.push(Summary { id: r, display_name: String::new(), types: vec![], link: None, value: None }),
+        for r in anc_path(&**c, ctx.tenant, room).await? {
+            if let Some(s) = self.summary(&**c, ctx, r, lang).await? {
+                out.push(s);
             }
         }
         Ok(out)
@@ -1212,19 +1282,19 @@ impl Store {
             .iter()
             .map(|r| (r.get(0), r.get(1)))
             .collect();
-        out.insert("root".into(), ctx.rooms.root);
+        out.insert("root".into(), ctx.root);
         Ok(out)
     }
 
-    pub(crate) async fn type_with<'a, C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pick: impl Fn(&str) -> bool) -> Result<(String, Vec<Uuid>, i64)> {
-        let (room, deleted) = state_of(c, ctx.tenant, id, None).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
-        if deleted.is_some() {
+    pub(crate) async fn type_with<'a, C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pick: impl Fn(&str) -> bool) -> Result<(String, Vec<Vec<Uuid>>, i64)> {
+        let st = state_of(c, ctx.tenant, id, None).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
+        if st.deleted.is_some() {
             return Err(BaseError::not_found("object.not_found", "object not found"));
         }
         let set = types_of(c, ctx.tenant, id, None).await?;
         let tables = self.model.table_types(&set.keys().cloned().collect());
         let t = tables.into_iter().find(|t| pick(t)).ok_or_else(|| BaseError::invalid("type.no_such_part", "the object has no type allowing this"))?;
-        Ok((t, ctx.rooms.path(room)?, 0))
+        Ok((t, st.places, 0))
     }
 
     /// The object exists and the caller may write its type part picked by `pick`; else the
@@ -1328,7 +1398,30 @@ impl Store {
 
     /// Assign a profile to a carrier (needs the right to grant rights).
     pub async fn assign(&self, ctx: &Ctx, profile: &str, carrier: Uuid) -> Result<Uuid> {
-        if !ctx.subject.may(Art::Grant, ANY, &[ctx.rooms.root]) && !ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &[ctx.rooms.root]) {
+        self.assign_in(ctx, profile, carrier, None).await
+    }
+
+    /// Assign a profile to a carrier in a room: its rights act from that room down (none given:
+    /// the root). Needs the right to grant in that room.
+    pub async fn assign_in(&self, ctx: &Ctx, profile: &str, carrier: Uuid, room: Option<Uuid>) -> Result<Uuid> {
+        let at = room.unwrap_or(ctx.root);
+        let path = {
+            let c = self.client().await?;
+            let live_room = c
+                .query_opt(
+                    "SELECT 1 FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name='base:Room' AND valid_to IS NULL AND deleted_at IS NULL",
+                    &[&ctx.tenant, &at],
+                )
+                .await
+                .map_err(db)?
+                .is_some();
+            if !live_room {
+                return Err(BaseError::invalid("room.unknown", "unknown room").with("room", at.to_string()));
+            }
+            anc_path(&**c, ctx.tenant, at).await?
+        };
+        let places = [path];
+        if !ctx.subject.may(Art::Grant, ANY, &places) && !ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &places) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let _turn = self.write_turn(ctx.tenant).await;
@@ -1350,7 +1443,8 @@ impl Store {
         tx.execute("INSERT INTO txn (tenant_id, id, account, seq) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &txn, &ctx.me(), &seq]).await.map_err(db)?;
         let had = self.has_admin(&*tx, ctx.tenant).await?;
         let id = Uuid::new_v4();
-        tx.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1,$2,$3,$4,$5)", &[&ctx.tenant, &id, &profile, &carrier, &txn])
+        let room_id: Option<Uuid> = room.filter(|r| *r != ctx.root);
+        tx.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from, room_id) VALUES ($1,$2,$3,$4,$5,$6)", &[&ctx.tenant, &id, &profile, &carrier, &txn, &room_id])
             .await
             .map_err(db)?;
         if had && !self.has_admin(&*tx, ctx.tenant).await? {
@@ -1362,25 +1456,25 @@ impl Store {
 
     /// Current profile assignments (`carrier` filters); needs the right to grant rights.
     pub async fn assignments(&self, ctx: &Ctx, carrier: Option<Uuid>) -> Result<Vec<Value>> {
-        if !ctx.subject.may(Art::Grant, ANY, &[ctx.rooms.root]) && !ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &[ctx.rooms.root]) {
+        if !ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]]) && !ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &[vec![ctx.root]]) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let c = self.client().await?;
         Ok(c.query(
-            "SELECT id, profile, carrier FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL AND ($2::uuid IS NULL OR carrier=$2) ORDER BY profile, carrier, id",
+            "SELECT id, profile, carrier, room_id FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL AND ($2::uuid IS NULL OR carrier=$2) ORDER BY profile, carrier, id",
             &[&ctx.tenant, &carrier],
         )
         .await
         .map_err(db)?
         .iter()
-        .map(|r| serde_json::json!({"id": r.get::<_, Uuid>(0), "profile": r.get::<_, String>(1), "carrier": r.get::<_, Uuid>(2)}))
+        .map(|r| serde_json::json!({"id": r.get::<_, Uuid>(0), "profile": r.get::<_, String>(1), "carrier": r.get::<_, Uuid>(2), "room": r.get::<_, Option<Uuid>>(3).unwrap_or(ctx.root)}))
         .collect())
     }
 
     /// End a profile assignment (needs the right to grant rights); refused when it would leave the
     /// tenant without an administrator.
     pub async fn unassign(&self, ctx: &Ctx, id: Uuid) -> Result<i64> {
-        if !ctx.subject.may(Art::Grant, ANY, &[ctx.rooms.root]) && !ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &[ctx.rooms.root]) {
+        if !ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]]) && !ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &[vec![ctx.root]]) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let _turn = self.write_turn(ctx.tenant).await;

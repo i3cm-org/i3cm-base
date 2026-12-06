@@ -49,7 +49,7 @@ impl Store {
         let mut out = Vec::new();
         for account in self.admin_candidates(c, tenant).await? {
             let ctx = self.load_ctx(c, tenant, account).await?;
-            if !ctx.subject.may(Art::Grant, ANY, &[ctx.rooms.root]) {
+            if !ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]]) {
                 continue;
             }
             let set = crate::read::types_of(c, tenant, account, None).await?;

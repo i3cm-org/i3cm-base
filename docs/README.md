@@ -79,7 +79,7 @@ the usual first steps of an integration and a good check that the documentation 
 
 1. **Upload a file and attach it to a new object** in one order: section *Uploads*, then *Orders*.
 2. **Follow a named filter** (`GET /v1/filters` lists them, for example `dms:needsMd`): read its events and resume after `events.gone`: *Events of a named
-   filter*, *Filters and rights conditions*.
+   filter*, *Filters*.
 3. **Lock two objects, change them, release one:** *Locks*.
 4. **Write with the version you read** and handle a conflict: *Versions and conflicts*.
 5. **Create a generator that clones a template** every month, with a date rule, and look at its

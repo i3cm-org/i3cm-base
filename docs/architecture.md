@@ -65,14 +65,16 @@ failure is visible on its own.
 
 ## Rights
 
-Rights are given by **profiles** (collections of rights) assigned to groups and accounts, on rooms, with
-signs `+`, `-` and `block`, inherited down the room tree. A right may carry a **rights path** that ties it
-to the data (`applicant.team.leader = %me`). Lists combine rooms and rights paths as branches of one
-`UNION` and page by key, so every page costs the same. What a caller may not read does not exist for them.
+Rights are given by **profiles** (collections of rights) assigned to groups and accounts. A right acts at
+a room, with the sign `+` or `block`, and covers every object that lies in that room or below it. An object
+lies in one or more rooms (**placements**): one placement in reach of a plus right allows, a block at any
+placement stops. Rights carry no conditions. Lists check the placements against the room tree in SQL and
+page by key, so every page costs the same. What a caller may not read does not exist for them.
 
 ## Storage
 
-PostgreSQL holds an object core table (id, tenant, room, versions, deletion) and one table per type with
+PostgreSQL holds an object core table (id, tenant, versions, deletion), the placements of each object
+(its rooms) and one table per type with
 only that type's own attributes; an object carrying several types has a row in each. References live in
 relation tables, searchable in both directions. Every change writes a new version of the changed parts
 only. Binary contents are stored once by hash; texts are indexed with trigrams for `grep`.

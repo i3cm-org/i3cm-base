@@ -1,6 +1,6 @@
-//! Per-request context: who is `me` (carriers, rights) and the room tree.
+//! Per-request context: who is `me` (carriers, rights) and the tenant's root room.
 
-use crate::schema::{ref_table, type_table};
+use crate::schema::ref_table;
 use crate::Store;
 use i3cm_core::catalog::{Art, Sign};
 use i3cm_core::rights::{EffRight, Subject};
@@ -9,51 +9,12 @@ use std::collections::{BTreeSet, HashMap};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default)]
-pub struct RoomTree {
-    pub root: Uuid,
-    pub parent: HashMap<Uuid, Option<Uuid>>,
-    /// Read inside the order's transaction under the room tree lock and kept up to date by the
-    /// order since: later changes of the tree in the same order need not read it again.
-    pub fresh: bool,
-}
-
-impl RoomTree {
-    /// Path from the root down to `room`; error if the room is unknown.
-    pub fn path(&self, room: Uuid) -> Result<Vec<Uuid>> {
-        let mut out = vec![room];
-        let mut cur = room;
-        if !self.parent.contains_key(&room) {
-            return Err(BaseError::invalid("room.unknown", "unknown room").with("room", room.to_string()));
-        }
-        while let Some(Some(p)) = self.parent.get(&cur) {
-            if out.contains(p) || out.len() > 256 {
-                break;
-            }
-            out.push(*p);
-            cur = *p;
-        }
-        out.reverse();
-        Ok(out)
-    }
-    pub fn rooms(&self) -> impl Iterator<Item = &Uuid> {
-        self.parent.keys()
-    }
-}
-
-/// For a module's carrier: an unconditional plus or minus right that writes rooms
-/// (`base:Room`, also through `*`) brings `place` and `remove` on rooms in the same room with the
-/// same sign. Blocks name exactly what they stop and bring nothing.
-fn carrier_room_moves(r: &EffRight) -> Option<EffRight> {
-    (r.cond.is_none() && r.sign != Sign::Block && r.covers(Art::Write, "base:Room") && !(r.covers(Art::Place, "base:Room") && r.covers(Art::Remove, "base:Room")))
-        .then(|| EffRight { sign: r.sign, arts: vec![Art::Place, Art::Remove], types: vec!["base:Room".into()], room: r.room, profile: r.profile.clone(), cond: None })
-}
-
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub tenant: Uuid,
     pub subject: Subject,
-    pub rooms: RoomTree,
+    /// The tenant's root room.
+    pub root: Uuid,
     /// Installed modules not active in this tenant: their types are invisible.
     pub inactive: std::collections::BTreeSet<String>,
     /// Development tenant (studio): set at creation, allowed by the operator.
@@ -150,9 +111,10 @@ impl Store {
         );
         let carriers: Vec<Uuid> = c.query(&sql, &[&tenant, &account]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
 
-        // profiles assigned to any carrier, expanded with includes
+        // profiles assigned to any carrier (with the room the assignment acts at), expanded with
+        // includes
         let rows = c
-            .query("SELECT carrier, profile FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL AND carrier = ANY($2)", &[&tenant, &carriers])
+            .query("SELECT carrier, profile, room_id FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL AND carrier = ANY($2)", &[&tenant, &carriers])
             .await
             .map_err(db)?;
         let includes: Vec<(String, String)> = c
@@ -169,21 +131,30 @@ impl Store {
                 guardians.insert(r.get::<_, String>(0));
             }
         }
-        for r in c.query("SELECT profile, sign, arts, types, room_id, cond FROM profile_right WHERE tenant_id=$1 ORDER BY profile, idx", &[&tenant]).await.map_err(db)? {
+        // a profile with a condition or a minus right (rows of an older package, until the module's
+        // 0.12 version is synced) gives nothing at all: dropping only those rows would leave its
+        // plus rights without the restrictions that came with them
+        let unsupported: BTreeSet<String> = c
+            .query("SELECT DISTINCT profile FROM profile_right WHERE tenant_id=$1 AND (cond IS NOT NULL OR sign = '-')", &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        for r in c.query("SELECT profile, sign, arts, types, room_id FROM profile_right WHERE tenant_id=$1 AND cond IS NULL AND sign <> '-' ORDER BY profile, idx", &[&tenant]).await.map_err(db)? {
+            if unsupported.contains(&r.get::<_, String>(0)) {
+                continue;
+            }
             let profile: String = r.get(0);
             let sign = match r.get::<_, String>(1).as_str() {
                 "+" => Sign::Plus,
-                "-" => Sign::Minus,
                 _ => Sign::Block,
             };
             let arts: Vec<Art> = r.get::<_, Vec<String>>(2).iter().filter_map(|a| Art::parse(a)).collect();
             // a right on a type applies to that type's part of every object carrying it, also
             // of objects of a subtype (their supertype part); never to the subtype's own part
             let types: Vec<String> = r.get(3);
-            // named filters without namespace belong to the profile's module, also where the
-            // right applies to a subtype of another module
-            let cond: Option<String> = r.get::<_, Option<String>>(5).map(|c| i3cm_core::paths::qualify_named(&c, i3cm_core::Model::module_of(&profile)));
-            profile_rights.entry(profile.clone()).or_default().push(EffRight { sign, arts, types, room: r.get(4), profile, cond });
+            profile_rights.entry(profile.clone()).or_default().push(EffRight { sign, arts, types, room: r.get(4), profile });
         }
         // profiles of modules installed but not loaded give nothing, not even what they include
         // (rows of an earlier version stay in the database)
@@ -208,30 +179,39 @@ impl Store {
         let module_carriers: BTreeSet<Uuid> =
             c.query("SELECT account FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &carriers]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         let acting_as_module = module_carriers.contains(&account);
+        let root: Uuid = c.query_opt("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.and_then(|r| r.get::<_, Option<Uuid>>(0)).unwrap_or_default();
         let mut subject = Subject { account, carriers: carriers.clone(), ..Default::default() };
         for r in rows {
             let carrier: Uuid = r.get(0);
             let profile: String = r.get(1);
+            // an assignment lies in the room it acts at; one without a room lies in the root
+            let at: Option<Uuid> = r.get(2);
+            let lies = at.unwrap_or(root);
+            if !off(&profile) && !subject.assigned_rooms.contains(&lies) {
+                subject.assigned_rooms.push(lies);
+            }
             for x in expand(&profile) {
                 if off(&x) {
                     continue;
                 }
-                if guardians.contains(&x) && !acting_as_module && !module_carriers.contains(&carrier) {
+                // the guardian role acts only from the root
+                if guardians.contains(&x) && lies == root && !acting_as_module && !module_carriers.contains(&carrier) {
                     subject.guardian = true;
                 }
                 if let Some(rs) = profile_rights.get(&x) {
                     let mine = subject.rights.entry(carrier).or_default();
-                    mine.extend(rs.iter().cloned());
-                    // moving and linking rooms needs `place` and `remove` on rooms since 0.11.2;
-                    // a module's carrier acting keeps doing it where it may write rooms, also
-                    // through a group it is a member of (transitional, until modules name these
-                    // rights themselves); a person never gets it
-                    if acting_as_module {
-                        mine.extend(rs.iter().filter_map(carrier_room_moves));
-                    }
+                    // an assignment at a room gives every right of the profile there; without a
+                    // room each right acts at the fixed room the profile names
+                    mine.extend(rs.iter().cloned().map(|mut e| {
+                        if let Some(room) = at {
+                            e.room = room;
+                        }
+                        e
+                    }));
                 }
             }
         }
+        subject.assigned_rooms.sort();
 
         // a drone acts with the abilities of its profiles, never with the right to grant rights
         if self.is_drone(c, tenant, account).await? {
@@ -244,11 +224,10 @@ impl Store {
                 }
             }
         }
-        let rooms = self.load_rooms(c, tenant).await?;
         let inactive = self.inactive_modules(c, tenant).await?;
         let (development, time_zone): (bool, Option<String>) =
             c.query_opt("SELECT development, time_zone FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| (r.get(0), r.get(1))).unwrap_or((false, None));
-        Ok(Ctx { tenant, subject, rooms, inactive, development, time_zone, order: Default::default() })
+        Ok(Ctx { tenant, subject, root, inactive, development, time_zone, order: Default::default() })
     }
 
     /// Modules of the catalog that are neither default nor activated in the tenant.
@@ -256,54 +235,5 @@ impl Store {
         let active: std::collections::BTreeSet<String> =
             c.query("SELECT name FROM module_active WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         Ok(self.model.catalog.modules.iter().filter(|m| !self.model.is_default_module(&m.name) && !active.contains(&m.name)).map(|m| m.name.clone()).collect())
-    }
-
-    pub(crate) async fn load_rooms<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<RoomTree> {
-        let m = &self.model;
-        let room_t = type_table(m.require_type("base:Room")?);
-        let parent_t = ref_table(m.ref_def("base:Room.parent").ok_or_else(|| BaseError::internal("catalog lacks base:Room.parent"))?);
-        let root: Option<Uuid> = c
-            .query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant])
-            .await
-            .map_err(db)?
-            .get(0);
-        let mut tree = RoomTree { root: root.unwrap_or_default(), parent: HashMap::new(), fresh: false };
-        for r in c
-            .query(&format!("SELECT object_id FROM {room_t} WHERE tenant_id=$1 AND valid_to IS NULL AND deleted_at IS NULL"), &[&tenant])
-            .await
-            .map_err(db)?
-        {
-            tree.parent.insert(r.get(0), None);
-        }
-        for r in c
-            .query(&format!("SELECT a_id, b_id FROM {parent_t} WHERE tenant_id=$1 AND valid_to IS NULL"), &[&tenant])
-            .await
-            .map_err(db)?
-        {
-            tree.parent.insert(r.get(0), Some(r.get(1)));
-        }
-        Ok(tree)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn right(sign: Sign, arts: &[Art], types: &[&str], cond: Option<&str>) -> EffRight {
-        EffRight { sign, arts: arts.to_vec(), types: types.iter().map(|t| t.to_string()).collect(), room: Uuid::nil(), profile: "m:carrier".into(), cond: cond.map(String::from) }
-    }
-
-    #[test]
-    fn carriers_that_write_rooms_may_move_them() {
-        let d = carrier_room_moves(&right(Sign::Plus, &[Art::Write], &["base:Room"], None)).expect("write on rooms");
-        assert_eq!((d.sign, d.arts.clone(), d.types.clone()), (Sign::Plus, vec![Art::Place, Art::Remove], vec!["base:Room".to_string()]));
-        assert!(carrier_room_moves(&right(Sign::Plus, &[Art::Write], &["*"], None)).is_some(), "`*` covers rooms");
-        assert_eq!(carrier_room_moves(&right(Sign::Minus, &[Art::Write], &["base:Room"], None)).map(|d| d.sign), Some(Sign::Minus), "a minus stays a minus");
-        assert!(carrier_room_moves(&right(Sign::Plus, &[Art::Create, Art::Read], &["base:Room"], None)).is_none(), "create alone moves nothing");
-        assert!(carrier_room_moves(&right(Sign::Plus, &[Art::Write], &["x:Doc"], None)).is_none());
-        assert!(carrier_room_moves(&right(Sign::Plus, &[Art::Write], &["base:Room"], Some("a = %me"))).is_none(), "conditions give no remove");
-        assert!(carrier_room_moves(&right(Sign::Block, &[Art::Write], &["base:Room"], None)).is_none());
-        assert!(carrier_room_moves(&right(Sign::Plus, &[Art::Write, Art::Place, Art::Remove], &["*"], None)).is_none(), "already there");
     }
 }

@@ -1,36 +1,33 @@
-//! Rights in SQL: rooms plus rights paths.
+//! Rights in SQL: rooms and their ancestors.
 //!
-//! Unconditional rights become a room filter. A rights path becomes an uncorrelated
-//! subquery that starts at `me` (its carriers) and walks the references back to the objects
-//! (`x.object_id IN (…)`), which the planner drives from `me`. Paged lists combine the room
-//! part and each path as separate branches of a `UNION` (no `OR`); aggregates
-//! use [`Store::rights_clause`], where the subqueries are evaluated once as hashed sets.
+//! The rights of `me` for one art and type are the rooms where a plus right acts (`grant`) and the
+//! rooms where a block acts (`block`, see [`i3cm_core::rights::RoomSets`]). An object is allowed
+//! when one of its placements lies in a room below (or at) a `grant` room and none lies below a
+//! `block` room: one `EXISTS` over `object_room` and `room_anc` each, no room tree in memory.
 
 use crate::context::{db, Ctx};
 use crate::schema::ref_table;
 use crate::sql::Param;
 use crate::Store;
 use i3cm_core::catalog::Art;
-use i3cm_core::paths::{rights_cond_in, RightsCond, RightsPath};
+use i3cm_core::rights::{Places, RoomSets};
 use i3cm_core::Result;
 use std::collections::BTreeMap;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
-/// What `me` may see of a type: rooms without condition, and per rights path the rooms where
-/// it applies.
+/// What `me` may do with a type part: the rooms where rights act, rooms readable as objects
+/// through an assignment there, and the rights inherited from wholes.
 #[derive(Debug, Clone, Default)]
 pub struct Access {
     /// The type part the access is for (the table `x` of the queries).
     pub t: String,
-    pub rooms: Vec<Uuid>,
-    pub paths: Vec<(RightsCond, Vec<Uuid>)>,
-    /// Blocks with a condition and the rooms where they apply: objects they hold for are left
-    /// out of every branch.
-    pub blocks: Vec<(RightsCond, Vec<Uuid>)>,
-    /// Rooms where a block without condition stops `art` on the type: no inherited right reaches
-    /// parts there.
-    pub blocked_rooms: Vec<Uuid>,
+    pub sets: RoomSets,
+    /// Rooms whose room object may be read because a carrier of `me` holds an assignment there
+    /// (only for reading `base:Room`).
+    pub own_rooms: Vec<Uuid>,
+    /// The tenant's root: a grant there covers every placed object without asking for its rooms.
+    pub root: Uuid,
     /// Parts that take the rights of their whole (`@inheritsRights`): per reference, the access
     /// to the whole's type.
     pub inherited: Vec<(String, Access)>,
@@ -38,7 +35,7 @@ pub struct Access {
 
 impl Access {
     pub fn is_empty(&self) -> bool {
-        self.rooms.is_empty() && self.paths.is_empty() && self.inherited.is_empty()
+        self.sets.is_empty() && self.own_rooms.is_empty() && self.inherited.iter().all(|(_, w)| w.is_empty())
     }
 }
 
@@ -65,46 +62,31 @@ enum TimeKind {
 }
 
 /// The table of a step and its two columns (from the current object, to the next): a reference
-/// table, or for `_room` the object's state with its room.
+/// table, or for `_room` the object's placements.
 pub(crate) fn step_table(m: &i3cm_core::Model, s: &Step) -> (String, &'static str, &'static str) {
     if s.is_room() {
-        return ("object_state".to_string(), "object_id", "room_id");
+        return ("object_room".to_string(), "object_id", "room_id");
     }
     let (a, b) = if s.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
     (ref_table(m.ref_def(&s.reference).expect("checked reference")), a, b)
 }
 
-/// `SELECT <object id> FROM …` for the objects a rights path reaches from `me`. `$1` is the
-/// tenant, `$me` the parameter number of the carrier array.
-pub fn path_ids_sql(rp: &RightsPath, m: &i3cm_core::Model, me: usize) -> String {
-    let n = rp.steps.len();
-    let tab = |i: usize| step_table(m, &rp.steps[i]).0;
-    let ends = |i: usize| -> (&'static str, &'static str) {
-        let (_, a, b) = step_table(m, &rp.steps[i]);
-        (a, b)
-    };
-    let cur = |i: usize| ends(i).0;
-    let next = |i: usize| ends(i).1;
-    // r0 is the first step from the object; the last step must reach one of me's carriers
-    let mut sql = format!("SELECT r0.{} FROM {} r0", cur(0), tab(0));
-    for i in 1..n {
-        sql.push_str(&format!(
-            " JOIN {t} r{i} ON r{i}.tenant_id=r0.tenant_id AND r{i}.{c}=r{p}.{nx} AND r{i}.valid_to IS NULL",
-            t = tab(i),
-            c = cur(i),
-            p = i - 1,
-            nx = next(i - 1)
-        ));
-    }
-    sql.push_str(&format!(" WHERE r0.tenant_id=$1 AND r0.valid_to IS NULL AND r{}.{} = ANY(${me})", n - 1, next(n - 1)));
-    sql
+/// `EXISTS`: object `x` has a current placement in a room below (or at) one of the rooms in
+/// parameter `$n`.
+pub(crate) fn placed_below(n: usize) -> String {
+    format!(
+        // the rooms below are expanded once per query (an InitPlan; room ids are unique across
+        // tenants), each row then only looks up its placements
+        "EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.valid_to IS NULL \
+         AND p.room_id = ANY(ARRAY(SELECT a.room_id FROM room_anc a WHERE a.anc_id = ANY(${n}))))"
+    )
 }
 
 /// Creation time of the entry object `x`.
 const CREATED_AT: &str = "(SELECT ob.created_at FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id=x.object_id)";
 
 impl Store {
-    /// Rooms and rights paths under which `me` may perform `art` on type `t`.
+    /// The rooms under which `me` may perform `art` on type `t`.
     pub fn access(&self, ctx: &Ctx, art: Art, t: &str) -> Result<Access> {
         self.access_at(ctx, art, t, 0)
     }
@@ -126,36 +108,14 @@ impl Store {
     }
 
     fn access_at(&self, ctx: &Ctx, art: Art, t: &str, depth: usize) -> Result<Access> {
-        let mut a = Access { t: t.to_string(), ..Access::default() };
+        let mut a = Access { t: t.to_string(), root: ctx.root, ..Access::default() };
         // types of modules not active in the tenant do not exist for it
         if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
             return Ok(a);
         }
-        let mut by_cond: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
-        let mut by_block: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
-        for r in ctx.rooms.rooms() {
-            let path = match ctx.rooms.path(*r) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            match ctx.subject.decide(art, t, &path) {
-                i3cm_core::rights::Decision::Allowed { .. } => a.rooms.push(*r),
-                i3cm_core::rights::Decision::Blocked { .. } => a.blocked_rooms.push(*r),
-                i3cm_core::rights::Decision::Denied => {
-                    for c in ctx.subject.conds(art, t, &path) {
-                        by_cond.entry(c).or_default().push(*r);
-                    }
-                }
-            }
-            for c in ctx.subject.block_conds(art, t, &path) {
-                by_block.entry(c).or_default().push(*r);
-            }
-        }
-        for (c, rooms) in by_cond {
-            a.paths.push((rights_cond_in(&self.model, t, &c, i3cm_core::Model::module_of(t), &ctx.inactive)?, rooms));
-        }
-        for (c, rooms) in by_block {
-            a.blocks.push((rights_cond_in(&self.model, t, &c, i3cm_core::Model::module_of(t), &ctx.inactive)?, rooms));
+        a.sets = ctx.subject.room_sets(art, t);
+        if art == Art::Read && t == ROOM {
+            a.own_rooms = ctx.subject.assigned_rooms.clone();
         }
         if depth < INHERIT_DEPTH {
             for r in self.inherit_refs(art, t) {
@@ -168,83 +128,52 @@ impl Store {
         Ok(a)
     }
 
-    /// ` AND NOT …` for the blocks with a condition of an access (none: empty).
-    fn block_sql(&self, a: &Access, me: &mut Option<usize>, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
-        let mut out = String::new();
-        for (rc, rooms) in &a.blocks {
-            params.push(Box::new(rooms.clone()));
-            let r = params.len();
-            out.push_str(&format!(" AND NOT COALESCE(s.room_id = ANY(${r}) AND {}, false)", self.cond_sql(rc, &a.t, me, ctx, params)?));
+    /// ` AND NOT …` for the blocks of an access (none: empty).
+    fn block_sql(a: &Access, params: &mut Vec<Param>) -> String {
+        if a.sets.block.is_empty() {
+            return String::new();
         }
-        Ok(out)
+        params.push(Box::new(a.sets.block.clone()));
+        format!(" AND NOT {}", placed_below(params.len()))
     }
 
     /// Condition on the part `x` for the rights inherited from its whole over reference `r`: the
-    /// whole is reached with its own access (inner `s` and `x` are the whole's).
-    fn inherited_sql(&self, reference: &str, w: &Access, blocked_rooms: &[Uuid], ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
+    /// whole is reached with its own access (inner `x` is the whole).
+    fn inherited_sql(&self, reference: &str, w: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
         let def = self.model.ref_def(reference).ok_or_else(|| i3cm_core::BaseError::internal("inherited reference missing"))?;
         let wtb = crate::schema::type_table(self.model.require_type(&w.t)?);
-        let mut not_blocked = String::new();
-        if !blocked_rooms.is_empty() {
-            params.push(Box::new(blocked_rooms.to_vec()));
-            not_blocked = format!(" AND NOT s.room_id = ANY(${})", params.len());
-        }
         let whole = self.rights_clause(w, ctx, params)?;
         Ok(format!(
             "x.object_id IN (SELECT r0.a_id FROM {rt} r0 JOIN object_state s ON s.tenant_id=r0.tenant_id AND s.object_id=r0.b_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
              JOIN {wtb} x ON x.tenant_id=r0.tenant_id AND x.object_id=r0.b_id AND x.valid_to IS NULL AND x.deleted_at IS NULL \
-             WHERE r0.tenant_id=$1 AND r0.valid_to IS NULL AND {whole}){not_blocked}",
+             WHERE r0.tenant_id=$1 AND r0.valid_to IS NULL AND {whole})",
             rt = ref_table(def)
         ))
     }
 
-    /// SQL for one rights condition on the entry object `x` of type `t`. The carrier array is
-    /// pushed once, when the first path condition needs it (`me` keeps its parameter number).
-    fn cond_sql(&self, rc: &RightsCond, t: &str, me: &mut Option<usize>, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
-        Ok(match rc {
-            RightsCond::Path(rp) => {
-                let n = match *me {
-                    Some(n) => n,
-                    None => {
-                        params.push(Box::new(ctx.subject.carriers.clone()));
-                        *me = Some(params.len());
-                        params.len()
-                    }
-                };
-                // `_room.…`: the object's room (the outer state `s`, already joined) is one of the
-                // rooms the rest of the path reaches from `me`; the planner starts from the few
-                // rooms instead of probing every object's state
-                if rp.steps.len() > 1 && rp.steps[0].is_room() {
-                    let rest = RightsPath {
-                        type_name: "base:Room".into(),
-                        steps: rp.steps[1..].to_vec(),
-                    };
-                    format!("s.room_id IN ({})", path_ids_sql(&rest, &self.model, n))
-                } else {
-                    format!("x.object_id IN ({})", path_ids_sql(rp, &self.model, n))
-                }
-            }
-            RightsCond::Filter(f) => self.filter_sql(f, t, ctx, params)?,
-        })
+    /// The direct (not inherited) branches of an access, each a condition on `x`.
+    fn direct_branches(a: &Access, params: &mut Vec<Param>) -> Vec<String> {
+        let mut out = vec![];
+        if a.sets.all || a.sets.grant.contains(&a.root) {
+            // everything placed lies below the root
+            out.push("true".to_string());
+        } else if !a.sets.grant.is_empty() {
+            params.push(Box::new(a.sets.grant.clone()));
+            out.push(placed_below(params.len()));
+        }
+        if !a.own_rooms.is_empty() {
+            params.push(Box::new(a.own_rooms.clone()));
+            out.push(format!("x.object_id = ANY(${})", params.len()));
+        }
+        out
     }
 
-    /// One boolean SQL condition on `s.room_id` (object state) and `x.object_id` for aggregate
-    /// queries. Pushes its parameters; `$1` must be the tenant.
+    /// One boolean SQL condition on `x.object_id` (the object's state `s` joined as well, for
+    /// callers that need it). Pushes its parameters; `$1` must be the tenant.
     pub fn rights_clause(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
-        let mut parts = vec![];
-        if !a.rooms.is_empty() {
-            params.push(Box::new(a.rooms.clone()));
-            parts.push(format!("s.room_id = ANY(${})", params.len()));
-        }
-        let mut me = None;
-        for (rc, rooms) in &a.paths {
-            params.push(Box::new(rooms.clone()));
-            let r = params.len();
-            parts.push(format!("(s.room_id = ANY(${r}) AND {})", self.cond_sql(rc, &a.t, &mut me, ctx, params)?));
-        }
+        let mut parts = Self::direct_branches(a, params);
         for (reference, w) in &a.inherited {
-            let s = self.inherited_sql(reference, w, &a.blocked_rooms, ctx, params)?;
-            // the part's room (outer `s`) is tested in the subquery's own scope for blocks
+            let s = self.inherited_sql(reference, w, ctx, params)?;
             parts.push(format!("({s})"));
         }
         let any = match parts.len() {
@@ -252,29 +181,18 @@ impl Store {
             1 => parts.pop().unwrap(),
             _ => format!("({})", parts.join(" OR ")),
         };
-        let blocks = self.block_sql(a, &mut me, ctx, params)?;
+        let blocks = Self::block_sql(a, params);
         Ok(if blocks.is_empty() { any } else { format!("({any}{blocks})") })
     }
 
     /// Branch conditions for a paged `UNION`: one per part of the access, each a condition on
-    /// `s` and `x` without `OR`. Pushes the parameters.
+    /// `x` without `OR`. Pushes the parameters.
     pub fn rights_branches(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<Vec<String>> {
-        let mut out = vec![];
-        if !a.rooms.is_empty() {
-            params.push(Box::new(a.rooms.clone()));
-            out.push(format!("s.room_id = ANY(${})", params.len()));
-        }
-        let mut me = None;
-        for (rc, rooms) in &a.paths {
-            params.push(Box::new(rooms.clone()));
-            let r = params.len();
-            out.push(format!("s.room_id = ANY(${r}) AND {}", self.cond_sql(rc, &a.t, &mut me, ctx, params)?));
-        }
+        let mut out = Self::direct_branches(a, params);
         for (reference, w) in &a.inherited {
-            out.push(self.inherited_sql(reference, w, &a.blocked_rooms, ctx, params)?);
+            out.push(self.inherited_sql(reference, w, ctx, params)?);
         }
-        // blocks with a condition leave their objects out of every branch
-        let blocks = self.block_sql(a, &mut me, ctx, params)?;
+        let blocks = Self::block_sql(a, params);
         if !blocks.is_empty() {
             for b in &mut out {
                 b.push_str(&blocks);
@@ -283,13 +201,12 @@ impl Store {
         Ok(out)
     }
 
-    /// May `me` perform `art` on type part `t` of object `id` in a room with this path?
-    /// Unconditional rights first, then the rights paths for this object.
-    pub async fn may_obj<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, path: &[Uuid], id: Uuid) -> Result<bool> {
+    /// May `me` perform `art` on type part `t` of object `id`, which lies at `places`?
+    pub async fn may_obj<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
         // the object itself, then (parts with `@inheritsRights`) its wholes, a few levels up
-        let mut todo: Vec<(String, Vec<Uuid>, Uuid, usize)> = vec![(t.to_string(), path.to_vec(), id, 0)];
-        while let Some((t, path, id, depth)) = todo.pop() {
-            match self.may_obj_direct(c, ctx, art, &t, &path, id).await? {
+        let mut todo: Vec<(String, Vec<Vec<Uuid>>, Uuid, usize)> = vec![(t.to_string(), places.to_vec(), id, 0)];
+        while let Some((t, places, id, depth)) = todo.pop() {
+            match self.may_obj_direct(ctx, art, &t, &places, id) {
                 Direct::Yes => return Ok(true),
                 Direct::Blocked => continue,
                 Direct::No => {}
@@ -302,55 +219,30 @@ impl Store {
                 let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
                 for row in c.query(&sql, &[&ctx.tenant, &id]).await.map_err(db)? {
                     let w: Uuid = row.get(0);
-                    let Some((room, None)) = crate::read::state_of(c, ctx.tenant, w, None).await? else { continue };
-                    let Ok(wp) = ctx.rooms.path(room) else { continue };
-                    todo.push((r.target.type_name.clone(), wp, w, depth + 1));
+                    let Some(st) = crate::read::state_of(c, ctx.tenant, w, None).await? else { continue };
+                    if st.deleted.is_some() {
+                        continue;
+                    }
+                    todo.push((r.target.type_name.clone(), st.places, w, depth + 1));
                 }
             }
         }
         Ok(false)
     }
 
-    /// Does one rights condition hold for object `id` (type part `t`)?
-    pub(crate) async fn cond_holds<C: GenericClient>(&self, c: &C, ctx: &Ctx, t: &str, cond: &str, id: Uuid) -> Result<bool> {
-        crate::read::trip();
-        Ok(match rights_cond_in(&self.model, t, cond, i3cm_core::Model::module_of(t), &ctx.inactive)? {
-            RightsCond::Path(rp) => {
-                let sql = format!("SELECT EXISTS (SELECT 1 WHERE $2::uuid IN ({}))", path_ids_sql(&rp, &self.model, 3));
-                c.query_one(&sql, &[&ctx.tenant, &id, &ctx.subject.carriers]).await.map_err(db)?.get(0)
-            }
-            RightsCond::Filter(f) => {
-                let mut params: Vec<Param> = vec![Box::new(ctx.tenant), Box::new(id)];
-                let cond_sql = self.filter_sql(&f, t, ctx, &mut params)?;
-                let tb = crate::schema::type_table(self.model.require_type(t)?);
-                let sql = format!("SELECT EXISTS (SELECT 1 FROM {tb} x WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {cond_sql})");
-                c.query_one(&sql, &crate::sql::refs(&params)).await.map_err(db)?.get(0)
-            }
-        })
-    }
-
     /// The rights of `me` on this object's type part alone (no inheritance).
-    async fn may_obj_direct<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, path: &[Uuid], id: Uuid) -> Result<Direct> {
-        if matches!(ctx.subject.decide(art, t, path), i3cm_core::rights::Decision::Blocked { .. }) {
-            return Ok(Direct::Blocked);
+    fn may_obj_direct(&self, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Direct {
+        match ctx.subject.decide(art, t, places) {
+            i3cm_core::rights::Decision::Blocked { .. } => Direct::Blocked,
+            i3cm_core::rights::Decision::Allowed { .. } => Direct::Yes,
+            // an assignment in a room lets its holders read the room
+            i3cm_core::rights::Decision::Denied if art == Art::Read && t == ROOM && ctx.subject.assigned_rooms.contains(&id) => Direct::Yes,
+            i3cm_core::rights::Decision::Denied => Direct::No,
         }
-        // a block with a condition stops the objects it holds for
-        for cond in ctx.subject.block_conds(art, t, path) {
-            if self.cond_holds(c, ctx, t, &cond, id).await? {
-                return Ok(Direct::Blocked);
-            }
-        }
-        if ctx.subject.may(art, t, path) {
-            return Ok(Direct::Yes);
-        }
-        for cond in ctx.subject.conds(art, t, path) {
-            if self.cond_holds(c, ctx, t, &cond, id).await? {
-                return Ok(Direct::Yes);
-            }
-        }
-        Ok(Direct::No)
     }
 }
+
+const ROOM: &str = "base:Room";
 
 impl Store {
     /// The live parts of `whole`, transitively (what deleting it deletes as well).

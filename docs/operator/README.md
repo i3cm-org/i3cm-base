@@ -212,6 +212,20 @@ Checks that became stricter (a module that passed before may be refused on insta
   `place` and `remove` on rooms in the same room (not stored, not shown in the profiles), and
   `base:admin` has them everywhere. People whose profiles only wrote rooms lose these moves
   ([CHANGELOG.md](../../CHANGELOG.md)).
+- **0.12:** an object lies in one or more rooms (placements). Existing data is migrated once, at
+  the first start: each room lies under its old parent, a room whose parents do not reach the root
+  (no parent, or a cycle) is hung under the root, objects lie in their old room, and parts follow
+  their whole. Take a backup first.
+- **0.12:** rights carry no conditions and no minus rights. A module whose profiles have a `when`
+  condition (also a `_room` path) or a right with the sign `-` no longer loads
+  (`module.conditions_unsupported`, listed in `GET /v1/modules` with `loadError`); such rights
+  give nothing after the upgrade. Install a version of the module without them. The bundled
+  profiles `tasks:assignee` and `dms:sourceReader` are gone; assign a profile at a room instead.
+- **0.12:** a module's carrier no longer gets `place` and `remove` on rooms from write on rooms.
+  Its profile names them. A module that moves rooms as its
+  carrier and does not name them answers `rights.denied` until it is updated.
+- **0.12:** ending the parent link of a room no longer takes it out of the tree: the room stays
+  where it is. `room.has_parent` is gone: linking a new parent, or `move` on the room, moves it.
 - **0.11.3:** with an office offer, run `offers enable <offer>` again after the upgrade (an office
   run elsewhere: `offers external`): the overlays are new and `offers/office.env` gains
   `I3CM_OFFICE_OFFER`; `i3cm-server offers check` reports `FAIL` until then. An `image:` line in

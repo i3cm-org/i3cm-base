@@ -188,7 +188,12 @@ impl Store {
         let c = self.client().await?;
         let set = types_of(&**c, ctx.tenant, parent, None).await?;
         let room: Option<Uuid> = c
-            .query_opt("SELECT room_id FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&ctx.tenant, &parent])
+            // the new file lies in the first room of its folder (its own placement before any other)
+            .query_opt(
+                "SELECT p.room_id FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE p.tenant_id=$1 AND p.object_id=$2 AND p.valid_to IS NULL ORDER BY p.origin, p.valid_from, p.room_id LIMIT 1",
+                &[&ctx.tenant, &parent],
+            )
             .await
             .map_err(db)?
             .map(|r| r.get(0));

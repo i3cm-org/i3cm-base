@@ -7,7 +7,7 @@ agents get. All of it goes through the same API as everything else; `init-tenant
 | Page | Content |
 |---|---|
 | this page | modules, groups, tokens for agents |
-| [profiles-and-rights.md](profiles-and-rights.md) | profiles, rooms, rights paths |
+| [profiles-and-rights.md](profiles-and-rights.md) | profiles, rooms, placements, rights |
 
 ## Modules
 
@@ -63,7 +63,7 @@ A tenant always keeps an administrator who can get in: an active person account 
 on all types at the root room and holds a valid token or device (not revoked, not expired, used within
 90 days). An order that would remove the last one (deleting or deactivating the account, detaching its
 account type, deleting its group or membership, unlinking the membership, ending or overriding its
-profile assignment with `-` or `block` rights) is refused with `tenant.last_admin`, and so is revoking
+profile assignment with `block` rights) is refused with `tenant.last_admin`, and so is revoking
 that administrator's last token or device. The same measure applies everywhere: deactivating the start
 administrator while the second one has not yet redeemed an invitation is refused. Make another person an
 administrator and let them sign in first. If all administrators lost their way in anyway, the operator
@@ -71,7 +71,7 @@ issues a new start token (`i3cm-server create-token`).
 
 ## Time zone
 
-`today()` in views, filters and rights conditions is the calendar day in the tenant's time zone. Set
+`today()` in views and filters is the calendar day in the tenant's time zone. Set
 it as a tenant administrator with `PUT /v1/tenant/time-zone {"timeZone": "Europe/Berlin"}` (an IANA
 name, with summer time); `{"timeZone": null}` falls back to the server's `I3CM_TIMEZONE`, else UTC.
 `GET /v1/me` shows it under `_tenant.timeZone`. The change is in force from the next query and is

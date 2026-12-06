@@ -162,7 +162,7 @@ frame: the console links to the operator page (below), where the same component 
   their includes, the carriers with their profiles, the types that imprint themselves on existing
   objects, and every right of the module's profiles. Rights are coloured as the server colours
   them: **red** for a plus right outside the module's own rooms (the root room or a room of another
-  module) or on types of other modules or `*`, **green** otherwise; minus and block rights are
+  module) or on types of other modules or `*`, **green** otherwise; block rights are
   always green. A red right names its reason as text. Development-only modules are named in the
   preview; the server refuses them outside a development tenant (`module.development_only`).
 * **Red beyond the rights:** the preview also marks as red what reaches beyond the module without
@@ -197,7 +197,7 @@ frame: the console links to the operator page (below), where the same component 
   a required module is not installed or the modules form a cycle. "Activate" is disabled while a
   check runs.
 * **Rights after a dry run** (`mergeRights`): rows are matched by profile, rights, types and
-  room. A row the server lists takes the server's colour; sign, condition and the reasons of a
+  room. A row the server lists takes the server's colour; sign and the reasons of a
   red row stay from the catalog, because the answer does not carry them. A row the server marks
   red for which the catalog gives no reason gets the reason "the server marks it as beyond the
   module". A row only the server lists is added (its sign shown as "—", and the reason above if
