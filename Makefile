@@ -1,4 +1,4 @@
-.PHONY: catalog test test-typecat doccheck loadtest dev worker-example wit-package
+.PHONY: catalog test test-typecat test-ui clippy doccheck loadtest dev worker-example wit-package
 
 catalog:
 	cd tools/typecat && npm ci --no-audit --no-fund >/dev/null
@@ -7,10 +7,16 @@ catalog:
 test-typecat:
 	cd tools/typecat && npm test
 
+test-ui:
+	node --test ui/test/*.test.mjs
+
+clippy: catalog
+	cargo clippy --workspace --all-targets -- -D warnings
+
 doccheck:
 	node tools/doccheck.mjs
 
-test: catalog test-typecat doccheck
+test: catalog test-typecat test-ui doccheck
 	cargo test --workspace
 
 loadtest: catalog

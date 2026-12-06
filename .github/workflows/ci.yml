@@ -19,5 +19,5 @@ jobs:
       tag-runner: github
       rust-toolchain: stable
       typecat: true
-      lint-command: node tools/doccheck.mjs
+      lint-command: node tools/doccheck.mjs && node --test ui/test/*.test.mjs
       version-package: i3cm-server
