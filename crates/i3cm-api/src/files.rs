@@ -1,4 +1,5 @@
-//! Uploads, idempotent requests and streamed downloads with `Range`.
+//! Upload tokens and the upload endpoint, tickets, idempotent requests and streamed downloads
+//! with `Range`.
 
 use super::{auth, ApiError, R};
 use axum::body::Body;
@@ -74,123 +75,137 @@ where
     Ok(Json(v).into_response())
 }
 
-/// Finish an idempotent request: store a success, forget the key after an error.
-pub(crate) async fn idem_end(s: &Store, ctx: &Ctx, idem: Idem, res: R<Value>) -> R<Response> {
-    match (idem, res) {
-        (Idem::Replay(r), _) => Ok(r),
-        (Idem::Off, res) => Ok(Json(res?).into_response()),
-        (Idem::Key(k), Ok(v)) => {
-            s.idem_finish(ctx, &k, 200, &v).await?;
-            Ok(Json(v).into_response())
-        }
-        (Idem::Key(k), Err(e)) => {
-            let _ = s.idem_abort(ctx, &k).await;
-            Err(e)
-        }
-    }
-}
-
 fn chunks(body: Body) -> Chunks<'static> {
     use futures_util::TryStreamExt;
     Box::pin(body.into_data_stream().map_err(std::io::Error::other))
 }
 
 #[derive(Deserialize, Default)]
-pub(crate) struct OpenQ {
+pub(crate) struct UploadQ {
     #[serde(default)]
     single: Option<String>,
     #[serde(default)]
     sha256: Option<String>,
     #[serde(default, rename = "mediaType")]
     media_type: Option<String>,
-    #[serde(default)]
-    filename: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
-pub(crate) struct OpenBody {
+pub(crate) struct CompleteBody {
     #[serde(default)]
     sha256: Option<String>,
     #[serde(default, rename = "mediaType")]
     media_type: Option<String>,
     #[serde(default)]
     filename: Option<String>,
-    /// Number of parts (complete): missing parts are named even at the end.
+    /// Number of parts: missing parts are named even at the end.
     #[serde(default)]
     parts: Option<i32>,
 }
 
-/// `POST /v1/uploads`: open an upload (JSON body `{sha256?}`), or with `?single=1` upload a
-/// whole small file as the body.
-pub(crate) async fn open_upload(State(s): State<Store>, h: HeaderMap, Query(q): Query<OpenQ>, body: Body) -> R<Response> {
-    let r = auth(&s, &h).await?;
-    if q.single.as_deref().is_some_and(|v| v != "0" && v != "false") {
-        let fs = s.files()?;
-        let (tmp, sha, size) = fs.write_single(chunks(body)).await?;
-        let fp = format!("{sha}\n{}\n{}\n{}", q.sha256.as_deref().unwrap_or(""), q.media_type.as_deref().unwrap_or(""), q.filename.as_deref().unwrap_or(""));
-        let idem = match idem_start(&s, &r.ctx, &h, "upload:single", fp.as_bytes()).await {
-            Ok(i) => i,
-            Err(e) => {
-                fs.drop_tmp(&tmp);
-                return Err(e);
-            }
-        };
-        if let Idem::Replay(resp) = idem {
-            fs.drop_tmp(&tmp);
-            return Ok(resp);
+/// The external base of this instance: `I3CM_PUBLIC_URL`, else the request's host.
+fn base_url(h: &HeaderMap) -> String {
+    if let Ok(u) = std::env::var("I3CM_PUBLIC_URL") {
+        let u = u.trim().trim_end_matches('/');
+        if !u.is_empty() {
+            return u.to_string();
         }
-        let meta = UploadMeta { sha256: q.sha256.clone(), media_type: q.media_type.clone(), filename: q.filename.clone() };
-        let res = s.single_upload(&r.ctx, &tmp, &sha, size, &meta).await.map_err(ApiError::from);
-        return idem_end(&s, &r.ctx, idem, res).await;
     }
-    let bytes = axum::body::to_bytes(body, 64 << 10).await.map_err(|_| BaseError::invalid("upload.bad_request", "the body of an open request is a small JSON object; use ?single=1 to send a file"))?;
-    let b: OpenBody = if bytes.iter().all(u8::is_ascii_whitespace) {
-        OpenBody::default()
-    } else {
-        serde_json::from_slice(&bytes).map_err(|e| BaseError::invalid("upload.bad_request", "the body must be JSON like {\"sha256\": \"…\"}").with("detail", e.to_string()))?
-    };
-    // the query is part of the request: a checksum given there counts like one in the body
-    let fp = [bytes.as_ref(), b"\n", q.sha256.as_deref().unwrap_or("").as_bytes(), b"\n", q.media_type.as_deref().unwrap_or("").as_bytes(), b"\n", q.filename.as_deref().unwrap_or("").as_bytes()].concat();
-    let idem = idem_start(&s, &r.ctx, &h, "upload:open", &fp).await?;
-    let meta = UploadMeta { sha256: b.sha256.or(q.sha256), media_type: b.media_type.or(q.media_type), filename: b.filename.or(q.filename) };
-    let res = match &idem {
-        Idem::Replay(_) => Ok(Value::Null),
-        _ => s.open_upload(&r.ctx, &meta).await.map_err(ApiError::from),
-    };
-    idem_end(&s, &r.ctx, idem, res).await
+    let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    let proto = h.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("http");
+    format!("{proto}://{host}")
 }
 
-/// `PUT /v1/uploads/{id}/parts/{n}`: one part as the body.
-pub(crate) async fn put_part(State(s): State<Store>, h: HeaderMap, Path((id, n)): Path<(String, i32)>, body: Body) -> R<Json<Value>> {
+/// `POST /v1/upload-tokens`: a token for uploads into the caller's tenant.
+pub(crate) async fn upload_token(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(s.put_upload_part(&r.ctx, &id, n, chunks(body)).await?))
+    let mut v = s.issue_upload_token(&r.ctx)?;
+    v["url"] = Value::String(format!("{}/upload/{}", base_url(&h), r.ctx.tenant));
+    Ok(Json(v))
 }
 
-/// `POST /v1/uploads/{id}/complete` (JSON body `{sha256?}`).
-pub(crate) async fn complete(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, body: axum::body::Bytes) -> R<Response> {
-    let r = auth(&s, &h).await?;
-    let b: OpenBody = if body.iter().all(u8::is_ascii_whitespace) {
-        OpenBody::default()
+/// The token of an upload request, checked before anything else and without the database.
+fn upload_auth(s: &Store, h: &HeaderMap, tenant: &str) -> R<i3cm_store::blobs::UploadToken> {
+    Ok(s.check_upload_token(h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()), tenant)?)
+}
+
+/// The filename of an upload: header `X-Filename` (percent-encoded UTF-8 allowed), never in the
+/// address, so it stays out of access logs.
+fn filename_of(h: &HeaderMap) -> R<Option<String>> {
+    let Some(v) = h.get("x-filename") else { return Ok(None) };
+    let raw = v.to_str().map_err(|_| BaseError::invalid("upload.bad_filename", "X-Filename must be visible ASCII; percent-encode other characters"))?;
+    let dec = percent_decode(raw).ok_or_else(|| BaseError::invalid("upload.bad_filename", "X-Filename is not valid percent-encoded UTF-8"))?;
+    Ok(Some(dec))
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `POST /upload/{tenant}?single=1&mediaType=`: a whole file as the body (`Authorization:
+/// Upload <token>`, name in `X-Filename`); `POST /upload/{tenant}/sessions` opens a session.
+pub(crate) async fn upload_single(State(s): State<Store>, h: HeaderMap, Path(tenant): Path<String>, Query(q): Query<UploadQ>, body: Body) -> R<Json<Value>> {
+    let tok = upload_auth(&s, &h, &tenant)?;
+    if !q.single.as_deref().is_some_and(|v| v != "0" && v != "false") {
+        return Err(BaseError::invalid("upload.bad_request", "send a whole file with ?single=1, or open a session with POST /upload/{tenant}/sessions").into());
+    }
+    let meta = UploadMeta { media_type: q.media_type, filename: filename_of(&h)? };
+    Ok(Json(s.single_upload(&tok, chunks(body), &meta, q.sha256.as_deref()).await?))
+}
+
+/// `POST /upload/{tenant}/sessions`.
+pub(crate) async fn upload_session(State(s): State<Store>, h: HeaderMap, Path(tenant): Path<String>) -> R<Json<Value>> {
+    let tok = upload_auth(&s, &h, &tenant)?;
+    Ok(Json(s.open_session(&tok).await?))
+}
+
+/// `PUT /upload/{tenant}/sessions/{s}/parts/{n}`.
+pub(crate) async fn upload_part(State(s): State<Store>, h: HeaderMap, Path((tenant, sid, n)): Path<(String, String, i32)>, body: Body) -> R<Json<Value>> {
+    let tok = upload_auth(&s, &h, &tenant)?;
+    Ok(Json(s.session_part(&tok, &sid, n, chunks(body)).await?))
+}
+
+/// `GET /upload/{tenant}/sessions/{s}`.
+pub(crate) async fn upload_session_info(State(s): State<Store>, h: HeaderMap, Path((tenant, sid)): Path<(String, String)>) -> R<Json<Value>> {
+    let tok = upload_auth(&s, &h, &tenant)?;
+    Ok(Json(s.session_info(&tok, &sid).await?))
+}
+
+/// `POST /upload/{tenant}/sessions/{s}/complete` (JSON `{sha256?, parts?, mediaType?}`, name in
+/// `X-Filename`).
+pub(crate) async fn upload_complete(State(s): State<Store>, h: HeaderMap, Path((tenant, sid)): Path<(String, String)>, body: axum::body::Bytes) -> R<Json<Value>> {
+    let tok = upload_auth(&s, &h, &tenant)?;
+    let b: CompleteBody = if body.iter().all(u8::is_ascii_whitespace) {
+        CompleteBody::default()
     } else {
         serde_json::from_slice(&body).map_err(|e| BaseError::invalid("upload.bad_request", "the body must be JSON like {\"sha256\": \"…\"}").with("detail", e.to_string()))?
     };
-    let idem = idem_start(&s, &r.ctx, &h, &format!("upload:complete:{id}"), &body).await?;
+    let meta = UploadMeta { media_type: b.media_type, filename: b.filename.or(filename_of(&h)?) };
     // assembling runs to its end even when the client goes away
-    let (st, ctx) = (s.clone(), r.ctx.clone());
-    idem_run(s, r.ctx, idem, async move { st.complete_upload(&ctx, &id, b.sha256.as_deref(), b.parts).await.map_err(ApiError::from) }).await
+    let st = s.clone();
+    let task = tokio::spawn(async move { st.complete_session(&tok, &sid, b.sha256.as_deref(), b.parts, &meta).await });
+    let v = task.await.map_err(|e| BaseError::internal(format!("request task: {e}")))??;
+    Ok(Json(v))
 }
 
-/// `GET /v1/uploads/{id}`: state and parts of an upload.
-pub(crate) async fn upload_info(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+/// `POST /v1/objects/{id}/content/ticket`: a ticket for the content of a readable object.
+pub(crate) async fn content_ticket(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(s.upload_info(&r.ctx, &id).await?))
-}
-
-/// `DELETE /v1/uploads/{id}`: the owner deletes a completed upload that was never assigned.
-pub(crate) async fn delete_upload(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<StatusCode> {
-    let r = auth(&s, &h).await?;
-    s.delete_upload(&r.ctx, &id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let id = uuid::Uuid::parse_str(&id).map_err(|_| BaseError::invalid("object.bad_id", "not a UUID").with("id", id))?;
+    Ok(Json(s.content_ticket(&r.ctx, id).await?))
 }
 
 /// A byte range of `size` bytes from a `Range` header: `Ok(None)` for the whole, `Err` when it

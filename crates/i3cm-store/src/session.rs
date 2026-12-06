@@ -388,17 +388,13 @@ impl Session {
                     drop_staged(store);
                     return Err(e);
                 }
-                // inline content has no upload row to fall back on: its blob exists before the
-                // rows that name it become visible (an orphan blob if COMMIT fails, harmless)
-                let (inline, uploads): (Vec<_>, Vec<_>) = promote.into_iter().partition(|(id, _)| id.starts_with("inline-"));
-                store.promote_uploads(&inline);
+                // the blobs were put in place under their rows' locks; the staging copies go
                 if let Err(e) = client.batch_execute("COMMIT").await {
-                    discard(store, &inline);
+                    discard(store, &promote);
                     drop_staged(store);
                     return Err(db(e));
                 }
-                store.promote_uploads(&uploads);
-                discard(store, &inline);
+                discard(store, &promote);
                 store.note_commit();
                 Ok(result)
             }

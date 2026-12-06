@@ -363,10 +363,18 @@ These commands bypass versioning; they record who removed what and when in `purg
   idempotent answers with it. Refused: the root room and module rooms, a room that still holds
   objects (`purge.room_in_use`), and the carrier accounts of modules (`purge.carrier_in_use`). With the operator surface:
   `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`.
-* `i3cm-server gc-blobs` (or `POST /v1/operator/gc-blobs`) removes blobs no content version and no
-  upload refers to; blobs younger than one hour stay (storing bytes that exist refreshes the
-  age). It walks the file store first without holding anything, then removes, under a short
-  exclusive lock against content writes, only what is still old and unreferenced.
+* `i3cm-server gc-blobs [--tenant <name>] [--files]` (or `POST /v1/operator/gc-blobs`) first
+  removes expired pickup tickets, then per tenant the blobs no row names any more (no content
+  version, office buffer, template or valid ticket) for longer than `I3CM_BLOB_GC_GRACE`. Every
+  blob carries a counter the database keeps; before removing one the collector counts the rows
+  again, and when they disagree it corrects the counter, removes nothing and logs
+  `blob.refs_mismatch`. It stops after `I3CM_BLOB_GC_BUDGET` (`unfinishedTenants` in the answer)
+  and runs once per instance at a time (a second run answers `{"skipped": true}`). `--files` also
+  removes files in a tenant's blob directory that have no row and are older than the grace period.
+  A serving instance runs it daily at `I3CM_BLOB_GC_AT`.
+* `i3cm-server upload-key` prints the public key upload tokens are checked with (hex, Ed25519).
+  Its private part lives in the database (as the other secrets of the instance); every container
+  of the instance signs and checks with the same key.
 
 After an upgrade, compare `GET /v1/version` with the version and revision you meant to deploy; the start
 log ends with a line `ready` that names address, version and revision.

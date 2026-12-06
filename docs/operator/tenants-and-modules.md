@@ -75,21 +75,17 @@ until both agree).
 
 ### What module code may do with uploads
 
-An upload belongs to the account that opened it; nobody else can assign it, and module code acting
-as a carrier (`impersonate`) is "somebody else". There is one exception, so that a client can hand a
-file to a module operation that stores it under the module's rights: in the operation a request
-starts (`POST /v1/modules/{name}/ops/{op}`), a carrier handle may assign an upload **of the caller**
-whose handle stands in the request's parameters as a string `upl_…`. Nothing wider: hooks and
-operations called from module code never get this, a handle the code puts together itself or takes
-from elsewhere stays `upload.not_found`, and so does an upload of another account, also when its
-handle is in the parameters. The upload still counts as the caller's. Installing a module therefore
-does not give its code access to uploads its callers did not pass in.
+An upload answers a pickup ticket `tk_…`. The ticket is a bearer credential: whoever holds it may
+attach the content once, and the rights on the object decide. A client hands a file to a module
+operation by putting the ticket into the parameters; module code attaches it with a `content`
+operation (`"ticket": "tk_…"`), also under a carrier handle. A ticket the code makes up, one of
+another tenant, or one already used is `ticket.invalid`. Module code cannot see other tickets: only
+a hash of each is stored. Module code that reads an object may ask for a fresh ticket of its content
+(`content-ticket`); with it the content is attached elsewhere without copying bytes.
 
-An account may have 100 open uploads (`upload.too_many_open` beyond; its hint names the two ways
-out, assigning or deleting). The owner frees a completed
-upload that was never assigned with `DELETE /v1/uploads/{id}` instead of waiting for it to expire
-(`I3CM_UPLOAD_TTL`); an upload still open cannot be deleted (`upload.incomplete`), it expires, and
-one already assigned answers `upload.consumed`. Details: [the API reference](../developer/api.md#uploads).
+Tickets not attached expire after `I3CM_TICKET_TTL` (24 hours); an account may hold 1 000 of them
+(`ticket.too_many`) and 8 GiB of bytes not yet attached (`upload.staging_full`). Details:
+[the API reference](../developer/api.md#uploads).
 
 ## Module sync and several containers
 

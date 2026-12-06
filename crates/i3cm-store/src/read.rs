@@ -1349,7 +1349,7 @@ impl Store {
             .map_err(db)?
             .ok_or_else(|| BaseError::not_found("content.none", "the object has no content"))?;
         let (sha, size): (String, i64) = (r.get(0), r.get(3));
-        let body = self.body_of(&**c, &sha, size as u64).await?;
+        let body = self.body_of(&**c, ctx.tenant, &sha, size as u64).await?;
         Ok(crate::uploads::ContentInfo { body, media_type: r.get(1), filename: r.get(2), sha256: sha, size: size as u64 })
     }
 

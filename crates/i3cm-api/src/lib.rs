@@ -350,10 +350,13 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/wopi-buffer", get(wopi::get_buffer).delete(wopi::drop_buffer))
         .route("/v1/objects/{id}/wopi-buffer/adopt", post(wopi::adopt_buffer))
         .route("/wopi/files/{id}", get(wopi::check_file_info).post(wopi::file_post))
-        .route("/v1/uploads", post(files::open_upload))
-        .route("/v1/uploads/{id}", get(files::upload_info).delete(files::delete_upload))
-        .route("/v1/uploads/{id}/parts/{n}", axum::routing::put(files::put_part))
-        .route("/v1/uploads/{id}/complete", post(files::complete))
+        .route("/v1/upload-tokens", post(files::upload_token))
+        .route("/upload/{tenant}", post(files::upload_single))
+        .route("/upload/{tenant}/sessions", post(files::upload_session))
+        .route("/upload/{tenant}/sessions/{s}", get(files::upload_session_info))
+        .route("/upload/{tenant}/sessions/{s}/parts/{n}", axum::routing::put(files::upload_part))
+        .route("/upload/{tenant}/sessions/{s}/complete", post(files::upload_complete))
+        .route("/v1/objects/{id}/content/ticket", post(files::content_ticket))
         .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text).delete(delete_text))
         .route("/v1/locks", post(take_lock).get(held_locks))
         .route("/v1/drones", post(create_drone).get(drones))
@@ -926,7 +929,7 @@ async fn put_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>,
     let filename = h.get("x-filename").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     let c = write_ctx(&h, &r.ctx, id)?;
     let txn = retried(&s, &c, || s.put_content(&c, id, &body, &media, filename.as_deref())).await?;
-    let warning = json!({"warning": "content.inline_deprecated", "description": "writing content directly is deprecated; upload the file with POST /v1/uploads and assign it with an order (`content` with `upload`)"});
+    let warning = json!({"warning": "content.inline_deprecated", "description": "writing content directly is deprecated; upload the file (POST /v1/upload-tokens) and attach its ticket with an order (`content` with `ticket`)"});
     let mut resp = Json(json!({"txn": txn, "warnings": [warning]})).into_response();
     resp.headers_mut().insert("deprecation", axum::http::HeaderValue::from_static("true"));
     Ok(resp)
@@ -1031,7 +1034,7 @@ struct PreviewInput {
     #[serde(default)]
     object: Option<Uuid>,
     #[serde(default)]
-    upload: Option<String>,
+    ticket: Option<String>,
     #[serde(default, rename = "mediaType")]
     media_type: Option<String>,
 }
@@ -1045,8 +1048,8 @@ struct PreviewBody {
 }
 
 /// Run an installed worker on inputs the caller may read (tenant administrators); nothing is
-/// stored. Inputs are object ids (content read with the caller's rights) or the caller's own
-/// completed uploads, never checksums.
+/// stored. Inputs are object ids (content read with the caller's rights) or tickets of the
+/// tenant (not taken), never checksums.
 async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>, Json(b): Json<PreviewBody>) -> R<Response> {
     use i3cm_wasm::worker::{Input, MAX_INPUTS, MAX_INPUT_BYTES};
     let r = auth(&m.store, &h).await?;
@@ -1068,7 +1071,7 @@ async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
     let mut total: u64 = 0;
     for v in &b.inputs {
         if v.get("sha256").is_some() || v.get("content").is_some() || v.get("bytes").is_some() || v.get("base64").is_some() {
-            return Err(bad("inputs are object ids or your own uploads, never checksums or bytes").into());
+            return Err(bad("inputs are object ids or tickets, never checksums or bytes").into());
         }
         let i: PreviewInput = serde_json::from_value(v.clone()).map_err(|e| bad(&format!("not an input: {e}")))?;
         if !roles.is_empty() && !roles.contains(&i.name) {
@@ -1076,7 +1079,7 @@ async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
         }
         // by role: `content` is the object's content, any other declared name one of its texts
         let text_role = i.object.is_some() && !roles.is_empty() && i.name != "content";
-        let (bytes, media) = match (i.object, i.upload) {
+        let (bytes, media) = match (i.object, i.ticket) {
             (Some(id), None) if text_role => {
                 let (text, media) = m.store.text_by_name(&r.ctx, id, &i.name).await?;
                 total += text.len() as u64;
@@ -1109,7 +1112,7 @@ async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
                 }
                 (read(path).await?, i.media_type.clone().unwrap_or_else(|| "application/octet-stream".into()))
             }
-            _ => return Err(bad("an input names exactly one of `object` and `upload`").into()),
+            _ => return Err(bad("an input names exactly one of `object` and `ticket`").into()),
         };
         inputs.push(Input { name: i.name, media_type: media, bytes });
     }

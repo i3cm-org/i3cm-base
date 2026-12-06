@@ -7,16 +7,8 @@ use crate::schema::ref_table;
 use crate::Store;
 use i3cm_core::{BaseError, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
-
-/// Blobs younger than this are kept by `gc_blobs`: an order may be about to commit them. Storing
-/// bytes that already exist refreshes the age.
-pub const GC_MIN_AGE_SECS: u64 = 3600;
-
-/// Advisory lock between `gc_blobs` (exclusive) and transactions that write content rows
-/// (shared, held to their commit): the collector sees every committed reference.
-pub const GC_LOCK: i64 = 0x6933_636d_6763_0001;
 
 /// Tables of the current schema that carry all of the given columns.
 async fn tables_with<C: tokio_postgres::GenericClient>(c: &C, cols: &[&str]) -> Result<Vec<String>> {
@@ -94,8 +86,16 @@ impl Store {
                 fs.remove_staging(u);
             }
         }
-        let gc = self.gc_blobs(GC_MIN_AGE_SECS).await?;
-        Ok(json!({"purged": summary, "gc": gc}))
+        // the tenant's blobs lie in its own directory: they go as a whole
+        if let Some(fs) = self.files_opt() {
+            let dir = fs.tenant_blob_dir(tenant);
+            if let Err(e) = std::fs::remove_dir_all(&dir)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::error!(tenant = %tenant, error = %e, "removing the blobs of a purged tenant failed; remove the directory by hand");
+            }
+        }
+        Ok(json!({"purged": summary}))
     }
 
     /// Remove an object with all its versions, its parts (transitively, also former ones), its
@@ -244,86 +244,7 @@ impl Store {
                 fs.remove_staging(u);
             }
         }
-        let gc = self.gc_blobs(GC_MIN_AGE_SECS).await?;
-        Ok(json!({"purged": summary, "gc": gc}))
-    }
-
-    /// Remove blobs (file store and database) that no content version and no unassigned upload
-    /// refers to; blobs younger than `min_age_secs` stay. The file store is walked first without
-    /// any lock (old enough candidates only); then, under the exclusive [`GC_LOCK`], the
-    /// references are read and only candidates that are still old and unreferenced are removed,
-    /// so no content row can be committed between finding the references and deleting, and
-    /// writers wait only for the short second phase.
-    pub async fn gc_blobs(&self, min_age_secs: u64) -> Result<Value> {
-        let min_age = std::time::Duration::from_secs(min_age_secs);
-        let old_enough = move |md: &std::fs::Metadata| {
-            md.modified().ok().and_then(|m| std::time::SystemTime::now().duration_since(m).ok()).is_some_and(|a| a >= min_age)
-        };
-        let candidates: Vec<(String, std::path::PathBuf)> = match self.files_opt() {
-            Some(fs) => {
-                let root = fs.root().join("blobs");
-                tokio::task::spawn_blocking(move || {
-                    let mut out = vec![];
-                    let mut dirs = vec![root];
-                    while let Some(d) = dirs.pop() {
-                        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-                        for e in rd.flatten() {
-                            let Ok(md) = e.metadata() else { continue };
-                            if md.is_dir() {
-                                dirs.push(e.path());
-                            } else if old_enough(&md) {
-                                out.push((e.file_name().to_string_lossy().to_string(), e.path()));
-                            }
-                        }
-                    }
-                    out
-                })
-                .await
-                .map_err(|e| BaseError::internal(format!("walking the file store: {e}")))?
-            }
-            None => vec![],
-        };
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&GC_LOCK]).await.map_err(db)?;
-        let mut keep: HashSet<String> = HashSet::new();
-        for r in tx.query("SELECT DISTINCT sha256 FROM content", &[]).await.map_err(db)? {
-            keep.insert(r.get(0));
-        }
-        // templates of generators keep the content they clone
-        for r in tx.query("SELECT DISTINCT data->'content'->>'sha256' FROM generator_template WHERE data ? 'content'", &[]).await.map_err(db)? {
-            if let Some(h) = r.get::<_, Option<String>>(0) {
-                keep.insert(h);
-            }
-        }
-        // autosave buffers of online offices keep their bytes while they live
-        for r in tx.query(&format!("SELECT DISTINCT sha256 FROM wopi_buffer b WHERE {}", crate::wopi::live_buffer("b")), &[]).await.map_err(db)? {
-            keep.insert(r.get(0));
-        }
-        tx.execute(&format!("DELETE FROM wopi_buffer b WHERE NOT {}", crate::wopi::live_buffer("b")), &[]).await.map_err(db)?;
-        for r in tx.query("SELECT DISTINCT sha256 FROM upload WHERE sha256 IS NOT NULL AND state IN ('complete','completing','consumed')", &[]).await.map_err(db)? {
-            keep.insert(r.get(0));
-        }
-        let keep_list: Vec<String> = keep.iter().cloned().collect();
-        let age = min_age_secs as f64;
-        let db_removed = tx
-            .execute("DELETE FROM blob WHERE NOT (sha256 = ANY($1)) AND stored_at < now() - make_interval(secs => $2)", &[&keep_list, &age])
-            .await
-            .map_err(db)?;
-        let mut files_removed = 0u64;
-        let mut bytes = 0u64;
-        for (name, p) in candidates {
-            if keep.contains(&name) {
-                continue;
-            }
-            // stored again since the walk (a writer refreshes the age): keep
-            let Ok(md) = std::fs::metadata(&p) else { continue };
-            if old_enough(&md) && std::fs::remove_file(&p).is_ok() {
-                files_removed += 1;
-                bytes += md.len();
-            }
-        }
-        tx.commit().await.map_err(db)?;
-        Ok(json!({"databaseBlobs": db_removed, "files": files_removed, "bytes": bytes}))
+        // blobs nobody names any more go with the next run of the collector (after its grace period)
+        Ok(json!({"purged": summary}))
     }
 }

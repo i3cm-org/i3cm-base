@@ -6,6 +6,7 @@
 //! * every row carries a validity range `valid_from`/`valid_to` (transaction marks).
 
 pub mod admin;
+pub mod blobs;
 pub mod aspect;
 pub mod files;
 pub mod fs;
@@ -86,6 +87,12 @@ pub struct Store {
     worker_cache_key: [u8; 32],
     /// Committed orders since the planner statistics were last refreshed, and when that was.
     stats: Arc<std::sync::Mutex<(u64, u64, std::time::Instant)>>,
+    /// Seed of the Ed25519 key upload tokens are signed with (`instance_secret` `upload_signing`).
+    pub(crate) upload_seed: [u8; 32],
+    /// Limits of uploads, tickets and the blob collector.
+    pub(crate) blob_limits: Arc<std::sync::RwLock<blobs::BlobLimits>>,
+    /// Uploads running per upload token in this process.
+    pub(crate) upload_slots: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -222,6 +229,9 @@ impl Store {
             gate,
             worker_cache_key: [0; 32],
             stats: Arc::new(std::sync::Mutex::new((0, 0, std::time::Instant::now()))),
+            upload_seed: [0; 32],
+            blob_limits: Arc::new(std::sync::RwLock::new(blobs::BlobLimits::from_env()?)),
+            upload_slots: Default::default(),
         };
         let zone = Zone::from_env().map_err(|m| {
             BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")
@@ -230,6 +240,7 @@ impl Store {
         })?;
         store.trigram = store.migrate().await?;
         store.worker_cache_key = store.instance_secret("worker_cache").await?;
+        store.upload_seed = store.instance_secret("upload_signing").await?;
         if let Zone::Named(n) = &zone {
             store
                 .check_zone_known(n)

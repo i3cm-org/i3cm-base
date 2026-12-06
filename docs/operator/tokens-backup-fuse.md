@@ -19,7 +19,8 @@ table `blob` until `i3cm-server migrate-blobs` has moved them). A complete backu
 consistent `pg_dump` of the database, a copy of the data directory's `blobs/` (taken after the dump:
 files are only ever added, so a later copy contains every file the dump refers to) and a copy of the
 modules directory (installed packages and their sources). The staging area (`staging/`, `tmp/`) holds
-unassigned uploads and need not be saved. Restore the modules directory and `blobs/` first, then the
+unfinished upload sessions and need not be saved; tickets not yet attached may point to blobs a
+later collector run removes after a restore, so clients upload again. Restore the modules directory and `blobs/` first, then the
 database, then start the server with the same catalog and modules.
 
 Back up and restore the database and the modules volume together, from the same point in time. A

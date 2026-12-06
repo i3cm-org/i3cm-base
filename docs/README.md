@@ -58,15 +58,19 @@ curl -s -G -H "$H" $SERVER/v1/types/tasks:Task/objects --data-urlencode "where=s
 curl -s -H "$H" $SERVER/v1/filters             # named filters you can use (for events, rights, views)
 ```
 
-A file goes through an upload, then one order creates the document and assigns the file:
+A file goes through an upload, then one order creates the document and attaches the file with the
+ticket the upload answered:
 
 ```sh
-UPL=$(curl -s -H "$H" -X POST --data-binary @letter.pdf \
-  "$SERVER/v1/uploads?single=1&mediaType=application/pdf&filename=letter.pdf" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+UT=$(curl -s -H "$H" -X POST $SERVER/v1/upload-tokens)
+TK=$(curl -s -H "Authorization: Upload $(echo "$UT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')" \
+  -H 'X-Filename: letter.pdf' -X POST --data-binary @letter.pdf \
+  "$(echo "$UT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])')?single=1&mediaType=application/pdf" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["ticket"])')
 DMS=$(curl -s -H "$H" $SERVER/v1/rooms | python3 -c 'import json,sys; print(json.load(sys.stdin)["dms"])')
 curl -s -H "$H" -H 'Content-Type: application/json' -X POST $SERVER/v1/orders -d '{"ops": [
   {"op": "create", "ref": "d", "room": "'$DMS'", "types": {"dms:Document": {"title": "Letter"}}},
-  {"op": "content", "id": "d", "upload": "'$UPL'"}]}'
+  {"op": "content", "id": "d", "ticket": "'$TK'"}]}'
 ```
 
 Request bodies and answers of these calls are in [developer/api.md](developer/api.md) (*Objects:

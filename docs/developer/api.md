@@ -24,12 +24,14 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | Limit | Value | Reason | Error |
 |---|---|---|---|
 | request body (JSON and direct content) | 64 MiB | memory of the server | 413 |
-| part of an upload (`MAX_UPLOAD_PART`) | 64 MiB; any size below, recommended 8 MiB | fits under usual proxy limits | `upload.part_too_large` |
+| part of an upload session (`MAX_UPLOAD_PART`) | 64 MiB; any size below, recommended 8 MiB | fits under usual proxy limits | `upload.part_too_large` |
 | file (`MAX_UPLOAD_SIZE`) | 16 GiB | protects the storage from accidents | `upload.too_large` |
-| parts of one upload (`MAX_UPLOAD_PARTS`) | 100 000 | | `upload.bad_part` |
-| unassigned upload (`UPLOAD_TTL`, operator: `I3CM_UPLOAD_TTL`) | expires after 24 hours | interrupted transfers can be resumed within a day | `upload.expired` |
-| open uploads per account (`MAX_OPEN_UPLOADS`) | 100 | protects from forgotten uploads | `upload.too_many_open` |
-| unassigned upload bytes per account (`MAX_STAGED_BYTES`) | 64 GiB | protects the staging area | `upload.staging_full` |
+| parts of one session (`MAX_SESSION_PARTS`) | 100 000 | | `upload.bad_part` |
+| age of an upload token (operator: `I3CM_UPLOAD_TOKEN_MAX_AGE`) | 1 hour; a token is checked by its signature only, without the database | a leaked token is useless soon | `upload.token_expired` |
+| uploads in flight per token (operator: `I3CM_UPLOADS_PER_TOKEN`) | 8 | one token cannot fill the server | `upload.too_many` |
+| ticket not yet attached (operator: `I3CM_TICKET_TTL`) | expires after 24 hours; an open session as well | interrupted transfers can be resumed within a day | `ticket.invalid`, `upload.session_not_found` |
+| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; open sessions count | protects the storage | `upload.staging_full` |
+| tickets not yet attached per account | 1 000 | protects from forgotten tickets | `ticket.too_many` |
 | content as base64 in an order of a client (`MAX_INLINE_CONTENT`) | 1 MiB (transition; module code is not limited yet) | files go through uploads | `content.inline_too_large` |
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
@@ -62,8 +64,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | wait of a long poll for events (`MAX_EVENT_WAIT`) | 60 s | proxies cut idle connections | `events.wait_too_long` |
 | events kept (`EVENT_RETENTION`) | 24 hours | a subscriber that was away longer reads the filter again | `events.gone` |
 | events per answer (`EVENT_BATCH`) | 500 | | — (`next` continues) |
-| content module code reads or hands over (`content`, `text`, `upload`, `put-upload`) (`MAX_MODULE_CONTENT`) | 16 MiB | memory of an order in module code; larger files go through uploads of a client | `module.content_too_large` |
-| uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (not counted against `MAX_OPEN_UPLOADS`) | | `module.too_many_uploads` |
+| content module code reads or hands over (`content`, `text`, `upload`, `put-upload`, `content-ticket`) (`MAX_MODULE_CONTENT`) | 16 MiB | memory of an order in module code; larger files go through upload tokens of a client | `module.content_too_large` |
+| uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (each answers a ticket) | | `module.too_many_uploads` |
 | outputs of a worker run from module code (`MAX_MODULE_OUTPUT_BYTES`), workers at the same time per process (`WORKER_SLOTS`, `I3CM_WORKER_SLOTS`) | 16 MiB; 4 (previews and module code together), one per order | each file becomes an upload module code assigns | `worker.too_large`, `worker.busy` |
 | objects per batch read (`MAX_BATCH_READ`) | 200 | size of the answer | `objects.too_many` |
 | objects per batch read with `references` (`MAX_BATCH_READ_REFS`) | 50 | references are read per end of each object | `objects.too_many` |
@@ -186,7 +188,7 @@ belongs together goes into one order.
   {"op": "place", "id": "<id>", "room": "<room id>"},
   {"op": "remove", "id": "<id>", "room": "<room id>"},
   {"op": "unlink", "reference": "fibu:JournalLine.account", "id": "<link id>"},
-  {"op": "content", "id": "e", "mediaType": "application/pdf", "filename": "r-1.pdf", "upload": "upl_…"},
+  {"op": "content", "id": "e", "mediaType": "application/pdf", "filename": "r-1.pdf", "ticket": "tk_…"},
   {"op": "text", "id": "e", "textType": "dms:mdplain", "content": "..."},
   {"op": "delete", "id": "<id>"}
 ]}
@@ -197,7 +199,7 @@ so that both are stored or neither; content and text hooks of modules run for th
 operation with `"content": null` ends the text (no current version afterwards, the history keeps
 it), as does `DELETE /v1/objects/{id}/texts/{textType}`; text hooks then see `"deleted": true`.
 The content comes from a
-completed upload (`upload`, see [Uploads](#uploads)); `base64` instead of `upload` is still accepted
+pickup ticket (`ticket`, see [Uploads](#uploads)); `base64` instead of `ticket` is still accepted
 for small contents (see [Limits](#limits)) and answered with the warning `content.inline_deprecated`.
 
 Response: `{"txn": 123, "dry_run": false, "created": {"e": "<id>", ...}, "links": [...], "warnings": [...], "_written": {...}}`
@@ -302,11 +304,11 @@ A worker is a WebAssembly component of the world `i3cm:worker` (`wit/worker/work
 
 | Request | Who | Answer |
 |---|---|---|
-| `POST /v1/workers/{name}/preview` | tenant administrators | body `{"task": {…}, "inputs": [{"name": "md", "object": "<id>"}, {"name": "scan", "upload": "<handle>", "mediaType": "application/pdf"}]}`; runs the worker without tools and stores nothing: `verdict`, `texts` (by text type), `blobs` (`name`, `mediaType`, `size`, `sha256`, `base64`), `metrics`, `note`, `toolVersion`, `log`, `durationMs` |
+| `POST /v1/workers/{name}/preview` | tenant administrators | body `{"task": {…}, "inputs": [{"name": "md", "object": "<id>"}, {"name": "scan", "ticket": "tk_…", "mediaType": "application/pdf"}]}`; runs the worker without tools and stores nothing: `verdict`, `texts` (by text type), `blobs` (`name`, `mediaType`, `size`, `sha256`, `base64`), `metrics`, `note`, `toolVersion`, `log`, `durationMs` |
 | `GET /v1/workers/{name}/package` | drones of the tenant, tenant administrators | the installed package (`application/gzip`) with `I3cm-Signature` (hex ed25519 signature, when the package came with one), `I3cm-Signature-Trusted` (`true` when a key this instance trusts made it; a development instance also takes and keeps a signature of another key, marked `false`) and `I3cm-Worker-Version`; the drone verifies it against its own keys |
 
-Inputs are object ids (read with the caller's rights: `404` otherwise) or the caller's own
-completed uploads, never checksums or bytes (`worker.bad_input`). When the worker declares its
+Inputs are object ids (read with the caller's rights: `404` otherwise) or pickup tickets
+(not used up by a preview), never checksums or bytes (`worker.bad_input`). When the worker declares its
 inputs (`inputs` in `GET /v1/workers`), an object input named `content` is the object's content and
 any other name one of its texts (`md` reads the text `md`); undeclared names are refused. Module
 code runs a worker inside its order with `run-worker` (see `docs/developer/modules.md`). Workers run
@@ -406,51 +408,57 @@ in full (value types, enum values, content, texts, the references that end at it
 
 ## Uploads
 
-A file is uploaded first and assigned afterwards: the upload takes one file and returns one handle
-`upl_…`, nothing else (no object, no assignment). An order then assigns it with the `content`
-operation. If the order fails, nothing came into being and the handle can be used again.
+Bytes go to the server first and are attached afterwards. An account asks for an upload token
+(`POST /v1/upload-tokens`, answer `token`, `url`, `expires`, `maxPartSize`, `maxSize`) and sends
+files to `url` (`/upload/{tenant}`) with `Authorization: Upload <token>`. Each finished file is
+answered with `sha256`, `size` and a pickup ticket `tk_…`; an order attaches it with the `content`
+operation (`"ticket": "tk_…"`). Nothing else comes into being with an upload: no object, no
+assignment. If the order fails, the ticket stays valid.
 
 ```sh
+T=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" $SERVER/v1/upload-tokens)
+URL=$(echo "$T" | jq -r .url); UT=$(echo "$T" | jq -r .token)
 # small files: one request
-curl -X POST -H "Authorization: Bearer $TOKEN" --data-binary @r-1.pdf "$SERVER/v1/uploads?single=1&mediaType=application/pdf&filename=r-1.pdf"
-# large files: open, send parts (any order, a repeat of the same part changes nothing), complete
-curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"sha256": "<optional>", "mediaType": "application/pdf", "filename": "r-1.pdf"}' $SERVER/v1/uploads
-curl -X PUT  -H "Authorization: Bearer $TOKEN" --data-binary @part1 $SERVER/v1/uploads/upl_…/parts/1
-curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"parts": 2}' $SERVER/v1/uploads/upl_…/complete
+curl -X POST -H "Authorization: Upload $UT" -H "X-Filename: r-1.pdf" --data-binary @r-1.pdf "$URL?single=1&mediaType=application/pdf"
+# large files: open a session, send parts (any order, a repeat of the same part changes nothing), complete
+curl -X POST -H "Authorization: Upload $UT" $URL/sessions
+curl -X PUT  -H "Authorization: Upload $UT" --data-binary @part1 $URL/sessions/<id>/parts/1
+curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optional>"}' $URL/sessions/<id>/complete
 ```
 
-* `mediaType`, `filename` and `sha256` are optional when opening (body, or query with `?single=1`).
-  A `content` operation that names no `mediaType` or `filename` takes them from the upload
-  (`content.media_type_missing` if neither has one). A `sha256` that is not 64 hexadecimal
-characters is `upload.bad_checksum`; one that does not match the bytes is `upload.checksum_mismatch`.
-* Completing assembles the parts (the upload shows `completing` meanwhile); a second `complete`
-  while it runs is `upload.completing`, after it the same answer again.
-* Parts are numbered from 1 without gaps and may have any size up to the part limit (there is no
-  minimum; equal parts of e.g. 8 MiB with a shorter last one are usual). `complete` with `parts` names missing parts (`upload.incomplete`, `missing`); with a
-  `sha256` (at open or complete) the assembled file is checked, and a mismatch keeps the upload open
-  (`upload.checksum_mismatch`: send a missing last part and complete again). Other bytes under a part
-  number already sent are `upload.part_conflict`.
-* Downloads (`GET /v1/objects/{id}/content` and files of aspects backed by content) answer one range per request; a `Range` header that is not a single `bytes=` range is
-  ignored and the whole content is sent (as HTTP allows), an unsatisfiable one gives 416.
-* `GET /v1/uploads/{id}` shows state (`open`, `complete`, `consumed`, `expired`) and, while it is
-  open, the parts received, so an interrupted transfer can resume with the missing parts (after
-  `complete` the list is empty).
-* A handle belongs to the account that opened it; others get `upload.not_found`. It is used up by its
-  first assignment (`upload.consumed`) and expires unassigned after the time in [Limits](#limits)
-  (`upload.expired`). One exception: in the operation a request starts
-  (`POST /v1/modules/{name}/ops/{op}`), a carrier handle (`impersonate`) may assign an upload of
-  the caller whose handle stands anywhere in the request's parameters as a string `upl_…` (a drone
-  hands a file over with `"upload": "upl_…"`). Hooks and operations called from module code never
-  get this, whatever their parameters hold; any other handle stays `upload.not_found`, and an
-  upload of another account stays `upload.not_found` also when its handle is in the parameters.
-* `DELETE /v1/uploads/{id}` deletes an own completed upload that was never assigned (`204`); it no
-  longer counts against the open uploads. An open upload gives `upload.incomplete`, an assigned
-  one `upload.consumed` (409), an expired one `upload.expired`, another account's `upload.not_found`.
+* The token is checked by its signature alone, before the database is asked: one of another tenant
+  is `upload.wrong_tenant`, a forged or broken one `upload.bad_token`, a too old one
+  `upload.token_expired` (all 401). The token is a bearer credential for uploads only; it reads
+  nothing and attaches nothing.
+* A ticket is a bearer credential as well: whoever holds it may attach the content once, the
+  rights on the object decide (`ticket.invalid` for an unknown, used or expired ticket, also one
+  of another tenant). Only a hash of the ticket is stored. A checksum alone attaches nothing.
+* `mediaType` (query, or `complete` body) and the file name (header `X-Filename`, percent-encoded
+  UTF-8 allowed; never in the address) are optional. A `content` operation that names no
+  `mediaType` or `filename` takes them from the ticket (`content.media_type_missing` if neither has
+  one). A `sha256` that is not 64 hexadecimal characters is `upload.bad_checksum`; one that does not
+  match the bytes is `upload.checksum_mismatch`.
+* Parts are numbered from 1 without gaps and may have any size up to the part limit. `complete`
+  with `parts` names missing parts (`upload.incomplete`, `missing`); a checksum mismatch keeps the
+  session open (send a missing or wrong part and complete again). Other bytes under a part number
+  already sent are `upload.part_conflict`. `GET $URL/sessions/<id>` lists the parts received, so an
+  interrupted transfer resumes with the missing ones. Sessions belong to the account that opened
+  them (`upload.session_not_found` otherwise).
+* The answer for content the tenant has already looks like any other: an upload tells nothing about
+  what else is stored.
+* `POST /v1/objects/{id}/content/ticket` gives a fresh ticket for the content of an object the
+  caller may read (`ticket`, `sha256`, `size`, `mediaType`, `expiresAt`); attaching it elsewhere copies no
+  bytes. A drone hands a file to a module operation this way.
+* Downloads (`GET /v1/objects/{id}/content` and files of aspects backed by content) answer one range
+  per request; a `Range` header that is not a single `bytes=` range is ignored and the whole content
+  is sent (as HTTP allows), an unsatisfiable one gives 416.
+* Bytes are kept per tenant; the same content in two tenants is stored twice. Content no row names
+  any more (no object, buffer, template or valid ticket) is removed by the collector after a grace
+  period (see the operator documentation, `gc-blobs`).
 
 ## Idempotent requests
 
-`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/uploads` and
-`POST /v1/uploads/{id}/complete` take a header `Idempotency-Key` (1 to 255 visible characters, e.g. a
+`POST /v1/orders` and `POST /v1/modules/{name}/ops/{op}` take a header `Idempotency-Key` (1 to 255 visible characters, e.g. a
 UUID). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
 writes nothing. For orders and module operations the answer is stored in the same transaction as
@@ -471,8 +479,8 @@ fresh key with every order.
 | `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created` and `state` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are) |
 | `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename` |
-| `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use uploads |
-| `POST /v1/uploads`, `PUT /v1/uploads/{id}/parts/{n}`, `POST /v1/uploads/{id}/complete`, `GET /v1/uploads/{id}`, `DELETE /v1/uploads/{id}` | uploads (see [Uploads](#uploads)) |
+| `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
+| `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket` | uploads and tickets (see [Uploads](#uploads)) |
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |

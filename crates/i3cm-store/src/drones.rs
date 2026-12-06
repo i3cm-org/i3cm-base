@@ -706,6 +706,13 @@ impl Store {
     /// `pending` names content this order staged but has not moved into the store yet
     /// (`(staging id, sha256)`).
     pub async fn content_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pending: &[(String, String)]) -> Result<(Vec<u8>, String, Option<String>)> {
+        self.content_readable_on(c, ctx, id).await?;
+        self.content_bytes_on(c, ctx, id, pending).await
+    }
+
+    /// The identity may read the content of the object (a live object with a type with content
+    /// it may read, of an active module).
+    async fn content_readable_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<()> {
         let path = Self::live_places(c, ctx.tenant, id).await?.ok_or_else(denied)?;
         let types = types_of(c, ctx.tenant, id, None).await?;
         let mut ok = false;
@@ -721,6 +728,10 @@ impl Store {
         if !ok {
             return Err(denied());
         }
+        Ok(())
+    }
+
+    async fn content_bytes_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pending: &[(String, String)]) -> Result<(Vec<u8>, String, Option<String>)> {
         let r = c
             .query_opt("SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
             .await
@@ -738,7 +749,7 @@ impl Store {
                 return Ok((data, r.get(1), r.get(2)));
             }
         }
-        let data = match self.body_of(c, &sha, size as u64).await? {
+        let data = match self.body_of(c, ctx.tenant, &sha, size as u64).await? {
             crate::uploads::ContentBody::Bytes(b) => b,
             crate::uploads::ContentBody::File { path, .. } => tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}")))?,
         };
@@ -802,75 +813,45 @@ impl Store {
         self.text_on(c, ctx, id, &tt).await
     }
 
-    /// Size and file of a completed upload of the calling account (read it after giving back
-    /// the connection).
-    pub async fn upload_file_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, handle: &str) -> Result<(u64, std::path::PathBuf)> {
-        let fs = self.files()?;
-        let r = c
-            .query_opt("SELECT state, size, expires_at <= now() FROM upload WHERE id=$1 AND tenant_id=$2 AND account=$3", &[&handle, &ctx.tenant, &ctx.me()])
-            .await
-            .map_err(db)?
-            .ok_or_else(|| BaseError::not_found("upload.not_found", "no such upload of this account"))?;
-        let (state, size, expired): (String, Option<i64>, bool) = (r.get(0), r.get(1), r.get(2));
-        if state != "complete" || expired {
-            return Err(BaseError::invalid("upload.not_complete", "the upload is not complete or has expired").with("state", state));
-        }
-        Ok((size.unwrap_or(0).max(0) as u64, fs.root().join("staging").join(handle).join("data")))
+    /// The file of a valid ticket of the tenant (worker inputs); the ticket stays valid.
+    pub async fn upload_file_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, ticket: &str) -> Result<(u64, std::path::PathBuf)> {
+        self.files()?;
+        let (size, path, _) = self.ticket_file_on(c, ctx.tenant, ticket).await?;
+        Ok((size, path))
     }
 
-    /// The bytes of a completed upload of the calling account, for module code.
-    pub async fn upload_bytes_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, handle: &str) -> Result<Vec<u8>> {
-        let fs = self.files()?;
-        let r = c
-            .query_opt("SELECT state, size, expires_at <= now() FROM upload WHERE id=$1 AND tenant_id=$2 AND account=$3", &[&handle, &ctx.tenant, &ctx.me()])
-            .await
-            .map_err(db)?
-            .ok_or_else(|| BaseError::not_found("upload.not_found", "no such upload of this account"))?;
-        let (state, size, expired): (String, Option<i64>, bool) = (r.get(0), r.get(1), r.get(2));
-        if state != "complete" || expired {
-            return Err(BaseError::invalid("upload.not_complete", "the upload is not complete or has expired").with("state", state));
+    /// The bytes of a valid ticket of the tenant, for module code; the ticket stays valid.
+    pub async fn upload_bytes_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, ticket: &str) -> Result<Vec<u8>> {
+        self.files()?;
+        let (size, path, _) = self.ticket_file_on(c, ctx.tenant, ticket).await?;
+        if size as usize > MAX_MODULE_CONTENT {
+            return Err(too_large("upload", size as usize));
         }
-        let size = size.unwrap_or(0) as usize;
-        if size > MAX_MODULE_CONTENT {
-            return Err(too_large("upload", size));
-        }
-        let p = fs.root().join("staging").join(handle).join("data");
-        tokio::fs::read(&p).await.map_err(|e| BaseError::internal(format!("file store: read upload: {e}")))
+        tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read ticket: {e}")))
     }
 
-    /// Bytes from module code as a completed upload of the calling account, inside the open
-    /// order: a handle that the same order can assign with `content`. Not counted against the
-    /// open uploads of the account; a rolled back order leaves only a staging copy that the
-    /// sweep removes.
+    /// Bytes from module code as a ticket of the calling account, inside the open order: the
+    /// same order can attach it with `content`. A rolled back order leaves no ticket.
     pub async fn put_upload_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, data: &[u8]) -> Result<String> {
         if data.len() > MAX_MODULE_CONTENT {
             return Err(too_large("put_upload", data.len()));
         }
-        let fs = self.files()?;
-        // counted like uploads of clients: completed, unassigned bytes of the account
-        self.check_staged(c, ctx, data.len() as u64).await?;
-        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data));
-        let tmp = fs.root().join("tmp").join(Uuid::new_v4().simple().to_string());
-        if let Some(d) = tmp.parent() {
-            tokio::fs::create_dir_all(d).await.map_err(|e| BaseError::internal(format!("file store: {e}")))?;
-        }
-        tokio::fs::write(&tmp, data).await.map_err(|e| BaseError::internal(format!("file store: write: {e}")))?;
-        let id = format!("upl_{}", Uuid::new_v4().simple());
-        if let Err(e) = fs.keep_data(&id, &tmp) {
-            fs.drop_tmp(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = c
-            .execute(
-                "INSERT INTO upload (id, tenant_id, account, state, expires_at, sha256, size) VALUES ($1,$2,$3,'complete', now() + make_interval(secs => $4), $5, $6)",
-                &[&id, &ctx.tenant, &ctx.me(), &(fs.ttl as f64), &sha, &(data.len() as i64)],
-            )
+        self.put_ticket_on(c, ctx, data).await
+    }
+
+    /// A new ticket for the content of an object the identity may read, inside the open order
+    /// (module code, `content-ticket`).
+    pub async fn content_ticket_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<String> {
+        self.files()?;
+        self.content_readable_on(c, ctx, id).await?;
+        let r = c
+            .query_opt("SELECT sha256, size, media_type, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
             .await
-        {
-            fs.remove_staging(&id);
-            return Err(db(e));
-        }
-        Ok(id)
+            .map_err(db)?
+            .ok_or_else(|| BaseError::not_found("content.none", "the object has no content"))?;
+        let (sha, size): (String, i64) = (r.get(0), r.get(1));
+        let meta = crate::blobs::UploadMeta { media_type: r.get(2), filename: r.get(3) };
+        self.module_ticket_on(c, ctx, &sha, size, &meta).await
     }
 
     // ---------------------------------------------------------------- events on named filters

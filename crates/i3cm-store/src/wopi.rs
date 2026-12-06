@@ -526,14 +526,7 @@ impl Store {
             cleanup(&staged);
             return Ok(Some(self.wopi_lease_of(&*tx, ctx.tenant, id).await?.map(|(_, l)| l).unwrap_or_default()));
         }
-        // the blob collector waits for this transaction (and this one for a running collection)
-        tx.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
-        if let (Some(st), Some(fs)) = (&staged, self.files_opt())
-            && let Err(e) = fs.promote(st, &sha)
-        {
-            cleanup(&staged);
-            return Err(e);
-        }
+        // the row counts in the tenant's blob and holds it; the file follows under that lock
         tx.execute(
             "INSERT INTO wopi_buffer (tenant_id, object_id, sha256, size, media_type, lease_id, account, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7, now()) \
              ON CONFLICT (tenant_id, object_id) DO UPDATE SET sha256=EXCLUDED.sha256, size=EXCLUDED.size, media_type=EXCLUDED.media_type, lease_id=EXCLUDED.lease_id, account=EXCLUDED.account, updated_at=now()",
@@ -541,6 +534,14 @@ impl Store {
         )
         .await
         .map_err(db)?;
+        let src = match (&staged, self.files_opt()) {
+            (Some(st), Some(fs)) => Some(fs.root().join("staging").join(st).join("data")),
+            _ => None,
+        };
+        if let Err(e) = self.ensure_blob(ctx.tenant, &sha, data.len() as i64, src.as_deref()) {
+            cleanup(&staged);
+            return Err(e);
+        }
         let done = tx.commit().await.map_err(db);
         // the blob is in place; the staging directory is not needed any more
         cleanup(&staged);
@@ -567,7 +568,7 @@ impl Store {
             .map_err(db)?
             .ok_or_else(|| BaseError::not_found("wopi.no_buffer", "the object has no autosave buffer"))?;
         let b = Buffer { sha256: r.get(0), size: r.get::<_, i64>(1) as u64, media_type: r.get(2), updated: r.get(3), locked: r.get(4) };
-        let body = self.body_of(&**c, &b.sha256, b.size).await?;
+        let body = self.body_of(&**c, ctx.tenant, &b.sha256, b.size).await?;
         Ok((b, body))
     }
 

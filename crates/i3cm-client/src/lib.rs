@@ -153,9 +153,15 @@ impl Order {
         self.ops.push(json!({"op": "content", "id": id.id_ref(), "mediaType": media_type, "filename": filename, "base64": b64}));
         self
     }
-    /// New content of an object from a completed upload (`Client::upload`).
-    pub fn content_upload(&mut self, id: impl IdRef, upload: &str, media_type: &str, filename: Option<&str>) -> &mut Self {
-        self.ops.push(json!({"op": "content", "id": id.id_ref(), "mediaType": media_type, "filename": filename, "upload": upload}));
+    /// New content of an object from a pickup ticket (`Client::upload`).
+    pub fn content_ticket(&mut self, id: impl IdRef, ticket: &str, media_type: &str, filename: Option<&str>) -> &mut Self {
+        self.ops.push(json!({"op": "content", "id": id.id_ref(), "mediaType": media_type, "filename": filename, "ticket": ticket}));
+        self
+    }
+
+    /// The older name of `content_ticket`.
+    pub fn content_upload(&mut self, id: impl IdRef, ticket: &str, media_type: &str, filename: Option<&str>) -> &mut Self {
+        self.ops.push(json!({"op": "content", "id": id.id_ref(), "mediaType": media_type, "filename": filename, "ticket": ticket}));
         self
     }
     /// New version of a text of an object.
@@ -439,36 +445,56 @@ impl Client {
         }
     }
 
-    /// Open an upload (`sha256` is checked on completion).
-    pub async fn upload_open(&self, sha256: Option<&str>) -> Result<Value> {
-        self.post("/uploads", &json!({"sha256": sha256})).await
+    /// An upload token: `{"url", "token", "expires"}`.
+    pub async fn upload_token(&self) -> Result<Value> {
+        self.post("/upload-tokens", &json!({})).await
     }
 
-    /// Send part `n` (from 1) of an upload.
-    pub async fn upload_part(&self, id: &str, n: i32, data: Vec<u8>) -> Result<Value> {
-        Ok(Self::check(self.req(reqwest::Method::PUT, &format!("/uploads/{id}/parts/{n}")).body(data).send_retry().await?).await?.json().await?)
+    fn upload_req(&self, m: reqwest::Method, url: &str, token: &str) -> reqwest::RequestBuilder {
+        self.http.request(m, url).header(reqwest::header::AUTHORIZATION, format!("Upload {token}"))
     }
 
-    /// Complete an upload.
-    pub async fn upload_complete(&self, id: &str, sha256: Option<&str>, parts: Option<i32>) -> Result<Value> {
-        self.post(&format!("/uploads/{id}/complete"), &json!({"sha256": sha256, "parts": parts})).await
-    }
-
-    /// Upload bytes and return the handle: one request up to 8 MiB, parts of 8 MiB above.
+    /// Upload bytes and return the pickup ticket: one request up to 8 MiB, a session in parts of
+    /// 8 MiB above. Attach the ticket with `Order::content_ticket`.
     pub async fn upload(&self, data: &[u8]) -> Result<String> {
+        Ok(self.upload_with(data, None, None).await?["ticket"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Upload bytes with media type and filename; answers `{"sha256", "size", "ticket"}`.
+    pub async fn upload_with(&self, data: &[u8], media_type: Option<&str>, filename: Option<&str>) -> Result<Value> {
         const PART: usize = 8 << 20;
+        let t = self.upload_token().await?;
+        let (url, token) = (t["url"].as_str().unwrap_or_default().to_string(), t["token"].as_str().unwrap_or_default().to_string());
+        let name = filename.map(|f| f.bytes().map(|b| if b.is_ascii_alphanumeric() || b".-_ ".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>());
         if data.len() <= PART {
-            let r = self.req(reqwest::Method::POST, "/uploads").query(&[("single", "1")]).body(data.to_vec());
-            let v: Value = Self::check(r.send_retry().await?).await?.json().await?;
-            return Ok(v["id"].as_str().unwrap_or_default().to_string());
+            let mut q = vec![("single", "1".to_string())];
+            if let Some(m) = media_type {
+                q.push(("mediaType", m.to_string()));
+            }
+            let mut r = self.upload_req(reqwest::Method::POST, &url, &token).query(&q).body(data.to_vec());
+            if let Some(n) = &name {
+                r = r.header("x-filename", n);
+            }
+            return Ok(Self::check(r.send_retry().await?).await?.json().await?);
         }
-        let v = self.upload_open(None).await?;
-        let id = v["id"].as_str().unwrap_or_default().to_string();
+        let s: Value = Self::check(self.upload_req(reqwest::Method::POST, &format!("{url}/sessions"), &token).send_retry().await?).await?.json().await?;
+        let sid = s["id"].as_str().unwrap_or_default().to_string();
         for (i, chunk) in data.chunks(PART).enumerate() {
-            self.upload_part(&id, i as i32 + 1, chunk.to_vec()).await?;
+            Self::check(self.upload_req(reqwest::Method::PUT, &format!("{url}/sessions/{sid}/parts/{}", i + 1), &token).body(chunk.to_vec()).send_retry().await?).await?;
         }
-        self.upload_complete(&id, None, Some(data.chunks(PART).count() as i32)).await?;
-        Ok(id)
+        let mut r = self
+            .upload_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &token)
+            .json(&json!({"parts": data.chunks(PART).count(), "mediaType": media_type}));
+        if let Some(n) = &name {
+            r = r.header("x-filename", n);
+        }
+        Ok(Self::check(r.send_retry().await?).await?.json().await?)
+    }
+
+    /// A new ticket for the content of a readable object.
+    pub async fn content_ticket(&self, id: Uuid) -> Result<String> {
+        let v: Value = self.post(&format!("/objects/{id}/content/ticket"), &json!({})).await?;
+        Ok(v["ticket"].as_str().unwrap_or_default().to_string())
     }
 
     pub async fn get_object(&self, id: Uuid, at: Option<i64>) -> Result<ObjectView> {

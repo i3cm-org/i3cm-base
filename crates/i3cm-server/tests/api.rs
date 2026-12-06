@@ -1415,43 +1415,73 @@ async fn http_get(env: &Env, path: &str, range: Option<&str>) -> (u16, reqwest::
     (st, h, resp.bytes().await.unwrap().to_vec())
 }
 
+/// An upload token of a client: (url, token).
+async fn up_token(c: &Client) -> (String, String) {
+    let t = c.upload_token().await.unwrap();
+    (t["url"].as_str().unwrap().to_string(), t["token"].as_str().unwrap().to_string())
+}
+
+/// A request to the upload endpoint with a token: status and JSON body.
+async fn up_req(m: reqwest::Method, url: &str, token: &str, body: Option<Vec<u8>>, json_body: Option<Value>) -> (u16, Value) {
+    let mut r = reqwest::Client::new().request(m, url).header("authorization", format!("Upload {token}"));
+    if let Some(b) = body {
+        r = r.body(b);
+    }
+    if let Some(j) = json_body {
+        r = r.json(&j);
+    }
+    let resp = r.send().await.unwrap();
+    let st = resp.status().as_u16();
+    (st, resp.json().await.unwrap_or(Value::Null))
+}
+
 #[tokio::test]
 async fn upload_in_parts_with_a_repeated_part_and_range_download() {
     let env = env().await;
     // 3 parts, the last one shorter: 1 MiB + 1 MiB + 12345 bytes
     let data: Vec<u8> = (0..(2 * (1 << 20) + 12345)).map(|i: usize| (i * 31 % 251) as u8).collect();
     let sha = sha_hex(&data);
-    let up = env.admin.upload_open(Some(&sha)).await.unwrap();
-    let id = up["id"].as_str().unwrap().to_string();
-    assert!(id.starts_with("upl_"));
+    let (url, tok) = up_token(&env.admin).await;
+    let (st, s) = up_req(reqwest::Method::POST, &format!("{url}/sessions"), &tok, None, None).await;
+    assert_eq!(st, 200, "{s}");
+    let sid = s["id"].as_str().unwrap().to_string();
+    let part = |n: usize| format!("{url}/sessions/{sid}/parts/{n}");
     let parts: Vec<&[u8]> = data.chunks(1 << 20).collect();
-    env.admin.upload_part(&id, 2, parts[1].to_vec()).await.unwrap();
-    env.admin.upload_part(&id, 1, parts[0].to_vec()).await.unwrap();
-    // the same part again changes nothing; other bytes under the same number are a conflict
-    env.admin.upload_part(&id, 1, parts[0].to_vec()).await.unwrap();
-    assert_eq!(env.admin.upload_part(&id, 1, b"other".to_vec()).await.unwrap_err().error_id(), Some("upload.part_conflict"));
+    assert_eq!(up_req(reqwest::Method::PUT, &part(2), &tok, Some(parts[1].to_vec()), None).await.0, 200);
+    assert_eq!(up_req(reqwest::Method::PUT, &part(1), &tok, Some(b"wrong".to_vec()), None).await.0, 200);
+    // sending a part again replaces it
+    assert_eq!(up_req(reqwest::Method::PUT, &part(1), &tok, Some(parts[0].to_vec()), None).await.0, 200);
+    let (_, info) = up_req(reqwest::Method::GET, &format!("{url}/sessions/{sid}"), &tok, None, None).await;
+    assert_eq!(info["parts"].as_array().unwrap().len(), 2, "{info}");
+    assert_eq!(info["bytes"], 2 << 20, "{info}");
     // completing with the number of parts names the missing one
-    let e = env.admin.upload_complete(&id, None, Some(3)).await.unwrap_err();
-    assert_eq!(e.error_id(), Some("upload.incomplete"));
-    // without it, the checksum catches the missing last part, and the upload stays open
-    assert_eq!(env.admin.upload_complete(&id, None, None).await.unwrap_err().error_id(), Some("upload.checksum_mismatch"));
-    env.admin.upload_part(&id, 3, parts[2].to_vec()).await.unwrap();
-    let done = env.admin.upload_complete(&id, None, Some(3)).await.unwrap();
+    let (st, e) = up_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, None, Some(json!({"parts": 3}))).await;
+    assert_eq!((st, e["error_id"].as_str()), (400, Some("upload.incomplete")), "{e}");
+    // a checksum catches the missing last part, and the session stays open
+    let (_, e) = up_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, None, Some(json!({"sha256": sha}))).await;
+    assert_eq!(e["error_id"].as_str(), Some("upload.checksum_mismatch"), "{e}");
+    assert_eq!(up_req(reqwest::Method::PUT, &part(3), &tok, Some(parts[2].to_vec()), None).await.0, 200);
+    let (st, done) = up_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, None, Some(json!({"parts": 3, "sha256": sha}))).await;
+    assert_eq!(st, 200, "{done}");
     assert_eq!(done["sha256"], sha);
     assert_eq!(done["size"], data.len());
-    // completing twice gives the same answer
-    assert_eq!(env.admin.upload_complete(&id, None, None).await.unwrap()["sha256"], sha);
+    let ticket = done["ticket"].as_str().unwrap().to_string();
+    assert!(ticket.starts_with("tk_"));
+    // the session is gone once completed
+    let (st, _) = up_req(reqwest::Method::GET, &format!("{url}/sessions/{sid}"), &tok, None, None).await;
+    assert_eq!(st, 404);
 
     let mut o = Order::new();
     o.create("d", None, json!({"sample:Document": {"title": "Big"}}));
-    o.content_upload("d", &id, "application/octet-stream", Some("big.bin"));
+    o.content_ticket("d", &ticket, "application/octet-stream", Some("big.bin"));
     let r = env.admin.order(&o).await.unwrap();
     assert!(r.warnings.is_empty());
     let d = r.created["d"];
     let back = env.admin.get_content(d).await.unwrap();
     assert_eq!(sha_hex(&back), sha);
-    // stored as a file of the file store, not in the database
-    assert!(env.store.files().unwrap().has(&sha));
+    // stored as a file of the tenant in the file store, not in the database
+    let f = env.store.blob_file(env.init.tenant, &sha, data.len() as i64).unwrap();
+    assert!(f.starts_with(env.store.files().unwrap().root().join("blobs").join(env.init.tenant.to_string())), "{f:?}");
     let c = env.store.client().await.unwrap();
     let in_db: i64 = c.query_one("SELECT count(*) FROM blob WHERE sha256=$1", &[&sha]).await.unwrap().get(0);
     assert_eq!(in_db, 0);
@@ -1471,10 +1501,10 @@ async fn upload_in_parts_with_a_repeated_part_and_range_download() {
     let (st, _, _) = http_get(&env, &format!("/objects/{d}/content"), Some(&format!("bytes={}-", data.len() + 5))).await;
     assert_eq!(st, 416);
 
-    // the handle is used up
+    // the ticket is used up
     let mut o = Order::new();
-    o.content_upload(d, &id, "application/octet-stream", None);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.consumed"));
+    o.content_ticket(d, &ticket, "application/octet-stream", None);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("ticket.invalid"));
 }
 
 #[tokio::test]
@@ -1486,40 +1516,33 @@ async fn upload_rules_foreign_expired_checksum_and_sweep() {
     o.create("d", None, json!({"sample:Document": {"title": "Doc"}}));
     let d = env.admin.order(&o).await.unwrap().created["d"];
 
-    // a handle of another account does not exist for the caller
+    // a ticket is attached by whoever holds it: another account's works, the rights on the object decide
     let theirs = lea.upload(b"from lea").await.unwrap();
     let mut o = Order::new();
-    o.content_upload(d, &theirs, "text/plain", None);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.not_found"));
-    assert_eq!(env.admin.upload_part(&theirs, 1, b"x".to_vec()).await.unwrap_err().error_id(), Some("upload.not_found"));
+    o.content_ticket(d, &theirs, "text/plain", None);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_content(d).await.unwrap(), b"from lea");
 
     // a wrong checksum fails the upload
-    let up = env.admin.upload_open(Some(&sha_hex(b"expected"))).await.unwrap();
-    let id = up["id"].as_str().unwrap();
-    env.admin.upload_part(id, 1, b"something else".to_vec()).await.unwrap();
-    assert_eq!(env.admin.upload_complete(id, None, None).await.unwrap_err().error_id(), Some("upload.checksum_mismatch"));
+    let (url, tok) = up_token(&env.admin).await;
+    let (st, e) = up_req(reqwest::Method::POST, &format!("{url}?single=1&sha256={}", sha_hex(b"expected")), &tok, Some(b"something else".to_vec()), None).await;
+    assert_eq!((st, e["error_id"].as_str()), (400, Some("upload.checksum_mismatch")), "{e}");
 
-    // an open upload is not a handle yet
-    let open = env.admin.upload_open(None).await.unwrap()["id"].as_str().unwrap().to_string();
-    env.admin.upload_part(&open, 1, b"half".to_vec()).await.unwrap();
+    // a session is not a ticket; a made up ticket is not one either
     let mut o = Order::new();
-    o.content_upload(d, &open, "text/plain", None);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.incomplete"));
+    o.content_ticket(d, "tk_made-up", "text/plain", None);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("ticket.invalid"));
 
-    // expiry: after the time to live a completed handle is refused, and the sweep empties staging
+    // expiry: after the time to live a ticket is refused, and the sweep removes it
     let late = env.admin.upload(b"too late").await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     let mut o = Order::new();
-    o.content_upload(d, &late, "text/plain", None);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.expired"));
+    o.content_ticket(d, &late, "text/plain", None);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("ticket.invalid"));
     env.store.sweep().await.unwrap();
-    let fs = env.store.files().unwrap();
-    for id in [&late, &open, &theirs] {
-        assert!(!fs.root().join("staging").join(id.as_str()).exists(), "staging of {id} is gone");
-    }
-    let mut o = Order::new();
-    o.content_upload(d, &late, "text/plain", None);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.expired"));
+    let c = env.store.client().await.unwrap();
+    let n: i64 = c.query_one("SELECT count(*) FROM pickup WHERE tenant_id=$1 AND expires_at <= now()", &[&env.init.tenant]).await.unwrap().get(0);
+    assert_eq!(n, 0, "expired tickets are swept");
 }
 
 /// Hints name the rule the code checks (numbers and fields), not a different one.
@@ -1540,7 +1563,15 @@ async fn hints_agree_with_the_rules() {
     assert_eq!(v["error_id"], json!("order.unlink_form"), "{v}");
     assert!(hint(&v).contains("`end`") && hint(&v).contains("`reference`") && !hint(&v).contains(" to"), "{v}");
     // a broken open request: the hint names the fields the body takes, not a size
-    let r = http.post(format!("{base}/v1/uploads")).bearer_auth(&env.init.token).header("Content-Type", "application/json").body("{broken").send().await.unwrap();
+    let tk = env.admin.upload_token().await.unwrap();
+    let r = http
+        .post(format!("{}/sessions/x/complete", tk["url"].as_str().unwrap()))
+        .header("authorization", format!("Upload {}", tk["token"].as_str().unwrap()))
+        .header("Content-Type", "application/json")
+        .body("{broken")
+        .send()
+        .await
+        .unwrap();
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["error_id"], json!("upload.bad_request"), "{v}");
     assert!(hint(&v).contains("sha256") && !hint(&v).contains("size"), "{v}");
@@ -1626,39 +1657,28 @@ async fn migrate_blobs_moves_database_content_to_files() {
 async fn upload_limits_hold_under_concurrent_requests() {
     let env = env().await;
     let (_, lea) = env.person("lea-many", &[]).await;
-    // 120 opens at once: exactly the limit of open uploads succeeds
-    let tasks: Vec<_> = (0..120).map(|_| { let c = lea.clone(); tokio::spawn(async move { c.upload_open(None).await }) }).collect();
-    let mut ok = 0;
-    let mut refused = 0;
+    // 12 sessions at once with one token: exactly the uploads a token may run succeed
+    let (url, tok) = up_token(&lea).await;
+    let tasks: Vec<_> = (0..12)
+        .map(|_| {
+            let (url, tok) = (url.clone(), tok.clone());
+            tokio::spawn(async move { up_req(reqwest::Method::POST, &format!("{url}/sessions"), &tok, None, None).await })
+        })
+        .collect();
+    let (mut ok, mut refused) = (0, 0);
     for t in tasks {
-        match t.await.unwrap() {
-            Ok(_) => ok += 1,
-            Err(e) => {
-                assert_eq!(e.error_id(), Some("upload.too_many_open"));
-                refused += 1;
-            }
+        let (st, v) = t.await.unwrap();
+        if st == 200 {
+            ok += 1;
+        } else {
+            assert_eq!((st, v["error_id"].as_str()), (409, Some("upload.too_many")), "{v}");
+            refused += 1;
         }
     }
-    assert_eq!((ok, refused), (100, 20));
-}
-
-#[tokio::test]
-async fn idempotent_upload_open_counts_the_query() {
-    let env = env().await;
-    let key = Uuid::new_v4().to_string();
-    let post = |q: &str| {
-        reqwest::Client::new()
-            .post(format!("{}/v1/uploads{q}", env.admin.base_url()))
-            .bearer_auth(&env.init.token)
-            .header("idempotency-key", &key)
-            .send()
-    };
-    let a = post("").await.unwrap();
-    assert_eq!(a.status(), 200);
-    let b = post("").await.unwrap();
-    assert_eq!(b.headers()["idempotent-replay"], "true");
-    let c = post(&format!("?sha256={}", sha_hex(b"x"))).await.unwrap();
-    assert_eq!(c.status(), 409);
+    assert_eq!((ok, refused), (8, 4));
+    // another token of the same account is not held back by them
+    let (url2, tok2) = up_token(&lea).await;
+    assert_eq!(up_req(reqwest::Method::POST, &format!("{url2}/sessions"), &tok2, None, None).await.0, 200);
 }
 
 #[tokio::test]
@@ -1668,37 +1688,35 @@ async fn upload_assignment_needs_rights_and_a_commit() {
     o.create("d", None, json!({"sample:Document": {"title": "Theirs"}}));
     let d = env.admin.order(&o).await.unwrap().created["d"];
     let data = b"assigned only by a committed order that may write".to_vec();
-    let sha = sha_hex(&data);
 
-    // a dry run assigns nothing: no blob, the handle stays usable
+    // a dry run takes nothing: the ticket stays usable
     let id = env.admin.upload(&data).await.unwrap();
     let mut o = Order::new().dry_run();
-    o.content_upload(d, &id, "text/plain", None);
+    o.content_ticket(d, &id, "text/plain", None);
     env.admin.order(&o).await.unwrap();
-    assert!(!env.store.files().unwrap().has(&sha), "no blob after a dry run");
 
-    // an account without write right on the object cannot use its upload there
+    // an account without write right on the object cannot use a ticket there, and the ticket stays
     let (_, lea) = env.person("lea-norights", &[]).await;
-    let theirs = lea.upload(b"lea's bytes").await.unwrap();
     let mut o = Order::new();
-    o.content_upload(d, &theirs, "text/plain", None);
+    o.content_ticket(d, &id, "text/plain", None);
     assert_eq!(lea.order(&o).await.unwrap_err().error_id(), Some("rights.denied"));
-    assert!(!env.store.files().unwrap().has(&sha_hex(b"lea's bytes")));
 
-    // the real order commits and stores the blob
-    let mut o = Order::new();
-    o.content_upload(d, &id, "text/plain", None);
+    // the real order commits
     env.admin.order(&o).await.unwrap();
-    assert!(env.store.files().unwrap().has(&sha));
     assert_eq!(env.admin.get_content(d).await.unwrap(), data);
 
     // bad completions
-    let up = env.admin.upload_open(Some(&sha_hex(b"a"))).await.unwrap();
-    let uid = up["id"].as_str().unwrap();
-    env.admin.upload_part(uid, 1, b"a".to_vec()).await.unwrap();
-    assert_eq!(env.admin.upload_complete(uid, None, Some(i32::MAX)).await.unwrap_err().error_id(), Some("upload.bad_part"));
-    assert_eq!(env.admin.upload_complete(uid, Some(&sha_hex(b"b")), None).await.unwrap_err().error_id(), Some("upload.checksum_conflict"));
-    assert_eq!(env.admin.upload_complete(uid, None, Some(1)).await.unwrap()["state"], "complete");
+    let (url, tok) = up_token(&env.admin).await;
+    let (_, s) = up_req(reqwest::Method::POST, &format!("{url}/sessions"), &tok, None, None).await;
+    let sid = s["id"].as_str().unwrap();
+    up_req(reqwest::Method::PUT, &format!("{url}/sessions/{sid}/parts/1"), &tok, Some(b"a".to_vec()), None).await;
+    let (_, e) = up_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, None, Some(json!({"parts": i32::MAX}))).await;
+    assert_eq!(e["error_id"].as_str(), Some("upload.bad_part"), "{e}");
+    let (_, e) = up_req(reqwest::Method::PUT, &format!("{url}/sessions/{sid}/parts/0"), &tok, Some(b"a".to_vec()), None).await;
+    assert_eq!(e["error_id"].as_str(), Some("upload.bad_part"), "{e}");
+    let (st, v) = up_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, None, Some(json!({"parts": 1}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["sha256"], sha_hex(b"a"));
 }
 
 /// Versions stay consistent when orders overlap: an order that began earlier but writes later must
@@ -3223,7 +3241,11 @@ async fn wopi_versions_and_autosave_buffer() {
     assert_eq!(r.headers()["x-i3cm-buffer-locked"], "false");
     assert_eq!(r.bytes().await.unwrap().as_ref(), b"orphan");
     // the blob collector keeps a live buffer
-    env.store.gc_blobs(0).await.unwrap();
+    let mut l = env.store.blob_limits();
+    l.gc_grace = 1;
+    env.store.set_blob_limits(l);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    env.store.gc_blobs(None, false).await.unwrap();
     assert_eq!(buf(reqwest::Method::GET, "").await.unwrap().bytes().await.unwrap().as_ref(), b"orphan");
     assert_eq!(buf(reqwest::Method::POST, "/adopt").await.unwrap().status().as_u16(), 200);
     assert_eq!(env.admin.get_content(doc).await.unwrap(), b"orphan");

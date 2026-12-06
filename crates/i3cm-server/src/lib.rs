@@ -358,7 +358,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                 if !ok(&st, &h) {
                     return denied();
                 }
-                match st.store.gc_blobs(i3cm_store::purge::GC_MIN_AGE_SECS).await {
+                match st.store.gc_blobs(None, false).await {
                     Ok(v) => (StatusCode::OK, Json(v)),
                     Err(e) => fail(e),
                 }

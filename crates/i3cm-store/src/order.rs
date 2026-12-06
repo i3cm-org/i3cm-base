@@ -94,14 +94,18 @@ pub enum Op {
         target: Option<String>,
     },
     /// New content version of an object, in the same order as structure changes: from a
-    /// completed upload (`upload`), or as base64 (transition, small contents only).
+    /// pickup ticket (`ticket`), or as base64 (transition, small contents only).
     Content {
         id: String,
-        /// Taken from the upload when not given (an upload opened with `mediaType`).
+        /// Taken from the upload when not given (an upload sent with `mediaType`).
         #[serde(rename = "mediaType", default, skip_serializing_if = "Option::is_none")]
         media_type: Option<String>,
         #[serde(default)]
         filename: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<String>,
+        /// The older name of `ticket` (module code built against `i3cm:module@0.7.0` passes the
+        /// string `put-upload` gave it here).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upload: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,7 +120,7 @@ pub enum Op {
         content: Option<String>,
     },
     /// Internal (writing files through views, `sed -i`): new content version from a stored blob
-    /// (`staged`: bytes waiting in the file store's staging area, linked in on commit).
+    /// (`staged`: a staging copy of the bytes, put at the tenant's blob if it is missing).
     #[serde(skip_deserializing)]
     SetContent { id: String, sha256: String, media_type: String, size: i64, filename: Option<String>, staged: Option<String> },
     /// Internal: new version of a text.
@@ -298,7 +302,7 @@ pub(crate) struct Exec<'a> {
     /// uses handles).
     pub(crate) inline_limit: Option<usize>,
     pub(crate) warnings: Vec<Value>,
-    /// Uploads assigned in this order: (upload, sha256), linked into the file store on commit.
+    /// Content bytes this order staged: (staging id, sha256), removed after the order ends.
     pub(crate) promote: Vec<(String, String)>,
     /// Existing objects locked by this order (row lock on `object` until commit).
     pub(crate) locked: BTreeSet<Uuid>,
@@ -1096,16 +1100,17 @@ impl Exec<'_> {
     }
 
     /// New content version of an object from a stored blob.
-    async fn set_content(&mut self, id: &str, sha256: &String, media_type: &String, size: i64, filename: &Option<String>) -> Result<()> {
+    async fn set_content(&mut self, id: &str, sha256: &String, media_type: &String, size: i64, filename: &Option<String>, staged: Option<&str>) -> Result<()> {
         let id = self.content_target(id).await?;
-        self.insert_content(id, sha256, media_type, size, filename).await
+        self.insert_content(id, sha256, media_type, size, filename, staged).await
     }
 
-    async fn insert_content(&mut self, id: Uuid, sha256: &String, media_type: &String, size: i64, filename: &Option<String>) -> Result<()> {
+    /// Write the content row; its trigger counts it in the tenant's blob and holds the blob's
+    /// row, so the file is put in place (from `staged`, a staging id, if it is missing) while
+    /// the collector cannot take it.
+    async fn insert_content(&mut self, id: Uuid, sha256: &String, media_type: &String, size: i64, filename: &Option<String>, staged: Option<&str>) -> Result<()> {
         let tenant = self.ctx.tenant;
         let media_type = &normalize_media_type(media_type);
-        // the blob collector waits for this transaction (and this one for a running collection)
-        self.tx.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
         self.tx.execute("UPDATE content SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id, &self.txn]).await.map_err(db)?;
         self.tx
             .execute(
@@ -1114,6 +1119,11 @@ impl Exec<'_> {
             )
             .await
             .map_err(db)?;
+        let src = match (staged, self.store.files_opt()) {
+            (Some(st), Some(fs)) => Some(fs.root().join("staging").join(st).join("data")),
+            _ => None,
+        };
+        self.store.ensure_blob(tenant, sha256, size, src.as_deref())?;
         self.touched.insert(id);
         Ok(())
     }
@@ -1476,20 +1486,21 @@ impl Exec<'_> {
                 self.touched.insert(a);
                 if def.is_datum(Side::Target) { self.touched.insert(b) } else { self.ends.insert(b) };
             }
-            Op::Content { id, media_type, filename, upload, base64 } => match (upload, base64) {
-                (Some(u), None) => {
-                    // rights first: an upload is used only by an order that may write the object
+            Op::Content { id, media_type, filename, ticket, upload, base64 } => match (ticket.as_ref().or(upload.as_ref()), base64) {
+                (Some(t), None) => {
+                    if ticket.is_some() && upload.is_some() {
+                        return Err(BaseError::invalid("content.source", "give exactly one of `ticket` or `base64`").hint("`upload` is the older name of `ticket`"));
+                    }
+                    // rights first: a ticket is taken only by an order that may write the object
                     let target = self.content_target(id).await?;
-                    let up = self.store.consume_upload(self.tx, self.ctx, u, self.txn).await?;
+                    let up = self.store.take_ticket(self.tx, tenant, t).await?;
                     let (sha, size) = (up.sha256, up.size);
-                    // what the order says wins; otherwise what the upload was opened with
+                    // what the order says wins; otherwise what the upload was sent with
                     let mt = media_type.clone().or(up.media_type).ok_or_else(|| {
-                        BaseError::invalid("content.media_type_missing", "the content needs a media type").hint("give `mediaType` in the order or when opening the upload")
+                        BaseError::invalid("content.media_type_missing", "the content needs a media type").hint("give `mediaType` in the order or with the upload")
                     })?;
                     let filename = filename.clone().or(up.filename);
-                    self.insert_content(target, &sha, &mt, size, &filename).await?;
-                    // the file becomes a blob only when the order commits
-                    self.promote.push((u.clone(), sha));
+                    self.insert_content(target, &sha, &mt, size, &filename, None).await?;
                 }
                 (None, Some(b64)) => {
                     use base64::Engine as _;
@@ -1499,7 +1510,7 @@ impl Exec<'_> {
                     if let Some(limit) = self.inline_limit
                         && data.len() > limit {
                             return Err(BaseError::invalid("content.inline_too_large", "content as base64 is limited")
-                                .hint("upload the file with POST /v1/uploads and pass its handle as `upload`")
+                                .hint("upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`")
                                 .with("limit", limit.to_string()));
                         }
                     // rights first; the bytes wait in the staging area until the order commits
@@ -1507,16 +1518,16 @@ impl Exec<'_> {
                     let target = self.content_target(id).await?;
                     let (sha, staged) = self.store.stage_bytes(self.tx, &data).await?;
                     let size = data.len() as i64;
-                    self.insert_content(target, &sha, &mt, size, filename).await?;
+                    self.insert_content(target, &sha, &mt, size, filename, staged.as_deref()).await?;
                     if let Some(st) = staged {
                         self.promote.push((st, sha));
                     }
-                    self.warnings.push(json!({"warning": "content.inline_deprecated", "description": "content as base64 is deprecated; upload the file with POST /v1/uploads and pass its handle as `upload`"}));
+                    self.warnings.push(json!({"warning": "content.inline_deprecated", "description": "content as base64 is deprecated; upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`"}));
                 }
-                _ => return Err(BaseError::invalid("content.source", "give exactly one of `upload` or `base64`").hint("pass a handle from POST /v1/uploads as `upload`")),
+                _ => return Err(BaseError::invalid("content.source", "give exactly one of `ticket` or `base64`").hint("upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`")),
             },
             Op::SetContent { id, sha256, media_type, size, filename, staged } => {
-                self.set_content(id, sha256, media_type, *size, filename).await?;
+                self.set_content(id, sha256, media_type, *size, filename, staged.as_deref()).await?;
                 if let Some(st) = staged {
                     self.promote.push((st.clone(), sha256.clone()));
                 }

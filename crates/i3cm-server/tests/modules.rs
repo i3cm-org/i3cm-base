@@ -1509,39 +1509,42 @@ fn uploads_carry_media_type_name_and_checksum() {
         let bytes = b"%PDF-1.4 tiny".to_vec();
         let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
         let wrong = "0".repeat(64);
+        let (code, t) = e.post("/v1/upload-tokens", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let (url, tok) = (t["url"].as_str().unwrap().to_string(), t["token"].as_str().unwrap().to_string());
+        let up = |q: String, name: Option<&'static str>| {
+            let mut r = e.http.post(format!("{url}{q}")).header("authorization", format!("Upload {tok}")).body(bytes.clone());
+            if let Some(n) = name {
+                r = r.header("x-filename", n);
+            }
+            r.send()
+        };
         // a wrong checksum is refused
-        let r = e.http.post(format!("{}/v1/uploads?single=1&sha256={wrong}", e.base)).bearer_auth(&e.token).body(bytes.clone()).send().await.unwrap();
-        let v: Value = r.json().await.unwrap();
+        let v: Value = up(format!("?single=1&sha256={wrong}"), None).await.unwrap().json().await.unwrap();
         assert_eq!(v["error_id"].as_str(), Some("upload.checksum_mismatch"), "{v}");
         // media type and name given with the upload are taken by `content` that names none
-        let r = e
-            .http
-            .post(format!("{}/v1/uploads?single=1&sha256={sha}&mediaType=application/pdf&filename=scan.pdf", e.base))
-            .bearer_auth(&e.token)
-            .body(bytes.clone())
-            .send()
-            .await
-            .unwrap();
+        let r = up(format!("?single=1&sha256={sha}&mediaType=application/pdf"), Some("scan.pdf")).await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
-        let up: Value = r.json().await.unwrap();
+        let up1: Value = r.json().await.unwrap();
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Doc": {"name": "scan"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let id = v["created"]["s"].as_str().unwrap().to_string();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "content", "id": id, "upload": up["id"]}]})).await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "content", "id": id, "ticket": up1["ticket"]}]})).await;
         assert_eq!(code, 200, "{v}");
         let (_, o) = e.get(&format!("/v1/objects/{id}")).await;
         assert_eq!(o["content"]["mediaType"].as_str(), Some("application/pdf"), "{o}");
         assert_eq!(o["content"]["filename"].as_str(), Some("scan.pdf"), "{o}");
-        // multi-part: an open upload with a checksum refuses other bytes at completion
-        let (code, open) = e.post("/v1/uploads", json!({"sha256": wrong, "mediaType": "text/plain"})).await;
-        assert_eq!(code, 200, "{open}");
-        let uid = open["id"].as_str().unwrap();
-        let r = e.http.put(format!("{}/v1/uploads/{uid}/parts/1", e.base)).bearer_auth(&e.token).body(bytes.clone()).send().await.unwrap();
+        // a session with a checksum refuses other bytes at completion
+        let r = e.http.post(format!("{url}/sessions")).header("authorization", format!("Upload {tok}")).send().await.unwrap();
+        let open: Value = r.json().await.unwrap();
+        let sid = open["id"].as_str().unwrap();
+        let r = e.http.put(format!("{url}/sessions/{sid}/parts/1")).header("authorization", format!("Upload {tok}")).body(bytes.clone()).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
-        let (_, v) = e.post(&format!("/v1/uploads/{uid}/complete"), json!({})).await;
+        let r = e.http.post(format!("{url}/sessions/{sid}/complete")).header("authorization", format!("Upload {tok}")).json(&json!({"sha256": wrong})).send().await.unwrap();
+        let v: Value = r.json().await.unwrap();
         assert_eq!(v["error_id"].as_str(), Some("upload.checksum_mismatch"), "{v}");
-        let (code, v) = e.post("/v1/uploads", json!({"mediaType": "no-slash"})).await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("upload.bad_media_type")), "{v}");
+        let v: Value = up("?single=1&mediaType=no-slash".to_string(), None).await.unwrap().json().await.unwrap();
+        assert_eq!(v["error_id"].as_str(), Some("upload.bad_media_type"), "{v}");
     });
 }
 
@@ -1730,36 +1733,6 @@ fn purge_removes_objects_and_tenants_for_good() {
         }
         let n: i64 = c.query_one("SELECT count(*) FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
         assert_eq!(n, 0);
-    });
-}
-
-#[test]
-fn gc_blobs_waits_for_content_writers_and_keeps_young_blobs() {
-    rt().block_on(async {
-        let e = Env::new().await;
-        // an unreferenced database blob: young stays, old goes
-        let c = e.store.client().await.unwrap();
-        let young = format!("{:064x}", rand_u128());
-        let old = format!("{:064x}", rand_u128());
-        c.execute("INSERT INTO blob (sha256, data) VALUES ($1,'\\x00'::bytea)", &[&young]).await.unwrap();
-        c.execute("INSERT INTO blob (sha256, data, stored_at) VALUES ($1,'\\x00'::bytea, now() - interval '2 hours')", &[&old]).await.unwrap();
-        // a transaction that writes content holds the shared lock until it commits
-        let mut w = e.store.client().await.unwrap();
-        let wtx = w.transaction().await.unwrap();
-        wtx.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&i3cm_store::purge::GC_LOCK]).await.unwrap();
-        let store = e.store.clone();
-        let gc = tokio::spawn(async move { store.gc_blobs(i3cm_store::purge::GC_MIN_AGE_SECS).await });
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        assert!(!gc.is_finished(), "the collector waits for the content writer");
-        wtx.commit().await.unwrap();
-        gc.await.unwrap().unwrap();
-        let n = |sha: String| {
-            let c = &c;
-            async move { c.query_one("SELECT count(*) FROM blob WHERE sha256=$1", &[&sha]).await.unwrap().get::<_, i64>(0) }
-        };
-        assert_eq!(n(young.clone()).await, 1, "young blob kept");
-        assert_eq!(n(old.clone()).await, 0, "old unreferenced blob removed");
-        c.execute("DELETE FROM blob WHERE sha256=$1", &[&young]).await.unwrap();
     });
 }
 
@@ -3238,11 +3211,12 @@ fn workers_install_signed_and_preview_without_tools() {
         // an input the worker does not declare is refused
         let (code, p) = e.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "content", "object": doc}]})).await;
         assert_eq!((code, p["error_id"].as_str()), (400, Some("worker.bad_input")), "{p}");
-        // an own upload as input; another account's upload is not found
-        let r = e.http.post(format!("{}/v1/uploads?single=1", e.base)).bearer_auth(&e.token).body(md.as_bytes().to_vec()).send().await.unwrap();
+        // a ticket as input (not taken); a ticket of another tenant is not valid there
+        let (_, t) = e.post("/v1/upload-tokens", json!({})).await;
+        let r = e.http.post(format!("{}?single=1", t["url"].as_str().unwrap())).header("authorization", format!("Upload {}", t["token"].as_str().unwrap())).body(md.as_bytes().to_vec()).send().await.unwrap();
         let up: Value = r.json().await.unwrap();
-        let handle = up["id"].as_str().unwrap().to_string();
-        let (code, p) = e.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "md", "upload": handle, "mediaType": "text/markdown"}]})).await;
+        let handle = up["ticket"].as_str().unwrap().to_string();
+        let (code, p) = e.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "md", "ticket": handle, "mediaType": "text/markdown"}]})).await;
         assert_eq!(code, 200, "{p}");
         assert_eq!(p["texts"]["mdplain"].as_str(), Some(expected.as_str()), "{p}");
         // the worker's own refusal comes back as such
@@ -3256,8 +3230,8 @@ fn workers_install_signed_and_preview_without_tools() {
         let (code, p) = other.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "md", "object": doc}]})).await;
         assert_eq!(code, 404, "{p}");
         assert!(p["error_id"] == "object.not_found" || p["error_id"] == "rights.denied" || p["error_id"] == "text.none", "{p}");
-        let (code, p) = other.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "md", "upload": handle}]})).await;
-        assert_eq!((code, p["error_id"].as_str()), (404, Some("upload.not_found")), "{p}");
+        let (code, p) = other.post("/v1/workers/mdplain/preview", json!({"inputs": [{"name": "md", "ticket": handle}]})).await;
+        assert_eq!((code, p["error_id"].as_str()), (409, Some("ticket.invalid")), "{p}");
         // a worker that runs tools has no preview
         let (code, p) = e.post("/v1/workers/ocr-probe/preview", json!({"inputs": [{"name": "md", "object": doc}]})).await;
         assert_eq!((code, p["error_id"].as_str()), (400, Some("worker.needs_tools")), "{p}");
@@ -4974,20 +4948,26 @@ fn instances_register_with_distinct_generations_after_a_restored_sequence() {
     });
 }
 
-/// Upload a small file as the administrator of `e`; answers the handle.
-async fn upload_small(e: &Env, bytes: &[u8]) -> String {
-    let r = e.http.post(format!("{}/v1/uploads?single=1", e.base)).bearer_auth(&e.token).body(bytes.to_vec()).send().await.unwrap();
+/// Upload a small file as the account of `token` in `e`; answers the ticket.
+async fn upload_as(e: &Env, token: &str, bytes: &[u8]) -> String {
+    let r = e.http.post(format!("{}/v1/upload-tokens", e.base)).bearer_auth(token).send().await.unwrap();
+    let t: Value = r.json().await.unwrap();
+    let r = e.http.post(format!("{}?single=1", t["url"].as_str().unwrap())).header("authorization", format!("Upload {}", t["token"].as_str().unwrap())).body(bytes.to_vec()).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let v: Value = r.json().await.unwrap();
-    v["id"].as_str().unwrap().to_string()
+    v["ticket"].as_str().unwrap().to_string()
 }
 
-/// An operation acting as its carrier assigns an upload of its caller, when the handle came in
-/// the operation's parameters unchanged (a drone hands a file to a module operation). Any other
-/// handle stays `upload.not_found`: one the code made up, one of another account. Many such calls
-/// in a row never fill the caller's open uploads.
+/// Upload a small file as the administrator of `e`; answers the ticket.
+async fn upload_small(e: &Env, bytes: &[u8]) -> String {
+    upload_as(e, &e.token, bytes).await
+}
+
+/// Module code built against `i3cm:module@0.7.0` attaches a ticket passed in its parameters as
+/// `upload`: whoever holds a ticket may attach it once, the rights on the object decide. A made
+/// up ticket and one of another tenant are `ticket.invalid`.
 #[test]
-fn a_carrier_assigns_an_upload_its_caller_passed_in() {
+fn a_carrier_attaches_a_ticket_its_caller_passed_in() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
@@ -4995,113 +4975,24 @@ fn a_carrier_assigns_an_upload_its_caller_passed_in() {
         let (code, v) = e.op("storeUpload", json!({"upload": h})).await;
         assert_eq!(code, 200, "{v}");
         let doc = v["doc"].as_str().unwrap().to_string();
-        let (code, info) = e.get(&format!("/v1/uploads/{h}")).await;
-        assert_eq!((code, info["state"].as_str()), (200, Some("consumed")), "{info}");
         let r = e.http.get(format!("{}/v1/objects/{doc}/content", e.base)).bearer_auth(&e.token).send().await.unwrap();
         assert_eq!(r.bytes().await.unwrap().as_ref(), b"%PDF-1.4 one");
-        // a handle the code built itself is not the one passed in
-        let h2 = upload_small(&e, b"%PDF-1.4 two").await;
-        let suffix = h2.strip_prefix("upl_").unwrap();
-        let (code, v) = e.op("storeUpload", json!({"suffix": suffix})).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
-        // an upload of another account of the tenant, passed in unchanged
+        // once only
+        let (code, v) = e.op("storeUpload", json!({"upload": h})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("ticket.invalid")), "{v}");
+        // a ticket the code made up
+        let (code, v) = e.op("storeUpload", json!({"suffix": "made-up"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("ticket.invalid")), "{v}");
+        // a ticket of another account of the tenant works: tickets are not bound to accounts
         let (_, tok) = person(&e, &format!("up{}", rand_u128() % 100000), &[]).await;
-        let r = e.http.post(format!("{}/v1/uploads?single=1", e.base)).bearer_auth(&tok).body(b"%PDF-1.4 theirs".to_vec()).send().await.unwrap();
-        assert_eq!(r.status().as_u16(), 200);
-        let theirs = r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+        let theirs = upload_as(&e, &tok, b"%PDF-1.4 theirs").await;
         let (code, v) = e.op("storeUpload", json!({"upload": theirs})).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
-        // and of another tenant
+        assert_eq!(code, 200, "{v}");
+        // one of another tenant does not
         let other = Env::new().await;
         let foreign = upload_small(&other, b"%PDF-1.4 foreign").await;
         let (code, v) = e.op("storeUpload", json!({"upload": foreign})).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
-        // more calls than open uploads are allowed: each assigned upload frees its place
-        for i in 0..(i3cm_store::files::MAX_OPEN_UPLOADS + 5) {
-            let h = upload_small(&e, format!("%PDF-1.4 {i}").as_bytes()).await;
-            let (code, v) = e.op("storeUpload", json!({"upload": h})).await;
-            assert_eq!(code, 200, "call {i}: {v}");
-        }
-    });
-}
-
-/// The upload grant belongs to the operation a request started only: a hook whose parameters
-/// carry the caller's handle (here in `op`), and an operation called by another one with the
-/// handle, both acting as the carrier, get `upload.not_found`; the upload stays unassigned.
-#[test]
-fn hooks_and_called_operations_get_no_upload_grant() {
-    rt().block_on(async {
-        let e = Env::new().await;
-        e.activate().await;
-        // an after-hook on labels finds the handle in params.op and tries it as the carrier
-        let h = upload_small(&e, b"%PDF-1.4 hook").await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": h}}}]})).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
-        let (_, info) = e.get(&format!("/v1/uploads/{h}")).await;
-        assert_eq!(info["state"].as_str(), Some("complete"), "{info}");
-        // a called operation with `impersonates`, handed the caller's upload by its caller
-        let (code, v) = e.op("callStore", json!({"upload": h})).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
-        let (_, info) = e.get(&format!("/v1/uploads/{h}")).await;
-        assert_eq!(info["state"].as_str(), Some("complete"), "{info}");
-        // the operation the request started still may
-        let (code, v) = e.op("storeUpload", json!({"upload": h})).await;
-        assert_eq!(code, 200, "{v}");
-    });
-}
-
-/// The owner deletes a completed upload that was never assigned: it is gone and frees its
-/// place among the open uploads. Open, assigned and foreign uploads are not deleted.
-#[test]
-fn an_owner_deletes_a_completed_unassigned_upload() {
-    rt().block_on(async {
-        let e = Env::new().await;
-        e.activate().await;
-        let del = |id: String| {
-            let (http, base, token) = (e.http.clone(), e.base.clone(), e.token.clone());
-            async move {
-                let r = http.delete(format!("{base}/v1/uploads/{id}")).bearer_auth(&token).send().await.unwrap();
-                let code = r.status().as_u16();
-                (code, r.json::<Value>().await.unwrap_or(Value::Null))
-            }
-        };
-        let h = upload_small(&e, b"to delete").await;
-        assert_eq!(del(h.clone()).await.0, 204);
-        let (code, v) = e.get(&format!("/v1/uploads/{h}")).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
-        assert_eq!(del(h.clone()).await.1["error_id"], json!("upload.not_found"));
-        // open: not complete
-        let (code, open) = e.post("/v1/uploads", json!({})).await;
-        assert_eq!(code, 200, "{open}");
-        let (code, v) = del(open["id"].as_str().unwrap().to_string()).await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("upload.incomplete")), "{v}");
-        // assigned: stays
-        let used = upload_small(&e, b"%PDF-1.4 used").await;
-        assert_eq!(e.op("storeUpload", json!({"upload": used})).await.0, 200);
-        let (code, v) = del(used.clone()).await;
-        assert_eq!((code, v["error_id"].as_str()), (409, Some("upload.consumed")), "{v}");
-        // another account's: not found
-        let other = Env::new().await;
-        let foreign = upload_small(&other, b"foreign").await;
-        let (code, v) = del(foreign.clone()).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("upload.not_found")), "{v}");
-        let (code, _) = other.get(&format!("/v1/uploads/{foreign}")).await;
-        assert_eq!(code, 200, "the foreign upload is still there");
-        // a full account gets room again by deleting
-        let mut last = String::new();
-        loop {
-            let r = e.http.post(format!("{}/v1/uploads?single=1", e.base)).bearer_auth(&e.token).body(b"fill".to_vec()).send().await.unwrap();
-            if r.status().as_u16() == 409 {
-                let v: Value = r.json().await.unwrap();
-                assert_eq!(v["error_id"], json!("upload.too_many_open"), "{v}");
-                break;
-            }
-            let v: Value = r.json().await.unwrap();
-            last = v["id"].as_str().unwrap().to_string();
-        }
-        assert_eq!(del(last).await.0, 204);
-        let r = e.http.post(format!("{}/v1/uploads?single=1", e.base)).bearer_auth(&e.token).body(b"fits again".to_vec()).send().await.unwrap();
-        assert_eq!(r.status().as_u16(), 200);
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("ticket.invalid")), "{v}");
     });
 }
 
@@ -5150,7 +5041,7 @@ fn previews_leave_the_request_threads_free() {
         for _ in 0..20 {
             let (http, url, tok, h) = (e.http.clone(), format!("{}/v1/workers/mdplain/preview", e.base), e.token.clone(), h.clone());
             runs.push(tokio::spawn(async move {
-                let r = http.post(url).bearer_auth(tok).json(&json!({"task": {"probe": {"spinMs": 2000}}, "inputs": [{"name": "md", "upload": h, "mediaType": "text/markdown"}]})).send().await.unwrap();
+                let r = http.post(url).bearer_auth(tok).json(&json!({"task": {"probe": {"spinMs": 2000}}, "inputs": [{"name": "md", "ticket": h, "mediaType": "text/markdown"}]})).send().await.unwrap();
                 r.status().as_u16()
             }));
         }
@@ -5188,7 +5079,7 @@ fn a_cancelled_preview_holds_its_slot_until_the_worker_ends() {
             .post(format!("{}/v1/workers/mdplain/preview", e.base))
             .bearer_auth(&e.token)
             .timeout(std::time::Duration::from_millis(500))
-            .json(&json!({"task": {"probe": {"spinMs": 3000}}, "inputs": [{"name": "md", "upload": h, "mediaType": "text/markdown"}]}))
+            .json(&json!({"task": {"probe": {"spinMs": 3000}}, "inputs": [{"name": "md", "ticket": h, "mediaType": "text/markdown"}]}))
             .send()
             .await;
         assert!(r.is_err(), "the client gave up");
@@ -5248,7 +5139,7 @@ fn module_code_runs_a_worker_in_the_order() {
         assert_eq!(code, 200, "{v}");
         let doc = v["doc"].as_str().unwrap().to_string();
         assert_eq!(v["run"]["files"][0]["name"], json!("probe.txt"), "{v}");
-        assert!(v["run"]["files"][0]["upload"].as_str().is_some_and(|u| u.starts_with("upl_")), "{v}");
+        assert!(v["run"]["files"][0]["upload"].as_str().is_some_and(|u| u.starts_with("tk_")), "{v}");
         let r = e.http.get(format!("{}/v1/objects/{doc}/content", e.base)).bearer_auth(&e.token).send().await.unwrap();
         assert_eq!(r.bytes().await.unwrap().as_ref(), b"hello");
         let r = e.http.get(format!("{}/v1/objects/{doc}/texts/example:summary", e.base)).bearer_auth(&e.token).send().await.unwrap();

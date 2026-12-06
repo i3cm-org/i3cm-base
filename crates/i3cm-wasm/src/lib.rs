@@ -37,8 +37,21 @@ wasmtime::component::bindgen!({
 
 use i3cm::module::host::{Host, HostConnection, WorkerInput};
 
+/// The world `i3cm:module@0.7.0` (`wit/compat`): components built against 0.7 keep running.
+/// Their `connection` is the same host resource; every function goes to the 0.8 implementation
+/// (the strings `put-upload` and `run-worker` answer are tickets there too).
+mod v07 {
+    wasmtime::component::bindgen!({
+        path: "../../wit/compat/module-0.7.0.wit",
+        world: "module",
+        imports: { default: async | trappable },
+        exports: { default: async },
+        with: { "i3cm:module/host.connection": super::ConnRep },
+    });
+}
+
 /// The world `i3cm:module@0.6.6` (`wit/compat`): components built against 0.6 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.7 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.8 implementation.
 mod v06 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.6.6.wit",
@@ -73,31 +86,6 @@ pub struct ConnRep {
     /// Why the handle may only read: a hook before the write, or a data source (or a frame it
     /// called).
     read_only: &'static str,
-    /// The caller of the frame's operation and the upload handles in its parameters: a carrier
-    /// handle may assign exactly those uploads of the caller.
-    passed: (Uuid, Arc<BTreeSet<String>>),
-}
-
-/// Upload handles anywhere in an operation's parameters (strings `upl_…`), at most 1000.
-fn passed_uploads(params: &str) -> BTreeSet<String> {
-    fn walk(v: &Value, out: &mut BTreeSet<String>) {
-        if out.len() >= 1000 {
-            return;
-        }
-        match v {
-            Value::String(s) if s.starts_with("upl_") && s.len() <= 100 => {
-                out.insert(s.clone());
-            }
-            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
-            Value::Object(o) => o.values().for_each(|x| walk(x, out)),
-            _ => {}
-        }
-    }
-    let mut out = BTreeSet::new();
-    if let Ok(v) = serde_json::from_str::<Value>(params) {
-        walk(&v, &mut out);
-    }
-    out
 }
 
 /// The order shared by all frames.
@@ -272,6 +260,7 @@ impl Runtime {
         let mut linker: Linker<HostState> = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
         Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker: {e}")))?;
+        v07::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.7): {e}")))?;
         v06::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.6): {e}")))?;
         let mut pres = HashMap::new();
         let mut changed = std::collections::BTreeSet::new();
@@ -479,8 +468,8 @@ async fn module_gate_in(inner: &Inner, shared: &Shared, tenant: Uuid, module: &s
 
 /// Run an operation inside an open session and hand the session back, still open (the caller
 /// commits or aborts it); on an error the session is aborted.
-/// `grant`: the frame is the operation a request started (not a hook): its carrier handles may
-/// assign the caller's uploads named in `params` (see `passed_uploads`).
+/// `grant`: the frame is the operation a request started (not a hook); kept for callers, tickets
+/// need no grant.
 async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value, grant: bool) -> IResult<(Session, Value)> {
     let order = shared_with(inner, store, session);
     let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string(), grant).await;
@@ -675,7 +664,7 @@ fn module_error(e: &str) -> BaseError {
             };
             // kernel errors passed through module code keep their kind (status)
             b.kind = match b.error_id.as_str() {
-                "lock.held" | "lock.expired" | "lock.too_many" | "version.changed" | "order.retry" | "tenant.busy" | "upload.consumed" | "upload.too_many_open" | "upload.staging_full"
+                "lock.held" | "lock.expired" | "lock.too_many" | "version.changed" | "order.retry" | "tenant.busy" | "upload.consumed" | "upload.too_many_open" | "upload.staging_full" | "ticket.invalid" | "ticket.too_many"
                 | "value.not_unique" | "integrity.not_unique" | "type.already_attached" | "tenant.last_admin" | "events.too_many" | "idempotency.conflict" | "idempotency.in_progress" => {
                     i3cm_core::ErrorKind::Conflict
                 }
@@ -1104,12 +1093,9 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
     let source = rt.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.data_source));
     let read_only = if source { "data source" } else { reason };
     let writable = writable && !source;
-    // only the operation a request started gets the grant; a hook or a called operation never
-    // does, whatever its parameters hold, and never inherits its caller's
-    let mut ctx = ctx;
-    ctx.order.uploads_of = None;
-    let passed = (ctx.me(), Arc::new(if grant { passed_uploads(&params) } else { BTreeSet::new() }));
-    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only, passed })?;
+    // tickets need no grant: whoever holds one may attach it, the rights on the object decide
+    let _ = grant;
+    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only })?;
     inst.call_run(&mut store, conn, &op, &params).await
 }
 
@@ -1316,7 +1302,7 @@ impl HostState {
             if !roles.is_empty() && !roles.contains(&i.name) {
                 return Err(bad("the worker does not read an input of that name").with("input", i.name.clone()).with("inputs", roles.to_vec()));
             }
-            let (bytes, media) = match (i.object, i.upload) {
+            let (bytes, media) = match (i.object, i.ticket) {
                 (Some(id), None) => {
                     let uid = Uuid::parse_str(&id).map_err(|_| BaseError::invalid("object.bad_id", "not a UUID").with("id", id.clone()))?;
                     // by role: `content` is the object's content, any other declared name a text
@@ -1329,7 +1315,7 @@ impl HostState {
                     }
                 }
                 (None, Some(h)) => (order.store.upload_bytes_on(sess.client(), ctx, &h).await?, i.media_type.unwrap_or_else(|| "application/octet-stream".into())),
-                _ => return Err(bad("an input names exactly one of `object` and `upload`")),
+                _ => return Err(bad("an input names exactly one of `object` and `ticket`")),
             };
             total += bytes.len();
             if total > MAX_INPUT_BYTES {
@@ -1350,7 +1336,7 @@ impl HostState {
         let ins = Self::worker_inputs(&order, &c.ctx, &roles, inputs).await?;
         let left_ms = order.deadline_tick.saturating_sub(rt.ticks.load(Ordering::SeqCst)) * TICK_MS;
         let out = rt.workers.run_for_module(name, task, ins, Duration::from_millis(left_ms)).await?;
-        // each file becomes an upload of the identity, assigned like one from `put-upload`
+        // each file becomes a ticket, attached like one from `put-upload`
         let mut files = vec![];
         for (fname, media, bytes) in &out.files {
             if order.puts.fetch_add(1, Ordering::SeqCst) >= MAX_ORDER_PUT_UPLOADS {
@@ -1358,10 +1344,9 @@ impl HostState {
             }
             let mut g = order.session.lock().await;
             let sess = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
-            let id = order.store.put_upload_on(sess.client(), &c.ctx, bytes).await?;
-            sess.note_staged(&id);
+            let ticket = order.store.put_upload_on(sess.client(), &c.ctx, bytes).await?;
             drop(g);
-            files.push(json!({"name": fname, "mediaType": media, "size": bytes.len(), "sha256": worker::sha256_hex(bytes), "upload": id, "declared": out.declared.contains(fname)}));
+            files.push(json!({"name": fname, "mediaType": media, "size": bytes.len(), "sha256": worker::sha256_hex(bytes), "ticket": ticket, "upload": ticket, "declared": out.declared.contains(fname)}));
         }
         let mut v = out.value;
         v["files"] = Value::Array(files);
@@ -1552,14 +1537,12 @@ impl HostConnection for HostState {
         ctx.order.locks = from.order.locks.clone();
         ctx.order.holder = Some(from.order.holder.unwrap_or(from.me()));
         ctx.order.expect = from.order.expect.clone();
-        // the carrier may assign the uploads its caller passed to the operation, nothing else
-        ctx.order.uploads_of = Some(i3cm_store::context::UploadsOf { owner: c.passed.0, handles: c.passed.1.clone() });
         if let Some(sess) = g.as_mut() {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }
         drop(g);
-        let (read_only, passed) = (c.read_only, c.passed.clone());
-        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only, passed })?))
+        let read_only = c.read_only;
+        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only })?))
     }
 
     async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -1588,11 +1571,22 @@ impl HostConnection for HostState {
         Ok(self.order.store.text_on(sess.client(), &ctx, uid, &text_type).await.map(|(t, _)| t).map_err(err))
     }
 
-    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn upload(&mut self, s: Resource<ConnRep>, ticket: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         let ctx = self.conn(&s)?.ctx;
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.upload_bytes_on(sess.client(), &ctx, &handle).await.map_err(err))
+        Ok(self.order.store.upload_bytes_on(sess.client(), &ctx, &ticket).await.map_err(err))
+    }
+
+    async fn content_ticket(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.conn(&s)?;
+        if !c.writable {
+            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
+        }
+        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", id)))) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.content_ticket_on(sess.client(), &c.ctx, uid).await.map_err(err))
     }
 
     async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -1607,12 +1601,8 @@ impl HostConnection for HostState {
         }
         let mut g = self.order.session.lock().await;
         let Some(sess) = g.as_mut() else { return Ok(Err("order lost its session".into())) };
-        let res = self.order.store.put_upload_on(sess.client(), &c.ctx, &data).await;
-        if let Ok(id) = &res {
-            // its file goes again if the order does not commit
-            sess.note_staged(id);
-        }
-        Ok(res.map_err(err))
+        // a rolled back order takes the ticket with it
+        Ok(self.order.store.put_upload_on(sess.client(), &c.ctx, &data).await.map_err(err))
     }
 
     async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -1744,6 +1734,70 @@ impl v06::i3cm::module::host::HostConnection for HostState {
     }
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
+    }
+    async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
+        HostConnection::drop(self, rep).await
+    }
+}
+
+impl v07::i3cm::module::host::Host for HostState {}
+
+/// 0.7 components: the same functions as 0.8; a worker input names its ticket as `upload`.
+impl v07::i3cm::module::host::HostConnection for HostState {
+    async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
+        HostConnection::me(self, s).await
+    }
+    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::get(self, s, id).await
+    }
+    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::query(self, s, t, filter).await
+    }
+    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::ends(self, s, id, end, offset, limit).await
+    }
+    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::order(self, s, ops).await
+    }
+    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::call(self, s, op, params).await
+    }
+    async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
+        HostConnection::impersonate(self, s, carrier).await
+    }
+    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::rooms(self, s).await
+    }
+    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+        HostConnection::content(self, s, id).await
+    }
+    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::text(self, s, id, text_type).await
+    }
+    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+        HostConnection::upload(self, s, handle).await
+    }
+    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::put_upload(self, s, data).await
+    }
+    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::generator(self, s, request).await
+    }
+    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
+        HostConnection::may(self, s, id, art).await
+    }
+    async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::room_children(self, s, room, limit, cursor).await
+    }
+    async fn call_data(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::call_data(self, s, op, params).await
+    }
+    async fn run_worker(&mut self, s: Resource<ConnRep>, name: String, task: String, inputs: Vec<v07::i3cm::module::host::WorkerInput>) -> wasmtime::Result<std::result::Result<String, String>> {
+        let inputs = inputs.into_iter().map(|i| WorkerInput { name: i.name, object: i.object, ticket: i.upload, media_type: i.media_type }).collect();
+        HostConnection::run_worker(self, s, name, task, inputs).await
+    }
+    async fn aspect_data(&mut self, s: Resource<ConnRep>, aspect: String, node: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::aspect_data(self, s, aspect, node).await
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         HostConnection::drop(self, rep).await

@@ -874,9 +874,7 @@ impl Store {
         }
         let mut c = self.client().await?;
         let c = c.transaction().await.map_err(db)?;
-        // the blob collector waits for this insert (and it for a running collection); the content
-        // a template names is checked under this lock, so it cannot be collected in between
-        c.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
+        // the template's row counts in the blob it names (the object it was taken from holds it too)
         let data = self.check_template(ctx, data).await?;
         c.execute("SELECT 1 FROM generator WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
         let n: i64 = c.query_one("SELECT count(*) FROM generator_template WHERE tenant_id=$1 AND generator_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.get(0);
@@ -894,7 +892,6 @@ impl Store {
         self.changeable_gen(ctx, id).await?;
         let mut c = self.client().await?;
         let c = c.transaction().await.map_err(db)?;
-        c.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
         let data = self.check_template(ctx, data).await?;
         let n = c.execute("UPDATE generator_template SET data=$4 WHERE tenant_id=$1 AND generator_id=$2 AND id=$3", &[&ctx.tenant, &id, &tid, &data]).await.map_err(db)?;
         if n == 0 {

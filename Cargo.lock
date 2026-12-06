@@ -1725,6 +1725,7 @@ dependencies = [
  "hex",
  "i3cm-core",
  "i3cm-tools",
+ "ring",
  "rust_decimal",
  "serde",
  "serde_json",

@@ -183,6 +183,58 @@ CREATE TABLE IF NOT EXISTS generator_run (tenant_id uuid NOT NULL, generator_id 
 CREATE INDEX IF NOT EXISTS generator_run_open ON generator_run (due) WHERE done_at IS NULL;
 CREATE TABLE IF NOT EXISTS generator_notice (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, error jsonb NOT NULL, count int NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, generator_id));
 CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, name));
+-- blobs per tenant by hash and size, counted: content rows (every version), autosave buffers and valid pickup tickets
+CREATE TABLE IF NOT EXISTS tenant_blob (tenant_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, refs bigint NOT NULL DEFAULT 0, stored_at timestamptz NOT NULL DEFAULT now(), unref_at timestamptz, PRIMARY KEY (tenant_id, sha256, size));
+CREATE INDEX IF NOT EXISTS tenant_blob_orphans ON tenant_blob (tenant_id, unref_at) WHERE refs = 0;
+-- pickup tickets (volatile): a completed upload or a reused content, attached once by whoever holds the ticket
+CREATE TABLE IF NOT EXISTS pickup (ticket_hash text PRIMARY KEY, tenant_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, media_type text, filename text, issued_by uuid, staged boolean NOT NULL, expires_at timestamptz NOT NULL);
+CREATE INDEX IF NOT EXISTS pickup_blob ON pickup (tenant_id, sha256, size);
+CREATE INDEX IF NOT EXISTS pickup_expiry ON pickup (expires_at);
+CREATE INDEX IF NOT EXISTS pickup_issuer ON pickup (tenant_id, issued_by) WHERE staged;
+-- upload sessions in parts (volatile)
+CREATE TABLE IF NOT EXISTS upload_session (id text PRIMARY KEY, tenant_id uuid NOT NULL, token_id text NOT NULL, issued_by uuid NOT NULL, bytes bigint NOT NULL DEFAULT 0, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL);
+CREATE INDEX IF NOT EXISTS upload_session_issuer ON upload_session (tenant_id, issued_by);
+CREATE INDEX IF NOT EXISTS content_blob ON content (tenant_id, sha256);
+CREATE INDEX IF NOT EXISTS wopi_buffer_blob ON wopi_buffer (tenant_id, sha256);
+-- the counter of a tenant blob follows the rows that name it: an increment creates or locks the
+-- row (the collector holds it while it removes the file), a decrement never creates one
+CREATE OR REPLACE FUNCTION tenant_blob_adjust(t uuid, h text, s bigint, d bigint) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  IF t IS NULL OR h IS NULL OR s IS NULL OR d = 0 THEN RETURN; END IF;
+  IF d > 0 THEN
+    INSERT INTO tenant_blob AS b (tenant_id, sha256, size, refs) VALUES (t, h, s, d)
+      ON CONFLICT (tenant_id, sha256, size) DO UPDATE SET refs = b.refs + d, unref_at = NULL;
+  ELSE
+    UPDATE tenant_blob SET refs = greatest(refs + d, 0), unref_at = CASE WHEN refs + d <= 0 THEN now() ELSE NULL END
+      WHERE tenant_id = t AND sha256 = h AND size = s;
+  END IF;
+END $$;
+CREATE OR REPLACE FUNCTION tenant_blob_count() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP IN ('UPDATE', 'DELETE') THEN
+    IF TG_TABLE_NAME = 'generator_template' THEN
+      PERFORM tenant_blob_adjust(OLD.tenant_id, OLD.data->'content'->>'sha256', (OLD.data->'content'->>'size')::bigint, -1);
+    ELSE
+      PERFORM tenant_blob_adjust(OLD.tenant_id, OLD.sha256, OLD.size, -1);
+    END IF;
+  END IF;
+  IF TG_OP IN ('UPDATE', 'INSERT') THEN
+    IF TG_TABLE_NAME = 'generator_template' THEN
+      PERFORM tenant_blob_adjust(NEW.tenant_id, NEW.data->'content'->>'sha256', (NEW.data->'content'->>'size')::bigint, 1);
+    ELSE
+      PERFORM tenant_blob_adjust(NEW.tenant_id, NEW.sha256, NEW.size, 1);
+    END IF;
+  END IF;
+  RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS content_blob_count ON content;
+CREATE TRIGGER content_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON content FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+DROP TRIGGER IF EXISTS wopi_buffer_blob_count ON wopi_buffer;
+CREATE TRIGGER wopi_buffer_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON wopi_buffer FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+DROP TRIGGER IF EXISTS pickup_blob_count ON pickup;
+CREATE TRIGGER pickup_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON pickup FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+DROP TRIGGER IF EXISTS generator_template_blob_count ON generator_template;
+CREATE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 "#;
 
 /// Trigram index for the search prefilter of `grep` (needs the extension pg_trgm; without it

@@ -16,12 +16,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const MAX_UPLOAD_PART: u64 = 64 << 20;
 /// Largest file.
 pub const MAX_UPLOAD_SIZE: u64 = 16 << 30;
-/// Time an upload may stay unassigned before it expires (seconds; operator: `I3CM_UPLOAD_TTL`).
-pub const UPLOAD_TTL: i64 = 24 * 3600;
-/// Open (not yet assigned) uploads per account.
-pub const MAX_OPEN_UPLOADS: i64 = 100;
-/// Bytes one account may hold in the staging area (open and completed, unassigned uploads).
-pub const MAX_STAGED_BYTES: u64 = 64 << 30;
+/// Default lifetime of staged upload data (seconds; the store overrides it from `I3CM_TICKET_TTL`).
+const UPLOAD_TTL: i64 = 24 * 3600;
 /// Largest content given as base64 inside an order sent by a client (transition to handles).
 pub const MAX_INLINE_CONTENT: usize = 1 << 20;
 /// Time a stored idempotent answer is kept (seconds).
@@ -64,6 +60,112 @@ impl FileStore {
 
     pub fn has(&self, sha: &str) -> bool {
         self.blob_path(sha).is_file()
+    }
+
+    /// The file of a blob of one tenant: `blobs/<tenant>/<aa>/<bb>/<sha256>-<size>`. The same
+    /// content in two tenants lies twice; purging a tenant removes `blobs/<tenant>/`.
+    pub fn tenant_blob_path(&self, tenant: uuid::Uuid, sha: &str, size: i64) -> PathBuf {
+        let (a, b) = (sha.get(0..2).unwrap_or("00"), sha.get(2..4).unwrap_or("00"));
+        self.root.join("blobs").join(tenant.to_string()).join(a).join(b).join(format!("{sha}-{size}"))
+    }
+
+    /// The directory of a tenant's blobs.
+    pub fn tenant_blob_dir(&self, tenant: uuid::Uuid) -> PathBuf {
+        self.root.join("blobs").join(tenant.to_string())
+    }
+
+    /// Put a finished temporary file at the tenant blob of `sha` and `size` (kept if it exists).
+    pub fn settle_tenant(&self, tmp: &Path, tenant: uuid::Uuid, sha: &str, size: i64) -> Result<()> {
+        let dst = self.tenant_blob_path(tenant, sha, size);
+        if dst.is_file() {
+            let _ = std::fs::remove_file(tmp);
+            return Ok(());
+        }
+        std::fs::create_dir_all(dst.parent().expect("blob dir")).map_err(|e| io("create blob dir", e))?;
+        std::fs::rename(tmp, &dst).map_err(|e| io("store blob", e))
+    }
+
+    /// Link (or copy) a file at the tenant blob of `sha` and `size`; the source stays.
+    pub fn link_tenant(&self, src: &Path, tenant: uuid::Uuid, sha: &str, size: i64) -> Result<()> {
+        let dst = self.tenant_blob_path(tenant, sha, size);
+        if dst.is_file() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dst.parent().expect("blob dir")).map_err(|e| io("create blob dir", e))?;
+        match std::fs::hard_link(src, &dst) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => {
+                let tmp = self.tmp();
+                let res = std::fs::copy(src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
+                if res.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                res.map_err(|e| io("store blob", e))
+            }
+        }
+    }
+
+    /// Write a stream to a temporary file, at most `limit` bytes (upload endpoint).
+    pub async fn write_upload(&self, body: Chunks<'_>, limit: u64) -> Result<(PathBuf, String, u64)> {
+        self.write_stream(body, limit, "upload.too_large").await
+    }
+
+    /// The directory of an upload session's parts.
+    pub fn session_dir(&self, session: &str) -> PathBuf {
+        self.root.join("staging").join(format!("session-{session}"))
+    }
+
+    /// Concatenate the parts 1..=count of a session into a temporary file; returns path, SHA-256
+    /// and size.
+    pub async fn assemble_session(&self, session: &str, count: i32) -> Result<(PathBuf, String, u64)> {
+        let dir = self.session_dir(session);
+        let tmp = self.tmp();
+        let res: Result<(String, u64)> = async {
+            let mut out = tokio::fs::File::create(&tmp).await.map_err(|e| io("create", e))?;
+            let mut h = Sha256::new();
+            let mut size: u64 = 0;
+            let mut buf = vec![0u8; 1 << 20];
+            for n in 1..=count {
+                let mut f = tokio::fs::File::open(dir.join(format!("part-{n}"))).await.map_err(|_| BaseError::invalid("upload.part_missing", "a part of the session is missing").with("part", n.to_string()))?;
+                loop {
+                    let k = f.read(&mut buf).await.map_err(|e| io("read part", e))?;
+                    if k == 0 {
+                        break;
+                    }
+                    h.update(&buf[..k]);
+                    out.write_all(&buf[..k]).await.map_err(|e| io("write", e))?;
+                    size += k as u64;
+                }
+            }
+            out.sync_all().await.map_err(|e| io("sync", e))?;
+            Ok((hex::encode(h.finalize()), size))
+        }
+        .await;
+        match res {
+            Ok((sha, size)) => Ok((tmp, sha, size)),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Keep a written part of a session.
+    pub fn keep_session_part(&self, session: &str, n: i32, tmp: &Path) -> Result<()> {
+        let dir = self.session_dir(session);
+        std::fs::create_dir_all(&dir).map_err(|e| io("create staging", e))?;
+        std::fs::rename(tmp, dir.join(format!("part-{n}"))).map_err(|e| io("keep part", e))
+    }
+
+    /// Size of a kept part of a session, if any.
+    pub fn session_part_size(&self, session: &str, n: i32) -> Option<u64> {
+        std::fs::metadata(self.session_dir(session).join(format!("part-{n}"))).ok().map(|m| m.len())
+    }
+
+    /// Remove a session with its parts.
+    pub fn remove_session(&self, session: &str) {
+        let _ = std::fs::remove_dir_all(self.session_dir(session));
     }
 
     fn tmp(&self) -> PathBuf {
