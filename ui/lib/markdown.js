@@ -16,7 +16,7 @@ export const ALLOWED_URI_REGEXP = /^(?:https:|mailto:|#|\/(?![/\\])|[^:/?#\\]+(?
 export const PURIFY_CONFIG = Object.freeze({
   USE_PROFILES: { html: true },
   FORBID_TAGS: ["style", "svg", "math", "iframe", "object", "embed", "form", "input", "button", "textarea", "select"],
-  FORBID_ATTR: ["style"],
+  FORBID_ATTR: ["style", "srcset", "download", "ping", "formaction"],
   ALLOW_DATA_ATTR: false,
   ALLOWED_URI_REGEXP,
   RETURN_DOM_FRAGMENT: true,
@@ -29,6 +29,19 @@ const decodeEntities = (s) => s.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));?/gi
   if (hex || dec) { const n = parseInt(hex ?? dec, hex ? 16 : 10); return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ""; }
   return NAMED[name.toLowerCase()] ?? m;
 });
+/**
+ * Whether a path of this origin is the API, compared normalised so that spellings the server may
+ * accept are caught too: percent-escapes decoded (repeatedly), case folded, `\` and `;` taken as
+ * `/`, dot segments resolved, repeated slashes collapsed. A path that cannot be decoded counts as API.
+ */
+export function isApiPath(path) {
+  let p = String(path ?? "");
+  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(p); i++) { try { p = decodeURIComponent(p); } catch { return true; } }
+  p = p.toLowerCase().replace(/[\\;]/g, "/").replace(/\/{2,}/g, "/");
+  try { p = new URL(p.startsWith("/") ? p : `/${p}`, "https://path.invalid").pathname; } catch { return true; }
+  p = p.replace(/\/{2,}/g, "/");
+  return p === "/v1" || p.startsWith("/v1/");
+}
 const page = () => globalThis.location ?? { origin: "null", href: "about:blank" };
 
 /**
@@ -46,7 +59,7 @@ export function classifyLink(href, { origin = page().origin, base = page().href 
   let u;
   try { u = new URL(raw, base); } catch { return { kind: "inert" }; }
   const scheme = /^[a-z][a-z0-9+.-]*:/i.test(raw.replace(/[\t\n\r]/g, ""));
-  if (u.origin === origin && (u.pathname === "/v1" || u.pathname.startsWith("/v1/"))) return { kind: "api" };
+  if (u.origin === origin && isApiPath(u.pathname)) return { kind: "api" };
   if (u.protocol === "mailto:") return { kind: "mailto", href: u.href };
   if (u.protocol === "https:" && scheme && u.origin !== origin) return { kind: "external", href: u.href };
   // a relative path names a node like a `[[target]]` (protocol-relative `//host` lands on another origin)
@@ -58,11 +71,15 @@ export function classifyLink(href, { origin = page().origin, base = page().href 
   return { kind: "inert" };
 }
 
-/** The address an image may load from: a relative path on this origin, not the API; else null. */
+/**
+ * The address an image may load from: a relative path on this origin, not the API, without
+ * percent-escapes in the path, never one that would read as `//host`; else null.
+ */
 export function imageSource(src, opts = {}) {
   const c = classifyLink(src, opts);
   if (c.kind !== "wiki" || /^#link:/i.test(String(src).trim())) return null;
   const u = new URL(decodeEntities(String(src)).trim(), opts.base ?? page().href);
+  if (/%[0-9a-f]{2}/i.test(u.pathname) || /^\/[/\\]/.test(u.pathname) || isApiPath(u.pathname)) return null;
   return u.pathname + u.search;
 }
 
@@ -121,11 +138,14 @@ export function renderHtml(md, opts = {}) {
 export function harden(root, opts = {}) {
   const t = opts.t ?? ((s) => s);
   const doc = root.ownerDocument ?? globalThis.document;
+  // only the attributes these elements need are kept
+  const keep = (e, names) => { for (const n of e.getAttributeNames()) if (!names.includes(n.toLowerCase())) e.removeAttribute(n); };
   for (const a of [...root.querySelectorAll("a")]) {
+    keep(a, ["href", "target", "rel", "title", "class"]);
     const c = classifyLink(a.getAttribute("href"), opts);
-    if (c.kind === "wiki" && opts.wiki) { a.setAttribute("href", `#link:${encodeURIComponent(c.target)}`); a.removeAttribute?.("target"); continue; }
+    if (c.kind === "wiki" && opts.wiki) { a.setAttribute("href", `#link:${encodeURIComponent(c.target)}`); a.removeAttribute("target"); a.removeAttribute("rel"); continue; }
     if (c.kind === "external") { a.setAttribute("href", c.href); a.setAttribute("target", "_blank"); a.setAttribute("rel", "noopener noreferrer"); continue; }
-    if (c.kind === "mailto") { a.setAttribute("href", c.href); a.removeAttribute?.("target"); continue; }
+    if (c.kind === "mailto") { a.setAttribute("href", c.href); a.removeAttribute("target"); a.removeAttribute("rel"); continue; }
     const s = doc.createElement("span");
     s.setAttribute("class", "md-blocked");
     s.setAttribute("title", t("This link is not opened here."));
@@ -133,6 +153,7 @@ export function harden(root, opts = {}) {
     a.replaceWith(s);
   }
   for (const img of [...root.querySelectorAll("img")]) {
+    keep(img, ["src", "alt", "title"]);
     const src = imageSource(img.getAttribute("src") ?? "", opts);
     if (src == null) img.replaceWith(img.getAttribute("alt") ?? "");
     else img.setAttribute("src", src);

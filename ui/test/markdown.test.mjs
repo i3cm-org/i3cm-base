@@ -2,7 +2,7 @@
 // tested here without a browser; DOMPurify itself needs a DOM, so only its configuration is checked.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { renderHtml, classifyLink, imageSource, harden, splitFrontMatter, PURIFY_CONFIG, ALLOWED_URI_REGEXP } from "../lib/markdown.js";
+import { renderHtml, classifyLink, imageSource, isApiPath, harden, splitFrontMatter, PURIFY_CONFIG, ALLOWED_URI_REGEXP } from "../lib/markdown.js";
 
 const opts = { origin: "https://app.example", base: "https://app.example/ui/index.html", wiki: true };
 const render = (md, o = {}) => renderHtml(md, { ...opts, ...o });
@@ -148,7 +148,7 @@ test("classifyLink", () => {
   assert.equal(k("https://app.example/ui/x"), "inert");
   assert.equal(k("https://app.example/v1/aspects/a/file"), "api");
   assert.equal(k("/v1/aspects/a/file?x"), "api");
-  assert.equal(k("/V1/x"), "wiki"); // paths are case-sensitive: not the API, and never navigated
+  assert.equal(k("/V1/x"), "api"); // compared case-folded: the server may accept it
   assert.equal(k("../v1/aspects/a/file"), "api");
   assert.equal(k("/v1"), "api");
   assert.equal(k("mailto:a@b.example"), "mailto");
@@ -179,7 +179,7 @@ function fakeTree(items) {
   const root = { kids: [], ownerDocument: doc, querySelectorAll: (sel) => root.kids.filter((k) => k.localName === sel) };
   function node(tag, attrs, text = "") {
     const n = { localName: tag, attrs: { ...attrs }, textContent: text,
-      getAttribute: (a) => n.attrs[a] ?? null, setAttribute: (a, v) => { n.attrs[a] = String(v); }, removeAttribute: (a) => { delete n.attrs[a]; },
+      getAttribute: (a) => n.attrs[a] ?? null, getAttributeNames: () => Object.keys(n.attrs), setAttribute: (a, v) => { n.attrs[a] = String(v); }, removeAttribute: (a) => { delete n.attrs[a]; },
       replaceWith: (x) => { root.kids[root.kids.indexOf(n)] = x; } };
     return n;
   }
@@ -204,6 +204,13 @@ test("harden checks links and images of the sanitized fragment once more", () =>
   assert.equal(wiki.attrs.href, "#link:a");
   assert.deepEqual([img1, img2], ["t", "f"]);
   assert.equal(img3.attrs.src, "/ui/img/ok.png");
+  // only the attributes the elements need are kept
+  const extra = harden(fakeTree([
+    ["a", { href: "https://other.example/x", download: "x", ping: "https://evil.example", onclick: "alert(1)", id: "a" }, "ext"],
+    ["img", { src: "img/ok.png", alt: "ok", srcset: "https://evil.example/t.png 1x", onerror: "alert(1)", width: "1" }],
+  ]), opts);
+  assert.deepEqual(Object.keys(extra.kids[0].attrs).sort(), ["href", "rel", "target"]);
+  assert.deepEqual(Object.keys(extra.kids[1].attrs).sort(), ["alt", "src"]);
   // without node links a #link: is text too
   assert.equal(harden(fakeTree([["a", { href: "#link:a" }, "w"]]), { ...opts, wiki: false }).kids[0].localName, "span");
 });
@@ -211,4 +218,35 @@ test("harden checks links and images of the sanitized fragment once more", () =>
 test("front matter is split off", () => {
   assert.deepEqual(splitFrontMatter("---\ntitle: x\n---\n# H"), { front: "title: x", body: "# H" });
   assert.deepEqual(splitFrontMatter("# H"), { front: "", body: "# H" });
+});
+
+test("API paths are recognised in other spellings", () => {
+  for (const p of ["/v1", "/v1/", "/V1/files/1", "/%76%31/files/1", "/v1%2ffiles/1", "/v1%2Ffiles/1", "/%2576%2531/x", "/v1;x/files",
+    "/v1\\files", "//v1/files", "/a/../v1/x", "/a%2f..%2fv1/x", "/%zz%76%31", "/%E0%A4%A"]) assert.ok(isApiPath(p), p);
+  for (const p of ["/", "/ui/a.png", "/v10/x", "/v2/x", "/docs/v1/x", "/v1x"]) assert.equal(isApiPath(p), false, p);
+  for (const h of ["/%76%31/files/1", "/v1%2ffiles/1", "/V1/files/1", "https://app.example/%76%31/x"]) assert.equal(classifyLink(h, opts).kind, "api", h);
+});
+
+test("images: no API in other spellings, no escapes, never //host", () => {
+  for (const src of ["/%76%31/files/1", "/v1%2ffiles/1", "/V1/files/1", "/v1;x/files", "img/%61.png", "/.//evil.example/a.png", "/./\\evil.example/a.png"]) {
+    assert.equal(imageSource(src, opts), null, src);
+    assert.doesNotMatch(render(`![x](${src})`), /<img/, src);
+  }
+  assert.equal(imageSource("img/a.png?x=1", opts), "/ui/img/a.png?x=1");
+});
+
+test("link text and alt text are escaped once", () => {
+  const auto = render("<http://a.example/?x=1&y=2>");
+  assert.match(auto, /x=1&amp;y=2/);
+  assert.doesNotMatch(auto, /&amp;amp;/);
+  const ext = render("<https://a.example/?x=1&y=2>");
+  assert.match(ext, />https:\/\/a\.example\/\?x=1&amp;y=2<\/a>/);
+  assert.doesNotMatch(render("see https://a.example/?x=1&y=2"), /&amp;amp;/);
+  const alt = render("![a < b & c](img/x.png)");
+  assert.match(alt, /alt="a &lt; b &amp; c"/);
+  assert.doesNotMatch(alt, /&amp;(?:lt|amp);/);
+  const dropped = render("![a < b & c](https://evil.example/x.png)");
+  assert.match(dropped, /a &lt; b &amp; c/);
+  assert.doesNotMatch(dropped, /&amp;(?:lt|amp);/);
+  assert.doesNotMatch(render("[a < b & c](https://a.example/)"), /&amp;(?:lt|amp);/);
 });

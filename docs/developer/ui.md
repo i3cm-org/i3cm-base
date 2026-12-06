@@ -833,10 +833,11 @@ objects or form elements, no `data-*` attributes). Raw HTML in the Markdown is s
 an address: external `https:` links open in a new tab with `rel="noopener noreferrer"`, `mailto:`
 links stay links, node targets are followed by the frame (in Markdown files they are text), and
 everything else is shown as text with a note: addresses of the API on the page's origin (`/v1/...`,
-such as file downloads), other absolute links to the page's origin, protocol-relative `//host`
+such as file downloads, also in other spellings such as `%76%31` or `/V1/`), other absolute links to the page's origin, protocol-relative `//host`
 links, plain fragments and other schemes (`javascript:`, `data:`, `http:`, ...). Images load only
-from relative paths on the page's origin outside `/v1/`; any other image is replaced by its
-alternative text.
+from relative paths on the page's origin outside `/v1/`, without percent-escapes; any other image
+is replaced by its alternative text. After sanitizing, links keep only `href`, `target`, `rel`,
+`title` and `class`, images only `src`, `alt` and `title`.
 
 A folder of an object (a sub node declared with `folder: true`, node id `f:<id>:<key>`) has no
 details on the server, so the frame does not ask for them and shows only Contents and Index. When
