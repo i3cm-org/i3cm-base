@@ -945,7 +945,9 @@ async fn get_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uu
     let (content, media) = s.get_text(&r.ctx, id, &tt).await?;
     // a name for saving it: `<id>.<text type>.md`
     let name = format!("{id}.{}.md", tt.replace([':', '/'], "-"));
-    Ok((StatusCode::OK, [(header::CONTENT_TYPE, format!("{media}; charset=utf-8")), (header::CONTENT_DISPOSITION, files::content_disposition("inline", &name))], content).into_response())
+    let mut resp = (StatusCode::OK, [(header::CONTENT_TYPE, format!("{media}; charset=utf-8")), (header::CONTENT_DISPOSITION, files::content_disposition("inline", &name))], content).into_response();
+    files::untrusted(resp.headers_mut());
+    Ok(resp)
 }
 
 async fn put_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>, body: String) -> R<Json<Value>> {
@@ -1774,7 +1776,11 @@ async fn aspect_file(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>
     let name = q.name.ok_or_else(|| BaseError::invalid("aspect.no_file", "name required"))?;
     match s.aspect_file_source(&r.ctx, &a, &q.node, &name).await? {
         i3cm_store::aspect::FileSource::Content(info) => files::stream(&h, info, false).await,
-        i3cm_store::aspect::FileSource::Text(data, media) => Ok((StatusCode::OK, [(header::CONTENT_TYPE, media)], data).into_response()),
+        i3cm_store::aspect::FileSource::Text(data, media) => {
+            let mut resp = (StatusCode::OK, [(header::CONTENT_TYPE, media)], data).into_response();
+            files::untrusted(resp.headers_mut());
+            Ok(resp)
+        }
     }
 }
 
@@ -1828,7 +1834,9 @@ async fn aspect_drop(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>
 async fn aspect_index(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Response> {
     let r = auth(&s, &h).await?;
     let md = s.aspect_index(&r.ctx, &a, &q.node, q.name.as_deref(), &r.lang).await?;
-    Ok((StatusCode::OK, [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md).into_response())
+    let mut resp = (StatusCode::OK, [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md).into_response();
+    files::untrusted(resp.headers_mut());
+    Ok(resp)
 }
 
 #[derive(Deserialize)]

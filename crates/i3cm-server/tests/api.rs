@@ -623,6 +623,33 @@ async fn mailbox_aspect() {
     assert_eq!(att_files[0].display_name, "file0.pdf");
     assert_eq!(de.aspect_file("sample:mailbox", &mails[0].node, "mail.md").await.unwrap(), b"# Hallo");
     assert!(de.aspect_file("sample:mailbox", &mails[0].node, "mail.eml").await.unwrap().ends_with(b"Hallo"));
+    // stored bytes are never run as a page of the server's origin: no type sniffing, sandboxed
+    for name in ["mail.md", "mail.eml"] {
+        let resp = reqwest::Client::new()
+            .get(format!("{}/v1/aspects/sample:mailbox/file", env.admin.base_url()))
+            .query(&[("node", mails[0].node.as_str()), ("name", name)])
+            .bearer_auth(env.admin.token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{name}");
+        assert_eq!(resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"), "{name}");
+        assert_eq!(resp.headers().get("content-security-policy").and_then(|v| v.to_str().ok()), Some("sandbox"), "{name}");
+    }
+    for path in [format!("/v1/objects/{m0}/texts/sample:mail.md"), format!("/v1/aspects/sample:mailbox/index?node={}", mails[0].node)] {
+        let resp = reqwest::Client::new().get(format!("{}{path}", env.admin.base_url())).bearer_auth(env.admin.token()).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+        assert_eq!(resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"), "{path}");
+        assert_eq!(resp.headers().get("content-security-policy").and_then(|v| v.to_str().ok()), Some("sandbox"), "{path}");
+    }
+    let resp = reqwest::Client::new()
+        .get(format!("{}/v1/objects/{m0}/content", env.admin.base_url()))
+        .bearer_auth(env.admin.token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"));
+    assert_eq!(resp.headers().get("content-security-policy").and_then(|v| v.to_str().ok()), Some("sandbox"));
 
     let detail = de.aspect_node("sample:mailbox", &mails[0].node).await.unwrap();
     assert_eq!(detail["node"]["displayDescription"].as_str().unwrap(), "Eingegangen am 2026-11-24T07:15:00+00:00", "aspect text overrides the global one");

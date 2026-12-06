@@ -290,7 +290,15 @@ pub(crate) async fn stream(h: &HeaderMap, info: ContentInfo, disposition: bool) 
         && let Ok(v) = content_disposition("attachment", &f).parse() {
             hs.insert(header::CONTENT_DISPOSITION, v);
         }
+    untrusted(hs);
     Ok(resp)
+}
+
+/// Stored bytes come from users and modules: the browser neither guesses another type nor runs
+/// them as a page of the server's origin (HTML or SVG opens in a sandbox without scripts).
+pub(crate) fn untrusted(hs: &mut HeaderMap) {
+    hs.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    hs.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"));
 }
 
 /// Unicode format characters (general category Cf): bidi controls, zero-width characters,
