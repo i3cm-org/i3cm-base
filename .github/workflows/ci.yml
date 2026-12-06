@@ -1,0 +1,23 @@
+# Checks every push and pull request with the shared workflow of i3cm-org.
+# Release (tags) is wired in once the signing key and the signed list exist.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: i3cm-org/.github/.github/workflows/push.yml@main
+    with:
+      kind: rust-workspace
+      public: true
+      tag-runner: github
+      rust-toolchain: stable
+      typecat: true
+      lint-command: node tools/doccheck.mjs
+      version-package: i3cm-server
