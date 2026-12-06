@@ -67,7 +67,8 @@ to the data by a rights path) are assigned to groups or accounts and inherited d
 | `crates/i3cm-wasm` | Module runtime (wasmtime): operations, hooks, schedules |
 | `crates/i3cm-api` | REST API (axum) and self-description |
 | `crates/i3cm-server` | Server binary: serve, tenants, tokens, catalog check, module installer, operator surface |
-| `crates/i3cm-client` | Rust client |
+| `crates/i3cm-client` | Rust client (async) |
+| `crates/i3cm-core-client` | Client as drones use it (blocking): uploads with tokens, tickets and resume, idempotency keys, error classes, locks by filter, filter events; a stand-in core for tests (feature `mock`) |
 | `crates/i3cm-tools` | The Unix tools on the data: parser, engine, output |
 | `crates/i3cm-cli` | The program `i3cm`: FUSE driver, tools by their Unix names, `i3cm-init`, `i3cm studio`, `i3cm scaffold` |
 | `crates/i3cm-loadtest` | Load test with the accounting example |

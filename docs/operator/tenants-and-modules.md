@@ -110,7 +110,7 @@ short. Exceptions: the read-only self-description (`GET /v1/catalog`, `/v1/types
 |---|---|
 | browser UI | repeats, with a notice while it waits |
 | Rust client (`i3cm-client`), the command line `i3cm` and its file system | repeat, each call for at most a minute |
-| drones | repeat |
+| drones (`i3cm-core-client`) | repeat, up to 3 attempts, each waiting `Retry-After` for at most a minute |
 | .NET client, your own integrations | see the 503: repeat after `Retry-After` seconds |
 | Collabora, ONLYOFFICE | their WOPI calls (`PutFile` among them) fail until the tenant is open |
 
