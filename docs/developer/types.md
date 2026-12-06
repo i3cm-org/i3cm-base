@@ -32,10 +32,19 @@ export class JournalLine {
   types not searched by `grep`, e.g. the OCR layer of a scan), `@uniqueIn("room", "attr")`
   (attribute `attr`, own or inherited, unique per room among the objects that carry this type:
   `@uniqueIn("room", "contentHash")` on a subtype of a document makes only objects of the subtype
-  count, not every document in the room; a second one gives `409 integrity.not_unique`).
+  count, not every document in the room; a second one gives `409 integrity.not_unique`),
+  `@derivedTexts("name", ...)` (text types of the class or a supertype that are derived from the
+  object, such as a rendering or OCR: written with the right `derive`, also on a frozen object;
+  every other text type is content and freezes with the object; a name not declared with `@texts`
+  is `text.derived_unknown`), `@autoFreeze` (an object created with this type is frozen at the end
+  of the creating order; not on types with `@requires`, `@requiresAll` or `@imprintsOn`, which
+  is `autofreeze.attachable`, nor on structural types of the base), `@noFreeze` (objects with this
+  type cannot be frozen; the base's rooms, groups, memberships and accounts carry it; in a module
+  not on attachable types, `nofreeze.attachable`, nor on a part of a type without it,
+  `nofreeze.part`). `@autoFreeze` and `@noFreeze` in one line of inheritance are `freeze.conflict`.
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
-  on the end state of an order); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`),
-  `@mutual`, `@ordered`, `@min`.
+  on the end state of an order); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
+  redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`.
   `@rightsRelevant` is no longer needed and ignored (`typecat check` warns).
 * References are directed: both ends are named, but each end is either a **datum** of its object
   or a **lookup**. The end that declares the reference (the holder) is a datum: the link is part of
@@ -48,10 +57,14 @@ export class JournalLine {
   `"lookup"`). Declare a reference on the object whose data it is: a document that concerns a
   project declares `concerns`, the project only finds its documents. `@partOf` makes the object a part of
   the referenced whole: parts lie in every room the whole lies in (they may have
-  rooms of their own in addition) and are deleted with it. With `@inheritsRights` the
-  part is also read and written with the rights the caller has on the whole (catalog
-  `"inheritRights": true`): read and write only, never delete, move, attach or grant; over a chain
-  of parts only where every level carries it; a block on the part's type still stops it.
+  rooms of their own in addition) and are deleted with it. A part always takes the rights the
+  caller has on the whole (catalog `"inheritRights": true` on every `@partOf`): `read`, `write`,
+  `delete`, `freeze`, `derive` and `history`, never `create`, `place`, `remove` or `grant`; over a
+  chain of parts up to four levels; a block on the part's type still stops it. Freezing a whole
+  freezes its parts. `typecat check` warns `partOf.rights_widened` for a `@partOf` without
+  `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
+  none), and refuses a declared chain of parts deeper than four levels (`partOf.too_deep`; a type
+  that is a part of itself is fine and inherits to the fourth level).
 
 ## Value types
 

@@ -31,7 +31,15 @@ The operations in full: [Rooms and placements](../developer/api.md#rooms-and-pla
 A profile is a collection of rights; the word "role" is kept for business roles in a context (a team
 leader of one team). Profiles come with the modules (`profiles` in `module.ts`) and are listed by
 `GET /v1/profiles`. A right names a sign (`+` or `block`), kinds (`read`, `write`, `create`,
-`place`, `remove`, `delete`, `grant`), types (or `*`) and a room.
+`place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, or `*` for all of them), types
+(or `*`) and a room.
+
+- `freeze`: freeze an object with its parts; from then on its data stay as they are.
+- `derive`: write derived texts (renderings, OCR), also on a frozen object. It allows nothing
+  else. Workers that write such texts for objects that get frozen need it from the start: `write`
+  writes derived texts only until the object is frozen.
+- `history`: read earlier versions. `base:admin` holds it; it is not yet enforced on reads of
+  versions.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -79,8 +87,13 @@ headers); that needs a right on mails.
   names, and a block on a part stops deleting its whole.
 - `place` and `remove` are needed on each explicit type of the object (or on `*`). A right on a
   supertype does not place or remove an object of a subtype.
-- Attaching an existing object as a part needs `place` in each room of the whole where the object
-  does not lie yet. A part created in the same order needs only `create`.
+- Attaching an existing object as a part needs read on it and `place` in each room of the whole
+  where the object does not lie yet. A part created in the same order needs only `create`.
+- **Parts take the rights of their whole.** Whoever may `read`, `write`, `delete`, `freeze`,
+  `derive` or `history` a whole may do so with its parts (`@partOf`), over up to four levels of
+  parts, without a right on the parts' types. A block on a part's type still stops it. `create`,
+  `place`, `remove` and `grant` do not pass to parts. This holds for every part reference, also
+  where a module did not declare `@inheritsRights` before.
 - Deleting an object needs `delete` on `*` or on each type the object carries (implied types go
   with the types that imply them).
 

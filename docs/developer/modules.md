@@ -206,7 +206,9 @@ for a further type needs create on that type as well, which `may` cannot know. O
 an object it cannot read at all gives `false`. With `+`, a type needing a host also finds it
 among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
-document); `remove@` and `delete@` hold only for a type of the object itself.
+document); `remove@` and `delete@` hold only for a type of the object itself. `may` also knows
+`freeze` (as the operation `freeze` needs it; `false` when the object or a part cannot be frozen),
+`derive` (write derived texts, also on a frozen object) and `history` (read earlier versions).
 
 `module.ts` declares the code:
 
@@ -223,6 +225,7 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "text", textType: "example:summary", op: "onSummary" },
   { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
   { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
+  { type: "example:Doc", on: "freeze", phase: "before", op: "render" },                // may still write
   { on: "activate", op: "setup" },                               // once per tenant, as the carrier
   { on: "upgrade", op: "setup" },                                // a new module version in the tenant
 ];

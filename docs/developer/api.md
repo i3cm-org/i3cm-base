@@ -146,12 +146,14 @@ object may go from 81858 to 81861).
 {"filter": "@dms:needsMd", "limit": 5, "mode": "write"}
 ```
 
-`mode` is `write` (exclusive, default) or `read` (several readers may hold one; nobody else writes
-while any is held). A lock takes all objects or none and covers their parts; with `filter` it takes
+`mode` is `write` (exclusive, default), `read` (several readers may hold one; nobody else writes
+while any is held) or `delete` (see [Delete locks](#delete-locks)). A lock takes all objects or none and covers their parts; with `filter` it takes
 up to `limit` objects of a named filter that the caller may lock and nobody else holds; the
 filter and the right are checked again once the objects are held, so an object another order
-changed meanwhile is left out. Locking needs write on the object, or read on it and create on a
-type that can be attached to it and is not attached yet. The answer
+changed meanwhile is left out. Locking needs write or `derive` on the object (so a worker that
+writes derived texts can lock a frozen object), or read on it and create on a type that can be
+attached to it and is not attached yet. A lock by filter takes frozen objects like any other; name
+`_frozen = false` in the filter to leave them out. The answer
 names the lock (`lock`), the objects and when it expires:
 `{"lock": "lk_…", "mode": "write", "objects": ["<id>"], "expires": "2026-11-29T10:00:00Z"}`. A lock by
 filter that finds nothing to lock creates no lock and answers `{"lock": null, "objects": [],
@@ -176,7 +178,8 @@ lock id, or an own read lock, does not open an object. A caller who may not read
 404 `rights.denied` instead of `lock.held` or `version.changed`. `POST /v1/locks/{id}/refresh {"ttl": …}` sets the lock to expire `ttl` seconds from now (default
 10 minutes; this may also shorten it), `DELETE /v1/locks/{id}`
 releases it; whoever may grant rights in the rooms of the objects can break someone else's lock
-with `DELETE /v1/locks/{id}?break=true` (recorded). There are no transactions across orders: what
+with `DELETE /v1/locks/{id}?break=true` (recorded as a transaction of its own with `function`
+`break` and a line in the audit trail naming the lock and its holder). There are no transactions across orders: what
 belongs together goes into one order.
 
 ```json
@@ -193,6 +196,7 @@ belongs together goes into one order.
   {"op": "unlink", "reference": "fibu:JournalLine.account", "id": "<link id>"},
   {"op": "content", "id": "e", "mediaType": "application/pdf", "filename": "r-1.pdf", "ticket": "tk_…"},
   {"op": "text", "id": "e", "textType": "dms:mdplain", "content": "..."},
+  {"op": "freeze", "id": "e"},
   {"op": "delete", "id": "<id>"}
 ]}
 ```
@@ -387,7 +391,8 @@ The single-operation shortcuts take the same fields as the operations of an orde
   parts the object has; attributes not named stay as they are. `If-Match: "<version>"` makes it
   conditional.
 * `DELETE /v1/objects/{id}`, `POST`/`DELETE /v1/objects/{id}/types/{type}` (body: the attributes),
-  `POST /v1/objects/{id}/move {"room": "<id>", "from"?: "<id>"}`, `POST /v1/references {"reference", "from", "to"}`.
+  `POST /v1/objects/{id}/move {"room": "<id>", "from"?: "<id>"}`, `POST /v1/objects/{id}/freeze`,
+  `POST /v1/references {"reference", "from", "to"}`.
 
 `GET /v1/objects/{id}` answers the current state with the readable parts only:
 
@@ -395,8 +400,11 @@ The single-operation shortcuts take the same fields as the operations of an orde
 {"id": "<id>", "room": "<room id>", "rooms": ["<room id>"], "deleted": false, "created_by": "<account>", "created_at": "2026-11-29T09:00:00Z",
  "types": [{"type": "tasks:Task", "implied": false, "displayName": "First task", "displayDescription": ""}],
  "parts": [{"type": "tasks:Task", "attributes": {"subject": "First task", "status": "open"}}],
- "content": null, "texts": [], "_version": 17}
+ "content": null, "texts": [], "_version": 17, "frozen": false, "frozenVersion": null}
 ```
+
+`frozen` tells whether the object is frozen and `frozenVersion` the version that froze it (see
+[Freezing](#freezing)); read with `?at=`, both describe the object at that version.
 
 `rooms` names the rooms the object lies in that the caller may read (a version read with `?at=`
 names all of them). `room` is kept for now as the first of them; read `rooms`. When the caller may read none of the
@@ -502,9 +510,10 @@ fresh key with every order.
 | `POST /v1/objects`, `PATCH`/`DELETE /v1/objects/{id}` | single-operation shortcuts (`?dry_run=true`) |
 | `POST`/`DELETE /v1/objects/{id}/types/{type}` | attach / detach a type |
 | `POST /v1/objects/{id}/move` | `{"room", "from"?}`: move to a room (see [Rooms and placements](#rooms-and-placements)) |
+| `POST /v1/objects/{id}/freeze` | freeze the object with its parts (see [Freezing](#freezing)) |
 | `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for history |
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
-| `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created` and `state` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
+| `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are) |
 | `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename` |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
@@ -660,6 +669,7 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   `_content.mediaType in (…)`, `_content.size > n`, `_content.sha256 = '…'`; media types are stored
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so
   compare with that form;
+* `_frozen = true` / `_frozen = false` (also `!=`): the object is frozen or not;
 * the object itself: `_id = %me` (the object is the caller's account or one of its groups),
   `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
   (`_createdAt > today() - 30 days`);
@@ -744,12 +754,20 @@ the new parent, with its whole subtree. `from` is ignored for a room. Both ends 
 Parts (`@partOf`) lie where their whole lies: in every room of the whole, at every level of parts.
 They keep their own placements in addition.
 
-* Attaching an existing object as a part needs `place` in each room of the whole where the object
-  does not lie yet. A part created in the same order needs only `create`.
+* Attaching an existing object as a part needs read on it (otherwise `object.not_found`) and
+  `place` in each room of the whole where the object does not lie yet. A part created in the same
+  order needs only `create`.
 * A placement that comes from the whole is not removed on its own (`placement.owned`). It ends when
   the whole leaves the room or the part is detached.
 * A part that would then lie in no room refuses the order (`object.last_room`), also when it is
   detached or its link to the whole is ended: place it in a room of its own first.
+* A part takes every right the caller has on its whole for the arts checked at an object: `read`,
+  `write`, `delete`, `freeze`, `derive`, `history`. It does so through the placements it has from
+  the whole: a right on the whole's type in such a room acts on the part as well, over up to four
+  levels of parts (a part of a part of …); deeper parts need rights of their own. `create`,
+  `place`, `remove` and `grant` do not pass to parts. A block on the part's type still stops the
+  action, and a placement of the part's own counts only with rights on the part's type there.
+  Lists, batches, ends and views decide exactly as a single read does.
 
 ### Rights
 
@@ -803,6 +821,51 @@ ends are data.
   (`room.not_empty` with the counts); objects deleted or moved earlier in the same order no longer
   count. Objects that also lie elsewhere lose this placement, and so do their parts. The root room
   is never deleted (`room.root_fixed`).
+
+## Object protection
+
+### Freezing
+
+`{"op": "freeze", "id": "<id>"}` (or `POST /v1/objects/{id}/freeze`) marks an object; at the end of
+the order it is frozen with all its parts, at the state the order leaves. Operations later in the
+same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot be undone.
+
+* It needs read on the object (otherwise `object.not_found`) and `freeze` on all types (`*`) or on
+  each explicit type of the object; for the parts the right on the whole suffices. A block on the
+  object or a part stops it. An object or part with a type marked `@noFreeze` (rooms, groups,
+  memberships, accounts) is refused with 409 `object.no_freeze`.
+* An object created with a type marked `@autoFreeze` is frozen at the end of the order that
+  creates it, without the right `freeze`. Attaching an object that existed before the order as a
+  part of a whole that is frozen in this order needs `freeze` on the object's types.
+* A frozen object refuses with 409 `object.frozen` (`params.id`): `update`, `attach`, `detach`,
+  `content`, `delete`; `text` for a text type that is content (`params.textType`); `link` and
+  `unlink` at a datum end the object holds (so also new and removed parts, and `@mutual` links);
+  `delete` of an object a frozen object points to through a datum end, and of a whole with a
+  frozen part; `purge-object` of such a target alike.
+* Free stay: derived texts (with `derive`), links whose datum end is at the other object (the
+  frozen object gets no version), `place`, `remove` and locks.
+* Checks run in this order: who cannot read the object gets `object.not_found` (as for an unknown
+  id), who lacks the right for the operation `rights.denied`; only then `object.frozen`.
+* Module hooks `{ type, on: "freeze", phase: "before" | "commit", op }` run for the operation (and
+  for `@autoFreeze` creations): `before` may still write, `commit` sees the frozen end state and
+  may refuse the order.
+
+### Derived texts
+
+A text type is content unless its type declares it derived (`@derivedTexts`, `"derived": true` per
+text type in `GET /v1/catalog`). A derived text (a rendering, OCR) is written with the art
+`derive`, also on a frozen object; on an object that is not frozen, `write` suffices as well.
+`derive` allows nothing else. Each change of a derived text is a version with its account, as any
+text. Read at an earlier version (`?at=`), an object lists its derived texts as they are now.
+
+### Delete locks
+
+`POST /v1/locks {"objects": [...], "mode": "delete"}` keeps others from deleting the objects and
+their parts. Whoever reads an object may take one; several holders may hold one at once, beside
+read and write locks of others, and an object under a delete lock still counts as free for locks
+by filter. A `delete` of the object, or of a whole it is a part of, by someone else is refused with
+409 `lock.held` (`params.holders`); the holder's own delete releases the holder's delete lock.
+Expiry, refresh, release and breaking work as for every lock.
 
 ## Writing through views
 
