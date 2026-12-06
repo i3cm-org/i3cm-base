@@ -9,16 +9,17 @@ is no build step and no server-side rendering. Deploying is copying the director
   is fetched at runtime with the caller's credentials (`/v1/me`, `/v1/aspects`, `/v1/modules`,
   `children`, `node`, `tab`, `index`, `file`, ...). The client checks nothing; the server decides
   what a caller may see.
-* **Sign-in:** people sign in by opening the invitation link they were sent (`#invite=<secret>`).
-  The frame removes the fragment at once (it stays neither in the address bar nor in the history),
+* **Sign-in:** people sign in by opening the invitation link they were sent (`#invite=<secret>`,
+  the secret 16 to 200 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`). The frame removes the fragment at once (it stays neither in the address bar nor in the history),
   redeems the secret with `POST /v1/invitations/redeem` and from then on is signed in by an
   HTTP-only device cookie it never sees; a browser that is signed in already asks before it
   switches to the invited account. A token (`i3cm-server create-token`, `POST /v1/tokens`) can be
   pasted on the sign-in screen instead (operators, tests); it is kept in the page's memory only,
-  not in any storage, and is gone with a reload. Every call carries `X-I3cm-Request: 1`; a 401
-  ends the session and shows the sign-in screen. "Sign out" calls `POST /v1/session/signout`,
-  which removes the cookie and revokes the device where it may; when the device stays valid the
-  sign-in screen says why.
+  not in any storage, and is gone with a reload. Every API call of the frame carries
+  `X-I3cm-Request: 1` (the server requires it only for requests signed in by the cookie that
+  change something); a 401 ends the session and shows the sign-in screen. "Sign out" calls
+  `POST /v1/session/signout`, which removes the cookie and revokes the device where it may; when
+  the device stays valid, or could not be revoked at all, the sign-in screen says so and why.
 * **Address:** the state is in the fragment: `#a=<aspect>&n=<node>[&f=<file>]` for a node,
   `#p=<ns>` for a tool page (below) and `#invite=<secret>` for an invitation link. The server
   knows one entry point and needs no rewrite rules. Selecting in the tree replaces the address
@@ -104,8 +105,10 @@ A module may bring its own web components and further code for the browser:
   and `tools/bundle-modules.sh` do the same into `ui/modules/<ns>/`. The catalog names the entry
   (`"ui": "<ns>.js"` at the module; `GET /v1/modules` gives `ui` and the module's texts for active
   modules).
-* **Loading:** after the templates the frame imports `modules/<ns>/<entry>` of every active module
-  that has an entry (`ui` in `GET /v1/modules`, normally `<ns>.js`). If that fails, a visible
+* **Loading:** the modules load in parallel. For each module the frame first reads its template
+  file and right after it imports `modules/<ns>/<entry>` if the module is active and has an entry
+  (`ui` in `GET /v1/modules`, normally `<ns>.js`), also when the template file is missing or the
+  module reports `"template": false`. If that fails, a visible
   message names the module above the tree (no silent fallback); the rest of the UI keeps working.
 * **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
   `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire`,
@@ -197,7 +200,7 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
 ### Module console
 
 `<base-module-console>` (`ui/components/module-console.js`) lists the modules of the tenant and
-activates them. The frame opens it with the **Modules** button in the header (`#modules`),
+activates them. The frame opens it with the **Modules** button in the header,
 instead of tree and detail pane. Installing further modules from the registry is not in the
 frame: the console links to the operator page (below), where the same component runs with
 `mode="operator"`.
@@ -909,7 +912,7 @@ count of the grid, the lock line and the notes of "Sign out".
 
 ## Planned: pages by level (0.12)
 
-**Status: planned for 0.12, in progress.** Nothing in this section is on `main` yet; the frame
+**Status: planned for 0.12; nothing here is available yet.** Nothing in this section is on `main`; the frame
 part is being built against a model of the server's answer, and the kernel part follows with
 0.12. Until then the frame works as described above. The reasons are recorded in
 [decision 0014](../decisions/0014-pages-by-level.md). Details that are still open are marked so.
@@ -977,6 +980,11 @@ not a right: the server still checks every order.
 * **Not decided yet:** the place of own settings and of "Invite an agent" is to be confirmed; the
   answer formats of the user administration, the installations and the catalog are assumptions
   until the kernel fixes them; the operator page's session and pages wait for the kernel.
+* **Proposed, not decided:** Light/Dark in the person menu; the "More" menu for header buttons
+  that do not fit; the triggers that check the list of pages again; the components
+  `<base-settings-form>` and `<base-config-form>`, and whether a one-line module template is
+  enough for a settings or configuration page; the read-only page "<module> in this tenant";
+  tenant administrators installing from the Modules page.
 
 ## Running it
 

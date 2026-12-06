@@ -2,6 +2,7 @@
 
 - Status: proposed
 - Date: 2026-12-06
+- Planned for: 0.12 (nothing of it is available yet)
 
 ## Context
 
@@ -26,11 +27,12 @@ Administration spread over header buttons does not scale with the number of modu
    not see is simply absent.
 4. The frame places pages by level: work pages in the header, own settings in the person menu,
    and the three administration levels in a node **Administration** of the navigation tree,
-   grouped by module. Operation pages never reach the tenant frame; they belong to the
+   grouped by module. The place of own settings in the person menu is still to be confirmed.
+   Operation pages never reach the tenant frame; they belong to the
    operator page.
-5. The frame's own pages are listed by the same rule. For every active module the frame brings
-   generic pages for user administration and tenant administration, so a module does not have
-   to build them.
+5. The frame's own pages are listed by the same rule. For every active module the frame is
+   planned to bring generic pages for user administration and tenant administration, so a module
+   does not have to build them; the user administration page waits for the kernel.
 6. Module pages are declared in the module's TypeScript sources and their bodies stay templates
    in the module's one template file. The existing single tool page becomes the work page `main`,
    so modules written before keep working without change.

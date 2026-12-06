@@ -22,4 +22,4 @@ New records start from [the template](0000-template.md).
 | [0011](0011-no-silent-fallback.md) | No silent fallback | accepted |
 | [0012](0012-state-outside-the-image.md) | State lives outside the image | accepted |
 | [0013](0013-generators-with-origin-and-identity.md) | Recurring work runs as generators with an origin and an identity | accepted |
-| [0014](0014-pages-by-level.md) | Pages per module by level, hooked into Administration by rights | proposed (planned for 0.12) |
+| [0014](0014-pages-by-level.md) | Pages per module by level, hooked into Administration by rights | proposed |
