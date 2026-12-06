@@ -26,3 +26,6 @@ jobs:
       typecat: true
       lint-command: node tools/doccheck.mjs && node --test ui/test/*.test.mjs
       version-package: i3cm-server
+      # module code runs under a 10 s order deadline; unoptimised wasm hosts on the hosted runners miss it
+      build-command: cargo build --locked --workspace --release
+      test-command: cargo test --locked --workspace --release
