@@ -312,8 +312,20 @@ pub(crate) struct Exec<'a> {
     /// Locked objects whose version (`_version`) this order has raised: placing an object locks it
     /// without a new version.
     pub(crate) bumped: BTreeSet<Uuid>,
-    /// Objects to freeze (with their parts) at the end of the order.
-    pub(crate) to_freeze: BTreeSet<Uuid>,
+    /// What gets frozen at the end of the order.
+    pub(crate) to_freeze: Freezing,
+}
+
+/// What an order freezes at its end, and what that checks then.
+#[derive(Default)]
+pub(crate) struct Freezing {
+    /// Objects to freeze with their parts: marked by `freeze`, or created with `@autoFreeze`.
+    marked: BTreeSet<Uuid>,
+    /// Those of them marked by `freeze` (blocks on `freeze` count for their parts).
+    explicit: BTreeSet<Uuid>,
+    /// Objects that existed before the order and were attached as parts in it, with their own
+    /// placements then: frozen with a whole they need `freeze` on their own types.
+    attached: BTreeMap<Uuid, Vec<Vec<Uuid>>>,
 }
 
 /// One end of a reference in a rights check: object, where it lies, its types.
@@ -958,52 +970,53 @@ impl Exec<'_> {
     /// Freeze the objects marked in this order, with their parts at the end state: a new state
     /// row (a version) per object not frozen yet.
     pub(crate) async fn freeze_marked(&mut self) -> Result<()> {
-        if self.to_freeze.is_empty() {
+        if self.to_freeze.marked.is_empty() {
             return Ok(());
         }
-        let mut all: Vec<Uuid> = vec![];
-        for id in self.to_freeze.clone() {
+        // (object, frozen through an explicit `freeze`)
+        let mut all: Vec<(Uuid, bool)> = vec![];
+        for id in self.to_freeze.marked.clone() {
             if state_of(self.tx, self.tenant(), id, None).await?.is_none_or(|s| s.deleted.is_some()) {
                 continue;
             }
+            let explicit = self.to_freeze.explicit.contains(&id);
             for x in self.with_parts(id).await? {
-                if !all.contains(&x) {
-                    all.push(x);
+                match all.iter_mut().find(|(o, _)| *o == x) {
+                    Some(e) => e.1 |= explicit,
+                    None => all.push((x, explicit)),
                 }
             }
         }
-        self.lock(&all).await?;
-        for x in all {
-            if !self.is_frozen(x).await? {
-                self.new_state(x, false, true).await?;
-                self.touched.insert(x);
-            }
-        }
-        Ok(())
-    }
-
-    /// Does an object of `x`'s wholes (transitively), or `x` itself, get frozen at the end of this
-    /// order (marked, or created with an `@autoFreeze` type)?
-    async fn freezes_with(&self, x: Uuid) -> Result<bool> {
-        let mut todo = vec![x];
-        let mut seen = BTreeSet::new();
-        while let Some(o) = todo.pop() {
-            if !seen.insert(o) || seen.len() > 1000 {
+        self.lock(&all.iter().map(|(x, _)| *x).collect::<Vec<_>>()).await?;
+        for (x, explicit) in all {
+            if self.is_frozen(x).await? {
                 continue;
             }
-            if self.to_freeze.contains(&o) {
-                return Ok(true);
+            // checked again on the end state: types attached, parts linked or created after the
+            // `freeze` (or before it, in any order) count as well
+            let set = types_of(self.tx, self.tenant(), x, None).await?;
+            if let Some(t) = self.m.no_freeze(set.keys()) {
+                return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen").with("id", x.to_string()).with("type", t));
             }
-            let set = types_of(self.tx, self.tenant(), o, None).await?;
-            if self.m.auto_freezes(set.keys()) && self.new_objects.contains(&o) {
-                return Ok(true);
+            if explicit {
+                let (_, p) = self.live(x).await?;
+                if let Some(t) = self.blocked_types(Art::Freeze, x, &p).await? {
+                    return Err(denied(Art::Freeze, &t));
+                }
             }
-            for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
-                let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
-                todo.extend(self.tx.query(&sql, &[&self.tenant(), &o]).await.map_err(db)?.iter().map(|row| row.get::<_, Uuid>(0)));
+            // an existing object attached as a part in this order takes no right from its whole
+            // for being frozen: that needs `freeze` on its own types where it lay
+            if let Some(own) = self.to_freeze.attached.get(&x) {
+                for t in set.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
+                    if !self.ctx.subject.may(Art::Freeze, t, own) {
+                        return Err(denied(Art::Freeze, t));
+                    }
+                }
             }
+            self.new_state(x, false, true).await?;
+            self.touched.insert(x);
         }
-        Ok(false)
+        Ok(())
     }
 
     /// The rooms an existing, not deleted object lies in, and per room its ancestors.
@@ -1395,7 +1408,7 @@ impl Exec<'_> {
                 // created with an `@autoFreeze` type: frozen at the end of the order, without the
                 // right `freeze`
                 if self.m.auto_freezes(closure.iter()) {
-                    self.to_freeze.insert(id);
+                    self.to_freeze.marked.insert(id);
                 }
                 // a room lies in its parent: the room it is created in
                 if closure.contains(ROOM) {
@@ -1639,7 +1652,8 @@ impl Exec<'_> {
                         return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen").with("id", x.to_string()).with("type", t));
                     }
                 }
-                self.to_freeze.insert(id);
+                self.to_freeze.marked.insert(id);
+                self.to_freeze.explicit.insert(id);
                 self.touched.insert(id);
             }
             Op::Move { id, room, from } => {
@@ -1731,14 +1745,10 @@ impl Exec<'_> {
                     self.not_frozen(b, None).await?;
                 }
                 // an existing object attached to a whole that gets frozen in this order is frozen
-                // with it: that needs `freeze` on its types (it is no part yet to take the right
-                // from its whole)
-                if def.part_of && !self.new_objects.contains(&a) && self.freezes_with(b).await? {
-                    for t in ta.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
-                        if !self.ctx.subject.may(Art::Freeze, t, &pa) {
-                            return Err(denied(Art::Freeze, t));
-                        }
-                    }
+                // with it; whether it may be is checked at the end of the order (in any order of
+                // link and freeze)
+                if def.part_of && !self.new_objects.contains(&a) {
+                    self.to_freeze.attached.entry(a).or_insert_with(|| pa.to_vec());
                 }
                 // a part lies where its whole lies: attaching an object that existed before the
                 // order needs `place` in each room of the whole it does not lie in yet; checked
@@ -1833,8 +1843,14 @@ impl Exec<'_> {
                 let frozen = self.is_frozen(id).await?;
                 if def.derived {
                     // a derived text: `derive`, or on an object not frozen `write` as well
-                    if !self.new_objects.contains(&id) || frozen {
-                        let ok = self.allowed_on(Art::Derive, &def.owner, &path, id).await? || (!frozen && self.allowed_on(Art::Write, &def.owner, &path, id).await?);
+                    let new = self.new_objects.contains(&id);
+                    if !new || frozen {
+                        let write = !frozen && self.allowed_on(Art::Write, &def.owner, &path, id).await?;
+                        let ok = write || self.allowed_on(Art::Derive, &def.owner, &path, id).await?;
+                        // `derive` does not cover reading: an object the caller cannot read does not exist for it
+                        if ok && !write && !new && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                            return Err(not_found(id));
+                        }
                         let r = if ok { Ok(()) } else { Err(denied(if frozen { Art::Derive } else { Art::Write }, &def.owner)) };
                         self.hidden(id, r).await?;
                     }

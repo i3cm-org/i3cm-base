@@ -110,6 +110,8 @@ fn model() -> Model {
             {"name": "p:att-reader", "rights": [plus(&["read"], &["p:Att"])]},
             {"name": "p:att-writer", "rights": [plus(&["read", "write"], &["p:Att"])]},
             {"name": "p:chain-reader", "rights": [plus(&["read"], &["p:L0"])]},
+            {"name": "p:freezer-mail", "rights": [plus(&["read", "write", "freeze"], &["p:Mail"]), plus(&["read", "write"], &["p:Att"])]},
+            {"name": "p:freezer-both", "rights": [plus(&["read", "write", "freeze"], &["p:Mail", "p:Att"])]},
             {"name": "p:placer", "rights": [plus(&["read", "write"], &["p:Mail"]), plus(&["place"], &["p:Att"])]}
         ]}))
         .unwrap(),
@@ -215,7 +217,7 @@ async fn fails(c: &Client, o: &Order) -> String {
     err_id(c.order(o).await.expect_err("the order should be refused"))
 }
 
-/// 200: with `derive` a derived text comes into being at a frozen mail, is replaced and ended;
+/// With `derive` a derived text comes into being at a frozen mail, is replaced and ended;
 /// each change is a version with its account; `frozen` and `frozenVersion` stay; attributes,
 /// content and the content text are unchanged; read at the frozen version, attributes and content
 /// come as frozen and the derived texts as they are now, at the attachment too.
@@ -260,7 +262,7 @@ async fn derived_texts_on_a_frozen_mail() {
     assert!(at_a.texts.contains(&"p:ocr".to_string()), "at the attachment too: {:?}", at_a.texts);
 }
 
-/// 201: the limits of `derive`; who cannot read learns nothing, who cannot write is refused
+/// The limits of `derive`; who cannot read learns nothing, who cannot write is refused
 /// before learning that the object is frozen; `*` and the administrator write derived texts.
 #[tokio::test]
 async fn limits_of_derive() {
@@ -290,16 +292,24 @@ async fn limits_of_derive() {
     d.order(&one(|o| { o.text(open, "p:md", "d"); })).await.unwrap();
 
     // without read: as for an unknown id, never `object.frozen`
-    let (_, b) = env.user("p:blind").await;
+    let (bid, b) = env.user("p:blind").await;
     for o in [
         one(|o| { o.update(m, json!({"p:Mail": {"title": "x"}})); }),
         one(|o| { o.content(m, b"x", "text/plain", None); }),
         one(|o| { o.link("p:Mail.concerns", m, topic); }),
         one(|o| { o.delete(m); }),
         one(|o| { o.text(m, "p:txt", "x"); }),
+        one(|o| { o.text(m, "p:md", "x"); }),
         one(|o| { o.freeze(m); }),
     ] {
         assert_eq!(fails(&b, &o).await, "object.not_found", "{:?}", o);
+    }
+    // `derive` without read neither locks nor answers `may` with yes
+    assert!(b.post_value("/locks", &json!({"objects": [m], "ttl": 60})).await.is_err(), "no lock without read");
+    let c = env.store.client().await.unwrap();
+    let ctx = env.store.ctx(env.tenant, bid).await.unwrap();
+    for art in [Art::Derive, Art::History] {
+        assert!(!env.store.may_on(&**c, &ctx, m, art, None).await.unwrap(), "{art:?} without read");
     }
     // read without write: refused for want of the right
     let (_, r) = env.user("p:reader").await;
@@ -313,7 +323,7 @@ async fn limits_of_derive() {
     assert_eq!(fails(&env.admin, &one(|o| { o.delete(m); })).await, "object.frozen");
 }
 
-/// 202: every text type names `derived`, `false` without a declaration.
+/// Every text type names `derived`, `false` without a declaration.
 #[tokio::test]
 async fn text_types_name_derived() {
     let env = env().await;
@@ -324,7 +334,7 @@ async fn text_types_name_derived() {
     assert_eq!((get("p:txt")["derived"].clone(), get("p:md")["derived"].clone()), (json!(false), json!(true)));
 }
 
-/// 203: links whose datum end is at the other object stay free (no version of the frozen mail);
+/// Links whose datum end is at the other object stay free (no version of the frozen mail);
 /// a link the mail holds and an `@mutual` link are refused; what the mail points to cannot be
 /// deleted.
 #[tokio::test]
@@ -349,7 +359,7 @@ async fn direction_of_links_at_a_frozen_mail() {
     assert!(!env.admin.get_object(pointed, None).await.unwrap().frozen);
 }
 
-/// 204: through a part without `@inheritsRights`, whoever may read, write, delete, freeze or
+/// Through a part without `@inheritsRights`, whoever may read, write, delete, freeze or
 /// derive at the whole may do so at the part, without a right of its own on the part's type;
 /// freezing the whole freezes the parts; a block on the part's type stops each of these.
 #[tokio::test]
@@ -388,7 +398,7 @@ async fn parts_take_every_right_of_their_whole() {
     assert!(env.store.may_on(&**c, &ctx, a2, Art::Derive, Some("p:Att")).await.unwrap(), "derive at the part through the whole");
 }
 
-/// 205: a reader of the whole finds the part on every list; a part under a whole it cannot read
+/// A reader of the whole finds the part on every list; a part under a whole it cannot read
 /// is missing everywhere; an own placement of a part counts only with rights there; the fifth
 /// level of a chain does not inherit; the lists equal the single reads; new parts need create,
 /// existing ones place; parts of a frozen whole neither come nor go.
@@ -457,7 +467,7 @@ async fn parts_in_lists_and_their_limits() {
     assert_eq!(fails(&env.admin, &one(|o| { o.unlink("p:Att.mail", link); })).await, "object.frozen", "no part taken away");
 }
 
-/// 207: an archive copy pointing to a frozen mail is an object of its own: created, placed and
+/// An archive copy pointing to a frozen mail is an object of its own: created, placed and
 /// frozen by itself; a reader of the mail alone does not read it.
 #[tokio::test]
 async fn archive_copy_of_a_frozen_mail() {
@@ -479,7 +489,7 @@ async fn archive_copy_of_a_frozen_mail() {
     assert_eq!(err_id(r.get_object(c, None).await.unwrap_err()), "object.not_found");
 }
 
-/// 208: `derive` alone takes a write lock at a frozen object; a lock by filter in mode write takes
+/// With read and `derive` (no write) an account takes a write lock at a frozen object; a lock by filter in mode write takes
 /// frozen objects and leaves them out with `_frozen = false`.
 #[tokio::test]
 async fn locks_and_frozen_objects() {
@@ -548,7 +558,64 @@ async fn freezing_rights_and_free_placements() {
     assert_eq!(n, 1, "_frozen in a filter: {f}");
 }
 
-/// 210: `place`, `move` and attaching as a part answer for an object the caller cannot read as for
+/// What a freeze takes along is checked on the end state of the order: a type that cannot be
+/// frozen attached after the `freeze`, and an existing object attached as a part before or after
+/// it, which needs `freeze` on its own types.
+#[tokio::test]
+async fn freezing_checks_the_end_state() {
+    let env = env().await;
+    // a person without an account freezes; one that gets an account in the same order does not
+    let mut o = Order::new();
+    o.create("p", None, json!({"base:Person": {"lastName": "f"}}));
+    let person = env.admin.order(&o).await.unwrap().created["p"];
+    for o in [
+        one(|o| { o.freeze(person); o.attach(person, "base:PersonAccount", json!({"login": format!("f-{}", Uuid::new_v4().simple())})); }),
+        one(|o| { o.attach(person, "base:PersonAccount", json!({"login": format!("g-{}", Uuid::new_v4().simple())})); o.freeze(person); }),
+    ] {
+        assert_eq!(fails(&env.admin, &o).await, "object.no_freeze", "{:?}", o);
+    }
+
+    // an existing attachment linked to a mail frozen in the same order, link first or freeze first
+    let (_, fm) = env.user("p:freezer-mail").await;
+    let (_, fb) = env.user("p:freezer-both").await;
+    for link_first in [true, false] {
+        let m = env.mail(None, "m").await;
+        let a = env.make("p:Att", None, "a").await;
+        let order = one(|o| {
+            if link_first {
+                o.link("p:Att.mail", a, m);
+                o.freeze(m);
+            } else {
+                o.freeze(m);
+                o.link("p:Att.mail", a, m);
+            }
+        });
+        assert_eq!(fails(&fm, &order).await, "rights.denied", "link first: {link_first}");
+        fb.order(&order).await.unwrap_or_else(|e| panic!("link first: {link_first}: {e:?}"));
+        assert!(env.admin.get_object(a, None).await.unwrap().frozen, "the part froze with the mail");
+    }
+}
+
+/// Placements through a whole in the form of an earlier version (origin `whole`) take reference
+/// and level at the next start, however often that happens.
+#[tokio::test]
+async fn legacy_whole_placements_are_converted_at_start() {
+    let env = env().await;
+    let m = env.mail(None, "m").await;
+    let a = env.make("p:Att", None, "a").await;
+    env.admin.order(&one(|o| { o.link("p:Att.mail", a, m); })).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let origins = |rows: Vec<tokio_postgres::Row>| rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>();
+    let q = "SELECT origin FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND origin <> '' ORDER BY origin";
+    assert_eq!(origins(c.query(q, &[&env.tenant, &a]).await.unwrap()), vec!["whole:p:Att.mail:1".to_string()]);
+    for _ in 0..2 {
+        c.execute("UPDATE object_room SET origin='whole' WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND origin <> ''", &[&env.tenant, &a]).await.unwrap();
+        let _again = Store::connect(&db_url(), model(), 2).await.unwrap();
+        assert_eq!(origins(c.query(q, &[&env.tenant, &a]).await.unwrap()), vec!["whole:p:Att.mail:1".to_string()]);
+    }
+}
+
+/// `place`, `move` and attaching as a part answer for an object the caller cannot read as for
 /// an unknown id.
 #[tokio::test]
 async fn place_needs_read() {

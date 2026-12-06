@@ -560,6 +560,24 @@ test("@derivedTexts marks text types as derived; every text type names `derived`
   buildCatalog(bad, { issues });
   assert.ok(issues.some((i) => i.severity === "error" && i.error_id === "text.derived_unknown" && i.params.text === "ocr"), JSON.stringify(issues));
   assert.throws(() => buildCatalog(bad), (e) => e.id === "text.derived_unknown");
+  // a subtype in another module does not decide about the text type of its supertype's module
+  const foreign = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, texts } from "../../lib";
+@ns("x") @texts("md")
+export class Mail {}
+`,
+    "modules/y/module.ts": `export const module = { name: "y", requires: ["x"] as string[] };
+export const rooms: string[] = [];
+export const profiles = [];
+`,
+    "modules/y/types.ts": `import { ns, derivedTexts } from "../../lib";
+import { Mail } from "../x/types";
+@ns("y") @derivedTexts("md")
+export class Signed extends Mail {}
+` });
+  const fi = [];
+  const fc = buildCatalog(foreign, { issues: fi });
+  assert.ok(fi.some((i) => i.error_id === "text.derived_unknown" && i.params.class === "y:Signed"), JSON.stringify(fi));
+  assert.equal(fc.textTypes.find((t) => t.name === "x:md").derived, false);
 });
 
 test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
@@ -608,6 +626,18 @@ test("parts always take the rights of their whole; chains deeper than four level
   const four = [];
   buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": chain.split("\n").slice(0, -2).join("\n") + "\n" }), { issues: four });
   assert.ok(!four.some((i) => i.error_id === "partOf.too_deep"), "four levels are fine");
+});
+
+test("a part of any object takes no rights", () => {
+  const src = `import { ns, partOf, AnyObject, Ref } from "../../lib";
+@ns("x") export class Note { @partOf about!: Ref<AnyObject, "notes">; }
+`;
+  const issues = [];
+  const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
+  const r = cat.references.find((x) => x.name === "x:Note.about");
+  assert.equal(r.partOf, true);
+  assert.ok(!r.inheritRights, "no type of a whole to take rights from: " + JSON.stringify(r));
+  assert.ok(!issues.some((i) => i.error_id === "partOf.rights_widened"), JSON.stringify(issues));
 });
 
 test("hooks on freeze run before or at commit", () => {

@@ -707,6 +707,16 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
         }
         Op::Freeze { id } => {
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            // a before hook may write: it runs only for a caller who may freeze the object (the
+            // operation refuses everyone else, without hooks)
+            let may = {
+                let g = shared.session.lock().await;
+                let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+                shared.store.may_on(s.client(), ctx, uid, i3cm_core::catalog::Art::Freeze, None).await?
+            };
+            if !may {
+                return Ok(None);
+            }
             Some(("freeze", types_of(uid).await?, Some(uid), None))
         }
         Op::Text { id, text_type, .. } | Op::SetText { id, text_type, .. } => {

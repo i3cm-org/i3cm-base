@@ -38,7 +38,7 @@ struct State {
     /// Locked objects whose version this order has raised (placements alone do not).
     bumped: BTreeSet<Uuid>,
     /// Objects to freeze at the end of the order.
-    to_freeze: BTreeSet<Uuid>,
+    to_freeze: crate::order::Freezing,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.

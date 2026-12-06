@@ -91,8 +91,8 @@ fn ttl_of(ttl: Option<u64>) -> Result<u64> {
 const UTC: &str = "to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')";
 
 impl Store {
-    /// May the caller lock this object: write on one of its types, or create or write on a type
-    /// that requires one of its types (an annotation such as a processing note may be attached).
+    /// May the caller lock this object in `mode`: a delete lock needs read, the others what
+    /// [`Store::may_lock`] needs.
     async fn may_lock_as<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, mode: &str) -> Result<bool> {
         // a delete lock keeps others from deleting: whoever reads the object may take one
         if mode == "delete" {
@@ -101,6 +101,9 @@ impl Store {
         self.may_lock(c, ctx, id).await
     }
 
+    /// May the caller lock this object for writing: write on one of its types, or read on it and
+    /// `derive` on one of its types (derived texts), or read on it and create on a type that
+    /// requires one of its types (an annotation such as a processing note may be attached).
     async fn may_lock<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
@@ -109,14 +112,19 @@ impl Store {
             if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
                 continue;
             }
-            // `derive` writes derived texts (also on a frozen object): it may lock for that
-            if self.may_obj(c, ctx, Art::Write, t, &path, id).await? || self.may_obj(c, ctx, Art::Derive, t, &path, id).await? {
+            if self.may_obj(c, ctx, Art::Write, t, &path, id).await? {
                 return Ok(true);
             }
         }
-        // attaching an annotation needs the object readable, and the right to create it
+        // derived texts and annotations need the object readable as well
         if !self.readable_on(c, ctx, id).await? {
             return Ok(false);
+        }
+        for t in &tables {
+            // `derive` writes derived texts (also on a frozen object): it may lock for that
+            if !ctx.inactive.contains(i3cm_core::Model::module_of(t)) && self.may_obj(c, ctx, Art::Derive, t, &path, id).await? {
+                return Ok(true);
+            }
         }
         for t in types.keys() {
             for a in self.model.attachable_types(t) {

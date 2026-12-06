@@ -246,9 +246,10 @@ impl Store {
         let id = pass.object;
         // the object rows serialize all lock calls (lock order: objects, then leases)
         let all = self.wopi_lock_rows(&tx, ctx.tenant, id).await?;
-        // a lock of the API on the object or a part (scope `all`) refuses WOPI
+        // a lock of the API on the object or a part (scope `all`) refuses WOPI; a delete lock
+        // keeps only others from deleting
         if tx
-            .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND scope='all' AND expires_at > now() LIMIT 1", &[&ctx.tenant, &all])
+            .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND scope='all' AND mode <> 'delete' AND expires_at > now() LIMIT 1", &[&ctx.tenant, &all])
             .await
             .map_err(db)?
             .is_some()
@@ -469,7 +470,7 @@ impl Store {
             }
             if lease.is_none()
                 && tx
-                    .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id])
+                    .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND mode <> 'delete' AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id])
                     .await
                     .map_err(db)?
                     .is_some()
@@ -668,7 +669,7 @@ impl Store {
             c.query(
                 "SELECT b.tenant_id, b.object_id, b.lease_id FROM wopi_buffer b JOIN lease l ON l.tenant_id=b.tenant_id AND l.id=b.lease_id AND l.object_id=b.object_id \
                  WHERE l.scope='content' AND l.wopi_lock_id IS NOT NULL AND l.expires_at <= now() \
-                 AND NOT EXISTS (SELECT 1 FROM lease o WHERE o.tenant_id=b.tenant_id AND o.object_id=b.object_id AND o.scope IN ('all','content') AND o.expires_at > now())",
+                 AND NOT EXISTS (SELECT 1 FROM lease o WHERE o.tenant_id=b.tenant_id AND o.object_id=b.object_id AND o.scope IN ('all','content') AND o.mode <> 'delete' AND o.expires_at > now())",
                 &[],
             )
             .await
@@ -697,7 +698,7 @@ impl Store {
         // under the object's row lock: a lock taken in between is seen
         c.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
         // the office may still write the buffer while its lock runs (and an API lock protects it)
-        if c.query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id]).await.map_err(db)?.is_some() {
+        if c.query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND mode <> 'delete' AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id]).await.map_err(db)?.is_some() {
             return Err(BaseError::conflict("lock.held", "the object is locked; the buffer is discarded after the lock ends").hint("wait until the office session or the lock ends, then discard the buffer"));
         }
         let n = c.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;

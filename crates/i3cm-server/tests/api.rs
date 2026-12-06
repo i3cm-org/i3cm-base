@@ -2974,6 +2974,22 @@ async fn wopi_pass_carries_no_rights() {
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
 }
 
+/// A delete lock of someone else keeps others only from deleting: the office locks and saves.
+#[tokio::test]
+async fn wopi_ignores_delete_locks() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let (rid, reader) = env.person("wopi-keeper", &[]).await;
+    env.admin.assign("t:scan-not-pages", rid).await.unwrap();
+    reader.post_value("/locks", &json!({"objects": [doc], "mode": "delete", "ttl": 60})).await.unwrap();
+    let t = token(&env.admin, doc, "edit").await;
+    assert_eq!(office.post(doc, &t, "LOCK", "D1", &[]).await.status().as_u16(), 200);
+    assert_eq!(office.put(doc, &t, "D1", b"v2", &[]).await.status().as_u16(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v2");
+}
+
 /// The office signs with a key the server has not read yet (rotated, a new container): the call
 /// refused for its proof makes the server read the discovery at once and passes on the first try.
 /// A second refusal within the minute waits for nothing; without an answer of the reader the call

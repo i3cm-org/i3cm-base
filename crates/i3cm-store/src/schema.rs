@@ -67,8 +67,9 @@ ALTER TABLE lease ADD COLUMN IF NOT EXISTS wopi_lock_id text;
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS part boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS wopi_session (tenant_id uuid NOT NULL, hash text PRIMARY KEY, account uuid NOT NULL, object_id uuid NOT NULL, mode text NOT NULL, expires_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS wopi_buffer (tenant_id uuid NOT NULL, object_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, media_type text NOT NULL, lease_id text NOT NULL, account uuid NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, object_id));
--- breaking a lock is a transaction of its own (`function = 'break'`) with a line in `txn_audit`
-DROP TABLE IF EXISTS lease_break;
+-- breaking a lock is a transaction of its own (`function = 'break'`) with a line in `txn_audit`;
+-- `lease_break` keeps the breaks recorded before and is no longer written
+CREATE TABLE IF NOT EXISTS lease_break (tenant_id uuid NOT NULL, lease text NOT NULL, broken_by uuid NOT NULL, holder uuid NOT NULL, at timestamptz NOT NULL DEFAULT now());
 CREATE SEQUENCE IF NOT EXISTS filter_event_seq;
 CREATE TABLE IF NOT EXISTS filter_event (seq bigint PRIMARY KEY DEFAULT nextval('filter_event_seq'), tenant_id uuid NOT NULL, filter text NOT NULL, object_id uuid NOT NULL, kind text NOT NULL, type_name text NOT NULL, room_id uuid, at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS filter_event_by ON filter_event (tenant_id, filter, seq);
@@ -323,15 +324,18 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
     if let Some(parent) = m.ref_def("base:Room.parent") {
         out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));
     }
-    out.push(whole_origin_migration(m.catalog.references.iter().filter(|r| r.part_of).map(|r| (r.name.clone(), ref_table(r))).collect()));
+    // finds the placements an earlier version made through wholes (see `whole_origin_conversion`)
+    out.push("CREATE INDEX IF NOT EXISTS object_room_legacy_whole ON object_room (tenant_id) WHERE origin='whole' AND valid_to IS NULL".to_string());
     out
 }
 
-/// Once per database: placements through a whole made by an earlier version (origin `whole`) get
-/// the reference and level they come through (`whole:<reference>:<level>`), level by level from
-/// the wholes that lie in the room on their own. Rows that fit no whole stay; the next change of
-/// the part's wholes closes them.
-fn whole_origin_migration(parts: Vec<(String, String)>) -> String {
+/// At every start, while there are any: placements through a whole made by an earlier version
+/// (origin `whole`) get the reference and level they come through (`whole:<reference>:<level>`),
+/// level by level from the wholes that lie in the room on their own. Rows that fit no reference
+/// of the loaded model stay and are tried again at the next start; the next change of the part's
+/// wholes closes them.
+pub fn whole_origin_conversion(m: &Model) -> String {
+    let parts: Vec<(String, String)> = m.catalog.references.iter().filter(|r| r.part_of).map(|r| (r.name.clone(), ref_table(r))).collect();
     let per_ref = parts
         .iter()
         .map(|(name, tb)| {
@@ -342,9 +346,9 @@ fn whole_origin_migration(parts: Vec<(String, String)>) -> String {
       JOIN {tb} l ON l.tenant_id=p.tenant_id AND l.a_id=p.object_id AND l.valid_to IS NULL
       JOIN object_room w ON w.tenant_id=p.tenant_id AND w.object_id=l.b_id AND w.room_id=p.room_id AND w.valid_to IS NULL
       WHERE p.origin='whole' AND p.valid_to IS NULL
-        AND (CASE WHEN lvl=1 THEN w.origin NOT LIKE 'whole%' ELSE w.origin LIKE 'whole:%' AND w.origin ~ (':' || (lvl-1) || '$') END)
+        AND (CASE WHEN lvl=1 THEN NOT starts_with(w.origin, 'whole') ELSE starts_with(w.origin, 'whole:') AND w.origin ~ (':' || (lvl-1) || '$') END)
         AND NOT EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id
-          AND q.valid_to IS NULL AND q.origin LIKE 'whole:{name}:%')
+          AND q.valid_to IS NULL AND starts_with(q.origin, 'whole:{name}:'))
       ON CONFLICT DO NOTHING;
 "
             )
@@ -352,12 +356,11 @@ fn whole_origin_migration(parts: Vec<(String, String)>) -> String {
         .collect::<String>();
     format!(
         "DO $$ BEGIN
-IF to_regclass('kern_migration') IS NOT NULL AND to_regclass('object_room') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='whole-origin-0.12') THEN
+IF to_regclass('object_room') IS NOT NULL AND EXISTS (SELECT 1 FROM object_room WHERE origin='whole' AND valid_to IS NULL) THEN
   FOR lvl IN 1..16 LOOP
 {per_ref}  END LOOP;
   DELETE FROM object_room p WHERE p.origin='whole' AND p.valid_to IS NULL
-    AND EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id AND q.valid_to IS NULL AND q.origin LIKE 'whole:%');
-  INSERT INTO kern_migration (name) VALUES ('whole-origin-0.12');
+    AND EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id AND q.valid_to IS NULL AND starts_with(q.origin, 'whole:'));
 END IF;
 END $$;"
     )

@@ -108,7 +108,7 @@ invitation-used = eine Einladung gilt einmal; lass dir für dieses Gerät eine n
 invitation-used--description = diese Einladung wurde schon eingelöst
 list-unsupported_attribute = filtere oder sortiere nach einem Attribut, das die Liste unterstützt
 list-where_combined = nimm entweder where= oder die einfachen Filter, nicht beides
-lock-bad_mode = sperre mit mode write oder read
+lock-bad_mode = sperre mit mode write, read oder delete
 lock-bad_ttl = wähle eine ttl innerhalb der dokumentierten Grenze
 lock-held = warte, bis die Sperre abläuft oder freigegeben wird, oder frage ihren Halter
 lock-held--description = das Objekt ist gesperrt
@@ -118,7 +118,7 @@ lock-source = sperre Objekte über Kennungen oder über einen Filter, nicht beid
 lock-too_many = gib Sperren frei, die du nicht mehr brauchst
 lock-unknown = die Sperre ist abgelaufen oder freigegeben; sperre die Objekte neu
 module-active = deaktiviere das Modul zuerst in jedem Mandanten
-module-bad_art = frage mit read, write, remove, delete oder create@ns:Typ (write@ns:Typ fragt nach einem Typ)
+module-bad_art = frage mit read, write, remove, delete, freeze, derive, history oder create@ns:Typ (write@ns:Typ fragt nach einem Typ)
 module-bad_op = rufe eine Operation auf, die das Modul erklärt
 module-catch_up_value = gib dem neuen Pflichtattribut einen Wert für bestehende Objekte
 module-content_too_large = sende große Originale als Uploads in Teilen

@@ -62,15 +62,12 @@ interface host {
     /// - `{"action": "remove", "id"}`; `{"action": "list"}` (JSON array).
     /// Only this module changes its generators; tenant administrators may resume resting ones.
     generator: func(request: string) -> result<string, string>;
-    /// May this handle's identity do `art` (`read`, `write`, `remove`, `delete`, `freeze`,
-    /// `derive` or `history`) on object
+    /// May this handle's identity do `art` (`read`, `write`, `remove` or `delete`) on object
     /// `id` now, in the open order? `read`: on at least one type of the object; `write`: on
     /// each explicit type; `art@ns:Type` asks for one type: `read@`/`write@` also for a
     /// supertype part the object carries (a mail is a document), `remove@`/`delete@` only for a
     /// type of the object itself. `remove`: as a move checks it, for the object and its parts;
-    /// `delete`: as a delete needs it; `freeze`: as a freeze needs it (false if the object or a
-    /// part cannot be frozen); `derive` (write derived texts, also on a frozen object) and
-    /// `history` (read earlier versions): on at least one type. `create@ns:Type`, as an order's create and attach check
+    /// `delete`: as a delete needs it. `create@ns:Type`, as an order's create and attach check
     /// it: on a room, may an object of the type be created in it; a type that needs a host
     /// (`@requires`, `@requiresAll`): may it be attached to this object (false if the object
     /// does not meet the requirement or already carries the type); any other type: may an object

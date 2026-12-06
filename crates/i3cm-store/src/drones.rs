@@ -558,6 +558,10 @@ impl Store {
             );
             return self.creates_at(c, ctx, t, &fresh, &at, art_of).await;
         }
+        // derive, history and freeze do not cover reading: an unreadable object gives false
+        if matches!(art, Art::Derive | Art::History | Art::Freeze) && !self.readable_on(c, ctx, id).await? {
+            return Ok(false);
+        }
         // one type asked for: the object must carry it, itself or as the supertype of one of its
         // types (a mail is a document: write@dms:Document asks for its document part, as an
         // update of that part checks it)

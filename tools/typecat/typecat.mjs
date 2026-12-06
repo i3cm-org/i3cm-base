@@ -321,7 +321,9 @@ export function buildCatalog(typesDir, opts = {}) {
               }
               if (has("inheritsRights") && !has("partOf"))
                 throw new CatError("typecat.inherits_without_part", "@inheritsRights needs @partOf: only a part takes the rights of its whole", { type: full, attribute: name });
-              if (has("partOf") && issues) {
+              // a part of any object takes no rights: there is no type of a whole to take them from
+              const anyWhole = classFullName(target.typeName ?? target) === "*";
+              if (has("partOf") && !anyWhole && issues) {
                 if (has("inheritsRights"))
                   issues.push({ severity: "info", source: "typecat", error_id: "inheritsRights.redundant",
                     description: "@inheritsRights is redundant: a part always takes the rights on its whole", params: { type: full, attribute: name }, ...(posOf(m) ?? {}) });
@@ -338,7 +340,7 @@ export function buildCatalog(typesDir, opts = {}) {
                 name: `${full}.${name}`,
                 holder: { type: full, end: name, min: holderMin, max: list ? null : 1 },
                 target: { type: classFullName(target.typeName ?? target), end: literalStrings(end)[0], ...targetCard },
-                partOf: has("partOf"), ...(has("partOf") ? { inheritRights: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
+                partOf: has("partOf"), ...((has("partOf") && !anyWhole) || has("inheritsRights") ? { inheritRights: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
               });
             }
             const vt = valueType(tn, full, name);
@@ -650,6 +652,8 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
       const q = n.includes(":") ? n : null;
       const tt = textTypes.find((x) => declared.includes(x.name) && (x.name === q || x.name.split(":")[1] === n));
       if (!tt) { fail("text.derived_unknown", "@derivedTexts names a text type the class and its supertypes do not declare with @texts", { class: t, text: n }, at(t)); continue; }
+      // whether a text is content is decided by the module that declares it, not by a subtype elsewhere
+      if (moduleOf.get(tt.owner) !== moduleOf.get(t)) { fail("text.derived_unknown", "@derivedTexts names a text type another module declares: only its module decides whether it is derived", { class: t, text: n }, at(t)); continue; }
       tt.derived = true;
     }
   }

@@ -49,7 +49,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/objects/{id}/texts/{tt}", "A text"),
     ("put", "/v1/objects/{id}/texts/{tt}", "Store a text"),
     ("delete", "/v1/objects/{id}/texts/{tt}", "End a text (history kept)"),
-    ("post", "/v1/locks", "Lock objects for a while (write or read), or objects a named filter finds"),
+    ("post", "/v1/locks", "Lock objects for a while (write, read or delete), or objects a named filter finds"),
     ("delete", "/v1/locks/{id}", "Release a lock (or break someone else's with `?break=true`)"),
     ("get", "/v1/locks", "The caller's locks with their objects and expiry"),
     ("post", "/v1/locks/{id}/refresh", "Set a lock to expire ttl seconds from now"),
