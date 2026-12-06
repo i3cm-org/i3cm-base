@@ -22,4 +22,4 @@ Forms, agents and drones edit the same objects in parallel. Long transactions ac
 
 ## Consequences
 
-Without an expected version, the last writer wins, which is an explicit choice. Work across several steps is protected by a lease and undone by a counter-order.
+Without an expected version, the last writer wins, which is an explicit choice. Work across several steps is protected by a lease and undone by a counter-order. Delete locks, a shared kind of lock that lets reading and writing through, came later (see [0017](0017-objects-can-be-protected.md)).

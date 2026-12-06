@@ -41,7 +41,7 @@ instances), development tenants and the studio support, and a self-description f
 |---|---|
 | Everyone | [docs/README.md](docs/README.md): where to start; [docs/architecture.md](docs/architecture.md): how the parts fit together; [docs/decisions/](docs/decisions/README.md): why |
 | Operators | [docs/operator/](docs/operator/README.md): installation, configuration, tenants, installing modules, tokens, backups, FUSE |
-| Tenant administrators | [docs/tenant-admin/](docs/tenant-admin/README.md): activating modules, groups, profiles, rights paths, tokens for agents |
+| Tenant administrators | [docs/tenant-admin/](docs/tenant-admin/README.md): activating modules, groups, profiles, rooms and rights, tokens for agents |
 | Module developers | [docs/developer/types.md](docs/developer/types.md) (type notation and views), [modules.md](docs/developer/modules.md) (module repos, WebAssembly code, packaging, registry), [ui.md](docs/developer/ui.md) (browser UI) |
 | Integrators and agents | [docs/developer/api.md](docs/developer/api.md) (REST API), [tools.md](docs/developer/tools.md) (tools and file system); a running server describes itself at `/`, `/guide/agents` and `/openapi.json` |
 
@@ -50,10 +50,12 @@ instances), development tenants and the studio support, and a self-description f
 An **object** carries several **types** at the same time (for example `Person` and `PersonAccount`); each
 type contributes its own attributes, stored in a table of its own. Types are related by inheritance and by
 **rules** (a type *requires* another, *brings* another along, or *imprints* itself on another). Objects are
-connected by **references** with two named ends and cardinalities; "part of" references make parts follow
-their whole. Every change creates a new version; only the changed type parts are rewritten. Every object
-lives in one **room**; **profiles** (collections of rights with sign `+`, `-` or `block`, optionally tied
-to the data by a rights path) are assigned to groups or accounts and inherited down the room tree.
+connected by **references** with two named ends and cardinalities; each end is either data of its object
+or a lookup, and "part of" references make parts follow their whole. Every change creates a new version;
+only the changed type parts are rewritten. Every object lies in one or more **rooms** (placements);
+**profiles** (collections of rights with sign `+` or `block`, without conditions) are assigned to groups
+or accounts at a room and cover what lies in it and below it. Objects can be protected by delete locks and
+frozen for good.
 **Views** (aspects) arrange objects as trees for the UI, the file system and the tools.
 
 ## Layout
@@ -65,12 +67,14 @@ to the data by a rights path) are assigned to groups or accounts and inherited d
 | `tools/bundle-modules.sh` | Bundles the mandatory modules into `deploy/modules` |
 | `wit/` | WIT world `i3cm:module` for module code |
 | `crates/i3cm-core` | Catalog model, checker, value types, rights, path language, display texts |
-| `crates/i3cm-store` | PostgreSQL storage: schema, orders, versions, reads, views, rights paths |
+| `crates/i3cm-store` | PostgreSQL storage: schema, orders, versions, reads, views, rooms and placements, uploads and blobs |
 | `crates/i3cm-wasm` | Module runtime (wasmtime): operations, hooks, schedules |
 | `crates/i3cm-api` | REST API (axum) and self-description |
 | `crates/i3cm-server` | Server binary: serve, tenants, tokens, catalog check, module installer, operator surface |
 | `crates/i3cm-client` | Rust client (async) |
 | `crates/i3cm-core-client` | Client as drones use it (blocking): uploads with tokens, tickets and resume, idempotency keys, error classes, locks by filter, filter events; a stand-in core for tests (feature `mock`) |
+| `crates/i3cm-text` | Text renditions: Markdown to plain text, HTML to Markdown, and the verdict on a rendition |
+| `crates/i3cm-sdk` | Versioned objects and conflicts as results, for module code (wasm32) and clients |
 | `crates/i3cm-tools` | The Unix tools on the data: parser, engine, output |
 | `crates/i3cm-cli` | The program `i3cm`: FUSE driver, tools by their Unix names, `i3cm-init`, `i3cm studio`, `i3cm scaffold` |
 | `crates/i3cm-loadtest` | Load test with the accounting example |

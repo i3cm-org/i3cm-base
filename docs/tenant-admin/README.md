@@ -21,7 +21,8 @@ they are active in the tenant, and their operations. Activating needs the right 
 root room. It checks that the required modules are active, creates the module's rooms, profiles and
 carriers (agent accounts of the module), applies the module's imprinting rules to existing objects, all
 or nothing, and reports the rights it brings: `red` where they reach the root room or types of other
-modules, `green` otherwise. Activated modules stay active; there is no deactivation. Types and views of
+modules, `green` otherwise. Activated modules stay active; there is no deactivation (**open question:**
+whether there ever will be one is not settled yet). Types and views of
 modules that are not active do not exist for the tenant.
 
 The mandatory modules `tasks` (tasks and deadlines) and `dms` (documents) are active from the start.

@@ -23,4 +23,4 @@ Rights could carry a condition (`when`) or a path from the object to the account
 
 ## Consequences
 
-A right is decided from where an object lies, in one query, the same for lists and single reads. Modules that used conditions model them as rooms and move or place objects in their operations. Placing an object shares it with everyone who holds rights in that room, so `place` is given with care.
+A right is decided from where an object lies, in one query, the same for lists and single reads. Modules that used conditions model them as rooms and move or place objects in their operations. Placing an object shares it with everyone who holds rights in that room, so `place` is given with care. How placements behave in detail is recorded in [0019](0019-placements-are-equal.md); rights of parts in [0018](0018-parts-take-the-rights-of-their-whole.md).

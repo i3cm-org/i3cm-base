@@ -354,6 +354,8 @@ containers of one instance share one data volume.
 Upgrading to 0.12: the first start counts once, per tenant, the contents, office buffers, templates
 and tickets that exist already, so the collector knows what each tenant still uses. Writes to these
 tables wait meanwhile; nothing is to be run by hand. The database must be PostgreSQL 14 or later.
+Content files written before 0.12 stay where they were (the shared `blobs/` of the data directory)
+and are still read from there; the collector and `purge-object` do not remove them yet.
 
 ## Removing data for good
 

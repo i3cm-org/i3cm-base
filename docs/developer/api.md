@@ -27,7 +27,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | part of an upload session, and a file sent in one request with `?single=1` (`MAX_UPLOAD_PART`) | 64 MiB; any size below, recommended 8 MiB for parts; a larger file goes through a session | fits under usual proxy limits | `upload.part_too_large` |
 | file (`MAX_UPLOAD_SIZE`) | 16 GiB | protects the storage from accidents | `upload.too_large` |
 | parts of one session (`MAX_SESSION_PARTS`) | 100 000 | | `upload.bad_part` |
-| age of an upload token (operator: `I3CM_UPLOAD_TOKEN_MAX_AGE`) | 1 hour; a token is checked by its signature only, without the database | a leaked token is useless soon | `upload.token_expired` |
+| age of an upload token (operator: `I3CM_UPLOAD_TOKEN_MAX_AGE`) | 1 hour; a token's signature is checked first, then the database is asked whether tenant and account are still active | a leaked token is useless soon | `upload.token_expired` |
 | uploads in flight per token (operator: `I3CM_UPLOADS_PER_TOKEN`) | 8: running requests (single files, parts, `complete`) plus, for a single file and for opening a session, the token's open sessions | one token cannot fill the server | 409 `upload.too_many` |
 | ticket not yet attached (operator: `I3CM_TICKET_TTL`) | expires after 24 hours; an open session as well | interrupted transfers can be resumed within a day | 409 `ticket.invalid`, 404 `upload.session_not_found` |
 | bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; open sessions count | protects the storage | 409 `upload.staging_full` |
@@ -437,7 +437,7 @@ curl -X PUT  -H "Authorization: Upload $UT" --data-binary @part1 $URL/sessions/<
 curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optional>"}' $URL/sessions/<id>/complete
 ```
 
-* The token is checked by its signature alone, before the database is asked: one of another tenant
+* The token's signature is checked first, before the database is asked: one of another tenant
   is `upload.wrong_tenant`, a forged or broken one `upload.bad_token`, a too old one
   `upload.token_expired` (all 401). The token is a bearer credential for uploads only; it reads
   nothing and attaches nothing.
@@ -462,8 +462,8 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   without `parts` the highest part received counts as the last one, so a missing last part is not
   noticed and a shorter file gets a ticket. A part received above `parts` is put in as well. Other bytes under a part number
   already sent are `upload.part_conflict`. `GET $URL/sessions/<id>` lists the parts received, so an
-  interrupted transfer resumes with the missing ones. Sessions belong to the account that opened
-  them (`upload.session_not_found` otherwise).
+  interrupted transfer resumes with the missing ones. Sessions belong to the tenant they were opened in
+  (`upload.session_not_found` in another one).
 * The limit of uploads per token counts running requests. A single file and opening a session
   also count the token's open sessions: a token with 8 open sessions gets 409 `upload.too_many`
   for both, but still sends parts and completes. `complete` takes one slot while it puts the parts
@@ -515,7 +515,7 @@ fresh key with every order.
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
 | `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are) |
-| `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename` |
+| `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
 | `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket` | uploads and tickets (see [Uploads](#uploads)) |
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
@@ -857,7 +857,8 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
 
 A text type is content unless its type declares it derived (`@derivedTexts`, `"derived": true` per
 text type in `GET /v1/catalog`). A derived text (a rendering, OCR) is written with the art
-`derive`, also on a frozen object; on an object that is not frozen, `write` suffices as well.
+`derive`, also on a frozen object; on an object that is not frozen, `write` suffices as well
+(**open question:** whether `derive` will be required there too is not settled yet).
 `derive` allows nothing else, not even reading: without read the object does not exist for the
 caller (`object.not_found`). Each change of a derived text is a version with its account, as any
 text. Read at an earlier version (`?at=`), an object lists its derived texts as they are now.

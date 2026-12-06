@@ -92,15 +92,19 @@ headers); that needs a right on mails.
 - **Parts take the rights of their whole.** Whoever may `read`, `write`, `delete`, `freeze`,
   `derive` or `history` a whole may do so with its parts (`@partOf`), over up to four levels of
   parts, without a right on the parts' types. A block on a part's type still stops it. `create`,
-  `place`, `remove` and `grant` do not pass to parts. This holds for every part reference, also
-  where a module did not declare `@inheritsRights` before.
+  `place`, `remove` and `grant` do not pass to parts. This holds for every part reference to a whole
+  of a named type (not for a whole of any type, `*`), also
+  where a module did not declare `@inheritsRights` before. **Open question:** whether `delete` and
+  `freeze` should pass to parts as well is not settled yet; this is how the 0.12 branch behaves.
 - Deleting an object needs `delete` on `*` or on each type the object carries (implied types go
   with the types that imply them).
 
 ## Rooms and the people who move them
 
 Writing data never grants rights: setting a reference (making someone a team leader, assigning a
-task) needs only write on one object and read on the other. Rooms are the exception, since a right
+task) needs `write` on each object whose end is data and `read` on each object whose end is a lookup
+(both ends are data for mutual and part references); an object created in the same order counts as writable, and
+your own account and groups need no `read`. Rooms are the exception, since a right
 at a room covers what lies below it.
 
 - Moving a room under another parent needs `remove` on rooms (`base:Room`) in the old parent and

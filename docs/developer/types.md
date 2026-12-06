@@ -94,7 +94,8 @@ export const profiles: ProfileDef[] = [
 ];
 ```
 
-`sign`: `+` or `block`. `art`: read, write (includes read), create, place, remove, delete, grant.
+`sign`: `+` or `block`. `art`: read, write (includes read), create, place, remove, delete, grant,
+freeze, derive, history (see [profiles and rights](../tenant-admin/profiles-and-rights.md)).
 `types`: type names or `*`. `room`: `root` or a room of the module. `includes` lists profiles that
 a profile contains. A right acts at its room and on everything that lies below it. Rights carry no
 conditions: a right with `when` or with the sign `-` refuses the module at load
@@ -109,8 +110,8 @@ appears under each of them, and group counts are occurrences. An aspect has an e
 and per type the attributes, sub nodes (direct or in folders), files, tabs and functions. Paths
 are FHIRPath expressions (strict standard; profile "views": `where`, `ofType`, `first`, `last`,
 `count`, `exists`, `empty`, `not`, `toString`, `substring`, `upper`, `lower`). Names starting with
-`_` are reserved: `_content`, `_texts` (with one entry per text type), `_id`, `_room` (the first room the object
-lies in),
+`_` are reserved: `_content`, `_texts` (with one entry per text type), `_id`, `_room` (a room the object
+lies in; with several placements, the first one),
 `_createdBy`, `_createdAt`, `_changedBy`, `_changedAt` (last change of any readable part),
 `_version` (the version to send back as `expectVersions`, e.g. as a column of a tab). The
 order of keys is the display order, also between the `subNodes` and `files` blocks.

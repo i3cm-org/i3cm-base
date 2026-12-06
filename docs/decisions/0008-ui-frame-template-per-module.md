@@ -22,4 +22,4 @@ Every module needs views; shared parts must not drift apart, and some modules ne
 
 ## Consequences
 
-The frame stays small and common components move into the kernel by pull request. A content security policy restricts scripts to the frame's origin.
+The frame stays small and common components move into the kernel by pull request. A content security policy restricts scripts to the frame's origin. Stored content is served so that it never runs as a page of that origin (see [0020](0020-stored-content-is-never-run-as-a-page.md)).

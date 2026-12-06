@@ -14,10 +14,11 @@ for 90 days lapses (`auth.unused_token`); expired and revoked tokens answer `aut
 ## Backups
 
 Objects, versions and texts live in the database; binary contents live in the file store of the data
-directory (`I3CM_DATA_DIR`, files named by their SHA-256; older contents can still be in the database
+directory (`I3CM_DATA_DIR`, files per tenant, named by SHA-256 and size; older contents can still be in the database
 table `blob` until `i3cm-server migrate-blobs` has moved them). A complete backup of the instance is a
-consistent `pg_dump` of the database, a copy of the data directory's `blobs/` (taken after the dump:
-files are only ever added, so a later copy contains every file the dump refers to) and a copy of the
+consistent `pg_dump` of the database, a copy of the data directory's content files (one directory per
+tenant, plus the shared `blobs/` files written before 0.12; taken right after the dump, with the collector `gc-blobs` not running in between: it removes
+only files no row names, so a copy taken then contains every file the dump refers to) and a copy of the
 modules directory (installed packages and their sources). The staging area (`staging/`, `tmp/`) holds
 unfinished upload sessions and need not be saved; tickets not yet attached may point to blobs a
 later collector run removes after a restore, so clients upload again. Restore the modules directory and `blobs/` first, then the

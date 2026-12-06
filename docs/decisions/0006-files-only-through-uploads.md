@@ -1,6 +1,6 @@
 # 0006 — Files travel only through upload ids
 
-- Status: accepted
+- Status: superseded by [0016](0016-contents-are-blobs-per-tenant.md)
 - Date: 2026-11-28
 
 ## Context

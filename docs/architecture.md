@@ -22,13 +22,15 @@ flowchart TB
     Mand["Mandatory: tasks, dms"]
     Opt["Optional: mail, studio, …"]
   end
-  DB[("PostgreSQL<br/>object core, one table per type,<br/>references, versions, blobs")]
+  DB[("PostgreSQL<br/>object core, placements, one table per type,<br/>references, versions")]
+  Files[("Data directory<br/>contents by hash, per tenant")]
   UI --> API
   Agent --> API
   CLI --> API
   Studio --> API
   API --> Core
   Core --> DB
+  Core --> Files
   API --> Wasm
   Sched --> Wasm
   Wasm -->|connection| Core
@@ -77,7 +79,17 @@ PostgreSQL holds an object core table (id, tenant, versions, deletion), the plac
 (its rooms) and one table per type with
 only that type's own attributes; an object carrying several types has a row in each. References live in
 relation tables, searchable in both directions. Every change writes a new version of the changed parts
-only. Binary contents are stored once by hash; texts are indexed with trigrams for `grep`.
+only. Binary contents live in the data directory, stored once per tenant by SHA-256 and size; texts are
+indexed with trigrams for `grep`.
+
+## References and protection
+
+Each end of a reference is either data of its object or a lookup on the other side. Linking needs
+`write` where the end is data and `read` where it is a lookup; a link grants no rights
+([0015](decisions/0015-references-are-directed.md)). Objects can be protected: a delete lock keeps an
+object from being deleted while others use it, and freezing makes an object final. A frozen object
+takes its data ends and parts with it; derived texts (renderings, OCR) may still follow
+([0017](decisions/0017-objects-can-be-protected.md)).
 
 ## Module runtime
 
