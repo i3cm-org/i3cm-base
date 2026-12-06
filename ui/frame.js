@@ -203,8 +203,9 @@ function resetSession() {
   token = null; store("token");
   // nothing of the previous session stays: catalog, module code state, templates, load errors
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
-  // the list of pages with its ETag: a person signing in after another never reuses it
-  pageList.reset();
+  // the list of pages with its ETag: a person signing in after another never reuses it; what still
+  // waits for an answer of this session (opening a page, a re-check, a refresh) stops there
+  pageList.reset(); sessionSeq++; openSeq++; moduleLoads.clear();
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
   current = null; $("#new").hidden = true; workButtons = []; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#page").replaceChildren(); $("#self-pages").replaceChildren(); pages = []; shownKey = null; closeMenu(); hidePage();
@@ -228,7 +229,7 @@ document.addEventListener("click", (e) => { for (const m of MENUS.map($)) if (!m
 /** Close the menus of the header (each a <details>). */
 function closeMenu() { for (const m of MENUS.map($)) m.open = false; }
 // Light/Dark is an entry of the person menu
-$("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); closeMenu(); });
+$("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); closeMenu(); $("#user").focus(); });
 
 // ---- tree --------------------------------------------------------------------------------
 /** Entry data of every tree item, so a click or a link can find it again. */
@@ -356,7 +357,7 @@ $("#tree").addEventListener("change", (ev) => {
   const item = ev.target.closest?.("fluent-tree-item");
   if (!item?.selected) return;
   const i = info.get(item);
-  if (i?.page) return openPage(i.page, { push: true });
+  if (i?.page) return openPageSafe(i.page, { push: true });
   if (!i || i.more || !i.entry) return;
   select(i.aspect, i.entry, i.parentName);
 });
@@ -531,8 +532,13 @@ function applyModules(mods) {
   moduleVersions = new Map(mods.map((m) => [m.name, m.version ?? null]));
   moduleTexts.clear();
 }
-async function loadModule(ns) {
-  if (loadedModules.has(ns)) return;
+/** The load of every module begun in this session: a second call waits for the first. */
+const moduleLoads = new Map();
+function loadModule(ns) {
+  if (!moduleLoads.has(ns)) moduleLoads.set(ns, loadModuleNow(ns));
+  return moduleLoads.get(ns);
+}
+async function loadModuleNow(ns) {
   loadedModules.add(ns);
   try {
     if (noTemplate.has(ns)) throw null;
@@ -664,35 +670,46 @@ const loadPageModules = () => Promise.all([...new Set(pages.filter((p) => !p.fra
  * menus anew; 401 ends the session; any other failure keeps the list and says so in the error bar
  * (the next trigger asks again). A trigger while a re-check runs joins it.
  */
-async function recheckPages() {
+async function recheckPages({ after = false } = {}) {
+  const session = sessionSeq;
+  const gone = () => session !== sessionSeq || $("#app").hidden;
   let r;
-  try { r = await pageList.check(); }
+  try { r = await pageList.check({ after }); }
   catch (e) {
+    if (gone()) return false;
     if (e?.status === 401) { resetSession(); return false; }
     barMessage("pages", `${T("The list of pages could not be checked:")} ${describeFailure(e, T)}`);
     return false;
   }
+  if (r.discarded || gone()) return false;
   barMessage("pages", null);
-  if (r.discarded || !r.changed) return !r.discarded;
+  if (!r.changed) return true;
   warnDropped(r.pages);
+  // a 200 with the same list (another ETag) renders nothing anew
+  if (JSON.stringify(r.pages) === JSON.stringify(pages)) return true;
   pages = r.pages;
   await loadPageModules();
+  if (gone()) return false;
   renderPages();
   markShownPage();
   return true;
 }
+/** Counts sessions: an answer that arrives after sign-out (or another sign-in) is dropped. */
+let sessionSeq = 0;
+/** Open a page; a failure is shown in the error bar, never lost. */
+function openPageSafe(key, opts) { return openPage(key, opts).catch((e) => { if (e?.status !== 401) barMessage("open", describeFailure(e, T)); }); }
 /** The title of a page as the server resolved it (with the module's title where two in one place are equal). */
 function pageTitle(p) { return p.label ?? p.title; }
 /** A link to a page; a link to the page already in the address opens it again (no hashchange then). */
 function pageLink(p, attrs = {}) {
   const href = `#${q({ p: p.key })}`;
-  return el("a", { href, ...attrs, onclick: (e) => { closeMenu(); if (location.hash === href) { e.preventDefault(); openPage(p.key); } } }, pageTitle(p));
+  return el("a", { href, ...attrs, onclick: (e) => { closeMenu(); if (location.hash === href) { e.preventDefault(); openPageSafe(p.key); } } }, pageTitle(p));
 }
 /** The buttons of the `work` pages in the answer's order; those that do not fit go into "More". */
 let workButtons = [];
 function renderPages() {
   const { work, self, admin } = placePages(pages, uiLang);
-  workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", onclick: () => openPage(p.key, { push: true }) }, pageTitle(p)) }));
+  workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", onclick: () => openPageSafe(p.key, { push: true }) }, pageTitle(p)) }));
   fitHeader();
   $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { class: "menu-item" })));
   // the administration levels: a node "Administration" at the end of the tree, one child per group
@@ -766,38 +783,62 @@ let openSeq = 0;
  */
 async function openPage(key, { push = false, a = null, n = null } = {}) {
   const seq = ++openSeq;
-  current = null; shownKey = null;
+  // superseded by a newer open, a node shown, or the end of the session
+  const gone = () => seq !== openSeq || $("#app").hidden;
+  current = null; shownKey = null; pageBar = null;
+  barMessage("open", null);
   const k = parsePageKey(key);
   if (!k) return notAvailable();
   let listed = listedPage(k);
   if (!listed && !pageList.fresh()) {
     await recheckPages();
-    if (seq !== openSeq || $("#app").hidden) return;
+    if (gone()) return;
     listed = listedPage(k);
   }
   if (!listed) return notAvailable();
   const withNode = !listed.frame && a && n;
   const h = `#${q({ p: listed.key, ...(withNode ? { a, n } : {}) })}`;
   if (location.hash !== h) history[push ? "pushState" : "replaceState"](null, "", h);
-  // a page of the administration has its way back
-  if (ADMIN_LEVELS.includes(listed.level))
-    pageBar = el("nav", { class: "page-bar", "aria-label": T("Administration") }, el("a", { href: `#${q({ p: "_/admin" })}` }, T("Administration")), " › ", pageTitle(listed));
-  shownKey = listed.key;
   if (listed.frame) {
+    shownKey = listed.key;
+    pageBar = adminBar(listed);
     // the frame's pages for the whole tenant; pages about one module (`_/<name>/<module>`) are not built yet
     if (!listed.module && Object.hasOwn(FRAME_PAGES, listed.name)) return FRAME_PAGES[listed.name]();
     pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available in this version of the frame.")));
     return;
   }
   const t = templateOf(pageTemplates(), listed.module, listed.name)?.el;
-  if (!t) { pageArea(listed.module).replaceChildren(el("p", { class: "empty" }, `${T("This page of the module is missing:")} ${listed.module}/${listed.name}`)); return; }
-  // the node of the address: read first; one the caller cannot read gives no context and a notice
-  let context = null;
-  if (withNode) {
-    try { context = nodeContext(a, await nodeDetail(a, n)); } catch { context = null; }
-    if (seq !== openSeq) return;
+  // the node of the address: read first, and only for an aspect of the page's module (or one of no module);
+  // a node the caller cannot read (403, 404) gives no context and a notice; another failure goes to
+  // the error bar; the page is shown in every case
+  let context = null, unreadable = false;
+  if (t && withNode) {
+    const ns = aspectModule(a);
+    if (ns && ns !== listed.module) unreadable = true;
+    else {
+      let failed = false;
+      try { context = nodeContext(a, await nodeDetail(a, n)); }
+      catch (e) {
+        if (e?.status === 401) throw e;
+        if (gone()) return;
+        if (e?.status === 403 || e?.status === 404) unreadable = true;
+        else { barMessage("open", describeFailure(e, T)); failed = true; }
+      }
+      if (gone()) return;
+      // an answer without a node is a node the caller cannot read
+      if (!context && !failed) unreadable = true;
+    }
   }
-  showPage(listed.module, t, context, withNode && !context);
+  shownKey = listed.key;
+  pageBar = adminBar(listed);
+  if (!t) { pageArea(listed.module).replaceChildren(el("p", { class: "empty" }, `${T("This page of the module is missing:")} ${listed.module}/${listed.name}`)); return; }
+  showPage(listed.module, t, context, unreadable);
+}
+/** The line back to Administration above a page of an administration level (null for others). */
+function adminBar(p) {
+  return ADMIN_LEVELS.includes(p.level)
+    ? el("nav", { class: "page-bar", "aria-label": T("Administration") }, el("a", { href: `#${q({ p: "_/admin" })}` }, T("Administration")), " › ", pageTitle(p))
+    : null;
 }
 /** Show the template of a module page; every element of it with an `api` property gets the authenticated fetch. */
 function showPage(ns, t, context = null, unreadable = false) {
@@ -820,7 +861,7 @@ function showAdmin() {
       el("h3", {}, g.title ?? T("This tenant")),
       el("ul", {}, g.pages.map((p) => el("li", {}, pageLink(p), el("span", { class: "count" }, levelName[p.level])))))));
 }
-function hidePage() { $("#page").hidden = true; $("#page").replaceChildren(); pageBar = null; shownKey = null; document.querySelector("main").hidden = false; }
+function hidePage() { openSeq++; $("#page").hidden = true; $("#page").replaceChildren(); pageBar = null; shownKey = null; document.querySelector("main").hidden = false; }
 
 // ---- detail pane with tabs -----------------------------------------------------------------
 let tabSeq = 0;
@@ -860,6 +901,8 @@ let current = null;
 /** The answer of the last operation run from a node's template: { key: node|op|params, answer }. */
 let lastAction = null;
 async function select(aspect, entry, parentName) {
+  // a page still opening gives way to the node
+  openSeq++;
   if (!$("#page").hidden) hidePage();
   current = { aspect, entry, parentName };
   // the detail pane of a module's aspect carries the module (hook for its colours)
@@ -1151,7 +1194,7 @@ async function start() {
   show("#app");
   fitHeader();
   const h = new URLSearchParams(location.hash.slice(1));
-  if (h.get("p")) openPage(h.get("p"), { a: h.get("a"), n: h.get("n") });
+  if (h.get("p")) openPageSafe(h.get("p"), { a: h.get("a"), n: h.get("n") });
   else if (h.get("a")) select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 }
 window.addEventListener("hashchange", () => {
@@ -1159,7 +1202,7 @@ window.addEventListener("hashchange", () => {
   const inv = inviteFromHash(location.hash);
   if (inv) return redeemInvite(inv).catch(() => show("#login"));
   const h = new URLSearchParams(location.hash.slice(1));
-  if (h.get("p")) return openPage(h.get("p"), { a: h.get("a"), n: h.get("n") });
+  if (h.get("p")) return openPageSafe(h.get("p"), { a: h.get("a"), n: h.get("n") });
   if (h.get("a") && (h.get("a") !== current?.aspect || h.get("n") !== current?.entry.node))
     select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
   else if (!h.get("a") && !$("#page").hidden) hidePage();
@@ -1181,28 +1224,33 @@ document.addEventListener("visibilitychange", () => {
  */
 async function refreshModules() {
   if ($("#app").hidden) return;
+  const session = sessionSeq;
+  const gone = () => session !== sessionSeq || $("#app").hidden;
   try {
     const mods = await (await api("/v1/modules")).json();
+    if (gone()) return;
     for (const ns of updatedModules(moduleVersions, mods, loadedModules)) barMessage(`updated:${ns}`, T("{module} was updated. Reload the page to use the new version.").replace("{module}", ns));
     applyModules(mods);
     const aspects = await (await api("/v1/aspects")).json();
+    if (gone()) return;
     const tree = $("#tree"), admin = tree.querySelector(":scope > .admin-node");
     const shown = new Set([...tree.children].map((c) => info.get(c)).filter((i) => i && !i.page && i.entry?.node === "").map((i) => i.aspect));
     for (const a of aspects) if (!shown.has(a.name)) tree.insertBefore(aspectItem(a), admin);
-    await Promise.all([...moduleNames(aspects)].filter((n) => !loadedModules.has(n)).map(loadModule));
+    await Promise.all([...moduleNames(aspects)].map(loadModule));
+    if (gone()) return;
     barMessage("refresh", null);
   } catch (e) {
-    if (e?.status === 401) return;
+    if (e?.status === 401 || gone()) return;
     barMessage("refresh", `${T("The new modules could not be loaded:")} ${describeFailure(e, T)}`);
   }
-  await recheckPages();
+  // after a change: a re-check that was already running may predate it, so one more follows
+  await recheckPages({ after: true });
 }
 /** One refresh after another: a trigger while one runs is done after it. */
 let refreshing = Promise.resolve();
 const refreshAfterChange = () => (refreshing = refreshing.then(refreshModules, refreshModules));
-// the module console reports an activation; a polled installation reaching `active` is reported as `install-active`
+// the module console reports an activation
 document.addEventListener("activated", (ev) => { if (ev.target?.localName === "base-module-console") refreshAfterChange(); });
-document.addEventListener("install-active", () => refreshAfterChange());
 
 // ---- invitation and devices --------------------------------------------------------------
 /** Redeem `#invite=<secret>`: the fragment goes at once; a signed-in browser asks first. */

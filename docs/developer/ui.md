@@ -894,12 +894,13 @@ table above); within a level the frame's own pages come first, then the modules'
 The frame reads the list with a loader of its own (`ui/lib/pagelist.js`), not with `api()`: `fetch`
 with `cache: "no-store"` and the `If-None-Match` of the last 200, kept in memory for the session
 and forgotten on sign-out. A 304 changes nothing; a 200 renders navigation and menus anew. The
-list is re-checked (one request at a time; a trigger while one runs joins it):
+list is re-checked one request at a time: a trigger while one runs joins it, except a trigger
+after a change (an activation), which is followed by one more request:
 
 * before the frame says "This page is not available.", unless the list was loaded or confirmed
   less than 10 seconds ago (so the start makes one request, also for an unlisted address);
 * when the tab becomes visible after more than 60 seconds hidden;
-* after the module console reports `activated`, or the event `install-active` arrives: then the
+* after the module console reports `activated`: then the
   frame first reads `GET /v1/modules` and `GET /v1/aspects` again, adds new aspects to the tree and
   loads templates, code and texts of modules not loaded yet. Code once loaded is not loaded again:
   a module whose version changed says "<module> was updated. Reload the page to use the new
@@ -988,8 +989,10 @@ form in the address bar, so `#p=studio` becomes `#p=studio/main`.
   apart, as the server does not.
 * **Node context:** with `&a=<aspect>&n=<node>` the frame reads the node
   (`GET /v1/aspects/{aspect}/node?node=`) and gives the page's components the `context`
-  `{id, aspect, type, node, attrs}`. A node the caller cannot read gives `context` null and the
-  notice "This object is not available to you." above the page, which is still shown.
+  `{id, aspect, type, node, attrs}`, only for an aspect of the page's module or of no module. A
+  node the caller cannot read (403, 404), or an aspect of another module, gives `context` null and
+  the notice "This object is not available to you." above the page; another failure is named in
+  the error bar. The page is shown in every case.
 * **Listed, but no template:** a page the server lists whose template the frame did not find shows
   "This page of the module is missing: `<module>/<name>`" instead of a blank page.
 * **Listed frame page the frame does not have:** "This page is not available in this version of the

@@ -109,3 +109,55 @@ test("a changed version of a loaded module asks for a reload", () => {
   assert.deepEqual(updatedModules(before, mods, new Set(["a", "b", "c"])), ["a"]);
   assert.deepEqual(updatedModules(before, mods, new Set()), [], "a module not loaded yet is simply loaded");
 });
+
+test("a check after a change while one runs is followed by one more request; plain checks still join", async () => {
+  let release;
+  const fetch = fakeFetch([{ body: LIST, etag: "e1", wait: new Promise((r) => (release = r)) }, { body: [...LIST, { module: "m", name: "new", level: "work" }], etag: "e2" }, { status: 304 }]);
+  const l = pageListLoader({ fetch, url: "u" });
+  const first = l.check();
+  assert.equal(l.check(), first, "a plain check joins the running one");
+  const after = l.check({ after: true });
+  assert.equal(l.check({ after: true }), after, "a second check after a change joins the queued one");
+  assert.equal(fetch.calls.length, 1, "still one request at a time");
+  release();
+  await first;
+  const r = await after;
+  assert.equal(fetch.calls.length, 2);
+  assert.equal(fetch.calls[1].init.headers["If-None-Match"], "e1");
+  assert.deepEqual(r.pages.map((p) => p.key), ["m/main", "m/new"]);
+  await l.check({ after: true });
+  assert.equal(fetch.calls.length, 3, "without a running request a check after a change simply asks");
+});
+
+test("a check after a change survives a failed running request; a reset drops the queued one", async () => {
+  let release;
+  const fetch = fakeFetch([{ status: 500, body: {}, wait: new Promise((r) => (release = r)) }, { body: LIST }]);
+  const l = pageListLoader({ fetch, url: "u" });
+  const first = l.check().catch((e) => e);
+  const after = l.check({ after: true });
+  release();
+  assert.equal((await first).status, 500);
+  assert.equal((await after).changed, true);
+  let release2;
+  const fetch2 = fakeFetch([{ body: LIST, wait: new Promise((r) => (release2 = r)) }, { body: LIST }]);
+  const l2 = pageListLoader({ fetch: fetch2, url: "u" });
+  const run = l2.check(), queued = l2.check({ after: true });
+  l2.reset();
+  release2();
+  assert.deepEqual(await run, { discarded: true });
+  assert.deepEqual(await queued, { discarded: true });
+  assert.equal(fetch2.calls.length, 1, "nothing is asked for the old session");
+});
+
+test("a failure that arrives after a reset is discarded, not thrown", async () => {
+  for (const answer of ["network", { status: 503, body: { error_id: "tenant.syncing" } }, { status: 401 }, { body: "{" }]) {
+    let release;
+    const gate = new Promise((r) => (release = r));
+    const fetch = async () => { await gate; if (answer === "network") throw new TypeError("x"); return { status: answer.status ?? 200, ok: (answer.status ?? 200) < 300, headers: new Map(), json: async () => JSON.parse(typeof answer.body === "string" ? answer.body : JSON.stringify(answer.body ?? {})) }; };
+    const l = pageListLoader({ fetch, url: "u" });
+    const p = l.check();
+    l.reset();
+    release();
+    assert.deepEqual(await p, { discarded: true }, JSON.stringify(answer));
+  }
+});
