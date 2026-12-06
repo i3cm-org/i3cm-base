@@ -40,15 +40,16 @@ flowchart TB
 
 ## Search (planned for 0.12)
 
-A main goal of 0.12 is fast search over a wiki of Markdown files. Each page is an object with its text
-and the attributes from its frontmatter. A full-text index (by default one configuration for exact words
-and one for the tenant's language) covers texts and attributes marked as searchable, is updated in the
-same transaction as each change, and is queried through one endpoint across all objects: words, phrases
-and filters on a type's attributes combined, ordered by relevance, with rights checked for every hit in
-the database. `grep` is planned to use the index only for single whole words (`grep -w`) and to keep its
-trigram prefilter for everything else, so its results stay exact. Today (0.11) there is only that
-prefilter, and no search across all objects. Whether arbitrary frontmatter keys can be filtered, or only
-declared attributes, is still open.
+A main goal of 0.12 is fast search over the object model, which people and agents may see as a wiki: the
+file system and the viewer show objects as Markdown pages, with attributes as frontmatter, but the index
+and the search work on the objects themselves (types, attributes, texts, rooms), not on generated files.
+A full-text index (by default one configuration for exact words and one for the tenant's language)
+covers texts and attributes marked as searchable, is updated in the same transaction as each change, and
+is queried through one endpoint across all objects: words, phrases and filters on a type's attributes
+combined, ordered by relevance, with rights checked for every hit in the database. `grep` is planned to
+use the index only for single whole words (`grep -w`) and to keep its trigram prefilter for everything
+else, so its results stay exact. Today (0.11) there is only that prefilter, and no search across all
+objects. Whether attributes a type does not declare can be filtered is still open.
 
 ## Kernel, mandatory modules, modules
 

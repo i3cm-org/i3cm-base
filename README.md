@@ -2,11 +2,12 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-**Fast search over a wiki of Markdown files (planned for 0.12).** A wiki of plain Markdown pages, with
-attributes in their frontmatter, is to become searchable: words in the text and values from the
-frontmatter attributes, combined, with a target of hits within tens of milliseconds across tens of
-thousands of pages, and only what the reader may see. Every page stays a versioned object with a history and
-rights, and agents keep working on it with `grep`, editors and the file system.
+**Fast search over objects that look like a wiki (planned for 0.12).** Inside, i3cm keeps an object
+model: types, attributes, texts and rooms. Outside, people and agents can see and edit it like a wiki of
+Markdown pages, through the file system or the viewer. Search works on the objects themselves: words in
+texts and attribute values, combined, with a target of hits within tens of milliseconds across tens of
+thousands of objects, and only what the reader may see. Every page stays a versioned object with a
+history and rights, and agents keep working on it with `grep`, editors and the file system.
 
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
 
