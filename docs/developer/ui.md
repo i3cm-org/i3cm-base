@@ -26,7 +26,8 @@ is no build step and no server-side rendering. Deploying is copying the director
   without a new history entry; links, "Open" and `open(id)` set the address and so add one, and
   Back returns to the node before. The frame's own pages (New…, Modules, Drones, Devices) have
   no address.
-* **Components:** Fluent 2 Web Components (`@fluentui/web-components`), themed with
+* **Components:** the frame currently uses Fluent 2 Web Components (`@fluentui/web-components`;
+  the choice of the library is not final), themed with
   `@fluentui/tokens`. `config.json` sets `apiBase` (empty: same origin), `appName` and
   `brandColor`; the brand ramp of the theme is derived from that colour. Light and dark follow
   the system at first; the switch in the header ("Dark"/"Light") is kept in `sessionStorage` of
@@ -917,8 +918,8 @@ part is being built against a model of the server's answer, and the kernel part 
 0.12. Until then the frame works as described above. The reasons are recorded in
 [decision 0014](../decisions/0014-pages-by-level.md). Details that are still open are marked so.
 
-**Levels.** A module brings several pages, each for one level, and each with the profile or right
-it needs to be seen. Levels other than `work` are optional; a level is a place and an audience,
+**Levels.** A module brings several pages, each for one level. Levels other than `work` are
+optional; a level is a place and an audience,
 not a right: the server still checks every order.
 
 | Level | Key | For whom | Place in the frame |
@@ -930,10 +931,16 @@ not a right: the server still checks every order.
 | Tenant administration | `tenantadmin` | tenant administrators | **Administration** in the tree, under the module |
 | Operation | `operator` | the operator of the instance | the operator page only, never the tenant frame |
 
+Operator pages of modules are declared and listed on the operator page; whether and how their
+content is shown there is not decided yet.
+
 * **Declaration:** a module lists its pages in `module.ts` beside `profiles` and `operations`
   (name, level, title key, optional order, optional `requires` with profiles, a right, or
   tenant administrators only); the body of a page stays a `<template data-page="<ns>"
-  data-name="<name>">` in the module's template file. The single tool page of today becomes the
+  data-name="<name>">` in the module's template file. A page may name the profile or right it
+  needs; without one, every caller who sees the module sees the page. A profile counts at any
+  room here: this is visibility, not a right, and a narrower condition needs a right with a
+  room. The single tool page of today becomes the
   page `main` at the level `work`; a module that declares nothing keeps working unchanged.
 * **The server decides, the frame places:** the server answers a list of the pages the caller may
   see (a new route `/ui/pages` below `/v1`, read with GET), with titles in the caller's language.
@@ -971,12 +978,11 @@ not a right: the server still checks every order.
   installed modules with activation (as today, the only place of activation), the installations
   of the tenant as objects with their state and next step (requested, fetching, waiting for a
   restart, syncing, active, failed), and the catalog of what the operator offers, also as
-  objects, with "Install…". The console's link to the operator page goes; the operator page
-  keeps installing with the operator secret until the operator's side is decided.
-* **Invite an agent:** a `self` page for persons with the right to invite agents: the person's
-  agents and invitations with "Extend" and "Revoke", and a dialog that issues an invitation with
-  the person's own rights or read only, valid for minutes, and shows the finished prompt with the
-  invitation once. Specified, not built: it waits for the kernel part.
+  objects; "Install…" is offered once it is decided who may install (see below). The link to
+  the operator page stays until the installation path is settled.
+* **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
+  rights or read only, and shows the finished prompt with the invitation once. Specified, not
+  built: it waits for the kernel part. Where the prompt text comes from is open.
 * **Not decided yet:** the place of own settings and of "Invite an agent" is to be confirmed; the
   answer formats of the user administration, the installations and the catalog are assumptions
   until the kernel fixes them; the operator page's session and pages wait for the kernel.
@@ -984,7 +990,9 @@ not a right: the server still checks every order.
   that do not fit; the triggers that check the list of pages again; the components
   `<base-settings-form>` and `<base-config-form>`, and whether a one-line module template is
   enough for a settings or configuration page; the read-only page "<module> in this tenant";
-  tenant administrators installing from the Modules page.
+  tenant administrators installing from the Modules page; for "Invite an agent", the validity
+  period of an invitation, a list of the person's agents and invitations with "Extend" and
+  "Revoke", and a page around the dialog.
 
 ## Running it
 

@@ -20,22 +20,26 @@ Administration spread over header buttons does not scale with the number of modu
 1. A module brings several pages. Each page belongs to one of six **levels**: work, own
    settings, user administration, module administration, tenant administration and operation.
    Pages beyond the work level are optional.
-2. A level is a place and an audience, not a right. Each page names the profile or right it
-   needs to be seen; what a page may do is still checked by the server for every order.
+2. A level is a place and an audience, not a right. A page may name the profile or right it
+   needs to be seen; without one, every caller who sees the module sees the page. A profile
+   counts at any room here: this is visibility, not a right, and a narrower condition needs a
+   right with a room. What a page may do is still checked by the server for every order.
 3. The server lists only the pages a caller may see, with their titles in the caller's language.
    The frame places what is listed and decides nothing about visibility; a page the caller may
    not see is simply absent.
 4. The frame places pages by level: work pages in the header, own settings in the person menu,
    and the three administration levels in a node **Administration** of the navigation tree,
-   grouped by module. The place of own settings in the person menu is still to be confirmed.
-   Operation pages never reach the tenant frame; they belong to the
-   operator page.
+   grouped by module. Operation pages never reach the tenant frame: operator pages of modules
+   are declared and listed on the operator page; showing their content there is not decided
+   yet.
 5. The frame's own pages are listed by the same rule. For every active module the frame is
    planned to bring generic pages for user administration and tenant administration, so a module
    does not have to build them; the user administration page waits for the kernel.
 6. Module pages are declared in the module's TypeScript sources and their bodies stay templates
    in the module's one template file. The existing single tool page becomes the work page `main`,
    so modules written before keep working without change.
+
+Open: the place of own settings in the person menu is still to be confirmed.
 
 ## Alternatives considered
 
@@ -57,7 +61,7 @@ Administration spread over header buttons does not scale with the number of modu
   ([0011](0011-no-silent-fallback.md)), so frame and server are released together.
 - Generic pages give every module user administration and a tenant view for free, but they
   depend on answer formats of the kernel that have to be fixed first.
-- Page bodies are not secret: templates lie in a static file every signed-in caller can fetch.
-  Only data is protected, as before.
+- Page bodies are not secret: templates are static files the server serves without a token to
+  anyone who can reach it. Only data is protected, as before.
 - Modules have one more thing to declare and check (`typecat check` reports unknown levels,
   missing titles and templates without declaration).

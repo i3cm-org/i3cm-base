@@ -7,7 +7,7 @@ tenant administrator guides.
 ```mermaid
 flowchart TB
   subgraph Clients["Surfaces (all through the same API)"]
-    UI["Browser UI<br/>static frame + module templates"]
+    UI["Browser UI<br/>static frame + module templates<br/>(and optional module code)"]
     Agent["Agents<br/>HTTP, tools, guide"]
     CLI["Program i3cm<br/>FUSE, Unix tools, studio load/save"]
     Studio["Studio<br/>(module, development tenants)"]
@@ -51,7 +51,7 @@ flowchart TB
 ## One API, many surfaces
 
 Every action exists once, as an operation of the API. The browser UI is a static frame that fills
-templates with API data; the program `i3cm` turns Unix tools and a FUSE mount into API calls; agents use
+module templates (and optional module code) with API data; the program `i3cm` turns Unix tools and a FUSE mount into API calls; agents use
 HTTP directly or the tools over HTTP (`/v1/tools/exec`). No surface checks anything on its own: rights,
 required attributes and rules are checked in the server, and a test keeps the API handlers on the store.
 

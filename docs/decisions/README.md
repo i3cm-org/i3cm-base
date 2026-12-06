@@ -23,3 +23,5 @@ New records start from [the template](0000-template.md).
 | [0012](0012-state-outside-the-image.md) | State lives outside the image | accepted |
 | [0013](0013-generators-with-origin-and-identity.md) | Recurring work runs as generators with an origin and an identity | accepted |
 | [0014](0014-pages-by-level.md) | Pages per module by level, hooked into Administration by rights | proposed |
+| [0015](0015-ui-static-files-through-the-api.md) | The user interface is static files that fill templates through the same API | accepted |
+| [0016](0016-shared-markdown-renderer.md) | Markdown is rendered by one shared renderer with a fixed sanitiser profile | proposed |
