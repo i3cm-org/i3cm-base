@@ -680,7 +680,9 @@ impl Client {
                     let (s, h) = self.open_session(media_type, &meta, on_open)?;
                     (s, h, false)
                 }
-                Ok(r) => (s.to_string(), parts_of(&r.body), true),
+                // only parts of the size this attempt sends count (another part size, or a
+                // shorter last part, is sent again)
+                Ok(r) => (s.to_string(), parts_matching(&r.body, part, parts, size), true),
                 Err(Error::Refused { .. }) => {
                     let (s, h) = self.open_session(media_type, &meta, on_open)?;
                     (s, h, false)
@@ -699,7 +701,9 @@ impl Client {
         match self.send_session(path, &session, &have, part, parts, &complete, &meta) {
             // a resumed session that has gone (expired, or completed with
             // its answer lost): once more, anew
-            Err(e @ Error::Refused { .. }) if resumed && session_gone(&e) => {
+            // or that holds other bytes than this file (the file changed between attempts):
+            // completing it again would fail the same way
+            Err(e @ Error::Refused { .. }) if resumed && (session_gone(&e) || e.error_id() == "upload.checksum_mismatch") => {
                 let (session, _) = self.open_session(media_type, &meta, on_open)?;
                 let r = self.send_session(path, &session, &[], part, parts, &complete, &meta)?;
                 uploaded_of(&r.body, sha256, size)
@@ -909,11 +913,23 @@ fn session_gone(e: &Error) -> bool {
     matches!(e, Error::Refused { status: 404 | 410, .. }) || ["upload.session_not_found", "upload.not_found", "upload.expired", "upload.consumed"].contains(&e.error_id())
 }
 
-/// Part numbers of a session: `[1, 2]` or `[{"part": 1}, …]`.
-fn parts_of(body: &Value) -> Vec<u64> {
+/// Part numbers of a session whose size fits parts of `part` bytes of a file of `size` bytes in
+/// `parts` parts (a part listed without its size counts).
+fn parts_matching(body: &Value, part: u64, parts: u64, size: u64) -> Vec<u64> {
+    let want = |n: u64| if n < parts { part } else { size - part * (parts - 1) };
     body.get("parts")
         .and_then(|p| p.as_array())
-        .map(|a| a.iter().filter_map(|p| p.as_u64().or_else(|| p.get("part").and_then(|n| n.as_u64()))).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    let n = p.as_u64().or_else(|| p.get("part").and_then(|n| n.as_u64()))?;
+                    match p.get("size").and_then(|z| z.as_u64()) {
+                        Some(z) if n == 0 || n > parts || z != want(n) => None,
+                        _ => Some(n),
+                    }
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 

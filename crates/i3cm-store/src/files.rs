@@ -245,7 +245,7 @@ impl FileStore {
             if size > limit {
                 drop(f);
                 let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(BaseError::invalid(too_large, "the body is larger than allowed").hint("split the file into parts of at most this size (PUT /v1/uploads/{id}/parts/{n})").with("limit", limit.to_string()));
+                return Err(BaseError::invalid(too_large, "the body is larger than allowed").hint("split the file into parts of at most this size (POST /upload/{tenant}/sessions, then PUT …/sessions/{s}/parts/{n})").with("limit", limit.to_string()));
             }
             h.update(&chunk);
             if let Err(e) = f.write_all(&chunk).await {

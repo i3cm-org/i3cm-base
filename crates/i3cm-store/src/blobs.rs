@@ -330,6 +330,17 @@ impl Store {
         Ok(())
     }
 
+    /// The tenant of an upload token still exists and its account may still act: a token is
+    /// checked without the database, so the writing transaction asks (`token.invalid`). The
+    /// tenant row is held until commit, so a purge waits.
+    async fn token_alive<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<()> {
+        let alive = c.query_opt("SELECT 1 FROM tenant WHERE id=$1 FOR KEY SHARE", &[&tenant]).await.map_err(db)?.is_some();
+        if !alive || !self.account_active(c, tenant, account).await? {
+            return Err(bad_token());
+        }
+        Ok(())
+    }
+
     /// The file of a blob of a tenant, if it is there: the tenant's place, else the place of
     /// content written before blobs were kept per tenant.
     pub fn blob_file(&self, tenant: Uuid, sha: &str, size: i64) -> Option<PathBuf> {
@@ -395,6 +406,7 @@ impl Store {
             }
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
+            self.token_alive(&*tx, tok.tenant, tok.account).await?;
             Self::lock_staging(&*tx, tok.tenant).await?;
             self.check_staging(&*tx, tok.tenant, tok.account, size).await?;
             let ticket = self.write_ticket(&*tx, tok.tenant, Some(tok.account), sha, size as i64, meta, true, Some(tmp)).await?;
@@ -440,6 +452,7 @@ impl Store {
         let id = b64().encode(r);
         let ttl = self.blob_limits().session_ttl as f64;
         let c = self.client().await?;
+        self.token_alive(&**c, tok.tenant, tok.account).await?;
         let row = c
             .query_one(
                 "INSERT INTO upload_session (id, tenant_id, token_id, issued_by, expires_at) VALUES ($1,$2,$3,$4, now() + make_interval(secs => $5)) RETURNING expires_at",
@@ -476,6 +489,7 @@ impl Store {
         let res = async {
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
+            self.token_alive(&*tx, tok.tenant, tok.account).await?;
             Self::lock_staging(&*tx, tok.tenant).await?;
             let (issued_by, bytes) = Self::session_row(&*tx, tok, s, true).await?;
             let old = fs.session_part_size(s, n).unwrap_or(0);
@@ -538,10 +552,21 @@ impl Store {
         {
             return Err(BaseError::invalid("upload.bad_part", "parts must be between 1 and the highest part number").with("max", MAX_SESSION_PARTS.to_string()));
         }
-        let (issued_by, _) = {
-            let c = self.client().await?;
-            Self::session_row(&**c, tok, s, false).await?
-        };
+        // one completion per session at a time, within the token's uploads: the claim is a
+        // transaction-scoped lock held while the parts are put together (it ends with the call,
+        // also when the client goes away); a second call meanwhile is refused
+        let _slot = self.take_slot(tok, false).await?;
+        let mut claim_c = self.client().await?;
+        let claim = claim_c.transaction().await.map_err(db)?;
+        let got: bool = claim
+            .query_one("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("complete:{s}")])
+            .await
+            .map_err(db)?
+            .get(0);
+        if !got {
+            return Err(BaseError::conflict("upload.completing", "this session is being completed").hint("wait for the running completion; its answer carries the ticket"));
+        }
+        let (issued_by, _) = Self::session_row(&*claim, tok, s, false).await?;
         let have: Vec<i32> = std::fs::read_dir(fs.session_dir(s))
             .map(|d| d.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_str()?.strip_prefix("part-")?.parse::<i32>().ok()).collect())
             .unwrap_or_default();
@@ -568,6 +593,7 @@ impl Store {
             }
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
+            self.token_alive(&*tx, tok.tenant, tok.account).await?;
             Self::lock_staging(&*tx, tok.tenant).await?;
             let n = tx.execute("DELETE FROM upload_session WHERE id=$1 AND tenant_id=$2", &[&s, &tok.tenant]).await.map_err(db)?;
             if n == 0 {
@@ -686,6 +712,8 @@ impl Store {
     pub async fn sweep_tickets(&self) -> Result<u64> {
         let c = self.client().await?;
         let n = c.execute("DELETE FROM pickup WHERE expires_at <= now()", &[]).await.map_err(db)?;
+        // autosave buffers past their time (their blobs lose the reference)
+        c.execute(&format!("DELETE FROM wopi_buffer b WHERE NOT {}", crate::wopi::live_buffer("b")), &[]).await.map_err(db)?;
         let gone: Vec<String> = c.query("DELETE FROM upload_session WHERE expires_at <= now() RETURNING id", &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         if let Some(fs) = self.files_opt() {
             for s in gone {
@@ -728,8 +756,11 @@ impl Store {
     pub async fn gc_blobs(&self, tenant: Option<Uuid>, files: bool) -> Result<Value> {
         const GC_INSTANCE_LOCK: i64 = 0x6933_636d_6763_0002;
         let l = self.blob_limits();
-        let guard = self.client().await?;
-        let got: bool = guard.query_one("SELECT pg_try_advisory_lock($1)", &[&GC_INSTANCE_LOCK]).await.map_err(db)?.get(0);
+        // the instance lock lives in a transaction held for the run: it ends with the run, also
+        // when the run is dropped (shutdown, a cancelled request)
+        let mut guard_c = self.client().await?;
+        let guard = guard_c.transaction().await.map_err(db)?;
+        let got: bool = guard.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&GC_INSTANCE_LOCK]).await.map_err(db)?.get(0);
         if !got {
             return Ok(json!({"skipped": true}));
         }
@@ -788,7 +819,21 @@ impl Store {
                     tx.execute("DELETE FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&t, &sha, &size]).await.map_err(db)?;
                     // without a file store the bytes are in the old table, shared by tenants
                     if self.files_opt().is_none() {
-                        tx.execute("DELETE FROM blob WHERE sha256=$1 AND NOT EXISTS (SELECT 1 FROM tenant_blob WHERE sha256=$1)", &[&sha]).await.map_err(db)?;
+                        // the row first, then a new statement sees every writer that committed
+                        // meanwhile; any row of any tenant that names the bytes keeps them
+                        // (also rows written before blobs were counted per tenant)
+                        tx.execute("SELECT 1 FROM blob WHERE sha256=$1 FOR UPDATE", &[&sha]).await.map_err(db)?;
+                        tx.execute(
+                            "DELETE FROM blob WHERE sha256=$1 \
+                             AND NOT EXISTS (SELECT 1 FROM tenant_blob WHERE sha256=$1) \
+                             AND NOT EXISTS (SELECT 1 FROM content WHERE sha256=$1) \
+                             AND NOT EXISTS (SELECT 1 FROM wopi_buffer WHERE sha256=$1) \
+                             AND NOT EXISTS (SELECT 1 FROM pickup WHERE sha256=$1) \
+                             AND NOT EXISTS (SELECT 1 FROM generator_template WHERE data->'content'->>'sha256' = $1)",
+                            &[&sha],
+                        )
+                        .await
+                        .map_err(db)?;
                     }
                     tx.commit().await.map_err(db)?;
                     removed += 1;
@@ -800,7 +845,7 @@ impl Store {
             Ok::<_, BaseError>(json!({"tickets": tickets, "removed": removed, "bytes": bytes, "mismatches": mismatches, "strayFiles": stray, "unfinishedTenants": unfinished}))
         }
         .await;
-        let _ = guard.execute("SELECT pg_advisory_unlock($1)", &[&GC_INSTANCE_LOCK]).await;
+        let _ = guard.rollback().await;
         res
     }
 

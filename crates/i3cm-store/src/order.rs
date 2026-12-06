@@ -819,7 +819,8 @@ impl Exec<'_> {
                 }
             }
             if all.iter().all(|i| self.locked.contains(i) || self.new_objects.contains(i)) {
-                self.hold(&lookups).await?;
+                // deleting ends the links at lookup ends too: counted like an unlink
+                self.hold(&lookups, true).await?;
                 return Ok(());
             }
             self.lock(&all).await?;
@@ -1041,7 +1042,7 @@ impl Exec<'_> {
     /// Hold existing objects at lookup ends until commit (shared row lock: they cannot be deleted
     /// meanwhile) without giving them a version; they count for the cardinality checks at the
     /// end of the order. A write lock of someone else on them does not stop the link.
-    pub(crate) async fn hold(&mut self, ids: &[Uuid]) -> Result<()> {
+    pub(crate) async fn hold(&mut self, ids: &[Uuid], strict: bool) -> Result<()> {
         let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
         want.sort();
         want.dedup();
@@ -1049,11 +1050,43 @@ impl Exec<'_> {
             return Ok(());
         }
         let tenant = self.tenant();
-        let n = self.tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR SHARE", &[&tenant, &want]).await.map_err(db)?.len();
-        if n < want.len() {
+        // a lookup end with a cardinality is counted at the end of the order: two orders that
+        // link to (or unlink from) the same object must not count side by side, so they take
+        // the row exclusively (no new version, no lease check: a write lock of someone else
+        // does not stop linking to the object); otherwise a shared hold keeps it alive
+        let sql = if strict {
+            "SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR NO KEY UPDATE"
+        } else {
+            "SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR SHARE"
+        };
+        let rows = self.tx.query(sql, &[&tenant, &want]).await.map_err(db)?;
+        if rows.len() < want.len() {
             return Err(BaseError::not_found("object.not_found", "object not found"));
         }
+        let versions: Vec<(Uuid, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        self.not_newer(&versions).await?;
         self.ends.extend(want);
+        Ok(())
+    }
+
+    /// Objects a later order committed while this one waited: if this order has not written
+    /// anything yet, it takes a newer number and goes on; otherwise it repeats (`order.retry`),
+    /// so a version or a link is never dated before the object it is about.
+    async fn not_newer(&mut self, versions: &[(Uuid, i64)]) -> Result<()> {
+        let newest = versions.iter().map(|v| v.1).max().unwrap_or(0);
+        if newest > self.txn && self.locked.is_empty() && self.touched.is_empty() && self.new_objects.is_empty() && self.links.is_empty() && self.ends.is_empty() {
+            let tenant = self.tenant();
+            let old = self.txn;
+            let new: i64 = self.tx.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+            self.tx.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            self.tx.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            self.txn = new;
+        }
+        if let Some((id, _)) = versions.iter().find(|v| v.1 > self.txn) {
+            return Err(BaseError::conflict("order.retry", "a later order changed this object first")
+                .with("id", id.to_string())
+                .hint("repeat the order (with the same Idempotency-Key)"));
+        }
         Ok(())
     }
 
@@ -1061,10 +1094,16 @@ impl Exec<'_> {
     /// get a version, a lookup target is only held.
     async fn lock_link(&mut self, def: &RefDef, a: Uuid, b: Uuid) -> Result<()> {
         if def.is_datum(Side::Target) {
-            self.lock(&[a, b]).await
+            return self.lock(&[a, b]).await;
+        }
+        // in id order, as `lock` takes several objects, so two orders never wait crosswise
+        let strict = def.target.min > 0 || def.target.max.is_some();
+        if b < a {
+            self.hold(&[b], strict).await?;
+            self.lock(&[a]).await
         } else {
             self.lock(&[a]).await?;
-            self.hold(&[b]).await
+            self.hold(&[b], strict).await
         }
     }
 
@@ -1489,7 +1528,7 @@ impl Exec<'_> {
             Op::Content { id, media_type, filename, ticket, upload, base64 } => match (ticket.as_ref().or(upload.as_ref()), base64) {
                 (Some(t), None) => {
                     if ticket.is_some() && upload.is_some() {
-                        return Err(BaseError::invalid("content.source", "give exactly one of `ticket` or `base64`").hint("`upload` is the older name of `ticket`"));
+                        return Err(BaseError::invalid("content.source", "give either `ticket` or `upload`, not both").hint("`upload` is the older name of `ticket`"));
                     }
                     // rights first: a ticket is taken only by an order that may write the object
                     let target = self.content_target(id).await?;
@@ -1518,19 +1557,20 @@ impl Exec<'_> {
                     let target = self.content_target(id).await?;
                     let (sha, staged) = self.store.stage_bytes(self.tx, &data).await?;
                     let size = data.len() as i64;
-                    self.insert_content(target, &sha, &mt, size, filename, staged.as_deref()).await?;
-                    if let Some(st) = staged {
-                        self.promote.push((st, sha));
+                    // registered first, so a failure below still removes the staging copy
+                    if let Some(st) = &staged {
+                        self.promote.push((st.clone(), sha.clone()));
                     }
+                    self.insert_content(target, &sha, &mt, size, filename, staged.as_deref()).await?;
                     self.warnings.push(json!({"warning": "content.inline_deprecated", "description": "content as base64 is deprecated; upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`"}));
                 }
                 _ => return Err(BaseError::invalid("content.source", "give exactly one of `ticket` or `base64`").hint("upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`")),
             },
             Op::SetContent { id, sha256, media_type, size, filename, staged } => {
-                self.set_content(id, sha256, media_type, *size, filename, staged.as_deref()).await?;
                 if let Some(st) = staged {
                     self.promote.push((st.clone(), sha256.clone()));
                 }
+                self.set_content(id, sha256, media_type, *size, filename, staged.as_deref()).await?;
             }
             Op::Text { .. } | Op::SetText { .. } => {
                 let (id, text_type, content): (&String, &String, Option<&String>) = match op {
@@ -1594,8 +1634,9 @@ impl Exec<'_> {
                 let (mut lock, mut hold) = (vec![], vec![]);
                 if this_datum { lock.push(obj) } else { hold.push(obj) }
                 if others_datum { lock.extend(others) } else { hold.extend(others) }
+                let strict = def.target.min > 0 || def.target.max.is_some();
                 self.lock(&lock).await?;
-                self.hold(&hold).await?;
+                self.hold(&hold, strict).await?;
                 let (_, _) = self.live(obj).await?;
                 let rows = self
                     .tx
@@ -1610,7 +1651,7 @@ impl Exec<'_> {
                 }
                 // an end linked meanwhile (before the object was locked) is locked as well
                 let late: Vec<Uuid> = rows.iter().map(|r| r.get::<_, Uuid>(1)).filter(|o| !all.contains(o)).collect();
-                if others_datum { self.lock(&late).await? } else { self.hold(&late).await? }
+                if others_datum { self.lock(&late).await? } else { self.hold(&late, strict).await? }
                 for r in rows {
                     let lid: Uuid = r.get(0);
                     Box::pin(self.apply(&Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None })).await?;
@@ -1925,11 +1966,15 @@ impl Exec<'_> {
         Ok(false)
     }
 
-    /// Rights to link or unlink: references have no direction.
-    /// - any reference: write (create for an object of this order) on one of the two objects and
-    ///   read on the other. Writing data never grants rights: profiles at rooms decide who may
-    ///   write which object, and the tenant administrator who gets a profile;
-    /// - technical group memberships need the right to grant rights on the membership.
+    /// Rights to link or unlink, by the kind of each end:
+    /// - the holder's end is a datum: write on the holder (create for an object of this order);
+    /// - the target's end is a datum with `@mutual` or `@partOf`: write (or create) there too;
+    ///   otherwise it is a lookup: read on the target to link (none at the caller's own account
+    ///   or groups), nothing to unlink;
+    /// - technical group memberships need the right to grant rights on the membership, and read
+    ///   on the member.
+    /// Writing data never grants rights: profiles at rooms decide who may write which object,
+    /// and the tenant administrator who gets a profile.
     async fn check_link_rights(&self, def: &RefDef, a: End3<'_>, b: End3<'_>, unlink: bool) -> Result<()> {
         let (holder, target) = (&def.holder.type_name, &def.target.type_name);
         if holder == GROUP_MEMBERSHIP {

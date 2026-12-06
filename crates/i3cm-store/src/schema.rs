@@ -227,14 +227,31 @@ BEGIN
   END IF;
   RETURN NULL;
 END $$;
-DROP TRIGGER IF EXISTS content_blob_count ON content;
-CREATE TRIGGER content_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON content FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
-DROP TRIGGER IF EXISTS wopi_buffer_blob_count ON wopi_buffer;
-CREATE TRIGGER wopi_buffer_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON wopi_buffer FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
-DROP TRIGGER IF EXISTS pickup_blob_count ON pickup;
-CREATE TRIGGER pickup_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON pickup FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
-DROP TRIGGER IF EXISTS generator_template_blob_count ON generator_template;
-CREATE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+CREATE OR REPLACE TRIGGER content_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON content FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+CREATE OR REPLACE TRIGGER wopi_buffer_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON wopi_buffer FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+CREATE OR REPLACE TRIGGER pickup_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON pickup FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+CREATE OR REPLACE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+-- once: count the rows written before blobs were counted per tenant; the writers wait meanwhile,
+-- so every row is counted exactly once (the triggers count from here on)
+DO $$ BEGIN
+IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='blob-count-0.12') THEN
+  LOCK TABLE content, wopi_buffer, pickup, generator_template IN SHARE MODE;
+  INSERT INTO tenant_blob AS b (tenant_id, sha256, size, refs)
+    SELECT tenant_id, sha256, size, count(*) FROM (
+      SELECT tenant_id, sha256, size FROM content
+      UNION ALL SELECT tenant_id, sha256, size FROM wopi_buffer
+      UNION ALL SELECT tenant_id, sha256, size FROM pickup
+      UNION ALL SELECT tenant_id, data->'content'->>'sha256', (data->'content'->>'size')::bigint FROM generator_template WHERE data->'content'->>'sha256' IS NOT NULL
+    ) x GROUP BY tenant_id, sha256, size
+    ON CONFLICT (tenant_id, sha256, size) DO UPDATE SET refs = EXCLUDED.refs, unref_at = NULL;
+  UPDATE tenant_blob b SET refs = 0, unref_at = coalesce(b.unref_at, now())
+    WHERE NOT EXISTS (SELECT 1 FROM content c WHERE c.tenant_id=b.tenant_id AND c.sha256=b.sha256 AND c.size=b.size)
+      AND NOT EXISTS (SELECT 1 FROM wopi_buffer w WHERE w.tenant_id=b.tenant_id AND w.sha256=b.sha256 AND w.size=b.size)
+      AND NOT EXISTS (SELECT 1 FROM pickup k WHERE k.tenant_id=b.tenant_id AND k.sha256=b.sha256 AND k.size=b.size)
+      AND NOT EXISTS (SELECT 1 FROM generator_template g WHERE g.tenant_id=b.tenant_id AND g.data->'content'->>'sha256'=b.sha256 AND (g.data->'content'->>'size')::bigint=b.size);
+  INSERT INTO kern_migration (name) VALUES ('blob-count-0.12');
+END IF;
+END $$;
 "#;
 
 /// Trigram index for the search prefilter of `grep` (needs the extension pg_trgm; without it

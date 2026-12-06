@@ -261,9 +261,12 @@ fn spawn_sweep(store: i3cm_store::Store, gc_at: Option<chrono::NaiveTime>) {
             if let Some(at) = gc_at {
                 let now = chrono::Local::now();
                 if now.time() >= at && last_gc != Some(now.date_naive()) {
-                    last_gc = Some(now.date_naive());
-                    match store.gc_blobs(None, false).await {
-                        Ok(v) => tracing::info!(result = %v, "blob collector ran"),
+                    // with the stray files of rolled back orders; a failed run is tried again
+                    match store.gc_blobs(None, true).await {
+                        Ok(v) => {
+                            last_gc = Some(now.date_naive());
+                            tracing::info!(result = %v, "blob collector ran")
+                        }
                         Err(e) => tracing::warn!(error = %e.description, "blob collector failed"),
                     }
                 }

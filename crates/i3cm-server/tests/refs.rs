@@ -229,3 +229,28 @@ async fn catalog_names_the_kind_of_each_end() {
     assert!(kinds.contains(&("r:Doc.topic".into(), "lookup".into())), "{kinds:?}");
     assert!(kinds.contains(&("r:Doc.partner".into(), "datum".into())), "{kinds:?}");
 }
+
+/// Orders linking to the same lookup end at once are counted one after the other: of eight
+/// orders that each link a new document to a topic with room for two, exactly two commit.
+#[tokio::test]
+async fn concurrent_links_respect_the_lookup_end_cardinality() {
+    let env = env().await;
+    let topic = env.make("r:Topic", "full").await;
+    let mut docs = vec![];
+    for i in 0..8 {
+        docs.push(env.make("r:Doc", &format!("d{i}")).await);
+    }
+    let orders = docs.iter().map(|d| {
+        let admin = &env.admin;
+        let mut o = Order::new();
+        o.link("r:Doc.topic", *d, topic);
+        async move { admin.order(&o).await }
+    });
+    let results = futures_util::future::join_all(orders).await;
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    for r in results.into_iter().filter_map(|r| r.err()) {
+        let id = err_id(r);
+        assert!(id == "integrity.violated" || id == "order.retry", "unexpected refusal: {id}");
+    }
+    assert_eq!(ok, 2, "the lookup end takes two links");
+}
