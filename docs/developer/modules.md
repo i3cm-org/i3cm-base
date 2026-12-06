@@ -208,7 +208,9 @@ among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
 document); `remove@` and `delete@` hold only for a type of the object itself. `may` also knows
 `freeze` (as the operation `freeze` needs it; `false` when the object or a part cannot be frozen),
-`derive` (write derived texts, also on a frozen object) and `history` (read earlier versions).
+`derive` (write derived texts, also on a frozen object) and `history` (the right to read earlier
+versions; reads of versions do not check it yet). `derive` and `history` give `false` for an
+object the identity cannot read.
 
 `module.ts` declares the code:
 

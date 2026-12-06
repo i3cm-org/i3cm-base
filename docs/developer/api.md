@@ -150,9 +150,9 @@ object may go from 81858 to 81861).
 while any is held) or `delete` (see [Delete locks](#delete-locks)). A lock takes all objects or none and covers their parts; with `filter` it takes
 up to `limit` objects of a named filter that the caller may lock and nobody else holds; the
 filter and the right are checked again once the objects are held, so an object another order
-changed meanwhile is left out. Locking needs write or `derive` on the object (so a worker that
-writes derived texts can lock a frozen object), or read on it and create on a type that can be
-attached to it and is not attached yet. A lock by filter takes frozen objects like any other; name
+changed meanwhile is left out. Locking needs write on the object, or read on it and `derive` (so
+a worker that writes derived texts can lock a frozen object), or read on it and create on a type
+that can be attached to it and is not attached yet. A lock by filter takes frozen objects like any other; name
 `_frozen = false` in the filter to leave them out. The answer
 names the lock (`lock`), the objects and when it expires:
 `{"lock": "lk_…", "mode": "write", "objects": ["<id>"], "expires": "2026-11-29T10:00:00Z"}`. A lock by
@@ -847,15 +847,19 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
 * Checks run in this order: who cannot read the object gets `object.not_found` (as for an unknown
   id), who lacks the right for the operation `rights.denied`; only then `object.frozen`.
 * Module hooks `{ type, on: "freeze", phase: "before" | "commit", op }` run for the operation (and
-  for `@autoFreeze` creations): `before` may still write, `commit` sees the frozen end state and
-  may refuse the order.
+  for `@autoFreeze` creations), for the object named, not for its parts: `before` may still write,
+  `commit` sees the frozen end state and may refuse the order.
+* What freezing takes along is checked again at the end of the order: a type marked `@noFreeze`
+  attached in the same order, a part created or linked before or after the `freeze`, a block on
+  `freeze` at a part.
 
 ### Derived texts
 
 A text type is content unless its type declares it derived (`@derivedTexts`, `"derived": true` per
 text type in `GET /v1/catalog`). A derived text (a rendering, OCR) is written with the art
 `derive`, also on a frozen object; on an object that is not frozen, `write` suffices as well.
-`derive` allows nothing else. Each change of a derived text is a version with its account, as any
+`derive` allows nothing else, not even reading: without read the object does not exist for the
+caller (`object.not_found`). Each change of a derived text is a version with its account, as any
 text. Read at an earlier version (`?at=`), an object lists its derived texts as they are now.
 
 ### Delete locks
