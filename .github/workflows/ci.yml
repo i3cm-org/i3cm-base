@@ -18,6 +18,8 @@ jobs:
       public: true
       tag-runner: github
       rust-toolchain: stable
+      # the code base is not rustfmt-formatted yet; switched on with one formatting commit
+      fmt: false
       typecat: true
       lint-command: node tools/doccheck.mjs && node --test ui/test/*.test.mjs
       version-package: i3cm-server
