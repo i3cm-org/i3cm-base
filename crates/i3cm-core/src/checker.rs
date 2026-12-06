@@ -310,6 +310,18 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                     .with("uses", why));
             }
         }
+        // freezing: `before` at the operation (may still write), `commit` on the end state
+        ("freeze", None) => {
+            if m.type_def(&h.type_name).is_none() {
+                return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
+            }
+            if h.text_type.is_some() || h.end.is_some() {
+                return Err(bad("a hook on freeze names a type only"));
+            }
+            if h.phase != "before" && h.phase != "commit" {
+                return Err(bad("hooks on freeze run in phase before or commit"));
+            }
+        }
         ("create" | "update" | "delete" | "content" | "text", None) => {
             if m.type_def(&h.type_name).is_none() {
                 return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
@@ -331,13 +343,13 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 _ => {}
             }
         }
-        _ => return Err(bad("a hook has on: create, update, delete, content, text or link/unlink (with `end`) with a type, or on: enter or leave with a filter")),
+        _ => return Err(bad("a hook has on: create, update, delete, content, text, freeze or link/unlink (with `end`) with a type, or on: enter or leave with a filter")),
     }
     Ok(())
 }
 
 /// Names that every object has in paths; names with a leading underscore are reserved.
-pub const PATH_RESERVED: &[&str] = &["_content", "_texts", "_id", "_room", "_createdBy", "_createdAt", "_changedBy", "_changedAt", "_version"];
+pub const PATH_RESERVED: &[&str] = &["_frozen", "_content", "_texts", "_id", "_room", "_createdBy", "_createdAt", "_changedBy", "_changedAt", "_version"];
 
 /// The column labels of a tab are distinct and not empty (they are the keys of the cells).
 fn tab_columns_distinct(aspect: &str, tab: &str, columns: &[crate::catalog::Labeled]) -> Result<()> {

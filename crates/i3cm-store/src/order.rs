@@ -62,6 +62,9 @@ pub enum Op {
         type_name: String,
     },
     Delete { id: String },
+    /// Freeze the object with its parts at the end of the order: from then on its data stay as
+    /// they are (derived texts excepted).
+    Freeze { id: String },
     /// Put the object into room `room` and take it out of `from` (where it lies in exactly one
     /// room of its own, `from` may be left out). For a room: hang it under `room`.
     Move {
@@ -309,10 +312,28 @@ pub(crate) struct Exec<'a> {
     /// Locked objects whose version (`_version`) this order has raised: placing an object locks it
     /// without a new version.
     pub(crate) bumped: BTreeSet<Uuid>,
+    /// Objects to freeze (with their parts) at the end of the order.
+    pub(crate) to_freeze: BTreeSet<Uuid>,
 }
 
 /// One end of a reference in a rights check: object, where it lies, its types.
 type End3<'a> = (Uuid, &'a Places, &'a BTreeMap<String, bool>);
+
+/// The level of a placement through wholes: 0 for one of the object's own, the level of
+/// `whole:<reference>:<level>`, 1 for a placement through a whole of an earlier version.
+fn origin_level(origin: &str) -> usize {
+    if !origin.starts_with("whole") {
+        return 0;
+    }
+    i3cm_core::catalog::whole_level(origin).unwrap_or(1)
+}
+
+/// The highest level a placement through wholes counts to (rights reach only the first few).
+const MAX_WHOLE_LEVEL: usize = 16;
+
+fn not_found(id: Uuid) -> BaseError {
+    BaseError::not_found("object.not_found", "object not found").with("id", id.to_string())
+}
 
 fn denied(art: Art, t: &str) -> BaseError {
     BaseError::not_found("rights.denied", "not allowed or not found").with("art", art.as_str()).with("type", t)
@@ -465,9 +486,11 @@ impl Exec<'_> {
         Ok(gone + closed > 0)
     }
 
-    /// Parts lie where their whole lies: per part of `start` (transitively), the placements of
-    /// origin `whole` follow the rooms of its wholes. A part left without any placement refuses
-    /// the order (`object.last_room`).
+    /// Parts lie where their whole lies: per part of `start` (transitively), the placements it
+    /// has through its wholes follow the rooms of the wholes, with origin
+    /// `whole:<reference>:<level>` (level 1: the whole lies there on its own; one more per whole
+    /// in between, the lowest level counts). A part left without any placement refuses the order
+    /// (`object.last_room`).
     async fn sync_whole(&mut self, start: Uuid) -> Result<usize> {
         let tenant = self.tenant();
         let mut moved = 0;
@@ -477,8 +500,8 @@ impl Exec<'_> {
             if !seen.insert(x) || seen.len() > 10_000 {
                 continue;
             }
-            // the rooms of the live wholes of x (any origin)
-            let mut want: BTreeSet<Uuid> = BTreeSet::new();
+            // per room and part reference: the lowest level over the live wholes of x
+            let mut level: BTreeMap<(Uuid, &str), usize> = BTreeMap::new();
             // (key lookups one after another: a join of the three tables gets a bad generic plan
             // while a tenant grows faster than its statistics)
             for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
@@ -491,20 +514,26 @@ impl Exec<'_> {
                         .await
                         .map_err(db)?
                         .is_some();
-                    if live {
-                        want.extend(self.placements(w).await?.into_iter().map(|(r, _)| r));
+                    if !live {
+                        continue;
+                    }
+                    for (room, origin) in self.placements(w).await? {
+                        // capped: a cycle of parts must not count up for ever
+                        let l = (origin_level(&origin) + 1).min(MAX_WHOLE_LEVEL);
+                        let e = level.entry((room, r.name.as_str())).or_insert(l);
+                        *e = (*e).min(l);
                     }
                 }
             }
-            let have = self.placements(x).await?;
-            let had: BTreeSet<Uuid> = have.iter().filter(|(_, o)| o == "whole").map(|(r, _)| *r).collect();
-            for r in want.difference(&had) {
-                if self.add_placement(x, *r, "whole").await? {
+            let want: BTreeSet<(Uuid, String)> = level.into_iter().map(|((room, r), l)| (room, i3cm_core::catalog::whole_origin(r, l))).collect();
+            let had: BTreeSet<(Uuid, String)> = self.placements(x).await?.into_iter().filter(|(_, o)| o.starts_with("whole")).collect();
+            for (r, o) in want.difference(&had) {
+                if self.add_placement(x, *r, o).await? {
                     moved += 1;
                 }
             }
-            for r in had.difference(&want) {
-                if self.close_placement(x, *r, "whole").await? {
+            for (r, o) in had.difference(&want) {
+                if self.close_placement(x, *r, o).await? {
                     moved += 1;
                 }
             }
@@ -711,7 +740,7 @@ impl Exec<'_> {
             .tx
             .query_opt(
                 "SELECT id, object_id, holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), mode FROM lease \
-                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND NOT (id = ANY($3) AND holder = $4 AND mode = 'write') LIMIT 1",
+                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND mode <> 'delete' AND NOT (id = ANY($3) AND holder = $4 AND mode = 'write') LIMIT 1",
                 &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me())],
             )
             .await
@@ -845,6 +874,138 @@ impl Exec<'_> {
         if self.allowed_on(art, t, places, id).await? { Ok(()) } else { Err(denied(art, t)) }
     }
 
+    /// A refusal for want of rights on an existing object: to a caller who cannot read the object
+    /// it does not exist (as for an unknown id).
+    async fn hidden<T>(&self, id: Uuid, r: Result<T>) -> Result<T> {
+        match r {
+            Err(e) if e.error_id == "rights.denied" && !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? => Err(not_found(id)),
+            r => r,
+        }
+    }
+
+    /// Is the object frozen (now, in this transaction)?
+    async fn is_frozen(&self, id: Uuid) -> Result<bool> {
+        Ok(self
+            .tx
+            .query_opt("SELECT frozen FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&self.tenant(), &id])
+            .await
+            .map_err(db)?
+            .map(|r| r.get::<_, bool>(0))
+            .unwrap_or(false))
+    }
+
+    /// `object.frozen` when the object is frozen (checked after its rights): only to a caller
+    /// who reads it, the rest learn nothing about it.
+    async fn not_frozen(&self, id: Uuid, text_type: Option<&str>) -> Result<()> {
+        if !self.is_frozen(id).await? {
+            return Ok(());
+        }
+        if !self.store.readable_on(self.tx, self.ctx, id).await? {
+            return Err(not_found(id));
+        }
+        let mut e = BaseError::conflict("object.frozen", "the object is frozen: its data stay as they are").with("id", id.to_string());
+        if let Some(tt) = text_type {
+            e = e.with("textType", tt);
+        }
+        Err(e.hint("frozen objects keep their data; write a new object instead, or derived texts with the right `derive`"))
+    }
+
+    /// Deleting `x` would change a frozen object: `x` or one of its parts is frozen, or a frozen
+    /// object points to it through a datum end. The frozen object is named only to a caller who
+    /// reads it.
+    async fn delete_hits_frozen(&self, x: Uuid) -> Result<()> {
+        let (datum, _) = self.neighbours_split(x).await?;
+        for o in std::iter::once(x).chain(datum) {
+            if self.is_frozen(o).await? {
+                let mut e = BaseError::conflict("object.frozen", "a frozen object would change: it, or a part of it, or an object pointing to it is frozen");
+                if self.store.readable_on(self.tx, self.ctx, o).await? {
+                    e = e.with("id", o.to_string());
+                }
+                return Err(e.hint("frozen objects keep their data, and what they point to stays"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete locks (`mode = delete`) on objects about to be deleted: one of someone else
+    /// refuses (`lock.held` with its `holders`); the caller's own end with the delete.
+    async fn check_delete_locks(&self, ids: &[Uuid]) -> Result<()> {
+        let me = self.ctx.order.holder.unwrap_or(self.ctx.me());
+        let holders: Vec<String> = self
+            .tx
+            .query(
+                "SELECT DISTINCT holder FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND mode='delete' AND expires_at > now() AND holder <> $3 ORDER BY holder",
+                &[&self.tenant(), &ids, &me],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get::<_, Uuid>(0).to_string())
+            .collect();
+        if !holders.is_empty() {
+            return Err(BaseError::conflict("lock.held", "the object or a part of it is under a delete lock of someone else")
+                .with("holders", holders)
+                .with("mode", "delete")
+                .hint("ask the holders to release their delete locks, or wait until they expire"));
+        }
+        self.tx
+            .execute("DELETE FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND mode='delete' AND holder=$3", &[&self.tenant(), &ids, &me])
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// Freeze the objects marked in this order, with their parts at the end state: a new state
+    /// row (a version) per object not frozen yet.
+    pub(crate) async fn freeze_marked(&mut self) -> Result<()> {
+        if self.to_freeze.is_empty() {
+            return Ok(());
+        }
+        let mut all: Vec<Uuid> = vec![];
+        for id in self.to_freeze.clone() {
+            if state_of(self.tx, self.tenant(), id, None).await?.is_none_or(|s| s.deleted.is_some()) {
+                continue;
+            }
+            for x in self.with_parts(id).await? {
+                if !all.contains(&x) {
+                    all.push(x);
+                }
+            }
+        }
+        self.lock(&all).await?;
+        for x in all {
+            if !self.is_frozen(x).await? {
+                self.new_state(x, false, true).await?;
+                self.touched.insert(x);
+            }
+        }
+        Ok(())
+    }
+
+    /// Does an object of `x`'s wholes (transitively), or `x` itself, get frozen at the end of this
+    /// order (marked, or created with an `@autoFreeze` type)?
+    async fn freezes_with(&self, x: Uuid) -> Result<bool> {
+        let mut todo = vec![x];
+        let mut seen = BTreeSet::new();
+        while let Some(o) = todo.pop() {
+            if !seen.insert(o) || seen.len() > 1000 {
+                continue;
+            }
+            if self.to_freeze.contains(&o) {
+                return Ok(true);
+            }
+            let set = types_of(self.tx, self.tenant(), o, None).await?;
+            if self.m.auto_freezes(set.keys()) && self.new_objects.contains(&o) {
+                return Ok(true);
+            }
+            for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
+                let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
+                todo.extend(self.tx.query(&sql, &[&self.tenant(), &o]).await.map_err(db)?.iter().map(|row| row.get::<_, Uuid>(0)));
+            }
+        }
+        Ok(false)
+    }
+
     /// The rooms an existing, not deleted object lies in, and per room its ancestors.
     async fn live(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Vec<Uuid>>)> {
         match state_of(self.tx, self.tenant(), id, None).await? {
@@ -946,6 +1107,12 @@ impl Exec<'_> {
     }
 
     async fn version_state(&self, id: Uuid, delete: bool) -> Result<()> {
+        self.new_state(id, delete, false).await
+    }
+
+    /// A new state row of `id` in this order: deleted (`delete`) and/or frozen (`freeze`), the
+    /// rest as before.
+    async fn new_state(&self, id: Uuid, delete: bool, freeze: bool) -> Result<()> {
         let t = self.tenant();
         let cur: i64 = self
             .tx
@@ -954,10 +1121,11 @@ impl Exec<'_> {
             .map_err(db)?
             .get(0);
         let del = if delete { "now()" } else { "deleted_at" };
+        let fz = if freeze { "true" } else { "frozen" };
         if cur == self.txn {
             self.tx
                 .execute(
-                    &format!("UPDATE object_state SET deleted_at={del} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
+                    &format!("UPDATE object_state SET deleted_at={del}, frozen={fz} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
                     &[&t, &id],
                 )
                 .await
@@ -967,7 +1135,7 @@ impl Exec<'_> {
                 .execute(
                     &format!(
                         "WITH old AS (UPDATE object_state SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL RETURNING *) \
-                         INSERT INTO object_state (tenant_id, object_id, deleted_at, valid_from) SELECT tenant_id, object_id, {del}, $3 FROM old"
+                         INSERT INTO object_state (tenant_id, object_id, deleted_at, frozen, valid_from) SELECT tenant_id, object_id, {del}, {fz}, $3 FROM old"
                     ),
                     &[&t, &id, &self.txn],
                 )
@@ -1133,8 +1301,10 @@ impl Exec<'_> {
         let t = tables.into_iter().find(|t| self.m.type_def(t).map(|d| d.content.is_some()).unwrap_or(false))
             .ok_or_else(|| BaseError::invalid("type.no_such_part", "the object has no type with content"))?;
         if !self.new_objects.contains(&id) {
-            self.check_on(Art::Write, &t, &path, id).await?;
+            let r = self.check_on(Art::Write, &t, &path, id).await;
+            self.hidden(id, r).await?;
         }
+        self.not_frozen(id, None).await?;
         Ok(id)
     }
 
@@ -1222,6 +1392,11 @@ impl Exec<'_> {
                 }
                 self.new_objects.insert(id);
                 self.touched.insert(id);
+                // created with an `@autoFreeze` type: frozen at the end of the order, without the
+                // right `freeze`
+                if self.m.auto_freezes(closure.iter()) {
+                    self.to_freeze.insert(id);
+                }
                 // a room lies in its parent: the room it is created in
                 if closure.contains(ROOM) {
                     // after a move of an ancestor committed, not before: its subtree is rewritten
@@ -1238,10 +1413,16 @@ impl Exec<'_> {
                 let set = types_of(self.tx, tenant, id, None).await?;
                 let tables = self.m.table_types(&set.keys().cloned().collect());
                 let values = self.distribute(types, &tables)?;
-                for (t, changes) in &values {
-                    if !self.new_objects.contains(&id) {
-                        self.check_on(Art::Write, t, &path, id).await?;
+                if !self.new_objects.contains(&id) {
+                    for t in values.keys() {
+                        let r = self.check_on(Art::Write, t, &path, id).await;
+                        self.hidden(id, r).await?;
                     }
+                }
+                if !values.is_empty() {
+                    self.not_frozen(id, None).await?;
+                }
+                for (t, changes) in &values {
                     self.version_type_row(id, t, changes, None).await?;
                 }
                 self.touched.insert(id);
@@ -1274,8 +1455,10 @@ impl Exec<'_> {
                 let mut need: BTreeSet<&String> = [type_name].into();
                 need.extend(vals.keys());
                 for t in need {
-                    self.check(create_art(t), t, &path)?;
+                    let r = self.check(create_art(t), t, &path);
+                    self.hidden(id, r).await?;
                 }
+                self.not_frozen(id, None).await?;
                 for t in &closure {
                     let implied = !explicit.contains(t);
                     if cur.get(t) != Some(&implied) {
@@ -1319,7 +1502,9 @@ impl Exec<'_> {
                     Some(true) => return Err(BaseError::invalid("type.implied", "implied types are detached with the type that implies them").with("type", type_name.clone())),
                     None => return Err(BaseError::invalid("type.not_attached", "type is not attached").with("type", type_name.clone())),
                 }
-                self.check_on(Art::Delete, type_name, &path, id).await?;
+                let r = self.check_on(Art::Delete, type_name, &path, id).await;
+                self.hidden(id, r).await?;
+                self.not_frozen(id, None).await?;
                 let explicit: BTreeSet<String> = cur.iter().filter(|(t, imp)| !**imp && *t != type_name).map(|(t, _)| t.clone()).collect();
                 if explicit.is_empty() {
                     return Err(BaseError::invalid("type.last", "the last type cannot be detached; delete the object instead"));
@@ -1366,11 +1551,13 @@ impl Exec<'_> {
                 if self.check(Art::Delete, ANY, &path).is_err() {
                     let types = types_of(self.tx, tenant, id, None).await?;
                     for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
-                        self.check_on(Art::Delete, t, &path, id).await?;
+                        let r = self.check_on(Art::Delete, t, &path, id).await;
+                        self.hidden(id, r).await?;
                     }
                 }
                 if let Some(t) = self.blocked_types(Art::Delete, id, &path).await? {
-                    return Err(denied(Art::Delete, &t));
+                    let r = Err(denied(Art::Delete, &t));
+                    return self.hidden(id, r).await;
                 }
                 // a room is deleted only without child rooms and without a live object that lies
                 // only there; other objects lose their placement there
@@ -1408,6 +1595,14 @@ impl Exec<'_> {
                         return Err(denied(Art::Delete, &t));
                     }
                 }
+                // nothing frozen changes: the object, its parts, what points to them as a datum
+                let all = self.with_parts(id).await?;
+                for x in &all {
+                    self.delete_hits_frozen(*x).await?;
+                }
+                // a delete lock of someone else on the object or a part stops it; the caller's own
+                // go with the delete
+                self.check_delete_locks(&all).await?;
                 let mut todo = vec![id];
                 while let Some(x) = todo.pop() {
                     self.version_state(x, true).await?;
@@ -1418,6 +1613,34 @@ impl Exec<'_> {
                     todo.extend(self.parts_of(x).await?);
                     self.end_references(x).await?;
                 }
+            }
+            Op::Freeze { id } => {
+                let id = self.resolve(id)?;
+                if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                    return Err(not_found(id));
+                }
+                self.lock_parts(&[id], false).await?;
+                let (_, path) = self.live(id).await?;
+                // freeze on all types, or on each type the object carries (explicit ones); the
+                // right on the whole covers its parts; a block on a part stops it
+                if self.check(Art::Freeze, ANY, &path).is_err() {
+                    let types = types_of(self.tx, tenant, id, None).await?;
+                    for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
+                        self.check_on(Art::Freeze, t, &path, id).await?;
+                    }
+                }
+                for x in self.with_parts(id).await? {
+                    let (_, p) = self.live(x).await?;
+                    if let Some(t) = self.blocked_types(Art::Freeze, x, &p).await? {
+                        return Err(denied(Art::Freeze, &t));
+                    }
+                    let set = types_of(self.tx, tenant, x, None).await?;
+                    if let Some(t) = self.m.no_freeze(set.keys()) {
+                        return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen").with("id", x.to_string()).with("type", t));
+                    }
+                }
+                self.to_freeze.insert(id);
+                self.touched.insert(id);
             }
             Op::Move { id, room, from } => {
                 let id = self.resolve(id)?;
@@ -1487,6 +1710,10 @@ impl Exec<'_> {
                 }
                 let (rooms_a, pa) = self.live(a).await?;
                 let (rooms_b, pb) = self.live(b).await?;
+                // an existing object put into the rooms of a whole must be readable (as `place`)
+                if def.part_of && !self.new_objects.contains(&a) && !self.store.readable_on(self.tx, self.ctx, a).await? {
+                    return Err(not_found(a));
+                }
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb = types_of(self.tx, tenant, b, None).await?;
                 if !self.m.set_is_a(ta.keys(), &def.holder.type_name) {
@@ -1495,7 +1722,24 @@ impl Exec<'_> {
                 if !self.m.set_is_a(tb.keys(), &def.target.type_name) {
                     return Err(BaseError::invalid("reference.wrong_type", "target lacks the required type").with("reference", reference.clone()).with("type", def.target.type_name.clone()));
                 }
-                self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await?;
+                let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await;
+                let r = self.hidden(a, r).await;
+                let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
+                r?;
+                self.not_frozen(a, None).await?;
+                if def.is_datum(Side::Target) {
+                    self.not_frozen(b, None).await?;
+                }
+                // an existing object attached to a whole that gets frozen in this order is frozen
+                // with it: that needs `freeze` on its types (it is no part yet to take the right
+                // from its whole)
+                if def.part_of && !self.new_objects.contains(&a) && self.freezes_with(b).await? {
+                    for t in ta.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
+                        if !self.ctx.subject.may(Art::Freeze, t, &pa) {
+                            return Err(denied(Art::Freeze, t));
+                        }
+                    }
+                }
                 // a part lies where its whole lies: attaching an object that existed before the
                 // order needs `place` in each room of the whole it does not lie in yet; checked
                 // before anything is written
@@ -1586,8 +1830,20 @@ impl Exec<'_> {
                 if !self.m.table_types(&set.keys().cloned().collect()).contains(&def.owner) {
                     return Err(BaseError::invalid("type.no_such_part", "the object has no type with this text").with("textType", text_type.clone()));
                 }
-                if !self.new_objects.contains(&id) {
-                    self.check_on(Art::Write, &def.owner, &path, id).await?;
+                let frozen = self.is_frozen(id).await?;
+                if def.derived {
+                    // a derived text: `derive`, or on an object not frozen `write` as well
+                    if !self.new_objects.contains(&id) || frozen {
+                        let ok = self.allowed_on(Art::Derive, &def.owner, &path, id).await? || (!frozen && self.allowed_on(Art::Write, &def.owner, &path, id).await?);
+                        let r = if ok { Ok(()) } else { Err(denied(if frozen { Art::Derive } else { Art::Write }, &def.owner)) };
+                        self.hidden(id, r).await?;
+                    }
+                } else {
+                    if !self.new_objects.contains(&id) {
+                        let r = self.check_on(Art::Write, &def.owner, &path, id).await;
+                        self.hidden(id, r).await?;
+                    }
+                    self.not_frozen(id, Some(text_type)).await?;
                 }
                 let ended = self.tx
                     .execute("UPDATE text_part SET valid_to=$4 WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_to IS NULL", &[&tenant, &id, text_type, &self.txn])
@@ -1698,7 +1954,14 @@ impl Exec<'_> {
                 let (_, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb_types = types_of(self.tx, tenant, b, None).await?;
-                self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await?;
+                let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
+                let r = self.hidden(a, r).await;
+                let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
+                r?;
+                self.not_frozen(a, None).await?;
+                if def.is_datum(Side::Target) {
+                    self.not_frozen(b, None).await?;
+                }
                 self.tx
                     .execute(&format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id, &self.txn])
                     .await
@@ -2058,6 +2321,7 @@ impl Exec<'_> {
 
     pub(crate) async fn check_end_state(&mut self) -> Result<()> {
         self.restore_parent_links().await?;
+        self.freeze_marked().await?;
         self.check_unique_in_room().await?;
         let tenant = self.tenant();
         let mut violations: Vec<Value> = vec![];

@@ -474,8 +474,9 @@ impl Store {
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
     /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
     /// it (each explicit type of the object and its parts, no block); `delete`: on all types
-    /// (`*`) or on each explicit type, as a delete needs. With `only`, the right on that one
-    /// type of the object. Unknown or unreadable objects give false.
+    /// (`*`) or on each explicit type, as a delete needs; `freeze` likewise, and nothing on the
+    /// object or its parts may stop it; `derive` and `history`: on at least one type. With
+    /// `only`, the right on that one type of the object. Unknown or unreadable objects give false.
     pub async fn may_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art, only: Option<&str>) -> Result<bool> {
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
@@ -564,7 +565,7 @@ impl Store {
             // read and write reach a supertype part; delete and remove only a type of the object
             // itself (a supertype is neither detached nor moved on its own)
             let carried = match art {
-                Art::Read | Art::Write => self.model.table_types(&types.keys().cloned().collect()).contains(t),
+                Art::Read | Art::Write | Art::Derive | Art::History => self.model.table_types(&types.keys().cloned().collect()).contains(t),
                 _ => types.contains_key(t),
             };
             if !carried || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
@@ -574,8 +575,8 @@ impl Store {
         }
         let explicit: Vec<&String> = types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
         match art {
-            // read: any type of the object is visible
-            Art::Read => {
+            // read: any type of the object is visible; derive and history alike on any of its types
+            Art::Read | Art::Derive | Art::History => {
                 for t in self.model.table_types(&types.keys().cloned().collect()) {
                     if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj(c, ctx, art, &t, &path, id).await? {
                         return Ok(true);
@@ -601,6 +602,29 @@ impl Store {
                 }
                 for t in explicit {
                     if !self.may_obj(c, ctx, Art::Delete, t, &path, id).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // freeze: as a freeze checks it (no block on the object or a part, no part that cannot
+            // be frozen, freeze on all types or on each explicit type)
+            Art::Freeze => {
+                for x in std::iter::once(id).chain(self.parts_closure(c, ctx.tenant, id).await?) {
+                    let Some(p) = Self::live_places(c, ctx.tenant, x).await? else { continue };
+                    if self.blocked_on(c, ctx, Art::Freeze, x, &p).await?.is_some() {
+                        return Ok(false);
+                    }
+                    let tx = types_of(c, ctx.tenant, x, None).await?;
+                    if self.model.no_freeze(tx.keys()).is_some() {
+                        return Ok(false);
+                    }
+                }
+                if ctx.subject.may(Art::Freeze, i3cm_core::catalog::ANY, &path) {
+                    return Ok(true);
+                }
+                for t in explicit {
+                    if !self.may_obj(c, ctx, Art::Freeze, t, &path, id).await? {
                         return Ok(false);
                     }
                 }

@@ -180,6 +180,23 @@ impl Store {
                 .with("rooms", children.to_string())
                 .hint("move or purge the rooms inside the room first"));
         }
+        // what a frozen object points to through a datum end stays (as for a delete)
+        for r in &self.model.catalog.references {
+            let mut sides = vec![("b_id", "a_id")];
+            if r.is_datum(i3cm_core::catalog::Side::Target) {
+                sides.push(("a_id", "b_id"));
+            }
+            for (here, there) in sides {
+                let sql = format!(
+                    "SELECT x.{there} FROM {} x JOIN object_state f ON f.tenant_id=x.tenant_id AND f.object_id=x.{there} AND f.valid_to IS NULL AND f.frozen \
+                     WHERE x.tenant_id=$1 AND x.{here} = ANY($2) AND NOT (x.{there} = ANY($2)) AND x.valid_to IS NULL LIMIT 1",
+                    ref_table(r)
+                );
+                if let Some(row) = tx.query_opt(&sql, &[&tenant, &ids]).await.map_err(db)? {
+                    return Err(BaseError::conflict("object.frozen", "a frozen object points to the object").with("id", row.get::<_, Uuid>(0).to_string()).hint("frozen objects keep their data, and what they point to stays"));
+                }
+            }
+        }
         let carriers: i64 = tx.query_one("SELECT count(*) FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?.get(0);
         if carriers > 0 {
             return Err(BaseError::invalid("purge.carrier_in_use", "a carrier account of a module cannot be purged")

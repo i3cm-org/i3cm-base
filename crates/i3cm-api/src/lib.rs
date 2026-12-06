@@ -341,6 +341,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}", get(object).patch(update).delete(remove))
         .route("/v1/objects/{id}/types/{t}", post(attach).delete(detach))
         .route("/v1/objects/{id}/move", post(move_object))
+        .route("/v1/objects/{id}/freeze", post(freeze_object))
         .route("/v1/objects/{id}/versions", get(versions))
         .route("/v1/objects/{id}/ends/{end}", get(ends))
         .route("/v1/objects/{id}/content", get(get_content).put(put_content))
@@ -872,6 +873,10 @@ async fn detach(State(s): State<Store>, h: HeaderMap, Path((id, t)): Path<(Uuid,
 
 async fn move_object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<MoveBody>) -> R<Json<Value>> {
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Move { id: id.to_string(), room: b.room, from: b.from }], ..Default::default() }).await
+}
+
+async fn freeze_object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>) -> R<Json<Value>> {
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Freeze { id: id.to_string() }], ..Default::default() }).await
 }
 
 async fn link(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Json(b): Json<LinkBody>) -> R<Json<Value>> {

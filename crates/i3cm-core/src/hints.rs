@@ -214,6 +214,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ("object.fixed_room", "move a room with `move`; groups and memberships stay in the room they were created in"),
     ("object.last_room", "place the object in another room first, or use `move`"),
     ("object.not_in_room", "read the object's `rooms` and name one of them"),
+    ("object.frozen", "a frozen object keeps its data: write a new object that refers to it; derived texts are written with the right `derive`"),
+    ("object.no_freeze", "objects of this type cannot be frozen; freeze the objects that hold its data instead"),
     ("placement.owned", "the placement comes with the object's whole; take the whole out of the room or detach the part"),
     ("room.not_empty", "move or delete the room's objects first"),
     ("room.root_fixed", "the root room has no parent; move other rooms instead"),

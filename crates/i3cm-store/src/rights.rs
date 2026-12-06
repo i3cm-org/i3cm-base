@@ -17,7 +17,7 @@ use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
 /// What `me` may do with a type part: the rooms where rights act, rooms readable as objects
-/// through an assignment there, and the rights inherited from wholes.
+/// through an assignment there, and the rights that reach a part through its wholes.
 #[derive(Debug, Clone, Default)]
 pub struct Access {
     /// The type part the access is for (the table `x` of the queries).
@@ -28,25 +28,33 @@ pub struct Access {
     pub own_rooms: Vec<Uuid>,
     /// The tenant's root: a grant there covers every placed object without asking for its rooms.
     pub root: Uuid,
-    /// Parts that take the rights of their whole (`@inheritsRights`): per reference, the access
-    /// to the whole's type.
-    pub inherited: Vec<(String, Access)>,
+    /// Parts take the rights on their wholes: per group of placement origins
+    /// (`whole:<reference>:<level>`), the rooms where a right on a whole type up the chain acts.
+    pub wholes: Vec<WholeAccess>,
+}
+
+/// The rights reaching a part through the placements it has from its wholes: a placement whose
+/// origin is one of `origins` allows the part when it lies below a `grant` room (or `all`), unless
+/// one of those placements lies below a `block` room.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WholeAccess {
+    pub origins: Vec<String>,
+    pub all: bool,
+    pub grant: Vec<Uuid>,
+    pub block: Vec<Uuid>,
 }
 
 impl Access {
     pub fn is_empty(&self) -> bool {
-        self.sets.is_empty() && self.own_rooms.is_empty() && self.inherited.iter().all(|(_, w)| w.is_empty())
+        self.sets.is_empty() && self.own_rooms.is_empty() && self.wholes.is_empty()
     }
 }
 
-/// How deep rights are inherited from wholes (part of a part of …).
-const INHERIT_DEPTH: usize = 4;
-
-/// Outcome of the rights of `me` on one object, before inheritance from its whole.
+/// Outcome of the rights of `me` on one object, before the rights through its wholes.
 enum Direct {
     Yes,
     No,
-    /// A block stops it here; no inherited right helps.
+    /// A block stops it here; no right through a whole helps.
     Blocked,
 }
 
@@ -82,32 +90,19 @@ pub(crate) fn placed_below(n: usize) -> String {
     )
 }
 
+/// `EXISTS`: object `x` has a current placement with an origin in parameter `$o`, in a room below
+/// one of the rooms in parameter `$n` (any room when `n` is none).
+fn placed_by(o: usize, n: Option<usize>) -> String {
+    let rooms = n.map(|n| format!(" AND p.room_id = ANY(ARRAY(SELECT a.room_id FROM room_anc a WHERE a.anc_id = ANY(${n})))")).unwrap_or_default();
+    format!("EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.valid_to IS NULL AND p.origin = ANY(${o}){rooms})")
+}
+
 /// Creation time of the entry object `x`.
 const CREATED_AT: &str = "(SELECT ob.created_at FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id=x.object_id)";
 
 impl Store {
     /// The rooms under which `me` may perform `art` on type `t`.
     pub fn access(&self, ctx: &Ctx, art: Art, t: &str) -> Result<Access> {
-        self.access_at(ctx, art, t, 0)
-    }
-
-    /// References over which a part of type `t` takes the rights of its whole (read and write).
-    /// A reference held by a subtype of `t` counts too: the supertype part of such a part (its
-    /// attributes, content and texts) follows the whole as well; only objects that hold the
-    /// reference have a link, so other objects of `t` gain nothing.
-    pub(crate) fn inherit_refs(&self, art: Art, t: &str) -> Vec<&i3cm_core::catalog::RefDef> {
-        if !matches!(art, Art::Read | Art::Write) {
-            return vec![];
-        }
-        self.model
-            .catalog
-            .references
-            .iter()
-            .filter(|r| r.part_of && r.inherit_rights && r.target.type_name != i3cm_core::catalog::ANY && (r.holder.type_name == t || self.model.is_a(t, &r.holder.type_name) || self.model.is_a(&r.holder.type_name, t)))
-            .collect()
-    }
-
-    fn access_at(&self, ctx: &Ctx, art: Art, t: &str, depth: usize) -> Result<Access> {
         let mut a = Access { t: t.to_string(), root: ctx.root, ..Access::default() };
         // types of modules not active in the tenant do not exist for it
         if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
@@ -117,15 +112,40 @@ impl Store {
         if art == Art::Read && t == ROOM {
             a.own_rooms = ctx.subject.assigned_rooms.clone();
         }
-        if depth < INHERIT_DEPTH {
-            for r in self.inherit_refs(art, t) {
-                let w = self.access_at(ctx, art, &r.target.type_name, depth + 1)?;
-                if !w.is_empty() {
-                    a.inherited.push((r.name.clone(), w));
-                }
-            }
+        if art.on_object() && !a.sets.all {
+            a.wholes = self.whole_access(ctx, art, t);
         }
         Ok(a)
+    }
+
+    /// The rights reaching a part of type `t` through its wholes, grouped by equal room sets (in
+    /// most tenants one group per part type).
+    fn whole_access(&self, ctx: &Ctx, art: Art, t: &str) -> Vec<WholeAccess> {
+        let mut out: Vec<WholeAccess> = vec![];
+        for o in self.model.whole_plan(t).iter() {
+            let mut w = WholeAccess::default();
+            for wt in o.types.iter().filter(|wt| !ctx.inactive.contains(i3cm_core::Model::module_of(wt))) {
+                let s = ctx.subject.room_sets(art, wt);
+                w.all |= s.all;
+                w.grant.extend(s.grant);
+                w.block.extend(s.block);
+            }
+            if !w.all && w.grant.is_empty() {
+                continue;
+            }
+            w.grant.sort();
+            w.grant.dedup();
+            w.block.sort();
+            w.block.dedup();
+            if w.all {
+                w.grant.clear();
+            }
+            match out.iter_mut().find(|x| x.all == w.all && x.grant == w.grant && x.block == w.block) {
+                Some(x) => x.origins.push(o.origin.clone()),
+                None => out.push(WholeAccess { origins: vec![o.origin.clone()], ..w }),
+            }
+        }
+        out
     }
 
     /// ` AND NOT …` for the blocks of an access (none: empty).
@@ -137,21 +157,26 @@ impl Store {
         format!(" AND NOT {}", placed_below(params.len()))
     }
 
-    /// Condition on the part `x` for the rights inherited from its whole over reference `r`: the
-    /// whole is reached with its own access (inner `x` is the whole).
-    fn inherited_sql(&self, reference: &str, w: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
-        let def = self.model.ref_def(reference).ok_or_else(|| i3cm_core::BaseError::internal("inherited reference missing"))?;
-        let wtb = crate::schema::type_table(self.model.require_type(&w.t)?);
-        let whole = self.rights_clause(w, ctx, params)?;
-        Ok(format!(
-            "x.object_id IN (SELECT r0.a_id FROM {rt} r0 JOIN object_state s ON s.tenant_id=r0.tenant_id AND s.object_id=r0.b_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-             JOIN {wtb} x ON x.tenant_id=r0.tenant_id AND x.object_id=r0.b_id AND x.valid_to IS NULL AND x.deleted_at IS NULL \
-             WHERE r0.tenant_id=$1 AND r0.valid_to IS NULL AND {whole})",
-            rt = ref_table(def)
-        ))
+    /// Condition on the part `x` for the rights reaching it through its wholes: a placement it
+    /// has from them, below a room where a right on a whole type acts, and none below a block.
+    fn whole_sql(a: &Access, w: &WholeAccess, params: &mut Vec<Param>) -> String {
+        params.push(Box::new(w.origins.clone()));
+        let o = params.len();
+        let grant = if w.all || w.grant.contains(&a.root) {
+            None
+        } else {
+            params.push(Box::new(w.grant.clone()));
+            Some(params.len())
+        };
+        let mut s = placed_by(o, grant);
+        if !w.block.is_empty() {
+            params.push(Box::new(w.block.clone()));
+            s = format!("{s} AND NOT {}", placed_by(o, Some(params.len())));
+        }
+        s
     }
 
-    /// The direct (not inherited) branches of an access, each a condition on `x`.
+    /// The direct (not through wholes) branches of an access, each a condition on `x`.
     fn direct_branches(a: &Access, params: &mut Vec<Param>) -> Vec<String> {
         let mut out = vec![];
         if a.sets.all || a.sets.grant.contains(&a.root) {
@@ -170,11 +195,12 @@ impl Store {
 
     /// One boolean SQL condition on `x.object_id` (the object's state `s` joined as well, for
     /// callers that need it). Pushes its parameters; `$1` must be the tenant.
-    pub fn rights_clause(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
+    pub fn rights_clause(&self, a: &Access, _ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
         let mut parts = Self::direct_branches(a, params);
-        for (reference, w) in &a.inherited {
-            let s = self.inherited_sql(reference, w, ctx, params)?;
-            parts.push(format!("({s})"));
+        if !parts.iter().any(|p| p == "true") {
+            for w in &a.wholes {
+                parts.push(format!("({})", Self::whole_sql(a, w, params)));
+            }
         }
         let any = match parts.len() {
             0 => "false".to_string(),
@@ -187,10 +213,12 @@ impl Store {
 
     /// Branch conditions for a paged `UNION`: one per part of the access, each a condition on
     /// `x` without `OR`. Pushes the parameters.
-    pub fn rights_branches(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<Vec<String>> {
+    pub fn rights_branches(&self, a: &Access, _ctx: &Ctx, params: &mut Vec<Param>) -> Result<Vec<String>> {
         let mut out = Self::direct_branches(a, params);
-        for (reference, w) in &a.inherited {
-            out.push(self.inherited_sql(reference, w, ctx, params)?);
+        if !out.iter().any(|p| p == "true") {
+            for w in &a.wholes {
+                out.push(Self::whole_sql(a, w, params));
+            }
         }
         let blocks = Self::block_sql(a, params);
         if !blocks.is_empty() {
@@ -201,36 +229,39 @@ impl Store {
         Ok(out)
     }
 
-    /// May `me` perform `art` on type part `t` of object `id`, which lies at `places`?
+    /// May `me` perform `art` on type part `t` of object `id`, which lies at `places`? The same
+    /// answer as the list queries give with [`Store::rights_clause`].
     pub async fn may_obj<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
-        // the object itself, then (parts with `@inheritsRights`) its wholes, a few levels up
-        let mut todo: Vec<(String, Vec<Vec<Uuid>>, Uuid, usize)> = vec![(t.to_string(), places.to_vec(), id, 0)];
-        while let Some((t, places, id, depth)) = todo.pop() {
-            match self.may_obj_direct(ctx, art, &t, &places, id) {
-                Direct::Yes => return Ok(true),
-                Direct::Blocked => continue,
-                Direct::No => {}
-            }
-            if depth >= INHERIT_DEPTH {
-                continue;
-            }
-            for r in self.inherit_refs(art, &t) {
-                crate::read::trip();
-                let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
-                for row in c.query(&sql, &[&ctx.tenant, &id]).await.map_err(db)? {
-                    let w: Uuid = row.get(0);
-                    let Some(st) = crate::read::state_of(c, ctx.tenant, w, None).await? else { continue };
-                    if st.deleted.is_some() {
-                        continue;
-                    }
-                    todo.push((r.target.type_name.clone(), st.places, w, depth + 1));
-                }
-            }
+        match self.may_obj_direct(ctx, art, t, places, id) {
+            Direct::Yes => return Ok(true),
+            Direct::Blocked => return Ok(false),
+            Direct::No => {}
         }
-        Ok(false)
+        if !art.on_object() || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+            return Ok(false);
+        }
+        let wholes = self.whole_access(ctx, art, t);
+        if wholes.is_empty() {
+            return Ok(false);
+        }
+        // the placements the part has from its wholes, each with the room's ancestors
+        crate::read::trip();
+        let rows = c
+            .query(
+                "SELECT p.origin, array_agg(a.anc_id) FROM object_room p JOIN room_anc a ON a.tenant_id=p.tenant_id AND a.room_id=p.room_id \
+                 WHERE p.tenant_id=$1 AND p.object_id=$2 AND p.valid_to IS NULL AND p.origin LIKE 'whole:%' GROUP BY p.room_id, p.origin",
+                &[&ctx.tenant, &id],
+            )
+            .await
+            .map_err(db)?;
+        let rows: Vec<(String, Vec<Uuid>)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        Ok(wholes.iter().any(|w| {
+            let mine = || rows.iter().filter(|(o, _)| w.origins.contains(o));
+            mine().any(|(_, path)| w.all || path.iter().any(|r| w.grant.contains(r))) && !mine().any(|(_, path)| path.iter().any(|r| w.block.contains(r)))
+        }))
     }
 
-    /// The rights of `me` on this object's type part alone (no inheritance).
+    /// The rights of `me` on this object's type part alone (none through wholes).
     fn may_obj_direct(&self, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Direct {
         match ctx.subject.decide(art, t, places) {
             i3cm_core::rights::Decision::Blocked { .. } => Direct::Blocked,
@@ -642,6 +673,10 @@ impl Store {
                     params.len()
                 )
             }
+            Filter::Frozen(yes) => format!(
+                "{}EXISTS (SELECT 1 FROM object_state fz WHERE fz.tenant_id=x.tenant_id AND fz.object_id=x.object_id AND fz.valid_to IS NULL AND fz.frozen)",
+                if *yes { "" } else { "NOT " }
+            ),
             Filter::HasContent(yes) => {
                 let guard = self.content_guard(q, params)?.map(|r| format!("{r} AND ")).unwrap_or_default();
                 format!(

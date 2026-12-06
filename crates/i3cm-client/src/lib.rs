@@ -169,6 +169,21 @@ impl Order {
         self.ops.push(json!({"op": "text", "id": id.id_ref(), "textType": text_type, "content": content}));
         self
     }
+    /// End a text of an object (no current version afterwards, the history stays).
+    pub fn end_text(&mut self, id: impl IdRef, text_type: &str) -> &mut Self {
+        self.ops.push(json!({"op": "text", "id": id.id_ref(), "textType": text_type, "content": null}));
+        self
+    }
+    /// Freeze the object with its parts at the end of the order.
+    pub fn freeze(&mut self, id: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "freeze", "id": id.id_ref()}));
+        self
+    }
+    /// Put the object into one more room.
+    pub fn place(&mut self, id: impl IdRef, room: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "place", "id": id.id_ref(), "room": room.id_ref()}));
+        self
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -215,6 +230,11 @@ pub struct ObjectView {
     pub texts: Vec<String>,
     #[serde(rename = "_version", default)]
     pub version: i64,
+    /// Frozen: its data stay as they are (derived texts excepted; 0.12).
+    #[serde(default)]
+    pub frozen: bool,
+    #[serde(rename = "frozenVersion", default)]
+    pub frozen_version: Option<i64>,
 }
 
 impl ObjectView {

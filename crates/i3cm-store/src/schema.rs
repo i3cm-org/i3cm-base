@@ -67,7 +67,8 @@ ALTER TABLE lease ADD COLUMN IF NOT EXISTS wopi_lock_id text;
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS part boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS wopi_session (tenant_id uuid NOT NULL, hash text PRIMARY KEY, account uuid NOT NULL, object_id uuid NOT NULL, mode text NOT NULL, expires_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS wopi_buffer (tenant_id uuid NOT NULL, object_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, media_type text NOT NULL, lease_id text NOT NULL, account uuid NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, object_id));
-CREATE TABLE IF NOT EXISTS lease_break (tenant_id uuid NOT NULL, lease text NOT NULL, broken_by uuid NOT NULL, holder uuid NOT NULL, at timestamptz NOT NULL DEFAULT now());
+-- breaking a lock is a transaction of its own (`function = 'break'`) with a line in `txn_audit`
+DROP TABLE IF EXISTS lease_break;
 CREATE SEQUENCE IF NOT EXISTS filter_event_seq;
 CREATE TABLE IF NOT EXISTS filter_event (seq bigint PRIMARY KEY DEFAULT nextval('filter_event_seq'), tenant_id uuid NOT NULL, filter text NOT NULL, object_id uuid NOT NULL, kind text NOT NULL, type_name text NOT NULL, room_id uuid, at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS filter_event_by ON filter_event (tenant_id, filter, seq);
@@ -82,8 +83,8 @@ CREATE TABLE IF NOT EXISTS object_state (tenant_id uuid NOT NULL, object_id uuid
 CREATE UNIQUE INDEX IF NOT EXISTS object_state_cur ON object_state (tenant_id, object_id) WHERE valid_to IS NULL;
 CREATE INDEX IF NOT EXISTS object_state_room ON object_state (tenant_id, room_id) WHERE valid_to IS NULL AND deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS object_state_room_id ON object_state (tenant_id, room_id, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL;
--- placements: an object lies in one or more rooms (`origin`: '' its own, 'whole' through the
--- whole it is a part of); a room lies in its parent; versioned like the object's state
+-- placements: an object lies in one or more rooms (`origin`: '' its own, 'whole:<reference>:<level>'
+-- through the whole it is a part of); a room lies in its parent; versioned like the object's state
 CREATE TABLE IF NOT EXISTS object_room (tenant_id uuid NOT NULL, object_id uuid NOT NULL, room_id uuid NOT NULL, origin text NOT NULL DEFAULT '', valid_from bigint NOT NULL, valid_to bigint, PRIMARY KEY (tenant_id, object_id, room_id, origin, valid_from));
 CREATE UNIQUE INDEX IF NOT EXISTS object_room_cur ON object_room (tenant_id, object_id, room_id, origin) WHERE valid_to IS NULL;
 -- object_id only included: as a key column the planner skip-scans this index for lookups by
@@ -97,6 +98,8 @@ CREATE TABLE IF NOT EXISTS room_anc (tenant_id uuid NOT NULL, room_id uuid NOT N
 CREATE INDEX IF NOT EXISTS room_anc_down ON room_anc (tenant_id, anc_id, room_id);
 -- the room of an object's state is replaced by its placements
 ALTER TABLE object_state ALTER COLUMN room_id DROP NOT NULL;
+-- a frozen object keeps its data (derived texts excepted); freezing is a new state row
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'object_state' AND column_name = 'frozen') THEN ALTER TABLE object_state ADD COLUMN frozen boolean NOT NULL DEFAULT false; END IF; END $$;
 -- its indexes would only mislead the planner (every new row has no room)
 DROP INDEX IF EXISTS object_state_room;
 DROP INDEX IF EXISTS object_state_room_id;
@@ -320,7 +323,44 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
     if let Some(parent) = m.ref_def("base:Room.parent") {
         out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));
     }
+    out.push(whole_origin_migration(m.catalog.references.iter().filter(|r| r.part_of).map(|r| (r.name.clone(), ref_table(r))).collect()));
     out
+}
+
+/// Once per database: placements through a whole made by an earlier version (origin `whole`) get
+/// the reference and level they come through (`whole:<reference>:<level>`), level by level from
+/// the wholes that lie in the room on their own. Rows that fit no whole stay; the next change of
+/// the part's wholes closes them.
+fn whole_origin_migration(parts: Vec<(String, String)>) -> String {
+    let per_ref = parts
+        .iter()
+        .map(|(name, tb)| {
+            let name = name.replace('\'', "''");
+            format!(
+                "    INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from)
+      SELECT DISTINCT p.tenant_id, p.object_id, p.room_id, 'whole:{name}:' || lvl, p.valid_from FROM object_room p
+      JOIN {tb} l ON l.tenant_id=p.tenant_id AND l.a_id=p.object_id AND l.valid_to IS NULL
+      JOIN object_room w ON w.tenant_id=p.tenant_id AND w.object_id=l.b_id AND w.room_id=p.room_id AND w.valid_to IS NULL
+      WHERE p.origin='whole' AND p.valid_to IS NULL
+        AND (CASE WHEN lvl=1 THEN w.origin NOT LIKE 'whole%' ELSE w.origin LIKE 'whole:%' AND w.origin ~ (':' || (lvl-1) || '$') END)
+        AND NOT EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id
+          AND q.valid_to IS NULL AND q.origin LIKE 'whole:{name}:%')
+      ON CONFLICT DO NOTHING;
+"
+            )
+        })
+        .collect::<String>();
+    format!(
+        "DO $$ BEGIN
+IF to_regclass('kern_migration') IS NOT NULL AND to_regclass('object_room') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='whole-origin-0.12') THEN
+  FOR lvl IN 1..16 LOOP
+{per_ref}  END LOOP;
+  DELETE FROM object_room p WHERE p.origin='whole' AND p.valid_to IS NULL
+    AND EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id AND q.valid_to IS NULL AND q.origin LIKE 'whole:%');
+  INSERT INTO kern_migration (name) VALUES ('whole-origin-0.12');
+END IF;
+END $$;"
+    )
 }
 
 /// Once per database: placements and the room tree from the data of an earlier version (one room

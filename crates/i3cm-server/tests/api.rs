@@ -158,6 +158,7 @@ fn test_model() -> Model {
                 {"name": "t:read-receipt", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Receipt"], "room": "root"}]},
                 {"name": "t:read-stamp", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Stamp", "t:Scan"], "room": "root"}]},
                 {"name": "t:scan-editor", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["t:Scan"], "room": "root"}]},
+                {"name": "t:scan-not-pages", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Scan"], "room": "root"}, {"sign": "block", "art": ["read"], "types": ["t:Page"], "room": "root"}]},
                 {"name": "t:attach-sub", "rights": [{"sign": "+", "art": ["create", "write", "read"], "types": ["sample:MailAttachment"], "room": "tsub"},
                     {"sign": "+", "art": ["read", "write"], "types": ["sample:MailAttachment"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
@@ -1697,10 +1698,11 @@ async fn upload_assignment_needs_rights_and_a_commit() {
     env.admin.order(&o).await.unwrap();
 
     // an account without write right on the object cannot use a ticket there, and the ticket stays
+    // (it cannot read the object either: the object does not exist for it)
     let (_, lea) = env.person("lea-norights", &[]).await;
     let mut o = Order::new();
     o.content_ticket(d, &id, "text/plain", None);
-    assert_eq!(lea.order(&o).await.unwrap_err().error_id(), Some("rights.denied"));
+    assert_eq!(lea.order(&o).await.unwrap_err().error_id(), Some("object.not_found"));
 
     // the real order commits
     env.admin.order(&o).await.unwrap();
@@ -2323,7 +2325,12 @@ async fn locks_hold_objects() {
     // the admin breaks a lock held under another name: recorded
     c0.execute("UPDATE lease SET holder=$2 WHERE id=$1", &[&pg.lock.clone().unwrap(), &p]).await.unwrap();
     env.store.release_lock(&ctx, &pg.lock.clone().unwrap(), true).await.unwrap();
-    let n: i64 = c0.query_one("SELECT count(*) FROM lease_break WHERE lease=$1", &[&pg.lock.clone().unwrap()]).await.unwrap().get(0);
+    let target = format!("{} {}", pg.lock.clone().unwrap(), p);
+    let n: i64 = c0
+        .query_one("SELECT count(*) FROM txn_audit a JOIN txn t ON t.tenant_id=a.tenant_id AND t.id=a.txn WHERE a.action='break' AND a.target=$1 AND t.function='break' AND t.seq IS NOT NULL", &[&target])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(n, 1);
 }
 
@@ -4189,8 +4196,9 @@ async fn written_batch_references_combined_filters_and_end_paging() {
     let big = v["created"]["big"].as_str().unwrap().to_string();
     let v: Value = post("/v1/objects/batch", json!({"ids": [big], "references": true})).await.unwrap().json().await.unwrap();
     assert_eq!(v["objects"][0]["referencesTruncated"], json!(["pages"]), "the admin reads all 101: {v}");
+    // (pages are parts of the scan: a block keeps them from the reader)
     let (rid, reader) = env.person("scanreader", &[]).await;
-    env.admin.assign("t:scan-editor", rid).await.unwrap();
+    env.admin.assign("t:scan-not-pages", rid).await.unwrap();
     let r = http.post(format!("{base}/v1/objects/batch")).bearer_auth(reader.token()).json(&json!({"ids": [big], "references": true})).send().await.unwrap();
     let v: Value = r.json().await.unwrap();
     assert!(v["objects"][0].get("referencesTruncated").is_none(), "nothing readable was cut: {v}");

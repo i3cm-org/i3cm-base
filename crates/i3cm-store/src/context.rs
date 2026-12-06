@@ -150,7 +150,8 @@ impl Store {
                 "+" => Sign::Plus,
                 _ => Sign::Block,
             };
-            let arts: Vec<Art> = r.get::<_, Vec<String>>(2).iter().filter_map(|a| Art::parse(a)).collect();
+            // `*` names every art: expanded here, so the arts a drone never holds can be taken out
+            let arts: Vec<Art> = Art::expand(&r.get::<_, Vec<String>>(2).iter().filter_map(|a| Art::parse(a)).collect::<Vec<_>>());
             // a right on a type applies to that type's part of every object carrying it, also
             // of objects of a subtype (their supertype part); never to the subtype's own part
             let types: Vec<String> = r.get(3);

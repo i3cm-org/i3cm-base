@@ -705,6 +705,10 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
             Some(("content", types_of(uid).await?, Some(uid), None))
         }
+        Op::Freeze { id } => {
+            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            Some(("freeze", types_of(uid).await?, Some(uid), None))
+        }
         Op::Text { id, text_type, .. } | Op::SetText { id, text_type, .. } => {
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
             Some(("text", types_of(uid).await?, Some(uid), Some(text_type.clone())))
@@ -981,7 +985,8 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     if let Some((on, types, id, tt)) = &ev {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
             let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
-            hook_frame(rt, shared, ctx, module, &h.op, depth, false, params).await?;
+            // before freezing the hook may still write (render, complete the object)
+            hook_frame(rt, shared, ctx, module, &h.op, depth, *on == "freeze", params).await?;
         }
     }
     let link_params = |phase: &str, h: &HookDef, (on, _, id, end, other, reference): &LinkEvent| {
@@ -1018,6 +1023,23 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
             }
             noted.push((module, &h.op, p.clone()));
             shared.note_commit(module, &h.op, id, p);
+        }
+        // created with an `@autoFreeze` type: it is frozen at the end of the order, so the freeze
+        // hooks run as for the operation `freeze`
+        if *on == "create" && created.is_some() && rt.model.auto_freezes(types.iter()) {
+            for (module, h) in hooks_for(&rt.model, &ctx.inactive, "freeze", "before", types, None) {
+                let params = json!({ "phase": "before", "on": "freeze", "type": h.type_name, "id": id, "textType": null, "deleted": false, "op": op_json });
+                hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
+            }
+            let mut noted: Vec<(&str, &str, Value)> = vec![];
+            for (module, h) in hooks_for(&rt.model, &ctx.inactive, "freeze", "commit", types, None) {
+                let p = json!({ "phase": "commit", "on": "freeze", "type": h.type_name, "id": id, "textType": null });
+                if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
+                    continue;
+                }
+                noted.push((module, &h.op, p.clone()));
+                shared.note_commit(module, &h.op, id, p);
+            }
         }
     }
     for le in &links {
@@ -1633,8 +1655,8 @@ impl HostConnection for HostState {
             None => (art, None),
         };
         use i3cm_core::catalog::Art;
-        let Some(art) = Art::parse(&art).filter(|a| matches!(a, Art::Read | Art::Write | Art::Remove | Art::Delete | Art::Create)) else {
-            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove, delete or create@ns:Type").with("art", art))));
+        let Some(art) = Art::parse(&art).filter(|a| matches!(a, Art::Read | Art::Write | Art::Remove | Art::Delete | Art::Create | Art::Freeze | Art::Derive | Art::History)) else {
+            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove, delete, freeze, derive, history or create@ns:Type").with("art", art))));
         };
         // create names the type: create@ns:Type
         if art == Art::Create && only.is_none() {

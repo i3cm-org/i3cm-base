@@ -231,6 +231,8 @@ pub enum Filter {
     Text(String, bool),
     /// The object has content.
     HasContent(bool),
+    /// The object is frozen (`_frozen = true`) or not (`_frozen = false`).
+    Frozen(bool),
     And(Box<Filter>, Box<Filter>),
     Or(Box<Filter>, Box<Filter>),
     Not(Box<Filter>),
@@ -304,6 +306,11 @@ impl Filter {
             _ => false,
         }
     }
+}
+
+/// `_frozen`: whether the object is frozen.
+fn is_frozen(e: &Expr) -> bool {
+    matches!(e, Expr::Member(None, n) if n == "_frozen")
 }
 
 /// Where a filter comes from: catalog definitions may use paths freely; a free query over the
@@ -683,6 +690,15 @@ impl Lower<'_> {
                     self.lit_fits(&o, v)?;
                 }
                 Ok(Filter::In(o, vals))
+            }
+            Expr::Bin(op, a, b) if is_frozen(a) || is_frozen(b) => {
+                let other = if is_frozen(a) { b } else { a };
+                let yes = match (other.as_ref(), *op) {
+                    (Expr::Lit(serde_json::Value::Bool(v)), "=") => *v,
+                    (Expr::Lit(serde_json::Value::Bool(v)), "!=") => !*v,
+                    _ => return Err(self.bad("path.bad_filter", "`_frozen` is compared with = or != to true or false")),
+                };
+                Ok(Filter::Frozen(yes))
             }
             Expr::Bin(op, a, b) if ["=", "!=", "<", "<=", ">", ">="].contains(op) => {
                 let l = self.operand(t, a)?;

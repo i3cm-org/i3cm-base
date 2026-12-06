@@ -169,6 +169,12 @@ pub struct ObjectView {
     /// `expectVersions` or `If-Match` to write only if nobody changed the object since.
     #[serde(rename = "_version")]
     pub version: i64,
+    /// Frozen: its data stay as they are (derived texts excepted).
+    #[serde(default)]
+    pub frozen: bool,
+    /// The version in which the object was frozen.
+    #[serde(rename = "frozenVersion", default)]
+    pub frozen_version: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,7 +358,17 @@ impl Store {
             let (n, d) = self.i18n.names(lang, t, &merged);
             types.push(Shown { type_name: t.clone(), implied: *implied, display_name: n, display_description: d });
         }
-        let obj = c.query_one("SELECT created_by, created_at, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
+        // with the version it was frozen in (at or before `at`): freezing is never undone
+        let obj = c
+            .query_one(
+                "SELECT created_by, created_at, coalesce(last_txn, created_txn), \
+                 (SELECT min(f.valid_from) FROM object_state f WHERE f.tenant_id=o.tenant_id AND f.object_id=o.id AND f.frozen AND f.valid_from <= coalesce($3, f.valid_from)) \
+                 FROM object o WHERE tenant_id=$1 AND id=$2",
+                &[&ctx.tenant, &id, &at],
+            )
+            .await
+            .map_err(db)?;
+        let frozen_version: Option<i64> = obj.get(3);
         let content_type = tables.iter().find(|t| self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false) && readable.contains_key(*t));
         let content = if content_type.is_some() {
             let sql = format!(
@@ -375,8 +391,23 @@ impl Store {
             Some(v) => c.query(&sql, &[&ctx.tenant, &id, &v]).await,
         }
         .map_err(db)?;
-        for r in rows {
-            let tt: String = r.get(0);
+        // derived texts are always read as they are now, also at an earlier version
+        let derived_now: Vec<String> = if at.is_some() && self.model.catalog.text_types.iter().any(|t| t.derived) {
+            c.query("SELECT text_type FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get::<_, String>(0))
+                .filter(|tt| self.model.text_type(tt).is_some_and(|d| d.derived))
+                .collect()
+        } else {
+            vec![]
+        };
+        let at_version = rows.iter().map(|r| r.get::<_, String>(0)).filter(|tt| at.is_none() || !self.model.text_type(tt).is_some_and(|d| d.derived));
+        let mut all: Vec<String> = at_version.chain(derived_now).collect();
+        all.sort();
+        all.dedup();
+        for tt in all {
             if let Some(def) = self.model.text_type(&tt) {
                 if readable.contains_key(&def.owner) {
                     texts.push(tt);
@@ -418,7 +449,7 @@ impl Store {
         // the first visible room; none visible: the first placement (0.11 always named the room;
         // only its id, no data of it)
         let room = rooms.first().or(st.rooms.first()).copied().unwrap_or_default();
-        Ok(ObjectView { id, room, rooms, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version })
+        Ok(ObjectView { id, room, rooms, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version, frozen: frozen_version.is_some(), frozen_version })
     }
 
     /// The type that names an object: an attached (not implied) type that is not a facet of
@@ -741,7 +772,7 @@ impl Store {
     }
 
     /// Every order that changed the object (raised `_version`), oldest first, with time and
-    /// account and what changed (`kinds`: `created`, `state`, `attributes`, `type`, `content`,
+    /// account and what changed (`kinds`: `created`, `state`, `frozen`, `attributes`, `type`, `content`,
     /// `text`, `reference`). A change the caller may not see in any detail is listed as
     /// `kinds: ["hidden"]`, without account, so the list and `_version` always agree.
     pub async fn versions(&self, ctx: &Ctx, id: Uuid) -> Result<Vec<Value>> {
@@ -810,7 +841,12 @@ impl Store {
         for (sql, kind) in [
             ("SELECT created_txn FROM object WHERE tenant_id=$1 AND id=$2", "created"),
             ("SELECT txn FROM object_change WHERE tenant_id=$1 AND object_id=$2 AND kind = 0", ""),
-            ("SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id=$2", "state"),
+            // the row that froze the object shows as `frozen`, the others as `state`
+            (
+                "SELECT valid_from FROM object_state s WHERE tenant_id=$1 AND object_id=$2 AND NOT (frozen AND NOT EXISTS (SELECT 1 FROM object_state e WHERE e.tenant_id=s.tenant_id AND e.object_id=s.object_id AND e.frozen AND e.valid_from < s.valid_from))",
+                "state",
+            ),
+            ("SELECT valid_from FROM object_state s WHERE tenant_id=$1 AND object_id=$2 AND frozen AND NOT EXISTS (SELECT 1 FROM object_state e WHERE e.tenant_id=s.tenant_id AND e.object_id=s.object_id AND e.frozen AND e.valid_from < s.valid_from)", "frozen"),
             ("SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2 UNION SELECT valid_to FROM content WHERE tenant_id=$1 AND object_id=$2", "content"),
         ] {
             let rs = c.query(sql, &p).await.map_err(db)?;
@@ -874,7 +910,7 @@ impl Store {
                 continue;
             }
             let visible = match kind {
-                "created" | "state" => whole,
+                "created" | "state" | "frozen" => whole,
                 "content" => content_visible,
                 "type" | "attributes" => detail.as_ref().map(|t| self.model.table_types(&[t.clone()].into_iter().collect()).iter().any(|x| readable.contains(x))).unwrap_or(false),
                 "text" => detail.as_ref().and_then(|tt| self.model.text_type(tt)).map(|d| readable.contains(&d.owner)).unwrap_or(false),

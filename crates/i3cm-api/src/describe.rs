@@ -24,6 +24,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/objects/{id}/types/{t}", "Attach a type"),
     ("delete", "/v1/objects/{id}/types/{t}", "Detach a type"),
     ("post", "/v1/objects/{id}/move", "Move to another room"),
+    ("post", "/v1/objects/{id}/freeze", "Freeze with its parts: the data stay as they are"),
     ("get", "/v1/objects/{id}/versions", "History"),
     ("get", "/v1/objects/{id}/ends/{end}", "Objects at a reference end"),
     ("get", "/v1/objects/{id}/content", "Binary content, streamed, with Range"),

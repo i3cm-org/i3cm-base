@@ -33,7 +33,7 @@ impl EffRight {
     pub fn covers(&self, art: Art, type_name: &str) -> bool {
         // write includes read for a granted right only: a block names exactly what it stops (a
         // sealed object stays readable under `block write`)
-        let art_ok = self.arts.contains(&art) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
+        let art_ok = self.arts.contains(&art) || self.arts.contains(&Art::All) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
         let type_ok = self.types.iter().any(|t| t == type_name || t == ANY);
         art_ok && type_ok
     }

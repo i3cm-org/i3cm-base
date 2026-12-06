@@ -270,9 +270,34 @@ pub enum Art {
     Remove,
     Delete,
     Grant,
+    /// Freeze an object: from then on its data stay as they are.
+    Freeze,
+    /// Write derived texts (`derived` text types), also on a frozen object.
+    Derive,
+    /// Read earlier versions of an object.
+    History,
+    /// Every art (`*` in a profile): expanded into [`Art::EVERY`] when rights are loaded.
+    #[serde(rename = "*")]
+    All,
 }
 
 impl Art {
+    /// Every art a right can name, without the joker.
+    pub const EVERY: [Art; 10] = [Art::Read, Art::Write, Art::Create, Art::Place, Art::Remove, Art::Delete, Art::Grant, Art::Freeze, Art::Derive, Art::History];
+
+    /// Arts checked on an object (not on a room or a type): a part takes them from its whole.
+    pub fn on_object(&self) -> bool {
+        matches!(self, Art::Read | Art::Write | Art::Delete | Art::Freeze | Art::Derive | Art::History)
+    }
+
+    /// The arts of a right with the joker `*` expanded, each once.
+    pub fn expand(arts: &[Art]) -> Vec<Art> {
+        if !arts.contains(&Art::All) {
+            return arts.to_vec();
+        }
+        Art::EVERY.to_vec()
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Art::Read => "read",
@@ -282,6 +307,10 @@ impl Art {
             Art::Remove => "remove",
             Art::Delete => "delete",
             Art::Grant => "grant",
+            Art::Freeze => "freeze",
+            Art::Derive => "derive",
+            Art::History => "history",
+            Art::All => "*",
         }
     }
     pub fn parse(s: &str) -> Option<Art> {
@@ -308,6 +337,12 @@ pub struct TypeDef {
     /// Attributes (own or inherited) unique per room among the objects carrying this type.
     #[serde(rename = "uniqueInRoom", default, skip_serializing_if = "Vec::is_empty")]
     pub unique_in_room: Vec<String>,
+    /// An object created with this type is frozen at the end of the creating order (`@autoFreeze`).
+    #[serde(rename = "autoFreeze", default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_freeze: bool,
+    /// An object carrying this type cannot be frozen (`@noFreeze`).
+    #[serde(rename = "noFreeze", default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_freeze: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,8 +411,8 @@ pub struct RefDef {
     pub target: End,
     #[serde(rename = "partOf")]
     pub part_of: bool,
-    /// The part (holder) is read and written with the rights the caller has on the whole
-    /// (target); only with `partOf` (`@inheritsRights`).
+    /// The part (holder) takes every right the caller has on the whole (target): always with
+    /// `partOf` (set when the model is built; `@inheritsRights` is accepted and changes nothing).
     #[serde(rename = "inheritRights", default, skip_serializing_if = "std::ops::Not::not")]
     pub inherit_rights: bool,
     pub ordered: bool,
@@ -429,6 +464,10 @@ pub struct TextTypeDef {
     /// Searched by `grep` (default); off for texts such as the OCR layer of a scan.
     #[serde(default = "yes")]
     pub grep: bool,
+    /// Derived from the object (`@derivedTexts`: a rendering, OCR): written with the art `derive`,
+    /// also on a frozen object. Otherwise the text is content and freezes with the object.
+    #[serde(default)]
+    pub derived: bool,
 }
 
 /// Which side of a reference an end belongs to.
@@ -456,6 +495,8 @@ pub struct Model {
     pub untrusted: Vec<String>,
     /// Modules loaded from the image's bundle (byte for byte), not from an installed package.
     pub bundled: Vec<String>,
+    /// Per type part, the placements a part has through its wholes (see [`Model::whole_plan`]).
+    whole_plans: std::sync::Mutex<HashMap<String, std::sync::Arc<Vec<WholeOrigin>>>>,
     /// The checked code of the modules loaded from a trusted package or from the image's bundle:
     /// what the code and browser files must be when they are read for use (a file changed after
     /// the check is refused). Modules without an entry were loaded unchecked.
@@ -463,6 +504,29 @@ pub struct Model {
     /// The module parts were checked for production (no unsigned packages): browser files are
     /// then served only for modules in [`Model::code`], never unchecked ones.
     pub checking: bool,
+}
+
+/// How many levels of wholes a part takes its rights from (part of a part of …): a part deeper
+/// down still lies where its wholes lie, but needs rights of its own.
+pub const INHERIT_DEPTH: usize = 4;
+
+/// One origin of the placements a part has through its wholes: `whole:<reference>:<level>`, and
+/// the whole types up the chain whose rights reach a placement of that origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholeOrigin {
+    pub origin: String,
+    pub types: Vec<String>,
+}
+
+/// The origin of a placement a part has through its whole over `reference` at `level` (1: the
+/// whole lies there on its own).
+pub fn whole_origin(reference: &str, level: usize) -> String {
+    format!("whole:{reference}:{level}")
+}
+
+/// The level of a placement through a whole (`whole:<reference>:<level>`); none for other origins.
+pub fn whole_level(origin: &str) -> Option<usize> {
+    origin.strip_prefix("whole:")?.rsplit_once(':')?.1.parse().ok()
 }
 
 /// The checksums (SHA-256, hex) a module's files had when its package or bundle was checked.
@@ -539,6 +603,10 @@ impl Model {
         for r in catalog.references.iter_mut() {
             r.holder.kind = r.end_kind(Side::Holder).to_string();
             r.target.kind = r.end_kind(Side::Target).to_string();
+            // a part always takes the rights on its whole (a whole of any type has none to give)
+            if r.part_of && r.target.type_name != ANY {
+                r.inherit_rights = true;
+            }
         }
         if let Some((module, how)) = guardian_outside_base(&catalog) {
             return Err(BaseError::invalid("profile.guardian_not_allowed", "only the module base brings guardian profiles").with("module", module).with("profile", how));
@@ -561,7 +629,7 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false };
+        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false };
         crate::checker::check(&m)?;
         let mut relevant: HashSet<String> = HashSet::new();
         for p in m.profiles() {
@@ -848,5 +916,72 @@ impl Model {
 
     pub fn text_type(&self, name: &str) -> Option<&TextTypeDef> {
         self.catalog.text_types.iter().find(|t| t.name == name)
+    }
+
+    /// Does an object carrying `set` carry a type (or a subtype of one) marked `@autoFreeze`?
+    pub fn auto_freezes<'a>(&self, set: impl IntoIterator<Item = &'a String>) -> bool {
+        set.into_iter().any(|t| self.ancestors(t).iter().any(|d| d.auto_freeze))
+    }
+
+    /// The first type of `set` (or a supertype) marked `@noFreeze`.
+    pub fn no_freeze<'a>(&self, set: impl IntoIterator<Item = &'a String>) -> Option<String> {
+        set.into_iter().find_map(|t| self.ancestors(t).iter().find(|d| d.no_freeze).map(|d| d.name.clone()))
+    }
+
+    /// References over which an object with type part `t` can be a part: the part references
+    /// held by `t`, a supertype or a subtype of it (the supertype part of such a part follows
+    /// the whole as well), with a concrete whole type.
+    pub fn part_refs(&self, t: &str) -> Vec<&RefDef> {
+        self.catalog
+            .references
+            .iter()
+            .filter(|r| r.part_of && r.target.type_name != ANY && (r.holder.type_name == t || self.is_a(t, &r.holder.type_name) || self.is_a(&r.holder.type_name, t)))
+            .collect()
+    }
+
+    /// The placements a part with type part `t` can have through its wholes, up to
+    /// [`INHERIT_DEPTH`] levels: per origin, the whole types whose rights reach such a placement
+    /// (the immediate whole, and at deeper levels the wholes above it). Computed once per type.
+    pub fn whole_plan(&self, t: &str) -> std::sync::Arc<Vec<WholeOrigin>> {
+        if let Some(p) = self.whole_plans.lock().unwrap_or_else(|e| e.into_inner()).get(t) {
+            return p.clone();
+        }
+        let p = std::sync::Arc::new(self.plan_down(t, INHERIT_DEPTH));
+        self.whole_plans.lock().unwrap_or_else(|e| e.into_inner()).insert(t.to_string(), p.clone());
+        p
+    }
+
+    fn plan_down(&self, t: &str, depth: usize) -> Vec<WholeOrigin> {
+        let mut out: Vec<WholeOrigin> = vec![];
+        if depth == 0 {
+            return out;
+        }
+        for r in self.part_refs(t) {
+            let w = &r.target.type_name;
+            out.push(WholeOrigin { origin: whole_origin(&r.name, 1), types: vec![w.clone()] });
+            for up in self.plan_down(w, depth - 1) {
+                let Some(level) = whole_level(&up.origin) else { continue };
+                let origin = whole_origin(&r.name, level + 1);
+                let mut types = vec![w.clone()];
+                for x in up.types {
+                    if !types.contains(&x) {
+                        types.push(x);
+                    }
+                }
+                // one origin, several chains (a whole that is itself part of several wholes):
+                // the union of their types
+                match out.iter_mut().find(|o| o.origin == origin) {
+                    Some(o) => {
+                        for x in types {
+                            if !o.types.contains(&x) {
+                                o.types.push(x);
+                            }
+                        }
+                    }
+                    None => out.push(WholeOrigin { origin, types }),
+                }
+            }
+        }
+        out
     }
 }

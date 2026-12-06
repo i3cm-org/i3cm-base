@@ -50,14 +50,23 @@ export function hasContent(_mediaType?: string): ClassDeco { return noopC; }
 export function texts(..._defs: string[]): ClassDeco { return noopC; }
 /** Text types of this class (by name) that `grep` does not search, e.g. the OCR of a scan. */
 export function noGrep(..._names: string[]): ClassDeco { return noopC; }
+/** Text types of this class or a supertype (by name) that are derived from the object (a
+ *  rendering, OCR): written with the art `derive`, also on a frozen object. Every other text type
+ *  is content and freezes with the object. */
+export function derivedTexts(..._names: string[]): ClassDeco { return noopC; }
+/** An object created with this type is frozen at the end of the order that creates it (no right
+ *  `freeze` needed; the module's freeze hooks run). Not on types attached to other objects. */
+export const autoFreeze: ClassDeco = noopC;
+/** An object carrying this type cannot be frozen (`object.no_freeze`). */
+export const noFreeze: ClassDeco = noopC;
 
 /* ---------- field decorators ---------- */
 /** Minimum number of entries for a list reference at this end. */
 export function min(_n: number): FieldDeco { return noopF; }
 /** "Part of": this object is a part of the referenced whole. */
 export const partOf: FieldDeco = noopF;
-/** With `@partOf`: the part is read and written with the rights the caller has on its whole (a
- *  right on the whole's type reaches the part; a block on the part's type still stops it). */
+/** @deprecated Redundant (typecat notes it): a part always takes every right the caller has on its
+ *  whole (a block on the part's type still stops it). */
 export const inheritsRights: FieldDeco = noopF;
 /** @deprecated Ignored (typecat warns): a reference is rights-relevant when a profile's rights path runs over it. */
 export const rightsRelevant: FieldDeco = noopF;
@@ -81,7 +90,8 @@ export function uniqueIn(_scope: "room", _attr?: string): any { return _attr ===
 
 /* ---------- rooms and profiles ---------- */
 export type Sign = "+" | "-" | "block";
-export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant";
+/** `*` names every art. */
+export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant" | "freeze" | "derive" | "history" | "*";
 /** `when`: condition in the filter language, e.g. `"status = 'submitted' and applicant.team.leader = %me"`
  *  or a named filter `"@submitted"` (plus rights on named types only). */
 export interface RightDef { sign: Sign; art: Art[]; types: string[]; room: string; when?: string }
@@ -108,6 +118,9 @@ export type HookDef =
   /** A link at end `end` of an object of `type` is made or ended. */
   | { type: string; on: "link" | "unlink"; end: string; phase?: "before" | "after" | "commit"; op: string }
   | { filter: string; on: "enter" | "leave"; phase?: "after"; op: string }
+  /** Freezing an object of `type`: `before` at the operation (the hook may still write the object
+   *  and its parts), `commit` on the frozen end state. Also for `@autoFreeze` types at creation. */
+  | { type: string; on: "freeze"; phase: "before" | "commit"; op: string }
   /** Lifecycle: once per tenant, as the module's (first) carrier, in the order that activates the
    *  module (`activate`, params `{ on, module, version }`) or brings a new module version into the
    *  tenant (`upgrade`, params `{ on, module, from, to }`). A failing hook refuses the activation or

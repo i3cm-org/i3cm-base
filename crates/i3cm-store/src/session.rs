@@ -37,6 +37,8 @@ struct State {
     locked: BTreeSet<Uuid>,
     /// Locked objects whose version this order has raised (placements alone do not).
     bumped: BTreeSet<Uuid>,
+    /// Objects to freeze at the end of the order.
+    to_freeze: BTreeSet<Uuid>,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.
@@ -256,12 +258,13 @@ impl Session {
             promote: st.promote,
             locked: st.locked,
             bumped: st.bumped,
+            to_freeze: st.to_freeze,
         };
         let res = ex.apply(op).await;
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -361,6 +364,7 @@ impl Session {
                 promote: vec![],
                 locked: st.locked,
                 bumped: st.bumped,
+                to_freeze: st.to_freeze,
             };
             let res = match admin {
                 Ok(()) => ex.check_end_state().await,
