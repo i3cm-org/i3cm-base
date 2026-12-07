@@ -125,6 +125,23 @@ test("text types are searched by grep unless named in @noGrep", () => {
   assert.throws(() => buildCatalog(unknown), (e) => e.id === "typecat.unknown_text");
 });
 
+test("@searchable marks attributes with a weight, @noSearch leaves text types out of the search", () => {
+  const dir = tmpTypes({
+    "modules/x/module.ts": mod("x"),
+    "modules/x/types.ts": `import { ns, texts, noSearch, searchable, Int } from "../../lib";\n@ns("x") @noSearch("ocr") @texts("body:text/markdown", "ocr:text/plain")\nexport class Page { @searchable("A") title!: string; @searchable customer?: string; n?: Int; }\n`,
+  });
+  const cat = buildCatalog(dir);
+  const page = cat.types.find((t) => t.name === "x:Page");
+  assert.deepEqual(page.attributes.map((a) => [a.name, a.searchable]), [["title", "A"], ["customer", "B"], ["n", undefined]]);
+  assert.deepEqual(cat.textTypes.map((t) => [t.name, t.search, t.grep]), [["x:body", undefined, true], ["x:ocr", false, true]]);
+  const number = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, searchable, Int } from "../../lib";\n@ns("x")\nexport class A { @searchable n!: Int; }\n` });
+  assert.throws(() => buildCatalog(number), (e) => e.id === "typecat.bad_searchable");
+  const weight = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, searchable } from "../../lib";\n@ns("x")\nexport class A { @searchable("E" as any) t!: string; }\n` });
+  assert.throws(() => buildCatalog(weight), (e) => e.id === "typecat.bad_searchable");
+  const unknown = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, texts, noSearch } from "../../lib";\n@ns("x") @noSearch("b") @texts("a:text/plain")\nexport class A { t!: string; }\n` });
+  assert.throws(() => buildCatalog(unknown), (e) => e.id === "typecat.unknown_text");
+});
+
 // Module repos outside the kernel: i3cm/module.ts with types/, aspects/, i18n/, ui/ below it.
 const demoRepo = path.join(here, "fixtures/demo-module");
 

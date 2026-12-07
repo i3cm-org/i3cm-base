@@ -24,11 +24,54 @@ pub fn parse_check(module: &str, lang: &str, src: &str) -> Result<()> {
 
 pub struct I18n {
     bundles: BTreeMap<String, FluentBundle<FluentResource>>,
+    /// Per message id, the variables its value or attributes use, over all languages.
+    vars: BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+/// The variables (`$name`) an expression uses, nested ones included.
+fn inline_vars(e: &fluent_syntax::ast::InlineExpression<&str>, out: &mut std::collections::BTreeSet<String>) {
+    use fluent_syntax::ast::InlineExpression as I;
+    match e {
+        I::VariableReference { id } => {
+            out.insert(id.name.to_string());
+        }
+        I::FunctionReference { arguments, .. } | I::TermReference { arguments: Some(arguments), .. } => {
+            for a in &arguments.positional {
+                inline_vars(a, out);
+            }
+            for a in &arguments.named {
+                inline_vars(&a.value, out);
+            }
+        }
+        I::Placeable { expression } => expr_vars(expression, out),
+        _ => {}
+    }
+}
+
+fn expr_vars(e: &fluent_syntax::ast::Expression<&str>, out: &mut std::collections::BTreeSet<String>) {
+    match e {
+        fluent_syntax::ast::Expression::Inline(i) => inline_vars(i, out),
+        fluent_syntax::ast::Expression::Select { selector, variants } => {
+            inline_vars(selector, out);
+            for v in variants {
+                pattern_vars(&v.value, out);
+            }
+        }
+    }
+}
+
+fn pattern_vars(p: &fluent_syntax::ast::Pattern<&str>, out: &mut std::collections::BTreeSet<String>) {
+    for el in &p.elements {
+        if let fluent_syntax::ast::PatternElement::Placeable { expression } = el {
+            expr_vars(expression, out);
+        }
+    }
 }
 
 impl I18n {
     pub fn new(model: &Model) -> Result<I18n> {
         let mut bundles: BTreeMap<String, FluentBundle<FluentResource>> = BTreeMap::new();
+        let mut vars: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
         for m in &model.catalog.modules {
             for (lang, src) in &m.i18n {
                 let id: LanguageIdentifier = lang.parse().map_err(|_| BaseError::invalid("i18n.lang", "unknown language tag").with("lang", lang.clone()))?;
@@ -44,10 +87,32 @@ impl I18n {
                     b
                 });
                 let res = FluentResource::try_new(src.clone()).map_err(|_| BaseError::invalid("i18n.parse", "Fluent file cannot be parsed"))?;
+                for e in res.entries() {
+                    if let fluent_syntax::ast::Entry::Message(msg) = e {
+                        let set = vars.entry(msg.id.name.to_string()).or_default();
+                        if let Some(v) = &msg.value {
+                            pattern_vars(v, set);
+                        }
+                        for a in &msg.attributes {
+                            pattern_vars(&a.value, set);
+                        }
+                    }
+                }
                 b.add_resource(res).map_err(|e| BaseError::invalid("i18n.duplicate", "duplicate Fluent message").with("errors", format!("{e:?}")))?;
             }
         }
-        Ok(I18n { bundles })
+        Ok(I18n { bundles, vars })
+    }
+
+    /// The attributes the display name of a type uses (`<ns>-<Type>-name`, every language and
+    /// aspect variant counted): a change of one of them can change the name.
+    pub fn name_vars(&self) -> std::collections::BTreeSet<String> {
+        self.vars.iter().filter(|(k, _)| k.ends_with("-name")).flat_map(|(_, v)| v.iter().cloned()).collect()
+    }
+
+    /// Whether the bundle of a language exists.
+    pub fn has_lang(&self, lang: &str) -> bool {
+        self.bundles.contains_key(lang)
     }
 
     /// Pick the best language from an Accept-Language header.
@@ -131,6 +196,13 @@ impl I18n {
     pub fn label(&self, aspect: &str, lang: &str, label: &str) -> String {
         let id = format!("{}--label-{}", aspect.replace(':', "-"), label);
         self.render(lang, &id, &Map::new()).unwrap_or_else(|| label.to_string())
+    }
+
+    /// The display name of a type part in `lang`, else in the default language (the search
+    /// index: a module may name its types in one language only); `None` without a name message.
+    pub fn name_or_default(&self, lang: &str, type_name: &str, attrs: &Map<String, Value>) -> Option<String> {
+        let id = format!("{}-name", type_name.replace(':', "-"));
+        self.render(lang, &id, attrs).or_else(|| self.render(DEFAULT_LANG, &id, attrs))
     }
 
     /// (display name, description) of a type part.

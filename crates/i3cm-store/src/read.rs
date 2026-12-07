@@ -756,7 +756,7 @@ impl Store {
         Ok((found, missing))
     }
 
-    async fn summary<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, lang: &str) -> Result<Option<Summary>> {
+    pub(crate) async fn summary<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, lang: &str) -> Result<Option<Summary>> {
         match self.view(c, ctx, id, None, lang).await {
             Ok(v) if !v.deleted => Ok(Some(Summary {
                 id,

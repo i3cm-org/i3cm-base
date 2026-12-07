@@ -102,7 +102,12 @@ Options (anything else is an error that lists these, never a silent fallback):
 `grep -r` searches the texts of objects and the indexes, not binary content (a text type is
 excluded with the class decorator `@noGrep("ocr.txt")`). A file named on the command line is always
 searched. A trigram index (PostgreSQL extension `pg_trgm`) prefilters literal patterns; without
-the extension the prefilter scans the texts. `find -exec` runs our tools on the server (`;`
+the extension the prefilter scans the texts. `grep -w` with a single word of letters and digits
+(`grep -rw invoice`) takes its files from the full-text index instead (the word as a whole word, in
+any case), as long as the tenant's index is complete and searches with `simple`; otherwise the
+trigram prefilter. A prefilter only narrows the files that are read, it never drops a match: the
+answer is the same either way. The JSON answer of `POST /v1/tools/grep` names the path taken in
+`prefilter`: `search`, `trigram` or `scan`. `find -exec` runs our tools on the server (`;`
 per file, `+` once); another program runs locally per file through the mount. Standard input
 is not supported; `grep` without files hands over to the system tool.
 

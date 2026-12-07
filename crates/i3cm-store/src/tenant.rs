@@ -93,6 +93,9 @@ impl Store {
             tx.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'root')"), &[&tenant, &root, &txn])
                 .await
                 .map_err(db)?;
+            // a new tenant's index is complete from the start: its objects are indexed as they
+            // are written
+            self.mark_index_built(&*tx, tenant).await?;
             tx.commit().await.map_err(db)?;
         }
         let mut ctx = Ctx {
@@ -102,6 +105,7 @@ impl Store {
             inactive: Default::default(),
             development,
             time_zone: time_zone.map(String::from),
+            search_configs: None,
             order: Default::default(),
         };
         let mut ops = vec![];
@@ -635,6 +639,9 @@ impl Store {
                 // a dry run: module code may reach beyond the transaction (workers, uploads)
                 let sess = if dry_run { sess } else { self.run_lifecycle(sess, tenant, name, "activate", json!({ "on": "activate", "module": name, "version": m.version })).await? };
                 sess.finish(self, &mut gctx, !dry_run).await?;
+                if !dry_run {
+                    self.reindex_module(tenant, name).await;
+                }
                 Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, dry_run })
             }
             Err(e) => {
@@ -856,6 +863,7 @@ impl Store {
             inactive: inactive.clone(),
             development,
             time_zone: None,
+            search_configs: None,
             order: Default::default(),
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
@@ -1074,6 +1082,8 @@ impl Store {
                 sess.mark_wrote();
                 sess.finish(self, &mut gctx, true).await?;
                 out.changes.extend(changes);
+                // searchable attributes, display names or imprinted types may have changed
+                self.reindex_module(tenant, &name).await;
                 Ok(true)
             }
             Err(e) => {

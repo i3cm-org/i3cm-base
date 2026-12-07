@@ -45,6 +45,17 @@ pub fn check(m: &Model) -> Result<()> {
             if !seen.insert(a.name.clone()) {
                 return Err(err("type.duplicate_attribute", "attribute defined twice").with("type", t.name.clone()).with("attribute", a.name.clone()));
             }
+            if let Some(w) = &a.searchable {
+                use crate::catalog::ValueType as V;
+                if !matches!(w.as_str(), "A" | "B" | "C" | "D") {
+                    return Err(err("type.bad_searchable", "@searchable takes a weight A, B, C or D").with("type", t.name.clone()).with("attribute", a.name.clone()));
+                }
+                if !matches!(a.vt, V::String | V::Text { .. } | V::Enum { .. } | V::Date | V::Formatted { .. }) {
+                    return Err(err("type.bad_searchable", "only string, text, enum, date and formatted attributes can be searchable")
+                        .with("type", t.name.clone())
+                        .with("attribute", a.name.clone()));
+                }
+            }
         }
         // inherited attribute names must not be redefined
         for anc in m.ancestors(&t.name).iter().skip(1) {

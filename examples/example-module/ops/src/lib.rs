@@ -1,11 +1,14 @@
 //! Example module code for i3cm: one component, operations dispatched by name.
 
 // `--features v06` builds the same code against `i3cm:module@0.6.6` (without the 0.7 functions):
-// the kernel tests that such components keep running
-#[cfg(not(feature = "v06"))]
+// the kernel tests that such components keep running. `--features v09` builds it against
+// `i3cm:module@0.9.0`, with `search`.
+#[cfg(not(any(feature = "v06", feature = "v09")))]
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 #[cfg(feature = "v06")]
 wit_bindgen::generate!({ path: "../wit-0.6", world: "module" });
+#[cfg(feature = "v09")]
+wit_bindgen::generate!({ path: "../wit-0.9", world: "module" });
 
 use serde_json::{json, Value};
 
@@ -70,7 +73,18 @@ impl Guest for Example {
                 let s = |v: &Value| v.as_str().map(str::to_string);
                 let inputs: Vec<WorkerInput> = args["inputs"]
                     .as_array()
-                    .map(|a| a.iter().map(|i| WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), upload: s(&i["upload"]), media_type: s(&i["mediaType"]) }).collect())
+                    .map(|a| {
+                        a.iter()
+                            .map(|i| {
+                                let ticket = s(&i["upload"]).or_else(|| s(&i["ticket"]));
+                                #[cfg(not(feature = "v09"))]
+                                let w = WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), upload: ticket, media_type: s(&i["mediaType"]) };
+                                #[cfg(feature = "v09")]
+                                let w = WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), ticket, media_type: s(&i["mediaType"]) };
+                                w
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let run: Value = serde_json::from_str(&conn.run_worker(args["worker"].as_str().unwrap_or("mdplain"), &args["task"].to_string(), &inputs)?).map_err(|e| e.to_string())?;
                 let mut ops = vec![json!({ "op": "create", "ref": "d", "room": "example", "types": { "example:Doc": { "name": "generated" } } })];
@@ -83,6 +97,18 @@ impl Guest for Example {
                 let created: Value = serde_json::from_str(&conn.order(&Value::Array(ops).to_string())?).map_err(|e| e.to_string())?;
                 Ok(json!({ "doc": created["d"], "run": run }).to_string())
             }
+            // 0.9: a note written in this order, then a search for its title: the index holds
+            // committed writes only, so the order does not find its own note
+            #[cfg(feature = "v09")]
+            "searchAfterWrite" => {
+                let title = args["title"].as_str().unwrap_or("untitled");
+                let id = note(conn, title)?;
+                let found: Value = serde_json::from_str(&conn.search(&json!({ "q": title, "types": ["example:Note"] }).to_string())?).map_err(|e| e.to_string())?;
+                Ok(json!({ "id": id, "found": found }).to_string())
+            }
+            // 0.9: a search with the rights of the handle
+            #[cfg(feature = "v09")]
+            "search" => conn.search(&args.to_string()),
             // 0.7: the data of an aspect node
             #[cfg(not(feature = "v06"))]
             "aspectData" => conn.aspect_data(args["aspect"].as_str().unwrap_or_default(), args["node"].as_str().unwrap_or_default()),

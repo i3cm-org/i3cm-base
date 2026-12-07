@@ -36,6 +36,9 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
 | longest `Retry-After` the drones' client (`i3cm-core-client`) waits before repeating (`MAX_RETRY_AFTER`) | 60 s | a drone keeps working through a short outage | — (a longer `Retry-After` is cut to this; after 3 attempts the call ends as an infrastructure error) |
 | distinct items refused for rights in a row after which a drone stops (`MAX_DENIED_IN_A_ROW`) | 20 | a token that reads the filter but none of its items does not churn | — (the drone stops) |
+| terms of a search query (`MAX_TERMS`) | 32 | bounds the cost of a query | `search.too_many_terms` |
+| matching index rows ranked per configuration (`RANK_CAP`) | 10 000 | a word in every object still answers fast | — (`totalAtLeast`, `"ranked": "partial"`) |
+| hits per page of the search | 1 to 100, default 20 | | `value.out_of_range` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server) |
 | wait for tenant-wide setup (module sync, tenant creation, profile assignment) held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
@@ -522,6 +525,8 @@ fresh key with every order.
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
 | `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
+| `GET /v1/search?q=` | full-text search over the objects the caller may read, see [Full-text search](#full-text-search) |
+| `PUT /v1/tenant/search-configs` | `{"configs": ["simple", "german_compound"] \| null}`: the text search configurations of the tenant (tenant administrators; others get `rights.denied`); the index of the tenant is rebuilt with them, see [Full-text search](#full-text-search) |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by name and `root` |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree |
@@ -693,6 +698,63 @@ absent. Module code can ask `query` for the references of each result with `"ref
 
 Lists check rights on the placements of each object and the ancestors of those rooms, and page by
 key, so every page costs the same.
+
+## Full-text search
+
+`GET /v1/search?q=invoice` searches the current state of the objects the caller may read, best
+first. The index holds, per object and type part, the display name (weight A), the attributes
+marked `@searchable` (weight B, or the weight they name; an enumeration by its display label),
+the texts of the type (C) and its derived texts (D). Text types marked `@noSearch` and attributes
+without `@searchable` are not in it, nor are the names of referenced objects. Writes are indexed
+in the transaction of their order: what is committed is found, what an open order wrote is not
+(module code that writes and then searches finds the new state only after the commit).
+
+| Parameter | Meaning |
+|---|---|
+| `q` | the words, in web search syntax: `rechnung mai`, `"exact phrase"`, `-excluded`, `a or b`; at most 32 terms (`search.too_many_terms`); empty is `search.missing_query` |
+| `types` | comma separated; a supertype stands for its subtypes; default: all types of the active modules |
+| `room` | only objects placed in this room or a room below it |
+| `where` | a filter in the [filter language](#filters) over the attributes of the one type in `types` (`types=wiki:Page&where=status = 'open'`); without exactly one type `search.where_needs_type` |
+| `cfg` | search with one configuration of the tenant instead of all (`search.unknown_config` for another) |
+| `prefix` | `true`: the last word also matches as the start of a word (search while typing) |
+| `limit` | 1 to 100, default 20 (`value.out_of_range`) |
+| `after` | the marker of the next page, from the header `I3cm-Next` of the previous answer |
+
+The answer:
+
+```json
+{"hits": [{"id": "…", "types": ["wiki:Page"], "rank": 0.42, "displayName": "Garden",
+           "snippet": "The **zucchini** grows fast.", "truncated": false}],
+ "total": 1, "ranked": "full", "complete": true}
+```
+
+* `snippet` shows up to two passages of a text or searchable attribute of the type part that
+  matched best, matches between `**`; only from type parts the caller may read.
+* `total` counts the objects the caller may read that match. Ranking looks at the first 10,000
+  matching index rows per configuration; beyond that the answer has `totalAtLeast` instead of
+  `total` and `"ranked": "partial"`: narrow the query.
+* `truncated`: the object's text was longer than one index row holds (about 1 MiB of words and
+  positions); words of its end may not be found.
+* `complete` is `false` while the first build of the tenant's index runs, with `progress` in
+  percent; until then hits may be missing.
+* `warnings`: `config.fallback` when a configuration of the tenant cannot be used and another
+  stands in (`german_compound` without its dictionary: `german`).
+* The marker in `I3cm-Next` belongs to its query: with other parameters it is
+  `search.bad_cursor`. Paging has no snapshot: objects written between pages may move.
+
+Rights are those of a list: a hit needs read on the type part it was found in (a part through its
+whole, a block stops it), in one of the rooms the object lies in. Deleted objects are not found.
+
+**Configurations.** Each tenant searches with a list of PostgreSQL text search configurations;
+the server's default is `simple,german_compound` (`I3CM_SEARCH_CONFIGS`). `simple` finds exact
+words (lower case), a language configuration finds stems: `german_compound` also splits compound
+words (`Rechnung` finds `Eingangsrechnung`) and needs a dictionary on the database server (see
+the operator documentation); without it `german` stands in with the warning `config.fallback`.
+Exact words rank before stems. `PUT /v1/tenant/search-configs` sets a tenant's list (one to four
+names PostgreSQL knows, `search.bad_configs`, `search.unknown_config`; `null`: the server's
+default); the index of the tenant is rebuilt in the background, `complete` stays `true` meanwhile.
+
+Without the PostgreSQL extension `btree_gin` the route answers `503 search.unavailable`.
 
 ## Rooms and placements
 

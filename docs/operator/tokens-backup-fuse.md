@@ -24,6 +24,12 @@ unfinished upload sessions and need not be saved; tickets not yet attached may p
 later collector run removes after a restore, so clients upload again. Restore the modules directory and `blobs/` first, then the
 database, then start the server with the same catalog and modules.
 
+The full-text index (table `search_doc`) is derived from the objects. A dump may leave it out
+(`pg_dump --exclude-table-data=search_doc`); after a restore without it run
+`i3cm-server reindex-search` once (or let the server rebuild it in the background: start it after
+deleting the rows of `search_state` as well). Comparisons of a restored database table by table
+leave `search_doc` and `search_state` out.
+
 Back up and restore the database and the modules volume together, from the same point in time. A
 modules volume restored apart from the database still loads packages the database records as
 installed at some point (their signatures checked under the current trust); a package the restored

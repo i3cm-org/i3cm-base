@@ -151,6 +151,19 @@ enum Cmd {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Rebuild the full-text search index (all tenants, or one; all types, or some) in batches and
+    /// wait for it; a rebuild stopped earlier goes on where it stopped. Prints the index size
+    ReindexSearch {
+        /// Only this tenant (name)
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Only the objects of these types (comma-separated, e.g. wiki:Page,dms:Document)
+        #[arg(long = "type")]
+        types: Option<String>,
+        /// Start over instead of going on with an open rebuild of the same scope
+        #[arg(long)]
+        restart: bool,
+    },
     /// Remove blobs nothing names any more (counter 0 for longer than I3CM_BLOB_GC_GRACE), after
     /// removing expired tickets; one run per instance at a time
     GcBlobs {
@@ -282,6 +295,20 @@ fn spawn_sweep(store: i3cm_store::Store, gc_at: Option<chrono::NaiveTime>) {
     });
 }
 
+/// The full-text index: a first build for tenants that have none yet (the first start with full-text
+/// search), rebuilds after changed configurations, then the background worker that runs them.
+async fn spawn_search_builds(store: &i3cm_store::Store) {
+    if !store.compound {
+        tracing::warn!("the German compound dictionary is not installed: tenants configured with german_compound search with german; see the operator documentation (full-text search)");
+    }
+    match store.schedule_search_builds().await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(tenants = n, "search index builds queued; searches answer complete: false until a tenant's first build is done"),
+        Err(e) => tracing::warn!(error = %e.description, "queueing search index builds failed; run reindex-search"),
+    }
+    store.spawn_reindexer();
+}
+
 /// The operator allows development tenants (and unsigned module packages) on this instance.
 fn development_allowed() -> Result<bool> {
     flag("I3CM_ALLOW_DEVELOPMENT")
@@ -410,6 +437,7 @@ async fn main() -> Result<()> {
                 }
             }
             spawn_sweep(store.clone(), blob_gc_at()?);
+            spawn_search_builds(&store).await;
             if let Some((url, mode, public_url)) = wopi {
                 spawn_discovery(url, mode, public_url);
             }
@@ -471,6 +499,25 @@ async fn main() -> Result<()> {
             let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
             let r = store.purge_object(&tenant, id, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::ReindexSearch { tenant, types, restart } => {
+            let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
+            let err = |e: i3cm_core::BaseError| anyhow::anyhow!("{}: {}", e.error_id, e.description);
+            let tenants = match tenant {
+                Some(n) => vec![store.tenant_by_name(&n).await.map_err(err)?],
+                None => store.tenant_ids().await.map_err(err)?,
+            };
+            let types: Option<Vec<String>> = types.map(|t| t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
+            for t in types.iter().flatten() {
+                store.model.require_type(t).map_err(err)?;
+            }
+            for t in &tenants {
+                store.queue_reindex(*t, types.clone(), false, restart).await.map_err(err)?;
+            }
+            let started = std::time::Instant::now();
+            let batches = store.reindex_all().await.map_err(err)?;
+            let size = store.index_size().await.map_err(err)?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({"tenants": tenants.len(), "batches": batches, "seconds": started.elapsed().as_secs_f64(), "index": size}))?);
         }
         Cmd::GcBlobs { tenant, files } => {
             let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
@@ -619,6 +666,7 @@ async fn main() -> Result<()> {
             let store = with_data(connect(&url, &catalog, 32).await?, &dir)?;
             store.register_instance().await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
             spawn_sweep(store.clone(), blob_gc_at()?);
+            spawn_search_builds(&store).await;
             match store.tenant_by_name("dev").await {
                 Ok(_) => tracing::info!("tenant dev exists; use create-token for a new token"),
                 Err(_) => {

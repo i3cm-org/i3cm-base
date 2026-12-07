@@ -266,6 +266,10 @@ pub struct Response {
     /// `tools.too_large` instead of a partial result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub too_large: Option<TooLarge>,
+    /// `grep`: how the files to read were chosen: `search` (the word index, for `-w` with one
+    /// word), `trigram` (the trigram prefilter of a literal), `scan` (every file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefilter: Option<String>,
 }
 
 /// Which limit a call reached.

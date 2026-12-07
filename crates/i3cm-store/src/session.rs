@@ -50,6 +50,8 @@ struct State {
     /// The answer recorded for the idempotency key when it is not the order result (module
     /// operations answer with what their code returns).
     answer: Option<serde_json::Value>,
+    /// Objects whose full-text index rows are rewritten at the end of the order.
+    searched: BTreeSet<Uuid>,
 }
 
 /// A filter event recorded while an order runs (written in `before_commit`).
@@ -259,12 +261,13 @@ impl Session {
             locked: st.locked,
             bumped: st.bumped,
             to_freeze: st.to_freeze,
+            searched: st.searched,
         };
         let res = ex.apply(op).await;
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, searched: ex.searched };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -345,6 +348,8 @@ impl Session {
             }
         };
         let wrote = st.marked || !st.touched.is_empty() || !st.links.is_empty() || !st.new_objects.is_empty();
+        let searched = st.searched;
+        let pruned = st.detached.clone();
         let (res, created, links, written) = {
             let mut ex = Exec {
                 store,
@@ -365,6 +370,7 @@ impl Session {
                 locked: st.locked,
                 bumped: st.bumped,
                 to_freeze: st.to_freeze,
+                searched: BTreeSet::new(),
             };
             let res = match admin {
                 Ok(()) => ex.check_end_state().await,
@@ -386,7 +392,11 @@ impl Session {
         match res {
             Ok(()) if commit => {
                 let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report };
-                if let Err(e) = self.before_commit(&client, ctx, wrote, &result, &freed, &events, answer.as_ref(), &written).await {
+                // the full-text index of what the order changed, from its end state, in the same
+                // transaction (after the last hook and the end-state checks, before the commit
+                // number)
+                let indexed = store.index_written(&**client, ctx, &searched, &pruned, self.txn).await;
+                if let Err(e) = match indexed { Ok(()) => self.before_commit(&client, ctx, wrote, &result, &freed, &events, answer.as_ref(), &written).await, Err(e) => Err(e) } {
                     let _ = client.batch_execute("ROLLBACK").await;
                     discard(store, &promote);
                     drop_staged(store);

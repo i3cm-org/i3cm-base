@@ -376,6 +376,10 @@ pub struct AttrDef {
     /// type in the same room).
     #[serde(rename = "uniqueIn", default, skip_serializing_if = "Option::is_none")]
     pub unique_in: Option<String>,
+    /// Found by the full-text search (`@searchable`), with the weight of its words: `A` (highest)
+    /// to `D`; `B` when the decorator names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searchable: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -468,6 +472,13 @@ pub struct TextTypeDef {
     /// also on a frozen object. Otherwise the text is content and freezes with the object.
     #[serde(default)]
     pub derived: bool,
+    /// Found by the full-text search (default); off with `@noSearch`. Independent of `grep`.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub search: bool,
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// Which side of a reference an end belongs to.

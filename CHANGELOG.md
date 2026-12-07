@@ -27,6 +27,23 @@ Breaking. Details in the documentation and in decisions 0014 to 0021.
   guardians and whoever could write studio source files at the root).
 - **Security:** stored contents, texts, view files and view indexes are served with `nosniff` and a
   `sandbox` content security policy.
+- **Full-text search:** `GET /v1/search` searches the display names, the attributes marked
+  `@searchable` and the texts (not those marked `@noSearch`) of every object the caller may read,
+  ranked, with snippets, a filter on one type, a room filter (the room and the rooms below) and
+  paging (`I3cm-Next`). Counts include only what the caller may read. The index is written with
+  each order and rebuilt in the background at the first start (`"complete": false` until then).
+  Configurations per tenant (`PUT /v1/tenant/search-configs`, default `I3CM_SEARCH_CONFIGS`,
+  `simple,german_compound`); `german_compound` needs a German Hunspell dictionary on the database
+  server, without it `german` stands in with the warning `config.fallback`.
+  `i3cm-server reindex-search` rebuilds the index.
+- **Operators:** the search needs the PostgreSQL extension `btree_gin` (created at the start).
+  `deploy/compose.yaml` builds the database from `deploy/postgres/Dockerfile` (postgres:17 with
+  the dictionary). Dumps may leave out the data of `search_doc`; run `reindex-search` after a
+  restore without it.
+- **`grep -w`** with one word takes its files from the full-text index; the answer of
+  `POST /v1/tools/grep` names the prefilter taken (`prefilter`).
+- **WIT `i3cm:module@0.9.0`:** `search` for module code, with the rights of the handle; components
+  built against 0.8.0 and older keep running.
 
 ## 0.11.3 (2026-12-03)
 

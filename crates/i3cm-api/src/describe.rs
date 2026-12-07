@@ -82,6 +82,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("delete", "/v1/references/{reference}/{id}", "Unlink"),
     ("get", "/v1/me", "The caller"),
     ("put", "/v1/tenant/time-zone", "The tenant's time zone for today() (tenant administrators)"),
+    ("put", "/v1/tenant/search-configs", "The tenant's text search configurations; the index is rebuilt (tenant administrators)"),
+    ("get", "/v1/search", "Full-text search over the readable objects: q, types, room, where, cfg, prefix, limit, after (next page in I3cm-Next)"),
     ("get", "/v1/me/groups", "The caller's groups"),
     ("get", "/v1/groups/{id}/members", "Members of a group"),
     ("get", "/v1/rooms", "Rooms"),
@@ -204,6 +206,14 @@ With the program `i3cm` (one binary): `i3cm init --server URL --tenant NAME` (to
 stdin) stores the access; `i3cm links DIR` creates links; with DIR first in PATH, `grep`,
 `ls`, … on paths in a mount (`i3cm mount DIR`) go straight to the server, and `i3cm-grep`
 etc. work on tree paths without a mount (working path: `i3cm-cd PATH` or `I3CM_PWD`).
+
+To find objects by their words across all views, search the index:
+
+    curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/search?q=invoice+march&limit=20"
+
+Hits come best first with `id`, `displayName` and a `snippet`; `types=ns:Type`, `room=<id>`
+(and rooms below) and `where=<filter>` (with one type) narrow it, `I3cm-Next` carries the next
+page (`after=`). `grep -w` with one word uses the same index to choose its files.
 
 ## 4. Writing
 

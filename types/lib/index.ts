@@ -50,6 +50,9 @@ export function hasContent(_mediaType?: string): ClassDeco { return noopC; }
 export function texts(..._defs: string[]): ClassDeco { return noopC; }
 /** Text types of this class (by name) that `grep` does not search, e.g. the OCR of a scan. */
 export function noGrep(..._names: string[]): ClassDeco { return noopC; }
+/** Text types of this class (by name) that the full-text search leaves out (`GET /v1/search`);
+ *  `grep` still searches them unless `@noGrep` names them too. */
+export function noSearch(..._names: string[]): ClassDeco { return noopC; }
 /** Text types of this class or a supertype (by name) that are derived from the object (a
  *  rendering, OCR): written with the art `derive`, also on a frozen object. Every other text type
  *  is content and freezes with the object. */
@@ -78,6 +81,12 @@ export const mutual: FieldDeco = noopF;
 export const ordered: FieldDeco = noopF;
 /** Index the attribute for listing and range queries. */
 export const indexed: FieldDeco = noopF;
+/** The full-text search finds the attribute's value (string, text, enum by its display text,
+ *  date as ISO text, formatted). `@searchable` weighs its words like `@searchable("B")`; `"A"`
+ *  ranks highest, `"D"` lowest. */
+export function searchable(target: any, key: string): void;
+export function searchable(weight: "A" | "B" | "C" | "D"): FieldDeco;
+export function searchable(a: any, _key?: string): any { return typeof a === "string" ? noopF : undefined; }
 /** Attribute value is unique per tenant among current objects. */
 export const unique: FieldDeco = noopF;
 /** Attribute value is unique within a scope: `"room"` (among current objects of the type in the

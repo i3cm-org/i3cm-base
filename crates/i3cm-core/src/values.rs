@@ -272,7 +272,7 @@ mod tests {
     use crate::catalog::StructField;
 
     fn attr(vt: ValueType, required: bool, list: bool) -> AttrDef {
-        AttrDef { name: "a".into(), vt, required, list, indexed: false, unique: false, unique_in: None }
+        AttrDef { name: "a".into(), vt, required, list, indexed: false, unique: false, unique_in: None, searchable: None }
     }
 
     #[test]

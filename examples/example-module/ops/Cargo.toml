@@ -11,6 +11,8 @@ crate-type = ["cdylib"]
 [features]
 # build against i3cm:module@0.6.6 (wit-0.6), without the functions of 0.7
 v06 = []
+# build against i3cm:module@0.9.0 (wit-0.9), with `search`
+v09 = []
 
 [dependencies]
 wit-bindgen = "0.63"

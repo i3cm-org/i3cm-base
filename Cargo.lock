@@ -1644,6 +1644,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "fluent-bundle",
+ "fluent-syntax",
  "regex",
  "rust_decimal",
  "serde",
