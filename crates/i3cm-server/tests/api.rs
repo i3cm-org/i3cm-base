@@ -119,7 +119,7 @@ fn test_model() -> Model {
     c.references.push(rf("t:Watch.on", "base:Person", "watches", "*", "watchers"));
     c.modules.push(
         serde_json::from_value(json!({
-            "name": "t", "requires": ["base"], "rooms": ["tsub"], "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\n", "en": "t-LeaveNote-name = { $mark } { $days }\n"},
+            "name": "t", "requires": ["base"], "rooms": ["tsub", "park/drafts"], "park": {"types": ["t:LeaveRequest"]}, "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\n", "en": "t-LeaveNote-name = { $mark } { $days }\n"},
             "filters": [{"name": "t:big", "type": "t:LeaveRequest", "where": "days > 5"},
                         {"name": "t:open", "type": "t:LeaveRequest", "where": "status in ('submitted', 'checked')"},
                         {"name": "t:team-a", "type": "t:LeaveRequest", "where": "applicant.team.name = 'a'"}],
@@ -213,11 +213,20 @@ fn test_model() -> Model {
                 {"name": "t:all-but-grant", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["*"], "room": "root"}]},
                 // no fixed room: acts only where it is assigned
                 {"name": "t:roomless-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"]}]},
+                // the module's own work in its park room, and a block at the root
+                {"name": "t:park-keeper", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete", "place", "remove"], "types": ["t:LeaveRequest", "base:Room", "base:Group", "base:GroupMembership"], "room": "park"},
+                    {"sign": "+", "art": ["grant"], "types": ["base:Group", "base:GroupMembership"], "room": "park"}]},
+                {"name": "t:block-leave-root", "rights": [{"sign": "block", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root"}]},
     ])).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:granter", "profiles": ["t:carrier-granter"]})).unwrap());
+    t.carriers.push(serde_json::from_value(json!({"name": "t:parker", "profiles": ["t:park-keeper"]})).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:keeper", "profiles": ["t:room-keeper"]})).unwrap());
     // a carrier with no profile of its own (gets rights through a group)
     t.carriers.push(serde_json::from_value(json!({"name": "t:helper", "profiles": []})).unwrap());
+    // a carrier of another module
+    if let Some(f) = c.modules.iter_mut().find(|m| m.name == "fibu") {
+        f.carriers.push(serde_json::from_value(json!({"name": "fibu:other", "profiles": []})).unwrap());
+    }
     // all modules active from the start, as before activation existed (0.6)
     for m in &mut c.modules {
         m.mandatory = true;
@@ -4397,4 +4406,144 @@ async fn granting_is_limited_to_own_rights_and_reserved_profiles() {
     granter.order(Order::new().delete(moved)).await.unwrap_err();
     env.admin.order(Order::new().delete(room)).await.unwrap();
     grants_consistent(&env, "limits").await;
+}
+
+/// An assignment row of an earlier version becomes a base:Assignment object with the same id at
+/// the next start, and its rights act through room_grant.
+#[tokio::test]
+async fn assignments_of_an_earlier_version_become_objects() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let (lea, _) = env.person("lea-old", &[]).await;
+    let (old_at, old_root) = (Uuid::new_v4(), Uuid::new_v4());
+    let c = env.store.client().await.unwrap();
+    let txn: i64 = c.query_one("SELECT max(valid_from) FROM object_state WHERE tenant_id=$1", &[&env.init.tenant]).await.unwrap().get(0);
+    c.execute(
+        "INSERT INTO assignment (tenant_id, id, profile, carrier, room_id, valid_from) VALUES ($1,$2,'t:read-persons',$3,$4,$5), ($1,$6,'t:read-persons',$3,NULL,$5)",
+        &[&env.init.tenant, &old_at, &lea, &tsub, &txn, &old_root],
+    )
+    .await
+    .unwrap();
+    c.execute("DELETE FROM kern_migration WHERE name='assignment-objects'", &[]).await.unwrap();
+    // the next start migrates
+    let store = Store::connect(&db_url(), test_model(), 4).await.unwrap();
+    let rows = c
+        .query("SELECT assignment_id, room_id, profile_rooms FROM room_grant WHERE tenant_id=$1 AND holder=$2 ORDER BY profile_rooms", &[&env.init.tenant, &lea])
+        .await
+        .unwrap();
+    let got: Vec<(Uuid, Uuid, bool)> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    assert_eq!(got, vec![(old_at, tsub, false), (old_root, env.init.root_room, true)]);
+    for id in [old_at, old_root] {
+        let types: i64 = c.query_one("SELECT count(*) FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name='base:Assignment' AND valid_to IS NULL", &[&env.init.tenant, &id]).await.unwrap().get(0);
+        assert_eq!(types, 1);
+    }
+    assert!(store.room_grant_mismatches(env.init.tenant).await.unwrap().is_empty());
+    // and they end like any other assignment
+    env.admin.unassign(old_at).await.unwrap();
+    grants_consistent(&env, "unassign of a migrated assignment").await;
+}
+
+/// Park rooms: only the module's carrier writes there (not the administrator, the guardian role,
+/// a carrier of another module or a right at the root), only the declared types, nothing crosses
+/// the boundary; assignments there are the module sync's; the administrator reads through
+/// `GET /v1/park/…`, recorded once per look and limited per minute.
+#[tokio::test]
+async fn park_rooms_are_the_modules_own() {
+    let env = env().await;
+    let code = |e: i3cm_client::ClientError| e.error_id().unwrap_or_default().to_string();
+    let tsub = env.rooms["tsub"];
+    let c = env.store.client().await.unwrap();
+    let key = |k: &'static str| {
+        let c = &c;
+        let tenant = env.init.tenant;
+        async move { c.query_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name=$2", &[&tenant, &k]).await.unwrap().get::<_, Uuid>(0) }
+    };
+    let (park, drafts) = (key("t:park").await, key("t:park/drafts").await);
+    // a park room lies nowhere: it is not under the root
+    let up: i64 = c.query_one("SELECT count(*) FROM room_anc WHERE tenant_id=$1 AND room_id=$2", &[&env.init.tenant, &park]).await.unwrap().get(0);
+    assert_eq!(up, 1);
+    let below: i64 = c.query_one("SELECT count(*) FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND anc_id=$3", &[&env.init.tenant, &drafts, &park]).await.unwrap().get(0);
+    assert_eq!(below, 1, "declared park rooms lie below the park room");
+    // the module's carrier writes there
+    let as_carrier = |name: &'static str, module: &'static str| {
+        let env = &env;
+        async move {
+            let id = env.store.module_carrier(env.init.tenant, module, name).await.unwrap();
+            env.admin.with_token(&env.store.create_token_unchecked(env.init.tenant, id, Some(1)).await.unwrap().token)
+        }
+    };
+    let parker = as_carrier("t:parker", "t").await;
+    let lr = parker.order(Order::new().create("l", Some(drafts), json!({"t:LeaveRequest": {"days": 3}}))).await.unwrap().created["l"];
+    parker.order(Order::new().update(lr, json!({"t:LeaveRequest": {"days": 4}}))).await.unwrap();
+    let pg = parker.order(Order::new().create("g", Some(park), json!({"base:Group": {"name": "park-group"}}))).await.unwrap().created["g"];
+    parker.order(Order::new().create("r", Some(park), json!({"base:Room": {"name": "more"}}))).await.unwrap();
+    // only the declared types (and rooms, groups, memberships, assignments)
+    assert_eq!(code(parker.order(Order::new().create("p", Some(park), json!({"base:Person": {"lastName": "x"}}))).await.unwrap_err()), "park.type_not_allowed");
+    // nobody else: the administrator, a right on everything at the root, another module's carrier
+    let (wid, writer) = env.person("park-writer", &[]).await;
+    env.admin.assign("t:all-but-grant", wid).await.unwrap();
+    let other = as_carrier("fibu:other", "fibu").await;
+    for (who, cl) in [("admin", &env.admin), ("root writer", &writer), ("other carrier", &other)] {
+        for body in [json!({"t:LeaveRequest": {"days": 1}}), json!({"base:Room": {"name": "x"}}), json!({"base:Group": {"name": "x"}}), json!({"base:GroupMembership": {}})] {
+            assert_eq!(code(cl.order(Order::new().create("x", Some(park), body.clone())).await.unwrap_err()), "park.write_reserved", "{who} {body}");
+        }
+    }
+    // a membership in the tree for a group in the park room: the administrator does not see it
+    let mut o = Order::new();
+    o.create("m", None, json!({"base:GroupMembership": {}}));
+    o.link("base:GroupMembership.group", "m", pg);
+    o.link("base:GroupMembership.member", "m", wid);
+    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "rights.denied");
+    // and the group itself is not written by anyone else
+    assert_eq!(code(env.admin.order(Order::new().update(pg, json!({"base:Group": {"name": "renamed"}}))).await.unwrap_err()), "park.write_reserved");
+    // neither the guardian role nor a right at the root reads there through the object API
+    assert!(env.admin.get_object(lr, None).await.is_err());
+    assert!(writer.get_object(lr, None).await.is_err());
+    assert!(parker.get_object(lr, None).await.is_ok());
+    let found = env.admin.get_q_value("/types/t:LeaveRequest/objects", &[("limit", "1000")]).await.unwrap().to_string();
+    assert!(!found.contains(&lr.to_string()), "the guardian's list leaves the park room out");
+    // assignments at a park room are the module sync's
+    assert_eq!(code(env.admin.assign_in("t:read-leave", wid, park).await.unwrap_err()), "grant.reserved");
+    // no crossing of the boundary, either way
+    assert_eq!(code(parker.order(Order::new().place(lr, tsub)).await.unwrap_err()), "room.park_boundary");
+    assert_eq!(code(parker.order(Order::new().move_to(lr, tsub)).await.unwrap_err()), "room.park_boundary");
+    let tree_lr = env.admin.order(Order::new().create("l", Some(tsub), json!({"t:LeaveRequest": {"days": 1}}))).await.unwrap().created["l"];
+    assert_eq!(code(env.admin.order(Order::new().place(tree_lr, park)).await.unwrap_err()), "park.write_reserved");
+    // a block at the root reaches the park room too
+    let carrier = env.store.module_carrier(env.init.tenant, "t", "t:parker").await.unwrap();
+    let block = env.admin.assign("t:block-leave-root", carrier).await.unwrap();
+    assert!(parker.get_object(lr, None).await.is_err(), "blocked at the root, blocked in the park room");
+    env.admin.unassign(block).await.unwrap();
+    assert!(parker.get_object(lr, None).await.is_ok());
+    // the administrator's look: one audit line per look, further pages of a list count as one
+    let looks = || {
+        let c = &c;
+        let (tenant, admin) = (env.init.tenant, env.init.admin_account);
+        async move { c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND identity=$2 AND action='park.read'", &[&tenant, &admin]).await.unwrap().get::<_, i64>(0) }
+    };
+    for i in 0..3 {
+        parker.order(Order::new().create("l", Some(park), json!({"t:LeaveRequest": {"days": i}}))).await.unwrap();
+    }
+    let mut page = env.admin.get_q_value("/park/t/objects", &[("limit", "1")]).await.unwrap();
+    let mut calls = 1;
+    let mut seen = vec![];
+    for _ in 0..4 {
+        seen.push(page["objects"][0]["id"].as_str().unwrap().to_string());
+        let after = page["next"].as_str().unwrap().to_string();
+        page = env.admin.get_q_value("/park/t/objects", &[("limit", "1"), ("after", &after)]).await.unwrap();
+        calls += 1;
+    }
+    assert_eq!(seen.len(), 4);
+    assert_eq!(looks().await, 1, "five pages, one look");
+    let one = env.admin.get_q_value(&format!("/park/t/objects/{lr}"), &[]).await.unwrap();
+    calls += 1;
+    assert_eq!(one["id"], json!(lr));
+    assert_eq!(looks().await, 2);
+    assert_eq!(code(writer.get_q_value("/park/t/objects", &[]).await.unwrap_err()), "rights.denied");
+    // at most sixty looks a minute
+    while calls < 60 {
+        env.admin.get_q_value("/park/t/objects", &[("limit", "1")]).await.unwrap();
+        calls += 1;
+    }
+    assert_eq!(code(env.admin.get_q_value("/park/t/objects", &[("limit", "1")]).await.unwrap_err()), "park.rate");
 }

@@ -184,7 +184,7 @@ impl Store {
             c.query("SELECT account FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &carriers]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         let acting_as_module = module_carriers.contains(&account);
         let root: Uuid = c.query_opt("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.and_then(|r| r.get::<_, Option<Uuid>>(0)).unwrap_or_default();
-        let mut subject = Subject { account, carriers: carriers.clone(), ..Default::default() };
+        let mut subject = Subject { account, carriers: carriers.clone(), root, ..Default::default() };
         for r in rows {
             let carrier: Uuid = r.get(0);
             let profile: String = r.get(1);

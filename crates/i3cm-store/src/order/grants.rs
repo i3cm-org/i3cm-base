@@ -211,8 +211,83 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// Assignments at a park room are made only by the module sync.
-    async fn check_park_grant(&self, _room: Uuid) -> Result<()> {
+    /// Assignments at a park room are made only by the module sync (the kernel).
+    pub(super) async fn check_park_grant(&self, room: Uuid) -> Result<()> {
+        if self.kernel() || self.parks_of_rooms(&[room]).await?.is_empty() {
+            return Ok(());
+        }
+        Err(BaseError::not_found("grant.reserved", "the assignment is reserved").with("room", room.to_string()).with("reason", "park"))
+    }
+
+    /// The modules whose park rooms the rooms `rooms` lie in (at or below them).
+    pub(super) async fn parks_of_rooms(&self, rooms: &[Uuid]) -> Result<Vec<String>> {
+        let rows = self
+            .tx
+            .query(
+                "SELECT DISTINCT r.name FROM room_anc a JOIN module_room r ON r.tenant_id=a.tenant_id AND r.room_id=a.anc_id AND r.name LIKE '%:park' \
+                 WHERE a.tenant_id=$1 AND a.room_id = ANY($2)",
+                &[&self.tenant(), &rooms],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows.iter().map(|r| r.get::<_, String>(0).trim_end_matches(":park").to_string()).collect())
+    }
+
+    /// The modules whose park rooms the objects `ids` lie in (rooms by their place in the tree).
+    pub(super) async fn parks_of_objects(&self, ids: &[Uuid]) -> Result<Vec<String>> {
+        let rows = self
+            .tx
+            .query(
+                "SELECT DISTINCT r.name FROM room_anc a JOIN module_room r ON r.tenant_id=a.tenant_id AND r.room_id=a.anc_id AND r.name LIKE '%:park' \
+                 WHERE a.tenant_id=$1 AND a.room_id IN (SELECT p.room_id FROM object_room p WHERE p.tenant_id=$1 AND p.object_id = ANY($2) AND p.valid_to IS NULL \
+                                                        UNION SELECT unnest($2::uuid[]))",
+                &[&self.tenant(), &ids],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows.iter().map(|r| r.get::<_, String>(0).trim_end_matches(":park").to_string()).collect())
+    }
+
+    /// Writing in the park rooms of `modules`: only the kernel (module sync) and the module's own
+    /// carrier (with `impersonate`); anyone else, administrators included, `park.write_reserved`.
+    pub(super) async fn check_park_write(&self, modules: &[String]) -> Result<()> {
+        if self.kernel() {
+            return Ok(());
+        }
+        for module in modules {
+            let carrier = self
+                .tx
+                .query_opt("SELECT 1 FROM module_carrier WHERE tenant_id=$1 AND module=$2 AND account=$3", &[&self.tenant(), module, &self.ctx.me()])
+                .await
+                .map_err(db)?
+                .is_some();
+            if !carrier {
+                return Err(BaseError::conflict("park.write_reserved", "only the module's carrier writes in its park room").with("module", module.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The park room of an object stays its park room: `place`, `move` and links of rooms do
+    /// not cross between the tree under the root and a park room, nor between park rooms.
+    pub(super) async fn check_park_boundary(&self, from: Vec<String>, to: Vec<String>, id: Uuid) -> Result<()> {
+        if from != to && !self.kernel() {
+            return Err(BaseError::conflict("room.park_boundary", "an object does not cross between the tree and a park room").with("id", id.to_string()).hint("create a new object from it in the other room"));
+        }
+        Ok(())
+    }
+
+    /// Types `types` in the park room of `module`: what the module declares in `park.types` and
+    /// the structural types.
+    pub(super) fn check_park_types<'a>(&self, module: &str, types: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        if self.kernel() {
+            return Ok(());
+        }
+        for t in types {
+            if !self.m.allowed_in_park(module, t) {
+                return Err(BaseError::conflict("park.type_not_allowed", "the module does not keep this type in its park room").with("module", module.to_string()).with("type", t.clone()));
+            }
+        }
         Ok(())
     }
 

@@ -762,6 +762,10 @@ impl Exec<'_> {
                 .with("current", version.to_string())
                 .with("objects", Value::Array(objects)));
         }
+        if !self.ctx.subject.kernel() {
+            let parks = self.parks_of_objects(&want).await?;
+            self.check_park_write(&parks).await?;
+        }
         if let Some(r) = self
             .tx
             .query_opt(
@@ -1378,12 +1382,21 @@ impl Exec<'_> {
                     Some(r) => self.resolve(r)?,
                     None => self.ctx.root,
                 };
+                // an assignment at a park room is reserved, before it is a write there
+                if types.contains_key(ASSIGNMENT) {
+                    self.check_park_grant(room).await?;
+                }
                 self.hold_target_room(room).await?;
                 let path = one(&anc_path(self.tx, tenant, room).await?);
                 if types.is_empty() {
                     return Err(BaseError::invalid("order.no_types", "an object needs at least one type"));
                 }
                 let explicit: BTreeSet<String> = types.keys().cloned().collect();
+                if !self.ctx.subject.kernel() {
+                    for module in self.parks_of_rooms(&[room]).await? {
+                        self.check_park_types(&module, &explicit)?;
+                    }
+                }
                 for t in &explicit {
                     if self.m.require_type(t)?.is_abstract {
                         return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", t.clone()));
@@ -1478,6 +1491,11 @@ impl Exec<'_> {
                 }
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
+                if !self.ctx.subject.kernel() {
+                    for module in self.parks_of_objects(&[id]).await? {
+                        self.check_park_types(&module, [type_name])?;
+                    }
+                }
                 let (_, path) = self.live(id).await?;
                 let def = self.m.require_type(type_name)?;
                 if def.is_abstract {
@@ -2079,6 +2097,10 @@ impl Exec<'_> {
         if !alive {
             return Err(BaseError::not_found("room.unknown", "the room does not exist (any more)").with("room", room.to_string()).hint("choose a room that exists; GET /v1/rooms lists them"));
         }
+        if !self.ctx.subject.kernel() {
+            let parks = self.parks_of_rooms(&[room]).await?;
+            self.check_park_write(&parks).await?;
+        }
         Ok(())
     }
 
@@ -2165,6 +2187,13 @@ impl Exec<'_> {
         let parts = self.with_parts(id).await?;
         self.lock_placing(&parts).await?;
         self.hold_target_room(target).await?;
+        let (from, to) = (self.parks_of_objects(&[id]).await?, self.parks_of_rooms(&[target]).await?);
+        self.check_park_boundary(from, to.clone(), id).await?;
+        if !self.ctx.subject.kernel() {
+            for module in &to {
+                self.check_park_types(module, types.keys())?;
+            }
+        }
         self.check_content_lease(&parts).await?;
         let (rooms, _) = self.live(id).await?;
         let path = anc_path(self.tx, tenant, target).await?;
@@ -2226,6 +2255,11 @@ impl Exec<'_> {
         // a placement changes no data: the room's version stays
         self.lock_placing(&[child]).await?;
         self.hold_target_room(parent).await?;
+        // a room of this order is created in its parent: only a later move is a crossing
+        if !self.new_objects.contains(&child) {
+            let (from, to) = (self.parks_of_rooms(&[child]).await?, self.parks_of_rooms(&[parent]).await?);
+            self.check_park_boundary(from, to, child).await?;
+        }
         if !self.new_objects.contains(&child) && !self.store.readable_on(self.tx, self.ctx, child).await? {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", child.to_string()));
         }

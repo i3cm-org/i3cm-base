@@ -16,6 +16,7 @@ pub mod leases;
 pub mod context;
 pub mod drones;
 pub mod order;
+pub mod park;
 pub mod read;
 pub mod rights;
 pub mod purge;

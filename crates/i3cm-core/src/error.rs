@@ -30,6 +30,8 @@ pub enum ErrorKind {
     Internal,
     /// Not answerable yet, repeat later (503 with `Retry-After`): a tenant still syncing.
     Unavailable,
+    /// Too many requests of one account in a short time (429).
+    TooMany,
 }
 
 impl BaseError {

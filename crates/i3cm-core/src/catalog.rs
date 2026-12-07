@@ -773,6 +773,32 @@ impl Model {
     }
 
     /// Modules a tenant has without activation: the base and the mandatory ones.
+    /// The types allowed in park rooms besides what modules declare in `park.types`: rooms and
+    /// what shapes rights.
+    pub const PARK_STRUCTURE: [&'static str; 4] = ["base:Room", "base:Group", "base:GroupMembership", "base:Assignment"];
+
+    /// May type `t` (or the type part `t` of an object) lie in a park room of `module`: a
+    /// structural type, a type the module names in `park.types` or one of its subtypes.
+    pub fn allowed_in_park(&self, module: &str, t: &str) -> bool {
+        Self::PARK_STRUCTURE.contains(&t)
+            || self.catalog.modules.iter().filter(|m| m.name == module).flat_map(|m| m.park.iter().flat_map(|p| &p.types)).any(|p| p == t || self.ancestors(t).iter().any(|a| &a.name == p))
+    }
+
+    /// Can objects carrying type part `t` lie in some park room? Queries over such types keep
+    /// to the root where they would otherwise take everything.
+    pub fn parkable(&self, t: &str) -> bool {
+        if t == ANY || Self::PARK_STRUCTURE.contains(&t) {
+            return true;
+        }
+        let ancestors_t: Vec<&str> = self.ancestors(t).iter().map(|a| a.name.as_str()).collect();
+        let imprints: Vec<&String> = self.type_def(t).map(|d| d.imprints_on.iter().collect()).unwrap_or_default();
+        self.catalog.modules.iter().flat_map(|m| m.park.iter().flat_map(|p| &p.types)).any(|p| {
+            let up: Vec<&str> = self.ancestors(p).iter().map(|a| a.name.as_str()).collect();
+            // a subtype of a park type, a supertype of one, or a type imprinted on one
+            ancestors_t.contains(&p.as_str()) || up.contains(&t) || p == t || imprints.iter().any(|h| up.contains(&h.as_str()))
+        })
+    }
+
     pub fn is_default_module(&self, name: &str) -> bool {
         name == "base" || self.catalog.modules.iter().any(|m| m.name == name && m.mandatory)
     }

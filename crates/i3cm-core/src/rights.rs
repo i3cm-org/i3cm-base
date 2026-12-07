@@ -78,6 +78,9 @@ pub struct Subject {
     pub guardian: bool,
     /// A drone account: never holds the right to grant rights.
     pub drone: bool,
+    /// The tenant's root room. Park rooms lie outside it: neither the guardian role nor rights at
+    /// the root reach them, a block at the root does. Nil: no such distinction (the kernel).
+    pub root: Uuid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,14 +116,16 @@ impl Subject {
     /// Decide whether `me` may perform `art` on the type part `type_name` of an object that lies
     /// at `places`. Use `*` as type for place/remove/delete of whole objects.
     pub fn decide(&self, art: Art, type_name: &str, places: &Places) -> Decision {
-        if self.guardian {
+        if self.guardian && self.reaches_as_guardian(places) {
             let room = places.first().and_then(|p| p.first()).copied().unwrap_or_default();
             return Decision::Allowed { carrier: self.account, profile: "guardian".into(), room };
         }
         let lies_below = |room: &Uuid| places.iter().any(|p| p.contains(room));
+        // a block at the root also covers the park rooms, which lie outside it
+        let blocked_at = |room: &Uuid| lies_below(room) || (!self.root.is_nil() && *room == self.root);
         for c in &self.carriers {
             for r in self.rights.get(c).into_iter().flatten() {
-                if r.sign == Sign::Block && lies_below(&r.room) && r.covers(art, type_name) {
+                if r.sign == Sign::Block && blocked_at(&r.room) && r.covers(art, type_name) {
                     return Decision::Blocked { carrier: *c, profile: r.profile.clone(), room: r.room };
                 }
             }
@@ -133,6 +138,17 @@ impl Subject {
             }
         }
         Decision::Denied
+    }
+
+    /// The guardian role reaches what lies under the root (or nowhere yet), never a park room;
+    /// the kernel (no account, or no root known) reaches everything.
+    pub fn reaches_as_guardian(&self, places: &Places) -> bool {
+        self.account.is_nil() || self.root.is_nil() || places.is_empty() || places.iter().any(|p| p.contains(&self.root))
+    }
+
+    /// The kernel itself (module sync, tenant setup): a guardian without an account.
+    pub fn kernel(&self) -> bool {
+        self.guardian && self.account.is_nil()
     }
 
     pub fn may(&self, art: Art, type_name: &str, places: &Places) -> bool {
