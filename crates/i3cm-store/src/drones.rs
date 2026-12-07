@@ -1312,6 +1312,7 @@ impl Store {
         if self.drone_ids_on(&*tx, ctx, Some(id)).await?.is_empty() {
             return Err(denied().with("art", "grant"));
         }
+        crate::backup::check_backup_ttl(&*tx, ctx.tenant, id, Some(expires)).await?;
         let new_id: Uuid = tx
             .query_one(
                 "INSERT INTO token (hash, tenant_id, account, label, expires_at) VALUES ($1,$2,$3,'drone',$4) RETURNING id",

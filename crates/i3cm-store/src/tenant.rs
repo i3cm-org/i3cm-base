@@ -132,7 +132,7 @@ impl Store {
         let room_of = |name: &str| -> Uuid { if name == "root" { root } else { created[&format!("room:{name}")] } };
         for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
             for r in &m.rooms {
-                tx.execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, r, &room_of(r)]).await.map_err(db)?;
+                tx.execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, r, &room_of(r), &txn]).await.map_err(db)?;
             }
         }
         for profile in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)).flat_map(|m| m.profiles.iter()) {
@@ -178,6 +178,10 @@ impl Store {
                 warnings.extend(s.failed.iter().map(|e| format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))));
             }
             Err(e) => warnings.push(format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))),
+        }
+        // drones that read the backup of every tenant read this one too: its audit says so
+        if let Err(e) = self.note_backup_scopes(tenant).await {
+            warnings.push(format!("backup scopes not recorded in the new tenant: {} {}", e.error_id, e.description));
         }
         let token = self.create_token_unchecked(tenant, admin, Some(INIT_TOKEN_TTL_DAYS)).await?.token;
         Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token, warnings })
@@ -258,6 +262,7 @@ impl Store {
     pub async fn issue_token(&self, tenant: Uuid, account: Uuid, label: Option<&str>, expires_at: Option<DateTime<Utc>>) -> Result<Issued> {
         let token = new_token();
         let c = self.client().await?;
+        crate::backup::check_backup_ttl(&**c, tenant, account, expires_at).await?;
         let id: Uuid = c
             .query_one(
                 "INSERT INTO token (hash, tenant_id, account, label, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING id",
@@ -530,7 +535,7 @@ impl Store {
             }
             let room_of = |n: &str| -> Uuid { if n == "root" { root } else { created.get(n).or_else(|| others.get(n)).copied().unwrap_or(root) } };
             for r in &m.rooms {
-                c.execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, r, &room_of(r)]).await.map_err(db)?;
+                c.execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, r, &room_of(r), &sess.txn]).await.map_err(db)?;
             }
             let mut rights = vec![];
             for profile in &m.profiles {
@@ -565,7 +570,7 @@ impl Store {
                     .ok_or_else(|| BaseError::internal("carrier not created"))?;
                 let txn = sess.txn;
                 sess.client()
-                    .execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1,$2,$3,$4)", &[&tenant, &name, &cr.name, &id])
+                    .execute("INSERT INTO module_carrier (tenant_id, module, name, account, txn) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &name, &cr.name, &id, &sess.txn])
                     .await
                     .map_err(db)?;
                 for p in &cr.profiles {
@@ -622,7 +627,7 @@ impl Store {
             sess.mark_wrote();
             sess.client().execute("INSERT INTO module_active (tenant_id, name, txn) VALUES ($1,$2,$3)", &[&tenant, &name, &sess.txn]).await.map_err(db)?;
             sess.client()
-                .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
+                .execute("INSERT INTO module_version (tenant_id, name, version, txn) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version, txn=EXCLUDED.txn", &[&tenant, &name, &m.version, &sess.txn])
                 .await
                 .map_err(db)?;
             Ok::<_, BaseError>((m.rooms.clone(), m.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), carriers, rights, imprinted))
@@ -903,7 +908,7 @@ impl Store {
                     .await?
                     .ok_or_else(|| BaseError::internal("room not created"))?;
                 sess.apply(self, &mut gctx, &Op::Link { reference: "base:Room.parent".into(), from: local, to: root.to_string(), rank: None }).await?;
-                sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, r, &id]).await.map_err(db)?;
+                sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, r, &id, &sess.txn]).await.map_err(db)?;
                 room_ids.insert(r.clone(), id);
                 changes.push(format!("{name}: room {r} created"));
             }
@@ -990,7 +995,7 @@ impl Store {
                             .await?
                             .ok_or_else(|| BaseError::internal("carrier not created"))?;
                         sess.client()
-                            .execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1,$2,$3,$4)", &[&tenant, &name, &cr.name, &id])
+                            .execute("INSERT INTO module_carrier (tenant_id, module, name, account, txn) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &name, &cr.name, &id, &sess.txn])
                             .await
                             .map_err(db)?;
                         changes.push(format!("{name}: carrier {} created", cr.name));
@@ -1044,7 +1049,7 @@ impl Store {
                 }
                 Some(l) => {
                     sess.client()
-                        .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
+                        .execute("INSERT INTO module_version (tenant_id, name, version, txn) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version, txn=EXCLUDED.txn", &[&tenant, &name, &m.version, &sess.txn])
                         .await
                         .map_err(db)?;
                     changes.push(match &had {

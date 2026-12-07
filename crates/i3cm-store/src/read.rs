@@ -1374,13 +1374,23 @@ impl Store {
 
     /// Content of an object with where its bytes are (file store or database), for streaming.
     pub async fn content_info(&self, ctx: &Ctx, id: Uuid) -> Result<crate::uploads::ContentInfo> {
+        self.content_info_at(ctx, id, None).await
+    }
+
+    /// Content of an object as of version `at` (the content valid then; needs `history` besides
+    /// `read`), or the current one.
+    pub async fn content_info_at(&self, ctx: &Ctx, id: Uuid, at: Option<i64>) -> Result<crate::uploads::ContentInfo> {
         let c = self.client().await?;
         let (t, path, _) = self.type_with(&**c, ctx, id, |t| self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false)).await?;
-        if !self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? {
+        if !self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? || (at.is_some() && !self.may_obj(&**c, ctx, Art::History, &t, &path, id).await?) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
         let r = c
-            .query_opt("SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
+            .query_opt(
+                "SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 \
+                 AND (CASE WHEN $3::bigint IS NULL THEN valid_to IS NULL ELSE valid_from <= $3 AND (valid_to IS NULL OR valid_to > $3) END)",
+                &[&ctx.tenant, &id, &at],
+            )
             .await
             .map_err(db)?
             .ok_or_else(|| BaseError::not_found("content.none", "the object has no content"))?;
@@ -1480,6 +1490,13 @@ impl Store {
         let set = types_of(&*tx, ctx.tenant, carrier, None).await?;
         if !self.model.set_is_a(set.keys(), "base:Carrier") {
             return Err(BaseError::invalid("assignment.not_a_carrier", "profiles can only be assigned to groups and accounts"));
+        }
+        // the right to read backups: only a drone account holds it, and only with tokens that expire
+        if profile == crate::backup::BACKUP_PROFILE {
+            if !self.model.set_is_a(set.keys(), "base:DroneAccount") {
+                return Err(BaseError::not_found("grant.reserved", "this profile is reserved").with("profile", profile.to_string()));
+            }
+            crate::backup::check_backup_tokens(&*tx, ctx.tenant, carrier).await?;
         }
         // a profile with `-` or `block` rights can take the right to grant away as well
         crate::admin::lock_admins(&*tx, ctx.tenant).await?;

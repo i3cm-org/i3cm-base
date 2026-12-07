@@ -45,6 +45,7 @@ pub const SYSTEM: &str = r#"
 CREATE TABLE IF NOT EXISTS tenant (id uuid PRIMARY KEY, name text UNIQUE NOT NULL, root_room uuid, created_at timestamptz NOT NULL DEFAULT now());
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tenant' AND column_name = 'development') THEN ALTER TABLE tenant ADD COLUMN development boolean NOT NULL DEFAULT false; END IF; END $$;
 ALTER TABLE tenant ADD COLUMN IF NOT EXISTS time_zone text;
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS life_id uuid NOT NULL DEFAULT gen_random_uuid();
 CREATE SEQUENCE IF NOT EXISTS txn_seq;
 CREATE TABLE IF NOT EXISTS txn (tenant_id uuid NOT NULL, id bigint NOT NULL, at timestamptz NOT NULL DEFAULT now(), account uuid, PRIMARY KEY (tenant_id, id));
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'txn' AND column_name = 'seq') THEN ALTER TABLE txn ADD COLUMN seq bigint; END IF; END $$;
@@ -187,6 +188,29 @@ CREATE TABLE IF NOT EXISTS generator_run (tenant_id uuid NOT NULL, generator_id 
 CREATE INDEX IF NOT EXISTS generator_run_open ON generator_run (due) WHERE done_at IS NULL;
 CREATE TABLE IF NOT EXISTS generator_notice (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, error jsonb NOT NULL, count int NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, generator_id));
 CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, name));
+-- backup: the reader finds the changes of a transaction through these indexes (objects changed,
+-- objects created, assignments opened and closed, purges), and the tables a module sync writes
+-- name the transaction that wrote their row
+CREATE INDEX IF NOT EXISTS object_change_txn ON object_change (tenant_id, txn);
+CREATE INDEX IF NOT EXISTS object_created ON object (tenant_id, created_txn);
+CREATE INDEX IF NOT EXISTS assignment_from ON assignment (tenant_id, valid_from);
+CREATE INDEX IF NOT EXISTS assignment_to ON assignment (tenant_id, valid_to) WHERE valid_to IS NOT NULL;
+ALTER TABLE purge_log ADD COLUMN IF NOT EXISTS txn bigint;
+CREATE INDEX IF NOT EXISTS purge_log_txn ON purge_log (tenant_id, txn) WHERE txn IS NOT NULL;
+ALTER TABLE module_room ADD COLUMN IF NOT EXISTS txn bigint;
+ALTER TABLE module_carrier ADD COLUMN IF NOT EXISTS txn bigint;
+ALTER TABLE module_version ADD COLUMN IF NOT EXISTS txn bigint;
+-- the tenants a drone with the right `backup` reads (versioned like an assignment)
+CREATE TABLE IF NOT EXISTS backup_scope (tenant_id uuid NOT NULL, drone uuid NOT NULL, tenants uuid[] NOT NULL DEFAULT '{}', all_tenants boolean NOT NULL DEFAULT false, valid_from bigint NOT NULL, valid_to bigint, PRIMARY KEY (tenant_id, drone, valid_from));
+CREATE UNIQUE INDEX IF NOT EXISTS backup_scope_cur ON backup_scope (tenant_id, drone) WHERE valid_to IS NULL;
+CREATE INDEX IF NOT EXISTS backup_scope_from ON backup_scope (tenant_id, valid_from);
+CREATE INDEX IF NOT EXISTS backup_scope_to ON backup_scope (tenant_id, valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS backup_scope_all ON backup_scope (all_tenants) WHERE valid_to IS NULL AND all_tenants;
+-- a tenant restored without its contents yet (phase rows done, phase contents to come)
+CREATE TABLE IF NOT EXISTS restore_pending (tenant_id uuid PRIMARY KEY, until bigint NOT NULL, started_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE restore_pending ADD COLUMN IF NOT EXISTS origin_tenant uuid;
+ALTER TABLE restore_pending ADD COLUMN IF NOT EXISTS origin text;
+CREATE INDEX IF NOT EXISTS restore_pending_origin ON restore_pending (origin);
 -- blobs per tenant by hash and size, counted: content rows (every version), autosave buffers and valid pickup tickets
 CREATE TABLE IF NOT EXISTS tenant_blob (tenant_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, refs bigint NOT NULL DEFAULT 0, stored_at timestamptz NOT NULL DEFAULT now(), unref_at timestamptz, PRIMARY KEY (tenant_id, sha256, size));
 CREATE INDEX IF NOT EXISTS tenant_blob_orphans ON tenant_blob (tenant_id, unref_at) WHERE refs = 0;
@@ -235,6 +259,17 @@ CREATE OR REPLACE TRIGGER content_blob_count AFTER INSERT OR DELETE OR UPDATE OF
 CREATE OR REPLACE TRIGGER wopi_buffer_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON wopi_buffer FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER pickup_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON pickup FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+-- once: rows of module tables written before they named their transaction belong to the
+-- tenant's first transaction, so that a backup from the start holds them
+DO $$ BEGIN
+IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='backup-txn-0.12') THEN
+  UPDATE module_room m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
+  UPDATE module_carrier m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
+  UPDATE module_version m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
+  UPDATE module_active m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
+  INSERT INTO kern_migration (name) VALUES ('backup-txn-0.12');
+END IF;
+END $$;
 -- once: count the rows written before blobs were counted per tenant; the writers wait meanwhile,
 -- so every row is counted exactly once (the triggers count from here on)
 DO $$ BEGIN
@@ -320,6 +355,9 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         out.push(add_column(&tb, "seq", "bigserial"));
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_a ON {tb} (tenant_id, a_id) WHERE valid_to IS NULL"));
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_b ON {tb} (tenant_id, b_id) WHERE valid_to IS NULL"));
+        // links opened and closed by a transaction (backup)
+        out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_from ON {tb} (tenant_id, valid_from)"));
+        out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_to ON {tb} (tenant_id, valid_to) WHERE valid_to IS NOT NULL"));
     }
     if let Some(parent) = m.ref_def("base:Room.parent") {
         out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));

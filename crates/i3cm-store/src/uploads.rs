@@ -98,7 +98,12 @@ impl Store {
         if let Some(r) = r {
             return Ok(ContentBody::Bytes(r.get(0)));
         }
-        Err(BaseError::internal("a content is missing in the file store and the database").with("tenant", tenant.to_string()))
+        // a tenant restored without its contents yet: they come with the restore's second phase
+        if c.query_opt("SELECT 1 FROM restore_pending WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.is_some() {
+            return Err(BaseError::new(i3cm_core::ErrorKind::Unavailable, "content.not_restored", "the contents of this tenant are loaded after its rows have been restored; repeat later").with("retryAfter", 60));
+        }
+        // read only after the caller's right to read the object was checked: others never get here
+        Err(BaseError::not_found("content.lost", "this content is missing in the instance; for a restored tenant: it was not in the backup").with("sha256", sha.to_string()))
     }
 
     /// Expire tickets and upload sessions, clean the staging area and old idempotent answers.
