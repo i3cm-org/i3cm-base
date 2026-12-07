@@ -218,6 +218,7 @@ export function buildCatalog(typesDir, opts = {}) {
             if (d.name.getText() === "schedules") mod.schedules = v;
             if (d.name.getText() === "carriers") mod.carriers = v;
             if (d.name.getText() === "filters") mod.filters = v;
+            if (d.name.getText() === "park") mod.park = v;
           }
         }
         continue;
@@ -453,6 +454,31 @@ export function buildCatalog(typesDir, opts = {}) {
         if (!known.has(r))
           throw new CatError("typecat.unknown_module", "module requires a module that is not part of the build", { module: m.name, requires: r });
       });
+  // declared rooms are paths whose parent the module declares too (`park` exists for every module)
+  for (const m of modules)
+    for (const r of m.rooms ?? [])
+      guarded(issues, null, () => {
+        const up = r.includes("/") ? r.slice(0, r.lastIndexOf("/")) : null;
+        if (typeof r !== "string" || r === "" || r === "root" || r.split("/").some((s) => s === "") || (up !== null && up !== "park" && !m.rooms.includes(up)))
+          throw new CatError("rooms.bad_path", "a room path whose parent the module does not declare", { module: m.name, room: r });
+      });
+  // the park room keeps types of the module itself or of a module it requires
+  {
+    const typeNames = new Set(types.map((t) => t.name));
+    for (const m of modules) {
+      if (m.park == null) continue;
+      guarded(issues, null, () => {
+        if (typeof m.park !== "object" || !Array.isArray(m.park.types) || m.park.types.some((t) => typeof t !== "string"))
+          throw new CatError("park.bad_type", "park.types is a list of type names", { module: m.name });
+        for (const t of m.park.types) {
+          const owner = t.split(":")[0];
+          if (!typeNames.has(t) || (owner !== m.name && !m.requires.includes(owner)))
+            throw new CatError("park.bad_type", "park.types names a type of the module itself or of a module in `requires`", { module: m.name, type: t });
+        }
+        m.park = { types: m.park.types };
+      });
+    }
+  }
   // guardian profiles stay out of reach of other modules: no profile including one (directly or
   // through other includes), no carrier holding one, no module named base beside the kernel's
   {

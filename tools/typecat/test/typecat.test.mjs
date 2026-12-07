@@ -647,3 +647,21 @@ test("hooks on freeze run before or at commit", () => {
   for (const phase of ["before", "commit"]) buildCatalog(tmpTypes({ "modules/x/module.ts": m(phase), "modules/x/types.ts": types }));
   assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("after"), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
 });
+
+test("room paths need a declared parent; park.types names own or required types", () => {
+  const mkRepo = (moduleTs) => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-park-"));
+    fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "i3cm/module.ts"), moduleTs);
+    fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("boss") export class A { x!: string; }\n`);
+    return repo;
+  };
+  const head = (requires) => `export const module = { name: "boss", requires: ${JSON.stringify(requires)} };\nexport const profiles = [];\n`;
+  const ok = buildCatalog(typesDir, { modules: [mkRepo(head(["base"]) + `export const rooms = ["desk", "desk/old", "park/drafts"];\nexport const park = { types: ["boss:A", "base:Person"] };\n`)] });
+  const boss = ok.modules.find((m) => m.name === "boss");
+  assert.deepEqual(boss.rooms, ["desk", "desk/old", "park/drafts"]);
+  assert.deepEqual(boss.park, { types: ["boss:A", "base:Person"] });
+  assert.throws(() => buildCatalog(typesDir, { modules: [mkRepo(head(["base"]) + `export const rooms = ["desk/old"];\n`)] }), (e) => e.id === "rooms.bad_path" && e.params.room === "desk/old");
+  assert.throws(() => buildCatalog(typesDir, { modules: [mkRepo(head([]) + `export const rooms: string[] = [];\nexport const park = { types: ["base:Person"] };\n`)] }), (e) => e.id === "park.bad_type" && e.params.type === "base:Person");
+  assert.throws(() => buildCatalog(typesDir, { modules: [mkRepo(head(["base"]) + `export const rooms: string[] = [];\nexport const park = { types: ["boss:Nope"] };\n`)] }), (e) => e.id === "park.bad_type");
+});
