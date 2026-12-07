@@ -297,6 +297,17 @@ environment of the drone. A drone reads its own entry (configuration, state, err
 | `POST /v1/drones/{id}/rotate-token` | body `{"ttl": 90}` optional; answers a new token once (`token.token`) and revokes every other token of the drone at once (`revoked`: how many) |
 | `GET /v1/workers` | installed workers and workers named in drone configurations: `name`, `version`, `description`, `tools`, `previewable`, `installed`, `signature` (`signed`: the package came with a signature; `trusted`: a key this instance trusts made it, with `key`), `sha256`, `loadError` (why an installed worker did not load), `drones` (ids). For tenant administrators only (it names the drones); a drone learns its worker from `GET /v1/drones/me` and the version from the package |
 
+The drones' client (`i3cm-core-client`) can take a new token from its token file while it runs. It
+keeps the previous token until a request with the new one succeeds (`GET /v1/drones/me` answers, or
+404 `drone.not_a_drone`), and goes back to the previous token when the new one is refused with 401
+`auth.invalid_token`, `auth.revoked_token` or `auth.expired_token`; a refused token is not taken
+from the file again until the file holds another. Any other answer keeps both tokens, and the drone
+tries again at its next tick. Only this confirmation request of the drone (`confirm_token`)
+confirms the new token or goes back; the drone's work requests change nothing, and a work request
+refused while the token changed is repeated once. Because `rotate-token` revokes the other tokens at
+once, going back only helps while the previous token is still valid, for example after a wrong or
+half-written token file.
+
 The queue counts what a listing of the filter would show the drone (its rights, blocks
 included), at most for the first 10 configured filters of a drone. It takes any named
 filter a drone can poll with `POST /v1/locks {"filter": …}`, also one with paths, `now()` or
