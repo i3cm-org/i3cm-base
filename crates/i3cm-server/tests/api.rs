@@ -1970,11 +1970,15 @@ async fn subtype_rights_and_move_per_type() {
     let (sm, csm) = env.person("special-mover", &[]).await;
     env.admin.assign("t:special-mover", sm).await.unwrap();
     csm.order(&o).await.unwrap();
+    // a room the reader may not read is not named, not even as `room`
+    let v = cu.get_object(r.created["s"], None).await.unwrap();
+    assert_eq!((v.room, v.rooms.len()), (None, 0), "the reader reads the object below its room, not the room");
     env.admin.assign("t:team-mover", u).await.unwrap();
     let mut o = Order::new();
     o.move_to(r.created["team"], sub);
     cu.order(&o).await.unwrap();
-    assert_eq!(cu.get_object(r.created["team"], None).await.unwrap().room, sub);
+    assert_eq!(env.admin.get_object(r.created["team"], None).await.unwrap().room, Some(sub), "moved");
+    assert_eq!(cu.get_object(r.created["team"], None).await.unwrap().room, None, "the mover may not read the room it moved into");
     let mut o = Order::new();
     o.move_to(r.created["p"], sub);
     assert!(cu.order(&o).await.is_err(), "no remove/place on base:Person");
@@ -2017,7 +2021,7 @@ async fn part_of_link_needs_move_rights() {
     o.unlink("sample:MailAttachment.mail", link);
     o.link("sample:MailAttachment.mail", r.created["a"], r.created["m"]);
     env.admin.order(&o).await.unwrap();
-    let whole = env.admin.get_object(r.created["m"], None).await.unwrap().room;
+    let whole = env.admin.get_object(r.created["m"], None).await.unwrap().room.unwrap();
     assert!(env.admin.get_object(r.created["a"], None).await.unwrap().rooms.contains(&whole));
 }
 

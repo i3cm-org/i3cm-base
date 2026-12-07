@@ -138,7 +138,7 @@ impl Nav for StoreNav<'_> {
                     let mut out = vec![];
                     match name {
                         "_id" => out.push(Item::Val(Value::String(id.to_string()))),
-                        "_room" => out.push(Item::Obj(v.room)),
+                        "_room" => out.extend(v.room.map(Item::Obj)),
                         "_createdBy" => out.extend(v.created_by.map(Item::Obj)),
                         "_createdAt" => out.push(Item::Val(Value::String(v.created_at.to_rfc3339()))),
                         // the version to send back as `expectVersions` (columns of tabs)
@@ -1407,7 +1407,7 @@ impl Store {
                 let v = nav.view(id).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
                 let mut attributes = vec![
                     LabeledValues { key: "_id".into(), label: "_id".into(), values: vec![Value::String(id.to_string())], display: vec![] },
-                    LabeledValues { key: "_room".into(), label: "_room".into(), values: vec![Value::String(v.room.to_string())], display: vec![] },
+                    LabeledValues { key: "_room".into(), label: "_room".into(), values: v.room.iter().map(|r| Value::String(r.to_string())).collect(), display: vec![] },
                     LabeledValues { key: "_type".into(), label: "_type".into(), values: v.types.iter().map(|t| Value::String(t.type_name.clone())).collect(), display: vec![] },
                 ];
                 for name in ["_createdBy", "_createdAt", "_changedBy", "_changedAt"] {
@@ -1516,7 +1516,9 @@ impl Store {
         let mut s = String::from("---\n");
         s.push_str(&format!("_id: {}\n", j(&Value::String(id.to_string()))));
         s.push_str(&format!("_type: {}\n", j(&Value::Array(v.types.iter().map(|t| Value::String(t.type_name.clone())).collect()))));
-        s.push_str(&format!("_room: {}\n", j(&Value::String(v.room.to_string()))));
+        if let Some(r) = v.room {
+            s.push_str(&format!("_room: {}\n", j(&Value::String(r.to_string()))));
+        }
         s.push_str(&format!("_version: {}\n", v.version));
         for (k, x) in StoreNav::attrs(&v) {
             if !x.is_null() {

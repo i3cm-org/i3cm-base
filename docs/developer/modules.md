@@ -215,7 +215,7 @@ object the identity cannot read.
 `module.ts` declares the code:
 
 ```ts
-export const module = { name: "example", requires: ["base"], version: "1.0.0" };  // mandatory: true for kernel-delivered
+export const module = { name: "example", requires: ["base"], version: "1.1.0" };  // mandatory: true for kernel-delivered
                                                                     // modules, developmentOnly: true for tools such as the studio
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["writer"] } ];
 export const operations: OperationDef[] = [ { name: "greet" }, { name: "stamp", impersonates: ["system"] } ];

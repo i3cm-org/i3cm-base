@@ -408,7 +408,7 @@ The single-operation shortcuts take the same fields as the operations of an orde
 
 `rooms` names the rooms the object lies in that the caller may read (a version read with `?at=`
 names all of them). `room` is kept for now as the first of them; read `rooms`. When the caller may read none of the
-rooms, `rooms` is empty and `room` still names the object's first placement (only its id).
+rooms, `rooms` is empty and `room` is `null`.
 `content` is `{"sha256", "size", "mediaType", "filename"}` when the object has content; `texts`
 names the text types it has. Lists (`GET /v1/types/{type}/objects`, `…/ends/{end}`,
 `GET /v1/rooms/{id}/objects`) answer an array of summaries
