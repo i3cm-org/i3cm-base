@@ -30,6 +30,10 @@ New records start from [the template](0000-template.md).
 | [0019](0019-placements-are-equal.md) | Placements are equal; moving objects is the business of modules | accepted |
 | [0020](0020-stored-content-is-never-run-as-a-page.md) | Stored content is never run as a page | accepted |
 | [0021](0021-products-depend-only-on-the-kernel.md) | Products depend only on the kernel; shared libraries live in the kernel repository | accepted |
+| [0022](0022-pages-by-level.md) | Pages per module by level, hooked into Administration by rights | proposed |
+| [0023](0023-ui-static-files-through-the-api.md) | The user interface is static files that fill templates through the same API | accepted |
+| [0024](0024-shared-markdown-renderer.md) | Markdown is rendered by one shared renderer with a fixed sanitiser profile | proposed |
 
-Records 0014 to 0021 belong to milestone 0.12, which is in progress: what they decide is built on the
-development line, not yet in a release.
+Records 0014 to 0022 and 0024 belong to milestone 0.12, which is in progress: what they decide is built on the
+development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
+that the frame has followed since before 0.12.

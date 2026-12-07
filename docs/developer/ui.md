@@ -6,25 +6,50 @@ vendored libraries under `ui/vendor/` (versions and licences in `ui/vendor/VERSI
 is no build step and no server-side rendering. Deploying is copying the directory.
 
 * **Data only through the public API.** The document holds form and hydration logic; every value
-  is fetched at runtime with the caller's token (`/v1/me`, `/v1/aspects`, `children`, `node`,
-  `index`, `file`). The client checks nothing; the server decides what a caller may see.
-* **Token:** pasted on the sign-in screen and kept in `sessionStorage` of the browser tab.
-* **Address:** the state is in the fragment, `#a=<aspect>&n=<node>[&f=<file>]`. The server knows
-  one entry point and needs no rewrite rules.
-* **Components:** Fluent 2 Web Components (`@fluentui/web-components`), themed with
+  is fetched at runtime with the caller's credentials (`/v1/me`, `/v1/aspects`, `/v1/modules`,
+  `children`, `node`, `tab`, `index`, `file`, ...). The client checks nothing; the server decides
+  what a caller may see.
+* **Sign-in:** people sign in by opening the invitation link they were sent (`#invite=<secret>`,
+  the secret 16 to 200 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`). The frame removes the fragment at once (it stays neither in the address bar nor in the history),
+  redeems the secret with `POST /v1/invitations/redeem` and from then on is signed in by an
+  HTTP-only device cookie it never sees; a browser that is signed in already asks before it
+  switches to the invited account. A token (`i3cm-server create-token`, `POST /v1/tokens`) can be
+  pasted on the sign-in screen instead (operators, tests); it is kept in the page's memory only,
+  not in any storage, and is gone with a reload. Every API call of the frame carries
+  `X-I3cm-Request: 1` (the server requires it only for requests signed in by the cookie that
+  change something); a 401 ends the session and shows the sign-in screen. "Sign out" calls
+  `POST /v1/session/signout`, which removes the cookie and revokes the device where it may; when
+  the device stays valid, or could not be revoked at all, the sign-in screen says so and why.
+* **Address:** the state is in the fragment: `#a=<aspect>&n=<node>[&f=<file>]` for a node,
+  `#p=<ns>` for a tool page (below) and `#invite=<secret>` for an invitation link. The server
+  knows one entry point and needs no rewrite rules. Selecting in the tree replaces the address
+  without a new history entry; links, "Open" and `open(id)` set the address and so add one, and
+  Back returns to the node before. The frame's own pages (New…, Modules, Drones, Devices) have
+  no address.
+* **Components:** the frame currently uses Fluent 2 Web Components (`@fluentui/web-components`;
+  the choice of the library is not final), themed with
   `@fluentui/tokens`. `config.json` sets `apiBase` (empty: same origin), `appName` and
   `brandColor`; the brand ramp of the theme is derived from that colour. Light and dark follow
-  the system and can be switched.
+  the system at first; the switch in the header ("Dark"/"Light") is kept in `sessionStorage` of
+  the tab.
+* **A server that is being updated:** a call answered with 503 and `Retry-After` is repeated
+  after that time (at most 30 seconds per wait and a minute in all; a streamed body is not sent
+  twice). While a call waits, a notice at the top of the page says "The workspace is being
+  brought to the installed version; retrying…".
 
 ## Frame and modules
 
 `index.html` is the **frame** of the base: sign-in, theme, tree, detail pane and the web components
 modules rely on. The frame speaks the browser's language where it has texts (German, otherwise
 English) and asks the API for error hints in that same language (`Accept-Language`), so a page does
-not mix languages; display names of types and views follow the instance's `I3CM_LANG`. Each module delivers **one** file `modules/<namespace>.html` with `<template>`
-elements (no data) and, if it needs them, its own components (below); the frame loads both for every
-active namespace (the template file only when `GET /v1/modules` does not report `"template": false`
-for the module, so a module without one is not asked for). Frame and module files do not overlap. The server serves the files of the installed
+not mix languages; display names of types and views follow the instance's `I3CM_LANG`. Texts of
+modules follow the browser's language with a fallback to its base language and then English
+(`translator` in `@i3cm/ui`). Each module delivers **one** file `modules/<namespace>.html` with
+`<template>` elements (no data) and, if it needs them, its own components (below). The frame loads
+them at the start for every namespace that has an aspect the caller sees and for every active
+module with browser code (the template file only when `GET /v1/modules` does not report
+`"template": false` for the module, so a module without one is not asked for). Frame and module
+files do not overlap. The server serves the files of the installed
 modules under `/v1/ui/modules/{path}` without a token (they come from the packages); nginx maps
 `/modules/` there.
 
@@ -47,6 +72,30 @@ tab shows the same texts. Components still get the raw values in `context.attrs`
 the `params` of a `<base-action>` is filled with the raw value. `modules/base.html` holds the
 templates of the module `base` (mailbox, recipients).
 
+### Header and the frame's own pages
+
+The header shows the application name, one button per tool page (see Tool pages), the name of
+the person (`displayName` of `GET /v1/me`) and the buttons Light/Dark, **New…** (see Object
+forms), **Modules** (see Module console), **Drones**, **Devices** and **Sign out**. Modules and
+Drones are shown to tenant administrators only: the frame probes `GET /v1/workers` once at the
+start and shows both when it answers with a 2xx status. The probe only decides whether the
+buttons are shown; the server checks every request of these pages. The frame's own pages replace
+tree and detail pane, like a tool page.
+
+* **Devices** (every person): the devices of the account (`GET /v1/devices`, revoked ones left
+  out) with name, sign-in time, last use and expiry, the current browser marked, each with
+  "Revoke" (`DELETE /v1/devices/{id}`); "Create a sign-in link" (`POST /v1/invitations`) shows a
+  link for another device, valid for 72 hours, and copies it to the clipboard where the browser
+  allows it; the open invitations (`GET /v1/invitations`) with their expiry and "Revoke"
+  (`DELETE /v1/invitations/{id}`).
+* **Drones** (tenant administrators): the drones of the tenant (`GET /v1/drones`) with state,
+  last contact, open locks, queue per filter and the number of errors, and per drone "Switch off"
+  or "Switch on" (`POST /v1/drones/{id}/deactivate`, `POST /v1/drones/{id}/activate`) and "New
+  token" (`POST /v1/drones/{id}/rotate-token`; the new token is shown only once). Switching off
+  and a new token ask first, because the old token stops working at once. A click on a name shows
+  its profiles, configuration, settings, queue and errors with their hints. Below, the workers of
+  the instance (`GET /v1/workers`) with version, state, signature and the drones that use them.
+
 ## Code of a module in the browser
 
 A module may bring its own web components and further code for the browser:
@@ -57,11 +106,14 @@ A module may bring its own web components and further code for the browser:
   and `tools/bundle-modules.sh` do the same into `ui/modules/<ns>/`. The catalog names the entry
   (`"ui": "<ns>.js"` at the module; `GET /v1/modules` gives `ui` and the module's texts for active
   modules).
-* **Loading:** after the templates the frame imports `modules/<ns>/<ns>.js` of every active module that
-  has an entry. If that fails, a visible message names the module above the tree (no silent fallback);
-  the rest of the UI keeps working.
+* **Loading:** the modules load in parallel. For each module the frame first reads its template
+  file and right after it imports `modules/<ns>/<entry>` if the module is active and has an entry
+  (`ui` in `GET /v1/modules`, normally `<ns>.js`), also when the template file is missing or the
+  module reports `"template": false`. If that fails, a visible
+  message names the module above the tree (no silent fallback); the rest of the UI keeps working.
 * **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
-  `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire` and
+  `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire`,
+  `open`/`objectHref` (below), `toolPageTitle` and
   `registerFileAction({ label, applies, run, module?, labelKey? })`: a button next to the files of an
   object where `applies({ id, name, api })` is (or resolves to) true; `run({ id, name, api, show })` may
   put an element into the file's preview area with `show`, which wires it like any module element
@@ -78,9 +130,10 @@ A module may bring its own web components and further code for the browser:
   errors are `ApiError` with `status`, `error_id`, `description`, `hint`, `params`), `context`
   (`{id, aspect, type, node, attrs}` of the object; `null` on pages), `lang` (the browser's language),
   `theme` (`"light"`/`"dark"`, set again on every switch; the document also gets the event
-  `i3cm-theme`), `t(key, args)` (texts from the module's `.ftl` files, language with fallback to `en`)
-  and `catalog()` (the catalog, fetched once on request). Extending `I3cmElement` turns these into one
-  `update()` call per change.
+  `i3cm-theme`), `t(key, args)` (texts from the module's `.ftl` files, language with fallback to
+  `en`; the module is the longest active namespace the tag starts with) and `catalog()` (the
+  catalog, fetched once on request; a failed read is asked again by the next caller). Extending
+  `I3cmElement` turns these into one `update()` call per change.
 * **After a write** a component dispatches `i3cm-changed` (`this.changed()`); the frame shows the
   selected node again and reads again the tree entries that show it: its name and count in the
   entry above it, its own children, and every loaded entry without an object (views, groups,
@@ -94,8 +147,13 @@ A module may bring its own web components and further code for the browser:
 * **Content Security Policy:** the page runs under `script-src 'self'` plus the hash of its import map
   (`deploy/ui/nginx.conf`, kept together by `ui/test/csp.test.mjs`): no inline scripts, no `eval`, in
   the frame and in module code. A module that needs a further library ships it as its own file.
-  `default-src`, `connect-src` and `form-action` are `'self'`: code in the page talks only to its own
-  origin, and `api(path)` accepts only paths that start with `/` (the token never goes to another host).
+  `default-src`, `connect-src` and `base-uri` are `'self'` and `object-src` is `'none'`: code in the
+  page talks only to its own origin, and `api(path)` accepts only paths with one leading `/` (no
+  `//host`, no scheme, no tab or line break; the token never goes to another host). `frame-src` and
+  `form-action` allow the page's origin and the configured online office (`I3CM_OFFICE_ORIGIN`),
+  `frame-src` also `blob:` (PDF preview); `img-src` allows `data:` and `blob:`; inline styles are
+  allowed (`style-src 'unsafe-inline'`). The frame may be framed by its own origin only
+  (`frame-ancestors 'self'`), the operator page by none.
 
 ```ts
 // i3cm/ui/test.ts
@@ -127,17 +185,23 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
 ## Components of the frame
 
 * `<base-list-view>`: items with icon, display name and a secondary line, paged with
-  "Load more", selectable by mouse and keyboard (arrows, Home, End, Enter), fires `open`.
+  "Load more", selectable by mouse and keyboard (arrows, Home, End, Enter), fires `open` (detail:
+  the item). Set `source = async (offset, limit) => items` (an item is
+  `{displayName, secondary?, badge?, icon?}`, `icon` one of `node`, `object`, `file`); setting it
+  loads the first page. `pageSize` is 50; the attribute `label` is the accessible name.
 * `<base-action>`: a button that runs an operation of a module (see Actions).
-* `<base-grid-view>`: columns, server-side paging (25 rows) and sorting by clicking a column
-  header (ascending, descending), fires `open` for a row. It **always** offers "Download as
-  XLSX" and "Download as CSV"; the export contains **all** rows and is made by the server
-  (`GET /v1/aspects/{aspect}/tab?…&format=xlsx|csv`), so agents get the same through the API.
+* `<base-grid-view>`: columns, server-side paging (25 rows, "Previous" and "Next") and sorting by
+  clicking a column header (ascending, descending), fires `open` for a row. It **always** offers
+  "Download as XLSX" and "Download as CSV"; the export contains **all** rows and is made by the
+  server (`GET /v1/aspects/{aspect}/tab?…&format=xlsx|csv`), so agents get the same through the
+  API. Set `columns` (the header texts), `exporter = async (format) => void` and, last,
+  `source = async ({offset, limit, sort, desc}) => ({rows, total})` (a row has `cells`, else its
+  `displayName` is shown).
 
 ### Module console
 
 `<base-module-console>` (`ui/components/module-console.js`) lists the modules of the tenant and
-activates them. The frame opens it with the **Modules** button in the header (`#modules`),
+activates them. The frame opens it with the **Modules** button in the header,
 instead of tree and detail pane. Installing further modules from the registry is not in the
 frame: the console links to the operator page (below), where the same component runs with
 `mode="operator"`.
@@ -569,7 +633,8 @@ Known limits:
   edited loses its stored seconds.
 * Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
 * The filter of the picker looks only at the entries already loaded; there is no search on the
-  server. A far entry is reached with "Load more".
+  server. A far entry is reached with "Load more". Planned: once the kernel has its full-text search
+  (0.12), the picker and a search on the main view use it.
 * At most 2000 links of a reference are read, counted as the server counts them, targets the
   caller may not read included: the form stops when `I3cm-Next` names an offset of 2000 or
   more. Further targets are not shown and not touched, and only then the field says "Only the
@@ -595,23 +660,25 @@ Known limits:
 </template>
 ```
 
-`op` is `module/op`; `params` is JSON where `{id}` (the node's object) and `{<key>}` (an attribute
-of the aspect node) are filled in; a string that is exactly one placeholder keeps the value's type.
-The button calls `POST /v1/modules/{module}/ops/{op}`; the server checks the operation as any order.
-An error is shown next to the button with its hint. After success the answer of the operation is
-shown under the button (events `started`, `done` and `failed`), and the frame reads again what the
-operation changed (see "Shown again after an operation"). When that includes the node, it is loaded
-again and the answer is shown once more under the same button (when the node cannot be read any
-more, for example because the operation deleted it, the answer is shown under the error). While a
-form is open in the detail pane, the node is not loaded again and the answer stays under the button;
-it is not kept for a later reload, so it does not reappear after the form is saved or cancelled.
-`confirm` (optional) asks first, `appearance` sets the button style. `data-confirm-label="<key>"`
-names the question as a text of the module's `.ftl` files (the module of `op`), asked in the user's
-language; `confirm` is the fallback when the key has no text. If neither gives a text, the key
-itself is asked: a confirmation is never skipped. The frame takes a module's texts from
-`GET /v1/modules` (`i18n`); the server currently sends them only for modules with browser code, so
-for a module with templates only, `confirm` is what is asked (the same holds for `data-label` in
-tool pages and `data-title-key`).
+`op` is `module/op` (`module:op` is accepted too); `params` is JSON where `{id}` (the node's object)
+and `{<key>}` (an attribute of the aspect node) are filled in; a string that is exactly one
+placeholder keeps the value's type. The button calls `POST /v1/modules/{module}/ops/{op}` with a new
+`Idempotency-Key` per run; the server checks the operation as any order. The frame sets the property
+`context` (`{id, attrs}` of the node) when it fills the template. An error is shown next to the
+button with its hint. After success the answer of the operation is shown under the button (events,
+all bubbling: `started`, `done` with the answer as detail and `failed` with the error message), and
+the frame reads again what the operation changed (see "Shown again after an operation"). When that
+includes the node, it is loaded again and the answer is shown once more under the same button (when
+the node cannot be read any more, for example because the operation deleted it, the answer is shown
+under the error). While a form is open in the detail pane, the node is not loaded again and the
+answer stays under the button; it is not kept for a later reload, so it does not reappear after the
+form is saved or cancelled. `confirm` (optional) asks first, `appearance` sets the button style
+(default `outline`). `data-confirm-label="<key>"` names the question as a text of the module's
+`.ftl` files (the module of `op`), asked in the user's language; `confirm` is the fallback when the
+key has no text. If neither gives a text, the key itself is asked: a confirmation is never skipped.
+The frame takes a module's texts from `GET /v1/modules` (`i18n`); the server currently sends them
+only for modules with browser code, so for a module with templates only, `confirm` is what is asked
+(the same holds for `data-label` in tool pages and `data-title-key`).
 
 ### Answer of an operation
 
@@ -753,7 +820,8 @@ header (with `data-title-key="<key>"` the title is that text of the module's `.f
 user's language, `data-title` the fallback; `toolPageTitle` in `@i3cm/ui`) and, when it is pressed (address `#p=<ns>`), the page instead of tree and detail pane.
 The page is built from components (see the recommendation above on code in snippets); the frame hands every element that has an `api`
 property its authenticated `fetch`, so all data still comes from the public API. A page is
-offered when its module has at least one aspect in the tenant (inactive modules have none).
+offered when the frame loaded its module's template file: the module has an aspect the caller
+sees, or it is active and has browser code (inactive modules have neither).
 
 An element with `data-label="<key>"` inside a page template gets the module's text for that key
 (from its `.ftl` files, in the user's language), which replaces the element's whole content;
@@ -774,16 +842,18 @@ the text `<ns>-<aspect>--label-<key>`).
 
 * `<base-code-editor>`: plain text editor with highlighting (`language`: `typescript`, `html`,
   `plain`), line numbers, markers per line (`markers = [{line, severity, message}]`), `readonly`,
-  and a `mode` word that the stylesheet maps to a background (`type`, `aspect`, `view`). Methods
-  `reveal(line, column)` and `insert(text)`; events `change` (debounced) and `save` (Ctrl+S). It
+  and a `mode` word that the stylesheet maps to a background (`type`, `aspect`, `view`). The text
+  is `value`, `dirty` says whether it differs from the value last set; `label` is the accessible
+  name. Methods `reveal(line, column)` and `insert(text)`; events `change` (debounced) and `save`
+  (Ctrl+S). It
   is a textarea under a highlighted copy, so editing, undo and input methods are the browser's.
 * `<base-diagram>`: simplified UML class diagram of catalog types (`catalog = …`): boxes with
   attributes, references with both end names and cardinalities, generalisation, part-of, and
   dashed prerequisites. The context menu shows referenced or referencing types, hides a type or
   opens it (`open-type` event); `pick()` waits for the user to click a type. Boxes can be moved;
   with `storage-key`, shown types and positions are kept in `localStorage`.
-* `<base-issue-list>`: problems of a check sorted by severity, file and line, with a summary;
-  fires `reveal` with the chosen issue.
+* `<base-issue-list>`: problems of a check (`issues`) sorted by severity, file and line, with a
+  summary and an optional `note`; fires `reveal` with the chosen issue.
 * `<base-source-workbench>`: the three components put together for source files stored as
   objects with content: a container type per module, a file type with a path attribute. Left the
   packages of the catalog (types, aspects, profiles and rooms, and the module code: operations,
@@ -824,7 +894,11 @@ is one, and tabs:
 | Files | the files of an object, with preview and download |
 | Versions | `GET /v1/objects/{id}/versions`, past states from `GET /v1/objects/{id}?at=<version>` (objects only) |
 
-Files are previewed by type (text, Markdown, sandboxed HTML, images, PDF) or downloaded.
+Files are previewed by type (text, Markdown, sandboxed HTML, images, PDF) or downloaded; a file
+entry of the tree shows only a Preview tab. Module code may add buttons next to the files
+(`registerFileAction`). For an object the line under the title also names the locks on it
+(`GET /v1/objects/{id}/locks`): an online office editing the content, or a lock with its mode,
+"by you" when it is the caller's own, and when it expires.
 
 The index and Markdown files are rendered by `ui/lib/markdown.js` (marked, then DOMPurify with a
 fixed configuration: HTML only, no `style` tags or attributes, no SVG, MathML, frames, embedded
@@ -832,10 +906,11 @@ objects or form elements, no `data-*` attributes). Raw HTML in the Markdown is s
 `[[...]]` is a link only outside code spans and code blocks. Every link is classified before it gets
 an address: external `https:` links open in a new tab with `rel="noopener noreferrer"`, `mailto:`
 links stay links, node targets are followed by the frame (in Markdown files they are text), and
-everything else is shown as text with a note: addresses of the API on the page's origin (`/v1/...`,
-such as file downloads, also in other spellings such as `%76%31` or `/V1/`), other absolute links to the page's origin, protocol-relative `//host`
-links, plain fragments and other schemes (`javascript:`, `data:`, `http:`, ...). Images load only
-from relative paths on the page's origin outside `/v1/`, without percent-escapes; any other image
+everything else is shown as text with a note: addresses of the API on the page's origin (any path
+below `/v1`, such as file downloads, also in other spellings such as `%76%31` or `V1`), other
+absolute links to the page's origin, protocol-relative `//host` links, plain fragments and other
+schemes (`javascript:`, `data:`, `http:`, ...). Images load only from relative paths on the page's
+origin outside the API paths, without percent-escapes; any other image
 is replaced by its alternative text. After sanitizing, links keep only `href`, `target`, `rel`,
 `title` and `class`, images only `src`, `alt` and `title`.
 
@@ -845,9 +920,104 @@ the details of any other node cannot be read, the error is shown above the tabs 
 module template; the tabs are still offered, for an object without Details and Files.
 
 Known limits: the tree has no virtual scrolling (Fluent's tree renders every loaded item; paging
-keeps it bounded); opening a node by link or address does not expand the tree to it; columns
-cannot be resized; there is no data grid in Fluent Web Components, so `base-grid-view` renders a
-plain table styled with the theme tokens.
+keeps it bounded); opening a node by link or address does not expand the tree to it; columns cannot
+be resized; there is no data grid in Fluent Web Components, so `base-grid-view` renders a plain
+table styled with the theme tokens. A few texts of the frame are English in every language: the
+tree's "Loading…", "Load more (n shown)…" and "(empty)", the tab title "Preview" of a file, the row
+count of the grid, the lock line and the notes of "Sign out".
+
+## Planned: pages by level (0.12)
+
+**Status: planned for 0.12; nothing here is available yet.** Nothing in this section is on `main`; the frame
+part is being built against a model of the server's answer, and the kernel part follows with
+0.12. Until then the frame works as described above. The reasons are recorded in
+[decision 0022](../decisions/0022-pages-by-level.md). Details that are still open are marked so.
+
+**Levels.** A module brings several pages, each for one level. Levels other than `work` are
+optional; a level is a place and an audience,
+not a right: the server still checks every order.
+
+| Level | Key | For whom | Place in the frame |
+|---|---|---|---|
+| Work | `work` | the module's users | a button in the header |
+| Own settings | `self` | every person, for themselves | the person menu (the person's name in the header) |
+| User administration | `useradmin` | who assigns persons to the module's profiles | **Administration** in the tree, under the module |
+| Module administration | `moduleadmin` | who sets up the module in the tenant | **Administration** in the tree, under the module |
+| Tenant administration | `tenantadmin` | tenant administrators | **Administration** in the tree, under the module |
+| Operation | `operator` | the operator of the instance | the operator page only, never the tenant frame |
+
+Operator pages of modules are declared and listed on the operator page; whether and how their
+content is shown there is not decided yet.
+
+* **Declaration:** a module lists its pages in `module.ts` beside `profiles` and `operations`
+  (name, level, title key, optional order, optional `requires` with profiles, a right, or
+  tenant administrators only); the body of a page stays a `<template data-page="<ns>"
+  data-name="<name>">` in the module's template file. A page may name the profile or right it
+  needs; without one, every caller who sees the module sees the page. A profile counts at any
+  room here: this is visibility, not a right, and a narrower condition needs a right with a
+  room. The single tool page of today becomes the
+  page `main` at the level `work`; a module that declares nothing keeps working unchanged.
+* **The server decides, the frame places:** the server answers a list of the pages the caller may
+  see (a new route `/ui/pages` below `/v1`, read with GET), with titles in the caller's language.
+  Pages of inactive modules, pages whose `requires` do not hold and operator pages are simply
+  absent; the frame decides nothing about visibility and has no other source of pages. If the
+  list cannot be read, the frame does not start and the sign-in screen names the failing request
+  (no silent fallback). The list is checked again when the tab becomes visible after a while,
+  after a module was activated or installed, and before the frame says "This page is not
+  available.".
+* **Placement:** `work` pages are buttons in the header (what does not fit goes into a "More"
+  menu); `self` pages are links in the person menu, which also holds Light/Dark and Sign out; the
+  pages of the three administration levels are leaves of a node **Administration** at the end of
+  the tree, grouped by module ("This tenant" first for the frame's pages about the whole tenant),
+  with an overview page that lists the same groups. The node exists only when the list has such a
+  page.
+* **The frame's own pages are listed the same way:** Devices (`self`, every person), Modules and
+  Drones (`tenantadmin`), and "Invite an agent" (`self`, below). The fixed header buttons of today
+  go; one rule, the server's, decides who sees a page.
+* **Addresses:** a page has an address in the fragment, `#p=<module>/<name>`, `#p=_/<name>` for
+  a page of the frame and `#p=_/<name>/<module>` for a frame page about one module; a page can be
+  opened for a node (`&a=<aspect>&n=<node>`), which gives its components a `context`. Today's
+  `#p=<ns>` stays valid and means `#p=<ns>/main`.
+* **Generic pages per module:** the frame brings, and the server lists for every active module,
+  a user administration page ("Profiles of <module>": who holds the module's profiles, assign
+  and remove within the rooms where the caller may grant them; the last tenant administrator
+  cannot be removed) and a read-only tenant administration page ("<module> in this tenant":
+  activation state, required modules, rooms, installation). No module has to build these. The
+  user administration page waits for the kernel's answer formats.
+* **Settings per person and module:** one settings object per person and module, in the person's
+  own room, created at the first write. A module's `self` page can be one line,
+  `<base-settings-form module="<ns>">`, a form built from the module's settings type, or its own
+  component. Secrets do not belong in settings. A similar form, `<base-config-form>`, edits the
+  module's configuration object in the tenant on a `moduleadmin` page.
+* **Module console:** the Modules page shows, in three parts that load and fail on their own, the
+  installed modules with activation (as today, the only place of activation), the installations
+  of the tenant as objects with their state and next step (requested, fetching, waiting for a
+  restart, syncing, active, failed), and the catalog of what the operator offers, also as
+  objects; "Install…" is offered once it is decided who may install (see below). The link to
+  the operator page stays until the installation path is settled.
+* **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
+  rights or read only, and shows the finished prompt with the invitation once. Specified, not
+  built: it waits for the kernel part. Where the prompt text comes from is open.
+* **Not decided yet:** the place of own settings and of "Invite an agent" is to be confirmed; the
+  answer formats of the user administration, the installations and the catalog are assumptions
+  until the kernel fixes them; the operator page's session and pages wait for the kernel.
+* **Proposed, not decided:** Light/Dark in the person menu; the "More" menu for header buttons
+  that do not fit; the triggers that check the list of pages again; the components
+  `<base-settings-form>` and `<base-config-form>`, and whether a one-line module template is
+  enough for a settings or configuration page; the read-only page "<module> in this tenant";
+  tenant administrators installing from the Modules page; for "Invite an agent", the validity
+  period of an invitation, a list of the person's agents and invitations with "Extend" and
+  "Revoke", and a page around the dialog.
+
+## Planned: search (0.12)
+
+Planned, nothing of it is available yet. The kernel gets a full-text search over the texts and
+explicit attributes of all objects, checked per hit against the caller's rights. The frame is
+planned to offer it on the main view: one search field, hits shown with their type, label and
+description and expandable to their most important views as links. The reference picker of the
+object form is planned to search through the same route instead of filtering only the entries
+already loaded. The route, the answer format and how hits are described per type follow the
+kernel's specification.
 
 ## Running it
 
