@@ -79,7 +79,7 @@ frozen for good.
 | `crates/i3cm-api` | REST API (axum) and self-description |
 | `crates/i3cm-server` | Server binary: serve, tenants, tokens, catalog check, module installer, operator surface |
 | `crates/i3cm-client` | Rust client (async) |
-| `crates/i3cm-core-client` | Client as drones use it (blocking): uploads with tokens, tickets and resume, idempotency keys, error classes, locks by filter, filter events; a stand-in core for tests (feature `mock`) |
+| `crates/i3cm-core-client` | Client as drones use it (blocking): uploads with tokens, tickets and resume, idempotency keys, error classes, a bearer token swapped while running, locks by filter, filter events; a stand-in core for tests (feature `mock`) |
 | `crates/i3cm-text` | Text renditions: Markdown to plain text, HTML to Markdown, and the verdict on a rendition |
 | `crates/i3cm-sdk` | Versioned objects and conflicts as results, for module code (wasm32) and clients |
 | `crates/i3cm-tools` | The Unix tools on the data: parser, engine, output |

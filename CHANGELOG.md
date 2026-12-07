@@ -27,6 +27,12 @@ Breaking. Details in the documentation and in decisions 0014 to 0021.
   guardians and whoever could write studio source files at the root).
 - **Security:** stored contents, texts, view files and view indexes are served with `nosniff` and a
   `sandbox` content security policy.
+- **Drones' client (`i3cm-core-client`):** a token swapped in from the token file is held as
+  pending until `confirm_token` (new, returns `TokenCheck`: `Confirmed`, `RolledBack`,
+  `Superseded`) had a good answer; a token the core refuses sends the client back to the previous
+  one and is not taken again. New: `token_pending`, `is_token_refusal`, the enum `Reload`.
+  Changed: `reload_token_file` and `set_token` return `Reload` (`Taken`, `Unchanged`, `Refused`)
+  instead of `bool` and `()`; the file need not be replaced atomically.
 
 ## 0.11.3 (2026-12-03)
 
