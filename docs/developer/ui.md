@@ -820,11 +820,24 @@ is one, and tabs:
 | Details | attributes from `node` (objects only) |
 | one per aspect tab | `tab`: with `columns` a grid view, without a list view; a row opens its object |
 | Contents | the children of the node as a list view (also the type lists of `_type`) |
-| Index | the Markdown index from `index`; `[[target\|label]]` links open their node (relative paths are walked with `children`, `/_id/<id>` opens the object in the `_id` view) |
+| Index | the Markdown index from `index`, rendered so that its content cannot act (see below); `[[target\|label]]`, `[[target]]` and relative links open their node (relative paths are walked with `children`, `/_id/<id>` opens the object in the `_id` view; a target that does not exist is reported above the index) |
 | Files | the files of an object, with preview and download |
 | Versions | `GET /v1/objects/{id}/versions`, past states from `GET /v1/objects/{id}?at=<version>` (objects only) |
 
 Files are previewed by type (text, Markdown, sandboxed HTML, images, PDF) or downloaded.
+
+The index and Markdown files are rendered by `ui/lib/markdown.js` (marked, then DOMPurify with a
+fixed configuration: HTML only, no `style` tags or attributes, no SVG, MathML, frames, embedded
+objects or form elements, no `data-*` attributes). Raw HTML in the Markdown is shown as text.
+`[[...]]` is a link only outside code spans and code blocks. Every link is classified before it gets
+an address: external `https:` links open in a new tab with `rel="noopener noreferrer"`, `mailto:`
+links stay links, node targets are followed by the frame (in Markdown files they are text), and
+everything else is shown as text with a note: addresses of the API on the page's origin (`/v1/...`,
+such as file downloads, also in other spellings such as `%76%31` or `/V1/`), other absolute links to the page's origin, protocol-relative `//host`
+links, plain fragments and other schemes (`javascript:`, `data:`, `http:`, ...). Images load only
+from relative paths on the page's origin outside `/v1/`, without percent-escapes; any other image
+is replaced by its alternative text. After sanitizing, links keep only `href`, `target`, `rel`,
+`title` and `class`, images only `src`, `alt` and `title`.
 
 A folder of an object (a sub node declared with `folder: true`, node id `f:<id>:<key>`) has no
 details on the server, so the frame does not ask for them and shows only Contents and Index. When
