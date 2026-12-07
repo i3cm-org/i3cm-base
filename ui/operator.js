@@ -12,7 +12,7 @@ import "./vendor/fluentui-web-components-3.2.1/web-components-all.min.js";
 import { setTheme } from "./vendor/fluentui-web-components-3.2.1/web-components-all.min.js";
 import { createLightTheme, createDarkTheme } from "./vendor/fluentui-tokens-1.0.0-alpha.24/lib/index.js";
 import "./components/module-console.js";
-import { apiPath } from "./lib/i3cm-ui.js";
+import { apiPath } from "./lib/api-path.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
 
 const lang = (navigator.language || "en").toLowerCase().startsWith("de") ? "de" : "en";

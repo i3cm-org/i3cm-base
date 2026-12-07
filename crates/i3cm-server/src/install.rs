@@ -167,6 +167,12 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
                 Verdict::Drop("module.bad_part".into(), "the module base comes only with the kernel, not from the modules directory".into())
             } else if let Some((_, how)) = i3cm_core::catalog::guardian_reached_with(part, &others) {
                 Verdict::Drop("profile.guardian_not_allowed".into(), format!("{how}; only the module base brings guardian profiles"))
+            } else if let Some(profile) = conditional_profile(part) {
+                // a package built for an earlier kernel: left out, the start goes on (0.12)
+                Verdict::Drop(
+                    "module.conditions_unsupported".into(),
+                    format!("the profile {profile} has a right with a condition (`when`) or a minus sign; install a version of the module without them"),
+                )
             } else {
                 check(p, bytes, part)
             };
@@ -241,6 +247,16 @@ fn add_part(cat: &mut Catalog, part: Catalog) {
 /// Load the catalog for serving: base plus installed module parts.
 pub fn load_model(base: &Path, dir: Option<&Path>) -> Result<Model> {
     load_model_checked(base, dir, &|_, _, _| Verdict::Load)
+}
+
+/// The first profile of a module part with a right that carries a condition or a minus sign,
+/// which the kernel refuses since 0.12.
+fn conditional_profile(part: &Catalog) -> Option<String> {
+    part.modules
+        .iter()
+        .flat_map(|m| m.profiles.iter())
+        .find(|r| r.rights.iter().any(|x| x.when.is_some() || x.sign == i3cm_core::catalog::Sign::Minus))
+        .map(|r| r.name.clone())
 }
 
 /// Like [`load_model`], with a further check per module part ([`merged_catalog_checked`]); the

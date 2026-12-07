@@ -19,7 +19,7 @@ import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } 
 import { CONSOLE_DE } from "./lib/texts-de.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
-import { placePages, parsePageKey, templateOf, ADMIN_LEVELS } from "./lib/pages.js";
+import { placePages, parsePageKey, pageKey, templateOf, ADMIN_LEVELS } from "./lib/pages.js";
 import { pageListLoader } from "./lib/pagelist.js";
 import { describeFailure, NetworkError } from "./lib/failure.js";
 import { updatedModules } from "./lib/modules.js";
@@ -50,7 +50,7 @@ const UI_DE = {
   "Compare A with B": "A mit B vergleichen", "only changes": "nur Änderungen", "No versions.": "Keine Versionen.", "State at version {v}": "Stand zu Version {v}",
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
   "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
-  "Changed": "Geändert", "created": "angelegt", "deleted or restored": "gelöscht oder wiederhergestellt", "attributes": "Attribute", "types": "Typen", "content": "Inhalt", "texts": "Texte", "references": "Referenzen", "not visible to you": "für Sie nicht sichtbar", "No differences.": "Keine Unterschiede.",
+  "Changed": "Geändert", "created": "angelegt", "deleted or restored": "gelöscht oder wiederhergestellt", "frozen": "eingefroren", "Show version {v}": "Version {v} zeigen", "(selected)": "(ausgewählt)", "attributes": "Attribute", "types": "Typen", "content": "Inhalt", "texts": "Texte", "references": "Referenzen", "not visible to you": "für Sie nicht sichtbar", "No differences.": "Keine Unterschiede.",
   "Edit": "Bearbeiten", "The form is still loading.": "Das Formular lädt noch.", "Someone else saved this object meanwhile. Correct the marked fields, then save again to merge.": "Jemand anderes hat dieses Objekt inzwischen gespeichert. Korrigiere die markierten Felder und speichere erneut, um zusammenzuführen.", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
   "too large to show here": "zu groß, um es hier zu zeigen", "The answer cannot be saved as a file.": "Die Antwort lässt sich nicht als Datei speichern.", "The browser did not offer the file for saving.": "Der Browser hat die Datei nicht zum Speichern angeboten.", "text": "Text", "file": "Datei", "Open": "Öffnen", "Done.": "Erledigt.", "Downloading": "Wird heruntergeladen",
   "Enter true or false.": "Gib true oder false ein.", "The number is too large for this form.": "Die Zahl ist für dieses Formular zu groß.", "Conflicts": "Konflikte",
@@ -796,8 +796,11 @@ async function openPage(key, { push = false, a = null, n = null } = {}) {
   }
   if (!listed) return notAvailable();
   const withNode = !listed.frame && a && n;
+  // an address given as a link or typed in stays as it is while it names this page (the page may
+  // read further parameters from it); a click writes the page's own address
+  const given = parsePageKey(new URLSearchParams(location.hash.slice(1)).get("p"));
   const h = `#${q({ p: listed.key, ...(withNode ? { a, n } : {}) })}`;
-  if (location.hash !== h) history[push ? "pushState" : "replaceState"](null, "", h);
+  if (push || !given || pageKey(given) !== listed.key) { if (location.hash !== h) history[push ? "pushState" : "replaceState"](null, "", h); }
   if (listed.frame) {
     shownKey = listed.key;
     pageBar = adminBar(listed);

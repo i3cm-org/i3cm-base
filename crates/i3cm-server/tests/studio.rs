@@ -162,6 +162,20 @@ fn check_reports_all_issues_with_positions_in_development_tenants_only() {
 
         let (code, v) = d.post("/v1/catalog/check", json!({"modules": [{"name": "probe", "files": [{"path": "../x.ts", "text": ""}]}]})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("check.bad_path")));
+
+        // any signed-in account of a development tenant may check, not only guardians
+        let admin = i3cm_client::Client::new(&d.base, &d.token);
+        let mut o = i3cm_client::Order::new();
+        o.create("p", None, json!({"base:Person": {"firstName": "Dev", "lastName": "plain"}, "base:PersonAccount": {"login": "plain"}}));
+        let id = admin.order(&o).await.unwrap().created["p"];
+        let plain = Env { token: admin.create_token(id).await.unwrap(), ..d };
+        let (code, v) = plain.post("/v1/catalog/check", json!({"modules": [{"name": "probe", "files": good}]})).await;
+        assert_eq!(code, 200, "a developer without guardian role: {v}");
+        let plain_e = { let a = i3cm_client::Client::new(&e.base, &e.token); let mut o = i3cm_client::Order::new();
+            o.create("p", None, json!({"base:Person": {"firstName": "Dev", "lastName": "plain"}, "base:PersonAccount": {"login": "plain"}}));
+            let id = a.order(&o).await.unwrap().created["p"]; Env { token: a.create_token(id).await.unwrap(), ..e } };
+        let (code, v) = plain_e.post("/v1/catalog/check", json!({"modules": [{"name": "probe", "files": good}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("check.not_development")), "{v}");
     })
 }
 

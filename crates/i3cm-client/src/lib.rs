@@ -217,7 +217,9 @@ pub struct Part {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ObjectView {
     pub id: Uuid,
-    pub room: Uuid,
+    /// The first of `rooms`; none when the reader may read none of the object's rooms (0.12).
+    #[serde(default)]
+    pub room: Option<Uuid>,
     /// Every room the object lies in that the reader may read (0.12).
     #[serde(default)]
     pub rooms: Vec<Uuid>,

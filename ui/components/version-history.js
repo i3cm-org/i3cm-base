@@ -5,7 +5,7 @@ const T0 = (s) => s;
 let instances = 0;
 const T_VALUE = new Set(["own", "implied"]);
 /** What changed in a version (`kinds` of the list), as shown. */
-const KIND = { created: "created", state: "deleted or restored", attributes: "attributes", type: "types", content: "content", text: "texts", reference: "references", hidden: "not visible to you" };
+const KIND = { created: "created", state: "deleted or restored", frozen: "frozen", attributes: "attributes", type: "types", content: "content", text: "texts", reference: "references", hidden: "not visible to you" };
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
 const errLine = (e) => el("div", { class: "error" }, e?.message ?? String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
 
@@ -16,6 +16,9 @@ const errLine = (e) => el("div", { class: "error" }, e?.message ?? String(e), e?
  * shows more of the page read and then reads the next page (`I3cm-Next`). A version opens the object as it was then (GET /v1/objects/{id}?at=v);
  * two versions marked A and B are compared attribute by attribute (added, removed, changed;
  * "only changes" hides the rest). Properties: `api`, `t` (texts), `objectId` (set it last: it loads).
+ * Choosing a version ("Show") dispatches `version-open` (detail `{ version }`, bubbles, composed);
+ * with `selectOnly` (attribute `select-only`) that is all it does: the old state is neither opened
+ * nor compared here, the comparison controls are left out, and open(), compare() and mark() do nothing.
  * Accounts are shown by display name where the caller may read them, else by id.
  */
 export class BaseVersionHistory extends HTMLElement {
@@ -35,8 +38,26 @@ export class BaseVersionHistory extends HTMLElement {
   #uid = ++instances;     // radio groups per instance
   #current = null;        // the newest version: the current state
   #next = null;           // the server's next page (I3cm-Next), null at the end
+  #selectOnly = false;
+  #chosen = null;         // with selectOnly: the version chosen last
 
-  set objectId(id) { this.#id = id; this.#versions = null; this.#view = null; this.#a = this.#b = null; this.#current = null; this.#next = null; this.#states.clear(); this.load(); }
+  static get observedAttributes() { return ["select-only"]; }
+  attributeChangedCallback(name, _old, value) { if (name === "select-only") this.#setSelectOnly(value != null); }
+  get selectOnly() { return this.#selectOnly; }
+  set selectOnly(v) {
+    if (v) this.setAttribute("select-only", ""); else this.removeAttribute?.("select-only");
+    this.#setSelectOnly(!!v);
+  }
+  #setSelectOnly(v) { if (v === this.#selectOnly) return; this.#selectOnly = v; if (v) this.#view = null; if (this.#versions) this.render(); }
+
+  /** Choose version `v`: dispatch `version-open`; without selectOnly also open it. */
+  choose(v) {
+    this.dispatchEvent(new CustomEvent("version-open", { detail: { version: v }, bubbles: true, composed: true }));
+    if (this.#selectOnly) { this.#chosen = v; this.render(); return Promise.resolve(null); }
+    return this.open(v);
+  }
+
+  set objectId(id) { this.#id = id; this.#versions = null; this.#view = null; this.#chosen = null; this.#a = this.#b = null; this.#current = null; this.#next = null; this.#states.clear(); this.load(); }
   get objectId() { return this.#id; }
   get view() { return this.#view; }
 
@@ -86,8 +107,9 @@ export class BaseVersionHistory extends HTMLElement {
     return this.#states.get(v);
   }
 
-  /** Show the object as it was at version `v`. */
+  /** Show the object as it was at version `v` (with selectOnly: nothing, resolves to null). */
   async open(v) {
+    if (this.#selectOnly) return null;
     const seq = ++this.#seq;
     this.#error = null;
     try { const state = await this.#state(v); if (seq !== this.#seq) return null; this.#view = { version: v, state }; }
@@ -97,11 +119,11 @@ export class BaseVersionHistory extends HTMLElement {
   }
 
   /** Mark `v` as side A (older) or B (newer) of the comparison. */
-  mark(side, v) { if (side === "a") this.#a = v; else this.#b = v; this.render(); }
+  mark(side, v) { if (this.#selectOnly) return; if (side === "a") this.#a = v; else this.#b = v; this.render(); }
 
   /** Compare A with B (or the given versions); the older one is always the left side. */
   async compare(a = this.#a, b = this.#b) {
-    if (a == null || b == null) return null;
+    if (this.#selectOnly || a == null || b == null) return null;
     const [x, y] = a <= b ? [a, b] : [b, a];
     const seq = ++this.#seq;
     this.#a = x; this.#b = y; this.#error = null;
@@ -161,24 +183,25 @@ export class BaseVersionHistory extends HTMLElement {
     const when = (s) => { if (!s) return ""; try { return new Date(s).toLocaleString(this.lang || undefined); } catch { return new Date(s).toLocaleString(); } };
     const who = (a) => (a ? this.#names.get(a) ?? a : "—");
     const radio = (side, v) => el("input", { type: "radio", name: `vh-${this.#uid}-${side}`, "data-focus": `${side}-${v.version}`, "aria-label": fill(t(side === "a" ? "Side A, version {v}" : "Side B, version {v}"), { v: v.version }), checked: (side === "a" ? this.#a : this.#b) === v.version, onchange: () => this.mark(side, v.version) });
+    const sel = this.#selectOnly, shownV = sel ? this.#chosen : this.#view?.version;
     const list = el("table", { class: "vh-list" },
-      el("thead", {}, el("tr", {}, ...[t("Version"), t("Time"), t("Account"), t("Changed"), "A", "B", t("Action")].map((h) => el("th", { scope: "col" }, h)))),
-      el("tbody", {}, vs.slice(0, this.#shown).map((v, i) => el("tr", { "data-version": v.version, class: this.#view?.version === v.version ? "vh-open" : "" },
-        el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : ""),
+      el("thead", {}, el("tr", {}, ...[t("Version"), t("Time"), t("Account"), t("Changed"), ...(sel ? [] : ["A", "B"]), t("Action")].map((h) => el("th", { scope: "col" }, h)))),
+      el("tbody", {}, vs.slice(0, this.#shown).map((v, i) => el("tr", { "data-version": v.version, class: shownV === v.version ? "vh-open" : "" },
+        el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : "", sel && shownV === v.version ? el("span", { class: "sr-only" }, ` ${t("(selected)")}`) : null),
         el("td", {}, when(v.at)), el("td", {}, who(v.account)),
         el("td", { class: "vh-kinds" }, (v.kinds ?? []).map((k) => t(Object.hasOwn(KIND, k) ? KIND[k] : String(k))).join(", ")),
-        el("td", {}, radio("a", v)), el("td", {}, radio("b", v)),
-        el("td", {}, el("fluent-button", { size: "small", "data-focus": `show-${v.version}`, onclick: () => this.#reveal(this.open(v.version)) }, t("Show")), " ",
-          v.previous != null ? el("fluent-button", { size: "small", "data-focus": `changes-${v.version}`, onclick: () => this.#reveal(this.compare(v.previous, v.version)) }, t("Changes")) : null)))));
+        sel ? null : el("td", {}, radio("a", v)), sel ? null : el("td", {}, radio("b", v)),
+        el("td", {}, el("fluent-button", { size: "small", "data-focus": `show-${v.version}`, "aria-pressed": sel ? String(shownV === v.version) : null, "aria-label": sel ? fill(t("Show version {v}"), { v: v.version }) : null, onclick: () => this.#reveal(this.choose(v.version)) }, t("Show")), " ",
+          !sel && v.previous != null ? el("fluent-button", { size: "small", "data-focus": `changes-${v.version}`, onclick: () => this.#reveal(this.compare(v.previous, v.version)) }, t("Changes")) : null)))));
     this.replaceChildren(el("div", { class: "vh" },
       vs.length ? el("div", { class: "vh-bar" },
         el("span", { class: "gv-info" }, fill(t("{n} versions"), { n: this.#next != null ? `${vs.length}+` : vs.length })),
-        el("fluent-button", { size: "small", appearance: "primary", "data-focus": "compare", disabled: this.#a == null || this.#b == null || this.#a === this.#b, onclick: () => this.#reveal(this.compare()) }, t("Compare A with B")),
-        el("label", {}, el("input", { type: "checkbox", "data-focus": "only", checked: this.#onlyChanges, onchange: (ev) => { this.#onlyChanges = !!ev.target.checked; this.render(); } }), " ", t("only changes"))) : this.#error ? null : el("p", { class: "empty" }, t("No versions.")),
+        sel ? null : el("fluent-button", { size: "small", appearance: "primary", "data-focus": "compare", disabled: this.#a == null || this.#b == null || this.#a === this.#b, onclick: () => this.#reveal(this.compare()) }, t("Compare A with B")),
+        sel ? null : el("label", {}, el("input", { type: "checkbox", "data-focus": "only", checked: this.#onlyChanges, onchange: (ev) => { this.#onlyChanges = !!ev.target.checked; this.render(); } }), " ", t("only changes"))) : this.#error ? null : el("p", { class: "empty" }, t("No versions.")),
       this.#error ? errLine(this.#error) : null,
       vs.length ? list : null,
       vs.length > this.#shown || this.#next != null ? el("fluent-button", { size: "small", "data-focus": "more", "aria-busy": this.#loadingMore === this.#id ? "true" : null, onclick: () => this.more() }, t("Load more")) : null,
-      this.#view ? (this.#view.diff ? this.#renderDiff() : this.#renderState()) : null));
+      this.#view && !sel ? (this.#view.diff ? this.#renderDiff() : this.#renderState()) : null));
   }
 
   /** After a click: the focus goes to what was opened, so it is read out. */
