@@ -1037,8 +1037,7 @@ The operator allows development tenants per instance with `I3CM_ALLOW_DEVELOPMEN
 `i3cm-server init-tenant <name> --development` creates one. A module that declares
 `developmentOnly: true` in `module.ts` can only be activated there (`module.development_only`).
 
-`POST /v1/catalog/check` (development tenants only, for guardians or whoever may write
-`studio:SourceFile`) checks module sources that are not installed yet:
+`POST /v1/catalog/check` (development tenants only, for any signed-in account there) checks module sources that are not installed yet:
 
 ```json
 { "modules": [ { "name": "probe", "files": [ { "path": "i3cm/module.ts", "text": "..." },

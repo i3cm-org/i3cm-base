@@ -23,6 +23,8 @@ Breaking. Details in the documentation and in decisions 0014 to 0021.
 - **`room` of an object** is `null` when the reader may read none of its rooms (before, it named
   the first placement).
 - **Example module** 1.1.0: the condition on labels is gone.
+- **`POST /v1/catalog/check`** is open to every signed-in account of a development tenant (before:
+  guardians and whoever could write studio source files at the root).
 - **Security:** stored contents, texts, view files and view indexes are served with `nosniff` and a
   `sandbox` content security policy.
 
