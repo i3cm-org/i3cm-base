@@ -3777,6 +3777,46 @@ fn guardian_profiles_only_from_base() {
     });
 }
 
+/// A page check that fails leaves that module out, not the start: a page naming a profile of a
+/// module its module does not require, a malformed page; a page naming a profile of a required
+/// module goes with that module when it is left out.
+#[test]
+fn page_checks_leave_one_module_out_not_the_start() {
+    use i3cm_server::install::{load_model_checked, Verdict};
+    let mods = std::env::temp_dir().join(format!("i3cm-page-parts-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&mods).unwrap();
+    let module = |name: &str, requires: &[&str], profiles: Value, pages: Value| {
+        json!({"format": 1, "modules": [{"name": name, "requires": requires, "rooms": [], "profiles": profiles, "i18n": {}, "pages": pages}], "types": [], "references": [], "textTypes": []})
+    };
+    let w = |file: &str, v: Value| std::fs::write(mods.join(file), v.to_string()).unwrap();
+    let needs_clerk = json!([{"name": "main", "level": "work", "title": "Main", "requires": {"profiles": ["pb:clerk"]}}]);
+    w("pb.json", module("pb", &["base"], json!([{"name": "pb:clerk", "rights": []}]), json!([])));
+    w("pa.json", module("pa", &["base", "pb"], json!([]), needs_clerk.clone()));
+    w("pc.json", module("pc", &["base"], json!([]), needs_clerk));
+    w("pd.json", module("pd", &["base"], json!([]), json!([{"name": "Bad", "level": "work", "title": "Bad"}])));
+    w("pe.json", module("pe", &["base"], json!([]), json!([{"name": "main", "level": "work", "title": "Fine"}])));
+    let base = i3cm_server::default_catalog();
+    // pb loads: pa with it; pc and pd stay out on their own pages
+    let model = load_model_checked(&base, Some(&mods), &|_, _, _| Verdict::Load).unwrap();
+    let names: Vec<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
+    assert!(names.contains(&"pa") && names.contains(&"pb") && names.contains(&"pe") && !names.contains(&"pc") && !names.contains(&"pd"), "{names:?}");
+    let gone: Vec<(&str, &str)> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
+    assert!(gone.contains(&("pc", "page.not_required")) && gone.contains(&("pd", "page.name")), "{gone:?}");
+    assert!(model.not_loaded.iter().find(|n| n.name == "pc").unwrap().hint.contains("pb:clerk"), "{:?}", model.not_loaded);
+    // pb left out later (another check refuses it): pa goes with it, the server still starts
+    let check = |p: &Path, _: &[u8], _: &i3cm_core::catalog::Catalog| {
+        if p.file_stem().is_some_and(|s| s == "pb") {
+            Verdict::Drop("module.untrusted".into(), "refused".into())
+        } else {
+            Verdict::Load
+        }
+    };
+    let model = load_model_checked(&base, Some(&mods), &check).unwrap();
+    let names: Vec<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
+    assert!(names.contains(&"pe") && !names.contains(&"pa") && !names.contains(&"pb"), "{names:?}");
+    let _ = std::fs::remove_dir_all(&mods);
+}
+
 /// Guardian profiles stay out of reach by every detour: a module part named unlike its module, a
 /// part holding the module base or no module, a profile including a guardian profile, a carrier
 /// holding one. Rows of an earlier version (a module profile marked guardian, a not loaded

@@ -138,8 +138,8 @@ pub struct Merged {
 /// Merge the base catalog with the module parts in `dir`, checking each part on its own before
 /// it joins. A part is `<name>.json` holding exactly the module `<name>`, never `base` (which comes
 /// only with the kernel) (`module.bad_part`); none of its profiles may be or include a guardian
-/// profile, and none of its carriers may hold one (`profile.guardian_not_allowed`); then `check`
-/// decides. Every part that requires a module left out stays out as well. The server then starts
+/// profile, and none of its carriers may hold one (`profile.guardian_not_allowed`); its pages must
+/// pass the page check (`page.*`); then `check` decides. Every part that requires a module left out stays out as well. The server then starts
 /// with the other modules; the parts left out are returned (and logged) instead of failing the
 /// whole catalog.
 pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) -> Result<Merged> {
@@ -173,6 +173,11 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
                     "module.conditions_unsupported".into(),
                     format!("the profile {profile} has a right with a condition (`when`) or a minus sign; install a version of the module without them"),
                 )
+            } else if let Some(e) = part_pages_refused(part, &others) {
+                // a page naming what the catalog lacks leaves this module out, not the start
+                let hint = e.hint.clone().or_else(|| i3cm_core::hints::hint_for(&e.error_id).map(str::to_string)).unwrap_or_default();
+                let params: Vec<String> = e.params.iter().map(|(k, v)| format!("{k} {}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect();
+                Verdict::Drop(e.error_id.clone(), format!("{} ({}); {hint}", e.description, params.join(", ")))
             } else {
                 check(p, bytes, part)
             };
@@ -227,6 +232,17 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
     untrusted.retain(|(n, _)| !out.iter().any(|o| &o.name == n));
     code.retain(|n, _| !out.iter().any(|o| &o.name == n));
     Ok(Merged { catalog: cat, not_loaded: out, untrusted, code })
+}
+
+/// Why the pages of a module part are refused, checked against the part and every other catalog
+/// (the base and the other parts); see [`i3cm_core::pages::check_module_pages`]. A page names only
+/// profiles and types of its own module, of base or of a module it requires, so a module left out
+/// later takes the pages naming it along through `requires`.
+fn part_pages_refused(part: &Catalog, others: &[&Catalog]) -> Option<i3cm_core::BaseError> {
+    let all = || std::iter::once(part).chain(others.iter().copied());
+    let profile_known = |name: &str| all().any(|c| c.modules.iter().any(|m| m.profiles.iter().any(|p| p.name == name)));
+    let type_known = |name: &str| all().any(|c| c.types.iter().any(|t| t.name == name));
+    part.modules.iter().find_map(|m| i3cm_core::pages::check_module_pages(m, &profile_known, &type_known).err())
 }
 
 fn add_part(cat: &mut Catalog, part: Catalog) {

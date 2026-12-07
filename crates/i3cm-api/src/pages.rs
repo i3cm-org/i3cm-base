@@ -1,5 +1,5 @@
 //! The pages of the user interface: those a tenant caller may see (`GET /v1/ui/pages`) and the
-//! operator pages of the installed modules (`GET /v1/operator/ui/pages`).
+//! operator pages of the loaded modules (`GET /v1/operator/ui/pages`).
 //!
 //! A module declares its pages in `module.ts` (`pages`, see the catalog's `PageDef`); the frame
 //! adds its own. The server decides who sees a page, the frame only places it.
@@ -169,8 +169,9 @@ pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFa
             (level_rank(level), true, m.name.clone(), i, v)
         };
         if m.pages.is_empty() {
-            // the tool page of a module without declared pages: as before, while the module is
-            // active and brings aspects or browser code
+            // the tool page of a module without declared pages: as before, for every signed-in
+            // account (drones included) while the module is active and brings aspects or browser
+            // code
             if let Some(l) = legacy.get(&m.name)
                 && (!m.aspects.is_empty() || m.ui.is_some())
             {
@@ -187,6 +188,8 @@ pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFa
                 ("tenantadmin", _) if !admin => false,
                 // a catalog never carries an empty requires (refused when it loads)
                 (_, Some(r)) => !r.is_empty() && holds(ctx, facts, r),
+                // every tenant administrator, also one who does not use the module itself
+                ("tenantadmin", None) => true,
                 (_, None) => sees,
             };
             if ok {
@@ -198,7 +201,7 @@ pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFa
     out.into_iter().map(|x| x.4).collect()
 }
 
-/// The operator pages of all installed modules: `module`, `moduleTitle`, `name`, `title` (and
+/// The operator pages of all loaded modules (a module left out at the start has none): `module`, `moduleTitle`, `name`, `title` (and
 /// `titleKey`), sorted by module, a module's pages in the order it declares them. Declared and
 /// listed only: no module code runs.
 pub fn operator_pages(model: &Model, i18n: &I18n, lang: &str) -> Vec<Value> {

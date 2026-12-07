@@ -678,6 +678,16 @@ test("pages: declared in module.ts, checked, with their templates", () => {
   fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "x:None", room: "root" } } }], "page.requires_unknown");
   fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "look", type: "x:Doc", room: "root" } } }], "page.requires_unknown");
   fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "x:Doc", room: "elsewhere" } } }], "page.foreign_room");
+  // one art, not `*` (rights are loaded art by art); no field beyond art, type and room
+  fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "*", type: "x:Doc", room: "root" } } }], "page.bad_art");
+  fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "x:Doc", room: "root", rooms: ["xroom"] } } }], "page.requires_unknown");
+  fails([{ name: "main", level: "work", title: "T", requires: { profiles: ["reader"], tenantadmin: true } }], "page.requires_unknown");
+  // profiles and types of the module, of base or of a module the page's module requires
+  const other = { "modules/y/module.ts": `export const module = { name: "y", requires: [] as string[] };\nexport const rooms: string[] = [];\n` +
+    `export const profiles = [{ name: "clerk", rights: [{ sign: "+", art: ["read"], types: ["y:Card"], room: "root" }] }];\n`,
+    "modules/y/types.ts": `import { ns } from "../../lib";\n@ns("y") export class Card { t!: string; }\n` };
+  fails([{ name: "main", level: "work", title: "T", requires: { profiles: ["y:clerk"] } }], "page.not_required", other);
+  fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "y:Card", room: "root" } } }], "page.not_required", other);
   for (const requires of [{}, { profiles: [] }, { tenantAdmin: false }])
     fails([{ name: "main", level: "work", title: "T", requires }], "page.requires_empty");
   fails([{ name: "main", level: "work", title: "T", icon: "x" }], "page.unknown_field");

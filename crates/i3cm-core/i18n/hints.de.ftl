@@ -154,10 +154,12 @@ order-retry = wiederhole die Anfrage; sie ist mit einer parallelen zusammengesto
 order-too_many_events = teile den Auftrag in kleinere
 order-unknown_ref = verweise nur auf refs, die früher im selben Auftrag angelegt wurden
 order-unlink_form = löse eine Verknüpfung über `reference` und ihre `id`, oder alle an einem Ende über `id` und `end`
+page-bad_art = nenne in requires.may der Seite eine einzelne Art (read, write, create, ...), nicht *
 page-foreign_room = nenne in requires.may der Seite root oder einen Raum, den das Modul erklärt
 page-name = gib jeder Seite eines Moduls einen eigenen Namen aus Kleinbuchstaben, Ziffern und Bindestrichen, keinen, den der Rahmen für seine eigenen Seiten hält
 page-no_main = erkläre eine work-Seite namens main: der Verweis auf das Modul öffnet sie
 page-no_template = ergänze in der Vorlagendatei des Moduls <template data-page="<module>" data-name="<page>"> für die Seite
+page-not_required = nimm das Modul des Profils oder Typs in requires des Moduls auf, oder nenne ein Profil oder einen Typ dieses Moduls oder von base
 page-operator_requires = lass requires bei der Betriebsseite weg: nur der Betreiber sieht sie
 page-requires_empty = nenne in requires der Seite mindestens ein Profil, ein Recht (may) oder tenantAdmin, oder lass requires weg, dann sieht jeder die Seite, der das Modul sieht
 page-requires_unknown = nenne in requires der Seite Profile und Typen, die der Katalog kennt

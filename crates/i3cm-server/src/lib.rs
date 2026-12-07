@@ -229,7 +229,7 @@ pub fn operator_router(op: Operator) -> axum::Router {
 /// blobs. `POST /v1/operator/modules/sync` (`{"tenant"}` or no body for all tenants): repeat
 /// the module sync, lifecycle hooks included, in the background (`202` with a job id);
 /// `GET /v1/operator/modules/sync/{job}` tells its status and, once done, the result.
-/// `GET /v1/operator/ui/pages` lists the operator pages the installed modules declare.
+/// `GET /v1/operator/ui/pages` lists the operator pages the loaded modules declare.
 pub fn purge_router(token: String, store: Store) -> axum::Router {
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};

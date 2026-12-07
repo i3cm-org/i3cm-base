@@ -676,7 +676,13 @@ fn pages_model() -> Model {
             "pages": [{"name": "main", "level": "work", "title": "Off"}]}))
         .unwrap(),
     );
-    c.modules.push(serde_json::from_value(json!({"name": "zzpages", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "mandatory": true, "ui": "zzpages.js"})).unwrap());
+    // tenant administration without being a guardian (grant on every type at the root, nothing
+    // else), from a module other than `t`
+    c.modules.push(
+        serde_json::from_value(json!({"name": "zzpages", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "ui": "zzpages.js",
+            "profiles": [{"name": "zzpages:tenant-granter", "rights": [{"sign": "+", "art": ["grant"], "types": ["*"], "room": "root"}]}]}))
+        .unwrap(),
+    );
     Model::new(c).unwrap()
 }
 
@@ -686,11 +692,18 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     // for the loaded catalog: written before the first request
     let ui = i3cm_api::dev::modules_dir().join("ui");
     std::fs::create_dir_all(&ui).unwrap();
-    let template = ui.join("zzpages.html");
-    std::fs::write(&template, "<template data-page=\"zzpages\" data-title=\"Legacy\">x</template>\n").unwrap();
+    // removed again whatever happens, also when the test fails before
+    struct Removed(std::path::PathBuf);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let template = Removed(ui.join("zzpages.html"));
+    std::fs::write(&template.0, "<template data-page=\"zzpages\" data-title=\"Legacy\">x</template>\n").unwrap();
     let env = env_with(Store::connect(&db_url(), pages_model(), 16).await.unwrap()).await;
     let (st, admin_tag, v) = ui_pages(&env, &env.init.token, "en", None).await;
-    std::fs::remove_file(&template).unwrap();
+    drop(template);
     assert_eq!(st, 200);
     // the tenant administrator: no page of the inactive module, the tool page of the module
     // without declared pages, a module's pages in the order it declares them, tenantAdmin pages
@@ -730,6 +743,27 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     env.admin.assign("t:read-leave", wid).await.unwrap();
     let (_, _, v) = ui_pages(&env, writer.token(), "en", None).await;
     assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people", "t/both", "t/setup", "t/sub"], "{v}");
+
+    // a tenant administrator who is no guardian and does not use the module: the frame's and
+    // the module's tenant administration pages, nothing that asks for the module's use
+    let (aid, admin) = env.person("plainadmin", &[]).await;
+    env.admin.assign("zzpages:tenant-granter", aid).await.unwrap();
+    let (_, _, v) = ui_pages(&env, admin.token(), "en", None).await;
+    assert_eq!(page_names(&v), ["zzpages/main", "_/devices", "t/admins", "_/modules", "_/drones", "t/tenant"], "{v}");
+
+    // a drone with a profile of the module: the module's pages its profile opens and the tool
+    // page, not the frame's devices page, never tenant administration
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/drones", env.admin.base_url()))
+        .bearer_auth(&env.init.token)
+        .json(&json!({"name": "pages-drone", "profiles": ["t:read-leave"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let d: Value = r.json().await.unwrap();
+    let (_, _, v) = ui_pages(&env, d["token"]["token"].as_str().unwrap(), "en", None).await;
+    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "t/prefs", "t/people", "t/sub"], "{v}");
 }
 
 #[tokio::test]

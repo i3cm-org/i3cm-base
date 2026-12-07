@@ -481,7 +481,8 @@ export function buildCatalog(typesDir, opts = {}) {
             throw new CatError("profile.guardian_not_allowed", "a module's carrier may not hold a guardian profile (only the module base brings them)", { module: m.name, carrier: c.name, profile: p });
     }
   }
-  // profiles and types a page requires exist somewhere in the build
+  // profiles and types a page requires exist somewhere in the build, in the page's module, in
+  // base or in a module it requires (a module left out takes the pages naming it along)
   {
     const profiles = new Set(modules.flatMap((m) => m.profiles.map((p) => p.name)));
     const typeNames = new Set(types.map((t) => t.name));
@@ -489,10 +490,17 @@ export function buildCatalog(typesDir, opts = {}) {
       for (const p of m.pages ?? [])
         guarded(issues, null, () => {
           const r = p.requires ?? {};
-          for (const x of r.profiles ?? [])
+          const reachable = (name) => { const owner = name.split(":")[0]; return owner === m.name || owner === "base" || (m.requires ?? []).includes(owner); };
+          for (const x of r.profiles ?? []) {
             if (!profiles.has(x)) throw new CatError("page.requires_unknown", "a page requires a profile no module of the build defines", { module: m.name, page: p.name, profile: x });
-          if (r.may && r.may.type !== "*" && !typeNames.has(r.may.type))
-            throw new CatError("page.requires_unknown", "a page requires a right on a type no module of the build defines", { module: m.name, page: p.name, type: r.may.type });
+            if (!reachable(x)) throw new CatError("page.not_required", "a page requires a profile of a module its module does not require", { module: m.name, page: p.name, profile: x });
+          }
+          if (r.may && r.may.type !== "*") {
+            if (!typeNames.has(r.may.type))
+              throw new CatError("page.requires_unknown", "a page requires a right on a type no module of the build defines", { module: m.name, page: p.name, type: r.may.type });
+            if (!reachable(r.may.type))
+              throw new CatError("page.not_required", "a page requires a right on a type of a module its module does not require", { module: m.name, page: p.name, type: r.may.type });
+          }
         });
   }
   guarded(issues, null, () => checkNames(types, references, moduleOf));
@@ -510,7 +518,8 @@ const PAGE_LEVELS = ["work", "self", "useradmin", "moduleadmin", "tenantadmin", 
 // names the frame keeps for its own pages
 const PAGE_RESERVED = ["admin", "devices", "modules", "drones", "profiles", "module", "invite-agent"];
 const PAGE_KEYS = ["name", "level", "title", "titleKey", "requires"];
-const ARTS = ["read", "write", "create", "place", "remove", "delete", "grant", "freeze", "derive", "history", "*"];
+// a page requires one art: rights are loaded art by art, `*` would never hold
+const ARTS = ["read", "write", "create", "place", "remove", "delete", "grant", "freeze", "derive", "history"];
 
 /** The page templates of module `ns` in its template file (ui/<ns>.html): `{ name, line }`, the
  *  name null for a template without `data-name` (the page `main`). */
@@ -561,8 +570,10 @@ function checkPages(mod, uiDir, q) {
       const bad = typeof r !== "object" || Object.keys(r).some((k) => !["profiles", "may", "tenantAdmin"].includes(k)) ||
         (r.profiles != null && (!Array.isArray(r.profiles) || !r.profiles.every((x) => typeof x === "string"))) ||
         (r.tenantAdmin != null && typeof r.tenantAdmin !== "boolean") ||
-        (r.may != null && (typeof r.may !== "object" || !ARTS.includes(r.may.art) || typeof r.may.type !== "string" || typeof r.may.room !== "string"));
+        (r.may != null && (typeof r.may !== "object" || Object.keys(r.may).some((k) => !["art", "type", "room"].includes(k)) ||
+          ![...ARTS, "*"].includes(r.may.art) || typeof r.may.type !== "string" || typeof r.may.room !== "string"));
       if (bad) throw new CatError("page.requires_unknown", "requires is { profiles?: string[], may?: { art, type, room }, tenantAdmin?: boolean }", params);
+      if (r.may && r.may.art === "*") throw new CatError("page.bad_art", `requires.may names one art (${ARTS.join(", ")}), not *`, params);
       if (r.may && r.may.room !== "root" && !mod.rooms.includes(r.may.room))
         throw new CatError("page.foreign_room", "a page requires a right at root or at a room of its module", { ...params, room: r.may.room });
       out.requires = {};
