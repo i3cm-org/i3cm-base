@@ -32,6 +32,7 @@ chrono = "0.4.45"
 
 [dev-dependencies]
 i3cm-client = { path = "../i3cm-client" }
+i3cm-core-client = { path = "../i3cm-core-client" }
 i3cm-sdk = { path = "../i3cm-sdk" }
 base64 = "0.22.1"
 chrono = "0.4.45"

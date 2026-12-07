@@ -22,19 +22,34 @@ flowchart TB
     Mand["Mandatory: tasks, dms"]
     Opt["Optional: mail, studio, …"]
   end
-  DB[("PostgreSQL<br/>object core, one table per type,<br/>references, versions, blobs")]
+  DB[("PostgreSQL<br/>object core, placements, one table per type,<br/>references, versions")]
+  Files[("Data directory<br/>contents by hash, per tenant")]
   UI --> API
   Agent --> API
   CLI --> API
   Studio --> API
   API --> Core
   Core --> DB
+  Core --> Files
   API --> Wasm
   Sched --> Wasm
   Wasm -->|connection| Core
   Mand -.installed into.-> Server
   Opt -.installed into.-> Server
 ```
+
+## Search (planned for 0.12)
+
+A main goal of 0.12 is fast search over the object model, which people and agents may see as a wiki: the
+file system and the viewer show objects as Markdown pages, with attributes as frontmatter, but the index
+and the search work on the objects themselves (types, attributes, texts, rooms), not on generated files.
+A full-text index (by default one configuration for exact words and one for the tenant's language)
+covers texts and attributes marked as searchable, is updated in the same transaction as each change, and
+is queried through one endpoint across all objects: words, phrases and filters on a type's attributes
+combined, ordered by relevance, with rights checked for every hit in the database. `grep` is planned to
+use the index only for single whole words (`grep -w`) and to keep its trigram prefilter for everything
+else, so its results stay exact. Today (0.11) there is only that prefilter, and no search across all
+objects. Whether attributes a type does not declare can be filtered is still open.
 
 ## Kernel, mandatory modules, modules
 
@@ -65,17 +80,29 @@ failure is visible on its own.
 
 ## Rights
 
-Rights are given by **profiles** (collections of rights) assigned to groups and accounts, on rooms, with
-signs `+`, `-` and `block`, inherited down the room tree. A right may carry a **rights path** that ties it
-to the data (`applicant.team.leader = %me`). Lists combine rooms and rights paths as branches of one
-`UNION` and page by key, so every page costs the same. What a caller may not read does not exist for them.
+Rights are given by **profiles** (collections of rights) assigned to groups and accounts. A right acts at
+a room, with the sign `+` or `block`, and covers every object that lies in that room or below it. An object
+lies in one or more rooms (**placements**): one placement in reach of a plus right allows, a block at any
+placement stops. Rights carry no conditions. Lists check the placements against the room tree in SQL and
+page by key, so every page costs the same. What a caller may not read does not exist for them.
 
 ## Storage
 
-PostgreSQL holds an object core table (id, tenant, room, versions, deletion) and one table per type with
+PostgreSQL holds an object core table (id, tenant, versions, deletion), the placements of each object
+(its rooms) and one table per type with
 only that type's own attributes; an object carrying several types has a row in each. References live in
 relation tables, searchable in both directions. Every change writes a new version of the changed parts
-only. Binary contents are stored once by hash; texts are indexed with trigrams for `grep`.
+only. Binary contents live in the data directory, stored once per tenant by SHA-256 and size; texts are
+indexed with trigrams for `grep`.
+
+## References and protection
+
+Each end of a reference is either data of its object or a lookup on the other side. Linking needs
+`write` where the end is data and `read` where it is a lookup; a link grants no rights
+([0015](decisions/0015-references-are-directed.md)). Objects can be protected: a delete lock keeps an
+object from being deleted while others use it, and freezing makes an object final. A frozen object
+takes its data ends and parts with it; derived texts (renderings, OCR) may still follow
+([0017](decisions/0017-objects-can-be-protected.md)).
 
 ## Module runtime
 

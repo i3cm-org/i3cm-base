@@ -1,4 +1,4 @@
-import { ns, abstractType, requires, indexed, unique, texts, noGrep, Ref, Formatted, LocalDate, Int } from "../lib";
+import { ns, abstractType, requires, indexed, unique, texts, noGrep, noFreeze, Ref, Formatted, LocalDate, Int } from "../lib";
 
 @ns("base")
 export class Person {
@@ -13,7 +13,7 @@ export class Company {
 }
 
 /** Rights carrier: something that can hold profiles. */
-@ns("base") @abstractType
+@ns("base") @abstractType @noFreeze
 export abstract class Carrier {}
 
 @ns("base")
@@ -49,7 +49,7 @@ export class DroneAccount extends AgentAccount {}
  * polls. Free settings go into the text `settings` (JSON object). No credentials here: keys such
  * as `password`, `secret` or `token` in the settings are refused; credentials stay in the
  * environment of the drone. */
-@ns("base") @requires(DroneAccount) @texts("settings:application/json") @noGrep("settings")
+@ns("base") @requires(DroneAccount) @texts("settings:application/json") @noGrep("settings") @noFreeze
 export class DroneConfig {
   filters?: string[];
   worker?: string;
@@ -58,7 +58,7 @@ export class DroneConfig {
 }
 
 /** Membership of a carrier in a group (technical, distinct from business memberships). */
-@ns("base")
+@ns("base") @noFreeze
 export class GroupMembership {
   group!: Ref<Group, "memberships">;
   member!: Ref<Carrier, "groupMemberships">;

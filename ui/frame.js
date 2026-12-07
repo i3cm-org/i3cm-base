@@ -3,8 +3,6 @@
 import "./vendor/fluentui-web-components-3.2.1/web-components-all.min.js";
 import { setTheme } from "./vendor/fluentui-web-components-3.2.1/web-components-all.min.js";
 import { createLightTheme, createDarkTheme } from "./vendor/fluentui-tokens-1.0.0-alpha.24/lib/index.js";
-import { marked } from "./vendor/marked-18.2.0/marked.esm.js";
-import DOMPurify from "./vendor/dompurify-3.4.17/purify.es.mjs";
 // frame components for tool pages; modules use them from their templates (no module code)
 import "./components/code-editor.js";
 import "./components/diagram.js";
@@ -19,6 +17,7 @@ import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE } from "./lib/texts-de.js";
+import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
 import { placePages, parsePageKey, templateOf, ADMIN_LEVELS } from "./lib/pages.js";
 import { pageListLoader } from "./lib/pagelist.js";
@@ -43,7 +42,7 @@ const UI_DE = {
   "The token was not accepted.": "Das Token wurde nicht angenommen.",
   "Load more": "Mehr laden", "List": "Liste", "No entries.": "Keine Einträge.", "Download as XLSX": "Als XLSX herunterladen",
   "Download as CSV": "Als CSV herunterladen", "Previous": "Zurück", "Next": "Weiter", "Preview": "Vorschau", "Details": "Details",
-  "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter",
+  "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter", "Not found:": "Nicht gefunden:", "This link is not opened here.": "Dieser Link wird hier nicht geöffnet.",
   "Markdown source": "Markdown-Quelle", "This node has no files.": "Dieser Knoten hat keine Dateien.", "Download": "Herunterladen",
   "No preview for this type.": "Keine Vorschau für diesen Typ.",
   "This browser is signed in already. Switch it to the invited account?": "Dieser Browser ist schon angemeldet. Zum eingeladenen Konto wechseln?",
@@ -1061,20 +1060,22 @@ function tabView(aspect, node, t) {
 }
 
 function indexView(aspect, entry, md) {
-  let front = "";
-  const body = md.replace(/^---\n([\s\S]*?)\n---\n/, (_, f) => ((front = f), ""));
-  const html = marked.parse(body.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, (_, t, l) => `[${l}](#link:${encodeURIComponent(t)})`));
+  const { front, body } = splitFrontMatter(md);
   const box = el("div", { class: "md" });
-  box.innerHTML = DOMPurify.sanitize(html);
+  // links are classified in lib/markdown.js: `#link:` targets are followed here, external https
+  // links open in a new tab, API addresses and other schemes are shown as text
+  box.append(renderMarkdown(body, { wiki: true, t: T }));
+  const note = el("div", { class: "error", role: "status" });
   box.querySelectorAll('a[href^="#link:"]').forEach((a) => a.addEventListener("click", (ev) => {
-    ev.preventDefault(); follow(aspect, entry, decodeURIComponent(a.getAttribute("href").slice(6)));
+    ev.preventDefault(); note.replaceChildren();
+    follow(aspect, entry, decodeURIComponent(a.getAttribute("href").slice(6)), (t) => note.replaceChildren(`${T("Not found:")} ${t}`));
   }));
-  return el("div", {}, front ? el("details", {}, el("summary", {}, T("Front matter")), el("pre", {}, front)) : null, box,
+  return el("div", {}, front ? el("details", {}, el("summary", {}, T("Front matter")), el("pre", {}, front)) : null, note, box,
     el("details", {}, el("summary", {}, T("Markdown source")), el("pre", {}, md)));
 }
 
 /** Follow a link of an index: `/_id/<id>` or a path below the node's own directory. */
-async function follow(aspect, entry, target) {
+async function follow(aspect, entry, target, missing) {
   const m = target.match(/^\/_id\/([0-9a-f-]{36})$/);
   if (m) return select("_id", { node: `o:${m[1]}`, displayName: m[1], name: m[1], file: false });
   const parts = target.split("/");
@@ -1088,7 +1089,7 @@ async function follow(aspect, entry, target) {
       found = page.find((c) => c.name === p || c.displayName === p);
       if (page.length < PAGE) break;
     }
-    if (!found) return alert(`Not found: ${target}`);
+    if (!found) return missing(target);
     name = node.name; node = found;
   }
   select(aspect, node, name);
@@ -1142,7 +1143,7 @@ async function preview(aspect, node, name) {
     el("fluent-button", { size: "small", onclick: () => save(blob, name) }, T("Download"))));
   if (type.startsWith("image/")) wrap.append(el("img", { src: URL.createObjectURL(blob), alt: name }));
   else if (type.startsWith("text/html")) wrap.append(el("iframe", { sandbox: "", srcdoc: await blob.text() }));
-  else if (type.startsWith("text/markdown")) { const d = el("div", { class: "md" }); d.innerHTML = DOMPurify.sanitize(marked.parse(await blob.text())); wrap.append(d); }
+  else if (type.startsWith("text/markdown")) { const d = el("div", { class: "md" }); d.append(renderMarkdown(await blob.text(), { t: T })); wrap.append(d); }
   else if (type.startsWith("text/") || type.includes("rfc822") || type.includes("json")) wrap.append(el("pre", {}, await blob.text()));
   else if (type === "application/pdf") wrap.append(el("iframe", { src: URL.createObjectURL(blob) }));
   else wrap.append(el("p", { class: "empty" }, T("No preview for this type.")));

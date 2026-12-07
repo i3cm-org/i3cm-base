@@ -152,7 +152,9 @@ fn check_reports_all_issues_with_positions_in_development_tenants_only() {
         ]);
         let (code, v) = d.post("/v1/catalog/check", json!({"modules": [{"name": "probe", "files": good}]})).await;
         assert_eq!(code, 200, "{v}");
-        assert_eq!(v["issues"].as_array().map(|a| a.len()), Some(0), "{v}");
+        // (installed modules may bring warnings of their own, e.g. parts whose rights widened)
+        let mine = v["issues"].as_array().unwrap().iter().filter(|i| i["file"].as_str().is_some_and(|f| f.starts_with("probe:")) || i["severity"] == "error").count();
+        assert_eq!(mine, 0, "{v}");
         assert!(v["catalog"]["types"].as_array().unwrap().iter().any(|t| t["name"] == "probe:A"));
         assert_eq!(v["positions"]["type:probe:A"]["file"].as_str(), Some("probe:i3cm/types/a.ts"));
         assert_eq!(v["positions"]["type:dms:Document"]["file"].as_str(), Some("dms:i3cm/types/documents.ts"));

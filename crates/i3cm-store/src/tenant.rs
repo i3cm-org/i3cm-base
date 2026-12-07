@@ -1,6 +1,6 @@
 //! Tenant bootstrap and tokens.
 
-use crate::context::{db, Ctx, RoomTree};
+use crate::context::{db, Ctx};
 use crate::order::{Op, Order};
 use crate::schema::type_table;
 use crate::{Auth, Store};
@@ -83,7 +83,9 @@ impl Store {
             let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
             tx.execute("INSERT INTO txn (tenant_id, id, seq) VALUES ($1,$2,$3)", &[&tenant, &txn, &seq]).await.map_err(db)?;
             tx.execute("INSERT INTO object (tenant_id, id, created_txn) VALUES ($1,$2,$3)", &[&tenant, &root, &txn]).await.map_err(db)?;
-            tx.execute("INSERT INTO object_state (tenant_id, object_id, room_id, valid_from) VALUES ($1,$2,$2,$3)", &[&tenant, &root, &txn]).await.map_err(db)?;
+            tx.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &root, &txn]).await.map_err(db)?;
+            // the root lies nowhere; it is its own only ancestor
+            tx.execute("INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) VALUES ($1,$2,$2,0)", &[&tenant, &root]).await.map_err(db)?;
             tx.execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,'base:Room',false,$3)", &[&tenant, &root, &txn])
                 .await
                 .map_err(db)?;
@@ -95,8 +97,8 @@ impl Store {
         }
         let mut ctx = Ctx {
             tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), guardian: true, drone: false },
-            rooms: RoomTree { root, parent: [(root, None)].into(), fresh: false },
+            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], guardian: true, drone: false },
+            root,
             inactive: Default::default(),
             development,
             time_zone: time_zone.map(String::from),
@@ -268,7 +270,7 @@ impl Store {
     }
 
     fn may_grant(ctx: &Ctx) -> bool {
-        ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[ctx.rooms.root])
+        ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[vec![ctx.root]])
     }
 
     /// Issue a token for an account (needs the right to grant rights).
@@ -469,7 +471,7 @@ impl Store {
     /// back: the answer is the one a real activation gives, nothing of it stays. A dry run does
     /// not run the module's `activate` hooks (module code may reach beyond the transaction).
     pub async fn activate_module_with(&self, ctx: &Ctx, name: &str, dry_run: bool) -> Result<Activation> {
-        if !ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[ctx.rooms.root]) {
+        if !ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[vec![ctx.root]]) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let m = self.model.catalog.modules.iter().find(|m| m.name == name).ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", name))?.clone();
@@ -485,7 +487,7 @@ impl Store {
             }
         }
         let tenant = ctx.tenant;
-        let root = ctx.rooms.root;
+        let root = ctx.root;
         // lifecycle hooks are part of the activation: without module code it is refused whole
         if self.has_lifecycle(name, "activate") && self.order_runner().is_none() {
             return Err(BaseError::not_found("module.no_runtime", "this server runs without module code").with("module", name));
@@ -788,7 +790,7 @@ impl Store {
             return Ok(out);
         }
         // what the sync works from, read with the tenant held
-        let rooms = self.load_rooms(&*lock, tenant).await?;
+        let root: Uuid = lock.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         let inactive = self.inactive_modules(&*lock, tenant).await?;
         let development: bool = lock.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
         let mut todo: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
@@ -801,7 +803,7 @@ impl Store {
             let mut waiting = vec![];
             let mut committed = false;
             for m in todo {
-                match self.sync_module(tenant, &m, &rooms, &inactive, development, &mut out).await {
+                match self.sync_module(tenant, &m, root, &inactive, development, &mut out).await {
                     Ok(c) => committed |= c,
                     // no connection in time, a fault of the database: the sync failed as a whole;
                     // the tenant stays closed and is tried again (modules committed so far stay),
@@ -845,13 +847,12 @@ impl Store {
 
     /// Sync one module in a tenant, in a transaction of its own; `Ok(true)` when it changed
     /// something (committed), `Err` when it failed (nothing of it changed).
-    async fn sync_module(&self, tenant: Uuid, m: &i3cm_core::catalog::Module, rooms: &RoomTree, inactive: &std::collections::BTreeSet<String>, development: bool, out: &mut ModuleSync) -> Result<bool> {
+    async fn sync_module(&self, tenant: Uuid, m: &i3cm_core::catalog::Module, root: Uuid, inactive: &std::collections::BTreeSet<String>, development: bool, out: &mut ModuleSync) -> Result<bool> {
         let name = m.name.clone();
-        let root = rooms.root;
         let mut gctx = Ctx {
             tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), guardian: true, drone: false },
-            rooms: rooms.clone(),
+            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], guardian: true, drone: false },
+            root,
             inactive: inactive.clone(),
             development,
             time_zone: None,

@@ -276,6 +276,16 @@ test("@rightsRelevant is ignored with a warning", () => {
   assert.ok(issues.some((i) => i.severity === "warning" && i.error_id === "ref.rights_relevant_ignored"));
 });
 
+test("@mutual makes both ends data; next to @partOf it is implied", () => {
+  const dir = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, mutual, partOf, Ref } from "../../lib";\n@ns("x")\nexport class A { @mutual peer?: Ref<A, "peerOf">; plain?: Ref<A, "plainOf">; @mutual @partOf whole?: Ref<A, "parts">; }\n` });
+  const issues = [];
+  const cat = buildCatalog(dir, { issues });
+  assert.equal(cat.references.find((x) => x.name === "x:A.peer").mutual, true);
+  assert.ok(!("mutual" in cat.references.find((x) => x.name === "x:A.plain")));
+  assert.ok(!("mutual" in cat.references.find((x) => x.name === "x:A.whole")), "partOf carries it already");
+  assert.ok(issues.some((i) => i.severity === "warning" && i.error_id === "reference.mutual_implied"));
+});
+
 test("warns when a profile may write what its own condition depends on (self service)", () => {
   const types = `import { ns, Ref } from "../../lib";\n@ns("m") export class Team { leader?: string; name!: string; }\n@ns("m") export class Request { status!: string; team?: Ref<Team, "requests">; }\n`;
   const profiles = (selfService) => `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [
@@ -535,4 +545,105 @@ test("the WIT interfaces pack into one reproducible package per kernel version",
   assert.deepEqual(files.get("wit/module.wit"), fs.readFileSync(path.join(repo, "wit/module.wit")));
   assert.ok(files.get("PACKAGES").toString().includes("wit/module.wit") && files.has("SHA256SUMS"));
   assert.equal(fs.readFileSync(path.join(bDir, `${b.file}.sha256`), "utf8"), `${b.sha256}  ${b.file}\n`);
+});
+
+// ---- object protection: derived texts, freezing, parts ----
+
+test("@derivedTexts marks text types as derived; every text type names `derived`", () => {
+  const dir = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts":
+    `import { ns, texts, derivedTexts } from "../../lib";\n@ns("x") @texts("txt", "md")\nexport class Mail {}\n@ns("x") @derivedTexts("md")\nexport class Signed extends Mail {}\n` });
+  const cat = buildCatalog(dir);
+  assert.equal(cat.textTypes.find((t) => t.name === "x:txt").derived, false);
+  assert.equal(cat.textTypes.find((t) => t.name === "x:md").derived, true, "declared by a subtype for its supertype's text");
+  const bad = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, texts, derivedTexts } from "../../lib";\n@ns("x") @texts("txt") @derivedTexts("ocr")\nexport class Mail {}\n` });
+  const issues = [];
+  buildCatalog(bad, { issues });
+  assert.ok(issues.some((i) => i.severity === "error" && i.error_id === "text.derived_unknown" && i.params.text === "ocr"), JSON.stringify(issues));
+  assert.throws(() => buildCatalog(bad), (e) => e.id === "text.derived_unknown");
+  // a subtype in another module does not decide about the text type of its supertype's module
+  const foreign = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, texts } from "../../lib";
+@ns("x") @texts("md")
+export class Mail {}
+`,
+    "modules/y/module.ts": `export const module = { name: "y", requires: ["x"] as string[] };
+export const rooms: string[] = [];
+export const profiles = [];
+`,
+    "modules/y/types.ts": `import { ns, derivedTexts } from "../../lib";
+import { Mail } from "../x/types";
+@ns("y") @derivedTexts("md")
+export class Signed extends Mail {}
+` });
+  const fi = [];
+  const fc = buildCatalog(foreign, { issues: fi });
+  assert.ok(fi.some((i) => i.error_id === "text.derived_unknown" && i.params.class === "y:Signed"), JSON.stringify(fi));
+  assert.equal(fc.textTypes.find((t) => t.name === "x:md").derived, false);
+});
+
+test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
+  const ok = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, autoFreeze, noFreeze } from "../../lib";\n@ns("x") @autoFreeze export class Receipt {}\n@ns("x") @noFreeze export class Draft {}\n` });
+  const cat = buildCatalog(ok);
+  assert.equal(cat.types.find((t) => t.name === "x:Receipt").autoFreeze, true);
+  assert.equal(cat.types.find((t) => t.name === "x:Draft").noFreeze, true);
+  assert.ok(!("autoFreeze" in cat.types.find((t) => t.name === "x:Draft")));
+  const base = buildCatalog(typesDir);
+  for (const n of ["base:Room", "base:Carrier", "base:GroupMembership", "base:DroneConfig"]) assert.equal(base.types.find((t) => t.name === n).noFreeze, true, n);
+  const errs = (src) => {
+    const issues = [];
+    buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, autoFreeze, noFreeze, requires, partOf, Ref } from "../../lib";\n@ns("x") export class Doc {}\n${src}` }), { issues });
+    return issues.filter((i) => i.severity === "error").map((i) => i.error_id);
+  };
+  assert.deepEqual(errs(`@ns("x") @autoFreeze @requires(Doc) export class Stamp {}\n`), ["autofreeze.attachable"]);
+  assert.deepEqual(errs(`@ns("x") @autoFreeze @noFreeze export class Both {}\n`), ["freeze.conflict"]);
+  assert.deepEqual(errs(`@ns("x") @noFreeze export class A {}\n@ns("x") @autoFreeze export class B extends A {}\n`), ["freeze.conflict"], "one line of inheritance");
+  assert.deepEqual(errs(`@ns("x") @noFreeze @requires(Doc) export class Note {}\n`), ["nofreeze.attachable"]);
+  assert.deepEqual(errs(`@ns("x") @noFreeze export class Page { @partOf doc!: Ref<Doc, "pages">; }\n`), ["nofreeze.part"]);
+});
+
+test("@autoFreeze on a structural type of the base is refused", () => {
+  const dir = tmpTypes({ "base/module.ts": mod("base"), "base/rooms.ts": fs.readFileSync(path.join(typesDir, "base/rooms.ts"), "utf8"),
+    "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, autoFreeze } from "../../lib";\nimport { Room } from "../../base/rooms";\n@ns("x") @autoFreeze export class Vault extends Room {}\n` });
+  const issues = [];
+  buildCatalog(dir, { issues });
+  assert.ok(issues.some((i) => i.error_id === "freeze.conflict" && i.params.type === "x:Vault"), JSON.stringify(issues));
+});
+
+test("parts always take the rights of their whole; chains deeper than four levels are refused", () => {
+  const src = `import { ns, partOf, inheritsRights, Ref } from "../../lib";\n@ns("x") export class W {}\n` +
+    `@ns("x") export class P { @partOf w!: Ref<W, "ps">; }\n@ns("x") export class Q { @partOf @inheritsRights w!: Ref<W, "qs">; }\n` +
+    `@ns("x") export class Sub { @partOf parent?: Ref<Sub, "children">; }\n`;
+  const issues = [];
+  const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
+  for (const r of ["x:P.w", "x:Q.w", "x:Sub.parent"]) assert.equal(cat.references.find((x) => x.name === r).inheritRights, true, r);
+  assert.ok(issues.some((i) => i.severity === "warning" && i.error_id === "partOf.rights_widened" && i.params.type === "x:P"));
+  assert.ok(issues.some((i) => i.severity === "info" && i.error_id === "inheritsRights.redundant" && i.params.type === "x:Q"));
+  assert.ok(!issues.some((i) => i.severity === "error"), "a type that is a part of itself is no chain too deep: " + JSON.stringify(issues));
+  const chain = `import { ns, partOf, Ref } from "../../lib";\n@ns("x") export class L0 {}\n` +
+    [1, 2, 3, 4, 5].map((n) => `@ns("x") export class L${n} { @partOf up!: Ref<L${n - 1}, "downs">; }\n`).join("");
+  const deep = [];
+  buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": chain }), { issues: deep });
+  assert.deepEqual(deep.filter((i) => i.error_id === "partOf.too_deep").map((i) => i.params.type), ["x:L5"], JSON.stringify(deep));
+  const four = [];
+  buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": chain.split("\n").slice(0, -2).join("\n") + "\n" }), { issues: four });
+  assert.ok(!four.some((i) => i.error_id === "partOf.too_deep"), "four levels are fine");
+});
+
+test("a part of any object takes no rights", () => {
+  const src = `import { ns, partOf, AnyObject, Ref } from "../../lib";
+@ns("x") export class Note { @partOf about!: Ref<AnyObject, "notes">; }
+`;
+  const issues = [];
+  const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
+  const r = cat.references.find((x) => x.name === "x:Note.about");
+  assert.equal(r.partOf, true);
+  assert.ok(!r.inheritRights, "no type of a whole to take rights from: " + JSON.stringify(r));
+  assert.ok(!issues.some((i) => i.error_id === "partOf.rights_widened"), JSON.stringify(issues));
+});
+
+test("hooks on freeze run before or at commit", () => {
+  const m = (phase) => `export const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n` +
+    `export const operations = [{ name: "check" }];\nexport const hooks = [{ type: "x:Doc", on: "freeze", phase: "${phase}", op: "check" }];\n`;
+  const types = `import { ns } from "../../lib";\n@ns("x") export class Doc {}\n`;
+  for (const phase of ["before", "commit"]) buildCatalog(tmpTypes({ "modules/x/module.ts": m(phase), "modules/x/types.ts": types }));
+  assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("after"), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
 });

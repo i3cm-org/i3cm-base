@@ -6,6 +6,7 @@
 //! * every row carries a validity range `valid_from`/`valid_to` (transaction marks).
 
 pub mod admin;
+pub mod blobs;
 pub mod aspect;
 pub mod files;
 pub mod fs;
@@ -84,6 +85,14 @@ pub struct Store {
     pub(crate) gate: Arc<sync_gate::SyncGate>,
     /// The instance's key for precompiled workers (`instance_secret`), loaded when connecting.
     worker_cache_key: [u8; 32],
+    /// Committed orders since the planner statistics were last refreshed, and when that was.
+    stats: Arc<std::sync::Mutex<(u64, u64, std::time::Instant)>>,
+    /// Seed of the Ed25519 key upload tokens are signed with (`instance_secret` `upload_signing`).
+    pub(crate) upload_seed: [u8; 32],
+    /// Limits of uploads, tickets and the blob collector.
+    pub(crate) blob_limits: Arc<std::sync::RwLock<blobs::BlobLimits>>,
+    /// Uploads running per upload token in this process.
+    pub(crate) upload_slots: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -98,7 +107,43 @@ pub struct Auth {
 /// The zone `today()` is the calendar day of (see [`i3cm_core::i18n::Zone`]).
 pub use i3cm_core::i18n::Zone;
 
+/// The planner statistics of the core tables are refreshed after at least this many orders and
+/// at least half as many as this process committed before (growth, as autovacuum counts it),
+/// with this least time between two refreshes.
+const STATS_EVERY: u64 = 500;
+const STATS_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Store {
+    /// Count a committed order; after many, refresh the planner statistics of the tables every
+    /// order reads (in the background). A tenant that grows fast (an import, a new instance) gets
+    /// plans for a table of a few rows until autovacuum catches up a minute later, and those plans
+    /// scan the whole tenant for each lookup.
+    pub(crate) fn note_commit(&self) {
+        let due = {
+            let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            s.0 += 1;
+            if s.0 >= STATS_EVERY.max(s.1 / 2) && s.2.elapsed() >= STATS_MIN_GAP {
+                *s = (0, s.1 + s.0, std::time::Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if !due {
+            return;
+        }
+        let pool = self.pool.clone();
+        let mut tables: Vec<String> = ["object", "object_state", "object_type", "object_room", "room_anc", "object_change", "txn"].iter().map(|s| s.to_string()).collect();
+        tables.extend(self.model.catalog.references.iter().map(schema::ref_table));
+        tokio::spawn(async move {
+            let Ok(c) = pool.get().await else { return };
+            for t in tables {
+                // a table of a module not installed in this database is skipped
+                let _ = c.batch_execute(&format!("ANALYZE {t}")).await;
+            }
+        });
+    }
+
     /// The zone of `today()` for a tenant: its `timeZone`; else `I3CM_TIMEZONE` (a zone name, or a
     /// fixed offset such as `+01:00`); else UTC. The zone of the database session plays no part.
     pub fn zone_of(&self, ctx: &Ctx) -> Zone {
@@ -183,6 +228,10 @@ impl Store {
             zone: Arc::new(std::sync::RwLock::new(Zone::Offset(0))),
             gate,
             worker_cache_key: [0; 32],
+            stats: Arc::new(std::sync::Mutex::new((0, 0, std::time::Instant::now()))),
+            upload_seed: [0; 32],
+            blob_limits: Arc::new(std::sync::RwLock::new(blobs::BlobLimits::from_env()?)),
+            upload_slots: Default::default(),
         };
         let zone = Zone::from_env().map_err(|m| {
             BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")
@@ -191,6 +240,7 @@ impl Store {
         })?;
         store.trigram = store.migrate().await?;
         store.worker_cache_key = store.instance_secret("worker_cache").await?;
+        store.upload_seed = store.instance_secret("upload_signing").await?;
         if let Zone::Named(n) = &zone {
             store
                 .check_zone_known(n)
@@ -292,6 +342,9 @@ impl Store {
                 }
                 c.execute("INSERT INTO schema_state (hash) VALUES ($1) ON CONFLICT DO NOTHING", &[&hash]).await.map_err(db)?;
             }
+            // placements through wholes in the form of an earlier version, at every start (cheap
+            // when there are none)
+            c.batch_execute(&schema::whole_origin_conversion(&self.model)).await.map_err(db)?;
             Ok::<_, BaseError>(match c.batch_execute(schema::TRIGRAM).await {
                 Ok(()) => true,
                 Err(e) => {

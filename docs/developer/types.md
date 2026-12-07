@@ -32,18 +32,39 @@ export class JournalLine {
   types not searched by `grep`, e.g. the OCR layer of a scan), `@uniqueIn("room", "attr")`
   (attribute `attr`, own or inherited, unique per room among the objects that carry this type:
   `@uniqueIn("room", "contentHash")` on a subtype of a document makes only objects of the subtype
-  count, not every document in the room; a second one gives `409 integrity.not_unique`).
+  count, not every document in the room; a second one gives `409 integrity.not_unique`),
+  `@derivedTexts("name", ...)` (text types of the class or a supertype that are derived from the
+  object, such as a rendering or OCR: written with the right `derive`, also on a frozen object;
+  every other text type is content and freezes with the object; a name not declared with `@texts`
+  is `text.derived_unknown`), `@autoFreeze` (an object created with this type is frozen at the end
+  of the creating order; not on types with `@requires`, `@requiresAll` or `@imprintsOn`, which
+  is `autofreeze.attachable`, nor on structural types of the base), `@noFreeze` (objects with this
+  type cannot be frozen; the base's rooms, groups, memberships and accounts carry it; in a module
+  not on attachable types, `nofreeze.attachable`, nor on a part of a type without it,
+  `nofreeze.part`). `@autoFreeze` and `@noFreeze` in one line of inheritance are `freeze.conflict`.
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
-  on the end state of an order); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`),
-  `@ordered`, `@min`.
-  `@rightsRelevant` is no longer needed and ignored (`typecat check` warns): a reference is
-  rights-relevant when a rights path of some profile runs over it.
-* References have no direction: both ends are named, and rights and deletion treat both ends alike
-  (see the API reference, "References, rights and deletion"). `@partOf` makes the object a part of
-  the referenced whole: parts move with the whole and are deleted with it. With `@inheritsRights` the
-  part is also read and written with the rights the caller has on the whole (catalog
-  `"inheritRights": true`): read and write only, never delete, move, attach or grant; over a chain
-  of parts only where every level carries it; a block on the part's type still stops it.
+  on the end state of an order); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
+  redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`.
+  `@rightsRelevant` is no longer needed and ignored (`typecat check` warns).
+* References are directed: both ends are named, but each end is either a **datum** of its object
+  or a **lookup**. The end that declares the reference (the holder) is a datum: the link is part of
+  the holder's data, linking and unlinking need write on it, and the holder gets a version. The
+  opposite end is a lookup: a search aid, linking to it needs read only, unlinking needs nothing
+  there, and the target gets no version (see the API reference, "References, rights and
+  deletion"). `@mutual` makes both ends data (write on both, both get a version); `@partOf` does
+  so as well (`@mutual` next to `@partOf` is redundant, `typecat check` warns
+  `reference.mutual_implied`). The catalog names the kind of each end (`"kind": "datum"` or
+  `"lookup"`). Declare a reference on the object whose data it is: a document that concerns a
+  project declares `concerns`, the project only finds its documents. `@partOf` makes the object a part of
+  the referenced whole: parts lie in every room the whole lies in (they may have
+  rooms of their own in addition) and are deleted with it. A part always takes the rights the
+  caller has on the whole (catalog `"inheritRights": true` on every `@partOf`): `read`, `write`,
+  `delete`, `freeze`, `derive` and `history`, never `create`, `place`, `remove` or `grant`; over a
+  chain of parts up to four levels; a block on the part's type still stops it. Freezing a whole
+  freezes its parts. `typecat check` warns `partOf.rights_widened` for a `@partOf` without
+  `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
+  none), and refuses a declared chain of parts deeper than four levels (`partOf.too_deep`; a type
+  that is a part of itself is fine and inherits to the fourth level).
 
 ## Value types
 
@@ -73,8 +94,13 @@ export const profiles: ProfileDef[] = [
 ];
 ```
 
-`art`: read, write (includes read), create, place, remove, delete, grant. `types`: type names
-or `*`. `room`: `root` or a room of the module. `includes` lists profiles that a profile contains.
+`sign`: `+` or `block`. `art`: read, write (includes read), create, place, remove, delete, grant,
+freeze, derive, history (see [profiles and rights](../tenant-admin/profiles-and-rights.md)).
+`types`: type names or `*`. `room`: `root` or a room of the module. `includes` lists profiles that
+a profile contains. A right acts at its room and on everything that lies below it. Rights carry no
+conditions: a right with `when` or with the sign `-` refuses the module at load
+(`module.conditions_unsupported`). Write on rooms does not include `place` and `remove`; a profile
+that moves rooms names them on `base:Room`.
 
 ## Aspects (views)
 
@@ -84,7 +110,8 @@ appears under each of them, and group counts are occurrences. An aspect has an e
 and per type the attributes, sub nodes (direct or in folders), files, tabs and functions. Paths
 are FHIRPath expressions (strict standard; profile "views": `where`, `ofType`, `first`, `last`,
 `count`, `exists`, `empty`, `not`, `toString`, `substring`, `upper`, `lower`). Names starting with
-`_` are reserved: `_content`, `_texts` (with one entry per text type), `_id`, `_room`,
+`_` are reserved: `_content`, `_texts` (with one entry per text type), `_id`, `_room` (a room the object
+lies in; with several placements, the first one),
 `_createdBy`, `_createdAt`, `_changedBy`, `_changedAt` (last change of any readable part),
 `_version` (the version to send back as `expectVersions`, e.g. as a column of a tab). The
 order of keys is the display order, also between the `subNodes` and `files` blocks.

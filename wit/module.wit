@@ -1,6 +1,12 @@
-package i3cm:module@0.7.0;
+package i3cm:module@0.8.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
+///
+/// 0.8.0 (kernel 0.12): files travel as pickup tickets (`tk_…`). `put-upload` and `run-worker`
+/// answer tickets, `upload` reads the bytes of a ticket without taking it, `content-ticket` is
+/// new, and a worker input names a `ticket`. The kernel still runs components built against 0.7
+/// (`wit/compat/module-0.7.0.wit`) and 0.6; for them the strings `put-upload` answers are tickets
+/// as well, passed on as `upload` in a `content` operation.
 ///
 /// 0.7.0 (kernel 0.11.1) adds `call-data`, `run-worker` and `aspect-data`. The kernel still
 /// runs components built against 0.6 (`wit/compat/module-0.6.6.wit`); a component moves to 0.7
@@ -19,8 +25,8 @@ interface host {
   /// One input of `run-worker`: `name` is the input the worker reads (a role it declares:
   /// `content`, or the name of a text such as `md`); exactly one of `object` (an object the
   /// handle's identity may read: its content for `content`, else its text of that name) and
-  /// `upload` (a completed upload of the identity, with `media-type`).
-  record worker-input { name: string, object: option<string>, upload: option<string>, media-type: option<string> }
+  /// `ticket` (a valid ticket of the tenant, not taken, with `media-type`).
+  record worker-input { name: string, object: option<string>, ticket: option<string>, media-type: option<string> }
 
   resource connection {
     /// The account (identity) this handle acts as.
@@ -58,12 +64,16 @@ interface host {
     content: func(id: string) -> result<list<u8>, string>;
     /// A text of an object (only if the identity may read it), at most 16 MiB.
     text: func(id: string, text-type: string) -> result<string, string>;
-    /// The bytes of a completed upload of the identity by its handle, at most 16 MiB.
-    upload: func(handle: string) -> result<list<u8>, string>;
-    /// Store bytes (at most 16 MiB) as a completed upload of the identity and return its
-    /// handle; assign it in the same order with a `content` operation (`"upload": handle`).
-    /// Such uploads do not count against the open uploads of the account.
+    /// The bytes of a valid ticket of the tenant, at most 16 MiB; the ticket stays valid.
+    upload: func(ticket: string) -> result<list<u8>, string>;
+    /// Store bytes (at most 16 MiB) and return a ticket for them; attach it in the same order
+    /// with a `content` operation (`"ticket": ticket`). A rolled back order leaves no ticket.
+    /// The bytes count against the not yet attached bytes of the identity until attached.
     put-upload: func(data: list<u8>) -> result<string, string>;
+    /// A new ticket for the content of object `id` (only if the identity may read it), to attach
+    /// the same content to another object (0.8.0). At most 1000 open tickets of this kind per
+    /// identity (`ticket.too_many`).
+    content-ticket: func(id: string) -> result<string, string>;
     /// The generators of this module (time orders), in the open order. Request JSON:
     /// - `{"action": "create", "rrule": "FREQ=WEEKLY;BYDAY=MO", "target": {"op": "ns:op", "params": {}}, "name"?: "..."}`:
     ///   runs an operation of this module after the rule, as this handle's identity (a carrier of
@@ -72,12 +82,15 @@ interface host {
     /// - `{"action": "remove", "id"}`; `{"action": "list"}` (JSON array).
     /// Only this module changes its generators; tenant administrators may resume resting ones.
     generator: func(request: string) -> result<string, string>;
-    /// May this handle's identity do `art` (`read`, `write`, `remove` or `delete`) on object
+    /// May this handle's identity do `art` (`read`, `write`, `remove`, `delete`, `freeze`,
+    /// `derive` or `history`) on object
     /// `id` now, in the open order? `read`: on at least one type of the object; `write`: on
     /// each explicit type; `art@ns:Type` asks for one type: `read@`/`write@` also for a
     /// supertype part the object carries (a mail is a document), `remove@`/`delete@` only for a
     /// type of the object itself. `remove`: as a move checks it, for the object and its parts;
-    /// `delete`: as a delete needs it. `create@ns:Type`, as an order's create and attach check
+    /// `delete`: as a delete needs it; `freeze`: as a freeze needs it (false if the object or a
+    /// part cannot be frozen); `derive` (write derived texts, also on a frozen object) and
+    /// `history` (read earlier versions): on at least one type. `create@ns:Type`, as an order's create and attach check
     /// it: on a room, may an object of the type be created in it; a type that needs a host
     /// (`@requires`, `@requiresAll`): may it be attached to this object (false if the object
     /// does not meet the requirement or already carries the type); any other type: may an object
@@ -104,10 +117,10 @@ interface host {
     call-data: func(op: string, params: string) -> result<string, string>;
     /// Run an installed worker without tools in the open order (0.7.0), on inputs the identity
     /// may read, with the task as JSON. Answers JSON `{"worker", "version", "verdict", "texts":
-    /// {name: text}, "files": [{"name", "mediaType", "size", "sha256", "upload"}], "metrics",
-    /// "note", "toolVersion", "log", "logTruncated", "durationMs"}`: each file the worker wrote is
-    /// a completed upload of the identity (`upload`), assigned in the same order with a
-    /// `content` operation like one from `put-upload`. Limits: the order's deadline (at most
+    /// {name: text}, "files": [{"name", "mediaType", "size", "sha256", "ticket"}], "metrics",
+    /// "note", "toolVersion", "log", "logTruncated", "durationMs"}`: each file the worker wrote
+    /// comes as a ticket (`ticket`; `upload` carries the same for older components), attached in
+    /// the same order with a `content` operation like one from `put-upload`. Limits: the order's deadline (at most
     /// 10 s), 256 MiB memory, 16 MiB of outputs, one worker at a time per order. A worker that
     /// runs tools is refused with `worker.needs_tools`. Not on a read-only handle.
     run-worker: func(name: string, task: string, inputs: list<worker-input>) -> result<string, string>;

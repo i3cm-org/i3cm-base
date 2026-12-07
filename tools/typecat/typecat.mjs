@@ -189,6 +189,8 @@ export function buildCatalog(typesDir, opts = {}) {
   const textTypes = [];
   const modules = [];
   const moduleOf = new Map(); // type or reference name -> module name
+  const derivedOf = new Map(); // type name -> text names its @derivedTexts gives (checked once all types are known)
+  const refPos = new Map(); // reference name -> position (for the checks across types)
 
   // A source file belongs to the nearest enclosing module directory (files may sit in subdirectories,
   // as in a module repo's i3cm/types/ and i3cm/aspects/).
@@ -263,11 +265,14 @@ export function buildCatalog(typesDir, opts = {}) {
                   if (parts.length > 2)
                     throw new CatError("typecat.bad_text", "a text type is \"name:mediaType\"", { class: full, text: a.text });
                   const [name, media] = parts;
-                  const tt = { name: `${ns}:${name}`, mediaType: media ?? "text/plain", owner: full, grep: true };
+                  const tt = { name: `${ns}:${name}`, mediaType: media ?? "text/plain", owner: full, grep: true, derived: false };
                   t.textTypes.push(tt.name); textTypes.push(tt); ownTexts.push(tt);
                 }
                 break;
               case "noGrep": noGrep.push(...d.args.map((a) => a.text)); break;
+              case "derivedTexts": derivedOf.set(full, [...(derivedOf.get(full) ?? []), ...d.args.map((a) => a.text)]); break;
+              case "autoFreeze": t.autoFreeze = true; break;
+              case "noFreeze": t.noFreeze = true; break;
               case "uniqueIn": {
                 // on the class: an attribute (own or inherited) unique per room among the objects
                 // that carry this type, not among all objects of the type that declares it
@@ -301,7 +306,7 @@ export function buildCatalog(typesDir, opts = {}) {
               const [target, end, back] = tn.typeArguments ?? [];
               if (!target || !end) throw new CatError("typecat.ref_args", "Ref<T, End> needs two arguments", { type: full, attribute: name });
               for (const d of decos) {
-                if (!["partOf", "inheritsRights", "ordered", "rightsRelevant", "min"].includes(d.name))
+                if (!["partOf", "inheritsRights", "mutual", "ordered", "rightsRelevant", "min"].includes(d.name))
                   throw new CatError("typecat.unknown_decorator", "decorator not allowed on reference", { type: full, attribute: name, decorator: d.name });
               }
               if (has("rightsRelevant") && issues) {
@@ -309,8 +314,25 @@ export function buildCatalog(typesDir, opts = {}) {
                 issues.push({ severity: "warning", source: "typecat", error_id: "ref.rights_relevant_ignored",
                   description: "@rightsRelevant is ignored: rights paths may run over any reference", params: { type: full, attribute: name }, ...(posOf(m) ?? {}) });
               }
+              if (has("mutual") && has("partOf") && issues) {
+                // a part and its whole are data of each other anyway
+                issues.push({ severity: "warning", source: "typecat", error_id: "reference.mutual_implied",
+                  description: "@mutual is implied by @partOf: both ends of a part reference are data", params: { type: full, attribute: name }, ...(posOf(m) ?? {}) });
+              }
               if (has("inheritsRights") && !has("partOf"))
                 throw new CatError("typecat.inherits_without_part", "@inheritsRights needs @partOf: only a part takes the rights of its whole", { type: full, attribute: name });
+              // a part of any object takes no rights: there is no type of a whole to take them from
+              const anyWhole = classFullName(target.typeName ?? target) === "*";
+              if (has("partOf") && !anyWhole && issues) {
+                if (has("inheritsRights"))
+                  issues.push({ severity: "info", source: "typecat", error_id: "inheritsRights.redundant",
+                    description: "@inheritsRights is redundant: a part always takes the rights on its whole", params: { type: full, attribute: name }, ...(posOf(m) ?? {}) });
+                else
+                  // rights on the whole reach the part from kernel 0.12 on, deleting and freezing included
+                  issues.push({ severity: "warning", source: "typecat", error_id: "partOf.rights_widened",
+                    description: "whoever has a right on the whole now has it on the part as well (read, write, delete, freeze, derive, history)", params: { type: full, attribute: name }, ...(posOf(m) ?? {}) });
+              }
+              refPos.set(`${full}.${name}`, posOf(m));
               const minDeco = decos.find((d) => d.name === "min");
               const targetCard = back ? cardOf(literalStrings(back)[0]) : { min: 0, max: null };
               const holderMin = list ? (minDeco ? Number(minDeco.args[0].text) : 0) : (optional ? 0 : 1);
@@ -318,7 +340,7 @@ export function buildCatalog(typesDir, opts = {}) {
                 name: `${full}.${name}`,
                 holder: { type: full, end: name, min: holderMin, max: list ? null : 1 },
                 target: { type: classFullName(target.typeName ?? target), end: literalStrings(end)[0], ...targetCard },
-                partOf: has("partOf"), ...(has("inheritsRights") ? { inheritRights: true } : {}), ordered: has("ordered"),
+                partOf: has("partOf"), ...((has("partOf") && !anyWhole) || has("inheritsRights") ? { inheritRights: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
               });
             }
             const vt = valueType(tn, full, name);
@@ -391,9 +413,10 @@ export function buildCatalog(typesDir, opts = {}) {
         const onLink = ["link", "unlink"].includes(h.on) && h.type && h.end && !h.filter;
         const onFilter = ["enter", "leave"].includes(h.on) && h.filter && !h.type && h.phase === "after";
         const onLife = ["activate", "upgrade"].includes(h.on) && !h.type && !h.filter && !h.end && !h.textType && h.phase === "after" && mod.carriers.length > 0;
-        if (!(onType || onLink || onFilter || onLife) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
+        const onFreeze = h.on === "freeze" && h.type && !h.filter && !h.end && !h.textType && ["before", "commit"].includes(h.phase);
+        if (!(onType || onLink || onFilter || onLife || onFreeze) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
           throw new CatError("typecat.bad_hook",
-            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier)",
+            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or type with on: freeze in phase before|commit, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier)",
             { module: mod.name, op: h.op });
       }
       // lifecycle hooks run when the version changes: the kernel orders versions by semantic
@@ -456,6 +479,7 @@ export function buildCatalog(typesDir, opts = {}) {
     }
   }
   guarded(issues, null, () => checkNames(types, references, moduleOf));
+  checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, refPos, issues);
   types.sort((a, b) => a.name.localeCompare(b.name));
   references.sort((a, b) => a.name.localeCompare(b.name));
   modules.sort((a, b) => a.name.localeCompare(b.name));
@@ -606,6 +630,72 @@ export function checkUi(catalog) {
     }
   }
   return issues;
+}
+
+// Object protection across types: derived texts name declared text types; `@autoFreeze` and
+// `@noFreeze` fit the type; chains of parts stay within the depth rights reach.
+function checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, refPos, issues) {
+  const byName = new Map(types.map((t) => [t.name, t]));
+  const chain = (t) => {
+    const out = [];
+    for (let cur = byName.get(t), depth = 0; cur && depth < 64; cur = byName.get(cur.extends), depth++) out.push(cur);
+    return out;
+  };
+  const at = (t) => positions[`type:${t}`] ?? null;
+  const fail = (id, description, params, pos) => {
+    if (!issues) throw new CatError(id, description, params);
+    issues.push({ severity: "error", source: "typecat", error_id: id, description, params, ...(pos ?? {}) });
+  };
+  for (const [t, names] of derivedOf) {
+    const declared = chain(t).flatMap((x) => x.textTypes);
+    for (const n of names) {
+      const q = n.includes(":") ? n : null;
+      const tt = textTypes.find((x) => declared.includes(x.name) && (x.name === q || x.name.split(":")[1] === n));
+      if (!tt) { fail("text.derived_unknown", "@derivedTexts names a text type the class and its supertypes do not declare with @texts", { class: t, text: n }, at(t)); continue; }
+      // whether a text is content is decided by the module that declares it, not by a subtype elsewhere
+      if (moduleOf.get(tt.owner) !== moduleOf.get(t)) { fail("text.derived_unknown", "@derivedTexts names a text type another module declares: only its module decides whether it is derived", { class: t, text: n }, at(t)); continue; }
+      tt.derived = true;
+    }
+  }
+  const attachable = (t) => t.requires.types.length > 0 || t.imprintsOn.length > 0;
+  const structural = new Set(["base:Room", "base:Group", "base:GroupMembership", "base:Carrier", "base:Account", "base:PersonAccount", "base:AgentAccount", "base:DroneAccount", "base:DroneConfig"]);
+  for (const t of types) {
+    const c = chain(t.name);
+    if (t.autoFreeze && attachable(t))
+      fail("autofreeze.attachable", "@autoFreeze on a type that is attached to other objects would freeze them", { type: t.name }, at(t.name));
+    if (c.some((x) => x.autoFreeze) && c.some((x) => x.noFreeze))
+      fail("freeze.conflict", "@autoFreeze and @noFreeze on the same type or in one line of inheritance", { type: t.name }, at(t.name));
+    if (t.autoFreeze && c.some((x) => structural.has(x.name)))
+      fail("freeze.conflict", "@autoFreeze on a structural type of the base or a subtype of one", { type: t.name }, at(t.name));
+    if (t.noFreeze && moduleOf.get(t.name) !== "base" && attachable(t))
+      fail("nofreeze.attachable", "@noFreeze on a type that is attached to other objects would keep them from being frozen", { type: t.name }, at(t.name));
+  }
+  const noFreeze = (t) => chain(t).some((x) => x.noFreeze);
+  for (const r of references.filter((r) => r.partOf)) {
+    if (noFreeze(r.holder.type) && r.target.type !== "*" && !noFreeze(r.target.type))
+      fail("nofreeze.part", "@noFreeze on a part of a type without it: freezing the whole freezes its parts", { type: r.holder.type, reference: r.name, whole: r.target.type }, refPos.get(r.name));
+  }
+  // chains of parts: rights reach four levels; a longer declared chain is refused (a type that
+  // is a part of itself, as subtasks, inherits to the fourth level and stops there)
+  const up = new Map();
+  for (const r of references.filter((r) => r.partOf && r.target.type !== "*")) {
+    for (const t of types.filter((t) => chain(t.name).some((x) => x.name === r.holder.type)))
+      up.set(t.name, [...(up.get(t.name) ?? []), { ref: r.name, whole: r.target.type }]);
+  }
+  const longest = (t, path) => {
+    let best = [];
+    for (const e of up.get(t) ?? []) {
+      if (path.includes(e.whole) || e.whole === t) continue;
+      const rest = longest(e.whole, [...path, e.whole]);
+      if (rest.length + 1 > best.length) best = [e.ref, ...rest];
+    }
+    return best;
+  };
+  for (const t of types) {
+    const l = longest(t.name, [t.name]);
+    if (l.length > 4)
+      fail("partOf.too_deep", "a chain of parts over more than four levels: the deepest parts would not take the rights of the top whole", { type: t.name, chain: l }, at(t.name));
+  }
 }
 
 // Names at a type: attributes, own reference ends and opposite ends of references pointing to it,

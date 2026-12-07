@@ -12,9 +12,9 @@ New records start from [the template](0000-template.md).
 | [0001](0001-rest-api-with-self-description.md) | A REST API that describes itself, not a single RPC endpoint | accepted |
 | [0002](0002-module-code-as-webassembly.md) | Module code runs as WebAssembly components inside the kernel | accepted |
 | [0003](0003-types-in-typescript.md) | Types, aspects and profiles are declared in TypeScript and compiled to a catalog | accepted |
-| [0004](0004-rights-from-profiles.md) | Rights come from profiles; data only decides where a right applies | accepted |
-| [0005](0005-references-without-direction.md) | References have no direction | accepted |
-| [0006](0006-files-only-through-uploads.md) | Files travel only through upload ids | accepted |
+| [0004](0004-rights-from-profiles.md) | Rights come from profiles; data only decides where a right applies | superseded by 0014 |
+| [0005](0005-references-without-direction.md) | References have no direction | superseded by 0015 |
+| [0006](0006-files-only-through-uploads.md) | Files travel only through upload ids | superseded by 0016 |
 | [0007](0007-signed-module-packages.md) | Module packages are signed; development instances accept unsigned ones | accepted |
 | [0008](0008-ui-frame-template-per-module.md) | The user interface is the kernel's frame, one template per module, and module code in the browser | accepted |
 | [0009](0009-optimistic-writes-and-leases.md) | Optimistic writes with the version in the object, conflicts as results, and leases | accepted |
@@ -22,3 +22,14 @@ New records start from [the template](0000-template.md).
 | [0011](0011-no-silent-fallback.md) | No silent fallback | accepted |
 | [0012](0012-state-outside-the-image.md) | State lives outside the image | accepted |
 | [0013](0013-generators-with-origin-and-identity.md) | Recurring work runs as generators with an origin and an identity | accepted |
+| [0014](0014-rights-act-at-rooms.md) | Rights act at rooms; profiles carry no conditions | accepted |
+| [0015](0015-references-are-directed.md) | References are directed: each end is data or a lookup | accepted |
+| [0016](0016-contents-are-blobs-per-tenant.md) | Contents are blobs by hash per tenant; uploading carries no rights | accepted |
+| [0017](0017-objects-can-be-protected.md) | Objects can be protected: delete locks, freezing, derived texts | accepted |
+| [0018](0018-parts-take-the-rights-of-their-whole.md) | Parts take the rights of their whole | proposed |
+| [0019](0019-placements-are-equal.md) | Placements are equal; moving objects is the business of modules | accepted |
+| [0020](0020-stored-content-is-never-run-as-a-page.md) | Stored content is never run as a page | accepted |
+| [0021](0021-products-depend-only-on-the-kernel.md) | Products depend only on the kernel; shared libraries live in the kernel repository | accepted |
+
+Records 0014 to 0021 belong to milestone 0.12, which is in progress: what they decide is built on the
+development line, not yet in a release. "Proposed" means built that way but not settled.

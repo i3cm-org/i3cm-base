@@ -1,6 +1,6 @@
 # 0004 — Rights come from profiles; data only decides where a right applies
 
-- Status: accepted
+- Status: superseded by [0014](0014-rights-act-at-rooms.md)
 - Date: 2026-11-28
 
 ## Context
