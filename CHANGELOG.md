@@ -4,6 +4,11 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.1 (unreleased)
+
+- **`i3cm studio load`** creates new source files in the module's room instead of the root room, so
+  a developer with rights only in the room `studio` can load new files.
+
 ## 0.12.0 (2026-12-07)
 
 Breaking. Details in the documentation and in decisions 0014 to 0021.
