@@ -91,11 +91,21 @@ fn ttl_of(ttl: Option<u64>) -> Result<u64> {
 const UTC: &str = "to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')";
 
 impl Store {
-    /// May the caller lock this object: write on one of its types, or create or write on a type
-    /// that requires one of its types (an annotation such as a processing note may be attached).
+    /// May the caller lock this object in `mode`: a delete lock needs read, the others what
+    /// [`Store::may_lock`] needs.
+    async fn may_lock_as<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, mode: &str) -> Result<bool> {
+        // a delete lock keeps others from deleting: whoever reads the object may take one
+        if mode == "delete" {
+            return self.readable_on(c, ctx, id).await;
+        }
+        self.may_lock(c, ctx, id).await
+    }
+
+    /// May the caller lock this object for writing: write on one of its types, or read on it and
+    /// `derive` on one of its types (derived texts), or read on it and create on a type that
+    /// requires one of its types (an annotation such as a processing note may be attached).
     async fn may_lock<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
-        let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
-        let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![room]);
+        let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         let tables = self.model.table_types(&types.keys().cloned().collect());
         for t in &tables {
@@ -106,9 +116,15 @@ impl Store {
                 return Ok(true);
             }
         }
-        // attaching an annotation needs the object readable, and the right to create it
+        // derived texts and annotations need the object readable as well
         if !self.readable_on(c, ctx, id).await? {
             return Ok(false);
+        }
+        for t in &tables {
+            // `derive` writes derived texts (also on a frozen object): it may lock for that
+            if !ctx.inactive.contains(i3cm_core::Model::module_of(t)) && self.may_obj(c, ctx, Art::Derive, t, &path, id).await? {
+                return Ok(true);
+            }
         }
         for t in types.keys() {
             for a in self.model.attachable_types(t) {
@@ -161,7 +177,8 @@ impl Store {
     /// Whether one of `ids` is locked by a lock that conflicts with `mode`; returns the first.
     async fn held_by_other<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, ids: &[Uuid], mode: &str) -> Result<Option<tokio_postgres::Row>> {
         let sql = format!(
-            "SELECT id, object_id, holder, {UTC}, mode FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND ($3 = 'write' OR mode = 'write') LIMIT 1"
+            "SELECT id, object_id, holder, {UTC}, mode FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() \
+             AND $3 <> 'delete' AND mode <> 'delete' AND ($3 = 'write' OR mode = 'write') LIMIT 1"
         );
         c.query_opt(&sql, &[&ctx.tenant, &ids, &mode]).await.map_err(db)
     }
@@ -183,8 +200,8 @@ impl Store {
 
     async fn lock_in(&self, tx: &tokio_postgres::Client, ctx: &Ctx, req: &LockRequest) -> Result<LockGrant> {
         let mode = req.mode.clone().unwrap_or_else(|| "write".into());
-        if mode != "write" && mode != "read" {
-            return Err(BaseError::invalid("lock.bad_mode", "a lock is `write` or `read`"));
+        if mode != "write" && mode != "read" && mode != "delete" {
+            return Err(BaseError::invalid("lock.bad_mode", "a lock is `write`, `read` or `delete`"));
         }
         let ttl = ttl_of(req.ttl)?;
         // one lock decision per tenant at a time (short)
@@ -208,7 +225,7 @@ impl Store {
                     let (page, next) = self.query_origin(tx, ctx, &def.type_name, &format!("@{}", def.name), i3cm_core::paths::Origin::Catalog, after, 100, "en").await?;
                     for v in page {
                         let parts = self.lock_closure(tx, ctx.tenant, v.id).await?;
-                        if self.held_by_other(tx, ctx, &parts, &mode).await?.is_some() || !self.may_lock(tx, ctx, v.id).await? {
+                        if self.held_by_other(tx, ctx, &parts, &mode).await?.is_some() || !self.may_lock_as(tx, ctx, v.id, &mode).await? {
                             continue;
                         }
                         out.push(v.id);
@@ -228,7 +245,7 @@ impl Store {
                     return Err(BaseError::invalid("lock.objects", "lock 1 to 100 objects").with("max", MAX_LOCK_OBJECTS.to_string()));
                 }
                 for id in &req.objects {
-                    if !self.may_lock(tx, ctx, *id).await? {
+                    if !self.may_lock_as(tx, ctx, *id, &mode).await? {
                         return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("id", id.to_string()));
                     }
                 }
@@ -253,7 +270,7 @@ impl Store {
         let mut chosen = chosen;
         let mut kept = vec![];
         for id in &chosen {
-            let still = self.may_lock(tx, ctx, *id).await?
+            let still = self.may_lock_as(tx, ctx, *id, &mode).await?
                 && match &req.filter {
                     Some(f) => self.matches_named(tx, ctx, f, *id).await?,
                     None => true,
@@ -420,20 +437,40 @@ impl Store {
             return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)"));
         };
         let holder: Uuid = first.get(1);
+        let mut broke: Option<i64> = None;
         if holder != ctx.me() {
             if !force {
                 return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)").hint("only its holder releases a lock; others may break it with `?break=true`"));
             }
             for r in &rows {
                 let oid: Uuid = r.get(0);
-                let room = state_of(tx, ctx.tenant, oid, None).await?.map(|s| s.0).unwrap_or(ctx.rooms.root);
-                let path = ctx.rooms.path(room).unwrap_or_else(|_| vec![ctx.rooms.root]);
+                let path = state_of(tx, ctx.tenant, oid, None).await?.map(|s| s.places).filter(|p| !p.is_empty()).unwrap_or_else(|| vec![vec![ctx.root]]);
                 if !ctx.subject.may(Art::Grant, ANY, &path) {
                     return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
                 }
             }
-            tx.execute("INSERT INTO lease_break (tenant_id, lease, broken_by, holder) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &lock, &ctx.me(), &holder]).await.map_err(db)?;
+            // the break is a transaction of its own with a line in the audit trail (so it is in
+            // the history like every change)
+            let txn: i64 = tx.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+            tx.execute("INSERT INTO txn (tenant_id, id, account, function) VALUES ($1, $2, $3, 'break')", &[&ctx.tenant, &txn, &ctx.me()]).await.map_err(db)?;
+            let target = format!("{lock} {holder}");
+            tx.execute(
+                "INSERT INTO txn_audit (tenant_id, txn, seq, depth, identity, action, target) VALUES ($1,$2,1,0,$3,'break',$4)",
+                &[&ctx.tenant, &txn, &ctx.me(), &target],
+            )
+            .await
+            .map_err(db)?;
+            broke = Some(txn);
         }
+        let left = self.release_rows(tx, ctx, lock, &rows, ids).await?;
+        // numbered last, right before the commit (as every writing transaction)
+        if let Some(txn) = broke {
+            crate::session::commit_seq(tx, ctx.tenant, txn).await?;
+        }
+        Ok(left)
+    }
+
+    async fn release_rows(&self, tx: &tokio_postgres::Client, ctx: &Ctx, lock: &str, rows: &[tokio_postgres::Row], ids: Option<&[Uuid]>) -> Result<i64> {
         match ids {
             None => {
                 tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lock]).await.map_err(db)?;

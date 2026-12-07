@@ -6,7 +6,7 @@ type compiler `typecat` reads it next to the kernel's own types and produces one
 ## Limits
 
 For module code: an order of module code (operation, hook, schedule) has 10 s (`ORDER_TIMEOUT`,
-`module.timeout`), chains of hooks and calls end at depth 16 (`module.depth`), rights paths have at
+`module.timeout`), chains of hooks and calls end at depth 16 (`module.depth`), paths in filters have at
 most 3 steps (`MAX_RIGHTS_STEPS`). Content module code reads or hands over (`content`, `text`,
 `upload`, `put-upload`) is at most 16 MiB (`MAX_MODULE_CONTENT`, `module.content_too_large`), at
 most 200 new uploads per order (`MAX_ORDER_PUT_UPLOADS`). Contents written as base64 are not
@@ -151,18 +151,19 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen) |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
 | `call-data(op, params)` | a data source (0.7.0): an operation marked `dataSource: true`, same order, same identity, read only; any other operation is refused with `module.not_data_source` before it runs. Use it to read `ns:…Data` operations of other modules: a wrong name can never reach a writing operation |
-| `run-worker(name, task, inputs)` | an installed worker without tools (0.7.0), inside the order. `inputs`: records `{name, object?, upload?, media-type?}`, objects the identity may read (the role `content` reads the content, another declared name a text) or its completed uploads. Answers JSON with `verdict`, `texts`, `files` (`name`, `mediaType`, `size`, `sha256`, `upload`: a completed upload of the identity, assigned in the same order like one from `put-upload`), `metrics`, `note`, `toolVersion`, `log`, `durationMs`. Limits: the rest of the order's deadline, 256 MiB memory, 16 MiB of outputs, one worker at a time per order, at most `I3CM_WORKER_SLOTS` (4) in a process (`worker.timeout`, `worker.out_of_memory`, `worker.too_large`, `worker.busy`); `worker.needs_tools` for a worker with tools; not on a read-only handle |
+| `run-worker(name, task, inputs)` | an installed worker without tools (0.7.0), inside the order. `inputs`: records `{name, object?, ticket?, media-type?}` (0.7.0: `upload?`), objects the identity may read (the role `content` reads the content, another declared name a text) or pickup tickets (read, not used up). Answers JSON with `verdict`, `texts`, `files` (`name`, `mediaType`, `size`, `sha256`, `ticket`: attached in the same order like one from `put-upload`; also as `upload` for 0.7.0 code), `metrics`, `note`, `toolVersion`, `log`, `durationMs`. Limits: the rest of the order's deadline, 256 MiB memory, 16 MiB of outputs, one worker at a time per order, at most `I3CM_WORKER_SLOTS` (4) in a process (`worker.timeout`, `worker.out_of_memory`, `worker.too_large`, `worker.busy`); `worker.needs_tools` for a worker with tools; not on a read-only handle |
 | `aspect-data(aspect, node)` | the data of an aspect's object node as raw values with the rights of the view (0.7.0), as `GET /v1/aspects/{a}/data`; reads on the order's connection, so it sees what the open order wrote so far |
-| `impersonate(carrier)` | a handle acting as a carrier of this module (`system` or `<ns>:system`), for operations marked for it; a hook's handler is such an operation: a hook may impersonate when the operation its `op` names lists the carrier, also when the hook runs inside another operation. In the operation a request started (not in a hook, not in an operation called from module code) the carrier's `order` may assign an upload of the caller (`"upload": "upl_…"` in a `content` operation) whose handle stands anywhere in the request's parameters; any other upload of another account is `upload.not_found` |
+| `impersonate(carrier)` | a handle acting as a carrier of this module (`system` or `<ns>:system`), for operations marked for it; a hook's handler is such an operation: a hook may impersonate when the operation its `op` names lists the carrier, also when the hook runs inside another operation. Its `order` attaches a ticket the caller passed in like any order (`"ticket": "tk_…"` in a `content` operation) |
 | `rooms()` | the rooms of this module in the tenant as `{name: id}` |
 | `content(id)` | the bytes of an object's content (read right needed) |
 | `text(id, text-type)` | a text of an object |
-| `upload(handle)` | the bytes of a completed upload of the caller (`upl_…`), e.g. one a client handed to an operation |
+| `upload(ticket)` | the bytes of a pickup ticket (`tk_…`) without using it up, e.g. one a client handed to an operation |
+| `content-ticket(id)` | a fresh pickup ticket for the content of an object the identity may read (0.8.0) |
 | `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore", "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor` (a page can be shorter and still carry `next`); child rooms only under `rooms`, with the first page, at most 500 (`roomsMore` when there are more) (0.6.6) |
-| `put-upload(data)` | stores bytes as a completed upload of the handle's identity and returns its handle; an `order` assigns it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "upload": "<handle>"}`; not on a read-only handle |
+| `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
 
-In `order`, the `room` of `create` and `move` may also be the name of one of the module's own
-rooms (`"room": "example"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
+In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`) may
+also be the name of one of the module's own rooms (`"room": "example"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
 (0.6.5): if one of the objects changed since it was read (`_version` from `get`), the whole order is
 aborted with `version.changed`, as in `POST /v1/orders`. Without `expectVersions` the last writer
 wins; to protect work across several orders, lock the objects first (`POST /v1/locks`) and call the
@@ -178,10 +179,12 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.7.0` (kernel 0.11.1): it adds `call-data`, `run-worker` and
-`aspect-data`. Components built against `i3cm:module@0.6.x` keep running unchanged (the kernel
-offers `wit/compat/module-0.6.6.wit` beside 0.7.0); move a module to 0.7.0 when it uses one of the
-new functions. Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
+The WIT package is `i3cm:module@0.8.0` (kernel 0.12): files travel as pickup tickets, `content-ticket`
+is new, and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.7.0`
+(`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged (the kernel offers
+`wit/compat/module-0.7.0.wit` and `wit/compat/module-0.6.6.wit` beside 0.8.0); for them the strings
+`put-upload` answers and `upload` takes are tickets too, and a 0.7.0 worker input `upload` is a ticket.
+Move a module to 0.8.0 when it uses `content-ticket`. Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
 for `expectVersions` in `order` and `status` in errors, `0.6.6` for `room-children` (a module
@@ -200,13 +203,14 @@ object whether it may be created in that object's room (e.g. the next task besid
 one). Both need create on the type and on each further type whose rows get a required attribute
 (a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
-an object it cannot read at all gives `false`. A create right under a condition that starts with
-`_room` counts: it is followed from the room the object would lie in (asked on a room: that room). A
-create right under any other condition answers `false`, because it depends on the object the order
-would write; so does a block with a condition there. With `+`, a type needing a host also finds it
+an object it cannot read at all gives `false`. With `+`, a type needing a host also finds it
 among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
-document); `remove@` and `delete@` hold only for a type of the object itself.
+document); `remove@` and `delete@` hold only for a type of the object itself. `may` also knows
+`freeze` (as the operation `freeze` needs it; `false` when the object or a part cannot be frozen),
+`derive` (write derived texts, also on a frozen object) and `history` (the right to read earlier
+versions; reads of versions do not check it yet). `derive` and `history` give `false` for an
+object the identity cannot read.
 
 `module.ts` declares the code:
 
@@ -223,6 +227,7 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "text", textType: "example:summary", op: "onSummary" },
   { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
   { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
+  { type: "example:Doc", on: "freeze", phase: "before", op: "render" },                // may still write
   { on: "activate", op: "setup" },                               // once per tenant, as the carrier
   { on: "upgrade", op: "setup" },                                // a new module version in the tenant
 ];
@@ -233,22 +238,23 @@ export const filters: Record<string, FilterDef> = {
 };
 ```
 
-* A named filter is a condition in the filter language ([api](api.md#filters-and-rights-conditions))
-  on a type and its subtypes; profiles (`when: "@open and owner = %me"`) and aspects
-  (`where: "@open"`) refer to it, so a view and a right use the same rule. Named filters are part of
-  the catalog, not objects of a tenant.
+* A named filter is a condition in the filter language ([api](api.md#filters))
+  on a type and its subtypes; aspects (`where: "@open"`), queries and hooks refer to it, so they
+  use the same rule. Named filters are part of the catalog, not objects of a tenant.
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
   `impersonate` is allowed only for operations listing the carrier. What the carrier writes inside
   the order of someone else (module code after `impersonate`, a hook acting as the carrier) needs
-  the carrier's rights only: a conditional right (`create` or `place` with a condition) is checked
-  for the carrier on the order's end state, not for the identity of the whole order. So a
-  carrier's profiles may carry conditions.
-* Moving rooms (relinking `base:Room.parent`) and linking rooms over references that rights paths
-  run over need `remove` and `place` on rooms (see [api.md](api.md#references-rights-and-deletion)).
+  the carrier's rights only, not those of the identity of the whole order.
+* Profiles carry no conditions and no minus rights: a right with `when` (also a path that starts
+  with `_room`) or with the sign `-` refuses the module at load (`module.conditions_unsupported`).
+  Rights act at rooms. To give people access to a set of objects, put the objects into a room
+  (`place`, `move`) and let the tenant administrator assign the profile there.
+* Moving a room (`move` on the room, or linking `base:Room.parent`) needs `remove` on rooms in the
+  old parent and `place` on rooms in the new one (see [api.md](api.md#rooms-and-placements)).
   Give these rights to the carrier and let users move rooms through operations that check who asks;
-  user profiles keep `create`, `read` and `write`. Until a module names them, its carrier holds
-  `place` and `remove` on rooms wherever one of its profiles gives it unconditional write on rooms.
+  user profiles keep `create`, `read` and `write`. The carrier's profile must name `place` and
+  `remove` on `base:Room` itself: write on rooms does not bring them.
 * An operation marked `dataSource: true` only reads, whoever calls it (REST, `call` from other
   code, a schedule): every write it tries, and every write of an operation it calls, is refused with
   `module.read_only` (`params.reason`: `"data source"`; a `before` hook gets `"hook"`).
@@ -279,8 +285,8 @@ export const filters: Record<string, FilterDef> = {
   them apart looks at `op.op` (`"create"` or `"attach"`; with `attach`, `id` is set already in
   `before`). Detaching a type (`detach`) runs the `delete` hooks of that type only (`op` is
   `{"op": "detach", "id", "type"}`); the object stays, so hooks of its other types do not run.
-  Moving an object (`move`) runs no hook: it sets no values, and the rights `remove` and `place`
-  decide it. Limit: the hooks run for the type named in the operation only. Types attached or
+  Placing, removing and moving an object (`place`, `remove`, `move`) run no hook: they set no
+  values, and the rights `place` and `remove` decide them. Limit: the hooks run for the type named in the operation only. Types attached or
   detached along with it (imprinted or implied by rules) and the parts deleted with a whole run no
   hooks of their own; a check that must hold for them belongs on the named type or on the whole. Links have their own events (below). Content and text hooks run on every way of writing: orders,
   `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
@@ -319,8 +325,7 @@ export const filters: Record<string, FilterDef> = {
   installed version, the module's operations and schedules in that tenant answer
   `module.upgrade_pending` (409), and so do orders of others that would run its hooks and calls
   of other modules to it; the tenant itself stays open. A module with lifecycle hooks needs
-  `module.version` as `MAJOR.MINOR.PATCH` (typecat: `typecat.lifecycle_version`). The hooks write with the carrier's rights: conditional rights
-  are checked on the end state against the carrier, and each run is in the audit trail (action
+  `module.version` as `MAJOR.MINOR.PATCH` (typecat: `typecat.lifecycle_version`). The hooks write with the carrier's rights, and each run is in the audit trail (action
   `lifecycle`, the carrier as identity). `upgrade` runs only for a higher version (semantic
   versioning; a version that is not one counts as higher when it differs): a recorded version
   above the installed one, as from an older container during a rolling deploy, runs nothing and
@@ -372,7 +377,7 @@ Both write `dist/i3cm-wit-<version>.tar.gz` and `dist/i3cm-wit-<version>.tar.gz.
 | `wit/module.wit` | the current world `i3cm:module` |
 | `wit/worker/worker.wit` | the world `i3cm:worker` (see [workers.md](workers.md)) |
 | `wit/compat/` | older versions of `i3cm:module` the kernel still offers |
-| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.7.0  wit/module.wit` |
+| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.8.0  wit/module.wit` |
 | `SHA256SUMS` | the checksum of every file above |
 
 The `wit/` tree is the one of the kernel repo, unchanged. The archive is reproducible (files
@@ -481,7 +486,7 @@ references are created, nothing is dropped. What a new version no longer declare
 database but is gone for the API: values of a dropped attribute are not read, listed or written
 (`attribute.unknown`), and the next version of an object no longer carries them (they stay in
 the closed versions only); links of a dropped reference are not shown, not followed by
-conditions and not ended when one of their objects is deleted. An attribute declared again under
+filters and not ended when one of their objects is deleted. An attribute declared again under
 the same name keeps its old column: with another value type the install is refused
 (`attribute.type_changed`), give it a new name. Moving values from a dropped attribute or
 reference to a new one is the module's work, in an operation run after the update.

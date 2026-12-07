@@ -24,10 +24,12 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/objects/{id}/types/{t}", "Attach a type"),
     ("delete", "/v1/objects/{id}/types/{t}", "Detach a type"),
     ("post", "/v1/objects/{id}/move", "Move to another room"),
+    ("post", "/v1/objects/{id}/freeze", "Freeze with its parts: the data stay as they are"),
     ("get", "/v1/objects/{id}/versions", "History"),
     ("get", "/v1/objects/{id}/ends/{end}", "Objects at a reference end"),
     ("get", "/v1/objects/{id}/content", "Binary content, streamed, with Range"),
     ("put", "/v1/objects/{id}/content", "Store binary content directly (deprecated; use uploads)"),
+    ("post", "/v1/objects/{id}/content/ticket", "A new pickup ticket for the content of a readable object"),
     ("post", "/v1/objects/{id}/wopi-session", "Session pass for an online office (WOPI): {mode: view|edit} -> access_token, access_token_ttl, wopiSrc, actionUrl"),
     ("get", "/v1/office", "Whether an online office is set up, its origin and the extensions it opens per action"),
     ("get", "/v1/objects/{id}/locks", "How an object is locked (mode, scope, holder, expiry; no lock ids)"),
@@ -38,15 +40,16 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/wopi/files/{id}", "WOPI Lock, Unlock, RefreshLock, UnlockAndRelock, GetLock (X-WOPI-Override)"),
     ("get", "/wopi/files/{id}/contents", "WOPI GetFile"),
     ("post", "/wopi/files/{id}/contents", "WOPI PutFile (save: one version; autosave: buffer)"),
-    ("post", "/v1/uploads", "Open an upload (JSON {sha256?}); with ?single=1 the body is a whole small file; returns a handle"),
-    ("get", "/v1/uploads/{id}", "State and parts of an upload"),
-    ("delete", "/v1/uploads/{id}", "Delete an own completed upload that was never assigned; frees its place among the open uploads"),
-    ("put", "/v1/uploads/{id}/parts/{n}", "Send part n (from 1) of an upload as the body"),
-    ("post", "/v1/uploads/{id}/complete", "Complete an upload (JSON {sha256?, parts?})"),
+    ("post", "/v1/upload-tokens", "An upload token for the caller's tenant: {url, token, expires}"),
+    ("post", "/upload/{tenant}", "With ?single=1&mediaType= and Authorization: Upload <token>: a whole file as the body (name in X-Filename); returns {sha256, size, ticket}"),
+    ("post", "/upload/{tenant}/sessions", "Open an upload session for a file in parts (Authorization: Upload <token>)"),
+    ("get", "/upload/{tenant}/sessions/{s}", "Parts received by an upload session"),
+    ("put", "/upload/{tenant}/sessions/{s}/parts/{n}", "Send part n (from 1) of a session as the body"),
+    ("post", "/upload/{tenant}/sessions/{s}/complete", "Complete a session (JSON {sha256?, parts?, mediaType?}); returns {sha256, size, ticket}"),
     ("get", "/v1/objects/{id}/texts/{tt}", "A text"),
     ("put", "/v1/objects/{id}/texts/{tt}", "Store a text"),
     ("delete", "/v1/objects/{id}/texts/{tt}", "End a text (history kept)"),
-    ("post", "/v1/locks", "Lock objects for a while (write or read), or objects a named filter finds"),
+    ("post", "/v1/locks", "Lock objects for a while (write, read or delete), or objects a named filter finds"),
     ("delete", "/v1/locks/{id}", "Release a lock (or break someone else's with `?break=true`)"),
     ("get", "/v1/locks", "The caller's locks with their objects and expiry"),
     ("post", "/v1/locks/{id}/refresh", "Set a lock to expire ttl seconds from now"),
@@ -210,9 +213,11 @@ Every write is one order: rights, required attributes and checks apply, all or n
   link, unlink, content and text; objects created in the same order are referenced by their
   `ref`. Send a header `Idempotency-Key` (e.g. a UUID) and reuse it when you retry after a
   network error: the order is then written once.
-* Files: upload first, assign afterwards. `POST /v1/uploads?single=1` with the file as body
-  returns a handle `upl_…` (large files: open, `PUT …/parts/{n}`, `…/complete`); the order's
-  `content` operation takes it as `upload`. Base64 content is deprecated and limited.
+* Files: upload first, attach afterwards. `POST /v1/upload-tokens` gives `url` and `token`;
+  `POST <url>?single=1&mediaType=…` with `Authorization: Upload <token>` and the file as body
+  returns a ticket `tk_…` (large files: `POST <url>/sessions`, `PUT …/parts/{n}`, `…/complete`);
+  the order's `content` operation takes it as `ticket`, once. Base64 content is deprecated and
+  limited.
 * Through views and files (also in a mount):
   - a file of a node (`PUT /v1/aspects/{a}/file?node=&name=`) writes the content or text
     behind it;
@@ -317,7 +322,7 @@ mod tests {
     fn every_route_is_described() {
         let src = include_str!("lib.rs");
         let mut missing = vec![];
-        assert!(src.contains("files::open_upload"), "upload routes are listed in lib.rs");
+        assert!(src.contains("files::upload_single"), "upload routes are listed in lib.rs");
         for line in src.lines().map(str::trim).filter(|l| l.starts_with(".route(\"")) {
             let path = line.trim_start_matches(".route(\"").split('"').next().unwrap();
             let methods: Vec<&str> = ["get", "post", "put", "patch", "delete"].into_iter().filter(|m| line.contains(&format!("{m}("))).collect();

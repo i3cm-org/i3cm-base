@@ -1,4 +1,4 @@
-# 0014 — Pages per module by level, hooked into Administration by rights
+# 0022 — Pages per module by level, hooked into Administration by rights
 
 - Status: proposed
 - Date: 2026-12-06

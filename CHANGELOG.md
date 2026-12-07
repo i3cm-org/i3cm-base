@@ -4,6 +4,22 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12 (unreleased, in progress)
+
+Breaking. Details in the documentation and in decisions 0014 to 0021.
+
+- **Rooms and placements:** rights act at rooms; an object lies in one or more equal rooms
+  (`place`, `remove`, `move`). Rights with conditions or minus signs are refused when a catalog is
+  loaded; rights paths are gone.
+- **Directed references:** each end is data or a lookup; linking needs `write` at data ends and
+  `read` at lookup ends.
+- **Contents:** stored per tenant by hash and size; uploads with tokens and single-use pickup
+  tickets replace upload ids. Writing content directly is deprecated.
+- **Object protection:** delete locks, freezing (`freeze`, `@autoFreeze`), derived texts (`derive`);
+  parts take the rights of their whole.
+- **Security:** stored contents, texts, view files and view indexes are served with `nosniff` and a
+  `sandbox` content security policy.
+
 ## 0.11.3 (2026-12-03)
 
 ### Online office (operators)

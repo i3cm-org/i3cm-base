@@ -7,7 +7,7 @@ agents get. All of it goes through the same API as everything else; `init-tenant
 | Page | Content |
 |---|---|
 | this page | modules, groups, tokens for agents |
-| [profiles-and-rights.md](profiles-and-rights.md) | profiles, rooms, rights paths |
+| [profiles-and-rights.md](profiles-and-rights.md) | profiles, rooms, placements, rights |
 
 ## Modules
 
@@ -21,7 +21,8 @@ they are active in the tenant, and their operations. Activating needs the right 
 root room. It checks that the required modules are active, creates the module's rooms, profiles and
 carriers (agent accounts of the module), applies the module's imprinting rules to existing objects, all
 or nothing, and reports the rights it brings: `red` where they reach the root room or types of other
-modules, `green` otherwise. Activated modules stay active; there is no deactivation. Types and views of
+modules, `green` otherwise. Activated modules stay active; there is no deactivation (**open question:**
+whether there ever will be one is not settled yet). Types and views of
 modules that are not active do not exist for the tenant.
 
 The mandatory modules `tasks` (tasks and deadlines) and `dms` (documents) are active from the start.
@@ -63,7 +64,7 @@ A tenant always keeps an administrator who can get in: an active person account 
 on all types at the root room and holds a valid token or device (not revoked, not expired, used within
 90 days). An order that would remove the last one (deleting or deactivating the account, detaching its
 account type, deleting its group or membership, unlinking the membership, ending or overriding its
-profile assignment with `-` or `block` rights) is refused with `tenant.last_admin`, and so is revoking
+profile assignment with `block` rights) is refused with `tenant.last_admin`, and so is revoking
 that administrator's last token or device. The same measure applies everywhere: deactivating the start
 administrator while the second one has not yet redeemed an invitation is refused. Make another person an
 administrator and let them sign in first. If all administrators lost their way in anyway, the operator
@@ -71,7 +72,7 @@ issues a new start token (`i3cm-server create-token`).
 
 ## Time zone
 
-`today()` in views, filters and rights conditions is the calendar day in the tenant's time zone. Set
+`today()` in views and filters is the calendar day in the tenant's time zone. Set
 it as a tenant administrator with `PUT /v1/tenant/time-zone {"timeZone": "Europe/Berlin"}` (an IANA
 name, with summer time); `{"timeZone": null}` falls back to the server's `I3CM_TIMEZONE`, else UTC.
 `GET /v1/me` shows it under `_tenant.timeZone`. The change is in force from the next query and is

@@ -33,6 +33,9 @@ yourself, mount volumes there that uid 10001 can write; the server refuses to st
 right owner with `docker run --rm -v <volume>:/d debian chown -R 10001:10001 /d`. The image has a health check (`i3cm-server health`, which asks the
 local `GET /health`); compose restarts the server unless it was stopped.
 
+The database is PostgreSQL 14 or later (the compose file ships 17). On an older server the start
+fails while the schema is set up: its triggers are written with `CREATE OR REPLACE TRIGGER`.
+
 `init-tenant` prints a start token for the login `admin` that is valid for one day. A token issued
 with it over the API (`POST /v1/tokens`) never outlives it; a lasting token comes from the command
 line: `i3cm-server create-token <tenant> <login>` (see [tokens-backup-fuse.md](tokens-backup-fuse.md)). The server listens on port 8480.
@@ -212,6 +215,20 @@ Checks that became stricter (a module that passed before may be refused on insta
   `place` and `remove` on rooms in the same room (not stored, not shown in the profiles), and
   `base:admin` has them everywhere. People whose profiles only wrote rooms lose these moves
   ([CHANGELOG.md](../../CHANGELOG.md)).
+- **0.12:** an object lies in one or more rooms (placements). Existing data is migrated once, at
+  the first start: each room lies under its old parent, a room whose parents do not reach the root
+  (no parent, or a cycle) is hung under the root, objects lie in their old room, and parts follow
+  their whole. Take a backup first.
+- **0.12:** rights carry no conditions and no minus rights. A module whose profiles have a `when`
+  condition (also a `_room` path) or a right with the sign `-` no longer loads
+  (`module.conditions_unsupported`, listed in `GET /v1/modules` with `loadError`); such rights
+  give nothing after the upgrade. Install a version of the module without them. The bundled
+  profiles `tasks:assignee` and `dms:sourceReader` are gone; assign a profile at a room instead.
+- **0.12:** a module's carrier no longer gets `place` and `remove` on rooms from write on rooms.
+  Its profile names them. A module that moves rooms as its
+  carrier and does not name them answers `rights.denied` until it is updated.
+- **0.12:** ending the parent link of a room no longer takes it out of the tree: the room stays
+  where it is. `room.has_parent` is gone: linking a new parent, or `move` on the room, moves it.
 - **0.11.3:** with an office offer, run `offers enable <offer>` again after the upgrade (an office
   run elsewhere: `offers external`): the overlays are new and `offers/office.env` gains
   `I3CM_OFFICE_OFFER`; `i3cm-server offers check` reports `FAIL` until then. An `image:` line in
@@ -334,6 +351,12 @@ safe to repeat and to run while the server serves). Run it only when every conta
 database runs this version or later: an older container reads contents only from the database. Several
 containers of one instance share one data volume.
 
+Upgrading to 0.12: the first start counts once, per tenant, the contents, office buffers, templates
+and tickets that exist already, so the collector knows what each tenant still uses. Writes to these
+tables wait meanwhile; nothing is to be run by hand. The database must be PostgreSQL 14 or later.
+Content files written before 0.12 stay where they were (the shared `blobs/` of the data directory)
+and are still read from there; the collector and `purge-object` do not remove them yet.
+
 ## Removing data for good
 
 These commands bypass versioning; they record who removed what and when in `purge_log`, never content.
@@ -349,10 +372,27 @@ These commands bypass versioning; they record who removed what and when in `purg
   idempotent answers with it. Refused: the root room and module rooms, a room that still holds
   objects (`purge.room_in_use`), and the carrier accounts of modules (`purge.carrier_in_use`). With the operator surface:
   `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`.
-* `i3cm-server gc-blobs` (or `POST /v1/operator/gc-blobs`) removes blobs no content version and no
-  upload refers to; blobs younger than one hour stay (storing bytes that exist refreshes the
-  age). It walks the file store first without holding anything, then removes, under a short
-  exclusive lock against content writes, only what is still old and unreferenced.
+* `i3cm-server gc-blobs [--tenant <name>] [--files]` (or `POST /v1/operator/gc-blobs`) first
+  removes expired pickup tickets, upload sessions and autosave buffers past their time (the
+  server does the same every minute), then per tenant the blobs no row names any more (no content
+  version, office buffer, template or valid ticket) for longer than `I3CM_BLOB_GC_GRACE`. Every
+  blob carries a counter the database keeps; before removing one the collector counts the rows
+  again, and when they disagree it corrects the counter, removes nothing and logs
+  `blob.refs_mismatch`. It leaves a tenant after `I3CM_BLOB_GC_BUDGET` and goes on with the next
+  (`unfinishedTenants` in the answer counts the tenants cut off; a run over many tenants can take
+  that many times the budget)
+  and runs once per instance at a time (a second run answers `{"skipped": true}`; a run that is
+  cut off, by a shutdown or a dropped request, frees the instance at once). Stray files are files
+  in a tenant's blob directory that have no row and are older than the grace period, left for
+  example by an order that was rolled back (`strayFiles` in the answer). The operator endpoint and
+  the daily run remove them, always for all tenants; the command line does so with `--files` and
+  can be limited to one tenant with `--tenant`. A serving instance runs the
+  collector daily at `I3CM_BLOB_GC_AT`; a run that failed is tried again a minute later.
+  Without a file store (contents still in the database table `blob`), bytes are removed only when
+  no tenant names them any more.
+* `i3cm-server upload-key` prints the public key upload tokens are checked with (hex, Ed25519).
+  Its private part lives in the database (as the other secrets of the instance); every container
+  of the instance signs and checks with the same key.
 
 After an upgrade, compare `GET /v1/version` with the version and revision you meant to deploy; the start
 log ends with a line `ready` that names address, version and revision.

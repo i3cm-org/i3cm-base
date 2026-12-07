@@ -21,7 +21,7 @@ pub fn check(m: &Model) -> Result<()> {
             }
         }
         // rooms, groups, memberships and accounts shape rights: only the base defines their kinds,
-        // so the guard on conditional `*` rights (`rights::STRUCTURAL`) names them all
+        // so `rights::STRUCTURAL` names them all
         if Model::module_of(&t.name) != "base" {
             if let Some(p) = &t.extends {
                 if crate::rights::STRUCTURAL.contains(&p.as_str()) || m.ancestors(p).iter().any(|a| crate::rights::STRUCTURAL.contains(&a.name.as_str())) {
@@ -181,48 +181,11 @@ pub fn check(m: &Model) -> Result<()> {
                         .with("room", right.room.clone())
                         .with("module", o));
                 }
-                if let Some(w) = &right.when {
-                    if right.sign == crate::catalog::Sign::Minus {
-                        return Err(err("profile.conditional_sign", "only plus rights and blocks may carry a condition").with("profile", r.name.clone()));
-                    }
-                    // a block with a condition stops reading, changing, deleting or taking out the
-                    // objects it holds for, tested on the object as the order finds it; creating
-                    // and placing have no such state
-                    if right.sign == crate::catalog::Sign::Block
-                        && let Some(a) = right.art.iter().find(|a| !matches!(a, crate::catalog::Art::Read | crate::catalog::Art::Write | crate::catalog::Art::Delete | crate::catalog::Art::Remove))
-                    {
-                        return Err(err("profile.conditional_sign", "a block with a condition applies to read, write, delete and remove only")
-                            .hint("block create and place without a condition, or put the condition on a plus right")
-                            .with("profile", r.name.clone())
-                            .with("art", a.as_str()));
-                    }
-                    // conditions limit reading and changing an object; creating and placing test
-                    // the object on the end state of the order; removing and granting have no
-                    // state to test them on
-                    if right.sign == crate::catalog::Sign::Plus
-                        && let Some(a) = right.art.iter().find(|a| !matches!(a, crate::catalog::Art::Read | crate::catalog::Art::Write | crate::catalog::Art::Delete | crate::catalog::Art::Create | crate::catalog::Art::Place))
-                    {
-                        return Err(err("profile.conditional_art", "a condition applies to read, write, delete, create and place only")
-                            .with("profile", r.name.clone())
-                            .with("art", a.as_str()));
-                    }
-                    for t in &right.types {
-                        if t == crate::catalog::ANY {
-                            // `*` only with a path that starts at the object's room: it does not
-                            // depend on the object's type (whatever lies in the room)
-                            let room_path = crate::paths::rights_path(m, crate::catalog::ANY, w)
-                                .ok()
-                                .is_some_and(|p| p.steps.len() > 1 && p.steps[0].is_room());
-                            if !room_path {
-                                return Err(err("profile.conditional_any", "a condition on * must be a rights path that starts with _room; other conditions need named types")
-                                    .hint("write the condition as `_room.<reference>… = %me`, or name the types")
-                                    .with("profile", r.name.clone()));
-                            }
-                            continue;
-                        }
-                        // named filters without namespace are those of the profile's module
-                        crate::paths::rights_cond_in(m, t, w, &module.name, &BTreeSet::new()).map_err(|e| e.with("profile", r.name.clone()))?;
-                    }
+                // rights come only from assignments at rooms: no conditions, no minus rights
+                if right.when.is_some() || right.sign == crate::catalog::Sign::Minus {
+                    return Err(BaseError::conflict("module.conditions_unsupported", "rights with a condition (`when`, `_room`) or a minus sign are not supported")
+                        .hint("place the objects in rooms and assign the profile at the room; a placement rule or a hook moves objects between rooms")
+                        .with("profile", r.name.clone()));
                 }
             }
         }
@@ -347,6 +310,18 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                     .with("uses", why));
             }
         }
+        // freezing: `before` at the operation (may still write), `commit` on the end state
+        ("freeze", None) => {
+            if m.type_def(&h.type_name).is_none() {
+                return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
+            }
+            if h.text_type.is_some() || h.end.is_some() {
+                return Err(bad("a hook on freeze names a type only"));
+            }
+            if h.phase != "before" && h.phase != "commit" {
+                return Err(bad("hooks on freeze run in phase before or commit"));
+            }
+        }
         ("create" | "update" | "delete" | "content" | "text", None) => {
             if m.type_def(&h.type_name).is_none() {
                 return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
@@ -368,13 +343,13 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 _ => {}
             }
         }
-        _ => return Err(bad("a hook has on: create, update, delete, content, text or link/unlink (with `end`) with a type, or on: enter or leave with a filter")),
+        _ => return Err(bad("a hook has on: create, update, delete, content, text, freeze or link/unlink (with `end`) with a type, or on: enter or leave with a filter")),
     }
     Ok(())
 }
 
 /// Names that every object has in paths; names with a leading underscore are reserved.
-pub const PATH_RESERVED: &[&str] = &["_content", "_texts", "_id", "_room", "_createdBy", "_createdAt", "_changedBy", "_changedAt", "_version"];
+pub const PATH_RESERVED: &[&str] = &["_frozen", "_content", "_texts", "_id", "_room", "_createdBy", "_createdAt", "_changedBy", "_changedAt", "_version"];
 
 /// The column labels of a tab are distinct and not empty (they are the keys of the cells).
 fn tab_columns_distinct(aspect: &str, tab: &str, columns: &[crate::catalog::Labeled]) -> Result<()> {

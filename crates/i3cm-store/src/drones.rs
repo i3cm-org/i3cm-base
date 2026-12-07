@@ -2,7 +2,8 @@
 //! orders (content, texts and uploads by handle, the rooms of its module).
 
 use crate::context::{db, Ctx};
-use crate::read::{state_of, types_of};
+use crate::read::{anc_path, state_of, types_of};
+use i3cm_core::rights::{one, Places};
 use crate::schema::type_table;
 use crate::{Auth, Store};
 use i3cm_core::catalog::{Art, RequireMode, ANY};
@@ -215,14 +216,21 @@ fn too_large(what: &str, size: usize) -> BaseError {
 
 impl Store {
     pub(crate) fn may_grant_root(ctx: &Ctx) -> bool {
-        ctx.subject.may(Art::Grant, ANY, &[ctx.rooms.root])
+        ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]])
+    }
+
+    /// Where a live object lies (per placement, the room and its ancestors); `None` for an
+    /// unknown or deleted object.
+    pub(crate) async fn live_places<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid) -> Result<Option<Vec<Vec<Uuid>>>> {
+        Ok(match state_of(c, tenant, id, None).await? {
+            Some(st) if st.deleted.is_none() => Some(st.places),
+            _ => None,
+        })
     }
 
     /// Whether the caller may read object `id` now (any of its active types).
     pub async fn readable_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
-        let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
-        // a room unknown to the caller's context (created or moved since): never read through it
-        let Ok(path) = ctx.rooms.path(room) else { return Ok(false) };
+        let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         for t in self.model.table_types(&types.keys().cloned().collect()) {
             if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
@@ -259,7 +267,7 @@ impl Store {
             return Err(unknown());
         }
         let limit = limit as i64;
-        let path = ctx.rooms.path(room).map_err(|_| unknown())?;
+        let path = one(&anc_path(c, ctx.tenant, room).await.map_err(|_| unknown())?);
         let mut objects = vec![];
         let mut next: Option<Uuid> = None;
         let mut cursor = after.unwrap_or(Uuid::nil());
@@ -271,7 +279,8 @@ impl Store {
         'scan: loop {
             let rows = c
                 .query(
-                    "SELECT object_id FROM object_state WHERE tenant_id=$1 AND room_id=$2 AND object_id<>$2 AND object_id>$3 AND valid_to IS NULL AND deleted_at IS NULL ORDER BY object_id LIMIT $4",
+                    "SELECT DISTINCT p.object_id FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.object_id>$3 AND p.valid_to IS NULL ORDER BY p.object_id LIMIT $4",
                     &[&ctx.tenant, &room, &cursor, &(limit + 1)],
                 )
                 .await
@@ -300,8 +309,13 @@ impl Store {
                 // only the types the caller may read are named (nothing about the others); a
                 // readable supertype part names that supertype
                 let mut ts: Vec<String> = vec![];
+                // an object lying in several rooms: every placement counts (a block elsewhere too)
+                let here = match Self::live_places(c, ctx.tenant, id).await? {
+                    Some(p) => p,
+                    None => path.clone(),
+                };
                 for t in self.model.table_types(&all.keys().cloned().collect()) {
-                    if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj(c, ctx, Art::Read, &t, &path, id).await? {
+                    if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj(c, ctx, Art::Read, &t, &here, id).await? {
                         ts.push(t);
                     }
                 }
@@ -315,15 +329,15 @@ impl Store {
         }
         let mut rooms = vec![];
         let mut rooms_more = false;
-        if after.is_none()
-            && let Some(def) = self.model.ref_def("base:Room.parent")
-        {
-            let sql = format!(
-                "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL ORDER BY x.a_id LIMIT 501",
-                crate::schema::ref_table(def)
-            );
-            let rows = c.query(&sql, &[&ctx.tenant, &room]).await.map_err(db)?;
+        if after.is_none() {
+            let rows = c
+                .query(
+                    "SELECT a.room_id FROM room_anc a JOIN object_state s ON s.tenant_id=a.tenant_id AND s.object_id=a.room_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE a.tenant_id=$1 AND a.anc_id=$2 AND a.depth=1 ORDER BY a.room_id LIMIT 501",
+                    &[&ctx.tenant, &room],
+                )
+                .await
+                .map_err(db)?;
             // more than 500 child rooms are not listed silently cut: `roomsMore` says so
             rooms_more = rows.len() > 500;
             for r in rows.iter().take(500) {
@@ -337,60 +351,9 @@ impl Store {
         Ok(serde_json::json!({"objects": objects, "rooms": rooms, "roomsMore": rooms_more, "next": next}))
     }
 
-    /// `art` on type `x` for an object that would be placed in the last room of `at`: allowed
-    /// without condition, or by a condition that starts with `_room` and holds for that room (the
-    /// rest of the path is followed from the room to `me`). Other conditions depend on the object
-    /// an order would write and are not counted; a block with a condition there gives false.
-    async fn may_place<C: GenericClient>(
-        &self,
-        c: &C,
-        ctx: &Ctx,
-        art: Art,
-        x: &str,
-        at: &[Uuid],
-    ) -> Result<bool> {
-        if ctx.subject.may(art, x, at) {
-            return Ok(true);
-        }
-        let Some(room) = at.last().copied() else {
-            return Ok(false);
-        };
-        if !ctx.subject.block_conds(art, x, at).is_empty() {
-            return Ok(false);
-        }
-        for cond in ctx.subject.conds(art, x, at) {
-            let steps = match i3cm_core::paths::rights_cond_in(
-                &self.model,
-                x,
-                &cond,
-                i3cm_core::Model::module_of(x),
-                &ctx.inactive,
-            ) {
-                Ok(i3cm_core::paths::RightsCond::Path(p)) => p.steps,
-                Ok(i3cm_core::paths::RightsCond::Filter(i3cm_core::paths::Filter::RefMe(s))) => s,
-                _ => continue,
-            };
-            if steps.len() < 2 || !steps[0].is_room() || steps[1..].iter().any(|s| s.is_room()) {
-                continue;
-            }
-            let rest = i3cm_core::paths::RightsPath {
-                type_name: "base:Room".into(),
-                steps: steps[1..].to_vec(),
-            };
-            let sql = format!(
-                "SELECT $2::uuid IN ({})",
-                crate::rights::path_ids_sql(&rest, &self.model, 3)
-            );
-            let holds: bool = c
-                .query_one(&sql, &[&ctx.tenant, &room, &ctx.subject.carriers])
-                .await
-                .map_err(db)?
-                .get(0);
-            if holds {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    /// `art` on type `x` for an object that would be placed at `at`.
+    async fn may_place<C: GenericClient>(&self, _c: &C, ctx: &Ctx, art: Art, x: &str, at: &Places) -> Result<bool> {
+        Ok(ctx.subject.may(art, x, at))
     }
 
     /// As an order checks a create: on the type, and on every further table the new rows need
@@ -401,7 +364,7 @@ impl Store {
         ctx: &Ctx,
         t: &str,
         fresh: &BTreeSet<String>,
-        at: &[Uuid],
+        at: &Places,
         art_of: impl Fn(&str) -> Art,
     ) -> Result<bool> {
         if !self.may_place(c, ctx, art_of(t), t, at).await? {
@@ -430,7 +393,7 @@ impl Store {
         c: &C,
         ctx: &Ctx,
         id: Uuid,
-        path: &[Uuid],
+        path: &Places,
         types: &std::collections::BTreeMap<String, bool>,
         spec: &str,
     ) -> Result<bool> {
@@ -474,8 +437,8 @@ impl Store {
             }
         }
         let at = if readable.contains("base:Room") {
-            match ctx.rooms.path(id) {
-                Ok(p) => p,
+            match anc_path(c, ctx.tenant, id).await {
+                Ok(p) => one(&p),
                 Err(_) => return Ok(false),
             }
         } else {
@@ -511,11 +474,11 @@ impl Store {
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
     /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
     /// it (each explicit type of the object and its parts, no block); `delete`: on all types
-    /// (`*`) or on each explicit type, as a delete needs. With `only`, the right on that one
-    /// type of the object. Unknown or unreadable objects give false.
+    /// (`*`) or on each explicit type, as a delete needs; `freeze` likewise, and nothing on the
+    /// object or its parts may stop it; `derive` and `history`: on at least one type. With
+    /// `only`, the right on that one type of the object. Unknown or unreadable objects give false.
     pub async fn may_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art, only: Option<&str>) -> Result<bool> {
-        let Some((room, None)) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
-        let Ok(path) = ctx.rooms.path(room) else { return Ok(false) };
+        let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         if types.is_empty() {
             return Ok(false);
@@ -581,8 +544,8 @@ impl Store {
             }
             // a type of its own: created in the room (asked on a room) or beside the object
             let at = if readable.contains("base:Room") {
-                match ctx.rooms.path(id) {
-                    Ok(p) => p,
+                match anc_path(c, ctx.tenant, id).await {
+                    Ok(p) => one(&p),
                     Err(_) => return Ok(false),
                 }
             } else {
@@ -595,6 +558,10 @@ impl Store {
             );
             return self.creates_at(c, ctx, t, &fresh, &at, art_of).await;
         }
+        // derive, history and freeze do not cover reading: an unreadable object gives false
+        if matches!(art, Art::Derive | Art::History | Art::Freeze) && !self.readable_on(c, ctx, id).await? {
+            return Ok(false);
+        }
         // one type asked for: the object must carry it, itself or as the supertype of one of its
         // types (a mail is a document: write@dms:Document asks for its document part, as an
         // update of that part checks it)
@@ -602,7 +569,7 @@ impl Store {
             // read and write reach a supertype part; delete and remove only a type of the object
             // itself (a supertype is neither detached nor moved on its own)
             let carried = match art {
-                Art::Read | Art::Write => self.model.table_types(&types.keys().cloned().collect()).contains(t),
+                Art::Read | Art::Write | Art::Derive | Art::History => self.model.table_types(&types.keys().cloned().collect()).contains(t),
                 _ => types.contains_key(t),
             };
             if !carried || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
@@ -612,8 +579,8 @@ impl Store {
         }
         let explicit: Vec<&String> = types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
         match art {
-            // read: any type of the object is visible
-            Art::Read => {
+            // read: any type of the object is visible; derive and history alike on any of its types
+            Art::Read | Art::Derive | Art::History => {
                 for t in self.model.table_types(&types.keys().cloned().collect()) {
                     if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj(c, ctx, art, &t, &path, id).await? {
                         return Ok(true);
@@ -628,8 +595,7 @@ impl Store {
                     return Ok(false);
                 }
                 for x in self.parts_closure(c, ctx.tenant, id).await? {
-                    if let Some((r, None)) = state_of(c, ctx.tenant, x, None).await?
-                        && let Ok(p) = ctx.rooms.path(r)
+                    if let Some(p) = Self::live_places(c, ctx.tenant, x).await?
                         && self.blocked_on(c, ctx, Art::Delete, x, &p).await?.is_some()
                     {
                         return Ok(false);
@@ -640,6 +606,29 @@ impl Store {
                 }
                 for t in explicit {
                     if !self.may_obj(c, ctx, Art::Delete, t, &path, id).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // freeze: as a freeze checks it (no block on the object or a part, no part that cannot
+            // be frozen, freeze on all types or on each explicit type)
+            Art::Freeze => {
+                for x in std::iter::once(id).chain(self.parts_closure(c, ctx.tenant, id).await?) {
+                    let Some(p) = Self::live_places(c, ctx.tenant, x).await? else { continue };
+                    if self.blocked_on(c, ctx, Art::Freeze, x, &p).await?.is_some() {
+                        return Ok(false);
+                    }
+                    let tx = types_of(c, ctx.tenant, x, None).await?;
+                    if self.model.no_freeze(tx.keys()).is_some() {
+                        return Ok(false);
+                    }
+                }
+                if ctx.subject.may(Art::Freeze, i3cm_core::catalog::ANY, &path) {
+                    return Ok(true);
+                }
+                for t in explicit {
+                    if !self.may_obj(c, ctx, Art::Freeze, t, &path, id).await? {
                         return Ok(false);
                     }
                 }
@@ -663,8 +652,7 @@ impl Store {
                     if !seen.insert(x) {
                         continue;
                     }
-                    let Some((r, None)) = state_of(c, ctx.tenant, x, None).await? else { continue };
-                    let Ok(p) = ctx.rooms.path(r) else { return Ok(false) };
+                    let Some(p) = Self::live_places(c, ctx.tenant, x).await? else { continue };
                     let tx = types_of(c, ctx.tenant, x, None).await?;
                     // a block on any type, implied ones and supertypes included, with or without condition
                     if self.blocked_on(c, ctx, Art::Remove, x, &p).await?.is_some() {
@@ -696,18 +684,13 @@ impl Store {
     /// The type whose block (unconditional, or with a condition that holds for the object) stops
     /// `art` on object `id` in room path `path`; every type of the object counts, implied ones
     /// and supertypes included.
-    pub(crate) async fn blocked_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, id: Uuid, path: &[Uuid]) -> Result<Option<String>> {
+    pub(crate) async fn blocked_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, id: Uuid, path: &Places) -> Result<Option<String>> {
         let types = types_of(c, ctx.tenant, id, None).await?;
         let all: std::collections::BTreeSet<String> =
             types.keys().flat_map(|t| self.model.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).collect();
         for t in all {
             if matches!(ctx.subject.decide(art, &t, path), i3cm_core::rights::Decision::Blocked { .. }) {
                 return Ok(Some(t));
-            }
-            for cond in ctx.subject.block_conds(art, &t, path) {
-                if self.cond_holds(c, ctx, &t, &cond, id).await? {
-                    return Ok(Some(t));
-                }
             }
         }
         Ok(None)
@@ -751,11 +734,14 @@ impl Store {
     /// `pending` names content this order staged but has not moved into the store yet
     /// (`(staging id, sha256)`).
     pub async fn content_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pending: &[(String, String)]) -> Result<(Vec<u8>, String, Option<String>)> {
-        let (room, deleted) = state_of(c, ctx.tenant, id, None).await?.ok_or_else(denied)?;
-        if deleted.is_some() {
-            return Err(denied());
-        }
-        let path = ctx.rooms.path(room).map_err(|_| denied())?;
+        self.content_readable_on(c, ctx, id).await?;
+        self.content_bytes_on(c, ctx, id, pending).await
+    }
+
+    /// The identity may read the content of the object (a live object with a type with content
+    /// it may read, of an active module).
+    async fn content_readable_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<()> {
+        let path = Self::live_places(c, ctx.tenant, id).await?.ok_or_else(denied)?;
         let types = types_of(c, ctx.tenant, id, None).await?;
         let mut ok = false;
         for t in self.model.table_types(&types.keys().cloned().collect()) {
@@ -770,6 +756,10 @@ impl Store {
         if !ok {
             return Err(denied());
         }
+        Ok(())
+    }
+
+    async fn content_bytes_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pending: &[(String, String)]) -> Result<(Vec<u8>, String, Option<String>)> {
         let r = c
             .query_opt("SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
             .await
@@ -787,7 +777,7 @@ impl Store {
                 return Ok((data, r.get(1), r.get(2)));
             }
         }
-        let data = match self.body_of(c, &sha, size as u64).await? {
+        let data = match self.body_of(c, ctx.tenant, &sha, size as u64).await? {
             crate::uploads::ContentBody::Bytes(b) => b,
             crate::uploads::ContentBody::File { path, .. } => tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}")))?,
         };
@@ -797,12 +787,10 @@ impl Store {
     /// A text of an object for module code, inside the open order.
     pub async fn text_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, text_type: &str) -> Result<(String, String)> {
         let def = self.model.text_type(text_type).ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type))?.clone();
-        let (room, deleted) = state_of(c, ctx.tenant, id, None).await?.ok_or_else(denied)?;
-        if deleted.is_some() || ctx.inactive.contains(i3cm_core::Model::module_of(&def.owner)) {
+        if ctx.inactive.contains(i3cm_core::Model::module_of(&def.owner)) {
             return Err(denied());
         }
-        // a room the context does not know is not read: its parents and their blocks would be lost
-        let Ok(path) = ctx.rooms.path(room) else { return Err(denied()) };
+        let path = Self::live_places(c, ctx.tenant, id).await?.ok_or_else(denied)?;
         let types = types_of(c, ctx.tenant, id, None).await?;
         let tables = self.model.table_types(&types.keys().cloned().collect());
         if !tables.iter().any(|t| *t == def.owner) || !self.may_obj(c, ctx, Art::Read, &def.owner, &path, id).await? {
@@ -830,11 +818,7 @@ impl Store {
     /// `text_by_name` on a given connection (module code: the open order's).
     pub async fn text_by_name_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, name: &str) -> Result<(String, String)> {
         // state and rights first: what texts an unreadable object has is not told
-        let (room, deleted) = state_of(c, ctx.tenant, id, None).await?.ok_or_else(denied)?;
-        if deleted.is_some() {
-            return Err(denied());
-        }
-        let Ok(path) = ctx.rooms.path(room) else { return Err(denied()) };
+        let path = Self::live_places(c, ctx.tenant, id).await?.ok_or_else(denied)?;
         let types = types_of(c, ctx.tenant, id, None).await?;
         let set: std::collections::BTreeSet<String> = types.keys().filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))).cloned().collect();
         // only the types the caller may read take part in the search: an unreadable type neither
@@ -857,75 +841,45 @@ impl Store {
         self.text_on(c, ctx, id, &tt).await
     }
 
-    /// Size and file of a completed upload of the calling account (read it after giving back
-    /// the connection).
-    pub async fn upload_file_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, handle: &str) -> Result<(u64, std::path::PathBuf)> {
-        let fs = self.files()?;
-        let r = c
-            .query_opt("SELECT state, size, expires_at <= now() FROM upload WHERE id=$1 AND tenant_id=$2 AND account=$3", &[&handle, &ctx.tenant, &ctx.me()])
-            .await
-            .map_err(db)?
-            .ok_or_else(|| BaseError::not_found("upload.not_found", "no such upload of this account"))?;
-        let (state, size, expired): (String, Option<i64>, bool) = (r.get(0), r.get(1), r.get(2));
-        if state != "complete" || expired {
-            return Err(BaseError::invalid("upload.not_complete", "the upload is not complete or has expired").with("state", state));
-        }
-        Ok((size.unwrap_or(0).max(0) as u64, fs.root().join("staging").join(handle).join("data")))
+    /// The file of a valid ticket of the tenant (worker inputs); the ticket stays valid.
+    pub async fn upload_file_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, ticket: &str) -> Result<(u64, std::path::PathBuf)> {
+        self.files()?;
+        let (size, path, _) = self.ticket_file_on(c, ctx.tenant, ticket).await?;
+        Ok((size, path))
     }
 
-    /// The bytes of a completed upload of the calling account, for module code.
-    pub async fn upload_bytes_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, handle: &str) -> Result<Vec<u8>> {
-        let fs = self.files()?;
-        let r = c
-            .query_opt("SELECT state, size, expires_at <= now() FROM upload WHERE id=$1 AND tenant_id=$2 AND account=$3", &[&handle, &ctx.tenant, &ctx.me()])
-            .await
-            .map_err(db)?
-            .ok_or_else(|| BaseError::not_found("upload.not_found", "no such upload of this account"))?;
-        let (state, size, expired): (String, Option<i64>, bool) = (r.get(0), r.get(1), r.get(2));
-        if state != "complete" || expired {
-            return Err(BaseError::invalid("upload.not_complete", "the upload is not complete or has expired").with("state", state));
+    /// The bytes of a valid ticket of the tenant, for module code; the ticket stays valid.
+    pub async fn upload_bytes_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, ticket: &str) -> Result<Vec<u8>> {
+        self.files()?;
+        let (size, path, _) = self.ticket_file_on(c, ctx.tenant, ticket).await?;
+        if size as usize > MAX_MODULE_CONTENT {
+            return Err(too_large("upload", size as usize));
         }
-        let size = size.unwrap_or(0) as usize;
-        if size > MAX_MODULE_CONTENT {
-            return Err(too_large("upload", size));
-        }
-        let p = fs.root().join("staging").join(handle).join("data");
-        tokio::fs::read(&p).await.map_err(|e| BaseError::internal(format!("file store: read upload: {e}")))
+        tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read ticket: {e}")))
     }
 
-    /// Bytes from module code as a completed upload of the calling account, inside the open
-    /// order: a handle that the same order can assign with `content`. Not counted against the
-    /// open uploads of the account; a rolled back order leaves only a staging copy that the
-    /// sweep removes.
+    /// Bytes from module code as a ticket of the calling account, inside the open order: the
+    /// same order can attach it with `content`. A rolled back order leaves no ticket.
     pub async fn put_upload_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, data: &[u8]) -> Result<String> {
         if data.len() > MAX_MODULE_CONTENT {
             return Err(too_large("put_upload", data.len()));
         }
-        let fs = self.files()?;
-        // counted like uploads of clients: completed, unassigned bytes of the account
-        self.check_staged(c, ctx, data.len() as u64).await?;
-        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data));
-        let tmp = fs.root().join("tmp").join(Uuid::new_v4().simple().to_string());
-        if let Some(d) = tmp.parent() {
-            tokio::fs::create_dir_all(d).await.map_err(|e| BaseError::internal(format!("file store: {e}")))?;
-        }
-        tokio::fs::write(&tmp, data).await.map_err(|e| BaseError::internal(format!("file store: write: {e}")))?;
-        let id = format!("upl_{}", Uuid::new_v4().simple());
-        if let Err(e) = fs.keep_data(&id, &tmp) {
-            fs.drop_tmp(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = c
-            .execute(
-                "INSERT INTO upload (id, tenant_id, account, state, expires_at, sha256, size) VALUES ($1,$2,$3,'complete', now() + make_interval(secs => $4), $5, $6)",
-                &[&id, &ctx.tenant, &ctx.me(), &(fs.ttl as f64), &sha, &(data.len() as i64)],
-            )
+        self.put_ticket_on(c, ctx, data).await
+    }
+
+    /// A new ticket for the content of an object the identity may read, inside the open order
+    /// (module code, `content-ticket`).
+    pub async fn content_ticket_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<String> {
+        self.files()?;
+        self.content_readable_on(c, ctx, id).await?;
+        let r = c
+            .query_opt("SELECT sha256, size, media_type, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
             .await
-        {
-            fs.remove_staging(&id);
-            return Err(db(e));
-        }
-        Ok(id)
+            .map_err(db)?
+            .ok_or_else(|| BaseError::not_found("content.none", "the object has no content"))?;
+        let (sha, size): (String, i64) = (r.get(0), r.get(1));
+        let meta = crate::blobs::UploadMeta { media_type: r.get(2), filename: r.get(3) };
+        self.module_ticket_on(c, ctx, &sha, size, &meta).await
     }
 
     // ---------------------------------------------------------------- events on named filters
@@ -946,9 +900,8 @@ impl Store {
     }
 
     /// An event of the running order, written with its commit number (gone if it rolls back).
-    pub async fn pending_filter_event<C: GenericClient>(&self, c: &C, tenant: Uuid, filter: &str, id: Uuid, kind: &str, type_name: &str) -> Result<crate::session::PendingEvent> {
-        let room: Option<Uuid> = state_of(c, tenant, id, None).await?.map(|(r, _)| r);
-        Ok(crate::session::PendingEvent { filter: filter.to_string(), object: id, kind: kind.to_string(), type_name: type_name.to_string(), room })
+    pub async fn pending_filter_event<C: GenericClient>(&self, _c: &C, _tenant: Uuid, filter: &str, id: Uuid, kind: &str, type_name: &str) -> Result<crate::session::PendingEvent> {
+        Ok(crate::session::PendingEvent { filter: filter.to_string(), object: id, kind: kind.to_string(), type_name: type_name.to_string() })
     }
 
     /// A named filter whose events the caller may follow: its module is active in the tenant and
@@ -1000,7 +953,8 @@ impl Store {
     /// Events of a filter after `after` that the caller may see, and the last sequence number
     /// looked at (so a cursor moves on past suppressed events). An enter is shown when the caller
     /// may read the object now; a leave when it may read it now or, for an object deleted
-    /// since, holds an unconditional read right on its type in its last room.
+    /// since, may read its type where it lay when it was deleted. Events carry no room: where an
+    /// object lies is decided by its placements now.
     pub async fn filter_events(&self, ctx: &mut Ctx, filter: &str, after: i64) -> Result<EventPage> {
         let c = self.client().await?;
         // also for `after = 0`: a subscriber who started on an empty filter missed what was pruned
@@ -1016,7 +970,7 @@ impl Store {
         }
         let rows = c
             .query(
-                "SELECT seq, object_id, kind, type_name, room_id FROM filter_event WHERE tenant_id=$1 AND filter=$2 AND seq > $3 ORDER BY seq LIMIT $4",
+                "SELECT seq, object_id, kind, type_name FROM filter_event WHERE tenant_id=$1 AND filter=$2 AND seq > $3 ORDER BY seq LIMIT $4",
                 &[&ctx.tenant, &filter, &after, &EVENT_BATCH],
             )
             .await
@@ -1024,37 +978,16 @@ impl Store {
         let more = rows.len() as i64 == EVENT_BATCH;
         let mut out = vec![];
         let mut last = after;
-        // the cursor moves past every event read here, so a room created after the caller's
-        // context was loaded must not hide its events for good: the room tree is read again once
-        // a room the context does not know yet makes the room tree load again; the caller keeps
-        // the fresh tree for the next page
-        let mut reloaded = false;
         for r in rows {
-            let (seq, id, kind, t, room): (i64, Uuid, String, String, Option<Uuid>) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
+            let (seq, id, kind, t): (i64, Uuid, String, String) = (r.get(0), r.get(1), r.get(2), r.get(3));
             last = seq;
-            let mut show = self.readable_on(&**c, &ctx, id).await?;
-            if !show && !reloaded {
-                let unknown = match state_of(&**c, ctx.tenant, id, None).await? {
-                    Some((now, None)) => ctx.rooms.path(now).is_err(),
-                    _ => room.is_some_and(|r| ctx.rooms.path(r).is_err()),
-                };
-                if unknown {
-                    reloaded = true;
-                    ctx.rooms = self.load_rooms(&**c, ctx.tenant).await?;
-                    show = self.readable_on(&**c, ctx, id).await?;
-                }
-            }
-            if !show && kind == "leave" && state_of(&**c, ctx.tenant, id, None).await?.is_none_or(|(_, d)| d.is_some()) {
-                // the last room must still be known with its parents (their `block` rights count)
-                let path = match room {
-                    Some(r) => ctx.rooms.path(r).ok(),
-                    None => Some(vec![ctx.rooms.root]),
-                };
-                // a block with a condition cannot be judged on a deleted object: such a type keeps
-                // its leave events back (they would only carry the id)
-                show = path.is_some_and(|p| {
-                    !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && ctx.subject.may(Art::Read, &t, &p) && ctx.subject.block_conds(Art::Read, &t, &p).is_empty()
-                });
+            let mut show = self.readable_on(&**c, ctx, id).await?;
+            if !show && kind == "leave"
+                && let Some(st) = state_of(&**c, ctx.tenant, id, None).await?
+                && st.deleted.is_some()
+            {
+                // a deleted object keeps its placements: the rooms it lay in decide
+                show = !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && ctx.subject.may(Art::Read, &t, &st.places);
             }
             if show {
                 out.push(FilterEvent { seq, filter: filter.to_string(), id, kind });

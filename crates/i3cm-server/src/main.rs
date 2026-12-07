@@ -151,8 +151,19 @@ enum Cmd {
         #[arg(long)]
         confirm: Option<String>,
     },
-    /// Remove blobs no content and no upload refers to (files older than one hour)
-    GcBlobs,
+    /// Remove blobs nothing names any more (counter 0 for longer than I3CM_BLOB_GC_GRACE), after
+    /// removing expired tickets; one run per instance at a time
+    GcBlobs {
+        /// Only this tenant (name)
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Also remove files in the tenants' blob directories that have no row (older than the
+        /// grace period)
+        #[arg(long)]
+        files: bool,
+    },
+    /// Print the public key upload tokens are checked with (hex, Ed25519)
+    UploadKey,
     /// Catalog: check a catalog.json with the server's checker, without a database
     Catalog {
         #[command(subcommand)]
@@ -226,14 +237,39 @@ fn with_data(store: i3cm_store::Store, dir: &std::path::Path) -> Result<i3cm_sto
     store.with_files(dir).map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))
 }
 
-/// Expire unassigned uploads and clean the staging area every minute.
-fn spawn_sweep(store: i3cm_store::Store) {
+/// The time of day the blob collector runs (`I3CM_BLOB_GC_AT`, `HH:MM` in the server's local
+/// time, default 03:30; empty switches the schedule off).
+fn blob_gc_at() -> Result<Option<chrono::NaiveTime>> {
+    match std::env::var("I3CM_BLOB_GC_AT") {
+        Ok(v) if v.trim().is_empty() => Ok(None),
+        Ok(v) => chrono::NaiveTime::parse_from_str(v.trim(), "%H:%M").map(Some).map_err(|_| anyhow::anyhow!("I3CM_BLOB_GC_AT={v}: give a time of day as HH:MM, or leave it empty to switch the schedule off")),
+        Err(_) => Ok(chrono::NaiveTime::from_hms_opt(3, 30, 0)),
+    }
+}
+
+/// Expire tickets and upload sessions and clean the staging area every minute; run the blob
+/// collector once a day at `gc_at` (one container of the instance at a time).
+fn spawn_sweep(store: i3cm_store::Store, gc_at: Option<chrono::NaiveTime>) {
     tokio::spawn(async move {
+        let mut last_gc: Option<chrono::NaiveDate> = None;
         loop {
             match store.sweep().await {
-                Ok(n) if n > 0 => tracing::info!(expired = n, "uploads expired"),
+                Ok(n) if n > 0 => tracing::info!(expired = n, "tickets expired"),
                 Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e.description, "upload sweep failed"),
+                Err(e) => tracing::warn!(error = %e.description, "ticket sweep failed"),
+            }
+            if let Some(at) = gc_at {
+                let now = chrono::Local::now();
+                if now.time() >= at && last_gc != Some(now.date_naive()) {
+                    // with the stray files of rolled back orders; a failed run is tried again
+                    match store.gc_blobs(None, true).await {
+                        Ok(v) => {
+                            last_gc = Some(now.date_naive());
+                            tracing::info!(result = %v, "blob collector ran")
+                        }
+                        Err(e) => tracing::warn!(error = %e.description, "blob collector failed"),
+                    }
+                }
             }
             // autosaves of office locks that expired without Unlock become versions
             match store.wopi_adopt_expired().await {
@@ -373,7 +409,7 @@ async fn main() -> Result<()> {
                     });
                 }
             }
-            spawn_sweep(store.clone());
+            spawn_sweep(store.clone(), blob_gc_at()?);
             if let Some((url, mode, public_url)) = wopi {
                 spawn_discovery(url, mode, public_url);
             }
@@ -436,11 +472,20 @@ async fn main() -> Result<()> {
             let r = store.purge_object(&tenant, id, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::GcBlobs => {
+        Cmd::GcBlobs { tenant, files } => {
             let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
             let store = with_data(connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?, &d)?;
-            let r = store.gc_blobs(i3cm_store::purge::GC_MIN_AGE_SECS).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let t = match tenant {
+                Some(n) => Some(store.tenant_by_name(&n).await.map_err(|e| anyhow::anyhow!("{e}"))?),
+                None => None,
+            };
+            let r = store.gc_blobs(t, files).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::UploadKey => {
+            let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 2).await?;
+            let k = store.upload_public_key().map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", hex::encode(k));
         }
         Cmd::MigrateBlobs => {
             let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
@@ -573,7 +618,7 @@ async fn main() -> Result<()> {
             let dir = cli.data_dir.clone().unwrap_or_else(|| std::fs::canonicalize(".").unwrap_or_default().join(".data"));
             let store = with_data(connect(&url, &catalog, 32).await?, &dir)?;
             store.register_instance().await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
-            spawn_sweep(store.clone());
+            spawn_sweep(store.clone(), blob_gc_at()?);
             match store.tenant_by_name("dev").await {
                 Ok(_) => tracing::info!("tenant dev exists; use create-token for a new token"),
                 Err(_) => {

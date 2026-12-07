@@ -246,9 +246,10 @@ impl Store {
         let id = pass.object;
         // the object rows serialize all lock calls (lock order: objects, then leases)
         let all = self.wopi_lock_rows(&tx, ctx.tenant, id).await?;
-        // a lock of the API on the object or a part (scope `all`) refuses WOPI
+        // a lock of the API on the object or a part (scope `all`) refuses WOPI; a delete lock
+        // keeps only others from deleting
         if tx
-            .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND scope='all' AND expires_at > now() LIMIT 1", &[&ctx.tenant, &all])
+            .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND scope='all' AND mode <> 'delete' AND expires_at > now() LIMIT 1", &[&ctx.tenant, &all])
             .await
             .map_err(db)?
             .is_some()
@@ -469,7 +470,7 @@ impl Store {
             }
             if lease.is_none()
                 && tx
-                    .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id])
+                    .query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND mode <> 'delete' AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id])
                     .await
                     .map_err(db)?
                     .is_some()
@@ -526,14 +527,7 @@ impl Store {
             cleanup(&staged);
             return Ok(Some(self.wopi_lease_of(&*tx, ctx.tenant, id).await?.map(|(_, l)| l).unwrap_or_default()));
         }
-        // the blob collector waits for this transaction (and this one for a running collection)
-        tx.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
-        if let (Some(st), Some(fs)) = (&staged, self.files_opt())
-            && let Err(e) = fs.promote(st, &sha)
-        {
-            cleanup(&staged);
-            return Err(e);
-        }
+        // the row counts in the tenant's blob and holds it; the file follows under that lock
         tx.execute(
             "INSERT INTO wopi_buffer (tenant_id, object_id, sha256, size, media_type, lease_id, account, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7, now()) \
              ON CONFLICT (tenant_id, object_id) DO UPDATE SET sha256=EXCLUDED.sha256, size=EXCLUDED.size, media_type=EXCLUDED.media_type, lease_id=EXCLUDED.lease_id, account=EXCLUDED.account, updated_at=now()",
@@ -541,6 +535,14 @@ impl Store {
         )
         .await
         .map_err(db)?;
+        let src = match (&staged, self.files_opt()) {
+            (Some(st), Some(fs)) => Some(fs.root().join("staging").join(st).join("data")),
+            _ => None,
+        };
+        if let Err(e) = self.ensure_blob(ctx.tenant, &sha, data.len() as i64, src.as_deref()) {
+            cleanup(&staged);
+            return Err(e);
+        }
         let done = tx.commit().await.map_err(db);
         // the blob is in place; the staging directory is not needed any more
         cleanup(&staged);
@@ -567,7 +569,7 @@ impl Store {
             .map_err(db)?
             .ok_or_else(|| BaseError::not_found("wopi.no_buffer", "the object has no autosave buffer"))?;
         let b = Buffer { sha256: r.get(0), size: r.get::<_, i64>(1) as u64, media_type: r.get(2), updated: r.get(3), locked: r.get(4) };
-        let body = self.body_of(&**c, &b.sha256, b.size).await?;
+        let body = self.body_of(&**c, ctx.tenant, &b.sha256, b.size).await?;
         Ok((b, body))
     }
 
@@ -667,7 +669,7 @@ impl Store {
             c.query(
                 "SELECT b.tenant_id, b.object_id, b.lease_id FROM wopi_buffer b JOIN lease l ON l.tenant_id=b.tenant_id AND l.id=b.lease_id AND l.object_id=b.object_id \
                  WHERE l.scope='content' AND l.wopi_lock_id IS NOT NULL AND l.expires_at <= now() \
-                 AND NOT EXISTS (SELECT 1 FROM lease o WHERE o.tenant_id=b.tenant_id AND o.object_id=b.object_id AND o.scope IN ('all','content') AND o.expires_at > now())",
+                 AND NOT EXISTS (SELECT 1 FROM lease o WHERE o.tenant_id=b.tenant_id AND o.object_id=b.object_id AND o.scope IN ('all','content') AND o.mode <> 'delete' AND o.expires_at > now())",
                 &[],
             )
             .await
@@ -696,7 +698,7 @@ impl Store {
         // under the object's row lock: a lock taken in between is seen
         c.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
         // the office may still write the buffer while its lock runs (and an API lock protects it)
-        if c.query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id]).await.map_err(db)?.is_some() {
+        if c.query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND mode <> 'delete' AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id]).await.map_err(db)?.is_some() {
             return Err(BaseError::conflict("lock.held", "the object is locked; the buffer is discarded after the lock ends").hint("wait until the office session or the lock ends, then discard the buffer"));
         }
         let n = c.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;

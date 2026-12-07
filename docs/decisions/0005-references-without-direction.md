@@ -1,6 +1,6 @@
 # 0005 — References have no direction
 
-- Status: accepted
+- Status: superseded by [0015](0015-references-are-directed.md)
 - Date: 2026-11-28
 
 ## Context

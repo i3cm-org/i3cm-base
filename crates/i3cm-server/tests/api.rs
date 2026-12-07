@@ -95,8 +95,12 @@ fn test_model() -> Model {
     c.references.push(rf("t:Staff.team", "t:Staff", "team", "t:Team", "members"));
     c.references.push(rf("t:Team.leader", "t:Team", "leader", "base:Person", "leads"));
     c.references.push(rf("t:LeaveRequest.applicant", "t:LeaveRequest", "applicant", "base:Person", "leaveRequests"));
-    // not used by any rights path: an ordinary reference
-    c.references.push(rf("t:Team.mascot", "t:Team", "mascot", "base:Person", "mascotOf"));
+    // not used by any rights path: an ordinary reference, a datum of both ends (`@mutual`)
+    c.references.push({
+        let mut r: i3cm_core::catalog::RefDef = rf("t:Team.mascot", "t:Team", "mascot", "base:Person", "mascotOf");
+        r.mutual = true;
+        r
+    });
     // pages are parts of a scan (deleted and moved with it)
     c.references.push(serde_json::from_value(json!({"name": "t:Page.scan", "holder": {"type": "t:Page", "end": "scan", "min": 0, "max": 1}, "target": {"type": "t:Scan", "end": "pages", "min": 0, "max": null},
         "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
@@ -144,11 +148,7 @@ fn test_model() -> Model {
                 {"name": "t:due-mine", "entry": {"type": "sample:Task", "groupBy": [], "where": "due <= now() and status != 'done' and assignees = %me"},
                 "nodes": {"sample:Task": {"attributes": [{"label": "subject", "path": "subject"}], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}}],
             "profiles": [
-                {"name": "t:no-person-sub", "rights": [{"sign": "-", "art": ["read"], "types": ["base:Person"], "room": "tsub"}]},
                 {"name": "t:block-person", "rights": [{"sign": "block", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
-                {"name": "t:lead-leave", "rights": [{"sign": "+", "art": ["write"], "types": ["t:LeaveRequest"], "room": "root", "when": "applicant.team.leader = %me"}]},
-                {"name": "t:big-lead", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["t:LeaveRequest"], "room": "root", "when": "@big and applicant.team.leader = %me"}]},
-                {"name": "t:perf-lead", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root", "when": "(days > 5 or not(status = 'done')) and applicant.team.leader = %me"}]},
                 {"name": "t:read-leave", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root"}]},
                 {"name": "t:delete-leave", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:LeaveRequest"], "room": "root"}]},
                 {"name": "t:team-mover", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["t:Team"], "room": "root"}]},
@@ -158,30 +158,20 @@ fn test_model() -> Model {
                 {"name": "t:read-receipt", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Receipt"], "room": "root"}]},
                 {"name": "t:read-stamp", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Stamp", "t:Scan"], "room": "root"}]},
                 {"name": "t:scan-editor", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["t:Scan"], "room": "root"}]},
+                {"name": "t:scan-not-pages", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Scan"], "room": "root"}, {"sign": "block", "art": ["read"], "types": ["t:Page"], "room": "root"}]},
                 {"name": "t:attach-sub", "rights": [{"sign": "+", "art": ["create", "write", "read"], "types": ["sample:MailAttachment"], "room": "tsub"},
                     {"sign": "+", "art": ["read", "write"], "types": ["sample:MailAttachment"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
+                {"name": "t:write-mail", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sample:Mail"], "room": "root"}]},
                 {"name": "t:read-mail", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Mail", "sample:MailAttachment"], "room": "root"}]},
-                {"name": "t:block-bert-mail", "rights": [{"sign": "block", "art": ["read"], "types": ["sample:Mail"], "room": "root", "when": "sender = 'bert@example.org'"}]},
-                {"name": "t:read-anna-mail", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root", "when": "sender = 'anna@example.org'"}]},
                 {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveNote"], "room": "root"}]},
                 {"name": "t:read-persons", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
                 {"name": "t:team-writer", "rights": [{"sign": "+", "art": ["create", "write"], "types": ["t:Team"], "room": "root"}]},
                 {"name": "t:team-granter", "rights": [{"sign": "+", "art": ["write", "grant"], "types": ["t:Team"], "room": "root"}]},
                 {"name": "t:member-writer", "rights": [{"sign": "+", "art": ["create", "write"], "types": ["base:GroupMembership"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["base:Group", "base:Person"], "room": "root"}]},
-                {"name": "t:task-worker", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sample:Task"], "room": "root", "when": "assignees = %me"},
-                    {"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
-                {"name": "t:project-member", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Page", "t:Deadline"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
-                {"name": "t:room-any-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["*"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
-                {"name": "t:room-any-writer", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["*"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
                 {"name": "t:deadline-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Deadline"], "room": "root"}]},
-                {"name": "t:room-deadline-block", "rights": [{"sign": "block", "art": ["read"], "types": ["t:Deadline"], "room": "root", "when": "_room.roomProject.projectMembers = %me"}]},
-                {"name": "t:room-page-creator", "rights": [{"sign": "+", "art": ["create"], "types": ["t:Page"], "room": "root", "when": "_room.roomProject.projectMembers = %me"},
-                    {"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"}]},
-                {"name": "t:own-applicant", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root", "when": "applicant._createdBy = %me"}]},
                 {"name": "t:person-creator", "rights": [{"sign": "+", "art": ["create", "read"], "types": ["base:Person"], "room": "root"}]},
-                {"name": "t:due-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Deadline"], "room": "root", "when": "due <= today()"}]},
                 {"name": "t:person-writer", "rights": [{"sign": "+", "art": ["write"], "types": ["base:Person"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["t:Team"], "room": "root"}]}
             ]
@@ -205,7 +195,7 @@ fn test_model() -> Model {
                     {"sign": "+", "art": ["remove"], "types": ["base:Room"], "room": "tsub"}]},
                 {"name": "t:room-creator-tsub", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"},
                     {"sign": "+", "art": ["create"], "types": ["base:Room"], "room": "tsub"}]},
-                {"name": "t:room-keeper", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:room-keeper", "rights": [{"sign": "+", "art": ["read", "write", "create", "place", "remove"], "types": ["base:Room"], "room": "tsub"}]},
                 {"name": "t:room-place-only", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"},
                     {"sign": "+", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
                 {"name": "t:room-remover-only", "rights": [{"sign": "+", "art": ["read", "remove"], "types": ["base:Room"], "room": "root"}]},
@@ -214,8 +204,6 @@ fn test_model() -> Model {
                 {"name": "t:room-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"},
                     {"sign": "block", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
                 {"name": "t:project-deleter", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Project"], "room": "root"}]},
-                {"name": "t:room-cond-creator", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"},
-                    {"sign": "+", "art": ["create"], "types": ["base:Room"], "room": "root", "when": "name = 'ok'"}]}
     ])).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:keeper", "profiles": ["t:room-keeper"]})).unwrap());
     // a carrier with no profile of its own (gets rights through a group)
@@ -364,39 +352,6 @@ async fn groups_in_groups_resolve() {
     assert!(all.contains(&lea_id) && all.contains(&b));
 }
 
-#[tokio::test]
-async fn rights_inherit_minus_per_carrier_and_block() {
-    let env = env().await;
-    let a = env.group("A", None).await;
-    let b = env.group("B", Some(a)).await;
-    let c = env.group("C", None).await;
-    let (lea_id, lea) = env.person("lea", &[b]).await;
-    let mut o = Order::new();
-    o.create("p", Some(env.rooms["tsub"]), json!({"base:Person": {"lastName": "InSub"}}));
-    o.create("q", None, json!({"base:Person": {"lastName": "InRoot"}}));
-    let r = env.admin.order(&o).await.unwrap();
-    let (p, q) = (r.created["p"], r.created["q"]);
-
-    assert_eq!(lea.get_object(p, None).await.unwrap_err().status(), Some(404));
-    env.admin.assign("base:reader", a).await.unwrap();
-    assert!(lea.get_object(p, None).await.is_ok(), "inherited from root via group A (through B)");
-
-    env.admin.assign("t:no-person-sub", a).await.unwrap();
-    assert_eq!(lea.get_object(p, None).await.unwrap_err().status(), Some(404), "minus in the sub room");
-    assert!(lea.get_object(q, None).await.is_ok(), "root unaffected");
-
-    env.add_member(c, lea_id).await;
-    env.admin.assign("base:reader", c).await.unwrap();
-    assert!(lea.get_object(p, None).await.is_ok(), "minus of A does not cancel the plus of C");
-
-    env.admin.assign("t:block-person", b).await.unwrap();
-    assert_eq!(lea.get_object(p, None).await.unwrap_err().status(), Some(404), "block wins");
-    assert_eq!(lea.get_object(q, None).await.unwrap_err().status(), Some(404), "block wins");
-    // writing needs write rights
-    let mut o = Order::new();
-    o.update(q, json!({"base:Person": {"lastName": "x"}}));
-    assert_eq!(lea.order(&o).await.unwrap_err().status(), Some(404));
-}
 
 #[tokio::test]
 async fn versions_only_for_changed_parts() {
@@ -428,8 +383,13 @@ async fn versions_only_for_changed_parts() {
 async fn versions_list_every_change_and_hide_unreadable_ones() {
     let env = env().await;
     let (id, vera) = env.person("vera", &[]).await;
-    let g = env.group("gv", None).await;
-    env.add_member(g, id).await;
+    // a reference that is a datum of the person too (`@mutual`), from a team vera cannot read
+    let mut o = Order::new();
+    o.create("team", None, json!({"t:Team": {"name": "v"}}));
+    let team = env.admin.order(&o).await.unwrap().created["team"];
+    let mut o = Order::new();
+    o.link("t:Team.mascot", team, id);
+    env.admin.order(&o).await.unwrap();
     let cur = env.admin.get_object(id, None).await.unwrap().version;
     let all = env.admin.versions(id).await.unwrap();
     let last = all.last().unwrap();
@@ -521,7 +481,8 @@ async fn parts_follow_the_whole() {
     let mut o = Order::new();
     o.move_to(e, env.rooms["root"]);
     env.admin.order(&o).await.unwrap();
-    assert_eq!(env.admin.get_object(line, None).await.unwrap().room, env.rooms["root"]);
+    // the part lies where its whole lies now (it keeps the placement it was created with)
+    assert!(env.admin.get_object(line, None).await.unwrap().rooms.contains(&env.rooms["root"]));
     let mut o = Order::new();
     o.delete(e);
     env.admin.order(&o).await.unwrap();
@@ -662,6 +623,33 @@ async fn mailbox_aspect() {
     assert_eq!(att_files[0].display_name, "file0.pdf");
     assert_eq!(de.aspect_file("sample:mailbox", &mails[0].node, "mail.md").await.unwrap(), b"# Hallo");
     assert!(de.aspect_file("sample:mailbox", &mails[0].node, "mail.eml").await.unwrap().ends_with(b"Hallo"));
+    // stored bytes are never run as a page of the server's origin: no type sniffing, sandboxed
+    for name in ["mail.md", "mail.eml"] {
+        let resp = reqwest::Client::new()
+            .get(format!("{}/v1/aspects/sample:mailbox/file", env.admin.base_url()))
+            .query(&[("node", mails[0].node.as_str()), ("name", name)])
+            .bearer_auth(env.admin.token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{name}");
+        assert_eq!(resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"), "{name}");
+        assert_eq!(resp.headers().get("content-security-policy").and_then(|v| v.to_str().ok()), Some("sandbox"), "{name}");
+    }
+    for path in [format!("/v1/objects/{m0}/texts/sample:mail.md"), format!("/v1/aspects/sample:mailbox/index?node={}", mails[0].node)] {
+        let resp = reqwest::Client::new().get(format!("{}{path}", env.admin.base_url())).bearer_auth(env.admin.token()).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+        assert_eq!(resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"), "{path}");
+        assert_eq!(resp.headers().get("content-security-policy").and_then(|v| v.to_str().ok()), Some("sandbox"), "{path}");
+    }
+    let resp = reqwest::Client::new()
+        .get(format!("{}/v1/objects/{m0}/content", env.admin.base_url()))
+        .bearer_auth(env.admin.token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"));
+    assert_eq!(resp.headers().get("content-security-policy").and_then(|v| v.to_str().ok()), Some("sandbox"));
 
     let detail = de.aspect_node("sample:mailbox", &mails[0].node).await.unwrap();
     assert_eq!(detail["node"]["displayDescription"].as_str().unwrap(), "Eingegangen am 2026-11-24T07:15:00+00:00", "aspect text overrides the global one");
@@ -1008,146 +996,7 @@ async fn tab_paging_sorting_and_export() {
 }
 
 
-#[tokio::test]
-async fn group_tabs_list_the_objects_below_the_group() {
-    let env = env().await;
-    let mut o = Order::new();
-    let mails = [
-        ("a1", "anna@example.org", "Angebot", "2026-11-24T08:15:00+01:00"),
-        ("a2", "anna@example.org", "berichtigung", "2026-11-24T09:00:00+01:00"),
-        ("a3", "anna@example.org", "Zusage", "2026-11-25T10:00:00+01:00"),
-        ("a4", "anna@example.org", "Spam", "2026-11-25T11:00:00+01:00"),
-        ("b1", "bert@example.org", "Anfrage", "2026-11-24T12:00:00+01:00"),
-    ];
-    for (k, from, subject, at) in mails {
-        o.create(k, None, json!({"sample:Mail": {"receivedAt": at, "sender": from, "subject": subject, "recipients": ["x@example.org"]}}));
-    }
-    o.create("f", None, json!({"sample:MailAttachment": {"filename": "f.pdf"}}));
-    o.link("sample:MailAttachment.mail", "f", "a1");
-    env.admin.order(&o).await.unwrap();
 
-    // a day folder of the mailbox: the tab is in the node detail, its rows come page by page
-    let detail = env.admin.aspect_node("sample:mailbox", "g:2026-11-24").await.unwrap();
-    assert_eq!(detail["tabs"][0]["key"], "mails", "{detail}");
-    assert_eq!(detail["tabs"][0]["columns"].as_array().unwrap().len(), 4);
-    let page = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "1"), ("limit", "2")]).await.unwrap();
-    assert_eq!(page["total"], 3, "{page}");
-    let subjects = |p: &Value| p["rows"].as_array().unwrap().iter().map(|r| r["cells"][1][0].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    // a plain attribute sorts in SQL, without regard to case
-    assert_eq!(subjects(&page), vec!["Anfrage", "Angebot"]);
-    let rest = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "1"), ("offset", "2")]).await.unwrap();
-    assert_eq!(subjects(&rest), vec!["berichtigung"]);
-    let desc = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "1"), ("desc", "true"), ("limit", "1")]).await.unwrap();
-    assert_eq!(subjects(&desc), vec!["berichtigung"]);
-    // a computed column sorts in memory
-    let by_count = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "3"), ("desc", "true"), ("limit", "1")]).await.unwrap();
-    assert_eq!(subjects(&by_count), vec!["Angebot"], "{by_count}");
-    assert_eq!(page["rows"][0]["type"], "sample:Mail");
-    assert!(page["rows"][0]["node"].as_str().unwrap().starts_with("o:"));
-    // export: every row of the group
-    let (csv, _, _) = env.admin.aspect_tab_export("sample:mailbox", "g:2026-11-24", "mails", "csv").await.unwrap();
-    assert_eq!(String::from_utf8(csv).unwrap().trim_start_matches('\u{feff}').lines().count(), 4);
-    // a tab without columns is a list; a list attribute places the mail under each value
-    let list = env.admin.aspect_tab("sample:recipients", "g:x@example.org", "mails", &[]).await.unwrap();
-    assert_eq!(list["total"], 5);
-    assert!(list["columns"].as_array().unwrap().is_empty() && !list["rows"][0]["displayName"].as_str().unwrap().is_empty());
-
-    // a higher level lists the objects of all deeper levels, with the view filter
-    let all = env.admin.aspect_tab("t:by-sender", "g:anna@example.org", "all", &[("sort", "0")]).await.unwrap();
-    assert_eq!(all["total"], 3, "Spam is filtered out: {all}");
-    let deep = env.admin.aspect_tab("t:by-sender", "g:anna@example.org/2026-11-25", "mails", &[]).await.unwrap();
-    assert_eq!(deep["total"], 1);
-    let node = env.admin.aspect_node("t:by-sender", "g:anna@example.org/2026-11-25").await.unwrap();
-    assert_eq!(node["tabs"].as_array().unwrap().iter().map(|t| t["key"].as_str().unwrap()).collect::<Vec<_>>(), vec!["mails", "list"]);
-    // a tab of another level, the root and unknown tabs are not found; a bad column is refused
-    assert_eq!(env.admin.aspect_tab("t:by-sender", "g:anna@example.org", "mails", &[]).await.unwrap_err().status(), Some(404));
-    assert_eq!(env.admin.aspect_tab("t:by-sender", "", "all", &[]).await.unwrap_err().status(), Some(404));
-    assert_eq!(env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "nope", &[]).await.unwrap_err().status(), Some(404));
-    assert_eq!(env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "9")]).await.unwrap_err().status(), Some(400));
-
-    // the same rights as the group listing: a reader of Anna's mails sees only those
-    let (p, reader) = env.person("reader", &[]).await;
-    env.admin.assign("t:read-anna-mail", p).await.unwrap();
-    let mine = reader.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[]).await.unwrap();
-    assert_eq!(mine["total"], 2, "{mine}");
-    let days = reader.aspect_children("sample:mailbox", "").await.unwrap();
-    let day = days.iter().find(|d| d.node == "g:2026-11-24").unwrap();
-    assert_eq!(day.count, Some(mine["total"].as_i64().unwrap()));
-    // without a readable object the group does not exist for the caller, details and tabs alike
-    let (_, nobody) = env.person("nobody", &[]).await;
-    assert_eq!(nobody.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[]).await.unwrap_err().error_id(), Some("aspect.no_group"));
-    assert_eq!(nobody.aspect_node("sample:mailbox", "g:2026-11-24").await.unwrap_err().status(), Some(404));
-    // an invented group key is not found either, for everyone
-    assert_eq!(env.admin.aspect_tab("sample:mailbox", "g:1999-01-01", "mails", &[]).await.unwrap_err().error_id(), Some("aspect.no_group"));
-    assert_eq!(env.admin.aspect_node("sample:mailbox", "g:1999-01-01").await.unwrap_err().status(), Some(404));
-    // and on every other route that takes a node: path, entry, index, children
-    for route in ["path", "entry", "index", "children"] {
-        let e = env.admin.get_q_value(&format!("/aspects/sample:mailbox/{route}"), &[("node", "g:1999-01-01")]).await.unwrap_err();
-        assert_eq!((e.status(), e.error_id()), (Some(404), Some("aspect.no_group")), "{route}: {e:?}");
-        let e = nobody.get_q_value(&format!("/aspects/sample:mailbox/{route}"), &[("node", "g:2026-11-24")]).await.unwrap_err();
-        assert_eq!((e.status(), e.error_id()), (Some(404), Some("aspect.no_group")), "{route} without a readable object: {e:?}");
-    }
-}
-
-#[tokio::test]
-async fn group_tabs_keys_blocks_and_tenants() {
-    let env = env().await;
-    let mut o = Order::new();
-    // no recipients (the group without a value), a sender with / and %, and Bert
-    o.create("n1", None, json!({"sample:Mail": {"receivedAt": "2026-11-24T08:00:00+01:00", "sender": "nobody@example.org", "subject": "ohne"}}));
-    o.create("s1", None, json!({"sample:Mail": {"receivedAt": "2026-11-24T09:00:00+01:00", "sender": "a/b%2F@example.org", "subject": "slash", "recipients": ["x@example.org"]}}));
-    o.create("s2", None, json!({"sample:Mail": {"receivedAt": "2026-11-25T09:00:00+01:00", "sender": "a/b%2F@example.org", "subject": "slash2", "recipients": ["x@example.org"]}}));
-    for (i, n) in [9, 10, 2].iter().enumerate() {
-        let k = format!("b{i}");
-        o.create(&k, None, json!({"sample:Mail": {"receivedAt": "2026-11-24T12:00:00+01:00", "sender": "bert@example.org", "subject": format!("n{n}"), "recipients": ["x@example.org"]}}));
-        for j in 0..*n {
-            let f = format!("{k}f{j}");
-            o.create(&f, None, json!({"sample:MailAttachment": {"filename": format!("{j}.pdf")}}));
-            o.link("sample:MailAttachment.mail", f.as_str(), k.as_str());
-        }
-    }
-    env.admin.order(&o).await.unwrap();
-
-    // the group without a value: `g:` at the first level, `g:/<day>` below it
-    let tops = env.admin.aspect_children("t:by-recipient-day", "").await.unwrap();
-    let none = tops.iter().find(|n| n.node == "g:").expect("group without recipients");
-    assert_eq!(none.display_name, "—");
-    let t = env.admin.aspect_tab("t:by-recipient-day", "g:", "all", &[]).await.unwrap();
-    assert_eq!(t["total"], 1, "{t}");
-    assert_eq!(env.admin.aspect_tab("t:by-recipient-day", "g:/2026-11-24", "mails", &[]).await.unwrap()["total"], 1);
-    assert_eq!(env.admin.aspect_node("t:by-recipient-day", "g:/2026-11-24").await.unwrap()["tabs"][0]["key"], "mails");
-    let path: Value = env.admin.get_q_value("/aspects/t:by-recipient-day/path", &[("node", "g:/2026-11-24")]).await.unwrap();
-    assert_eq!(path[0]["displayName"], "—", "breadcrumbs show the label of the empty group: {path}");
-    // keys with / and %: escaped in the node id, two levels
-    let roots = env.admin.aspect_children("t:by-sender", "").await.unwrap();
-    let slash = roots.iter().find(|n| n.display_name == "a/b%2F@example.org").expect("escaped key");
-    assert_eq!(slash.node, "g:a%2Fb%252F@example.org");
-    assert_eq!(env.admin.aspect_tab("t:by-sender", &slash.node, "all", &[]).await.unwrap()["total"], 2);
-    assert_eq!(env.admin.aspect_tab("t:by-sender", &format!("{}/2026-11-25", slash.node), "mails", &[]).await.unwrap()["total"], 1);
-    assert_eq!(env.admin.aspect_tab("t:by-sender", "g:a/b%2F@example.org", "all", &[]).await.unwrap_err().status(), Some(404));
-
-    // a computed column sorts by value, not as text: 10 before 9 before 2 descending
-    let by_count = env.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[("sort", "3"), ("desc", "true")]).await.unwrap();
-    let counts: Vec<i64> = by_count["rows"].as_array().unwrap().iter().filter_map(|r| r["cells"][3][0].as_i64()).collect();
-    assert_eq!(&counts[..3], &[10, 9, 2], "{by_count}");
-
-    // a block removes objects from the tab, the count and the group listing alike
-    let (p, reader) = env.person("reader", &[]).await;
-    env.admin.assign("t:read-mail", p).await.unwrap();
-    env.admin.assign("t:block-bert-mail", p).await.unwrap();
-    let day = reader.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[]).await.unwrap();
-    assert_eq!(day["total"], 2, "Bert's three mails are blocked: {day}");
-    let days = reader.aspect_children("sample:mailbox", "").await.unwrap();
-    assert_eq!(days.iter().find(|d| d.node == "g:2026-11-24").unwrap().count, Some(2));
-    assert_eq!(reader.aspect_tab("t:by-sender", "g:bert@example.org", "all", &[]).await.unwrap_err().error_id(), Some("aspect.no_group"));
-    let (csv, _, _) = reader.aspect_tab_export("sample:mailbox", "g:2026-11-24", "mails", "csv").await.unwrap();
-    assert_eq!(String::from_utf8(csv).unwrap().trim_start_matches('\u{feff}').lines().count(), 3);
-
-    // another tenant sees none of these groups
-    let other = env_with(env.store.clone()).await;
-    assert_eq!(other.admin.aspect_tab("sample:mailbox", "g:2026-11-24", "mails", &[]).await.unwrap_err().error_id(), Some("aspect.no_group"));
-    assert_eq!(other.admin.aspect_node("t:by-sender", "g:bert@example.org").await.unwrap_err().status(), Some(404));
-}
 
 #[tokio::test]
 async fn group_tab_sort_in_memory_has_a_limit() {
@@ -1196,55 +1045,9 @@ async fn group_tab_export_has_a_limit() {
     assert_eq!((e.status(), e.error_id()), (Some(400), Some("aspect.tab_too_large")), "{e:?}");
 }
 
-#[tokio::test]
-async fn rights_path_team_leader_sees_team_requests() {
-    let env = env().await;
-    // two teams with leaders and one member each, one request per member
-    let mut o = Order::new();
-    for t in ["a", "b"] {
-        o.create(&format!("team-{t}"), None, json!({"t:Team": {"name": t}}));
-        o.create(&format!("m-{t}"), None, json!({"base:Person": {"firstName": "M", "lastName": t}, "t:Staff": {}}));
-        o.link("t:Staff.team", format!("m-{t}").as_str(), format!("team-{t}").as_str());
-        o.create(&format!("lr-{t}"), None, json!({"t:LeaveRequest": {"days": 3}}));
-        o.link("t:LeaveRequest.applicant", format!("lr-{t}").as_str(), format!("m-{t}").as_str());
-    }
-    let r = env.admin.order(&o).await.unwrap();
-    let (lead_a, ca) = env.person("lead-a", &[]).await;
-    let (_lead_b, cb) = env.person("lead-b", &[]).await;
-    for (p, team) in [(lead_a, r.created["team-a"])] {
-        let mut o = Order::new();
-        o.link("t:Team.leader", team, p);
-        env.admin.order(&o).await.unwrap();
-    }
-    let mut o = Order::new();
-    o.link("t:Team.leader", r.created["team-b"], _lead_b);
-    env.admin.order(&o).await.unwrap();
-    for p in [lead_a, _lead_b] {
-        env.admin.assign("t:lead-leave", p).await.unwrap();
-        env.admin.assign("t:read-persons", p).await.unwrap();
-    }
-    let q = i3cm_client::ListQuery::default();
-    let la: Vec<Uuid> = ca.list("t:LeaveRequest", &q).await.unwrap().iter().map(|s| s.id).collect();
-    let lb: Vec<Uuid> = cb.list("t:LeaveRequest", &q).await.unwrap().iter().map(|s| s.id).collect();
-    assert_eq!(la, vec![r.created["lr-a"]]);
-    assert_eq!(lb, vec![r.created["lr-b"]]);
-    // single access: own team yes, other team not found
-    assert!(ca.get_object(r.created["lr-a"], None).await.is_ok());
-    assert!(ca.get_object(r.created["lr-b"], None).await.is_err());
-    // write through the rights path
-    let mut o = Order::new();
-    o.update(r.created["lr-a"], json!({"t:LeaveRequest": {"days": 5}}));
-    assert!(ca.order(&o).await.is_ok());
-    let mut o = Order::new();
-    o.update(r.created["lr-b"], json!({"t:LeaveRequest": {"days": 5}}));
-    assert!(ca.order(&o).await.is_err());
-    // a person without the profile sees nothing
-    let (_x, cx) = env.person("nobody", &[]).await;
-    assert!(cx.list("t:LeaveRequest", &q).await.unwrap().is_empty());
-}
 
 #[tokio::test]
-async fn rights_relevant_links_need_only_write_and_references_have_no_direction() {
+async fn rights_relevant_links_need_only_write_at_the_datum_end() {
     let env = env().await;
     let mut o = Order::new();
     o.create("team", None, json!({"t:Team": {"name": "x"}}));
@@ -1267,25 +1070,22 @@ async fn rights_relevant_links_need_only_write_and_references_have_no_direction(
     let mut o = Order::new();
     o.link("t:Team.leader", team, n);
     assert!(cn.order(&o).await.is_err(), "read on both sides is not enough");
-    // an ordinary reference: write on either object and read on the other, from either side
+    // a reference that is a datum of both ends (`@mutual`): write on both objects
     let (pw, cpw) = env.person("pw", &[]).await;
     env.admin.assign("t:person-writer", pw).await.unwrap();
     let mut o = Order::new();
     o.link("t:Team.mascot", team, pw);
-    let link = cpw.order(&o).await.expect("write on the person, read on the team").links[0];
+    assert!(cpw.order(&o).await.is_err(), "write on the person alone is not enough for a mutual reference");
+    assert!(cw.order(&o).await.is_err(), "write on the team alone is not enough for a mutual reference");
+    let link = env.admin.order(&o).await.unwrap().links[0];
     let mut o = Order::new();
     o.unlink("t:Team.mascot", link);
-    assert!(cpw.order(&o).await.is_ok());
-    let mut o = Order::new();
-    o.link("t:Team.mascot", team, n);
-    assert!(cn.order(&o).await.is_err(), "read on both sides is not enough");
-    // the other orientation of a rights-relevant reference: write on the person, read on the team
+    assert!(cpw.order(&o).await.is_err(), "unlinking a mutual reference needs write on both ends");
+    assert!(env.admin.order(&o).await.is_ok());
+    // the person is a lookup end of the leader: write on the person does not set the leader
     let mut o = Order::new();
     o.link("t:Team.leader", team, pw);
-    let link = cpw.order(&o).await.expect("write on the person end, read on the team").links[0];
-    let mut o = Order::new();
-    o.unlink("t:Team.leader", link);
-    assert!(cpw.order(&o).await.is_ok());
+    assert!(cpw.order(&o).await.is_err(), "write on the lookup end is not enough");
     // group memberships still need the right to grant rights
     let g = env.group("club", None).await;
     let (mw, cmw) = env.person("mw", &[]).await;
@@ -1297,27 +1097,6 @@ async fn rights_relevant_links_need_only_write_and_references_have_no_direction(
     assert!(format!("{e}").contains("grant"), "{e}");
 }
 
-#[tokio::test]
-async fn an_assignee_assigns_others_with_write_only() {
-    let env = env().await;
-    let (w, cw) = env.person("worker", &[]).await;
-    let (other, _) = env.person("other", &[]).await;
-    env.admin.assign("t:task-worker", w).await.unwrap();
-    let mut o = Order::new();
-    o.create("mine", None, json!({"sample:Task": {"subject": "mine", "status": "open"}}));
-    o.link("sample:Task.assignees", "mine", w);
-    o.create("foreign", None, json!({"sample:Task": {"subject": "foreign", "status": "open"}}));
-    let r = env.admin.order(&o).await.unwrap();
-    let (mine, foreign) = (r.created["mine"], r.created["foreign"]);
-    // write through the rights path on the task and read on the person suffice
-    let mut o = Order::new();
-    o.link("sample:Task.assignees", mine, other);
-    cw.order(&o).await.expect("an assignee adds another assignee");
-    // a task the worker cannot write stays out of reach: no write, no link
-    let mut o = Order::new();
-    o.link("sample:Task.assignees", foreign, w);
-    assert!(cw.order(&o).await.is_err(), "no write on a foreign task");
-}
 
 #[tokio::test]
 async fn deleting_ends_references_and_takes_parts_along() {
@@ -1348,34 +1127,25 @@ async fn deleting_ends_references_and_takes_parts_along() {
     env.admin.order(&o).await.unwrap();
 }
 
+/// Rights act only from rooms: a profile right with a condition (`when`, also one starting with
+/// `_room`) or a minus sign refuses the package (`module.conditions_unsupported`).
 #[test]
-fn rights_path_checker_limits() {
-    let json = std::fs::read_to_string(i3cm_server::test_catalog()).unwrap();
-    let base: Catalog = serde_json::from_str(&json).unwrap();
-    let with = |when: &str, sign: &str, types: &str| {
+fn conditions_and_minus_rights_are_refused() {
+    let with = |when: Option<&str>, sign: &str| {
         let mut m = test_model().catalog.clone();
-        let _ = &base;
-        m.modules.last_mut().unwrap().profiles.push(serde_json::from_value(json!({"name": "t:x", "rights": [{"sign": sign, "art": ["read"], "types": [types], "room": "root", "when": when}]})).unwrap());
+        let mut r = json!({"sign": sign, "art": ["read"], "types": ["t:LeaveRequest"], "room": "root"});
+        if let Some(w) = when {
+            r["when"] = json!(w);
+        }
+        m.modules.last_mut().unwrap().profiles.push(serde_json::from_value(json!({"name": "t:x", "rights": [r]})).unwrap());
         Model::new(m).err().map(|e| e.error_id)
     };
-    assert_eq!(with("applicant.team.leader = %me", "+", "t:LeaveRequest"), None);
-    assert_eq!(with("applicant.team.leader", "+", "t:LeaveRequest").as_deref(), Some("path.bad_filter"));
-    assert_eq!(with("applicant.team.leader.leads.team = %me", "+", "t:LeaveRequest").as_deref(), Some("path.too_long"));
-    assert_eq!(with("applicant.team.leader = %me", "-", "t:LeaveRequest").as_deref(), Some("profile.conditional_sign"));
-    // a block may carry a condition for read, write, delete and remove; create and place have no state to test it on
-    assert_eq!(with("status = 'done'", "block", "t:LeaveRequest"), None);
-    let with_arts = |arts: serde_json::Value| {
-        let mut m = test_model().catalog.clone();
-        m.modules.last_mut().unwrap().profiles.push(serde_json::from_value(json!({"name": "t:y", "rights": [{"sign": "block", "art": arts, "types": ["t:LeaveRequest"], "room": "root", "when": "status = 'done'"}]})).unwrap());
-        Model::new(m).err().map(|e| e.error_id)
-    };
-    assert_eq!(with_arts(json!(["write", "delete", "remove"])), None);
-    assert_eq!(with_arts(json!(["create"])).as_deref(), Some("profile.conditional_sign"));
-    assert_eq!(with_arts(json!(["place"])).as_deref(), Some("profile.conditional_sign"));
-    assert_eq!(with("applicant.team.leader = %me", "+", "*").as_deref(), Some("profile.conditional_any"));
-    assert_eq!(with("nothere = %me", "+", "t:LeaveRequest").as_deref(), Some("path.unknown_step"));
-    // an end of an unrelated type is not resolved: Team.leader from a request
-    assert_eq!(with("leader = %me", "+", "t:LeaveRequest").as_deref(), Some("path.unknown_step"));
+    assert_eq!(with(None, "+"), None);
+    assert_eq!(with(None, "block"), None);
+    assert_eq!(with(Some("applicant.team.leader = %me"), "+").as_deref(), Some("module.conditions_unsupported"));
+    assert_eq!(with(Some("_room.roomProject.projectMembers = %me"), "+").as_deref(), Some("module.conditions_unsupported"));
+    assert_eq!(with(Some("status = 'done'"), "block").as_deref(), Some("module.conditions_unsupported"));
+    assert_eq!(with(None, "-").as_deref(), Some("module.conditions_unsupported"));
 }
 
 
@@ -1674,43 +1444,73 @@ async fn http_get(env: &Env, path: &str, range: Option<&str>) -> (u16, reqwest::
     (st, h, resp.bytes().await.unwrap().to_vec())
 }
 
+/// An upload token of a client: (url, token).
+async fn up_token(c: &Client) -> (String, String) {
+    let t = c.upload_token().await.unwrap();
+    (t["url"].as_str().unwrap().to_string(), t["token"].as_str().unwrap().to_string())
+}
+
+/// A request to the upload endpoint with a token: status and JSON body.
+async fn up_req(m: reqwest::Method, url: &str, token: &str, body: Option<Vec<u8>>, json_body: Option<Value>) -> (u16, Value) {
+    let mut r = reqwest::Client::new().request(m, url).header("authorization", format!("Upload {token}"));
+    if let Some(b) = body {
+        r = r.body(b);
+    }
+    if let Some(j) = json_body {
+        r = r.json(&j);
+    }
+    let resp = r.send().await.unwrap();
+    let st = resp.status().as_u16();
+    (st, resp.json().await.unwrap_or(Value::Null))
+}
+
 #[tokio::test]
 async fn upload_in_parts_with_a_repeated_part_and_range_download() {
     let env = env().await;
     // 3 parts, the last one shorter: 1 MiB + 1 MiB + 12345 bytes
     let data: Vec<u8> = (0..(2 * (1 << 20) + 12345)).map(|i: usize| (i * 31 % 251) as u8).collect();
     let sha = sha_hex(&data);
-    let up = env.admin.upload_open(Some(&sha)).await.unwrap();
-    let id = up["id"].as_str().unwrap().to_string();
-    assert!(id.starts_with("upl_"));
+    let (url, tok) = up_token(&env.admin).await;
+    let (st, s) = up_req(reqwest::Method::POST, &format!("{url}/sessions"), &tok, None, None).await;
+    assert_eq!(st, 200, "{s}");
+    let sid = s["id"].as_str().unwrap().to_string();
+    let part = |n: usize| format!("{url}/sessions/{sid}/parts/{n}");
     let parts: Vec<&[u8]> = data.chunks(1 << 20).collect();
-    env.admin.upload_part(&id, 2, parts[1].to_vec()).await.unwrap();
-    env.admin.upload_part(&id, 1, parts[0].to_vec()).await.unwrap();
-    // the same part again changes nothing; other bytes under the same number are a conflict
-    env.admin.upload_part(&id, 1, parts[0].to_vec()).await.unwrap();
-    assert_eq!(env.admin.upload_part(&id, 1, b"other".to_vec()).await.unwrap_err().error_id(), Some("upload.part_conflict"));
+    assert_eq!(up_req(reqwest::Method::PUT, &part(2), &tok, Some(parts[1].to_vec()), None).await.0, 200);
+    assert_eq!(up_req(reqwest::Method::PUT, &part(1), &tok, Some(b"wrong".to_vec()), None).await.0, 200);
+    // sending a part again replaces it
+    assert_eq!(up_req(reqwest::Method::PUT, &part(1), &tok, Some(parts[0].to_vec()), None).await.0, 200);
+    let (_, info) = up_req(reqwest::Method::GET, &format!("{url}/sessions/{sid}"), &tok, None, None).await;
+    assert_eq!(info["parts"].as_array().unwrap().len(), 2, "{info}");
+    assert_eq!(info["bytes"], 2 << 20, "{info}");
     // completing with the number of parts names the missing one
-    let e = env.admin.upload_complete(&id, None, Some(3)).await.unwrap_err();
-    assert_eq!(e.error_id(), Some("upload.incomplete"));
-    // without it, the checksum catches the missing last part, and the upload stays open
-    assert_eq!(env.admin.upload_complete(&id, None, None).await.unwrap_err().error_id(), Some("upload.checksum_mismatch"));
-    env.admin.upload_part(&id, 3, parts[2].to_vec()).await.unwrap();
-    let done = env.admin.upload_complete(&id, None, Some(3)).await.unwrap();
+    let (st, e) = up_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, None, Some(json!({"parts": 3}))).await;
+    assert_eq!((st, e["error_id"].as_str()), (400, Some("upload.incomplete")), "{e}");
+    // a checksum catches the missing last part, and the session stays open
+    let (_, e) = up_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, None, Some(json!({"sha256": sha}))).await;
+    assert_eq!(e["error_id"].as_str(), Some("upload.checksum_mismatch"), "{e}");
+    assert_eq!(up_req(reqwest::Method::PUT, &part(3), &tok, Some(parts[2].to_vec()), None).await.0, 200);
+    let (st, done) = up_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, None, Some(json!({"parts": 3, "sha256": sha}))).await;
+    assert_eq!(st, 200, "{done}");
     assert_eq!(done["sha256"], sha);
     assert_eq!(done["size"], data.len());
-    // completing twice gives the same answer
-    assert_eq!(env.admin.upload_complete(&id, None, None).await.unwrap()["sha256"], sha);
+    let ticket = done["ticket"].as_str().unwrap().to_string();
+    assert!(ticket.starts_with("tk_"));
+    // the session is gone once completed
+    let (st, _) = up_req(reqwest::Method::GET, &format!("{url}/sessions/{sid}"), &tok, None, None).await;
+    assert_eq!(st, 404);
 
     let mut o = Order::new();
     o.create("d", None, json!({"sample:Document": {"title": "Big"}}));
-    o.content_upload("d", &id, "application/octet-stream", Some("big.bin"));
+    o.content_ticket("d", &ticket, "application/octet-stream", Some("big.bin"));
     let r = env.admin.order(&o).await.unwrap();
     assert!(r.warnings.is_empty());
     let d = r.created["d"];
     let back = env.admin.get_content(d).await.unwrap();
     assert_eq!(sha_hex(&back), sha);
-    // stored as a file of the file store, not in the database
-    assert!(env.store.files().unwrap().has(&sha));
+    // stored as a file of the tenant in the file store, not in the database
+    let f = env.store.blob_file(env.init.tenant, &sha, data.len() as i64).unwrap();
+    assert!(f.starts_with(env.store.files().unwrap().root().join("blobs").join(env.init.tenant.to_string())), "{f:?}");
     let c = env.store.client().await.unwrap();
     let in_db: i64 = c.query_one("SELECT count(*) FROM blob WHERE sha256=$1", &[&sha]).await.unwrap().get(0);
     assert_eq!(in_db, 0);
@@ -1730,10 +1530,10 @@ async fn upload_in_parts_with_a_repeated_part_and_range_download() {
     let (st, _, _) = http_get(&env, &format!("/objects/{d}/content"), Some(&format!("bytes={}-", data.len() + 5))).await;
     assert_eq!(st, 416);
 
-    // the handle is used up
+    // the ticket is used up
     let mut o = Order::new();
-    o.content_upload(d, &id, "application/octet-stream", None);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.consumed"));
+    o.content_ticket(d, &ticket, "application/octet-stream", None);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("ticket.invalid"));
 }
 
 #[tokio::test]
@@ -1745,40 +1545,33 @@ async fn upload_rules_foreign_expired_checksum_and_sweep() {
     o.create("d", None, json!({"sample:Document": {"title": "Doc"}}));
     let d = env.admin.order(&o).await.unwrap().created["d"];
 
-    // a handle of another account does not exist for the caller
+    // a ticket is attached by whoever holds it: another account's works, the rights on the object decide
     let theirs = lea.upload(b"from lea").await.unwrap();
     let mut o = Order::new();
-    o.content_upload(d, &theirs, "text/plain", None);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.not_found"));
-    assert_eq!(env.admin.upload_part(&theirs, 1, b"x".to_vec()).await.unwrap_err().error_id(), Some("upload.not_found"));
+    o.content_ticket(d, &theirs, "text/plain", None);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_content(d).await.unwrap(), b"from lea");
 
     // a wrong checksum fails the upload
-    let up = env.admin.upload_open(Some(&sha_hex(b"expected"))).await.unwrap();
-    let id = up["id"].as_str().unwrap();
-    env.admin.upload_part(id, 1, b"something else".to_vec()).await.unwrap();
-    assert_eq!(env.admin.upload_complete(id, None, None).await.unwrap_err().error_id(), Some("upload.checksum_mismatch"));
+    let (url, tok) = up_token(&env.admin).await;
+    let (st, e) = up_req(reqwest::Method::POST, &format!("{url}?single=1&sha256={}", sha_hex(b"expected")), &tok, Some(b"something else".to_vec()), None).await;
+    assert_eq!((st, e["error_id"].as_str()), (400, Some("upload.checksum_mismatch")), "{e}");
 
-    // an open upload is not a handle yet
-    let open = env.admin.upload_open(None).await.unwrap()["id"].as_str().unwrap().to_string();
-    env.admin.upload_part(&open, 1, b"half".to_vec()).await.unwrap();
+    // a session is not a ticket; a made up ticket is not one either
     let mut o = Order::new();
-    o.content_upload(d, &open, "text/plain", None);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.incomplete"));
+    o.content_ticket(d, "tk_made-up", "text/plain", None);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("ticket.invalid"));
 
-    // expiry: after the time to live a completed handle is refused, and the sweep empties staging
+    // expiry: after the time to live a ticket is refused, and the sweep removes it
     let late = env.admin.upload(b"too late").await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     let mut o = Order::new();
-    o.content_upload(d, &late, "text/plain", None);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.expired"));
+    o.content_ticket(d, &late, "text/plain", None);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("ticket.invalid"));
     env.store.sweep().await.unwrap();
-    let fs = env.store.files().unwrap();
-    for id in [&late, &open, &theirs] {
-        assert!(!fs.root().join("staging").join(id.as_str()).exists(), "staging of {id} is gone");
-    }
-    let mut o = Order::new();
-    o.content_upload(d, &late, "text/plain", None);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("upload.expired"));
+    let c = env.store.client().await.unwrap();
+    let n: i64 = c.query_one("SELECT count(*) FROM pickup WHERE tenant_id=$1 AND expires_at <= now()", &[&env.init.tenant]).await.unwrap().get(0);
+    assert_eq!(n, 0, "expired tickets are swept");
 }
 
 /// Hints name the rule the code checks (numbers and fields), not a different one.
@@ -1799,7 +1592,15 @@ async fn hints_agree_with_the_rules() {
     assert_eq!(v["error_id"], json!("order.unlink_form"), "{v}");
     assert!(hint(&v).contains("`end`") && hint(&v).contains("`reference`") && !hint(&v).contains(" to"), "{v}");
     // a broken open request: the hint names the fields the body takes, not a size
-    let r = http.post(format!("{base}/v1/uploads")).bearer_auth(&env.init.token).header("Content-Type", "application/json").body("{broken").send().await.unwrap();
+    let tk = env.admin.upload_token().await.unwrap();
+    let r = http
+        .post(format!("{}/sessions/x/complete", tk["url"].as_str().unwrap()))
+        .header("authorization", format!("Upload {}", tk["token"].as_str().unwrap()))
+        .header("Content-Type", "application/json")
+        .body("{broken")
+        .send()
+        .await
+        .unwrap();
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["error_id"], json!("upload.bad_request"), "{v}");
     assert!(hint(&v).contains("sha256") && !hint(&v).contains("size"), "{v}");
@@ -1885,39 +1686,28 @@ async fn migrate_blobs_moves_database_content_to_files() {
 async fn upload_limits_hold_under_concurrent_requests() {
     let env = env().await;
     let (_, lea) = env.person("lea-many", &[]).await;
-    // 120 opens at once: exactly the limit of open uploads succeeds
-    let tasks: Vec<_> = (0..120).map(|_| { let c = lea.clone(); tokio::spawn(async move { c.upload_open(None).await }) }).collect();
-    let mut ok = 0;
-    let mut refused = 0;
+    // 12 sessions at once with one token: exactly the uploads a token may run succeed
+    let (url, tok) = up_token(&lea).await;
+    let tasks: Vec<_> = (0..12)
+        .map(|_| {
+            let (url, tok) = (url.clone(), tok.clone());
+            tokio::spawn(async move { up_req(reqwest::Method::POST, &format!("{url}/sessions"), &tok, None, None).await })
+        })
+        .collect();
+    let (mut ok, mut refused) = (0, 0);
     for t in tasks {
-        match t.await.unwrap() {
-            Ok(_) => ok += 1,
-            Err(e) => {
-                assert_eq!(e.error_id(), Some("upload.too_many_open"));
-                refused += 1;
-            }
+        let (st, v) = t.await.unwrap();
+        if st == 200 {
+            ok += 1;
+        } else {
+            assert_eq!((st, v["error_id"].as_str()), (409, Some("upload.too_many")), "{v}");
+            refused += 1;
         }
     }
-    assert_eq!((ok, refused), (100, 20));
-}
-
-#[tokio::test]
-async fn idempotent_upload_open_counts_the_query() {
-    let env = env().await;
-    let key = Uuid::new_v4().to_string();
-    let post = |q: &str| {
-        reqwest::Client::new()
-            .post(format!("{}/v1/uploads{q}", env.admin.base_url()))
-            .bearer_auth(&env.init.token)
-            .header("idempotency-key", &key)
-            .send()
-    };
-    let a = post("").await.unwrap();
-    assert_eq!(a.status(), 200);
-    let b = post("").await.unwrap();
-    assert_eq!(b.headers()["idempotent-replay"], "true");
-    let c = post(&format!("?sha256={}", sha_hex(b"x"))).await.unwrap();
-    assert_eq!(c.status(), 409);
+    assert_eq!((ok, refused), (8, 4));
+    // another token of the same account is not held back by them
+    let (url2, tok2) = up_token(&lea).await;
+    assert_eq!(up_req(reqwest::Method::POST, &format!("{url2}/sessions"), &tok2, None, None).await.0, 200);
 }
 
 #[tokio::test]
@@ -1927,37 +1717,36 @@ async fn upload_assignment_needs_rights_and_a_commit() {
     o.create("d", None, json!({"sample:Document": {"title": "Theirs"}}));
     let d = env.admin.order(&o).await.unwrap().created["d"];
     let data = b"assigned only by a committed order that may write".to_vec();
-    let sha = sha_hex(&data);
 
-    // a dry run assigns nothing: no blob, the handle stays usable
+    // a dry run takes nothing: the ticket stays usable
     let id = env.admin.upload(&data).await.unwrap();
     let mut o = Order::new().dry_run();
-    o.content_upload(d, &id, "text/plain", None);
+    o.content_ticket(d, &id, "text/plain", None);
     env.admin.order(&o).await.unwrap();
-    assert!(!env.store.files().unwrap().has(&sha), "no blob after a dry run");
 
-    // an account without write right on the object cannot use its upload there
+    // an account without write right on the object cannot use a ticket there, and the ticket stays
+    // (it cannot read the object either: the object does not exist for it)
     let (_, lea) = env.person("lea-norights", &[]).await;
-    let theirs = lea.upload(b"lea's bytes").await.unwrap();
     let mut o = Order::new();
-    o.content_upload(d, &theirs, "text/plain", None);
-    assert_eq!(lea.order(&o).await.unwrap_err().error_id(), Some("rights.denied"));
-    assert!(!env.store.files().unwrap().has(&sha_hex(b"lea's bytes")));
+    o.content_ticket(d, &id, "text/plain", None);
+    assert_eq!(lea.order(&o).await.unwrap_err().error_id(), Some("object.not_found"));
 
-    // the real order commits and stores the blob
-    let mut o = Order::new();
-    o.content_upload(d, &id, "text/plain", None);
+    // the real order commits
     env.admin.order(&o).await.unwrap();
-    assert!(env.store.files().unwrap().has(&sha));
     assert_eq!(env.admin.get_content(d).await.unwrap(), data);
 
     // bad completions
-    let up = env.admin.upload_open(Some(&sha_hex(b"a"))).await.unwrap();
-    let uid = up["id"].as_str().unwrap();
-    env.admin.upload_part(uid, 1, b"a".to_vec()).await.unwrap();
-    assert_eq!(env.admin.upload_complete(uid, None, Some(i32::MAX)).await.unwrap_err().error_id(), Some("upload.bad_part"));
-    assert_eq!(env.admin.upload_complete(uid, Some(&sha_hex(b"b")), None).await.unwrap_err().error_id(), Some("upload.checksum_conflict"));
-    assert_eq!(env.admin.upload_complete(uid, None, Some(1)).await.unwrap()["state"], "complete");
+    let (url, tok) = up_token(&env.admin).await;
+    let (_, s) = up_req(reqwest::Method::POST, &format!("{url}/sessions"), &tok, None, None).await;
+    let sid = s["id"].as_str().unwrap();
+    up_req(reqwest::Method::PUT, &format!("{url}/sessions/{sid}/parts/1"), &tok, Some(b"a".to_vec()), None).await;
+    let (_, e) = up_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, None, Some(json!({"parts": i32::MAX}))).await;
+    assert_eq!(e["error_id"].as_str(), Some("upload.bad_part"), "{e}");
+    let (_, e) = up_req(reqwest::Method::PUT, &format!("{url}/sessions/{sid}/parts/0"), &tok, Some(b"a".to_vec()), None).await;
+    assert_eq!(e["error_id"].as_str(), Some("upload.bad_part"), "{e}");
+    let (st, v) = up_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, None, Some(json!({"parts": 1}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["sha256"], sha_hex(b"a"));
 }
 
 /// Versions stay consistent when orders overlap: an order that began earlier but writes later must
@@ -2085,55 +1874,6 @@ async fn write_turns_are_per_tenant() {
     held.abort().await;
 }
 
-/// One filter language: a named filter combined with a path to %me in a rights condition, named
-/// filters in a view, `in` lists, attributes over paths and of attachable types.
-#[tokio::test]
-async fn filter_language_in_rights_and_views() {
-    let env = env().await;
-    let mut o = Order::new();
-    o.create("team", None, json!({"t:Team": {"name": "a"}}));
-    o.create("m", None, json!({"base:Person": {"firstName": "M", "lastName": "a"}, "t:Staff": {}}));
-    o.link("t:Staff.team", "m", "team");
-    for (n, days, status) in [("small", 3, "submitted"), ("big", 8, "submitted"), ("done", 9, "done")] {
-        o.create(n, None, json!({"t:LeaveRequest": {"days": days, "status": status}}));
-        o.link("t:LeaveRequest.applicant", n, "m");
-    }
-    let r = env.admin.order(&o).await.unwrap();
-    let (lead, cl) = env.person("lead", &[]).await;
-    let mut o = Order::new();
-    o.link("t:Team.leader", r.created["team"], lead);
-    env.admin.order(&o).await.unwrap();
-    env.admin.assign("t:big-lead", lead).await.unwrap();
-    // rights: only the big requests of the own team (named filter and path together)
-    let q = i3cm_client::ListQuery::default();
-    let mut seen: Vec<Uuid> = cl.list("t:LeaveRequest", &q).await.unwrap().iter().map(|s| s.id).collect();
-    seen.sort();
-    let mut want = vec![r.created["big"], r.created["done"]];
-    want.sort();
-    assert_eq!(seen, want);
-    assert!(cl.get_object(r.created["small"], None).await.is_err());
-    let mut o = Order::new();
-    o.update(r.created["big"], json!({"t:LeaveRequest": {"days": 10}}));
-    assert!(cl.order(&o).await.is_ok(), "write through the filter condition");
-    let mut o = Order::new();
-    o.update(r.created["small"], json!({"t:LeaveRequest": {"days": 4}}));
-    assert!(cl.order(&o).await.is_err());
-    // views: two named filters (one with `in`), an attribute over two steps, an attachable type
-    let kids = |a: &'static str| {
-        let c = env.admin.clone();
-        async move { c.aspect_children(a, "").await.unwrap().iter().filter_map(|n| n.id).collect::<Vec<Uuid>>() }
-    };
-    assert_eq!(kids("t:big-leaves").await, vec![r.created["big"]]);
-    assert_eq!(kids("t:team-leaves").await.len(), 3);
-    let mut o = Order::new();
-    o.attach(r.created["small"], "t:LeaveNote", json!({"mark": "x"}));
-    env.admin.order(&o).await.unwrap();
-    let mut un = kids("t:unmarked").await;
-    un.sort();
-    let mut want = vec![r.created["big"], r.created["done"]];
-    want.sort();
-    assert_eq!(un, want, "absent attachment counts as empty");
-}
 
 /// Filters that do not translate or are too complex are rejected when the catalog is loaded; a
 /// free query may not follow references beyond one step to %me.
@@ -2244,7 +1984,7 @@ async fn subtype_rights_and_move_per_type() {
 }
 
 /// Linking a part to a whole in another room moves the part: it needs remove (existing part)
-/// and place (or create, for a part created in the same order) like a move.
+/// and place like a move; a part created in the same order needs create, and write on the whole.
 #[tokio::test]
 async fn part_of_link_needs_move_rights() {
     let env = env().await;
@@ -2263,72 +2003,24 @@ async fn part_of_link_needs_move_rights() {
     o.unlink("sample:MailAttachment.mail", link);
     o.link("sample:MailAttachment.mail", r.created["a"], r.created["m"]);
     assert!(cu.order(&o).await.is_err(), "linking an existing part moves it: remove and place needed");
-    // a new part created in tsub: no create or place in root
-    let mut o = Order::new();
+    // a new part created in tsub: both ends of `@partOf` are data, so linking it needs write on
+    // the whole; no place in the whole's rooms, the part comes along into them. Dry runs, so the
+    // rest of the test sees the old state
+    let mut o = Order::new().dry_run();
     o.create("n", Some(sub), json!({"sample:MailAttachment": {"filename": "n.pdf"}}));
     o.link("sample:MailAttachment.mail", "n", r.created["m"]);
-    assert!(cu.order(&o).await.is_err(), "a new part needs create or place where its whole is");
+    assert!(cu.order(&o).await.is_err(), "a new part needs write on the whole");
+    env.admin.assign("t:write-mail", u).await.unwrap();
+    cu.order(&o).await.expect("a part created in the same order needs create and write on the whole, no place");
     // the admin may: the part and its whole share the room afterwards
     let mut o = Order::new();
     o.unlink("sample:MailAttachment.mail", link);
     o.link("sample:MailAttachment.mail", r.created["a"], r.created["m"]);
     env.admin.order(&o).await.unwrap();
-    assert_eq!(env.admin.get_object(r.created["a"], None).await.unwrap().room, env.admin.get_object(r.created["m"], None).await.unwrap().room);
+    let whole = env.admin.get_object(r.created["m"], None).await.unwrap().room;
+    assert!(env.admin.get_object(r.created["a"], None).await.unwrap().rooms.contains(&whole));
 }
 
-/// `not()` is two-valued (an absent value makes a comparison false, its negation true), and a
-/// free query or a module's find counts values of other type parts only where they are readable.
-#[tokio::test]
-async fn not_with_absent_values_and_query_guards() {
-    let env = env().await;
-    let mut o = Order::new();
-    o.create("team", None, json!({"t:Team": {"name": "a"}}));
-    o.create("m", None, json!({"base:Person": {"firstName": "M", "lastName": "a"}, "t:Staff": {}}));
-    o.link("t:Staff.team", "m", "team");
-    o.create("nostatus", None, json!({"t:LeaveRequest": {"days": 2}}));
-    o.link("t:LeaveRequest.applicant", "nostatus", "m");
-    o.create("done", None, json!({"t:LeaveRequest": {"days": 2, "status": "done"}}));
-    o.link("t:LeaveRequest.applicant", "done", "m");
-    o.create("sp", None, json!({"t:SpecialLeave": {"days": 7, "reason": "y"}}));
-    let r = env.admin.order(&o).await.unwrap();
-    let (lead, cl) = env.person("lead", &[]).await;
-    let mut o = Order::new();
-    o.link("t:Team.leader", r.created["team"], lead);
-    o.attach(r.created["nostatus"], "t:LeaveNote", json!({"mark": "secret"}));
-    env.admin.order(&o).await.unwrap();
-    env.admin.assign("t:perf-lead", lead).await.unwrap();
-    // `(days > 5 or not(status = 'done'))`: a request without status is not done
-    let seen: Vec<Uuid> = cl.list("t:LeaveRequest", &i3cm_client::ListQuery::default()).await.unwrap().iter().map(|s| s.id).collect();
-    assert_eq!(seen, vec![r.created["nostatus"]]);
-    // `not(mark = 'ok')` holds where the attachable type is absent
-    let mut kids: Vec<Uuid> = env.admin.aspect_children("t:not-ok", "").await.unwrap().iter().filter_map(|n| n.id).collect();
-    kids.sort();
-    let mut want = vec![r.created["nostatus"], r.created["done"], r.created["sp"]];
-    want.sort();
-    assert_eq!(kids, want);
-    // free query: the attached t:LeaveNote is not readable for a reader of t:LeaveRequest
-    let (u, _) = env.person("reader", &[]).await;
-    env.admin.assign("t:read-leave", u).await.unwrap();
-    let c = env.store.client().await.unwrap();
-    let ctx = env.store.ctx(env.init.tenant, u).await.unwrap();
-    let admin_ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
-    let store = &env.store;
-    let q = |ctx: &i3cm_store::Ctx, e: &str| {
-        let (c, ctx, e) = (&c, ctx.clone(), e.to_string());
-        async move { store.query_in(c, &ctx, "t:LeaveRequest", &e, None, 50, "en").await.unwrap().0.iter().map(|v| v.id).collect::<Vec<Uuid>>() }
-    };
-    assert_eq!(q(&admin_ctx, "mark = 'secret'").await, vec![r.created["nostatus"]]);
-    assert!(q(&ctx, "mark = 'secret'").await.is_empty(), "no oracle on an unreadable attached type");
-    assert_eq!(q(&ctx, "not(mark = 'secret')").await.len(), 3);
-    assert!(q(&ctx, "mark.exists()").await.is_empty());
-    // find of module code: the inherited `days` of a t:SpecialLeave is not readable with a right on the subtype only
-    let (s, _) = env.person("special", &[]).await;
-    env.admin.assign("t:read-special", s).await.unwrap();
-    let sctx = env.store.ctx(env.init.tenant, s).await.unwrap();
-    let f: serde_json::Map<String, serde_json::Value> = json!({"days": 7}).as_object().unwrap().clone();
-    assert_eq!(env.store.find_in(&c, &admin_ctx, "t:SpecialLeave", &f, 10, "en").await.unwrap().len(), 1);
-    assert!(env.store.find_in(&c, &sctx, "t:SpecialLeave", &f, 10, "en").await.unwrap().is_empty(), "no oracle on an unreadable supertype part");
-}
 
 /// Performance of a rights condition with `or`, `not()` and a path of three steps over 100,000
 /// requests (1,000 teams of 10 staff): list pages of 50, p95. Run with `--ignored`.
@@ -2660,7 +2352,12 @@ async fn locks_hold_objects() {
     // the admin breaks a lock held under another name: recorded
     c0.execute("UPDATE lease SET holder=$2 WHERE id=$1", &[&pg.lock.clone().unwrap(), &p]).await.unwrap();
     env.store.release_lock(&ctx, &pg.lock.clone().unwrap(), true).await.unwrap();
-    let n: i64 = c0.query_one("SELECT count(*) FROM lease_break WHERE lease=$1", &[&pg.lock.clone().unwrap()]).await.unwrap().get(0);
+    let target = format!("{} {}", pg.lock.clone().unwrap(), p);
+    let n: i64 = c0
+        .query_one("SELECT count(*) FROM txn_audit a JOIN txn t ON t.tenant_id=a.tenant_id AND t.id=a.txn WHERE a.action='break' AND a.target=$1 AND t.function='break' AND t.seq IS NOT NULL", &[&target])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(n, 1);
 }
 
@@ -3304,6 +3001,22 @@ async fn wopi_pass_carries_no_rights() {
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
 }
 
+/// A delete lock of someone else keeps others only from deleting: the office locks and saves.
+#[tokio::test]
+async fn wopi_ignores_delete_locks() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let (rid, reader) = env.person("wopi-keeper", &[]).await;
+    env.admin.assign("t:scan-not-pages", rid).await.unwrap();
+    reader.post_value("/locks", &json!({"objects": [doc], "mode": "delete", "ttl": 60})).await.unwrap();
+    let t = token(&env.admin, doc, "edit").await;
+    assert_eq!(office.post(doc, &t, "LOCK", "D1", &[]).await.status().as_u16(), 200);
+    assert_eq!(office.put(doc, &t, "D1", b"v2", &[]).await.status().as_u16(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v2");
+}
+
 /// The office signs with a key the server has not read yet (rotated, a new container): the call
 /// refused for its proof makes the server read the discovery at once and passes on the first try.
 /// A second refusal within the minute waits for nothing; without an answer of the reader the call
@@ -3582,7 +3295,11 @@ async fn wopi_versions_and_autosave_buffer() {
     assert_eq!(r.headers()["x-i3cm-buffer-locked"], "false");
     assert_eq!(r.bytes().await.unwrap().as_ref(), b"orphan");
     // the blob collector keeps a live buffer
-    env.store.gc_blobs(0).await.unwrap();
+    let mut l = env.store.blob_limits();
+    l.gc_grace = 1;
+    env.store.set_blob_limits(l);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    env.store.gc_blobs(None, false).await.unwrap();
     assert_eq!(buf(reqwest::Method::GET, "").await.unwrap().bytes().await.unwrap().as_ref(), b"orphan");
     assert_eq!(buf(reqwest::Method::POST, "/adopt").await.unwrap().status().as_u16(), 200);
     assert_eq!(env.admin.get_content(doc).await.unwrap(), b"orphan");
@@ -4066,40 +3783,6 @@ async fn the_last_admin_needs_a_way_in_and_inactive_accounts_are_not_invited() {
     let _ = t;
 }
 
-/// `_room` as a path step (rights): members of a project read every object of the listed types
-/// lying in the project's room, and no longer after it was moved out.
-#[tokio::test]
-async fn room_step_gives_project_members_what_lies_in_the_project_room() {
-    let env = env().await;
-    let root = env.rooms["root"];
-    let (member, cm) = env.person(&format!("member{}", Uuid::new_v4().simple()), &[]).await;
-    env.admin.assign("t:project-member", member).await.unwrap();
-    let mut o = Order::new();
-    o.create("room", None, json!({"base:Room": {"name": "project-a"}}));
-    o.link("base:Room.parent", "room", root);
-    o.create("p", None, json!({"t:Project": {"name": "A"}}));
-    o.link("t:Project.room", "p", "room").link("t:Project.members", "p", member);
-    let r = env.admin.order(&o).await.unwrap();
-    let room = r.created["room"];
-    let mut o = Order::new();
-    o.create("page", Some(room), json!({"t:Page": {"n": 1}}));
-    o.create("elsewhere", None, json!({"t:Page": {"n": 2}}));
-    let r = env.admin.order(&o).await.unwrap();
-    let (page, elsewhere) = (r.created["page"], r.created["elsewhere"]);
-    assert!(cm.get_object(page, None).await.is_ok(), "an object in the project room");
-    assert_eq!(cm.get_object(elsewhere, None).await.unwrap_err().status(), Some(404), "an object elsewhere");
-    // moved out of the room: the right is gone at the next read
-    let mut o = Order::new();
-    o.move_to(page, root);
-    env.admin.order(&o).await.unwrap();
-    assert_eq!(cm.get_object(page, None).await.unwrap_err().status(), Some(404), "moved out");
-    // a path of four steps over the room is refused when the catalog loads
-    let m = test_model();
-    let e = i3cm_core::paths::rights_cond(&m, "t:Page", "_room.roomProject.projectMembers.leads = %me").unwrap_err();
-    assert_eq!(e.error_id, "path.too_long");
-    // and the room step counts as a step of its own
-    assert!(i3cm_core::paths::rights_cond(&m, "t:Page", "_room.roomProject.projectMembers = %me").is_ok());
-}
 
 /// A project with its own room and one member (who holds `profile`), for the room-step tests.
 async fn project_room(env: &Env, profile: &str) -> (Uuid, Uuid, Client) {
@@ -4122,144 +3805,7 @@ async fn project_room(env: &Env, profile: &str) -> (Uuid, Uuid, Client) {
     (r.created["room"], member, cm)
 }
 
-/// `_room` in lists (paged), after deleting, with `*` (any type in the room), and as the end of a
-/// path (refused: a room is never `%me`).
-#[tokio::test]
-async fn room_step_in_lists_for_any_type_and_not_as_the_end() {
-    let env = env().await;
-    let (room, _member, cm) = project_room(&env, "t:project-member").await;
-    let mut o = Order::new();
-    for i in 0..3 {
-        o.create(&format!("in{i}"), Some(room), json!({"t:Page": {"n": i}}));
-    }
-    o.create("out", None, json!({"t:Page": {"n": 9}}));
-    let r = env.admin.order(&o).await.unwrap();
-    let ids = |v: &Value| -> Vec<String> {
-        v.as_array()
-            .unwrap()
-            .iter()
-            .map(|x| x["id"].as_str().unwrap().to_string())
-            .collect()
-    };
-    let all = cm.get_q_value("/types/t:Page/objects", &[]).await.unwrap();
-    assert_eq!(ids(&all).len(), 3, "the three pages in the room: {all}");
-    assert!(!ids(&all).contains(&r.created["out"].to_string()));
-    // page by page: two pages of one, one of one, then nothing
-    let mut seen = vec![];
-    let mut after: Option<String> = None;
-    loop {
-        let mut q = vec![("limit", "1".to_string())];
-        if let Some(a) = &after {
-            q.push(("after", a.clone()));
-        }
-        let q: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let page = cm.get_q_value("/types/t:Page/objects", &q).await.unwrap();
-        let got = ids(&page);
-        if got.is_empty() {
-            break;
-        }
-        assert_eq!(got.len(), 1);
-        after = got.last().cloned();
-        seen.extend(got);
-        assert!(seen.len() <= 3, "paging stops");
-    }
-    seen.sort();
-    let mut want = ids(&all);
-    want.sort();
-    assert_eq!(seen, want, "paging lists every page once");
-    // deleted: gone for the member as for everyone
-    let mut o = Order::new();
-    o.delete(r.created["in0"]);
-    env.admin.order(&o).await.unwrap();
-    assert_eq!(
-        cm.get_object(r.created["in0"], None)
-            .await
-            .unwrap_err()
-            .status(),
-        Some(404)
-    );
-    assert_eq!(
-        ids(&cm.get_q_value("/types/t:Page/objects", &[]).await.unwrap()).len(),
-        2
-    );
-    // `*` with a room path: whatever lies in the room, here a leave request
-    let (room2, _m2, cm2) = project_room(&env, "t:room-any-reader").await;
-    let mut o = Order::new();
-    o.create(
-        "lr",
-        Some(room2),
-        json!({"t:LeaveRequest": {"days": 1, "status": "open"}}),
-    );
-    o.create(
-        "lr2",
-        None,
-        json!({"t:LeaveRequest": {"days": 2, "status": "open"}}),
-    );
-    let r2 = env.admin.order(&o).await.unwrap();
-    assert!(
-        cm2.get_object(r2.created["lr"], None).await.is_ok(),
-        "any type in the room"
-    );
-    assert_eq!(
-        cm2.get_object(r2.created["lr2"], None)
-            .await
-            .unwrap_err()
-            .status(),
-        Some(404),
-        "not outside it"
-    );
-    // the room is never %me, and `*` needs a room path
-    let m = test_model();
-    assert_eq!(
-        i3cm_core::paths::rights_cond(&m, "t:Page", "_room = %me")
-            .unwrap_err()
-            .error_id,
-        "path.bad_room_step"
-    );
-    assert_eq!(
-        i3cm_core::paths::rights_cond(&m, "t:Page", "scan._room = %me")
-            .unwrap_err()
-            .error_id,
-        "path.bad_room_step"
-    );
-    // `_room` in the middle of a path reaches the room of the object linked
-    assert!(i3cm_core::paths::rights_cond(&m, "t:Page", "scan._room.roomProject = %me").is_ok());
-}
 
-/// A conditional right on `*` (a `_room` path) reads the rooms, groups, memberships and accounts
-/// in the room but never changes, creates or deletes them: a member could otherwise relink a
-/// subroom and reach what the condition was not meant to give.
-#[tokio::test]
-async fn room_any_right_leaves_structural_types_alone() {
-    let env = env().await;
-    let (room, _member, cm) = project_room(&env, "t:room-any-writer").await;
-    let root = env.rooms["root"];
-    let mut o = Order::new();
-    o.create("sub", Some(room), json!({"base:Room": {"name": format!("sub-{}", Uuid::new_v4().simple())}}));
-    o.link("base:Room.parent", "sub", root);
-    o.create("page", Some(room), json!({"t:Page": {"n": 1}}));
-    let r = env.admin.order(&o).await.unwrap();
-    // an ordinary object in the room: read and write
-    let mut o = Order::new();
-    o.update(r.created["page"], json!({"t:Page": {"n": 2}}));
-    cm.order(&o).await.expect("writes a page in the room");
-    // the subroom lying in the room: readable, but not changed, relinked or deleted
-    assert!(cm.get_object(r.created["sub"], None).await.is_ok(), "reads the subroom");
-    let mut o = Order::new();
-    o.update(r.created["sub"], json!({"base:Room": {"name": "taken"}}));
-    assert!(cm.order(&o).await.is_err(), "does not rename the subroom");
-    let mut o = Order::new();
-    o.link("base:Room.parent", r.created["sub"], room);
-    assert!(cm.order(&o).await.is_err(), "does not move the subroom under the project room");
-    let mut o = Order::new();
-    o.delete(r.created["sub"]);
-    assert!(cm.order(&o).await.is_err(), "does not delete the subroom");
-    // nor create a room in the project room
-    let mut o = Order::new();
-    o.create("r2", Some(room), json!({"base:Room": {"name": format!("r2-{}", Uuid::new_v4().simple())}}));
-    o.link("base:Room.parent", "r2", room);
-    assert!(cm.order(&o).await.is_err(), "does not create a room");
-}
 
 /// Runs an order as `account` through the store, so the error keeps its hint.
 async fn order_as(env: &Env, account: Uuid, o: &Order) -> Result<i3cm_store::OrderResult, i3cm_core::BaseError> {
@@ -4356,111 +3902,7 @@ async fn moving_a_room_needs_remove_in_the_old_parent_and_place_in_the_new() {
     env.admin.order(&reparent(g, p)).await.expect("the administrator moves a grandchild up");
 }
 
-/// The case that led to the rule: a manager of project A (writes A) who only reads in B may not
-/// tie the room of B to A, nor hang it under A's room, and so cannot write in B. A rights-relevant
-/// reference to a room needs `remove` in that room and write on the other end, to link and to
-/// unlink; a room created in the same order needs `create` on rooms.
-#[tokio::test]
-async fn linking_a_room_over_a_rights_path_needs_remove_in_the_room() {
-    let env = env().await;
-    let root = env.rooms["root"];
-    // B's room with B's page, which the manager may read
-    let rb = rooms_under(&env, root, &["b"]).await[0];
-    let mut o = Order::new();
-    o.create("page", Some(rb), json!({"t:Page": {"n": 1}}));
-    o.create("a", None, json!({"t:Project": {"name": "A"}}));
-    let made = env.admin.order(&o).await.unwrap().created;
-    let (page, a) = (made["page"], made["a"]);
-    let (m, cm) = env.person(&format!("manager{}", Uuid::new_v4().simple()), &[]).await;
-    for p in ["t:project-editor", "t:room-any-writer", "t:read-persons"] {
-        env.admin.assign(p, m).await.unwrap();
-    }
-    let mut o = Order::new();
-    o.link("t:Project.members", a, m);
-    env.admin.order(&o).await.unwrap();
-    // tying B's room to A: refused, the room is named
-    let mut o = Order::new();
-    o.link("t:Project.room", a, rb);
-    let e = refused(order_as(&env, m, &o).await, "remove", "write on A, read on B's room");
-    assert_eq!(e.params.get("room").and_then(Value::as_str), Some(rb.to_string().as_str()), "{e:?}");
-    // nor through a new project of his own
-    let mut o = Order::new();
-    o.create("p2", None, json!({"t:Project": {"name": "mine"}}));
-    o.link("t:Project.room", "p2", rb).link("t:Project.members", "p2", m);
-    refused(order_as(&env, m, &o).await, "remove", "a new project of his own");
-    // so B's page stays out of reach
-    let mut o = Order::new();
-    o.update(page, json!({"t:Page": {"n": 2}}));
-    assert!(cm.order(&o).await.is_err(), "B's page stays unwritable");
-    // hanging B's room under A's room: refused as well, even with write on rooms
-    let ra = rooms_under(&env, root, &["a"]).await[0];
-    let mut o = Order::new();
-    o.link("t:Project.room", a, ra);
-    env.admin.order(&o).await.unwrap();
-    env.admin.assign("t:project-room-editor", m).await.unwrap();
-    refused(order_as(&env, m, &reparent(rb, ra)).await, "remove", "B's room under A's room");
-    // with remove on rooms (and write on the project) linking and unlinking work
-    let mut o = Order::new();
-    o.create("c", None, json!({"t:Project": {"name": "C"}}));
-    let c = env.admin.order(&o).await.unwrap().created["c"];
-    let (k, _) = env.person(&format!("keeper{}", Uuid::new_v4().simple()), &[]).await;
-    env.admin.assign("t:room-mover", k).await.unwrap();
-    let mut o = Order::new();
-    o.link("t:Project.room", c, rb);
-    order_as(&env, k, &o).await.expect("remove in the room, write on the project");
-    // unlinking withdraws what lies in the room: the manager may not, the keeper may
-    let mut o = Order::new();
-    o.ops.push(json!({"op": "unlink", "id": c.to_string(), "end": "room"}));
-    refused(order_as(&env, m, &o).await, "remove", "unlinking without remove");
-    order_as(&env, k, &o).await.expect("unlinking with remove");
-    // remove on rooms without write on the other end is not enough
-    let (h, _) = env.person(&format!("handler{}", Uuid::new_v4().simple()), &[]).await;
-    env.admin.assign("t:room-handler", h).await.unwrap();
-    let mut o = Order::new();
-    o.link("t:Project.room", c, rb);
-    let e = order_as(&env, h, &o).await.unwrap_err();
-    assert_eq!((e.error_id.as_str(), e.params.get("art").and_then(Value::as_str), e.params.get("type").and_then(Value::as_str)), ("rights.denied", Some("write"), Some("t:Project")), "{e:?}");
-    // a room created in the same order (as a module does) needs create on rooms only
-    let mut o = Order::new();
-    o.create("own", None, json!({"base:Room": {"name": format!("own-{}", Uuid::new_v4().simple())}}));
-    o.link("base:Room.parent", "own", root);
-    o.create("p", None, json!({"t:Project": {"name": "own"}}));
-    o.link("t:Project.room", "p", "own");
-    order_as(&env, m, &o).await.expect("creating the room and the project together");
-    // without create on rooms: refused
-    let (ed, _) = env.person(&format!("ed{}", Uuid::new_v4().simple()), &[]).await;
-    env.admin.assign("t:project-editor", ed).await.unwrap();
-    assert!(order_as(&env, ed, &o).await.is_err(), "no room without create on rooms");
-    // the administrator holds remove and place on everything
-    let mut o = Order::new();
-    o.ops.push(json!({"op": "unlink", "id": a.to_string(), "end": "room"}));
-    o.link("t:Project.room", a, rb);
-    env.admin.order(&o).await.expect("the administrator relinks");
-}
 
-/// Known limit until rights paths go: a rights-relevant reference in the middle of a path that
-/// touches no room (`t:Project.members` in `_room.roomProject.projectMembers`) still needs only
-/// write on one end and read on the other. Whoever may write a project adds himself as a member.
-#[tokio::test]
-async fn references_in_the_middle_of_a_rights_path_stay_open() {
-    let env = env().await;
-    let (room, _, _) = project_room(&env, "t:room-any-reader").await;
-    let mut o = Order::new();
-    o.create("page", Some(room), json!({"t:Page": {"n": 1}}));
-    let page = env.admin.order(&o).await.unwrap().created["page"];
-    let (e, ce) = env.person(&format!("editor{}", Uuid::new_v4().simple()), &[]).await;
-    for p in ["t:project-editor", "t:room-any-reader"] {
-        env.admin.assign(p, e).await.unwrap();
-    }
-    assert!(ce.get_object(page, None).await.is_err(), "not a member: the page is hidden");
-    // the project of the room: the one whose room end is this room
-    let ends = env.admin.ends(room, "roomProject", 10, 0).await.unwrap();
-    let project = ends[0].id;
-    let mut o = Order::new();
-    o.link("t:Project.members", project, e);
-    ce.order(&o).await.expect("write on the project is enough for a member link");
-    assert!(ce.get_object(page, None).await.is_ok(), "known limit: membership gained by writing the project");
-}
 
 /// A module's carrier that writes rooms keeps moving them where it writes them: until modules
 /// name `place` and `remove` themselves, a carrier's unconditional write on rooms brings both in
@@ -4474,7 +3916,10 @@ async fn a_module_carrier_moves_rooms_where_it_writes_them() {
     order_as(&env, keeper, &reparent(v[0], v[1])).await.expect("the carrier moves a room within tsub");
     refused(order_as(&env, keeper, &reparent(v[1], root)).await, "place", "the carrier has no rights at root");
     let person = holder(&env, "t:room-keeper").await;
-    refused(order_as(&env, person, &reparent(v[0], tsub)).await, "remove", "a person with the carrier's profile");
+    // a person with the same profile has the same rights in tsub, but tsub itself lies in the
+    // root, where the profile gives no read
+    let e = order_as(&env, person, &reparent(v[0], tsub)).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), e.params.get("art").and_then(Value::as_str)), ("rights.denied", Some("read")), "{e:?}");
     let mut o = Order::new();
     o.create("n", Some(tsub), json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
     o.link("base:Room.parent", "n", v[1]);
@@ -4483,7 +3928,8 @@ async fn a_module_carrier_moves_rooms_where_it_writes_them() {
 
 /// The current parent of a room, read fresh.
 async fn parent_of(env: &Env, room: Uuid) -> Option<Uuid> {
-    env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap().rooms.parent.get(&room).copied().flatten()
+    let c = env.store.client().await.unwrap();
+    c.query_opt("SELECT anc_id FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND depth=1", &[&env.init.tenant, &room]).await.unwrap().map(|r| r.get(0))
 }
 
 /// The id of the live link of `reference` held by `holder`.
@@ -4493,31 +3939,9 @@ async fn link_id(env: &Env, reference: &str, holder: Uuid) -> Uuid {
     c.query_one(&format!("SELECT id FROM {table} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&env.init.tenant, &holder]).await.unwrap().get(0)
 }
 
-/// A room that has a parent is not linked to a second one: otherwise an order could treat it as
-/// lying below another room (write there, tie it over a rights path) and unlink that again before
-/// the end. Unlinking first and linking then stays the way to move it.
-#[tokio::test]
-async fn a_room_with_a_parent_gets_no_second_one() {
-    let env = env().await;
-    let root = env.rooms["root"];
-    let v = rooms_under(&env, root, &["a", "b"]).await;
-    let (a, b) = (v[0], v[1]);
-    let k = holder(&env, "t:room-mover").await;
-    env.admin.assign("t:room-any-writer", k).await.unwrap();
-    let mut o = Order::new();
-    o.link("base:Room.parent", b, a);
-    o.create("page", Some(b), json!({"t:Page": {"n": 1}}));
-    o.ops.push(json!({"op": "unlink", "id": b.to_string(), "end": "parent", "target": a.to_string()}));
-    let e = order_as(&env, k, &o).await.unwrap_err();
-    assert_eq!((e.error_id.as_str(), e.params.get("op_index").and_then(Value::as_i64)), ("room.has_parent", Some(0)), "{e:?}");
-    assert!(e.hint.is_some(), "{e:?}");
-    let e = env.admin.order(&o).await.unwrap_err();
-    assert_eq!(e.error_id(), Some("room.has_parent"), "also for the administrator: {e:?}");
-    assert_eq!(parent_of(&env, b).await, Some(root), "nothing changed");
-}
 
-/// An existing room without parent is adopted only with `remove` on rooms in it (rights at the
-/// root count, as for every room); the root never gets a parent.
+/// Every room lies in its parent (one created without a room lies in the root): moving it needs
+/// `remove` on rooms in the current parent and `place` in the new one; the root never gets a parent.
 #[tokio::test]
 async fn rooms_without_parent_and_the_root() {
     let env = env().await;
@@ -4528,14 +3952,51 @@ async fn rooms_without_parent_and_the_root() {
     let mut o = Order::new();
     o.link("base:Room.parent", orphan, tsub);
     let only = holder(&env, "t:room-place-only").await;
-    let e = refused(order_as(&env, only, &o).await, "remove", "place alone adopts nothing");
-    assert_eq!(e.params.get("room").and_then(Value::as_str), Some(orphan.to_string().as_str()), "{e:?}");
+    refused(order_as(&env, only, &o).await, "remove", "place alone moves nothing out of the root");
     let placer = holder(&env, "t:room-placer-tsub").await;
     order_as(&env, placer, &o).await.expect("remove at the root, place in tsub");
     assert_eq!(parent_of(&env, orphan).await, Some(tsub));
     let mut o = Order::new();
     o.link("base:Room.parent", root, tsub);
     assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("room.root_fixed"));
+}
+
+/// The parent link names rooms at both ends: linking it from or to anything else is refused (it
+/// would move the object); an object becomes or stops being a room only by create and delete.
+#[tokio::test]
+async fn the_parent_link_joins_rooms_only() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let (person, _) = env.person(&format!("p{}", Uuid::new_v4().simple()), &[]).await;
+    let mut o = Order::new();
+    o.link("base:Room.parent", person, tsub);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("reference.wrong_type"));
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "attach", "id": person.to_string(), "type": "base:Room", "values": {"name": "no"}}));
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("object.fixed_room"));
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "detach", "id": tsub.to_string(), "type": "base:Room"}));
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("object.fixed_room"));
+}
+
+/// A profile assigned in a room acts from that room down, and the assignment lists its room.
+#[tokio::test]
+async fn an_assignment_acts_from_its_room() {
+    let env = env().await;
+    let (root, tsub) = (env.rooms["root"], env.rooms["tsub"]);
+    let (id, lea) = env.person(&format!("lea{}", Uuid::new_v4().simple()), &[]).await;
+    let a = env.admin.assign_in("t:read-persons", id, tsub).await.unwrap();
+    let listed = env.admin.assignments(Some(id)).await.unwrap();
+    let row = listed.iter().find(|v| v["id"] == json!(a)).expect("listed");
+    assert_eq!(row["room"], json!(tsub));
+    let mut o = Order::new();
+    o.create("in", Some(tsub), json!({"base:Person": {"firstName": "In", "lastName": "Sub"}}));
+    o.create("out", Some(root), json!({"base:Person": {"firstName": "Out", "lastName": "Root"}}));
+    let r = env.admin.order(&o).await.unwrap();
+    assert!(lea.get_object(r.created["in"], None).await.is_ok(), "readable in the assignment's room");
+    assert_eq!(lea.get_object(r.created["out"], None).await.unwrap_err().status(), Some(404), "not above it");
+    let unknown = env.admin.assign_in("t:read-persons", id, Uuid::new_v4()).await.unwrap_err();
+    assert_eq!(unknown.error_id(), Some("room.unknown"));
 }
 
 /// Two orders that would close a cycle crosswise: the room tree is changed one order at a time
@@ -4555,99 +4016,7 @@ async fn crosswise_moves_do_not_close_a_cycle() {
     }
 }
 
-/// A cycle an earlier version let in is repaired by unlinking and linking: rights at the root
-/// reach rooms whose parents do not lead to it, also without the guardian role.
-#[tokio::test]
-async fn a_cycle_from_an_earlier_version_can_be_repaired() {
-    let env = env().await;
-    let root = env.rooms["root"];
-    let p = rooms_under(&env, root, &["p"]).await[0];
-    let c = rooms_under(&env, p, &["c"]).await[0];
-    let table = i3cm_store::schema::ref_table(env.store.model.ref_def("base:Room.parent").unwrap());
-    let db = env.store.client().await.unwrap();
-    db.execute(&format!("UPDATE {table} SET b_id=$3 WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&env.init.tenant, &p, &c]).await.unwrap();
-    assert_eq!(parent_of(&env, p).await, Some(c), "the cycle is in");
-    let k = holder(&env, "t:room-mover").await;
-    order_as(&env, k, &reparent(p, root)).await.expect("unlinked and linked to the root");
-    let ctx = env.store.ctx(env.init.tenant, k).await.unwrap();
-    assert_eq!(ctx.rooms.path(c).unwrap(), vec![root, p, c], "the chain reaches the root again");
-}
 
-/// Deleting an object at the other end ends its rights-relevant link to a room without `remove`
-/// in the room: deleting withdraws, it grants nothing (a deliberate exception).
-#[tokio::test]
-async fn deleting_ends_a_room_link_without_remove() {
-    let env = env().await;
-    let (room, _, _) = project_room(&env, "t:room-any-reader").await;
-    let project = env.admin.ends(room, "roomProject", 10, 0).await.unwrap()[0].id;
-    let d = holder(&env, "t:project-deleter").await;
-    let mut o = Order::new();
-    o.delete(project);
-    order_as(&env, d, &o).await.expect("delete on the project is enough");
-    assert!(env.admin.ends(room, "roomProject", 10, 0).await.unwrap().is_empty(), "the link ended");
-}
-
-/// More ways to the same checks: unlinking by link id and by end with `target`, several moves in
-/// one order, blocks on remove and place, a refused move keeps the old parent, a room of the same
-/// order that is unlinked again, and conditions that cannot give remove at all.
-#[tokio::test]
-async fn room_moves_by_every_way_of_unlinking() {
-    let env = env().await;
-    let (root, tsub) = (env.rooms["root"], env.rooms["tsub"]);
-    let v = rooms_under(&env, root, &["x", "y"]).await;
-    let (x, y) = (v[0], v[1]);
-    let editor = holder(&env, "t:project-room-editor").await;
-    let mover = holder(&env, "t:room-mover").await;
-    // by link id: parent
-    let mut o = Order::new();
-    o.unlink("base:Room.parent", link_id(&env, "base:Room.parent", x).await);
-    o.link("base:Room.parent", x, y);
-    refused(order_as(&env, editor, &o).await, "remove", "unlink by id without remove");
-    order_as(&env, mover, &o).await.expect("unlink by id with remove");
-    assert_eq!(parent_of(&env, x).await, Some(y));
-    // by end with target
-    let mut o = Order::new();
-    o.ops.push(json!({"op": "unlink", "id": x.to_string(), "end": "parent", "target": y.to_string()}));
-    o.link("base:Room.parent", x, root);
-    refused(order_as(&env, editor, &o).await, "remove", "unlink by end and target without remove");
-    order_as(&env, mover, &o).await.expect("by end and target with remove");
-    // by link id: a rights-relevant reference to a room
-    let mut o = Order::new();
-    o.create("p", None, json!({"t:Project": {"name": "P"}}));
-    o.link("t:Project.room", "p", y);
-    let p = env.admin.order(&o).await.unwrap().created["p"];
-    let mut o = Order::new();
-    o.unlink("t:Project.room", link_id(&env, "t:Project.room", p).await);
-    refused(order_as(&env, editor, &o).await, "remove", "unlink a room link by id without remove");
-    order_as(&env, mover, &o).await.expect("with remove");
-    // several moves in one order: x under y, then y under x
-    let mut o = reparent(x, y);
-    o.ops.extend(reparent(y, x).ops);
-    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("room.cycle"));
-    // a refused move keeps the old parent (the unlink before it goes back too)
-    let r = holder(&env, "t:room-remover-only").await;
-    refused(order_as(&env, r, &reparent(x, y)).await, "place", "remove without place");
-    assert_eq!(parent_of(&env, x).await, Some(root), "the old parent stays");
-    // a block on remove in the old parent, a block on place in the new one
-    order_as(&env, mover, &reparent(x, tsub)).await.unwrap();
-    refused(order_as(&env, holder(&env, "t:room-remove-blocked-tsub").await, &reparent(x, root)).await, "remove", "blocked remove in tsub");
-    refused(order_as(&env, holder(&env, "t:room-place-blocked-tsub").await, &reparent(y, tsub)).await, "place", "blocked place in tsub");
-    // a room of this order, hung in and unlinked again before it lands elsewhere
-    let mut o = Order::new();
-    o.create("n", None, json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
-    o.link("base:Room.parent", "n", y);
-    o.ops.push(json!({"op": "unlink", "id": "n", "end": "parent"}));
-    o.link("base:Room.parent", "n", root);
-    let n = order_as(&env, editor, &o).await.expect("create, link, unlink, link").created["n"];
-    assert_eq!(parent_of(&env, n).await, Some(root));
-    // a condition never gives remove, nor does a block on place take one
-    let mut c: Catalog = serde_json::from_str(&std::fs::read_to_string(i3cm_server::test_catalog()).unwrap()).unwrap();
-    c.modules.iter_mut().find(|m| m.name == "base").unwrap().profiles.push(serde_json::from_value(json!({"name": "base:cond-remover", "rights": [{"sign": "+", "art": ["remove"], "types": ["base:Room"], "room": "root", "when": "name = 'x'"}]})).unwrap());
-    assert_eq!(Model::new(c).unwrap_err().error_id, "profile.conditional_art");
-    let mut c: Catalog = serde_json::from_str(&std::fs::read_to_string(i3cm_server::test_catalog()).unwrap()).unwrap();
-    c.modules.iter_mut().find(|m| m.name == "base").unwrap().profiles.push(serde_json::from_value(json!({"name": "base:cond-place-block", "rights": [{"sign": "block", "art": ["place"], "types": ["base:Room"], "room": "root", "when": "name = 'x'"}]})).unwrap());
-    assert_eq!(Model::new(c).unwrap_err().error_id, "profile.conditional_sign");
-}
 
 /// A carrier that writes rooms only through a group it is a member of moves them all the same;
 /// a person in the same group does not.
@@ -4655,149 +4024,20 @@ async fn room_moves_by_every_way_of_unlinking() {
 async fn a_carrier_moves_rooms_with_the_rights_of_its_groups() {
     let env = env().await;
     let tsub = env.rooms["tsub"];
-    let v = rooms_under(&env, tsub, &["s1", "s2"]).await;
+    let v = rooms_under(&env, tsub, &["s1", "s2", "s3"]).await;
     let g = env.group(&format!("keepers-{}", Uuid::new_v4().simple()), None).await;
     env.admin.assign("t:room-keeper", g).await.unwrap();
     let helper = env.store.module_carrier(env.init.tenant, "t", "t:helper").await.unwrap();
     env.add_member(g, helper).await;
     let (p, _) = env.person(&format!("member{}", Uuid::new_v4().simple()), &[g]).await;
-    refused(order_as(&env, p, &reparent(v[0], v[1])).await, "remove", "a person in the group");
+    // rights come from profiles alone: the carrier and a person in the group move alike
     order_as(&env, helper, &reparent(v[0], v[1])).await.expect("the carrier through its group");
+    order_as(&env, p, &reparent(v[0], v[2])).await.expect("a person in the group");
 }
 
-/// A room created under a conditional `create` is hung in on that right as well; the condition is
-/// decided on the end state of the order. A stranger learns nothing about a room's parent.
-#[tokio::test]
-async fn a_room_created_under_a_condition_is_hung_in_and_strangers_learn_nothing() {
-    let env = env().await;
-    let root = env.rooms["root"];
-    let y = rooms_under(&env, root, &["y"]).await[0];
-    let c = holder(&env, "t:room-cond-creator").await;
-    for (name, ok) in [("ok", true), ("no", false)] {
-        let mut o = Order::new();
-        o.create("n", None, json!({"base:Room": {"name": name}}));
-        o.link("base:Room.parent", "n", y);
-        let r = order_as(&env, c, &o).await;
-        assert_eq!(r.is_ok(), ok, "{name}: {r:?}");
-        if let Err(e) = r {
-            assert_eq!(e.error_id, "rights.denied", "{e:?}");
-        }
-    }
-    // no rights: rights.denied, whether the room has a parent or not
-    let (s, _) = env.person(&format!("stranger{}", Uuid::new_v4().simple()), &[]).await;
-    let mut o = Order::new();
-    o.link("base:Room.parent", y, root);
-    assert_eq!(order_as(&env, s, &o).await.unwrap_err().error_id, "rights.denied");
-    let mut o = Order::new();
-    o.link("base:Room.parent", root, y);
-    assert_eq!(order_as(&env, s, &o).await.unwrap_err().error_id, "rights.denied");
-}
 
-/// A context used for two orders reads the room tree again in the second: a parent changed by
-/// someone else in between is seen, and the cycle it would close is refused.
-#[tokio::test]
-async fn a_context_used_again_reads_the_room_tree_again() {
-    let env = env().await;
-    let root = env.rooms["root"];
-    let v = rooms_under(&env, root, &["a", "b", "c"]).await;
-    let (a, b, c) = (v[0], v[1], v[2]);
-    let mut ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
-    let run = |o: &Order| serde_json::from_value::<i3cm_store::Order>(serde_json::to_value(o).unwrap()).unwrap();
-    env.store.execute(&mut ctx, &run(&reparent(c, a))).await.expect("first order on the context");
-    env.admin.order(&reparent(a, b)).await.expect("someone else hangs a under b");
-    let e = env.store.execute(&mut ctx, &run(&reparent(b, a))).await.unwrap_err();
-    assert_eq!(e.error_id, "room.cycle", "{e:?}");
-}
 
-/// A block whose condition starts with `_room`: a reader of all deadlines does not see those in
-/// rooms of projects they are a member of.
-#[tokio::test]
-async fn block_with_a_room_condition() {
-    let env = env().await;
-    let (room, member, cm) = project_room(&env, "t:room-deadline-block").await;
-    env.admin.assign("t:deadline-reader", member).await.unwrap();
-    let mut o = Order::new();
-    o.create(
-        "in",
-        Some(room),
-        json!({"t:Deadline": {"label": "in", "due": "2026-01-01"}}),
-    );
-    o.create(
-        "out",
-        None,
-        json!({"t:Deadline": {"label": "out", "due": "2026-01-01"}}),
-    );
-    let r = env.admin.order(&o).await.unwrap();
-    assert_eq!(
-        cm.get_object(r.created["in"], None)
-            .await
-            .unwrap_err()
-            .status(),
-        Some(404),
-        "blocked in the project room"
-    );
-    assert!(
-        cm.get_object(r.created["out"], None).await.is_ok(),
-        "readable elsewhere"
-    );
-    let v = cm
-        .get_q_value("/types/t:Deadline/objects", &[])
-        .await
-        .unwrap();
-    let ids: Vec<&str> = v
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x["id"].as_str().unwrap())
-        .collect();
-    assert!(
-        ids.contains(&r.created["out"].to_string().as_str())
-            && !ids.contains(&r.created["in"].to_string().as_str()),
-        "{v}"
-    );
-}
 
-/// `may("create@…")` counts a create right whose condition starts with `_room`: it holds for the
-/// room asked about, not for another room.
-#[tokio::test]
-async fn may_create_counts_room_conditions() {
-    let env = env().await;
-    let (room, member, _cm) = project_room(&env, "t:room-page-creator").await;
-    let ctx = env.store.ctx(env.init.tenant, member).await.unwrap();
-    let c = env.store.client().await.unwrap();
-    assert!(
-        env.store
-            .may_on(&**c, &ctx, room, i3cm_core::Art::Create, Some("t:Page"))
-            .await
-            .unwrap(),
-        "member's project room"
-    );
-    assert!(
-        !env.store
-            .may_on(
-                &**c,
-                &ctx,
-                env.rooms["root"],
-                i3cm_core::Art::Create,
-                Some("t:Page")
-            )
-            .await
-            .unwrap(),
-        "not the root room"
-    );
-    assert!(
-        env.store
-            .may_on(
-                &**c,
-                &ctx,
-                room,
-                i3cm_core::Art::Create,
-                Some("t:Page+t:Page")
-            )
-            .await
-            .is_ok()
-    );
-}
 
 /// A day (`today()`, a date, a day plus days) compared with a point in time is read in the
 /// tenant's zone, whatever zone the database session has.
@@ -4934,93 +4174,7 @@ async fn days_against_points_in_time_use_the_tenant_zone_not_the_session_zone() 
     }
 }
 
-/// `_createdBy` as the last step of a path: the leave requests whose applicant the caller created.
-#[tokio::test]
-async fn created_by_at_the_end_of_a_path() {
-    let m = test_model();
-    let e = i3cm_core::paths::rights_cond(&m, "t:LeaveRequest", "applicant._createdBy = %me");
-    assert!(e.is_ok(), "{e:?}");
-    let env = env().await;
-    let (u, cu) = env.person(&format!("creator{}", Uuid::new_v4().simple()), &[]).await;
-    env.admin.assign("t:person-creator", u).await.unwrap();
-    env.admin.assign("t:own-applicant", u).await.unwrap();
-    let mut o = Order::new();
-    o.create("mine", None, json!({"base:Person": {"firstName": "Kim", "lastName": "Own"}}));
-    let mine = cu.order(&o).await.unwrap().created["mine"];
-    let mut o = Order::new();
-    o.create("theirs", None, json!({"base:Person": {"firstName": "Kim", "lastName": "Other"}}));
-    o.create("a", None, json!({"t:LeaveRequest": {"days": 1, "status": "open"}}));
-    o.link("t:LeaveRequest.applicant", "a", mine);
-    o.create("b", None, json!({"t:LeaveRequest": {"days": 2, "status": "open"}}));
-    o.link("t:LeaveRequest.applicant", "b", "theirs");
-    let r = env.admin.order(&o).await.unwrap();
-    assert!(cu.get_object(r.created["a"], None).await.is_ok(), "applicant created by the caller");
-    assert_eq!(cu.get_object(r.created["b"], None).await.unwrap_err().status(), Some(404), "applicant created by someone else");
-}
 
-/// `today()` is the calendar day in the tenant's time zone (summer time included), at the
-/// store's clock, in queries and in rights conditions alike; only administrators set the zone.
-#[tokio::test]
-async fn today_follows_the_time_zone_of_the_tenant() {
-    let env = env().await;
-    let mut o = Order::new();
-    o.create("d15", None, json!({"t:Deadline": {"label": "fifteenth", "due": "2026-01-15"}}));
-    o.create("d16", None, json!({"t:Deadline": {"label": "sixteenth", "due": "2026-01-16"}}));
-    o.create("s15", None, json!({"t:Deadline": {"label": "summer fifteenth", "due": "2026-07-15"}}));
-    o.create("s16", None, json!({"t:Deadline": {"label": "summer sixteenth", "due": "2026-07-16"}}));
-    let r = env.admin.order(&o).await.unwrap();
-    let id = |k: &str| r.created[k].to_string();
-    let today = |c: Client| async move {
-        let v = c.get_q_value("/types/t:Deadline/objects", &[("where", "due = today()")]).await.unwrap();
-        let mut ids: Vec<String> = v.as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect();
-        ids.sort();
-        ids
-    };
-    let put = |token: String, body: Value| {
-        let base = env.admin.base_url().to_string();
-        async move {
-            let r = reqwest::Client::new().put(format!("{base}/v1/tenant/time-zone")).bearer_auth(token).json(&body).send().await.unwrap();
-            let code = r.status().as_u16();
-            (code, r.json::<Value>().await.unwrap_or(Value::Null))
-        }
-    };
-    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
-    // 23:30 UTC on the 15th is 00:30 on the 16th in Berlin (winter)
-    env.store.set_test_clock(Some(at("2026-01-15T23:30:00Z")));
-    assert_eq!(today(env.admin.clone()).await, vec![id("d15")], "UTC: still the 15th");
-    let (code, v) = put(env.admin.token().to_string(), json!({"timeZone": "Europe/Berlin"})).await;
-    assert_eq!((code, v["timeZone"].as_str()), (200, Some("Europe/Berlin")), "{v}");
-    assert_eq!(today(env.admin.clone()).await, vec![id("d16")], "Berlin: the 16th");
-    // summer: 22:30 UTC is 00:30 the next day in Berlin
-    env.store.set_test_clock(Some(at("2026-07-15T22:30:00Z")));
-    assert_eq!(today(env.admin.clone()).await, vec![id("s16")], "Berlin in summer: the 16th");
-    // rights condition: a reader of deadlines due up to today sees the 16th at 00:30 local time
-    let (reader, cr) = env.person(&format!("due{}", Uuid::new_v4().simple()), &[]).await;
-    env.admin.assign("t:due-reader", reader).await.unwrap();
-    assert!(cr.get_object(r.created["s16"], None).await.is_ok(), "due today in Berlin");
-    env.store.set_test_clock(Some(at("2026-07-14T21:30:00Z")));
-    assert_eq!(cr.get_object(r.created["s16"], None).await.unwrap_err().status(), Some(404), "23:30 the day before");
-    // without a zone of its own the server's setting counts: a fixed offset has no summer time
-    let (code, _) = put(env.admin.token().to_string(), json!({"timeZone": null})).await;
-    assert_eq!(code, 200);
-    env.store
-        .set_test_default_zone(i3cm_store::Zone::Offset(3600));
-    env.store.set_test_clock(Some(at("2026-07-15T22:30:00Z")));
-    let fixed = today(env.admin.clone()).await;
-    env.store.set_test_default_zone(i3cm_store::Zone::Offset(0));
-    assert_eq!(
-        fixed,
-        vec![id("s15")],
-        "+01:00 without summer time: still the 15th"
-    );
-    // only administrators set it; unknown names are refused
-    let (_, cu) = env.person(&format!("plain{}", Uuid::new_v4().simple()), &[]).await;
-    let (code, v) = put(cu.token().to_string(), json!({"timeZone": "Europe/Berlin"})).await;
-    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
-    let (code, v) = put(env.admin.token().to_string(), json!({"timeZone": "Mars/Olympus"})).await;
-    assert_eq!((code, v["error_id"].as_str()), (400, Some("tenant.bad_time_zone")), "{v}");
-    env.store.set_test_clock(None);
-}
 
 /// Orders name what they wrote (`_written`); `objects/batch` brings references on request; a
 /// period on an attribute combines with `where`; an end pages with `I3cm-Next`.
@@ -5085,8 +4239,9 @@ async fn written_batch_references_combined_filters_and_end_paging() {
     let big = v["created"]["big"].as_str().unwrap().to_string();
     let v: Value = post("/v1/objects/batch", json!({"ids": [big], "references": true})).await.unwrap().json().await.unwrap();
     assert_eq!(v["objects"][0]["referencesTruncated"], json!(["pages"]), "the admin reads all 101: {v}");
+    // (pages are parts of the scan: a block keeps them from the reader)
     let (rid, reader) = env.person("scanreader", &[]).await;
-    env.admin.assign("t:scan-editor", rid).await.unwrap();
+    env.admin.assign("t:scan-not-pages", rid).await.unwrap();
     let r = http.post(format!("{base}/v1/objects/batch")).bearer_auth(reader.token()).json(&json!({"ids": [big], "references": true})).send().await.unwrap();
     let v: Value = r.json().await.unwrap();
     assert!(v["objects"][0].get("referencesTruncated").is_none(), "nothing readable was cut: {v}");

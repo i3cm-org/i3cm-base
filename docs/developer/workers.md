@@ -9,8 +9,8 @@ network or the file system; everything goes through its host.
   the API with its own token and rights.
 - In the **kernel** a worker runs without tools, on inputs the caller may read: as a **preview**
   (`POST /v1/workers/{name}/preview`), where nothing is stored, or from **module code** with
-  `run-worker` (WIT `i3cm:module@0.7.0`), inside the module's order: each file the worker writes
-  becomes an upload of the caller that the same order assigns as content. A worker that declares
+  `run-worker` (WIT `i3cm:module@0.7.0` and later), inside the module's order: each file the worker
+  writes comes back as a pickup ticket that the same order attaches as content. A worker that declares
   tools runs in neither (`worker.needs_tools`).
 
 Limits in the kernel: 256 MiB of memory (`worker.out_of_memory` when the worker needs more), 16

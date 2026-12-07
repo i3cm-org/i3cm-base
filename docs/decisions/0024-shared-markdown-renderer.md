@@ -1,4 +1,4 @@
-# 0016 — Markdown is rendered by one shared renderer with a fixed sanitiser profile
+# 0024 — Markdown is rendered by one shared renderer with a fixed sanitiser profile
 
 - Status: proposed
 - Date: 2026-12-06
@@ -35,3 +35,5 @@ load images from elsewhere.
 - Some Markdown is shown as text: raw HTML and links with other schemes.
 - Changing the profile changes every view of Markdown at once; it is a decision, not a setting of
   one view.
+- It complements [0020](0020-stored-content-is-never-run-as-a-page.md): stored files are never
+  run as a page, and Markdown shown inside the frame cannot act either.

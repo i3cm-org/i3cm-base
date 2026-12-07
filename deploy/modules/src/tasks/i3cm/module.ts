@@ -9,8 +9,6 @@ export const profiles: ProfileDef[] = [
   { name: "worker", includes: ["tasks:reader"], rights: [
     { sign: "+", art: ["write", "create", "delete"], types: ["tasks:Task", "tasks:Deadline"], room: "root" },
     { sign: "+", art: ["place", "remove"], types: ["tasks:Task", "tasks:Deadline"], room: "root" } ] },
-  { name: "assignee", rights: [
-    { sign: "+", art: ["read", "write"], types: ["tasks:Task", "tasks:Deadline"], room: "root", when: "assignees = %me" } ] },
 ];
 /** Code in ops/: `complete` marks a task done, sets doneAt and creates the next occurrence of a series. */
 export const operations: OperationDef[] = [ { name: "complete" } ];

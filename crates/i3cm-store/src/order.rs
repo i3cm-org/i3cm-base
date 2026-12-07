@@ -4,7 +4,8 @@
 //! everything and rolls back.
 
 use crate::context::{db, Ctx};
-use crate::read::{state_of, types_of};
+use crate::read::{anc_path, state_of, types_of};
+use i3cm_core::rights::{one, Places};
 use crate::schema::{col, ref_table, type_table};
 use crate::sql::{param, refs, Param};
 use crate::Store;
@@ -61,7 +62,21 @@ pub enum Op {
         type_name: String,
     },
     Delete { id: String },
-    Move { id: String, room: String },
+    /// Freeze the object with its parts at the end of the order: from then on its data stay as
+    /// they are (derived texts excepted).
+    Freeze { id: String },
+    /// Put the object into room `room` and take it out of `from` (where it lies in exactly one
+    /// room of its own, `from` may be left out). For a room: hang it under `room`.
+    Move {
+        id: String,
+        room: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Put the object into one more room.
+    Place { id: String, room: String },
+    /// Take the object out of one of its rooms (not the last one).
+    Remove { id: String, room: String },
     Link {
         reference: String,
         from: String,
@@ -82,14 +97,18 @@ pub enum Op {
         target: Option<String>,
     },
     /// New content version of an object, in the same order as structure changes: from a
-    /// completed upload (`upload`), or as base64 (transition, small contents only).
+    /// pickup ticket (`ticket`), or as base64 (transition, small contents only).
     Content {
         id: String,
-        /// Taken from the upload when not given (an upload opened with `mediaType`).
+        /// Taken from the upload when not given (an upload sent with `mediaType`).
         #[serde(rename = "mediaType", default, skip_serializing_if = "Option::is_none")]
         media_type: Option<String>,
         #[serde(default)]
         filename: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<String>,
+        /// The older name of `ticket` (module code built against `i3cm:module@0.7.0` passes the
+        /// string `put-upload` gave it here).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upload: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,7 +123,7 @@ pub enum Op {
         content: Option<String>,
     },
     /// Internal (writing files through views, `sed -i`): new content version from a stored blob
-    /// (`staged`: bytes waiting in the file store's staging area, linked in on commit).
+    /// (`staged`: a staging copy of the bytes, put at the tenant's blob if it is missing).
     #[serde(skip_deserializing)]
     SetContent { id: String, sha256: String, media_type: String, size: i64, filename: Option<String>, staged: Option<String> },
     /// Internal: new version of a text.
@@ -231,7 +250,7 @@ pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i6
             w.truncated = true;
             break;
         }
-        let deleted = matches!(crate::read::state_of(c, ctx.tenant, *id, None).await?, Some((_, Some(_))) | None);
+        let deleted = crate::read::state_of(c, ctx.tenant, *id, None).await?.is_none_or(|s| s.deleted.is_some());
         if deleted {
             if new_objects.contains(id) {
                 // created and deleted in the same order: nothing to reload
@@ -275,6 +294,9 @@ pub(crate) struct Exec<'a> {
     pub(crate) local: HashMap<String, Uuid>,
     pub(crate) new_objects: BTreeSet<Uuid>,
     pub(crate) touched: BTreeSet<Uuid>,
+    /// Objects at a lookup end of a link made or ended in this order: they get no version, only
+    /// their cardinalities are checked on the end state.
+    pub(crate) ends: BTreeSet<Uuid>,
     pub(crate) detached: BTreeSet<Uuid>,
     pub(crate) links: Vec<Uuid>,
     /// Links ended in this order.
@@ -283,55 +305,47 @@ pub(crate) struct Exec<'a> {
     /// uses handles).
     pub(crate) inline_limit: Option<usize>,
     pub(crate) warnings: Vec<Value>,
-    /// Uploads assigned in this order: (upload, sha256), linked into the file store on commit.
+    /// Content bytes this order staged: (staging id, sha256), removed after the order ends.
     pub(crate) promote: Vec<(String, String)>,
     /// Existing objects locked by this order (row lock on `object` until commit).
     pub(crate) locked: BTreeSet<Uuid>,
-    /// Rights granted only under a condition (`create`/`place` with `when`): checked on the end
-    /// state of the order, per object, art, type and the room path the right was asked for.
-    pub(crate) deferred: Vec<Deferred>,
-    /// The acting identity, shared by the deferred rights it records (taken once).
-    pub(crate) actor: std::sync::OnceLock<std::sync::Arc<i3cm_core::rights::Subject>>,
+    /// Locked objects whose version (`_version`) this order has raised: placing an object locks it
+    /// without a new version.
+    pub(crate) bumped: BTreeSet<Uuid>,
+    /// What gets frozen at the end of the order.
+    pub(crate) to_freeze: Freezing,
 }
 
-/// A conditional right to decide on the end state: object, art, type, room path asked for, and
-/// the identity that used it (a module's carrier inside an order of someone else, say).
-pub(crate) type Deferred = (Uuid, Art, String, Vec<Uuid>, std::sync::Arc<i3cm_core::rights::Subject>);
+/// What an order freezes at its end, and what that checks then.
+#[derive(Default)]
+pub(crate) struct Freezing {
+    /// Objects to freeze with their parts: marked by `freeze`, or created with `@autoFreeze`.
+    marked: BTreeSet<Uuid>,
+    /// Those of them marked by `freeze` (blocks on `freeze` count for their parts).
+    explicit: BTreeSet<Uuid>,
+    /// Objects that existed before the order and were attached as parts in it, with their own
+    /// placements then: frozen with a whole they need `freeze` on their own types.
+    attached: BTreeMap<Uuid, Vec<Vec<Uuid>>>,
+}
 
-/// Check conditional rights recorded in an order on its end state, each for the identity that
-/// used it: `ctx` (the order's identity, as the order ends) or, for entries of another
-/// account (a carrier), `ctx` with that account's rights as they were when it acted.
-pub(crate) async fn check_deferred_list(store: &Store, tx: &tokio_postgres::Client, ctx: &Ctx, new_objects: &BTreeSet<Uuid>, list: &[Deferred]) -> Result<()> {
-    // each right is checked for the identity that used it, on the order's end state: a carrier's
-    // conditional right holds for the carrier, not for whoever called the module
-    let mut others: HashMap<Uuid, Ctx> = HashMap::new();
-    for (id, art, t, path, who) in list {
-        let ctx = if who.account == ctx.subject.account {
-            ctx
-        } else {
-            &*others.entry(who.account).or_insert_with(|| {
-                let mut c = ctx.clone();
-                c.subject = (**who).clone();
-                c
-            })
-        };
-        // the condition is evaluated for the room it was asked for, on the object as it is at
-        // the end; an object deleted again in the order cannot show that the condition held
-        let live = matches!(state_of(tx, ctx.tenant, *id, None).await?, Some((_, None)));
-        let mut ok = live && (ctx.subject.may(*art, t, path) || store.may_obj(tx, ctx, *art, t, path, *id).await?);
-        // an object of this order placed under a condition may also be covered by create
-        if live && !ok && *art == Art::Place && new_objects.contains(id) {
-            ok = ctx.subject.may(Art::Create, t, path) || store.may_obj(tx, ctx, Art::Create, t, path, *id).await?;
-        }
-        if !ok {
-            return Err(denied(*art, t).with("id", id.to_string()).hint("the right holds only under its condition, checked on the end state of the order"));
-        }
+/// One end of a reference in a rights check: object, where it lies, its types.
+type End3<'a> = (Uuid, &'a Places, &'a BTreeMap<String, bool>);
+
+/// The level of a placement through wholes: 0 for one of the object's own, the level of
+/// `whole:<reference>:<level>`, 1 for a placement through a whole of an earlier version.
+fn origin_level(origin: &str) -> usize {
+    if !origin.starts_with("whole") {
+        return 0;
     }
-    Ok(())
+    i3cm_core::catalog::whole_level(origin).unwrap_or(1)
 }
 
-/// One end of a reference in a rights check: object, its room path, its types.
-type End3<'a> = (Uuid, &'a [Uuid], &'a BTreeMap<String, bool>);
+/// The highest level a placement through wholes counts to (rights reach only the first few).
+const MAX_WHOLE_LEVEL: usize = 16;
+
+fn not_found(id: Uuid) -> BaseError {
+    BaseError::not_found("object.not_found", "object not found").with("id", id.to_string())
+}
 
 fn denied(art: Art, t: &str) -> BaseError {
     BaseError::not_found("rights.denied", "not allowed or not found").with("art", art.as_str()).with("type", t)
@@ -360,23 +374,15 @@ impl Store {
         if order.ops.is_empty() {
             return Err(BaseError::invalid("order.empty", "order without operations"));
         }
-        // a context used for an earlier order: its room tree is read again under the lock
-        ctx.rooms.fresh = false;
-        let rooms_before = ctx.rooms.clone();
         let mut sess = self.begin(ctx, &crate::session::Audit::default()).await?;
         for (i, op) in order.ops.iter().enumerate() {
             if let Err(e) = sess.apply(self, ctx, op).await {
                 sess.discard_staged(self);
                 sess.abort().await;
-                ctx.rooms = rooms_before;
                 return Err(e.with("op_index", i));
             }
         }
-        let res = sess.finish(self, ctx, !order.dry_run).await;
-        if res.is_err() || order.dry_run {
-            ctx.rooms = rooms_before;
-        }
-        res
+        sess.finish(self, ctx, !order.dry_run).await
     }
 }
 
@@ -400,75 +406,231 @@ impl Exec<'_> {
         Uuid::parse_str(s).map_err(|_| BaseError::invalid("order.unknown_ref", "neither a UUID nor a local reference").with("id", s))
     }
 
-    fn check(&self, art: Art, t: &str, path: &[Uuid]) -> Result<()> {
-        if self.ctx.subject.may(art, t, path) { Ok(()) } else { Err(denied(art, t)) }
+    fn check(&self, art: Art, t: &str, places: &Places) -> Result<()> {
+        if self.ctx.subject.may(art, t, places) { Ok(()) } else { Err(denied(art, t)) }
     }
 
-    /// Like `check`, for an existing object: rights paths count too (read, write, delete).
-    async fn allowed_on(&self, art: Art, t: &str, path: &[Uuid], id: Uuid) -> Result<bool> {
-        self.store.may_obj(self.tx, self.ctx, art, t, path, id).await
+    /// Like `check`, for an existing object (rights inherited from a whole count too).
+    async fn allowed_on(&self, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
+        self.store.may_obj(self.tx, self.ctx, art, t, places, id).await
     }
 
-    /// A block with a condition on `art` that holds for object `id` in a room with this path (on
-    /// any type it carries, supertypes included): the type it names.
-    async fn cond_blocked(&self, art: Art, id: Uuid, path: &[Uuid]) -> Result<Option<String>> {
-        self.store.blocked_on(self.tx, self.ctx, art, id, path).await
+    /// Rights to put object `x` into a room with ancestors `path` (`Art::Place`) or take it out
+    /// of one (`Art::Remove`): the art per explicit type of the object (a right on `*` covers
+    /// every type; a right on a supertype does not move a subtype object; a block on any type of
+    /// the object, implied ones and supertypes included, stops it). An object created in this
+    /// order is placed with create in the room as well.
+    async fn check_placing(&self, x: Uuid, art: Art, path: &[Uuid]) -> Result<()> {
+        let types = types_of(self.tx, self.tenant(), x, None).await?;
+        let mut explicit: Vec<&str> = types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t.as_str()).collect();
+        if explicit.is_empty() {
+            explicit.push(ANY);
+        }
+        let places = one(path);
+        let new = self.new_objects.contains(&x);
+        if let Some(t) = types.keys().flat_map(|t| self.m.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).find(|t| {
+            matches!(self.ctx.subject.decide(art, t, &places), i3cm_core::rights::Decision::Blocked { .. })
+        }) {
+            return Err(denied(art, &t));
+        }
+        for t in explicit {
+            let ok = self.ctx.subject.may(art, t, &places) || (art == Art::Place && new && t != ANY && self.ctx.subject.may(create_art(t), t, &places));
+            if !ok {
+                return Err(denied(art, t));
+            }
+        }
+        Ok(())
     }
 
-    /// Rights to take an object and its parts (transitively) out of room path `from` and put
-    /// them into `to`: remove and place per explicit type of each (a right on `*` covers every
-    /// type; a right on a supertype does not move a subtype object; a block on any type of the
-    /// object, implied ones and supertypes included, stops it). An object
-    /// created in this order needs no remove, and create in the target serves instead of place.
-    async fn check_relocate(&mut self, id: Uuid, from: &[Uuid], to: &[Uuid]) -> Result<()> {
-        let mut todo = vec![id];
+    /// The current placements of `id`: (room, origin).
+    async fn placements(&self, id: Uuid) -> Result<Vec<(Uuid, String)>> {
+        Ok(self
+            .tx
+            .query("SELECT room_id, origin FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL ORDER BY room_id, origin", &[&self.tenant(), &id])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect())
+    }
+
+    /// One change row per object and kind and order (the shipper finds placements this way).
+    async fn note_change(&self, id: Uuid, kind: i16) -> Result<()> {
+        self.tx
+            .execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", &[&self.tenant(), &id, &self.txn, &kind])
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// Put `id` into `room` with `origin` (nothing if it lies there with that origin already).
+    async fn add_placement(&self, id: Uuid, room: Uuid, origin: &str) -> Result<bool> {
+        let n = self
+            .tx
+            .execute(
+                "INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+                &[&self.tenant(), &id, &room, &origin, &self.txn],
+            )
+            .await
+            .map_err(db)?;
+        if n > 0 {
+            self.note_change(id, 1).await?;
+        }
+        Ok(n > 0)
+    }
+
+    /// Take `id` out of `room` for `origin` (a placement made in this order goes without trace).
+    async fn close_placement(&self, id: Uuid, room: Uuid, origin: &str) -> Result<bool> {
+        let t = self.tenant();
+        let gone = self
+            .tx
+            .execute("DELETE FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND room_id=$3 AND origin=$4 AND valid_from=$5 AND valid_to IS NULL", &[&t, &id, &room, &origin, &self.txn])
+            .await
+            .map_err(db)?;
+        let closed = self
+            .tx
+            .execute("UPDATE object_room SET valid_to=$5 WHERE tenant_id=$1 AND object_id=$2 AND room_id=$3 AND origin=$4 AND valid_to IS NULL", &[&t, &id, &room, &origin, &self.txn])
+            .await
+            .map_err(db)?;
+        if gone + closed > 0 {
+            self.note_change(id, 1).await?;
+        }
+        Ok(gone + closed > 0)
+    }
+
+    /// Parts lie where their whole lies: per part of `start` (transitively), the placements it
+    /// has through its wholes follow the rooms of the wholes, with origin
+    /// `whole:<reference>:<level>` (level 1: the whole lies there on its own; one more per whole
+    /// in between, the lowest level counts). A part left without any placement refuses the order
+    /// (`object.last_room`).
+    async fn sync_whole(&mut self, start: Uuid) -> Result<usize> {
+        let tenant = self.tenant();
+        let mut moved = 0;
+        let mut todo = vec![start];
         let mut seen = BTreeSet::new();
-        let mut deferred: Vec<Deferred> = vec![];
         while let Some(x) = todo.pop() {
-            if !seen.insert(x) {
+            if !seen.insert(x) || seen.len() > 10_000 {
                 continue;
             }
-            let types = types_of(self.tx, self.tenant(), x, None).await?;
-            let mut explicit: Vec<&str> = types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t.as_str()).collect();
-            if explicit.is_empty() {
-                explicit.push(ANY);
-            }
-            let new = self.new_objects.contains(&x);
-            // a block on any type of the object (implied ones and supertypes included) stops it
-            let blocked = |art: Art, path: &[Uuid]| -> Option<String> {
-                types.keys().flat_map(|t| self.m.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).find(|t| {
-                    matches!(self.ctx.subject.decide(art, t, path), i3cm_core::rights::Decision::Blocked { .. })
-                })
-            };
-            if let Some(t) = (!new).then(|| blocked(Art::Remove, from)).flatten() {
-                return Err(denied(Art::Remove, &t));
-            }
-            if !new && let Some(t) = self.cond_blocked(Art::Remove, x, from).await? {
-                return Err(denied(Art::Remove, &t));
-            }
-            if let Some(t) = blocked(Art::Place, to) {
-                return Err(denied(Art::Place, &t));
-            }
-            for t in explicit {
-                if !new {
-                    self.check(Art::Remove, t, from)?;
-                }
-                let placed = self.ctx.subject.may(Art::Place, t, to) || (new && t != ANY && self.ctx.subject.may(create_art(t), t, to));
-                if !placed {
-                    // a conditional place (or create, for a new object) decides on the end state
-                    let cond = !self.ctx.subject.conds(Art::Place, t, to).is_empty() || (new && t != ANY && !self.ctx.subject.conds(Art::Create, t, to).is_empty());
-                    if cond && t != ANY {
-                        // place first; for a new object the end state may also show create
-                        deferred.push((x, if new && self.ctx.subject.conds(Art::Place, t, to).is_empty() { Art::Create } else { Art::Place }, t.to_string(), to.to_vec(), self.actor()));
+            // per room and part reference: the lowest level over the live wholes of x
+            let mut level: BTreeMap<(Uuid, &str), usize> = BTreeMap::new();
+            // (key lookups one after another: a join of the three tables gets a bad generic plan
+            // while a tenant grows faster than its statistics)
+            for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
+                let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
+                let wholes: Vec<Uuid> = self.tx.query(&sql, &[&tenant, &x]).await.map_err(db)?.iter().map(|row| row.get(0)).collect();
+                for w in wholes {
+                    let live = self
+                        .tx
+                        .query_opt("SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&tenant, &w])
+                        .await
+                        .map_err(db)?
+                        .is_some();
+                    if !live {
                         continue;
                     }
-                    return Err(denied(Art::Place, t));
+                    for (room, origin) in self.placements(w).await? {
+                        // capped: a cycle of parts must not count up for ever
+                        let l = (origin_level(&origin) + 1).min(MAX_WHOLE_LEVEL);
+                        let e = level.entry((room, r.name.as_str())).or_insert(l);
+                        *e = (*e).min(l);
+                    }
                 }
+            }
+            let want: BTreeSet<(Uuid, String)> = level.into_iter().map(|((room, r), l)| (room, i3cm_core::catalog::whole_origin(r, l))).collect();
+            let had: BTreeSet<(Uuid, String)> = self.placements(x).await?.into_iter().filter(|(_, o)| o.starts_with("whole")).collect();
+            for (r, o) in want.difference(&had) {
+                if self.add_placement(x, *r, o).await? {
+                    moved += 1;
+                }
+            }
+            for (r, o) in had.difference(&want) {
+                if self.close_placement(x, *r, o).await? {
+                    moved += 1;
+                }
+            }
+            if !had.is_empty() || !want.is_empty() {
+                if self.placements(x).await?.is_empty() {
+                    return Err(BaseError::conflict("object.last_room", "the object would lie in no room").with("id", x.to_string()).hint("place the part in a room of its own first"));
+                }
+                self.touched.insert(x);
             }
             todo.extend(self.parts_of(x).await?);
         }
-        self.deferred.extend(deferred);
+        Ok(moved)
+    }
+
+    /// The ancestors of a new room `id` under `parent` (its own row first).
+    async fn anc_insert(&self, id: Uuid, parent: Uuid) -> Result<()> {
+        let t = self.tenant();
+        self.tx.execute("INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) VALUES ($1,$2,$2,0) ON CONFLICT DO NOTHING", &[&t, &id]).await.map_err(db)?;
+        self.tx
+            .execute("INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) SELECT $1, $2, anc_id, depth + 1 FROM room_anc WHERE tenant_id=$1 AND room_id=$3 ON CONFLICT DO NOTHING", &[&t, &id, &parent])
+            .await
+            .map_err(db)?;
         Ok(())
+    }
+
+    /// Hang room `id` (with its subtree) under `parent`: its placement, its parent link (kept as
+    /// the reference `base:Room.parent`) and the ancestors of the subtree.
+    async fn reparent(&mut self, id: Uuid, parent: Uuid) -> Result<()> {
+        let t = self.tenant();
+        let before = self.placements(id).await?;
+        for (r, o) in &before {
+            if *r != parent {
+                self.close_placement(id, *r, o).await?;
+            }
+        }
+        self.add_placement(id, parent, "").await?;
+        // the subtree loses the ancestors above `id` and gains those of `parent`
+        self.tx
+            .execute(
+                "DELETE FROM room_anc r USING room_anc s WHERE s.tenant_id=$1 AND s.anc_id=$2 AND r.tenant_id=$1 AND r.room_id=s.room_id \
+                 AND r.anc_id IN (SELECT anc_id FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND anc_id<>$2)",
+                &[&t, &id],
+            )
+            .await
+            .map_err(db)?;
+        self.tx
+            .execute(
+                "INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) SELECT $1, s.room_id, p.anc_id, s.depth + p.depth + 1 FROM room_anc s, room_anc p \
+                 WHERE s.tenant_id=$1 AND s.anc_id=$2 AND p.tenant_id=$1 AND p.room_id=$3 ON CONFLICT DO NOTHING",
+                &[&t, &id, &parent],
+            )
+            .await
+            .map_err(db)?;
+        self.set_parent_link(id, parent).await?;
+        self.touched.insert(id);
+        Ok(())
+    }
+
+    /// The id of the current parent link from room `id` to `parent`.
+    async fn parent_link_id(&self, id: Uuid, parent: Uuid) -> Result<Option<Uuid>> {
+        let Some(def) = self.m.ref_def(ROOM_PARENT) else { return Ok(None) };
+        Ok(self
+            .tx
+            .query_opt(&format!("SELECT id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND b_id=$3 AND valid_to IS NULL", ref_table(def)), &[&self.tenant(), &id, &parent])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0)))
+    }
+
+    /// The reference `base:Room.parent` of room `id` names `parent` (and nothing else).
+    async fn set_parent_link(&mut self, id: Uuid, parent: Uuid) -> Result<Option<Uuid>> {
+        let Some(def) = self.m.ref_def(ROOM_PARENT) else { return Ok(None) };
+        let tb = ref_table(def);
+        let t = self.tenant();
+        if self.tx.query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND a_id=$2 AND b_id=$3 AND valid_to IS NULL"), &[&t, &id, &parent]).await.map_err(db)?.is_some() {
+            return Ok(None);
+        }
+        self.tx.execute(&format!("DELETE FROM {tb} WHERE tenant_id=$1 AND a_id=$2 AND valid_from=$3 AND valid_to IS NULL"), &[&t, &id, &self.txn]).await.map_err(db)?;
+        self.tx.execute(&format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&t, &id, &self.txn]).await.map_err(db)?;
+        let rid = Uuid::new_v4();
+        self.tx
+            .execute(&format!("INSERT INTO {tb} (tenant_id, id, a_id, b_id, valid_from) VALUES ($1,$2,$3,$4,$5)"), &[&t, &rid, &id, &parent, &self.txn])
+            .await
+            .map_err(db)?;
+        Ok(Some(rid))
     }
 
     /// Attributes unique per room (`@uniqueIn("room")`): no other current object of the type
@@ -504,30 +666,6 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// The identity acting in this part of the order, for rights decided at its end.
-    fn actor(&self) -> std::sync::Arc<i3cm_core::rights::Subject> {
-        self.actor.get_or_init(|| std::sync::Arc::new(self.ctx.subject.clone())).clone()
-    }
-
-    async fn check_deferred(&self) -> Result<()> {
-        check_deferred_list(self.store, self.tx, self.ctx, &self.new_objects, &self.deferred).await
-    }
-
-    /// Put an object and its parts (transitively) into room `target`.
-    async fn relocate(&mut self, id: Uuid, target: Uuid) -> Result<()> {
-        let mut todo = vec![id];
-        let mut seen = BTreeSet::new();
-        while let Some(x) = todo.pop() {
-            if !seen.insert(x) {
-                continue;
-            }
-            self.version_state(x, Some(target), false).await?;
-            self.touched.insert(x);
-            todo.extend(self.parts_of(x).await?);
-        }
-        Ok(())
-    }
-
     /// Lock existing objects this operation changes, in id order, before anything about them is
     /// checked: the row lock on `object` holds until commit, so writers of other objects never
     /// wait. A newer order that already changed an object (its version is above this order's
@@ -535,6 +673,23 @@ impl Exec<'_> {
     /// order. Objects under a lock of someone else refuse the order (`lock.held`), and an
     /// expected version that differs refuses it with `version.changed`.
     pub(crate) async fn lock(&mut self, ids: &[Uuid]) -> Result<()> {
+        self.lock_as(ids, true).await
+    }
+
+    /// Like `lock`, without a new version of the objects: placing and taking out (DEC: a
+    /// placement changes no data).
+    pub(crate) async fn lock_placing(&mut self, ids: &[Uuid]) -> Result<()> {
+        self.lock_as(ids, false).await
+    }
+
+    async fn lock_as(&mut self, ids: &[Uuid], bump: bool) -> Result<()> {
+        // locked earlier without a new version: the version follows now
+        if bump {
+            let late: Vec<Uuid> = ids.iter().copied().filter(|i| self.locked.contains(i) && !self.bumped.contains(i)).collect::<BTreeSet<_>>().into_iter().collect();
+            if !late.is_empty() {
+                self.bump(&late).await?;
+            }
+        }
         let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
         want.sort();
         want.dedup();
@@ -597,7 +752,7 @@ impl Exec<'_> {
             .tx
             .query_opt(
                 "SELECT id, object_id, holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), mode FROM lease \
-                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND NOT (id = ANY($3) AND holder = $4 AND mode = 'write') LIMIT 1",
+                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND mode <> 'delete' AND NOT (id = ANY($3) AND holder = $4 AND mode = 'write') LIMIT 1",
                 &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me())],
             )
             .await
@@ -627,13 +782,23 @@ impl Exec<'_> {
             }
             return Err(e.hint(hint));
         }
-        self.tx.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &want, &self.txn]).await.map_err(db)?;
+        if bump {
+            self.bump(&want).await?;
+        }
+        self.locked.extend(want);
+        Ok(())
+    }
+
+    /// A new version of locked objects: `_version` and the object's history.
+    async fn bump(&mut self, ids: &[Uuid]) -> Result<()> {
+        let tenant = self.tenant();
+        self.tx.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids, &self.txn]).await.map_err(db)?;
         // every order that raises `_version` is listed in the object's history
         self.tx
-            .execute("INSERT INTO object_change (tenant_id, object_id, txn) SELECT $1, x, $3 FROM unnest($2::uuid[]) x ON CONFLICT DO NOTHING", &[&tenant, &want, &self.txn])
+            .execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) SELECT $1, x, $3, 0 FROM unnest($2::uuid[]) x ON CONFLICT DO NOTHING", &[&tenant, &ids, &self.txn])
             .await
             .map_err(db)?;
-        self.locked.extend(want);
+        self.bumped.extend(ids.iter().copied());
         Ok(())
     }
 
@@ -686,12 +851,17 @@ impl Exec<'_> {
             for id in ids {
                 all.extend(self.with_parts(*id).await?);
             }
+            let mut lookups = vec![];
             if neighbours {
                 for x in all.clone() {
-                    all.extend(self.neighbours(x).await?);
+                    let (datum, lookup) = self.neighbours_split(x).await?;
+                    all.extend(datum);
+                    lookups.extend(lookup);
                 }
             }
             if all.iter().all(|i| self.locked.contains(i) || self.new_objects.contains(i)) {
+                // deleting ends the links at lookup ends too: counted like an unlink
+                self.hold(&lookups, true).await?;
                 return Ok(());
             }
             self.lock(&all).await?;
@@ -712,14 +882,147 @@ impl Exec<'_> {
         Ok(out)
     }
 
-    async fn check_on(&self, art: Art, t: &str, path: &[Uuid], id: Uuid) -> Result<()> {
-        if self.allowed_on(art, t, path, id).await? { Ok(()) } else { Err(denied(art, t)) }
+    async fn check_on(&self, art: Art, t: &str, places: &Places, id: Uuid) -> Result<()> {
+        if self.allowed_on(art, t, places, id).await? { Ok(()) } else { Err(denied(art, t)) }
     }
 
-    /// Current room path of an existing, not deleted object.
-    async fn live(&self, id: Uuid) -> Result<(Uuid, Vec<Uuid>)> {
+    /// A refusal for want of rights on an existing object: to a caller who cannot read the object
+    /// it does not exist (as for an unknown id).
+    async fn hidden<T>(&self, id: Uuid, r: Result<T>) -> Result<T> {
+        match r {
+            Err(e) if e.error_id == "rights.denied" && !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? => Err(not_found(id)),
+            r => r,
+        }
+    }
+
+    /// Is the object frozen (now, in this transaction)?
+    async fn is_frozen(&self, id: Uuid) -> Result<bool> {
+        Ok(self
+            .tx
+            .query_opt("SELECT frozen FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&self.tenant(), &id])
+            .await
+            .map_err(db)?
+            .map(|r| r.get::<_, bool>(0))
+            .unwrap_or(false))
+    }
+
+    /// `object.frozen` when the object is frozen (checked after its rights): only to a caller
+    /// who reads it, the rest learn nothing about it.
+    async fn not_frozen(&self, id: Uuid, text_type: Option<&str>) -> Result<()> {
+        if !self.is_frozen(id).await? {
+            return Ok(());
+        }
+        if !self.store.readable_on(self.tx, self.ctx, id).await? {
+            return Err(not_found(id));
+        }
+        let mut e = BaseError::conflict("object.frozen", "the object is frozen: its data stay as they are").with("id", id.to_string());
+        if let Some(tt) = text_type {
+            e = e.with("textType", tt);
+        }
+        Err(e.hint("frozen objects keep their data; write a new object instead, or derived texts with the right `derive`"))
+    }
+
+    /// Deleting `x` would change a frozen object: `x` or one of its parts is frozen, or a frozen
+    /// object points to it through a datum end. The frozen object is named only to a caller who
+    /// reads it.
+    async fn delete_hits_frozen(&self, x: Uuid) -> Result<()> {
+        let (datum, _) = self.neighbours_split(x).await?;
+        for o in std::iter::once(x).chain(datum) {
+            if self.is_frozen(o).await? {
+                let mut e = BaseError::conflict("object.frozen", "a frozen object would change: it, or a part of it, or an object pointing to it is frozen");
+                if self.store.readable_on(self.tx, self.ctx, o).await? {
+                    e = e.with("id", o.to_string());
+                }
+                return Err(e.hint("frozen objects keep their data, and what they point to stays"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete locks (`mode = delete`) on objects about to be deleted: one of someone else
+    /// refuses (`lock.held` with its `holders`); the caller's own end with the delete.
+    async fn check_delete_locks(&self, ids: &[Uuid]) -> Result<()> {
+        let me = self.ctx.order.holder.unwrap_or(self.ctx.me());
+        let holders: Vec<String> = self
+            .tx
+            .query(
+                "SELECT DISTINCT holder FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND mode='delete' AND expires_at > now() AND holder <> $3 ORDER BY holder",
+                &[&self.tenant(), &ids, &me],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get::<_, Uuid>(0).to_string())
+            .collect();
+        if !holders.is_empty() {
+            return Err(BaseError::conflict("lock.held", "the object or a part of it is under a delete lock of someone else")
+                .with("holders", holders)
+                .with("mode", "delete")
+                .hint("ask the holders to release their delete locks, or wait until they expire"));
+        }
+        self.tx
+            .execute("DELETE FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND mode='delete' AND holder=$3", &[&self.tenant(), &ids, &me])
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// Freeze the objects marked in this order, with their parts at the end state: a new state
+    /// row (a version) per object not frozen yet.
+    pub(crate) async fn freeze_marked(&mut self) -> Result<()> {
+        if self.to_freeze.marked.is_empty() {
+            return Ok(());
+        }
+        // (object, frozen through an explicit `freeze`)
+        let mut all: Vec<(Uuid, bool)> = vec![];
+        for id in self.to_freeze.marked.clone() {
+            if state_of(self.tx, self.tenant(), id, None).await?.is_none_or(|s| s.deleted.is_some()) {
+                continue;
+            }
+            let explicit = self.to_freeze.explicit.contains(&id);
+            for x in self.with_parts(id).await? {
+                match all.iter_mut().find(|(o, _)| *o == x) {
+                    Some(e) => e.1 |= explicit,
+                    None => all.push((x, explicit)),
+                }
+            }
+        }
+        self.lock(&all.iter().map(|(x, _)| *x).collect::<Vec<_>>()).await?;
+        for (x, explicit) in all {
+            if self.is_frozen(x).await? {
+                continue;
+            }
+            // checked again on the end state: types attached, parts linked or created after the
+            // `freeze` (or before it, in any order) count as well
+            let set = types_of(self.tx, self.tenant(), x, None).await?;
+            if let Some(t) = self.m.no_freeze(set.keys()) {
+                return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen").with("id", x.to_string()).with("type", t));
+            }
+            if explicit {
+                let (_, p) = self.live(x).await?;
+                if let Some(t) = self.blocked_types(Art::Freeze, x, &p).await? {
+                    return Err(denied(Art::Freeze, &t));
+                }
+            }
+            // an existing object attached as a part in this order takes no right from its whole
+            // for being frozen: that needs `freeze` on its own types where it lay
+            if let Some(own) = self.to_freeze.attached.get(&x) {
+                for t in set.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
+                    if !self.ctx.subject.may(Art::Freeze, t, own) {
+                        return Err(denied(Art::Freeze, t));
+                    }
+                }
+            }
+            self.new_state(x, false, true).await?;
+            self.touched.insert(x);
+        }
+        Ok(())
+    }
+
+    /// The rooms an existing, not deleted object lies in, and per room its ancestors.
+    async fn live(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Vec<Uuid>>)> {
         match state_of(self.tx, self.tenant(), id, None).await? {
-            Some((room, None)) => Ok((room, self.ctx.rooms.path(room)?)),
+            Some(st) if st.deleted.is_none() => Ok((st.rooms, st.places)),
             _ => Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string())),
         }
     }
@@ -816,7 +1119,13 @@ impl Exec<'_> {
         Ok(())
     }
 
-    async fn version_state(&self, id: Uuid, room: Option<Uuid>, delete: bool) -> Result<()> {
+    async fn version_state(&self, id: Uuid, delete: bool) -> Result<()> {
+        self.new_state(id, delete, false).await
+    }
+
+    /// A new state row of `id` in this order: deleted (`delete`) and/or frozen (`freeze`), the
+    /// rest as before.
+    async fn new_state(&self, id: Uuid, delete: bool, freeze: bool) -> Result<()> {
         let t = self.tenant();
         let cur: i64 = self
             .tx
@@ -825,11 +1134,12 @@ impl Exec<'_> {
             .map_err(db)?
             .get(0);
         let del = if delete { "now()" } else { "deleted_at" };
+        let fz = if freeze { "true" } else { "frozen" };
         if cur == self.txn {
             self.tx
                 .execute(
-                    &format!("UPDATE object_state SET room_id=COALESCE($3, room_id), deleted_at={del} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
-                    &[&t, &id, &room],
+                    &format!("UPDATE object_state SET deleted_at={del}, frozen={fz} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
+                    &[&t, &id],
                 )
                 .await
                 .map_err(db)?;
@@ -837,10 +1147,10 @@ impl Exec<'_> {
             self.tx
                 .execute(
                     &format!(
-                        "WITH old AS (UPDATE object_state SET valid_to=$4 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL RETURNING *) \
-                         INSERT INTO object_state (tenant_id, object_id, room_id, deleted_at, valid_from) SELECT tenant_id, object_id, COALESCE($3, room_id), {del}, $4 FROM old"
+                        "WITH old AS (UPDATE object_state SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL RETURNING *) \
+                         INSERT INTO object_state (tenant_id, object_id, deleted_at, frozen, valid_from) SELECT tenant_id, object_id, {del}, {fz}, $3 FROM old"
                     ),
-                    &[&t, &id, &room, &self.txn],
+                    &[&t, &id, &self.txn],
                 )
                 .await
                 .map_err(db)?;
@@ -891,18 +1201,91 @@ impl Exec<'_> {
     }
 
     /// All objects on the other side of active references of `id`.
-    async fn neighbours(&self, id: Uuid) -> Result<Vec<Uuid>> {
-        let mut out = vec![];
+    /// The objects at the other end of every current link of `id`, split by the kind of their
+    /// end: (datum ends, whose objects get a version when the link ends; lookup ends, which get
+    /// none).
+    async fn neighbours_split(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
+        let (mut datum, mut lookup) = (vec![], vec![]);
         for r in &self.m.catalog.references {
+            // `a_id = $2`: the neighbour is the target; otherwise the holder (always a datum)
             let sql = format!(
-                "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END FROM {} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NULL",
+                "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END, a_id=$2 FROM {} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NULL",
                 ref_table(r)
             );
             for row in self.tx.query(&sql, &[&self.tenant(), &id]).await.map_err(db)? {
-                out.push(row.get(0));
+                let side = if row.get::<_, bool>(1) { Side::Target } else { Side::Holder };
+                if r.is_datum(side) { datum.push(row.get(0)) } else { lookup.push(row.get(0)) }
             }
         }
-        Ok(out)
+        Ok((datum, lookup))
+    }
+
+    /// Hold existing objects at lookup ends until commit (shared row lock: they cannot be deleted
+    /// meanwhile) without giving them a version; they count for the cardinality checks at the
+    /// end of the order. A write lock of someone else on them does not stop the link.
+    pub(crate) async fn hold(&mut self, ids: &[Uuid], strict: bool) -> Result<()> {
+        let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
+        want.sort();
+        want.dedup();
+        if want.is_empty() {
+            return Ok(());
+        }
+        let tenant = self.tenant();
+        // a lookup end with a cardinality is counted at the end of the order: two orders that
+        // link to (or unlink from) the same object must not count side by side, so they take
+        // the row exclusively (no new version, no lease check: a write lock of someone else
+        // does not stop linking to the object); otherwise a shared hold keeps it alive
+        let sql = if strict {
+            "SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR NO KEY UPDATE"
+        } else {
+            "SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR SHARE"
+        };
+        let rows = self.tx.query(sql, &[&tenant, &want]).await.map_err(db)?;
+        if rows.len() < want.len() {
+            return Err(BaseError::not_found("object.not_found", "object not found"));
+        }
+        let versions: Vec<(Uuid, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        self.not_newer(&versions).await?;
+        self.ends.extend(want);
+        Ok(())
+    }
+
+    /// Objects a later order committed while this one waited: if this order has not written
+    /// anything yet, it takes a newer number and goes on; otherwise it repeats (`order.retry`),
+    /// so a version or a link is never dated before the object it is about.
+    async fn not_newer(&mut self, versions: &[(Uuid, i64)]) -> Result<()> {
+        let newest = versions.iter().map(|v| v.1).max().unwrap_or(0);
+        if newest > self.txn && self.locked.is_empty() && self.touched.is_empty() && self.new_objects.is_empty() && self.links.is_empty() && self.ends.is_empty() {
+            let tenant = self.tenant();
+            let old = self.txn;
+            let new: i64 = self.tx.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+            self.tx.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            self.tx.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            self.txn = new;
+        }
+        if let Some((id, _)) = versions.iter().find(|v| v.1 > self.txn) {
+            return Err(BaseError::conflict("order.retry", "a later order changed this object first")
+                .with("id", id.to_string())
+                .hint("repeat the order (with the same Idempotency-Key)"));
+        }
+        Ok(())
+    }
+
+    /// Lock the objects of a link by the kind of their ends: the holder (and a datum target)
+    /// get a version, a lookup target is only held.
+    async fn lock_link(&mut self, def: &RefDef, a: Uuid, b: Uuid) -> Result<()> {
+        if def.is_datum(Side::Target) {
+            return self.lock(&[a, b]).await;
+        }
+        // in id order, as `lock` takes several objects, so two orders never wait crosswise
+        let strict = def.target.min > 0 || def.target.max.is_some();
+        if b < a {
+            self.hold(&[b], strict).await?;
+            self.lock(&[a]).await
+        } else {
+            self.lock(&[a]).await?;
+            self.hold(&[b], strict).await
+        }
     }
 
     /// The object whose content an operation writes, after the checks (exists, has a type with
@@ -931,22 +1314,25 @@ impl Exec<'_> {
         let t = tables.into_iter().find(|t| self.m.type_def(t).map(|d| d.content.is_some()).unwrap_or(false))
             .ok_or_else(|| BaseError::invalid("type.no_such_part", "the object has no type with content"))?;
         if !self.new_objects.contains(&id) {
-            self.check_on(Art::Write, &t, &path, id).await?;
+            let r = self.check_on(Art::Write, &t, &path, id).await;
+            self.hidden(id, r).await?;
         }
+        self.not_frozen(id, None).await?;
         Ok(id)
     }
 
     /// New content version of an object from a stored blob.
-    async fn set_content(&mut self, id: &str, sha256: &String, media_type: &String, size: i64, filename: &Option<String>) -> Result<()> {
+    async fn set_content(&mut self, id: &str, sha256: &String, media_type: &String, size: i64, filename: &Option<String>, staged: Option<&str>) -> Result<()> {
         let id = self.content_target(id).await?;
-        self.insert_content(id, sha256, media_type, size, filename).await
+        self.insert_content(id, sha256, media_type, size, filename, staged).await
     }
 
-    async fn insert_content(&mut self, id: Uuid, sha256: &String, media_type: &String, size: i64, filename: &Option<String>) -> Result<()> {
+    /// Write the content row; its trigger counts it in the tenant's blob and holds the blob's
+    /// row, so the file is put in place (from `staged`, a staging id, if it is missing) while
+    /// the collector cannot take it.
+    async fn insert_content(&mut self, id: Uuid, sha256: &String, media_type: &String, size: i64, filename: &Option<String>, staged: Option<&str>) -> Result<()> {
         let tenant = self.ctx.tenant;
         let media_type = &normalize_media_type(media_type);
-        // the blob collector waits for this transaction (and this one for a running collection)
-        self.tx.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&crate::purge::GC_LOCK]).await.map_err(db)?;
         self.tx.execute("UPDATE content SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id, &self.txn]).await.map_err(db)?;
         self.tx
             .execute(
@@ -955,6 +1341,11 @@ impl Exec<'_> {
             )
             .await
             .map_err(db)?;
+        let src = match (staged, self.store.files_opt()) {
+            (Some(st), Some(fs)) => Some(fs.root().join("staging").join(st).join("data")),
+            _ => None,
+        };
+        self.store.ensure_blob(tenant, sha256, size, src.as_deref())?;
         self.touched.insert(id);
         Ok(())
     }
@@ -971,10 +1362,10 @@ impl Exec<'_> {
                 }
                 let room = match room {
                     Some(r) => self.resolve(r)?,
-                    None => self.ctx.rooms.root,
+                    None => self.ctx.root,
                 };
-                let path = self.ctx.rooms.path(room)?;
                 self.hold_target_room(room).await?;
+                let path = one(&anc_path(self.tx, tenant, room).await?);
                 if types.is_empty() {
                     return Err(BaseError::invalid("order.no_types", "an object needs at least one type"));
                 }
@@ -991,21 +1382,18 @@ impl Exec<'_> {
                 let mut need: BTreeSet<&String> = explicit.iter().collect();
                 need.extend(values.keys());
                 for t in need {
-                    if let Err(e) = self.check(create_art(t), t, &path) {
-                        // a conditional right decides on the end state of the order (after its links)
-                        if create_art(t) == Art::Create && !self.ctx.subject.conds(Art::Create, t, &path).is_empty() {
-                            self.deferred.push((id, Art::Create, t.clone(), path.clone(), self.actor()));
-                            continue;
-                        }
-                        return Err(e);
-                    }
+                    self.check(create_art(t), t, &path)?;
                 }
                 self.tx
                     .execute("INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &self.ctx.me(), &self.txn])
                     .await
                     .map_err(db)?;
                 self.tx
-                    .execute("INSERT INTO object_state (tenant_id, object_id, room_id, valid_from) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &room, &self.txn])
+                    .execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &self.txn])
+                    .await
+                    .map_err(db)?;
+                self.tx
+                    .execute("INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) VALUES ($1,$2,$3,'',$4)", &[&tenant, &id, &room, &self.txn])
                     .await
                     .map_err(db)?;
                 for t in &closure {
@@ -1015,11 +1403,21 @@ impl Exec<'_> {
                 for t in &tables {
                     self.insert_type_row(id, t, values.get(t).unwrap_or(&empty)).await?;
                 }
-                if closure.contains("base:Room") {
-                    self.ctx.rooms.parent.insert(id, None);
-                }
                 self.new_objects.insert(id);
                 self.touched.insert(id);
+                // created with an `@autoFreeze` type: frozen at the end of the order, without the
+                // right `freeze`
+                if self.m.auto_freezes(closure.iter()) {
+                    self.to_freeze.marked.insert(id);
+                }
+                // a room lies in its parent: the room it is created in
+                if closure.contains(ROOM) {
+                    // after a move of an ancestor committed, not before: its subtree is rewritten
+                    // without this room otherwise
+                    self.lock_room_tree().await?;
+                    self.anc_insert(id, room).await?;
+                    self.set_parent_link(id, room).await?;
+                }
             }
             Op::Update { id, types } => {
                 let id = self.resolve(id)?;
@@ -1028,16 +1426,27 @@ impl Exec<'_> {
                 let set = types_of(self.tx, tenant, id, None).await?;
                 let tables = self.m.table_types(&set.keys().cloned().collect());
                 let values = self.distribute(types, &tables)?;
-                for (t, changes) in &values {
-                    if !self.new_objects.contains(&id) {
-                        self.check_on(Art::Write, t, &path, id).await?;
+                if !self.new_objects.contains(&id) {
+                    for t in values.keys() {
+                        let r = self.check_on(Art::Write, t, &path, id).await;
+                        self.hidden(id, r).await?;
                     }
+                }
+                if !values.is_empty() {
+                    self.not_frozen(id, None).await?;
+                }
+                for (t, changes) in &values {
                     self.version_type_row(id, t, changes, None).await?;
                 }
                 self.touched.insert(id);
             }
             Op::Attach { id, type_name, values } => {
                 self.active(type_name)?;
+                // an object becomes a room only when it is created as one (it needs a place in
+                // the room tree); likewise it stops being one only when it is deleted
+                if self.m.is_a(type_name, ROOM) || type_name == ROOM {
+                    return Err(BaseError::conflict("object.fixed_room", "an object becomes a room only when it is created as one").with("type", type_name.clone()));
+                }
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
@@ -1059,14 +1468,10 @@ impl Exec<'_> {
                 let mut need: BTreeSet<&String> = [type_name].into();
                 need.extend(vals.keys());
                 for t in need {
-                    if let Err(e) = self.check(create_art(t), t, &path) {
-                        if create_art(t) == Art::Create && !self.ctx.subject.conds(Art::Create, t, &path).is_empty() {
-                            self.deferred.push((id, Art::Create, t.clone(), path.clone(), self.actor()));
-                            continue;
-                        }
-                        return Err(e);
-                    }
+                    let r = self.check(create_art(t), t, &path);
+                    self.hidden(id, r).await?;
                 }
+                self.not_frozen(id, None).await?;
                 for t in &closure {
                     let implied = !explicit.contains(t);
                     if cur.get(t) != Some(&implied) {
@@ -1098,6 +1503,9 @@ impl Exec<'_> {
                 self.touched.insert(id);
             }
             Op::Detach { id, type_name } => {
+                if self.m.is_a(type_name, ROOM) || type_name == ROOM {
+                    return Err(BaseError::conflict("object.fixed_room", "a room stays a room until it is deleted").with("type", type_name.clone()));
+                }
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
@@ -1107,7 +1515,9 @@ impl Exec<'_> {
                     Some(true) => return Err(BaseError::invalid("type.implied", "implied types are detached with the type that implies them").with("type", type_name.clone())),
                     None => return Err(BaseError::invalid("type.not_attached", "type is not attached").with("type", type_name.clone())),
                 }
-                self.check_on(Art::Delete, type_name, &path, id).await?;
+                let r = self.check_on(Art::Delete, type_name, &path, id).await;
+                self.hidden(id, r).await?;
+                self.not_frozen(id, None).await?;
                 let explicit: BTreeSet<String> = cur.iter().filter(|(t, imp)| !**imp && *t != type_name).map(|(t, _)| t.clone()).collect();
                 if explicit.is_empty() {
                     return Err(BaseError::invalid("type.last", "the last type cannot be detached; delete the object instead"));
@@ -1133,86 +1543,175 @@ impl Exec<'_> {
                 }
                 self.touched.insert(id);
                 self.detached.insert(id);
-                for n in self.neighbours(id).await? {
-                    self.touched.insert(n);
-                }
+                let (datum, lookup) = self.neighbours_split(id).await?;
+                self.touched.extend(datum);
+                self.ends.extend(lookup);
             }
             Op::Delete { id } => {
                 let id = self.resolve(id)?;
+                // the room tree before any object (the order moves take the locks in)
+                let is_room = types_of(self.tx, tenant, id, None).await?.contains_key(ROOM);
+                if is_room {
+                    self.lock_room_tree().await?;
+                }
                 // the object, its parts and everything a reference of them ends at
                 self.lock_parts(&[id], true).await?;
                 let parts = self.with_parts(id).await?;
                 self.check_content_lease(&parts).await?;
                 let (_, path) = self.live(id).await?;
                 // delete on all types, or on each type the object carries (explicit ones; implied
-                // types go with them)
+                // types go with them); a block at any of its rooms stops it
                 if self.check(Art::Delete, ANY, &path).is_err() {
                     let types = types_of(self.tx, tenant, id, None).await?;
                     for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
-                        self.check_on(Art::Delete, t, &path, id).await?;
+                        let r = self.check_on(Art::Delete, t, &path, id).await;
+                        self.hidden(id, r).await?;
                     }
                 }
-                // a block with a condition stops the delete of the objects it holds for
-                if let Some(t) = self.cond_blocked(Art::Delete, id, &path).await? {
-                    return Err(denied(Art::Delete, &t));
+                if let Some(t) = self.blocked_types(Art::Delete, id, &path).await? {
+                    let r = Err(denied(Art::Delete, &t));
+                    return self.hidden(id, r).await;
                 }
-                // a room is deleted only when empty: no live object in it and no child room
-                // (objects deleted earlier in the same order no longer count)
-                if types_of(self.tx, tenant, id, None).await?.contains_key("base:Room") {
+                // a room is deleted only without child rooms and without a live object that lies
+                // only there; other objects lose their placement there
+                if types_of(self.tx, tenant, id, None).await?.contains_key(ROOM) {
+                    if id == self.ctx.root {
+                        return Err(BaseError::invalid("room.root_fixed", "the root room cannot be deleted"));
+                    }
+                    // the objects lying there, locked before they are counted: a concurrent
+                    // `remove` elsewhere cannot leave one of them without any room
+                    let placed: Vec<Uuid> = self
+                        .tx
+                        .query(
+                            "SELECT DISTINCT p.object_id FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                             WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL",
+                            &[&tenant, &id],
+                        )
+                        .await
+                        .map_err(db)?
+                        .iter()
+                        .map(|r| r.get(0))
+                        .collect();
+                    self.lock_placing(&placed).await?;
                     self.check_room_empty(id).await?;
-                    // later operations of this order cannot put anything into it
-                    self.ctx.rooms.parent.remove(&id);
+                    self.empty_room(id).await?;
                 }
                 // parts ("part of") go with their whole: the right to delete the whole suffices;
-                // every reference of a deleted object ends, at both ends (references have no direction)
-                // a block on a part (with or without condition) stops the delete of its whole
+                // every reference of a deleted object ends, at both ends
+                // a block on a part stops the delete of its whole
                 for x in self.with_parts(id).await? {
                     if x == id {
                         continue;
                     }
                     let (_, p) = self.live(x).await?;
-                    if let Some(t) = self.store.blocked_on(self.tx, self.ctx, Art::Delete, x, &p).await? {
+                    if let Some(t) = self.blocked_types(Art::Delete, x, &p).await? {
                         return Err(denied(Art::Delete, &t));
                     }
                 }
+                // nothing frozen changes: the object, its parts, what points to them as a datum
+                let all = self.with_parts(id).await?;
+                for x in &all {
+                    self.delete_hits_frozen(*x).await?;
+                }
+                // a delete lock of someone else on the object or a part stops it; the caller's own
+                // go with the delete
+                self.check_delete_locks(&all).await?;
                 let mut todo = vec![id];
                 while let Some(x) = todo.pop() {
-                    self.version_state(x, None, true).await?;
+                    self.version_state(x, true).await?;
                     self.touched.insert(x);
-                    for n in self.neighbours(x).await? {
-                        self.touched.insert(n);
-                    }
+                    let (datum, lookup) = self.neighbours_split(x).await?;
+                    self.touched.extend(datum);
+                    self.ends.extend(lookup);
                     todo.extend(self.parts_of(x).await?);
                     self.end_references(x).await?;
                 }
             }
-            Op::Move { id, room } => {
+            Op::Freeze { id } => {
+                let id = self.resolve(id)?;
+                if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                    return Err(not_found(id));
+                }
+                self.lock_parts(&[id], false).await?;
+                let (_, path) = self.live(id).await?;
+                // freeze on all types, or on each type the object carries (explicit ones); the
+                // right on the whole covers its parts; a block on a part stops it
+                if self.check(Art::Freeze, ANY, &path).is_err() {
+                    let types = types_of(self.tx, tenant, id, None).await?;
+                    for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
+                        self.check_on(Art::Freeze, t, &path, id).await?;
+                    }
+                }
+                for x in self.with_parts(id).await? {
+                    let (_, p) = self.live(x).await?;
+                    if let Some(t) = self.blocked_types(Art::Freeze, x, &p).await? {
+                        return Err(denied(Art::Freeze, &t));
+                    }
+                    let set = types_of(self.tx, tenant, x, None).await?;
+                    if let Some(t) = self.m.no_freeze(set.keys()) {
+                        return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen").with("id", x.to_string()).with("type", t));
+                    }
+                }
+                self.to_freeze.marked.insert(id);
+                self.to_freeze.explicit.insert(id);
+                self.touched.insert(id);
+            }
+            Op::Move { id, room, from } => {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
-                // lock order by id: the object's parts below the target room, the room (shared),
-                // then the rest (parts that turn up meanwhile follow in `lock_parts`)
-                let parts = self.with_parts(id).await?;
-                let below: Vec<Uuid> = parts.iter().copied().filter(|p| *p < target).collect();
-                self.lock(&below).await?;
-                self.hold_target_room(target).await?;
-                self.lock_parts(&[id], false).await?;
-                let all = self.with_parts(id).await?;
-                self.check_content_lease(&all).await?;
-                let (_, from) = self.live(id).await?;
-                let to = self.ctx.rooms.path(target)?;
-                self.check_relocate(id, &from, &to).await?;
-                self.relocate(id, target).await?;
-                self.touched.insert(id);
+                // an object the caller cannot read does not exist for it (whatever it is)
+                if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                    return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+                }
+                if types_of(self.tx, tenant, id, None).await?.contains_key(ROOM) {
+                    // a room moves with its subtree: it is hung under the target
+                    self.move_room(id, target).await?;
+                    return Ok(());
+                }
+                let from = match from {
+                    Some(f) => self.resolve(f)?,
+                    None => {
+                        let own: Vec<Uuid> = self.placements(id).await?.into_iter().filter(|(_, o)| o.is_empty()).map(|(r, _)| r).collect();
+                        match own.as_slice() {
+                            [one] => *one,
+                            _ => return Err(BaseError::invalid("move.from_required", "the object lies in several rooms of its own; name the one it leaves").with("id", id.to_string()).hint("give `from`")),
+                        }
+                    }
+                };
+                if from != target {
+                    self.place(id, target).await?;
+                    self.remove(id, from).await?;
+                }
+            }
+            Op::Place { id, room } => {
+                let id = self.resolve(id)?;
+                let target = self.resolve(room)?;
+                self.place(id, target).await?;
+            }
+            Op::Remove { id, room } => {
+                let id = self.resolve(id)?;
+                let r = self.resolve(room)?;
+                self.remove(id, r).await?;
             }
             Op::Link { reference, from, to, rank } => {
                 let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
                 let a = self.resolve(from)?;
                 let b = self.resolve(to)?;
                 if def.name == ROOM_PARENT {
-                    // the room tree before the rows of this operation; an order that locked other
-                    // rows earlier can still meet another one crosswise, which ends as a
-                    // deadlock the database breaks (`order.retry`, safe to repeat)
-                    self.lock_room_tree().await?;
+                    // the parent of a room is where it lies: linking it moves the room (both ends
+                    // are rooms; anything else is refused like any end of the wrong type)
+                    for x in [a, b] {
+                        if !types_of(self.tx, tenant, x, None).await?.contains_key(ROOM) {
+                            return Err(BaseError::invalid("reference.wrong_type", "both ends of a room's parent link are rooms").with("reference", reference.clone()).with("type", ROOM));
+                        }
+                    }
+                    self.move_room(a, b).await?;
+                    if let Some(rid) = self.parent_link_id(a, b).await? {
+                        if !self.links.contains(&rid) {
+                            self.links.push(rid);
+                        }
+                    }
+                    return Ok(());
                 }
                 if def.part_of {
                     // one sorted batch first (no b-before-a), then parts that turned up meanwhile
@@ -1221,13 +1720,14 @@ impl Exec<'_> {
                     self.lock(&first).await?;
                     self.lock_parts(&[a], false).await?;
                 } else {
-                    self.lock(&[a, b]).await?;
+                    self.lock_link(&def, a, b).await?;
                 }
-                if def.name == ROOM_PARENT {
-                    self.fresh_room_tree().await?;
+                let (rooms_a, pa) = self.live(a).await?;
+                let (rooms_b, pb) = self.live(b).await?;
+                // an existing object put into the rooms of a whole must be readable (as `place`)
+                if def.part_of && !self.new_objects.contains(&a) && !self.store.readable_on(self.tx, self.ctx, a).await? {
+                    return Err(not_found(a));
                 }
-                let (room_a, pa) = self.live(a).await?;
-                let (room_b, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb = types_of(self.tx, tenant, b, None).await?;
                 if !self.m.set_is_a(ta.keys(), &def.holder.type_name) {
@@ -1236,30 +1736,33 @@ impl Exec<'_> {
                 if !self.m.set_is_a(tb.keys(), &def.target.type_name) {
                     return Err(BaseError::invalid("reference.wrong_type", "target lacks the required type").with("reference", reference.clone()).with("type", def.target.type_name.clone()));
                 }
-                self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await?;
-                // parts live in the room of their whole: linking a part moves it (with its own
-                // parts), which needs the same rights as moving it; checked before anything is
-                // written, so a refused link leaves nothing behind even if module code goes on
-                let relocate = def.part_of && room_a != room_b;
-                if relocate {
-                    self.check_relocate(a, &pa, &pb).await?;
-                    // moving the part (and its parts) into the whole's room is refused while an
-                    // online office holds one of them
+                let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await;
+                let r = self.hidden(a, r).await;
+                let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
+                r?;
+                self.not_frozen(a, None).await?;
+                if def.is_datum(Side::Target) {
+                    self.not_frozen(b, None).await?;
+                }
+                // an existing object attached to a whole that gets frozen in this order is frozen
+                // with it; whether it may be is checked at the end of the order (in any order of
+                // link and freeze)
+                if def.part_of && !self.new_objects.contains(&a) {
+                    self.to_freeze.attached.entry(a).or_insert_with(|| pa.to_vec());
+                }
+                // a part lies where its whole lies: attaching an object that existed before the
+                // order needs `place` in each room of the whole it does not lie in yet; checked
+                // before anything is written
+                let follow = def.part_of && rooms_b.iter().any(|r| !rooms_a.contains(r));
+                if follow {
+                    if !self.new_objects.contains(&a) {
+                        for r in rooms_b.iter().filter(|r| !rooms_a.contains(r)) {
+                            let path = anc_path(self.tx, tenant, *r).await?;
+                            self.check_placing(a, Art::Place, &path).await?;
+                        }
+                    }
                     let all = self.with_parts(a).await?;
                     self.check_content_lease(&all).await?;
-                }
-                if def.name == ROOM_PARENT {
-                    // walk up from the new parent: reaching the child (or no end within the
-                    // depth the room tree allows) would close a cycle
-                    let mut cur = Some(b);
-                    let mut depth = 0;
-                    while let Some(x) = cur {
-                        depth += 1;
-                        if x == a || depth > 255 {
-                            return Err(BaseError::invalid("room.cycle", "rooms must form a tree").with("room", a.to_string()));
-                        }
-                        cur = self.ctx.rooms.parent.get(&x).copied().flatten();
-                    }
                 }
                 let rid = Uuid::new_v4();
                 self.tx
@@ -1269,30 +1772,28 @@ impl Exec<'_> {
                     )
                     .await
                     .map_err(db)?;
-                if def.name == "base:Room.parent" {
-                    self.ctx.rooms.parent.insert(a, Some(b));
-                }
-                if relocate {
-                    self.relocate(a, room_b).await?;
+                if def.part_of {
+                    self.sync_whole(a).await?;
                 }
                 self.links.push(rid);
                 self.touched.insert(a);
-                self.touched.insert(b);
+                if def.is_datum(Side::Target) { self.touched.insert(b) } else { self.ends.insert(b) };
             }
-            Op::Content { id, media_type, filename, upload, base64 } => match (upload, base64) {
-                (Some(u), None) => {
-                    // rights first: an upload is used only by an order that may write the object
+            Op::Content { id, media_type, filename, ticket, upload, base64 } => match (ticket.as_ref().or(upload.as_ref()), base64) {
+                (Some(t), None) => {
+                    if ticket.is_some() && upload.is_some() {
+                        return Err(BaseError::invalid("content.source", "give either `ticket` or `upload`, not both").hint("`upload` is the older name of `ticket`"));
+                    }
+                    // rights first: a ticket is taken only by an order that may write the object
                     let target = self.content_target(id).await?;
-                    let up = self.store.consume_upload(self.tx, self.ctx, u, self.txn).await?;
+                    let up = self.store.take_ticket(self.tx, tenant, t).await?;
                     let (sha, size) = (up.sha256, up.size);
-                    // what the order says wins; otherwise what the upload was opened with
+                    // what the order says wins; otherwise what the upload was sent with
                     let mt = media_type.clone().or(up.media_type).ok_or_else(|| {
-                        BaseError::invalid("content.media_type_missing", "the content needs a media type").hint("give `mediaType` in the order or when opening the upload")
+                        BaseError::invalid("content.media_type_missing", "the content needs a media type").hint("give `mediaType` in the order or with the upload")
                     })?;
                     let filename = filename.clone().or(up.filename);
-                    self.insert_content(target, &sha, &mt, size, &filename).await?;
-                    // the file becomes a blob only when the order commits
-                    self.promote.push((u.clone(), sha));
+                    self.insert_content(target, &sha, &mt, size, &filename, None).await?;
                 }
                 (None, Some(b64)) => {
                     use base64::Engine as _;
@@ -1302,7 +1803,7 @@ impl Exec<'_> {
                     if let Some(limit) = self.inline_limit
                         && data.len() > limit {
                             return Err(BaseError::invalid("content.inline_too_large", "content as base64 is limited")
-                                .hint("upload the file with POST /v1/uploads and pass its handle as `upload`")
+                                .hint("upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`")
                                 .with("limit", limit.to_string()));
                         }
                     // rights first; the bytes wait in the staging area until the order commits
@@ -1310,19 +1811,20 @@ impl Exec<'_> {
                     let target = self.content_target(id).await?;
                     let (sha, staged) = self.store.stage_bytes(self.tx, &data).await?;
                     let size = data.len() as i64;
-                    self.insert_content(target, &sha, &mt, size, filename).await?;
-                    if let Some(st) = staged {
-                        self.promote.push((st, sha));
+                    // registered first, so a failure below still removes the staging copy
+                    if let Some(st) = &staged {
+                        self.promote.push((st.clone(), sha.clone()));
                     }
-                    self.warnings.push(json!({"warning": "content.inline_deprecated", "description": "content as base64 is deprecated; upload the file with POST /v1/uploads and pass its handle as `upload`"}));
+                    self.insert_content(target, &sha, &mt, size, filename, staged.as_deref()).await?;
+                    self.warnings.push(json!({"warning": "content.inline_deprecated", "description": "content as base64 is deprecated; upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`"}));
                 }
-                _ => return Err(BaseError::invalid("content.source", "give exactly one of `upload` or `base64`").hint("pass a handle from POST /v1/uploads as `upload`")),
+                _ => return Err(BaseError::invalid("content.source", "give exactly one of `ticket` or `base64`").hint("upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`")),
             },
             Op::SetContent { id, sha256, media_type, size, filename, staged } => {
-                self.set_content(id, sha256, media_type, *size, filename).await?;
                 if let Some(st) = staged {
                     self.promote.push((st.clone(), sha256.clone()));
                 }
+                self.set_content(id, sha256, media_type, *size, filename, staged.as_deref()).await?;
             }
             Op::Text { .. } | Op::SetText { .. } => {
                 let (id, text_type, content): (&String, &String, Option<&String>) = match op {
@@ -1338,8 +1840,26 @@ impl Exec<'_> {
                 if !self.m.table_types(&set.keys().cloned().collect()).contains(&def.owner) {
                     return Err(BaseError::invalid("type.no_such_part", "the object has no type with this text").with("textType", text_type.clone()));
                 }
-                if !self.new_objects.contains(&id) {
-                    self.check_on(Art::Write, &def.owner, &path, id).await?;
+                let frozen = self.is_frozen(id).await?;
+                if def.derived {
+                    // a derived text: `derive`, or on an object not frozen `write` as well
+                    let new = self.new_objects.contains(&id);
+                    if !new || frozen {
+                        let write = !frozen && self.allowed_on(Art::Write, &def.owner, &path, id).await?;
+                        let ok = write || self.allowed_on(Art::Derive, &def.owner, &path, id).await?;
+                        // `derive` does not cover reading: an object the caller cannot read does not exist for it
+                        if ok && !write && !new && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                            return Err(not_found(id));
+                        }
+                        let r = if ok { Ok(()) } else { Err(denied(if frozen { Art::Derive } else { Art::Write }, &def.owner)) };
+                        self.hidden(id, r).await?;
+                    }
+                } else {
+                    if !self.new_objects.contains(&id) {
+                        let r = self.check_on(Art::Write, &def.owner, &path, id).await;
+                        self.hidden(id, r).await?;
+                    }
+                    self.not_frozen(id, Some(text_type)).await?;
                 }
                 let ended = self.tx
                     .execute("UPDATE text_part SET valid_to=$4 WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_to IS NULL", &[&tenant, &id, text_type, &self.txn])
@@ -1370,18 +1890,25 @@ impl Exec<'_> {
                 let set = types_of(self.tx, tenant, obj, None).await?;
                 let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
                 let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
-                if def.name == ROOM_PARENT {
-                    self.lock_room_tree().await?;
-                }
                 let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
                 let want = target.as_deref().map(|t| self.resolve(t)).transpose()?;
                 // the object and every other end in one sorted batch (no crosswise waiting); with
                 // the object locked no link can be added at it, so the links read afterwards are
                 // exactly the ones ended (and the ones the hooks saw)
                 let others_sql = format!("SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL", ref_table(&def));
-                let mut all: Vec<Uuid> = self.tx.query(&others_sql, &[&tenant, &obj, &want]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                let others: Vec<Uuid> = self.tx.query(&others_sql, &[&tenant, &obj, &want]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                let mut all = others.clone();
                 all.push(obj);
-                self.lock(&all).await?;
+                // ends of the other side are data when the object holds the reference and the
+                // target end is a datum, or when the object is the target (the others hold it)
+                let others_datum = !st.from_holder || def.is_datum(Side::Target);
+                let this_datum = st.from_holder || def.is_datum(Side::Target);
+                let (mut lock, mut hold) = (vec![], vec![]);
+                if this_datum { lock.push(obj) } else { hold.push(obj) }
+                if others_datum { lock.extend(others) } else { hold.extend(others) }
+                let strict = def.target.min > 0 || def.target.max.is_some();
+                self.lock(&lock).await?;
+                self.hold(&hold, strict).await?;
                 let (_, _) = self.live(obj).await?;
                 let rows = self
                     .tx
@@ -1396,7 +1923,7 @@ impl Exec<'_> {
                 }
                 // an end linked meanwhile (before the object was locked) is locked as well
                 let late: Vec<Uuid> = rows.iter().map(|r| r.get::<_, Uuid>(1)).filter(|o| !all.contains(o)).collect();
-                self.lock(&late).await?;
+                if others_datum { self.lock(&late).await? } else { self.hold(&late, strict).await? }
                 for r in rows {
                     let lid: Uuid = r.get(0);
                     Box::pin(self.apply(&Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None })).await?;
@@ -1415,12 +1942,26 @@ impl Exec<'_> {
                     .ok_or_else(|| BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()))?;
                 let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
                 if def.name == ROOM_PARENT {
+                    // a room always lies in its parent: ending the link alone moves nothing (the
+                    // room stays where it is until a new parent is linked in the same order, and
+                    // the link is restored at the end otherwise); it needs `remove` on rooms in
+                    // the parent, like moving the room
                     self.lock_room_tree().await?;
+                    if a != self.ctx.root && !self.new_objects.contains(&a) {
+                        let (_, places) = self.live(a).await?;
+                        if !self.ctx.subject.may(Art::Remove, ROOM, &places) {
+                            return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
+                        }
+                    }
+                    self.tx
+                        .execute(&format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id, &self.txn])
+                        .await
+                        .map_err(db)?;
+                    self.unlinked.push(*id);
+                    self.touched.insert(a);
+                    return Ok(());
                 }
-                self.lock(&[a, b]).await?;
-                if def.name == ROOM_PARENT {
-                    self.fresh_room_tree().await?;
-                }
+                self.lock_link(&def, a, b).await?;
                 // the reference may have ended while this order waited for its ends
                 if self.tx.query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id]).await.map_err(db)?.is_none() {
                     return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
@@ -1429,17 +1970,24 @@ impl Exec<'_> {
                 let (_, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb_types = types_of(self.tx, tenant, b, None).await?;
-                self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await?;
+                let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
+                let r = self.hidden(a, r).await;
+                let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
+                r?;
+                self.not_frozen(a, None).await?;
+                if def.is_datum(Side::Target) {
+                    self.not_frozen(b, None).await?;
+                }
                 self.tx
                     .execute(&format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id, &self.txn])
                     .await
                     .map_err(db)?;
-                if def.name == "base:Room.parent" {
-                    self.ctx.rooms.parent.insert(a, None);
+                if def.part_of {
+                    self.sync_whole(a).await?;
                 }
                 self.unlinked.push(*id);
                 self.touched.insert(a);
-                self.touched.insert(b);
+                if def.is_datum(Side::Target) { self.touched.insert(b) } else { self.ends.insert(b) };
             }
         }
         Ok(())
@@ -1456,47 +2004,209 @@ impl Exec<'_> {
         self.tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR SHARE", &[&tenant, &room]).await.map_err(db)?;
         let alive = self
             .tx
-            .query_opt("SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&tenant, &room])
+            .query_opt(
+                "SELECT 1 FROM object_state s JOIN object_type t ON t.tenant_id=s.tenant_id AND t.object_id=s.object_id AND t.type_name='base:Room' AND t.valid_to IS NULL AND t.deleted_at IS NULL \
+                 WHERE s.tenant_id=$1 AND s.object_id=$2 AND s.valid_to IS NULL AND s.deleted_at IS NULL",
+                &[&tenant, &room],
+            )
             .await
             .map_err(db)?
             .is_some();
-        if !alive && room != self.ctx.rooms.root {
+        if !alive {
             return Err(BaseError::not_found("room.unknown", "the room does not exist (any more)").with("room", room.to_string()).hint("choose a room that exists; GET /v1/rooms lists them"));
         }
         Ok(())
     }
 
-    /// Refuse to delete room `id` while it holds live objects or child rooms.
+    /// Refuse to delete room `id` while it has live child rooms or holds a live object that lies
+    /// nowhere else.
     async fn check_room_empty(&self, id: Uuid) -> Result<()> {
         let tenant = self.tenant();
-        let objects: i64 = self
+        let rooms: i64 = self
             .tx
             .query_one(
-                "SELECT count(*) FROM object_state WHERE tenant_id=$1 AND room_id=$2 AND object_id<>$2 AND valid_to IS NULL AND deleted_at IS NULL",
+                "SELECT count(*) FROM room_anc a JOIN object_state s ON s.tenant_id=a.tenant_id AND s.object_id=a.room_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE a.tenant_id=$1 AND a.anc_id=$2 AND a.depth=1",
                 &[&tenant, &id],
             )
             .await
             .map_err(db)?
             .get(0);
-        let rooms = match self.m.ref_def("base:Room.parent") {
-            Some(def) => {
-                let sql = format!(
-                    "SELECT count(*) FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                     WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL",
-                    ref_table(def)
-                );
-                self.tx.query_one(&sql, &[&tenant, &id]).await.map_err(db)?.get::<_, i64>(0)
-            }
-            None => 0,
-        };
+        let objects: i64 = self
+            .tx
+            .query_one(
+                "SELECT count(DISTINCT p.object_id) FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.valid_to IS NULL AND q.room_id<>$2) \
+                 AND NOT EXISTS (SELECT 1 FROM object_type t WHERE t.tenant_id=p.tenant_id AND t.object_id=p.object_id AND t.type_name='base:Room' AND t.valid_to IS NULL AND t.deleted_at IS NULL)",
+                &[&tenant, &id],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
         if objects > 0 || rooms > 0 {
-            return Err(BaseError::conflict("room.not_empty", "the room still holds objects or rooms")
+            return Err(BaseError::conflict("room.not_empty", "the room still holds objects that lie only there, or rooms")
                 .with("room", id.to_string())
                 .with("objects", objects.to_string())
                 .with("rooms", rooms.to_string())
-                .hint("move or delete its objects and child rooms first, in the same order if you like"));
+                .hint("move or delete those objects and the child rooms first, in the same order if you like"));
         }
         Ok(())
+    }
+
+    /// Objects with other placements lose their placement in room `id` (it is being deleted).
+    async fn empty_room(&mut self, id: Uuid) -> Result<()> {
+        let tenant = self.tenant();
+        let rows = self
+            .tx
+            // deleted objects keep their placement (a restore finds the room gone)
+            .query(
+                "SELECT p.object_id, p.origin FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL",
+                &[&tenant, &id],
+            )
+            .await
+            .map_err(db)?;
+        let mut left: BTreeSet<Uuid> = BTreeSet::new();
+        for r in rows {
+            let (o, origin): (Uuid, String) = (r.get(0), r.get(1));
+            self.close_placement(o, id, &origin).await?;
+            left.insert(o);
+        }
+        for o in left {
+            self.touched.insert(o);
+            // parts lying there through this object follow
+            for p in self.parts_of(o).await? {
+                self.sync_whole(p).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put object `id` into room `target` (`place`): `place` in the target for each of its
+    /// explicit types, read on the object (otherwise it does not exist for the caller); its parts
+    /// follow. Rooms, groups and memberships lie in exactly one room.
+    async fn place(&mut self, id: Uuid, target: Uuid) -> Result<()> {
+        let tenant = self.tenant();
+        let new = self.new_objects.contains(&id);
+        if !new && !self.store.readable_on(self.tx, self.ctx, id).await? {
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+        }
+        let types = types_of(self.tx, tenant, id, None).await?;
+        if [ROOM, "base:Group", GROUP_MEMBERSHIP].iter().any(|t| types.contains_key(*t)) {
+            return Err(BaseError::conflict("object.fixed_room", "rooms, groups and memberships lie in exactly one room").with("id", id.to_string()).hint("move a room with `move`; a membership lies in the room of its group"));
+        }
+        let parts = self.with_parts(id).await?;
+        self.lock_placing(&parts).await?;
+        self.hold_target_room(target).await?;
+        self.check_content_lease(&parts).await?;
+        let (rooms, _) = self.live(id).await?;
+        let path = anc_path(self.tx, tenant, target).await?;
+        self.check_placing(id, Art::Place, &path).await?;
+        if rooms.contains(&target) && self.placements(id).await?.iter().any(|(r, o)| *r == target && o.is_empty()) {
+            return Ok(());
+        }
+        self.add_placement(id, target, "").await?;
+        self.touched.insert(id);
+        for p in self.parts_of(id).await? {
+            self.sync_whole(p).await?;
+        }
+        Ok(())
+    }
+
+    /// Take object `id` out of room `room` (`remove`): `remove` there for each of its explicit
+    /// types; never its last placement, never one only a whole gives it; its parts follow.
+    async fn remove(&mut self, id: Uuid, room: Uuid) -> Result<()> {
+        let tenant = self.tenant();
+        if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+        }
+        let types = types_of(self.tx, tenant, id, None).await?;
+        if [ROOM, "base:Group", GROUP_MEMBERSHIP].iter().any(|t| types.contains_key(*t)) {
+            return Err(BaseError::conflict("object.fixed_room", "rooms, groups and memberships lie in exactly one room").with("id", id.to_string()));
+        }
+        let parts = self.with_parts(id).await?;
+        self.lock_placing(&parts).await?;
+        self.check_content_lease(&parts).await?;
+        let path = anc_path(self.tx, tenant, room).await?;
+        if !self.new_objects.contains(&id) {
+            self.check_placing(id, Art::Remove, &path).await?;
+        }
+        let here = self.placements(id).await?;
+        if !here.iter().any(|(r, o)| *r == room && o.is_empty()) {
+            if here.iter().any(|(r, _)| *r == room) {
+                return Err(BaseError::conflict("placement.owned", "the object lies in this room through its whole; it leaves with it").with("id", id.to_string()).with("room", room.to_string()));
+            }
+            return Err(BaseError::conflict("object.not_in_room", "the object does not lie in this room").with("id", id.to_string()).with("room", room.to_string()));
+        }
+        if !here.iter().any(|(r, o)| !(*r == room && o.is_empty())) {
+            return Err(BaseError::conflict("object.last_room", "the object would lie in no room").with("id", id.to_string()).hint("place it in another room first, or use `move`"));
+        }
+        self.close_placement(id, room, "").await?;
+        self.touched.insert(id);
+        for p in self.parts_of(id).await? {
+            self.sync_whole(p).await?;
+        }
+        Ok(())
+    }
+
+    /// Hang room `child` under `parent`: `remove` on rooms in the current parent and `place` on
+    /// rooms in the new one (for a room of this order `create` on rooms there serves), read on
+    /// both rooms; no cycle, never the root. These are reported after the rights, so they tell a
+    /// stranger nothing.
+    async fn move_room(&mut self, child: Uuid, parent: Uuid) -> Result<()> {
+        let tenant = self.tenant();
+        self.lock_room_tree().await?;
+        // a placement changes no data: the room's version stays
+        self.lock_placing(&[child]).await?;
+        self.hold_target_room(parent).await?;
+        if !self.new_objects.contains(&child) && !self.store.readable_on(self.tx, self.ctx, child).await? {
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", child.to_string()));
+        }
+        let (_, places) = self.live(child).await?;
+        let to = one(&anc_path(self.tx, tenant, parent).await?);
+        let new = self.new_objects.contains(&child);
+        let placed = self.ctx.subject.may(Art::Place, ROOM, &to) || (new && self.ctx.subject.may(Art::Create, ROOM, &to));
+        if !placed {
+            return Err(denied(if new { Art::Create } else { Art::Place }, ROOM).with("room", parent.to_string()).hint(
+                "hanging a room under a parent needs `place` on rooms (`base:Room`) in the new parent (`create` on rooms there for a room of the same order)",
+            ));
+        }
+        // where the room lies now: in its parent (the places of a room are its parent's)
+        if !new && !self.ctx.subject.may(Art::Remove, ROOM, &places) {
+            return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
+        }
+        let parent_places = self.live(parent).await.map(|(_, p)| p).unwrap_or_default();
+        if !self.store.may_obj(self.tx, self.ctx, Art::Read, ROOM, &parent_places, parent).await? && !self.ctx.subject.guardian {
+            return Err(denied(Art::Read, ROOM));
+        }
+        if child == self.ctx.root {
+            return Err(BaseError::invalid("room.root_fixed", "the root room has no parent").with("room", child.to_string()));
+        }
+        let cycle = self
+            .tx
+            .query_opt("SELECT 1 FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND anc_id=$3", &[&tenant, &parent, &child])
+            .await
+            .map_err(db)?
+            .is_some();
+        if cycle {
+            return Err(BaseError::invalid("room.cycle", "rooms must form a tree").with("room", child.to_string()));
+        }
+        self.reparent(child, parent).await
+    }
+
+    /// One change of the room tree at a time per tenant, until commit (taken again within the
+    /// same order at no cost).
+    async fn lock_room_tree(&self) -> Result<()> {
+        let tenant = self.tenant();
+        self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-room-tree:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
+        Ok(())
+    }
+
+    /// A type of object `id` (any it carries, implied ones and supertypes included) on which a
+    /// block stops `art` at one of `places`.
+    async fn blocked_types(&self, art: Art, id: Uuid, places: &Places) -> Result<Option<String>> {
+        self.store.blocked_on(self.tx, self.ctx, art, id, places).await
     }
 
     /// Candidate types for a right at one end of a reference: the end type, or for `*` every
@@ -1509,12 +2219,7 @@ impl Exec<'_> {
     async fn may_write_end(&self, need: &str, (id, path, types): End3<'_>) -> Result<bool> {
         for t in self.end_candidates(need, types) {
             let ok = if self.new_objects.contains(&id) {
-                // created under a condition: the end state decides (checked before commit)
-                self.ctx.subject.may(Art::Create, &t, path)
-                    || self.ctx.subject.may(Art::Write, &t, path)
-                    // only a conditional create of this identity: one recorded by another (a
-                    // carrier) is checked for that one, not for whoever links here
-                    || self.deferred.iter().any(|(d, a, dt, _, who)| *d == id && *a == Art::Create && who.account == self.ctx.subject.account && (dt == &t || self.m.is_a(dt, &t)))
+                self.ctx.subject.may(Art::Create, &t, path) || self.ctx.subject.may(Art::Write, &t, path)
             } else {
                 self.allowed_on(Art::Write, &t, path, id).await?
             };
@@ -1525,7 +2230,7 @@ impl Exec<'_> {
         Ok(false)
     }
 
-    /// May the caller read the object at this end (rights paths count)?
+    /// May the caller read the object at this end?
     async fn may_read_end(&self, need: &str, (id, path, types): End3<'_>) -> Result<bool> {
         // an end at the caller's own account or one of its groups needs no read right: linking
         // to oneself reveals nothing
@@ -1540,18 +2245,15 @@ impl Exec<'_> {
         Ok(false)
     }
 
-    /// Rights to link or unlink: references have no direction.
-    /// - any reference that touches no room over a rights path: write (create for an object of
-    ///   this order) on one of the two objects and read on the other. Writing data never grants
-    ///   rights: profiles decide who may write which object, and the tenant administrator who
-    ///   gets a profile;
-    /// - a rights-relevant reference with a room at one end (a rights path runs over it into the
-    ///   room): `remove` on rooms in that room, whose content the link passes on or withdraws
-    ///   (`create` on rooms for a room of this order), and write on the other end;
-    /// - the room tree (`base:Room.parent`): `remove` on rooms in the current parent to take a
-    ///   room out, `place` on rooms in the new parent to hang it in (`create` on rooms there for
-    ///   a room of this order), and read on the new parent;
-    /// - technical group memberships need the right to grant rights on the membership.
+    /// Rights to link or unlink, by the kind of each end:
+    /// - the holder's end is a datum: write on the holder (create for an object of this order);
+    /// - the target's end is a datum with `@mutual` or `@partOf`: write (or create) there too;
+    ///   otherwise it is a lookup: read on the target to link (none at the caller's own account
+    ///   or groups), nothing to unlink;
+    /// - technical group memberships need the right to grant rights on the membership, and read
+    ///   on the member.
+    /// Writing data never grants rights: profiles at rooms decide who may write which object,
+    /// and the tenant administrator who gets a profile.
     async fn check_link_rights(&self, def: &RefDef, a: End3<'_>, b: End3<'_>, unlink: bool) -> Result<()> {
         let (holder, target) = (&def.holder.type_name, &def.target.type_name);
         if holder == GROUP_MEMBERSHIP {
@@ -1561,163 +2263,23 @@ impl Exec<'_> {
             if !self.may_read_end(target, b).await? {
                 return Err(denied(Art::Read, target));
             }
-        } else if def.name == "base:Room.parent" {
-            self.check_room_parent(a, b, unlink).await?;
-        } else if self.m.is_rights_relevant(&def.name) && (a.2.contains_key(ROOM) || b.2.contains_key(ROOM)) {
-            for (end, need) in [(a, holder), (b, target)] {
-                if end.2.contains_key(ROOM) {
-                    if !self.may_hand_on_room(end).await? {
-                        let art = if self.new_objects.contains(&end.0) { Art::Create } else { Art::Remove };
-                        return Err(denied(art, ROOM).with("room", end.0.to_string()).hint(
-                            "linking or unlinking a room over a reference that rights paths run over passes on or withdraws what lies in it: \
-                             it needs `remove` on rooms (`base:Room`) in that room (`create` on rooms for a room of the same order) and write on the other end",
-                        ));
-                    }
-                } else if !self.may_write_end(need, end).await? {
-                    let art = if self.new_objects.contains(&end.0) { Art::Create } else { Art::Write };
-                    return Err(denied(art, need).hint("linking or unlinking a room over a reference that rights paths run over needs write on the end that is not the room"));
-                }
-            }
         } else {
-            let (wa, wb) = (self.may_write_end(holder, a).await?, self.may_write_end(target, b).await?);
-            if !wa && !wb {
-                return Err(denied(if self.new_objects.contains(&a.0) { Art::Create } else { Art::Write }, holder));
+            // a datum end is part of its object's data: write (create for an object of this
+            // order) to link and to unlink; a lookup end is a search aid: read to link (none at
+            // the caller's own account or groups), nothing to unlink
+            let art = |id: Uuid| if self.new_objects.contains(&id) { Art::Create } else { Art::Write };
+            if !self.may_write_end(holder, a).await? {
+                return Err(denied(art(a.0), holder));
             }
-            let ok = (wa && self.may_read_end(target, b).await?) || (wb && self.may_read_end(holder, a).await?);
-            if !ok {
-                return Err(denied(Art::Read, if wa { target } else { holder }));
-            }
-        }
-        Ok(())
-    }
-
-    /// May the caller pass on or withdraw what lies in this room (an end of a rights-relevant
-    /// reference)? `remove` on rooms in the room itself, without a condition; for a room of this
-    /// order, create on rooms where it was created.
-    async fn may_hand_on_room(&self, end: End3<'_>) -> Result<bool> {
-        if self.new_objects.contains(&end.0) {
-            // create only (also under a condition, decided on the end state); write is no
-            // stand-in for a room of this order
-            return Ok(self.ctx.subject.may(Art::Create, ROOM, end.1) || self.created_under_condition(end.0));
-        }
-        let path = self.full_path(end.0)?;
-        Ok(self.ctx.subject.may(Art::Remove, ROOM, &path))
-    }
-
-    /// The path of a room from the root, with the root put in front where the chain of parents
-    /// does not reach it (a room without parent, or one an earlier version let into a cycle):
-    /// rights at the root cover every room.
-    fn full_path(&self, room: Uuid) -> Result<Vec<Uuid>> {
-        let mut path = self.ctx.rooms.path(room)?;
-        if path.first() != Some(&self.ctx.rooms.root) {
-            path.insert(0, self.ctx.rooms.root);
-        }
-        Ok(path)
-    }
-
-    /// Before the room tree changes: one change at a time per tenant (an advisory lock until
-    /// commit), and the tree read again inside the transaction, so two orders cannot close a
-    /// cycle crosswise. Read once per order; the order keeps it up to date from then on (links,
-    /// unlinks, new and deleted rooms). Rooms deleted earlier in this order stay out.
-    async fn fresh_room_tree(&mut self) -> Result<()> {
-        let tenant = self.tenant();
-        self.lock_room_tree().await?;
-        if self.ctx.rooms.fresh {
-            return Ok(());
-        }
-        let mut tree = self.store.load_rooms(self.tx, tenant).await?;
-        let ids: Vec<Uuid> = tree.parent.keys().copied().collect();
-        let gone: BTreeSet<Uuid> = self
-            .tx
-            .query("SELECT object_id FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND deleted_at IS NOT NULL", &[&tenant, &ids])
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
-        tree.parent.retain(|r, _| !gone.contains(r));
-        tree.root = self.ctx.rooms.root;
-        tree.fresh = true;
-        self.ctx.rooms = tree;
-        Ok(())
-    }
-
-    /// One change of the room tree at a time per tenant, until commit (taken again within the
-    /// same order at no cost).
-    async fn lock_room_tree(&self) -> Result<()> {
-        let tenant = self.tenant();
-        self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-room-tree:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
-        Ok(())
-    }
-
-    /// Was the parent link of `room` ended earlier in this order?
-    async fn unparented_here(&self, room: Uuid) -> Result<bool> {
-        let def = self.m.ref_def(ROOM_PARENT).ok_or_else(|| BaseError::internal("catalog lacks base:Room.parent"))?;
-        Ok(self
-            .tx
-            .query_opt(&format!("SELECT 1 FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to=$3 LIMIT 1", ref_table(def)), &[&self.tenant(), &room, &self.txn])
-            .await
-            .map_err(db)?
-            .is_some())
-    }
-
-    /// Rights to change the parent of room `child`: unlinking takes it out of its parent
-    /// (`remove` on rooms there), linking hangs it under a new one (`place` on rooms there, or
-    /// `create` for a room of this order, and read on the parent). Rights in a room cover its
-    /// content, not the room itself, so rights at the child decide nothing. A room that still
-    /// has a parent is unlinked first; an existing room without one (not unlinked in this order)
-    /// also needs `remove` on rooms in itself; the root never gets a parent. These are reported
-    /// only after the rights (place, read on both rooms), so they tell a stranger nothing.
-    async fn check_room_parent(&self, child_end: End3<'_>, parent: End3<'_>, unlink: bool) -> Result<()> {
-        let child = child_end.0;
-        let path = self.full_path(parent.0)?;
-        let new = self.new_objects.contains(&child);
-        if unlink {
-            // a room of this order leaves the parent it was given in the same order
-            let ok = if new {
-                self.ctx.subject.may(Art::Create, ROOM, &path) || self.ctx.subject.may(Art::Remove, ROOM, &path)
-            } else {
-                self.ctx.subject.may(Art::Remove, ROOM, &path) && self.cond_blocked(Art::Remove, child, &path).await?.is_none()
-            };
-            if !ok {
-                return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
-            }
-            return Ok(());
-        }
-        // rights first: whoever lacks them learns nothing about the room's parent
-        let created = new && (self.ctx.subject.may(Art::Create, ROOM, &path) || self.created_under_condition(child));
-        let ok = (self.ctx.subject.may(Art::Place, ROOM, &path) && self.cond_blocked(Art::Place, child, &path).await?.is_none()) || created;
-        if !ok {
-            return Err(denied(if new { Art::Create } else { Art::Place }, ROOM).with("room", parent.0.to_string()).hint(
-                "hanging a room under a parent needs `place` on rooms (`base:Room`) in the new parent (`create` on rooms there for a room of the same order); \
-                 to move a room, unlink its parent and link the new one in one order",
-            ));
-        }
-        if !self.may_read_end(ROOM, parent).await? || (!new && !self.may_read_end(ROOM, child_end).await?) {
-            return Err(denied(Art::Read, ROOM));
-        }
-        if child == self.ctx.rooms.root {
-            return Err(BaseError::invalid("room.root_fixed", "the root room has no parent").with("room", child.to_string()));
-        }
-        if matches!(self.ctx.rooms.parent.get(&child), Some(Some(_))) {
-            return Err(BaseError::invalid("room.has_parent", "the room has a parent already").with("room", child.to_string())
-                .hint("unlink the room's parent first, in the same order, then link the new one"));
-        }
-        if !new && !self.unparented_here(child).await? {
-            // adopting a room without parent hands on what lies in it, like linking it
-            let own = self.full_path(child)?;
-            if !self.ctx.subject.may(Art::Remove, ROOM, &own) {
-                return Err(denied(Art::Remove, ROOM).with("room", child.to_string()).hint(
-                    "hanging a room without parent under another needs `remove` on rooms (`base:Room`) in that room as well as `place` in the new parent",
-                ));
+            if def.is_datum(Side::Target) {
+                if !self.may_write_end(target, b).await? {
+                    return Err(denied(art(b.0), target));
+                }
+            } else if !unlink && !self.may_read_end(target, b).await? {
+                return Err(denied(Art::Read, target));
             }
         }
         Ok(())
-    }
-
-    /// A room of this order created under a conditional `create` (decided on the end state).
-    fn created_under_condition(&self, room: Uuid) -> bool {
-        self.deferred.iter().any(|(d, a, t, _, who)| *d == room && *a == Art::Create && t == ROOM && who.account == self.ctx.subject.account)
     }
 
     async fn count_end(&self, r: &RefDef, side: Side, id: Uuid) -> Result<i64> {
@@ -1733,14 +2295,56 @@ impl Exec<'_> {
         Ok(self.tx.query_one(&sql, &[&self.tenant(), &id]).await.map_err(db)?.get(0))
     }
 
+    /// A room whose parent link ended in this order without a new one keeps lying where it lies:
+    /// the link to its parent is made again.
+    async fn restore_parent_links(&mut self) -> Result<()> {
+        let Some(def) = self.m.ref_def(ROOM_PARENT) else { return Ok(()) };
+        let tb = ref_table(def);
+        let tenant = self.tenant();
+        // only rooms whose parent link ended in this order
+        if self.unlinked.is_empty() {
+            return Ok(());
+        }
+        let cand: Vec<Uuid> = self
+            .tx
+            .query(&format!("SELECT a_id FROM {tb} WHERE tenant_id=$1 AND id = ANY($2)"), &[&tenant, &self.unlinked])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        if cand.is_empty() {
+            return Ok(());
+        }
+        let rows = self
+            .tx
+            .query(
+                &format!(
+                    "SELECT p.object_id, p.room_id FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE p.tenant_id=$1 AND p.object_id = ANY($2) AND p.valid_to IS NULL AND p.origin='' \
+                     AND EXISTS (SELECT 1 FROM room_anc a WHERE a.tenant_id=p.tenant_id AND a.room_id=p.object_id AND a.depth=0) \
+                     AND NOT EXISTS (SELECT 1 FROM {tb} l WHERE l.tenant_id=p.tenant_id AND l.a_id=p.object_id AND l.valid_to IS NULL)"
+                ),
+                &[&tenant, &cand],
+            )
+            .await
+            .map_err(db)?;
+        for r in rows {
+            self.set_parent_link(r.get(0), r.get(1)).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn check_end_state(&mut self) -> Result<()> {
-        self.check_deferred().await?;
+        self.restore_parent_links().await?;
+        self.freeze_marked().await?;
         self.check_unique_in_room().await?;
         let tenant = self.tenant();
         let mut violations: Vec<Value> = vec![];
-        for id in self.touched.clone() {
+        let checked: BTreeSet<Uuid> = self.touched.union(&self.ends).copied().collect();
+        for id in checked {
             match state_of(self.tx, tenant, id, None).await? {
-                Some((_, None)) => {}
+                Some(st) if st.deleted.is_none() => {}
                 _ => continue, // deleted objects only matter for their neighbours
             }
             let set: BTreeSet<String> = types_of(self.tx, tenant, id, None).await?.into_keys().collect();
@@ -1821,8 +2425,12 @@ pub(crate) struct UniqueCheck {
 pub(crate) async fn unique_checks<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, ids: &BTreeSet<Uuid>) -> Result<Vec<UniqueCheck>> {
     let mut checks = vec![];
     for id in ids {
-        let Some((room, None)) = state_of(tx, tenant, *id, None).await? else { continue };
+        let Some(st) = state_of(tx, tenant, *id, None).await? else { continue };
+        if st.deleted.is_some() {
+            continue;
+        }
         let set: BTreeSet<String> = types_of(tx, tenant, *id, None).await?.into_keys().collect();
+        for room in st.rooms.iter().copied() {
         for t in m.table_types(&set) {
             let def = m.require_type(&t)?;
             for a in def.attributes.iter().filter(|a| a.unique_in.as_deref() == Some("room") && !a.list) {
@@ -1833,6 +2441,7 @@ pub(crate) async fn unique_checks<C: GenericClient>(m: &i3cm_core::Model, tx: &C
                 let Some(owner) = m.defining_type(&t, a) else { continue };
                 checks.push(UniqueCheck { key: format!("{tenant}|{t}|{a}|{room}"), id: *id, t: owner.name.clone(), attr: a.clone(), room, carrier: Some(t.clone()) });
             }
+        }
         }
     }
     Ok(checks)
@@ -1854,7 +2463,7 @@ async fn unique_other<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uu
         .query_opt(
             &format!(
                 "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND s.room_id=$3{only} \
+                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.room_id=$3 AND p.valid_to IS NULL){only} \
                  AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) LIMIT 1"
             ),
             &[&tenant, &u.id, &u.room],

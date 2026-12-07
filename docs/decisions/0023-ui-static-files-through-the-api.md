@@ -1,4 +1,4 @@
-# 0015 — The user interface is static files that fill templates through the same API
+# 0023 — The user interface is static files that fill templates through the same API
 
 - Status: accepted
 - Date: 2026-11-27
