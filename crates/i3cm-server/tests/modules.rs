@@ -293,7 +293,7 @@ fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
         let welcome = by("welcome").await;
         assert_eq!((welcome.len(), by("guide").await.len()), (1, 1), "set up on activation");
         let log = by("setup-log").await;
-        assert_eq!(title(log[0]["id"].clone()).await, json!("activate - -> 1.0.0"));
+        assert_eq!(title(log[0]["id"].clone()).await, json!("activate - -> 1.1.0"));
         // in the order of the activation, as the module's carrier
         let row = c.query_one("SELECT o.created_txn, o.created_by, m.txn FROM object o JOIN module_active m ON m.tenant_id=o.tenant_id AND m.name='example' WHERE o.tenant_id=$1 AND o.id=$2", &[&e.tenant, &uuid::Uuid::parse_str(welcome[0]["id"].as_str().unwrap()).unwrap()]).await.unwrap();
         assert_eq!(row.get::<_, i64>(0), row.get::<_, Option<i64>>(2).unwrap(), "same order as the activation");
@@ -305,10 +305,10 @@ fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
         // a new version reaches the tenant: upgrade from the recorded one
         c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
         let s = e.store.sync_modules(e.tenant).await.unwrap();
-        assert!(s.changes.iter().any(|x| x == "example: version 1.0.0 after 0.9.0"), "{:?}", s.changes);
+        assert!(s.changes.iter().any(|x| x == "example: version 1.1.0 after 0.9.0"), "{:?}", s.changes);
         assert_eq!(title(welcome[0]["id"].clone()).await, json!("Our welcome"), "a changed template stays");
         assert_eq!(by("guide").await.len(), 1, "a missing one comes back");
-        assert_eq!(title(log[0]["id"].clone()).await, json!("upgrade 0.9.0 -> 1.0.0"), "old and new version");
+        assert_eq!(title(log[0]["id"].clone()).await, json!("upgrade 0.9.0 -> 1.1.0"), "old and new version");
         // the same version again: nothing runs
         let s = e.store.sync_modules(e.tenant).await.unwrap();
         assert!(!s.changes.iter().any(|x| x.starts_with("example: version")), "{:?}", s.changes);
@@ -961,7 +961,7 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
         assert_eq!(r.status().as_u16(), 409);
         // the hooks run at the first sync with module code, then there is nothing to do
         let s = store.sync_modules(init.tenant).await.unwrap();
-        assert_eq!(s.changes, vec!["example: version 1.0.0 recorded".to_string()], "{s:?}");
+        assert_eq!(s.changes, vec!["example: version 1.1.0 recorded".to_string()], "{s:?}");
         let s = store.sync_modules(init.tenant).await.unwrap();
         assert!(s.changes.is_empty() && s.warnings.is_empty(), "{s:?}");
         // an operation that impersonates the carrier runs without any activation
@@ -3693,8 +3693,8 @@ fn example_package_changed(work: &Path, version: &str) -> (PathBuf, String) {
     assert!(st.success());
     let m = src.join("i3cm/module.ts");
     let text = std::fs::read_to_string(&m).unwrap();
-    assert!(text.contains(r#"version: "1.0.0""#));
-    std::fs::write(&m, text.replace(r#"version: "1.0.0""#, &format!(r#"version: "{version}""#))).unwrap();
+    assert!(text.contains(r#"version: "1.1.0""#));
+    std::fs::write(&m, text.replace(r#"version: "1.1.0""#, &format!(r#"version: "{version}""#))).unwrap();
     example_package_from(work, version, &src)
 }
 
@@ -3928,7 +3928,7 @@ fn a_container_keeps_an_earlier_installed_package() {
         // loaded module declares, never an empty one
         c.execute("DELETE FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha(&v1)]).await.unwrap();
         let a = served(mods_a.clone()).await;
-        assert_eq!((a["version"].as_str(), a["sha256"].as_str()), (Some("1.0.0"), Some(sha(&v1).as_str())), "declared version: {a}");
+        assert_eq!((a["version"].as_str(), a["sha256"].as_str()), (Some("1.1.0"), Some(sha(&v1).as_str())), "declared version: {a}");
     });
 }
 
@@ -4218,7 +4218,7 @@ fn an_activation_dry_run_keeps_nothing_and_the_module_list_names_versions() {
         assert!(ex.get("version").is_some() && ex.get("sha256").is_some() && ex.get("bundled").is_some(), "{ex}");
         // not installed as a package here: the version the module declares, not the kernel's;
         // loaded from a modules directory, not from the image's bundle
-        assert_eq!((ex["version"].as_str(), ex["bundled"].as_bool()), (Some("1.0.0"), Some(false)), "{ex}");
+        assert_eq!((ex["version"].as_str(), ex["bundled"].as_bool()), (Some("1.1.0"), Some(false)), "{ex}");
     });
 }
 
@@ -4302,7 +4302,7 @@ fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
         assert_eq!((g2["state"].as_str(), g2["failures"].as_i64().unwrap_or(0)), (Some("active"), 0), "{g2}");
         assert!(!e.notes().await.iter().any(|n| n == "held-run"));
         // synced: the run happens
-        c.execute("UPDATE module_version SET version='1.0.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        c.execute("UPDATE module_version SET version='1.1.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
         e.rt.tick("one").await.unwrap();
         assert_eq!(e.notes().await.iter().filter(|n| *n == "held-run").count(), 1);
     });
@@ -4377,7 +4377,7 @@ fn a_lifecycle_module_reaching_another_pending_one_is_synced_after_it() {
             .iter()
             .map(|r| (r.get(0), r.get(1)))
             .collect();
-        assert_eq!(versions, vec![("example".to_string(), Some("1.0.0".to_string())), ("twin".to_string(), Some("1.0.0".to_string()))]);
+        assert_eq!(versions, vec![("example".to_string(), Some("1.1.0".to_string())), ("twin".to_string(), Some("1.1.0".to_string()))]);
         let (code, v) = e.op("greet", json!({"name": "x"})).await;
         assert_eq!(code, 200, "{v}");
     });
@@ -4486,7 +4486,7 @@ fn a_sync_of_another_catalog_makes_the_tenant_sync_again() {
         let t = x.init_tenant(&format!("rb-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
         assert!(!x.sync_modules_all_with(false).await.unwrap().iter().any(|s| s.tenant == t), "synced for X");
         let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
-        cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap()["version"] = json!("1.1.0");
+        cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap()["version"] = json!("1.2.0");
         let p = model.with_file_name("catalog-rollback-y.json");
         std::fs::write(&p, cat.to_string()).unwrap();
         let y = Store::connect(&url, i3cm_server::load_catalog(&p).unwrap(), 8).await.unwrap();
@@ -4548,7 +4548,7 @@ fn a_held_module_whose_upgrade_reaches_its_own_hooks_recovers() {
         let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
         assert_eq!(held, 0);
         let version: Option<String> = c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='twin'", &[&e.tenant]).await.unwrap().get(0);
-        assert_eq!(version.as_deref(), Some("1.0.0"));
+        assert_eq!(version.as_deref(), Some("1.1.0"));
         let (code, v) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=guide").await;
         assert_eq!((code, v.as_array().map(Vec::len)), (200, Some(1)), "{v}");
         let (code, v) = e.post("/v1/modules/twin/ops/greet", json!({"name": "x"})).await;
@@ -4680,7 +4680,7 @@ fn the_live_instance_started_last_decides_which_catalog_a_tenant_follows() {
         // a second instance of X, started before Y
         let x2 = serving(model.clone()).await;
         assert!(x2.tenant_synced(t).await.unwrap());
-        let y = serving(example_catalog_variant("stale-y", |ex| ex["version"] = json!("1.1.0"))).await;
+        let y = serving(example_catalog_variant("stale-y", |ex| ex["version"] = json!("1.2.0"))).await;
         assert!(x.sync_status()["generation"].as_i64() < y.sync_status()["generation"].as_i64(), "generations increase");
         y.sync_modules(t).await.unwrap();
         tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
@@ -4775,7 +4775,7 @@ fn an_older_instance_takes_tenants_back_after_the_grace_without_closing_them() {
         let t = x.init_tenant(&format!("grace-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
         let gone_name = format!("grace-gone-{}", uuid::Uuid::new_v4());
         let gone = x.init_tenant(&gone_name, "admin").await.unwrap().tenant;
-        let y = serving(example_catalog_variant("grace-y", |ex| ex["version"] = json!("1.1.0"))).await;
+        let y = serving(example_catalog_variant("grace-y", |ex| ex["version"] = json!("1.2.0"))).await;
         y.sync_modules(t).await.unwrap();
         y.sync_modules(gone).await.unwrap();
         tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
@@ -4830,7 +4830,7 @@ fn the_heartbeat_takes_a_tenant_back_when_the_grace_ends() {
         };
         let x = serving(example_catalog_variant("grace-end-x", |_| {})).await;
         let t = x.init_tenant(&format!("grace-end-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
-        let y = serving(example_catalog_variant("grace-end-y", |ex| ex["version"] = json!("1.1.0"))).await;
+        let y = serving(example_catalog_variant("grace-end-y", |ex| ex["version"] = json!("1.2.0"))).await;
         y.sync_modules(t).await.unwrap();
         tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
         let c = x.client().await.unwrap();
@@ -4876,7 +4876,7 @@ fn a_failing_take_back_is_counted_as_reclaiming() {
         };
         let x = serving(example_catalog_variant("reclaiming-x", |_| {})).await;
         let t = x.init_tenant(&format!("reclaiming-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
-        let y = serving(example_catalog_variant("reclaiming-y", |ex| ex["version"] = json!("1.1.0"))).await;
+        let y = serving(example_catalog_variant("reclaiming-y", |ex| ex["version"] = json!("1.2.0"))).await;
         y.sync_modules(t).await.unwrap();
         tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
         assert!(x.tenant_open(t).await.unwrap());
@@ -5414,7 +5414,7 @@ fn a_sync_that_cannot_get_the_tenant_lock_in_time_fails_as_a_whole() {
         let url = db_named("locktimeout_test");
         let x = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-x", |_| {})).unwrap(), 8).await.unwrap();
         let t = x.init_tenant(&format!("lt-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
-        let y = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-y", |ex| ex["version"] = json!("1.1.0"))).unwrap(), 8).await.unwrap();
+        let y = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-y", |ex| ex["version"] = json!("1.2.0"))).unwrap(), 8).await.unwrap();
         y.set_sync_lock_timeout(1);
         // another container's sync, hanging with the tenant's lock
         let mut hc = x.client().await.unwrap();
@@ -5578,4 +5578,22 @@ fn syncs_of_two_catalogs_do_not_interleave_in_a_tenant() {
         assert_eq!(states.iter().filter(|s| s.1 == "stale").count(), 1, "{states:?}");
         assert_eq!(writer_arts(&probe, t).await, vec!["read".to_string()], "Y synced after X");
     });
+}
+
+/// An installed package with a right that carries a condition (built for 0.11) does not stop the
+/// start: it is left out with `module.conditions_unsupported`, the other modules load.
+#[test]
+fn a_package_with_conditions_is_left_out_at_start() {
+    use i3cm_server::install::{load_model_checked, Verdict};
+    let dir = std::env::temp_dir().join(format!("i3cm-cond-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut part: Value = serde_json::from_slice(&std::fs::read(root().join("deploy/modules/dms.json")).unwrap()).unwrap();
+    part["modules"][0]["profiles"][0]["rights"][0]["when"] = json!("name = 'x'");
+    std::fs::write(dir.join("dms.json"), serde_json::to_vec(&part).unwrap()).unwrap();
+    std::fs::copy(root().join("deploy/modules/office.json"), dir.join("office.json")).unwrap();
+    let model = load_model_checked(&i3cm_server::default_catalog(), Some(&dir), &|_, _, _| Verdict::Load).expect("the start goes on");
+    let left: Vec<(&str, &str)> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
+    assert!(left.contains(&("dms", "module.conditions_unsupported")), "{left:?}");
+    assert!(model.catalog.modules.iter().any(|m| m.name == "office"), "the other module loads");
+    assert!(!model.catalog.modules.iter().any(|m| m.name == "dms"));
 }

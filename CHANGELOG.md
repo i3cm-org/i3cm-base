@@ -17,6 +17,14 @@ Breaking. Details in the documentation and in decisions 0014 to 0021.
   tickets replace upload ids. Writing content directly is deprecated.
 - **Object protection:** delete locks, freezing (`freeze`, `@autoFreeze`), derived texts (`derive`);
   parts take the rights of their whole.
+- **Upgrading with old packages:** an installed module package whose profiles still have a
+  condition or a minus sign is left out at the start (`module.conditions_unsupported` in
+  `GET /v1/modules`); the server starts with the other modules. Install a version without them.
+- **`room` of an object** is `null` when the reader may read none of its rooms (before, it named
+  the first placement).
+- **Example module** 1.1.0: the condition on labels is gone.
+- **`POST /v1/catalog/check`** is open to every signed-in account of a development tenant (before:
+  guardians and whoever could write studio source files at the root).
 - **Security:** stored contents, texts, view files and view indexes are served with `nosniff` and a
   `sandbox` content security policy.
 

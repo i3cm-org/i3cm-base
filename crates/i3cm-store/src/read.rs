@@ -150,8 +150,9 @@ const VERSIONS_OTHER_ENDS: usize = 200;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectView {
     pub id: Uuid,
-    /// The first of `rooms` (kept for clients of earlier versions).
-    pub room: Uuid,
+    /// The first of `rooms` (kept for clients of earlier versions); none when the caller may
+    /// read none of the object's rooms.
+    pub room: Option<Uuid>,
     /// The rooms the object lies in that the caller may read (all of them for an object read at
     /// an earlier version or by a guardian).
     #[serde(default)]
@@ -446,9 +447,8 @@ impl Store {
             .filter(|i| ctx.subject.assigned_rooms.contains(&st.rooms[*i]) || ctx.subject.may(Art::Read, "base:Room", &st.room_places(*i)))
             .map(|i| st.rooms[i])
             .collect();
-        // the first visible room; none visible: the first placement (0.11 always named the room;
-        // only its id, no data of it)
-        let room = rooms.first().or(st.rooms.first()).copied().unwrap_or_default();
+        // the first visible room; none visible: no room (a room the caller may not read is not named)
+        let room = rooms.first().copied();
         Ok(ObjectView { id, room, rooms, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version, frozen: frozen_version.is_some(), frozen_version })
     }
 
