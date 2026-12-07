@@ -1,5 +1,5 @@
 // @i3cm/ui: the building blocks the frame shares with module code (import map "@i3cm/ui").
-//   import { el, svg, ApiError, I3cmElement } from "@i3cm/ui";
+//   import { el, svg, ApiError, I3cmElement, pageHref, fetchAll } from "@i3cm/ui";
 // Module code imports nothing else but its own files (typecat check: ui.import).
 
 /** Create an element: attributes (on… names add listeners, true sets an empty attribute), children. */
@@ -26,6 +26,8 @@ export function svg(tag, attrs = {}, ...kids) {
 }
 
 export { ApiError } from "./api-error.js";
+export { renderMarkdown, splitFrontMatter } from "./markdown.js";
+export { fetchAll, loadBatches } from "./fetching.js";
 
 /**
  * Actions on files that module code offers (e.g. "Open in office"): the frame shows a button
@@ -41,16 +43,7 @@ export function registerFileAction(action) {
   fileActions.push(action);
 }
 
-/**
- * A path of the API, or a TypeError. Only a path with one leading slash passes: no scheme, no
- * `//host`, no `/\host` and no tab or line break (URL parsing drops those and turns `/\t/host`
- * into `//host`), so a token sent along never reaches another host.
- */
-export function apiPath(path) {
-  if (typeof path !== "string" || !path.startsWith("/") || /^\/[\/\\]/.test(path) || /[\t\n\r]/.test(path))
-    throw new TypeError("api(path): the path must start with a single / and name a path of the API");
-  return path;
-}
+export { apiPath } from "./api-path.js";
 
 /**
  * The invitation secret in a location hash (`#invite=<secret>`), or null. The frame redeems it
@@ -80,6 +73,20 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function objectHref(id) {
   if (!UUID.test(String(id))) throw new TypeError(`not an object id: ${id}`);
   return `#a=_id&n=o:${String(id).toLowerCase()}`;
+}
+/** Module names as the kernel documents them (a letter, then letters, digits, `_`, `-`; so `_`,
+ *  the frame's own pages, is never a module); page names lower case (a letter, then lower-case
+ *  letters, digits, `-`). */
+const MODULE_NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
+const PAGE_NAME = /^[a-z][a-z0-9-]*$/;
+/** The address of a page of a module: `#p=<module>/<name>`, with `a`, `n` and `v` appended where given
+ *  (each encoded). Throws a TypeError for a module or page name outside these rules. */
+export function pageHref(module, name = "main", { a, n, v } = {}) {
+  if (typeof module !== "string" || !MODULE_NAME.test(module)) throw new TypeError(`not a module name: ${module}`);
+  if (typeof name !== "string" || !PAGE_NAME.test(name)) throw new TypeError(`not a page name: ${name}`);
+  let h = `#p=${module}/${name}`;
+  for (const [k, x] of [["a", a], ["n", n], ["v", v]]) if (x != null) h += `&${k}=${encodeURIComponent(x)}`;
+  return h;
 }
 /** Open an object in the frame (the view `_id`), e.g. from a calendar entry or a list of a page. */
 export function open(id, loc = globalThis.location) {

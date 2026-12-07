@@ -46,7 +46,7 @@ const UI_DE = {
   "Compare A with B": "A mit B vergleichen", "only changes": "nur Änderungen", "No versions.": "Keine Versionen.", "State at version {v}": "Stand zu Version {v}",
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
   "Version {v}": "Version {v}", "added": "hinzugefügt", "removed": "entfernt", "changed": "geändert", "same": "gleich", "own": "eigen", "implied": "mitgebracht", "Side A, version {v}": "Seite A, Version {v}", "Side B, version {v}": "Seite B, Version {v}",
-  "Changed": "Geändert", "created": "angelegt", "deleted or restored": "gelöscht oder wiederhergestellt", "attributes": "Attribute", "types": "Typen", "content": "Inhalt", "texts": "Texte", "references": "Referenzen", "not visible to you": "für Sie nicht sichtbar", "No differences.": "Keine Unterschiede.",
+  "Changed": "Geändert", "created": "angelegt", "deleted or restored": "gelöscht oder wiederhergestellt", "frozen": "eingefroren", "Show version {v}": "Version {v} zeigen", "(selected)": "(ausgewählt)", "This page is not available.": "Diese Seite ist nicht verfügbar.", "attributes": "Attribute", "types": "Typen", "content": "Inhalt", "texts": "Texte", "references": "Referenzen", "not visible to you": "für Sie nicht sichtbar", "No differences.": "Keine Unterschiede.",
   "Edit": "Bearbeiten", "The form is still loading.": "Das Formular lädt noch.", "Someone else saved this object meanwhile. Correct the marked fields, then save again to merge.": "Jemand anderes hat dieses Objekt inzwischen gespeichert. Korrigiere die markierten Felder und speichere erneut, um zusammenzuführen.", "implied, read only": "mitgebracht, nur lesbar", "Format": "Format", "one JSON value per line": "ein JSON-Wert je Zeile",
   "too large to show here": "zu groß, um es hier zu zeigen", "The answer cannot be saved as a file.": "Die Antwort lässt sich nicht als Datei speichern.", "The browser did not offer the file for saving.": "Der Browser hat die Datei nicht zum Speichern angeboten.", "text": "Text", "file": "Datei", "Open": "Öffnen", "Done.": "Erledigt.", "Downloading": "Wird heruntergeladen",
   "Enter true or false.": "Gib true oder false ein.", "The number is too large for this form.": "Die Zahl ist für dieses Formular zu groß.", "Conflicts": "Konflikte",
@@ -595,22 +595,28 @@ function pageButtons() {
 }
 /** The title of a tool page, from the module's texts when the template names a key. */
 function pageTitle(t) { return toolPageTitle(t, textsOf(t.dataset.page)); }
-/** Show a tool page; every element of it with an `api` property gets the authenticated fetch. */
-function showPage(ns) {
+/** Show a tool page; every element of it with an `api` property gets the authenticated fetch.
+ *  `<ns>/main` is the module's page as well. From an address (`keep`) the address stays as it was
+ *  given while it names this page; a click on a page button sets `#p=<ns>`.
+ *  A page that does not exist here (another name than `main`, or no such module page) shows a notice. */
+function showPage(key, { keep = false } = {}) {
+  const ns = /^[^/]+\/main$/.test(key) ? key.slice(0, -"/main".length) : key;
   const t = pageTemplates().find((x) => x.dataset.page === ns);
-  if (!t) return;
+  // before sign-in the modules are not loaded yet: the page opens once the frame starts
+  if (!t && $("#app").hidden) return;
   current = null;
-  const h = `#${q({ p: ns })}`;
-  if (location.hash !== h) history.replaceState(null, "", h);
+  const h = `#${q({ p: key })}`;
+  if (keep ? new URLSearchParams(location.hash.slice(1)).get("p") !== key : location.hash !== h) history.replaceState(null, "", h);
   const page = $("#page");
+  document.querySelector("main").hidden = true;
+  page.hidden = false;
+  if (!t) return page.replaceChildren(el("p", { class: "error", role: "alert" }, T("This page is not available.")));
   page.replaceChildren(t.content.cloneNode(true));
   // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
   const tr = textsOf(ns);
   for (const e of page.querySelectorAll("[data-label]")) { const s = moduleText(e.dataset.label, tr); if (s != null) e.textContent = s; }
   for (const e of page.querySelectorAll("*")) if ("api" in e) e.api = api;
   wireModules(page, null);
-  document.querySelector("main").hidden = true;
-  page.hidden = false;
 }
 function hidePage() { $("#page").hidden = true; $("#page").replaceChildren(); document.querySelector("main").hidden = false; }
 
@@ -929,7 +935,7 @@ async function start() {
   $("#new").hidden = false;
   show("#app");
   const h = new URLSearchParams(location.hash.slice(1));
-  if (h.get("p")) showPage(h.get("p"));
+  if (h.get("p")) showPage(h.get("p"), { keep: true });
   else if (h.get("a")) select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 }
 window.addEventListener("hashchange", () => {
@@ -937,7 +943,7 @@ window.addEventListener("hashchange", () => {
   const inv = inviteFromHash(location.hash);
   if (inv) return redeemInvite(inv).catch(() => show("#login"));
   const h = new URLSearchParams(location.hash.slice(1));
-  if (h.get("p")) return showPage(h.get("p"));
+  if (h.get("p")) return showPage(h.get("p"), { keep: true });
   if (h.get("a") && (h.get("a") !== current?.aspect || h.get("n") !== current?.entry.node))
     select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 });
