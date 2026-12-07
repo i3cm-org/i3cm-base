@@ -65,6 +65,11 @@ fn malformed_pages_are_refused() {
     assert_eq!(check(json!([{"name": "p", "level": "work", "title": "A"}, {"name": "p", "level": "self", "title": "B"}])).unwrap_err(), "page.name", "duplicate");
     assert_eq!(check(page(json!({"level": "admin"}))).unwrap_err(), "page.unknown_level");
     assert_eq!(check(page(json!({"title": " "}))).unwrap_err(), "page.title_missing");
+    assert_eq!(check(json!([{"name": "p", "level": "work"}])).unwrap_err(), "page.title_missing", "no title at all");
+    // a requires without any condition would show the page to every account: refused
+    for empty in [json!({}), json!({"profiles": []}), json!({"tenantAdmin": false}), json!({"profiles": [], "tenantAdmin": false})] {
+        assert_eq!(check(page(json!({"requires": empty}))).unwrap_err(), "page.requires_empty", "{empty}");
+    }
     assert_eq!(check(page(json!({"level": "operator", "requires": {"tenantAdmin": true}}))).unwrap_err(), "page.operator_requires");
     assert_eq!(check(page(json!({"requires": {"profiles": ["m:nobody"]}}))).unwrap_err(), "page.requires_unknown");
     assert_eq!(check(page(json!({"requires": {"may": {"art": "read", "type": "m:Nothing", "room": "root"}}}))).unwrap_err(), "page.requires_unknown");

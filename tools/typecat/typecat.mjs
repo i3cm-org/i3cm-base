@@ -531,7 +531,8 @@ export function pageTemplates(ns, uiDir) {
 
 // The pages a module declares (`export const pages: PageDef[]`): a name `[a-z][a-z0-9-]*` unique in
 // the module and not reserved, a known level, a title (and a titleKey its .ftl files define),
-// `requires` only off the operator level, naming rights on `root` or a room of the module; every
+// `requires` only off the operator level, with at least one condition, naming rights on `root` or
+// a room of the module; every
 // page but an operator page has its template in the module's template file. Returns the pages as
 // the catalog carries them (profiles qualified with the module).
 function checkPages(mod, uiDir, q) {
@@ -568,6 +569,9 @@ function checkPages(mod, uiDir, q) {
       if (r.profiles?.length) out.requires.profiles = r.profiles.map(q);
       if (r.may) out.requires.may = { art: r.may.art, type: r.may.type, room: r.may.room };
       if (r.tenantAdmin === true) out.requires.tenantAdmin = true;
+      // an empty requires would show the page to every signed-in account, more than none
+      if (!Object.keys(out.requires).length)
+        throw new CatError("page.requires_empty", "requires names no condition: give profiles, may or tenantAdmin: true, or drop requires", params);
     }
     // the body of a page is a template of the module's template file; operator pages are declared only
     if (p.level !== "operator" && !templates.some((t) => t.name === p.name || (t.name === null && p.name === "main")))
@@ -699,12 +703,17 @@ export function checkSelfService(catalog) {
 
 // Code inside the template snippets of a module's UI files (i3cm/ui/*.html): <script>, on… handlers,
 // javascript: links. Allowed but strongly discouraged (snippets are cloned per object; code belongs in
-// the module's ui/*.js components), so these are warnings, never errors. Also a warning: a page
-// template with `data-name` that the module's `pages` do not declare (nobody can open it).
+// the module's ui/*.js components), so these are warnings, never errors. Also warnings: a page
+// template with `data-name` that the module's `pages` do not declare (nobody can open it), and work
+// pages without one named `main` (the link to the module opens `main`).
 export function checkUi(catalog) {
   const issues = [];
   for (const [module, dir] of catalog.uiDirs ?? []) {
-    const declared = (catalog.modules.find((m) => m.name === module)?.pages ?? []).map((p) => p.name);
+    const pages = catalog.modules.find((m) => m.name === module)?.pages ?? [];
+    const declared = pages.map((p) => p.name);
+    if (pages.some((p) => p.level === "work") && !declared.includes("main"))
+      issues.push({ severity: "warning", source: "typecat", error_id: "page.no_main",
+        description: "the module declares work pages but none named main, which the link to the module opens", params: { module }, file: path.join(dir, `${module}.html`), line: 1 });
     for (const t of pageTemplates(module, dir))
       if (t.name !== null && !declared.includes(t.name))
         issues.push({ severity: "warning", source: "typecat", error_id: "page.undeclared_template",

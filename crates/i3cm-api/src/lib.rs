@@ -465,21 +465,46 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) ->
 async fn ui_pages(State(s): State<Store>, h: HeaderMap) -> R<Response> {
     let r = auth(&s, &h).await?;
     let facts = s.page_facts(&r.ctx).await?;
-    // the single tool page of active modules that declare no pages, from their template file
-    let dir = dev::modules_dir().join("ui");
-    let mut legacy = BTreeMap::new();
-    for m in s.model.catalog.modules.iter().filter(|m| m.pages.is_empty() && !r.ctx.inactive.contains(&m.name)) {
+    let legacy = legacy_pages(&s.model);
+    let list = pages::visible(&s.model, &s.i18n, &r.lang, &r.ctx, &facts, &legacy);
+    Ok(pages::answer(&h, &list))
+}
+
+/// The single tool page of every loaded module that declares no pages, from its template file
+/// (`ui/<module>.html`, used only as `ui_file_allowed` says). Read once per loaded catalog: a
+/// module's files change only with an installation, which takes effect at the next start.
+fn legacy_pages(model: &Arc<i3cm_core::Model>) -> Arc<BTreeMap<String, pages::LegacyPage>> {
+    type Cached = (std::sync::Weak<i3cm_core::Model>, Arc<BTreeMap<String, pages::LegacyPage>>);
+    static CACHE: std::sync::Mutex<Vec<Cached>> = std::sync::Mutex::new(Vec::new());
+    let find = |c: &mut Vec<Cached>| {
+        c.retain(|(w, _)| w.strong_count() > 0);
+        c.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(model))).map(|(_, v)| v.clone())
+    };
+    if let Some(v) = find(&mut CACHE.lock().unwrap_or_else(|e| e.into_inner())) {
+        return v;
+    }
+    let base = dev::modules_dir().join("ui");
+    let root = std::fs::canonicalize(&base).ok();
+    let mut out = BTreeMap::new();
+    for m in model.catalog.modules.iter().filter(|m| m.pages.is_empty()) {
         let file = format!("{}.html", m.name);
-        let Ok(data) = tokio::fs::read(dir.join(&file)).await else { continue };
-        if !ui_file_allowed(&s.model, &file, &data) {
+        // like the file route: the resolved file stays inside the UI directory
+        let Some(path) = root.as_ref().and_then(|r| std::fs::canonicalize(base.join(&file)).ok().filter(|f| f.starts_with(r))) else { continue };
+        let Ok(data) = std::fs::read(&path) else { continue };
+        if !ui_file_allowed(model, &file, &data) {
             continue;
         }
         if let Some(p) = pages::legacy_page(&m.name, &String::from_utf8_lossy(&data)) {
-            legacy.insert(m.name.clone(), p);
+            out.insert(m.name.clone(), p);
         }
     }
-    let list = pages::visible(&s.model, &s.i18n, &r.lang, &r.ctx, &facts, &legacy);
-    Ok(pages::answer(&h, &list))
+    let v = Arc::new(out);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(have) = find(&mut c) {
+        return have;
+    }
+    c.push((Arc::downgrade(model), v.clone()));
+    v
 }
 
 /// Whether a file of the modules' UI (`path` below the UI directory, its bytes as read) may be

@@ -156,9 +156,14 @@ order-unknown_ref = verweise nur auf refs, die früher im selben Auftrag angeleg
 order-unlink_form = löse eine Verknüpfung über `reference` und ihre `id`, oder alle an einem Ende über `id` und `end`
 page-foreign_room = nenne in requires.may der Seite root oder einen Raum, den das Modul erklärt
 page-name = gib jeder Seite eines Moduls einen eigenen Namen aus Kleinbuchstaben, Ziffern und Bindestrichen, keinen, den der Rahmen für seine eigenen Seiten hält
+page-no_main = erkläre eine work-Seite namens main: der Verweis auf das Modul öffnet sie
+page-no_template = ergänze in der Vorlagendatei des Moduls <template data-page="<module>" data-name="<page>"> für die Seite
 page-operator_requires = lass requires bei der Betriebsseite weg: nur der Betreiber sieht sie
+page-requires_empty = nenne in requires der Seite mindestens ein Profil, ein Recht (may) oder tenantAdmin, oder lass requires weg, dann sieht jeder die Seite, der das Modul sieht
 page-requires_unknown = nenne in requires der Seite Profile und Typen, die der Katalog kennt
 page-title_missing = gib der Seite einen Titel
+page-undeclared_template = erkläre die Seite in pages des Moduls oder entferne ihre Vorlage
+page-unknown_field = gib einer Seite nur name, level, title, titleKey und requires
 page-unknown_level = nimm eine der Ebenen work, self, useradmin, moduleadmin, tenantadmin, operator
 path-ambiguous = nenne den Typ des Schritts ausdrücklich
 path-arguments = übergib so viele Argumente, wie die Funktion nimmt

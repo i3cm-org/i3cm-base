@@ -678,10 +678,16 @@ test("pages: declared in module.ts, checked, with their templates", () => {
   fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "x:None", room: "root" } } }], "page.requires_unknown");
   fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "look", type: "x:Doc", room: "root" } } }], "page.requires_unknown");
   fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "x:Doc", room: "elsewhere" } } }], "page.foreign_room");
+  for (const requires of [{}, { profiles: [] }, { tenantAdmin: false }])
+    fails([{ name: "main", level: "work", title: "T", requires }], "page.requires_empty");
   fails([{ name: "main", level: "work", title: "T", icon: "x" }], "page.unknown_field");
   fails([{ name: "other", level: "work", title: "T" }], "page.no_template");
   fails([{ name: "main", level: "work", title: "T" }], "page.no_template", { "modules/x/ui/x.html": `<template data-page="y">other module</template>\n` });
   // a template the pages do not declare is a warning
   const issues = checkUi(build([{ name: "main", level: "work", title: "Work" }, { name: "setup", level: "moduleadmin", title: "Setup" }]));
   assert.deepEqual(issues.map((i) => [i.error_id, i.severity, i.params.page, i.line]), [["page.undeclared_template", "warning", "prefs", 3]]);
+  // work pages without main: a warning; declared pages keep their order
+  const noMain = build([{ name: "setup", level: "work", title: "Setup" }, { name: "prefs", level: "work", title: "Prefs" }]);
+  assert.deepEqual(noMain.modules.find((x) => x.name === "x").pages.map((p) => p.name), ["setup", "prefs"]);
+  assert.deepEqual(checkUi(noMain).map((i) => [i.error_id, i.severity]), [["page.no_main", "warning"]]);
 });

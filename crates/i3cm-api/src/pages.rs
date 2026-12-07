@@ -6,8 +6,9 @@
 
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use i3cm_core::catalog::{Art, Module, PageDef, PageRequires, ANY, PAGE_LEVELS};
+use i3cm_core::catalog::{Art, Module, ANY};
 use i3cm_core::i18n::{I18n, DEFAULT_LANG};
+use i3cm_core::pages::{PageDef, PageRequires, PAGE_LEVELS};
 use i3cm_core::Model;
 use i3cm_store::pages::PageFacts;
 use i3cm_store::Ctx;
@@ -121,7 +122,7 @@ fn sees_module(model: &Model, ctx: &Ctx, facts: &PageFacts, m: &Module) -> bool 
     if ctx.inactive.contains(&m.name) {
         return false;
     }
-    if ctx.subject.guardian || m.profiles.iter().any(|p| facts.profiles.contains(&p.name)) {
+    if ctx.subject.guardian || m.profiles.iter().any(|p| ctx.subject.profiles.contains(&p.name)) {
         return true;
     }
     let reads_aspect = model.aspects().filter(|a| Model::module_of(&a.name) == m.name).any(|a| !ctx.subject.room_sets(Art::Read, &a.entry.type_name).is_empty());
@@ -131,7 +132,7 @@ fn sees_module(model: &Model, ctx: &Ctx, facts: &PageFacts, m: &Module) -> bool 
 
 /// Every condition of `requires` holds for the caller.
 fn holds(ctx: &Ctx, facts: &PageFacts, r: &PageRequires) -> bool {
-    (r.profiles.is_empty() || r.profiles.iter().any(|p| facts.profiles.contains(p)))
+    (r.profiles.is_empty() || r.profiles.iter().any(|p| ctx.subject.profiles.contains(p)))
         && r.may.as_ref().is_none_or(|may| facts.rooms.get(&may.room).is_some_and(|path| ctx.subject.may(may.art, &may.type_name, std::slice::from_ref(path))))
         && (!r.tenant_admin || tenant_admin(ctx))
 }
@@ -141,31 +142,31 @@ fn level_rank(level: &str) -> usize {
 }
 
 /// The pages the caller may see, sorted by level, the frame's pages first within a level, then by
-/// module and name. Never operator pages. `legacy` holds the single tool page of modules that
-/// declare no pages (from their template file).
+/// module, a module's pages in the order it declares them. Never operator pages. `legacy` holds
+/// the single tool page of modules that declare no pages (from their template file).
 pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFacts, legacy: &BTreeMap<String, LegacyPage>) -> Vec<Value> {
     let admin = tenant_admin(ctx);
-    let mut out: Vec<(usize, bool, String, String, Value)> = vec![];
-    for (name, level, who, en) in FRAME_PAGES {
+    let mut out: Vec<(usize, bool, String, usize, Value)> = vec![];
+    for (i, (name, level, who, en)) in FRAME_PAGES.into_iter().enumerate() {
         let ok = match who {
             FrameWho::Everyone => !ctx.subject.drone,
             FrameWho::TenantAdmin => admin,
         };
         if ok {
             let title = text(i18n, lang, &format!("base-page-{name}")).unwrap_or_else(|| en.to_string());
-            out.push((level_rank(level), false, String::new(), name.to_string(), json!({"frame": true, "name": name, "level": level, "title": title})));
+            out.push((level_rank(level), false, String::new(), i, json!({"frame": true, "name": name, "level": level, "title": title})));
         }
     }
     for m in &model.catalog.modules {
         if ctx.inactive.contains(&m.name) {
             continue;
         }
-        let entry = |name: &str, level: &str, title: String, key: Option<&str>| {
+        let entry = |i: usize, name: &str, level: &str, title: String, key: Option<&str>| {
             let mut v = json!({"module": m.name, "moduleTitle": module_title(i18n, lang, &m.name), "name": name, "level": level, "title": title});
             if let Some(k) = key {
                 v["titleKey"] = json!(k);
             }
-            (level_rank(level), true, m.name.clone(), name.to_string(), v)
+            (level_rank(level), true, m.name.clone(), i, v)
         };
         if m.pages.is_empty() {
             // the tool page of a module without declared pages: as before, while the module is
@@ -174,42 +175,44 @@ pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFa
                 && (!m.aspects.is_empty() || m.ui.is_some())
             {
                 let title = l.title_key.as_deref().and_then(|k| text(i18n, lang, k)).or_else(|| l.title.clone().filter(|t| !t.trim().is_empty())).unwrap_or_else(|| m.name.clone());
-                out.push(entry("main", "work", title, l.title_key.as_deref()));
+                out.push(entry(0, "main", "work", title, l.title_key.as_deref()));
             }
             continue;
         }
         let sees = sees_module(model, ctx, facts, m);
-        for p in &m.pages {
+        for (i, p) in m.pages.iter().enumerate() {
             let ok = match (p.level.as_str(), &p.requires) {
                 ("operator", _) => false,
                 // tenant administration is for tenant administrators, whatever else the page asks
                 ("tenantadmin", _) if !admin => false,
-                (_, Some(r)) => holds(ctx, facts, r),
+                // a catalog never carries an empty requires (refused when it loads)
+                (_, Some(r)) => !r.is_empty() && holds(ctx, facts, r),
                 (_, None) => sees,
             };
             if ok {
-                out.push(entry(&p.name, &p.level, page_title(i18n, lang, p), p.title_key.as_deref()));
+                out.push(entry(i, &p.name, &p.level, page_title(i18n, lang, p), p.title_key.as_deref()));
             }
         }
     }
-    out.sort_by(|a, b| (a.0, a.1, &a.2, &a.3).cmp(&(b.0, b.1, &b.2, &b.3)));
+    out.sort_by(|a, b| (a.0, a.1, &a.2, a.3).cmp(&(b.0, b.1, &b.2, b.3)));
     out.into_iter().map(|x| x.4).collect()
 }
 
 /// The operator pages of all installed modules: `module`, `moduleTitle`, `name`, `title` (and
-/// `titleKey`), sorted by module and name. Declared and listed only: no module code runs.
+/// `titleKey`), sorted by module, a module's pages in the order it declares them. Declared and
+/// listed only: no module code runs.
 pub fn operator_pages(model: &Model, i18n: &I18n, lang: &str) -> Vec<Value> {
-    let mut out: Vec<(String, String, Value)> = vec![];
+    let mut out: Vec<(String, usize, Value)> = vec![];
     for m in &model.catalog.modules {
-        for p in m.pages.iter().filter(|p| p.level == "operator") {
+        for (i, p) in m.pages.iter().enumerate().filter(|(_, p)| p.level == "operator") {
             let mut v = json!({"module": m.name, "moduleTitle": module_title(i18n, lang, &m.name), "name": p.name, "title": page_title(i18n, lang, p)});
             if let Some(k) = &p.title_key {
                 v["titleKey"] = json!(k);
             }
-            out.push((m.name.clone(), p.name.clone(), v));
+            out.push((m.name.clone(), i, v));
         }
     }
-    out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
     out.into_iter().map(|x| x.2).collect()
 }
 

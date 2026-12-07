@@ -50,6 +50,11 @@ fn db_url() -> String {
 
 /// The shipped catalog plus a test module with a sub room and minus/block profiles.
 fn test_model() -> Model {
+    Model::new(test_cat()).unwrap()
+}
+
+/// The catalog of [`test_model`].
+fn test_cat() -> Catalog {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
     // rights paths: team leaders read and write the leave requests of their team members
@@ -224,7 +229,7 @@ fn test_model() -> Model {
     for m in &mut c.modules {
         m.mandatory = true;
     }
-    Model::new(c).unwrap()
+    c
 }
 
 struct Env {
@@ -614,7 +619,7 @@ async fn ui_pages_follow_level_requires_and_language() {
     // the tenant administrator: the frame's pages and every module page but one asking for a profile it does not hold
     let (st, tag, v) = ui_pages(&env, &env.init.token, "en", None).await;
     assert_eq!(st, 200);
-    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/setup", "_/drones", "_/modules", "t/tenant"], "{v}");
+    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/setup", "_/modules", "_/drones", "t/tenant"], "{v}");
     assert!(!v.to_string().contains("health"), "never an operator page: {v}");
     let prefs = v.as_array().unwrap().iter().find(|p| p["name"] == "prefs").unwrap();
     assert_eq!(prefs, &json!({"module": "t", "moduleTitle": "Test module", "name": "prefs", "level": "self", "title": "Preferences", "titleKey": "t-page-prefs"}));
@@ -648,6 +653,83 @@ async fn ui_pages_follow_level_requires_and_language() {
     // without sign-in: 401
     let r = reqwest::Client::new().get(format!("{}/v1/ui/pages", env.admin.base_url())).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
+}
+
+/// The test model with more pages: a module that is not active, a module without declared pages
+/// whose template file brings its tool page, and pages of `t` asking for several conditions.
+fn pages_model() -> Model {
+    let mut c = test_cat();
+    let t = c.modules.iter_mut().find(|m| m.name == "t").unwrap();
+    // a profile that gives nothing of its own, only what it includes
+    t.profiles.push(serde_json::from_value(json!({"name": "t:leave-lead", "includes": ["t:read-leave"], "rights": []})).unwrap());
+    t.pages.extend(
+        serde_json::from_value::<Vec<i3cm_core::pages::PageDef>>(json!([
+            {"name": "both", "level": "useradmin", "title": "Both", "requires": {"profiles": ["t:read-leave"], "may": {"art": "write", "type": "t:Team", "room": "tsub"}}},
+            {"name": "admins", "level": "useradmin", "title": "Admins", "requires": {"tenantAdmin": true}},
+            {"name": "sub", "level": "moduleadmin", "title": "Sub", "requires": {"may": {"art": "read", "type": "t:LeaveRequest", "room": "tsub"}}}
+        ]))
+        .unwrap(),
+    );
+    c.modules.push(
+        serde_json::from_value(json!({"name": "zzoff", "requires": ["base"], "rooms": [], "i18n": {},
+            "profiles": [{"name": "zzoff:user", "rights": []}],
+            "pages": [{"name": "main", "level": "work", "title": "Off"}]}))
+        .unwrap(),
+    );
+    c.modules.push(serde_json::from_value(json!({"name": "zzpages", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "mandatory": true, "ui": "zzpages.js"})).unwrap());
+    Model::new(c).unwrap()
+}
+
+#[tokio::test]
+async fn ui_pages_by_activity_room_includes_and_combined_requires() {
+    // the tool page of a module without declared pages comes from its template file, read once
+    // for the loaded catalog: written before the first request
+    let ui = i3cm_api::dev::modules_dir().join("ui");
+    std::fs::create_dir_all(&ui).unwrap();
+    let template = ui.join("zzpages.html");
+    std::fs::write(&template, "<template data-page=\"zzpages\" data-title=\"Legacy\">x</template>\n").unwrap();
+    let env = env_with(Store::connect(&db_url(), pages_model(), 16).await.unwrap()).await;
+    let (st, admin_tag, v) = ui_pages(&env, &env.init.token, "en", None).await;
+    std::fs::remove_file(&template).unwrap();
+    assert_eq!(st, 200);
+    // the tenant administrator: no page of the inactive module, the tool page of the module
+    // without declared pages, a module's pages in the order it declares them, tenantAdmin pages
+    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/admins", "t/setup", "t/sub", "_/modules", "_/drones", "t/tenant"], "{v}");
+    let legacy = v.as_array().unwrap().iter().find(|p| p["module"] == "zzpages").unwrap();
+    assert_eq!(legacy["title"], "Legacy", "{legacy}");
+    // the template file is gone, the list stays as read with the catalog
+    let (st, again, _) = ui_pages(&env, &env.init.token, "en", None).await;
+    assert_eq!((st, again.as_str()), (200, admin_tag.as_str()));
+
+    // without any profile: the frame's page for everyone and the tool page (listed as before)
+    let (_, nobody) = env.person("nobody", &[]).await;
+    let (_, nobody_tag, v) = ui_pages(&env, nobody.token(), "en", None).await;
+    assert_eq!(page_names(&v), ["zzpages/main", "_/devices"], "{v}");
+
+    // a profile reached only through includes counts as held
+    let (lid, lead) = env.person("lead", &[]).await;
+    env.admin.assign("t:leave-lead", lid).await.unwrap();
+    let (_, lead_tag, v) = ui_pages(&env, lead.token(), "en", None).await;
+    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people", "t/sub"], "{v}");
+    // two callers with different lists: different tags, and the other's tag is no match
+    assert_ne!(lead_tag, nobody_tag);
+    let (st, _, _) = ui_pages(&env, lead.token(), "en", Some(&nobody_tag)).await;
+    assert_eq!(st, 200);
+
+    // a profile held at another room: `profiles` holds at any room, a right at a room does not
+    let (eid, elsewhere) = env.person("elsewhere", &[]).await;
+    env.admin.assign_in("t:read-leave", eid, env.rooms["fibu"]).await.unwrap();
+    let (_, _, v) = ui_pages(&env, elsewhere.token(), "en", None).await;
+    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people"], "{v}");
+
+    // profiles and may together: both must hold
+    let (wid, writer) = env.person("writer", &[]).await;
+    env.admin.assign("t:team-writer", wid).await.unwrap();
+    let (_, _, v) = ui_pages(&env, writer.token(), "en", None).await;
+    assert!(!page_names(&v).contains(&"t/both".to_string()), "the right alone: {v}");
+    env.admin.assign("t:read-leave", wid).await.unwrap();
+    let (_, _, v) = ui_pages(&env, writer.token(), "en", None).await;
+    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people", "t/both", "t/setup", "t/sub"], "{v}");
 }
 
 #[tokio::test]

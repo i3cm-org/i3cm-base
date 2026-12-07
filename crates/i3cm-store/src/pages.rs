@@ -1,18 +1,15 @@
-//! What the list of user interface pages needs to know about the caller beyond its rights: the
-//! profiles it holds and where the module rooms lie.
+//! What the list of user interface pages needs to know beyond the caller's rights and profiles
+//! (both in its context): where the module rooms lie.
 
 use crate::context::{db, Ctx};
 use crate::Store;
 use i3cm_core::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
-/// The caller's profiles and the tenant's module rooms, for deciding which pages it sees.
+/// The tenant's module rooms, for deciding which pages the caller sees.
 #[derive(Debug, Clone, Default)]
 pub struct PageFacts {
-    /// Profiles assigned to a carrier of the caller (at any room), with every profile they
-    /// include, directly or through others.
-    pub profiles: BTreeSet<String>,
     /// The module rooms by name, and `root`: the room first, then its ancestors.
     pub rooms: BTreeMap<String, Vec<Uuid>>,
 }
@@ -21,23 +18,6 @@ impl Store {
     /// The facts about `ctx` the page list decides with.
     pub async fn page_facts(&self, ctx: &Ctx) -> Result<PageFacts> {
         let c = self.client().await?;
-        let assigned: Vec<String> = c
-            .query("SELECT DISTINCT profile FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL AND carrier = ANY($2)", &[&ctx.tenant, &ctx.subject.carriers])
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
-        let includes: Vec<(String, String)> =
-            c.query("SELECT profile, includes FROM profile_include WHERE tenant_id=$1", &[&ctx.tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-        let mut profiles: BTreeSet<String> = assigned.into_iter().collect();
-        loop {
-            let more: Vec<String> = includes.iter().filter(|(p, i)| profiles.contains(p) && !profiles.contains(i)).map(|(_, i)| i.clone()).collect();
-            if more.is_empty() {
-                break;
-            }
-            profiles.extend(more);
-        }
         let mut named: BTreeMap<String, Uuid> =
             c.query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&ctx.tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
         named.insert("root".into(), ctx.root);
@@ -54,6 +34,6 @@ impl Store {
                 (name, path)
             })
             .collect();
-        Ok(PageFacts { profiles, rooms })
+        Ok(PageFacts { rooms })
     }
 }
