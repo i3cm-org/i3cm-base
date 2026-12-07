@@ -1065,17 +1065,21 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
   (`tenantadmin`, for tenant administrators: those `GET /v1/workers` answers).
 * Not listed: pages of modules inactive in the tenant, pages whose `requires` do not hold,
   `tenantadmin` pages for anyone but tenant administrators, and `operator` pages, in no tenant. A
-  hidden page is simply absent.
+  hidden page is simply absent. A `tenantadmin` page without `requires` is listed for every tenant
+  administrator; another page without `requires` for every caller who sees the module. The single
+  tool page of a module that declares no pages is listed for every signed-in account, drones
+  included.
 * The answer carries a strong `ETag` over the caller's list and `Cache-Control: private, no-cache`;
   with `If-None-Match` naming that tag the answer is `304 Not Modified` without a body. The list
-  depends on the caller, the language and the installed and active modules.
+  depends on the caller, the language and the loaded and active modules.
 * Errors: `401` without a token or device cookie; `503 tenant.syncing` while the tenant's modules
   are synced, as for every request ([a tenant still syncing](#a-tenant-still-syncing)).
 
 The operator lists the modules' operator pages with `GET /v1/operator/ui/pages` (operator secret,
 [operator surface](#operator-surface)): `module`, `moduleTitle`, `name`, `title` (and `titleKey`),
-sorted by module, a module's pages in the order it declares them, of every installed module. The pages are declared and listed only; no
-module code is loaded for them.
+sorted by module, a module's pages in the order it declares them, of every loaded module (a
+module left out at the start lists none). The pages are declared and listed only; no module code is
+loaded for them.
 
 ## Development tenants and source checks (studio)
 

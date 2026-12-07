@@ -9,7 +9,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Pages per level:** a module declares its browser pages in `module.ts` (`pages`: name, level,
   title, optional `titleKey` and `requires`), checked by `typecat` and the server.
   `GET /v1/ui/pages` lists the pages a caller may see (with `ETag`), `GET /v1/operator/ui/pages`
-  the modules' operator pages. The frame does not use the list yet.
+  the modules' operator pages. The frame does not use the list yet. A page names profiles and
+  types only of its own module, of `base` or of a module it requires; a module whose pages fail the
+  server's check is left out at the start, the others load.
 
 ## 0.12.0 (2026-12-07)
 

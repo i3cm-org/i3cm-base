@@ -1026,7 +1026,8 @@ content is shown there is not decided yet.
   (name, level, title, optional title key, optional `requires` with profiles, a right, or
   tenant administrators only; available, [modules.md](modules.md#pages)); the body of a page
   stays a `<template data-page="<ns>" data-name="<name>">` in the module's template file. A page may name the profile or right it
-  needs; without one, every caller who sees the module sees the page. A profile counts at any
+  needs; without one, every caller who sees the module sees the page (a `tenantadmin` page:
+  every tenant administrator). A profile counts at any
   room here: this is visibility, not a right, and a narrower condition needs a right with a
   room. The single tool page of today becomes the
   page `main` at the level `work`; a module that declares nothing keeps working unchanged.

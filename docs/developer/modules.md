@@ -152,8 +152,11 @@ export const pages: PageDef[] = [
 * `name`: `[a-z][a-z0-9-]*`, unique in the module; `admin`, `devices`, `modules`, `drones`,
   `profiles`, `module` and `invite-agent` are kept for the frame's own pages.
 * `level`: `work` (the module's users), `self` (every person, for themselves), `useradmin`,
-  `moduleadmin`, `tenantadmin` (tenant administrators only, whatever `requires` says) or
-  `operator` (the instance operator; declared and listed, never shown in a tenant).
+  `moduleadmin`, `tenantadmin` (tenant administrators only, whatever `requires` says; without
+  `requires` every tenant administrator, also one who does not use the module) or `operator` (the
+  instance operator; declared and listed, never shown in a tenant). A level is where the frame
+  places a page and whom it is meant for, not a right: a `useradmin` or `moduleadmin` page without
+  `requires` is listed for everyone who sees the module, so give such pages a `requires`.
 * `title`, and optionally `titleKey`: a text of the module's `.ftl` files that gives the title in
   the caller's language (English where the language lacks it, `title` where no file has it). The
   text `<module>-module-title` names the module beside its pages (default: the module's name).
@@ -164,7 +167,9 @@ export const pages: PageDef[] = [
   actually holds count, as for its rights: none of a module that is not loaded, none that gives
   nothing. Tenant administrators and guardians are no exception: they pass every `may`, but a page
   with `profiles` is listed for them only if they hold one of the profiles. `may`: the caller has
-  `art` on `type` at `room` (`root` or a room of the module). `tenantAdmin: true`: tenant
+  `art` (one art, not `*`) on `type` at `room` (`root` or a room of the module). Profiles and
+  types are those of the module itself, of `base` or of a module it lists in `requires`, so a page
+  never outlives a module that is left out. `tenantAdmin: true`: tenant
   administrators only. Operator pages take no `requires`. Without `requires` a page is listed for
   every caller who sees the module: it is active, and the caller is a guardian, holds one of its
   profiles, reads the entry type of one of its aspects, or reads one of its rooms.
@@ -177,8 +182,10 @@ Operator pages have no template: the operator page loads no module code. A page 
 secret (the template file is public); the server still checks every request the page makes.
 
 A module that declares no `pages` keeps its single tool page: its template without `data-name` is
-listed as the page `main` at the level `work`, titled by `data-title-key` or `data-title`, while the
-module is active and brings aspects or browser code. The server reads the template files for
+listed as the page `main` at the level `work`, titled by `data-title-key` or `data-title`, for
+every signed-in account (drones included) while the module is active and brings aspects or browser
+code. Declaring `pages` changes who sees the module's pages: from then on they follow the rules
+above (a page without `requires` for those who see the module). The server reads the template files for
 this once, when it first lists pages after a start; a changed template file counts after the next
 start, as an installation does. A module that declares only an operator page declares pages: its
 tool page is no longer listed.
@@ -186,13 +193,16 @@ tool page is no longer listed.
 `typecat` checks the pages and stops with `page.name` (malformed, duplicate or reserved),
 `page.unknown_level`, `page.title_missing` (no title, or a `titleKey` no `.ftl` file of the module
 defines), `page.operator_requires`, `page.requires_empty` (a `requires` without any condition),
-`page.requires_unknown` (an unknown profile, type or art),
-`page.foreign_room` (a room other than `root` or the module's), `page.unknown_field` and
+`page.requires_unknown` (an unknown profile, type, art or field of `requires`), `page.bad_art`
+(`*` as the art of `may`), `page.not_required` (a profile or type of a module the module does not
+require), `page.foreign_room` (a room other than `root` or the module's), `page.unknown_field` and
 `page.no_template` (a page other than an operator page without its template). A template with
 `data-name` that no page declares is the warning `page.undeclared_template` of `typecat check`, and
 `work` pages without one named `main` the warning `page.no_main`. The server checks the names,
 levels, titles and `requires` of the pages again when it loads a module (not the templates, not
-`titleKey` and not unknown fields).
+`titleKey` and not unknown fields of a page): a module whose pages fail is left out with the error
+(`GET /v1/modules`, `loadError`), the others load. An unknown field in `requires` or `may`, or an
+unknown art, does not parse: the module part is refused as malformed.
 
 ## Module code (WebAssembly)
 
