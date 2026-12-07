@@ -276,6 +276,9 @@ pub enum Art {
     Derive,
     /// Read earlier versions of an object.
     History,
+    /// Read the backup of tenants (the routes under `/v1/backup/` and contents named with
+    /// `tenant`); never part of the joker `*`.
+    Backup,
     /// Every art (`*` in a profile): expanded into [`Art::EVERY`] when rights are loaded.
     #[serde(rename = "*")]
     All,
@@ -310,6 +313,7 @@ impl Art {
             Art::Freeze => "freeze",
             Art::Derive => "derive",
             Art::History => "history",
+            Art::Backup => "backup",
             Art::All => "*",
         }
     }

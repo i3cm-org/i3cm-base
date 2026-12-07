@@ -6,7 +6,7 @@
 
 /// Errors raised only by the operator's command line (`i3cm-server …`); their hints speak of
 /// commands, all others of requests and the user interface.
-pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only"];
+pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "restore.bad_input", "restore.export_missing", "restore.gap", "restore.module_missing", "restore.module_older", "restore.no_data_dir", "restore.tenant_exists", "restore.tenant_ambiguous", "restore.tenant_unknown", "restore.unknown_column", "restore.unknown_table", "restore.until_invalid"];
 
 /// The table: error id → next step.
 pub const HINTS: &[(&str, &str)] = &[
@@ -305,6 +305,29 @@ pub const HINTS: &[(&str, &str)] = &[
     ("wopi.session_expired", "open the document again"),
     ("wopi.view_only", "open the document for editing (mode `edit`)"),
     ("write.unchanged", "nothing to write: the values are already set"),
+    ("backup.after_invalid", "repeat with after set to 0 or to the seq of the last end line you received"),
+    ("backup.max_rows_invalid", "set maxRows between 1 and 100000, or leave it out for 10000"),
+    ("backup.no_scope", "this drone has no backup scope to end; set one first"),
+    ("backup.not_a_drone", "give the backup scope to a drone account of the tenant"),
+    ("backup.right_required", "use the token of a drone account with the profile base:backupReader"),
+    ("backup.tenant_unknown", "use a tenant id that GET /v1/backup/tenants lists"),
+    ("backup.too_many", "wait until one of the running downloads ends, then repeat"),
+    ("content.lost", "the content was not in the backup the tenant was restored from; upload it again"),
+    ("content.not_restored", "repeat later: the contents are loaded after the rows of the tenant have been restored"),
+    ("grant.reserved", "this profile can only be assigned to a drone account"),
+    ("token.ttl_required", "issue tokens of this account with a lifetime of at most 90 days"),
+    ("restore.bad_input", "check the directory: tenants.json, changes/<tenant id>/*.ndjson and blobs/ as the backup wrote them"),
+    ("restore.export_missing", "restore from a directory a backup reader wrote: it has export.json with an exportId"),
+    ("restore.gap", "fetch the missing transactions into the directory, or restore with --until before the gap"),
+    ("restore.module_missing", "install the module on this instance first, then repeat the restore"),
+    ("restore.module_older", "install the module in the recorded version or a newer one, then repeat the restore"),
+    ("restore.no_data_dir", "set I3CM_DATA_DIR to the data directory of the instance"),
+    ("restore.tenant_ambiguous", "name the tenant by its id"),
+    ("restore.tenant_exists", "restore under another name with --as OLD=NEW, or purge the existing tenant first"),
+    ("restore.tenant_unknown", "name a tenant by the id or name it has in tenants.json"),
+    ("restore.unknown_column", "upgrade this instance or install the module version the backup was taken with"),
+    ("restore.unknown_table", "upgrade this instance or install the modules the backup was taken with"),
+    ("restore.until_invalid", "give --until between 1 and the last seq in the directory, for one tenant named with --tenant"),
 ];
 
 /// The table's hint for an error id.

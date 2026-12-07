@@ -91,7 +91,7 @@ export function uniqueIn(_scope: "room", _attr?: string): any { return _attr ===
 /* ---------- rooms and profiles ---------- */
 export type Sign = "+" | "-" | "block";
 /** `*` names every art. */
-export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant" | "freeze" | "derive" | "history" | "*";
+export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant" | "freeze" | "derive" | "history" | "backup" | "*";
 /** `when`: condition in the filter language, e.g. `"status = 'submitted' and applicant.team.leader = %me"`
  *  or a named filter `"@submitted"` (plus rights on named types only). */
 export interface RightDef { sign: Sign; art: Art[]; types: string[]; room: string; when?: string }

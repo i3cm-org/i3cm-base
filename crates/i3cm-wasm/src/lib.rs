@@ -242,6 +242,8 @@ fn err(e: BaseError) -> String {
         i3cm_core::ErrorKind::Unprocessable => 422,
         i3cm_core::ErrorKind::Internal => 500,
         i3cm_core::ErrorKind::Unavailable => 503,
+        i3cm_core::ErrorKind::Forbidden => 403,
+        i3cm_core::ErrorKind::TooMany => 429,
     };
     let mut v = serde_json::to_value(&e).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {

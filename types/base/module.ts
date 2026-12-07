@@ -9,4 +9,6 @@ export const profiles: ProfileDef[] = [
   { name: "person-clerk", rights: [
     { sign: "+", art: ["write", "create", "delete"], types: ["base:Person", "base:Company"], room: "root" },
     { sign: "+", art: ["place", "remove"], types: ["*"], room: "root" } ] },
+  // reads the backup of the tenants in its scope; assigned to drone accounts only
+  { name: "backupReader", rights: [ { sign: "+", art: ["backup"], types: ["*"], room: "root" } ] },
 ];
