@@ -33,6 +33,8 @@ export function installDom() {
     constructor(tag = "div") { super(); this.localName = tag; this.children = []; this.attributes = new Map(); this.dataset = {}; this.listeners = {}; this.isConnected = false; this.textContent = ""; }
     setAttribute(k, v) { this.attributes.set(k, String(v)); }
     getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
     append(...kids) { for (const k of kids) { this.children.push(k); if (k instanceof Element_) k.parentNode = this; } this.textContent = this.children.map((c) => (c instanceof Element_ ? c.textContent : String(c))).join(""); }
     replaceChildren(...kids) { this.children = []; this.append(...kids); }
     querySelectorAll(sel) { const out = []; const walk = (e) => { for (const c of e.children ?? []) if (c instanceof Element_) { if (sel === "*" || c.localName === sel || (sel.startsWith(".") && c.getAttribute("class") === sel.slice(1))) out.push(c); walk(c); } }; walk(this); return out; }
