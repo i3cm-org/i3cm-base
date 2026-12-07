@@ -40,7 +40,7 @@ export function objectHref(id: string): string;
 /** Open an object in the frame (the view `_id`). */
 export function open(id: string): string;
 /** The address of a page of a module: `#p=<module>/<name>`, with `a`, `n`, `v` appended (encoded) where given.
- *  Names are letters, digits, `_` and `-` (as the catalog check takes module names); anything else throws a TypeError.
+ *  Module and page names in addresses are lowercase letters, digits and `-` (not starting with `-`); anything else throws a TypeError.
  *  Today the frame opens only the page `main` of a module (the same as `#p=<module>`). */
 export function pageHref(module: string, name?: string, params?: { a?: string; n?: string; v?: string | number }): string;
 

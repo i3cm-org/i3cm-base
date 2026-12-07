@@ -83,13 +83,13 @@ export function objectHref(id) {
   if (!UUID.test(String(id))) throw new TypeError(`not an object id: ${id}`);
   return `#a=_id&n=o:${String(id).toLowerCase()}`;
 }
-/** Names of modules as the catalog check takes them (letters, digits, `_`, `-`), also for page names;
- *  `_` alone is the frame's own pages and no module. */
-const PAGE_NAME = /^[A-Za-z0-9_-]+$/;
+/** Module and page names in addresses: lowercase letters, digits and `-`, not starting with `-`
+ *  (so `_`, the frame's own pages, is never a module). */
+const PAGE_NAME = /^[a-z0-9][a-z0-9-]*$/;
 /** The address of a page of a module: `#p=<module>/<name>`, with `a`, `n` and `v` appended where given
  *  (each encoded). Throws for a module or page name that is not such a name. */
 export function pageHref(module, name = "main", { a, n, v } = {}) {
-  if (typeof module !== "string" || !PAGE_NAME.test(module) || module === "_") throw new TypeError(`not a module name: ${module}`);
+  if (typeof module !== "string" || !PAGE_NAME.test(module)) throw new TypeError(`not a module name: ${module}`);
   if (typeof name !== "string" || !PAGE_NAME.test(name)) throw new TypeError(`not a page name: ${name}`);
   let h = `#p=${module}/${name}`;
   for (const [k, x] of [["a", a], ["n", n], ["v", v]]) if (x != null) h += `&${k}=${encodeURIComponent(x)}`;

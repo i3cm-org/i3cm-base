@@ -23,9 +23,9 @@ test("pageHref: the main page by default, parameters encoded and only where give
   assert.equal(pageHref("x", undefined, { a: "q" }), "#p=x/main&a=q");
 });
 
-test("pageHref takes names as the catalog check takes module names, and refuses the rest", () => {
-  for (const [m, n] of [["Wiki", "main"], ["my_mod", "a-b"], ["1x", "Page2"]]) assert.equal(pageHref(m, n), `#p=${m}/${n}`);
-  for (const [m, n] of [["", "main"], ["wiki", ""], ["wi/ki", "main"], ["wiki", "a/b"], ["wi ki", "main"], ["wiki", "a&b"], ["wiki", "a=b"], ["wiki", "é"], ["wiki", "a#b"], [null, "main"], ["wiki", 3], ["_", "drones"]])
+test("pageHref: module and page names are lowercase letters, digits and -; the rest is refused", () => {
+  for (const [m, n] of [["wiki", "a-b"], ["1x", "page2"], ["my-mod", "0"]]) assert.equal(pageHref(m, n), `#p=${m}/${n}`);
+  for (const [m, n] of [["Wiki", "main"], ["wiki", "Main"], ["my_mod", "main"], ["wiki", "a_b"], ["-x", "main"], ["wiki", "-a"], ["", "main"], ["wiki", ""], ["wi/ki", "main"], ["wiki", "a/b"], ["wi ki", "main"], ["wiki", "a&b"], ["wiki", "a=b"], ["wiki", "é"], ["wiki", "a#b"], [null, "main"], ["wiki", 3], ["_", "drones"]])
     assert.throws(() => pageHref(m, n), TypeError, `${m}/${n}`);
 });
 

@@ -145,9 +145,8 @@ A module may bring its own web components and further code for the browser:
   (`TypeError`).
 * **Addressing a page:** `pageHref(module, name = "main", { a, n, v } = {})` is the address of a
   page of a module, `#p=<module>/<name>`, followed by `&a=`, `&n=` and `&v=` for the values given,
-  each encoded with `encodeURIComponent`. Module and page names are letters, digits, `_` and `-`,
-  as the catalog check takes module names (`_` alone is not a module); anything else is refused
-  (`TypeError`). Today the frame opens only the page `main` of a module: `#p=<module>/main` is
+  each encoded with `encodeURIComponent`. Module and page names in addresses are lowercase
+  letters, digits and `-` (not starting with `-`); anything else is refused (`TypeError`). Today the frame opens only the page `main` of a module: `#p=<module>/main` is
   the same page as `#p=<module>`; any other page name, or a module without a page, shows "This
   page is not available.". The address stays as given, so the page can read `a`, `n` and `v`
   from `location.hash`. A change of the address opens the page again: its content is built anew,
