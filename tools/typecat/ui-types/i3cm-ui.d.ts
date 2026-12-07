@@ -40,7 +40,8 @@ export function objectHref(id: string): string;
 /** Open an object in the frame (the view `_id`). */
 export function open(id: string): string;
 /** The address of a page of a module: `#p=<module>/<name>`, with `a`, `n`, `v` appended (encoded) where given.
- *  Module and page names in addresses are lowercase letters, digits and `-` (not starting with `-`); anything else throws a TypeError.
+ *  Module names: a letter, then letters, digits, `_`, `-`; page names: a lower-case letter, then lower-case letters, digits, `-`;
+ *  anything else throws a TypeError.
  *  Today the frame opens only the page `main` of a module (the same as `#p=<module>`). */
 export function pageHref(module: string, name?: string, params?: { a?: string; n?: string; v?: string | number }): string;
 
@@ -51,13 +52,14 @@ export function renderMarkdown(md: string, opts?: MarkdownOptions): DocumentFrag
 /** Front matter (a `---` block at the start) and the rest of the Markdown. */
 export function splitFrontMatter(md: string): { front: string; body: string };
 
-/** Every row of a list route paged with `offset` and `limit` (type lists, room objects, reference ends), following
+/** Every row of a list route paged with `offset` and `limit` (type lists, reference ends), following
  *  `I3cm-Next` where the server sends it; `truncated` when rows were left unread after `maxPages` pages.
- *  Not for routes paged by key (object versions, `after=`, `where=`): a path with `after=` or `where=` throws a TypeError.
+ *  Not for the objects of a room (a short page there is not the end) or routes paged by key (object versions, `after=`, `where=`):
+ *  a path to `/versions` or with `after=`, `where=`, `offset=` or `limit=` throws a TypeError. Offset paging may repeat or skip rows that change meanwhile.
  *  `pageSize` is 1 to 1000 (the server's largest page). */
 export function fetchAll<T = unknown>(api: Api, path: string, opts?: { pageSize?: number; maxPages?: number }): Promise<{ items: T[]; truncated: boolean }>;
 /** The objects with the given object ids (UUIDs), read with POST /v1/objects/batch in batches of `size` (1 to 200);
- *  an id given twice is read once, ids that are missing or not readable are left out. */
+ *  in the order of the ids; ids compared in lower case, one given twice is read once; missing or unreadable ids are left out. */
 export function loadBatches<T = Record<string, unknown>>(api: Api, ids: string[], opts?: { size?: number }): Promise<T[]>;
 /** The title of a tool page template: `data-title-key` from the module's texts, else `data-title`. */
 export function toolPageTitle(template: HTMLElement, t?: (key: string) => string): string;

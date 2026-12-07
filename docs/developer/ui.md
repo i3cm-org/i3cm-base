@@ -21,7 +21,10 @@ is no build step and no server-side rendering. Deploying is copying the director
   `POST /v1/session/signout`, which removes the cookie and revokes the device where it may; when
   the device stays valid, or could not be revoked at all, the sign-in screen says so and why.
 * **Address:** the state is in the fragment: `#a=<aspect>&n=<node>[&f=<file>]` for a node,
-  `#p=<ns>` for a tool page (below) and `#invite=<secret>` for an invitation link. The server
+  `#p=<ns>` for a tool page (below) and `#invite=<secret>` for an invitation link.
+  `#p=<ns>/main` opens the same page and stays as given, also with `&a=`, `&n=` and `&v=` after
+  it; a page the frame does not have shows "This page is not available." (see "Addressing a
+  page" below). The server
   knows one entry point and needs no rewrite rules. Selecting in the tree replaces the address
   without a new history entry; links, "Open" and `open(id)` set the address and so add one, and
   Back returns to the node before. The frame's own pages (New…, Modules, Drones, Devices) have
@@ -145,34 +148,49 @@ A module may bring its own web components and further code for the browser:
   (`TypeError`).
 * **Addressing a page:** `pageHref(module, name = "main", { a, n, v } = {})` is the address of a
   page of a module, `#p=<module>/<name>`, followed by `&a=`, `&n=` and `&v=` for the values given,
-  each encoded with `encodeURIComponent`. Module and page names in addresses are lowercase
-  letters, digits and `-` (not starting with `-`); anything else is refused (`TypeError`). Today the frame opens only the page `main` of a module: `#p=<module>/main` is
-  the same page as `#p=<module>`; any other page name, or a module without a page, shows "This
-  page is not available.". The address stays as given, so the page can read `a`, `n` and `v`
-  from `location.hash`. A change of the address opens the page again: its content is built anew,
-  so a page keeps no state of its own across such a change. Example: `pageHref("wiki", "main", { a: "_id", n: "o:" + id })` is
-  `#p=wiki/main&a=_id&n=o%3A<id>`.
+  each encoded with `encodeURIComponent`. A module name starts with a letter and continues with
+  letters, digits, `_` or `-` (as in `i3cm/module.ts`, see [tools.md](tools.md)); a page name is a
+  lower-case letter followed by lower-case letters, digits or `-`. Anything else is refused
+  (`TypeError`). Today the frame opens only the page `main` of a module: `#p=<module>/main` is the
+  same page as `#p=<module>`; any other page name, or a module without a page, shows "This page is
+  not available.". An address opened as a link or typed in stays as given, so the page can read
+  `a`, `n` and `v` from `location.hash`; the page button in the header sets `#p=<module>`. Each
+  change of the address (a `hashchange`, as from a link) opens the page again: its content is
+  built anew and keeps no state of its own; the frame's own rewriting of the address (without a
+  new history entry) does not. Today `context` is `null` on pages; a node context for pages is
+  planned. Example: `pageHref("tasks", "main", { a: "_id", n: "o:" + id })` is
+  `#p=tasks/main&a=_id&n=o%3A<id>`.
 * **Markdown:** `renderMarkdown(md, { wiki?, t?, origin?, base? })` returns a sanitized
   `DocumentFragment` as the frame shows Markdown files (raw HTML as text, links and images checked
   before they get an address); `splitFrontMatter(md)` returns `{ front, body }` (the `---` block at
-  the start, and the rest). Example: `box.append(renderMarkdown(splitFrontMatter(md).body, { t: this.t }))`.
+  the start, and the rest). `origin` and `base` are the page's origin and address against which
+  links and images are resolved and classified (default: `location`); leave them out in module
+  code. With `wiki: true`, `[[target|label]]`, `#link:` and relative links become links
+  `#link:<target>`, which the module has to handle itself (the frame follows them only in its own
+  Index view); without it they are shown as text. `t` translates the frame's note on links that are
+  not opened ("This link is not opened here."); without it, or with a module's `t` that lacks that
+  text, the note stays English. Example: `box.append(renderMarkdown(splitFrontMatter(md).body))`.
 * **Long lists:** `fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {})` resolves to
   `{ items, truncated }`. It is for list routes paged with `offset` and `limit`: the lists of a
-  type (`GET /v1/types/{type}/objects`), of a room (`GET /v1/rooms/{id}/objects`) and of a
-  reference end (`GET /v1/objects/{id}/ends/{end}`). It is not for routes paged by key: the
-  versions of an object (there `I3cm-Next` is a version for `after=`) and lists with `after=` or
-  `where=`; a path with either is refused (`TypeError`). `pageSize` is 1 to 1000, the server's
+  type (`GET /v1/types/{type}/objects`) and of a reference end
+  (`GET /v1/objects/{id}/ends/{end}`). The objects of a room (`GET /v1/rooms/{id}/objects`) are not
+  supported until the server names the next page there: it leaves out unreadable objects after
+  paging, so a short page is not the end. Nor is it for routes paged by key: the versions of an
+  object (there `I3cm-Next` is a version for `after=`) and lists with `after=` or `where=`. A path
+  to `/versions`, or with `after=`, `where=`, `offset=` or `limit=` in it, is refused (`TypeError`). `pageSize` is 1 to 1000, the server's
   largest page (else `TypeError`). It reads page by page (`offset` and `limit` appended with `?`
   or `&`, whichever the path needs) and stops at a page shorter than `pageSize` or after
   `maxPages` pages. Where the server sends `I3cm-Next`, its value is the offset of the next page,
   also after a short page, and its absence ends the list. `truncated` is true when rows were left
   unread: after `maxPages` pages the last one was full or the server named a next page. Errors of
-  `api` (`ApiError`) are passed on. Example:
+  `api` (`ApiError`) are passed on. Offset paging can repeat or skip rows when the list changes
+  while it is read. Example:
   `const { items, truncated } = await fetchAll(this.api, "/v1/types/ns%3ATask/objects?attr=due");`
 * **Many objects:** `loadBatches(api, ids, { size = 200 } = {})` resolves to the objects with the
   given object ids (UUIDs), read with `POST /v1/objects/batch` (`{ "ids": [...] }`) in batches of
   `size`, 1 to 200 (the server's limit; else `TypeError`): the `objects` of the answers, in the
-  order of the batches. An id given twice is read once, at its first place. Ids that do not exist
+  order of the ids. Ids are compared in lower case: an id given twice is read once, at its first
+  place. Ids that do not exist
   or that the caller cannot read (`missing`) are left out; no ids, no request. Example:
   `const objects = await loadBatches(this.api, items.map((s) => s.id));`
 * **Same API, same rights:** module code talks to the server only through `api`; the server checks
@@ -460,7 +478,7 @@ Properties set by the frame: `api` (the frame's authenticated fetch), `t` (the f
 English text is the key), `lang` (for the time format) and `objectId`. Set `objectId` last: it
 loads the list; setting it again clears the cached states and the marks A and B and loads the
 other object. `pageSize` (50) is the number of versions shown per step. Methods: `load()` (reads
-the list again from its first page), `open(version)`, `mark("a"|"b", version)`,
+the list again from its first page), `choose(version)`, `open(version)`, `mark("a"|"b", version)`,
 `compare(a?, b?)` and `more()`; `view` is what is shown below the list (`{version, state}` or
 `{a, b, diff}`). An answer that arrives after a newer `load`, `open` or `compare` is discarded
 (`open` and `compare` then resolve to `null`). A page that `more()` asked for is void when
@@ -474,14 +492,16 @@ several histories in one document do not share their marks. The component writes
 boolean property `selectOnly` (attribute `select-only`) it only dispatches the event: no state is
 read or opened, the marks A and B, "Changes", "Compare A with B" and "only changes" are left out,
 and the chosen row is marked (class `vh-open`, `aria-pressed` on its "Show", and "(selected)" for
-screen readers); each "Show" is labelled "Show version N". A page that shows
-the old state itself listens to the event:
+screen readers); each "Show" is labelled "Show version N". `open`, `compare` and `mark` do
+nothing then (`open` and `compare` resolve to `null`). A page that shows the old state itself
+listens to the event:
 
 ```html
 <base-version-history select-only></base-version-history>
 ```
 ```js
-history.addEventListener("version-open", (ev) => showAt(ev.detail.version));
+const versions = page.querySelector("base-version-history");
+versions.addEventListener("version-open", (ev) => showAt(ev.detail.version));
 ```
 
 Keyboard and screen readers: the component renders itself anew on every change and puts the
@@ -866,6 +886,8 @@ Besides templates for nodes, a module file may hold **one page template**
 `<template data-page="<ns>" data-title="…">`. The frame shows a button with the title in the
 header (with `data-title-key="<key>"` the title is that text of the module's `.ftl` files in the
 user's language, `data-title` the fallback; `toolPageTitle` in `@i3cm/ui`) and, when it is pressed (address `#p=<ns>`), the page instead of tree and detail pane.
+`#p=<ns>/main` opens it as well and keeps `&a=`, `&n=` and `&v=` for the page; a page the frame
+does not have shows "This page is not available." (see "Addressing a page").
 The page is built from components (see the recommendation above on code in snippets); the frame hands every element that has an `api`
 property its authenticated `fetch`, so all data still comes from the public API. A page is
 offered when the frame loaded its module's template file: the module has an aspect the caller

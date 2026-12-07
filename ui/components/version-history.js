@@ -18,7 +18,7 @@ const errLine = (e) => el("div", { class: "error" }, e?.message ?? String(e), e?
  * "only changes" hides the rest). Properties: `api`, `t` (texts), `objectId` (set it last: it loads).
  * Choosing a version ("Show") dispatches `version-open` (detail `{ version }`, bubbles, composed);
  * with `selectOnly` (attribute `select-only`) that is all it does: the old state is neither opened
- * nor compared here, and the comparison controls are left out.
+ * nor compared here, the comparison controls are left out, and open(), compare() and mark() do nothing.
  * Accounts are shown by display name where the caller may read them, else by id.
  */
 export class BaseVersionHistory extends HTMLElement {
@@ -107,8 +107,9 @@ export class BaseVersionHistory extends HTMLElement {
     return this.#states.get(v);
   }
 
-  /** Show the object as it was at version `v`. */
+  /** Show the object as it was at version `v` (with selectOnly: nothing, resolves to null). */
   async open(v) {
+    if (this.#selectOnly) return null;
     const seq = ++this.#seq;
     this.#error = null;
     try { const state = await this.#state(v); if (seq !== this.#seq) return null; this.#view = { version: v, state }; }
@@ -118,11 +119,11 @@ export class BaseVersionHistory extends HTMLElement {
   }
 
   /** Mark `v` as side A (older) or B (newer) of the comparison. */
-  mark(side, v) { if (side === "a") this.#a = v; else this.#b = v; this.render(); }
+  mark(side, v) { if (this.#selectOnly) return; if (side === "a") this.#a = v; else this.#b = v; this.render(); }
 
   /** Compare A with B (or the given versions); the older one is always the left side. */
   async compare(a = this.#a, b = this.#b) {
-    if (a == null || b == null) return null;
+    if (this.#selectOnly || a == null || b == null) return null;
     const [x, y] = a <= b ? [a, b] : [b, a];
     const seq = ++this.#seq;
     this.#a = x; this.#b = y; this.#error = null;

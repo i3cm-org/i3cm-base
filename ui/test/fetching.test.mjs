@@ -13,19 +13,20 @@ test("@i3cm/ui exports the Markdown helpers and the loading helpers", () => {
 });
 
 test("pageHref: the main page by default, parameters encoded and only where given", () => {
-  assert.equal(pageHref("wiki"), "#p=wiki/main");
+  assert.equal(pageHref("tasks"), "#p=tasks/main");
   assert.equal(pageHref("mail", "mailboxes"), "#p=mail/mailboxes");
   const id = "0e5a3c1b-2d4f-4a6b-8c9d-1e2f3a4b5c6d";
-  assert.equal(pageHref("wiki", "main", { a: "_id", n: "o:" + id }), `#p=wiki/main&a=_id&n=o%3A${id}`);
+  assert.equal(pageHref("tasks", "main", { a: "_id", n: "o:" + id }), `#p=tasks/main&a=_id&n=o%3A${id}`);
   assert.equal(pageHref("x", "y", { v: 7 }), "#p=x/y&v=7");
   assert.equal(pageHref("x", "y", { n: "a b&c=d/é#" }), "#p=x/y&n=a%20b%26c%3Dd%2F%C3%A9%23");
   assert.equal(pageHref("x", "y", { a: undefined, n: null }), "#p=x/y");
   assert.equal(pageHref("x", undefined, { a: "q" }), "#p=x/main&a=q");
 });
 
-test("pageHref: module and page names are lowercase letters, digits and -; the rest is refused", () => {
-  for (const [m, n] of [["wiki", "a-b"], ["1x", "page2"], ["my-mod", "0"]]) assert.equal(pageHref(m, n), `#p=${m}/${n}`);
-  for (const [m, n] of [["Wiki", "main"], ["wiki", "Main"], ["my_mod", "main"], ["wiki", "a_b"], ["-x", "main"], ["wiki", "-a"], ["", "main"], ["wiki", ""], ["wi/ki", "main"], ["wiki", "a/b"], ["wi ki", "main"], ["wiki", "a&b"], ["wiki", "a=b"], ["wiki", "é"], ["wiki", "a#b"], [null, "main"], ["wiki", 3], ["_", "drones"]])
+test("pageHref: module names start with a letter (letters, digits, _, -); page names are lower case", () => {
+  for (const [m, n] of [["tasks", "a-b"], ["Dms", "page2"], ["my_mod-2", "x"]]) assert.equal(pageHref(m, n), `#p=${m}/${n}`);
+  for (const [m, n] of [["", "main"], ["1x", "main"], ["_", "drones"], ["_x", "main"], ["-x", "main"], ["ta/sks", "main"], ["ta sks", "main"], ["tasks", "Main"], ["tasks", "a_b"], ["tasks", "1a"], ["tasks", "-a"], ["tasks", ""],
+    ["tasks", "a/b"], ["tasks", "a&b"], ["tasks", "a=b"], ["tasks", "é"], ["tasks", "a#b"], [null, "main"], ["tasks", 3]])
     assert.throws(() => pageHref(m, n), TypeError, `${m}/${n}`);
 });
 
@@ -84,7 +85,8 @@ test("fetchAll passes errors on and refuses what is not a list", async () => {
 test("fetchAll: pageSize from 1 to 1000 only; no lists paged by key", async () => {
   const api = fakeApi({});
   for (const pageSize of [0, 1001, 1.5, "10"]) await assert.rejects(fetchAll(api, "/v1/l", { pageSize }), TypeError, String(pageSize));
-  for (const path of ["/v1/types/t%3AT/objects?after=abc", "/v1/types/t%3AT/objects?attr=due&after=x", "/v1/types/t%3AT/objects?where=active%20%3D%20true", "/v1/objects/o1/versions?newest=true&after=21"])
+  for (const path of ["/v1/types/t%3AT/objects?after=abc", "/v1/types/t%3AT/objects?attr=due&after=x", "/v1/types/t%3AT/objects?where=active%20%3D%20true", "/v1/objects/o1/versions?newest=true&after=21",
+    "/v1/objects/o1/versions", "/v1/objects/o1/versions?newest=true", "/v1/types/t%3AT/objects?offset=5", "/v1/types/t%3AT/objects?attr=due&limit=10"])
     await assert.rejects(fetchAll(api, path), TypeError, path);
   assert.equal(api.calls.length, 0, "refused before any request");
   const max = fakeApi({ "GET /v1/l?offset=0&limit=1000": { body: rows(0, 3) } });
@@ -117,4 +119,8 @@ test("loadBatches: size from 1 to 200 only; an id given twice is read once, at i
   const out = await loadBatches(api, ["a", "b", "a", "c", "b", "d"], { size: 2 });
   assert.deepEqual(out.map((o) => o.id), ["a", "b", "c", "d"]);
   assert.deepEqual(api.calls.map((c) => c.body.ids), [["a", "b"], ["c", "d"]]);
+  const u = "0E5A3C1B-2D4F-4A6B-8C9D-1E2F3A4B5C6D";
+  const one = fakeApi({ "POST /v1/objects/batch": ({ body }) => ({ body: { objects: body.ids.map((id) => ({ id })), missing: [] } }) });
+  assert.deepEqual((await loadBatches(one, [u, u.toLowerCase()])).map((o) => o.id), [u.toLowerCase()], "ids compared in lower case");
+  assert.deepEqual(one.calls[0].body.ids, [u.toLowerCase()]);
 });

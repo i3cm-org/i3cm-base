@@ -596,15 +596,17 @@ function pageButtons() {
 /** The title of a tool page, from the module's texts when the template names a key. */
 function pageTitle(t) { return toolPageTitle(t, textsOf(t.dataset.page)); }
 /** Show a tool page; every element of it with an `api` property gets the authenticated fetch.
- *  `<ns>/main` is the module's page as well; an address naming the page stays as it was given.
+ *  `<ns>/main` is the module's page as well. From an address (`keep`) the address stays as it was
+ *  given while it names this page; a click on a page button sets `#p=<ns>`.
  *  A page that does not exist here (another name than `main`, or no such module page) shows a notice. */
-function showPage(key) {
+function showPage(key, { keep = false } = {}) {
   const ns = /^[^/]+\/main$/.test(key) ? key.slice(0, -"/main".length) : key;
   const t = pageTemplates().find((x) => x.dataset.page === ns);
   // before sign-in the modules are not loaded yet: the page opens once the frame starts
   if (!t && $("#app").hidden) return;
   current = null;
-  if (new URLSearchParams(location.hash.slice(1)).get("p") !== key) history.replaceState(null, "", `#${q({ p: key })}`);
+  const h = `#${q({ p: key })}`;
+  if (keep ? new URLSearchParams(location.hash.slice(1)).get("p") !== key : location.hash !== h) history.replaceState(null, "", h);
   const page = $("#page");
   document.querySelector("main").hidden = true;
   page.hidden = false;
@@ -933,7 +935,7 @@ async function start() {
   $("#new").hidden = false;
   show("#app");
   const h = new URLSearchParams(location.hash.slice(1));
-  if (h.get("p")) showPage(h.get("p"));
+  if (h.get("p")) showPage(h.get("p"), { keep: true });
   else if (h.get("a")) select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 }
 window.addEventListener("hashchange", () => {
@@ -941,7 +943,7 @@ window.addEventListener("hashchange", () => {
   const inv = inviteFromHash(location.hash);
   if (inv) return redeemInvite(inv).catch(() => show("#login"));
   const h = new URLSearchParams(location.hash.slice(1));
-  if (h.get("p")) return showPage(h.get("p"));
+  if (h.get("p")) return showPage(h.get("p"), { keep: true });
   if (h.get("a") && (h.get("a") !== current?.aspect || h.get("n") !== current?.entry.node))
     select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 });

@@ -43,16 +43,7 @@ export function registerFileAction(action) {
   fileActions.push(action);
 }
 
-/**
- * A path of the API, or a TypeError. Only a path with one leading slash passes: no scheme, no
- * `//host`, no `/\host` and no tab or line break (URL parsing drops those and turns `/\t/host`
- * into `//host`), so a token sent along never reaches another host.
- */
-export function apiPath(path) {
-  if (typeof path !== "string" || !path.startsWith("/") || /^\/[\/\\]/.test(path) || /[\t\n\r]/.test(path))
-    throw new TypeError("api(path): the path must start with a single / and name a path of the API");
-  return path;
-}
+export { apiPath } from "./api-path.js";
 
 /**
  * The invitation secret in a location hash (`#invite=<secret>`), or null. The frame redeems it
@@ -83,13 +74,15 @@ export function objectHref(id) {
   if (!UUID.test(String(id))) throw new TypeError(`not an object id: ${id}`);
   return `#a=_id&n=o:${String(id).toLowerCase()}`;
 }
-/** Module and page names in addresses: lowercase letters, digits and `-`, not starting with `-`
- *  (so `_`, the frame's own pages, is never a module). */
-const PAGE_NAME = /^[a-z0-9][a-z0-9-]*$/;
+/** Module names as the kernel documents them (a letter, then letters, digits, `_`, `-`; so `_`,
+ *  the frame's own pages, is never a module); page names lower case (a letter, then lower-case
+ *  letters, digits, `-`). */
+const MODULE_NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
+const PAGE_NAME = /^[a-z][a-z0-9-]*$/;
 /** The address of a page of a module: `#p=<module>/<name>`, with `a`, `n` and `v` appended where given
- *  (each encoded). Throws for a module or page name that is not such a name. */
+ *  (each encoded). Throws a TypeError for a module or page name outside these rules. */
 export function pageHref(module, name = "main", { a, n, v } = {}) {
-  if (typeof module !== "string" || !PAGE_NAME.test(module)) throw new TypeError(`not a module name: ${module}`);
+  if (typeof module !== "string" || !MODULE_NAME.test(module)) throw new TypeError(`not a module name: ${module}`);
   if (typeof name !== "string" || !PAGE_NAME.test(name)) throw new TypeError(`not a page name: ${name}`);
   let h = `#p=${module}/${name}`;
   for (const [k, x] of [["a", a], ["n", n], ["v", v]]) if (x != null) h += `&${k}=${encodeURIComponent(x)}`;

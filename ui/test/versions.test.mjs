@@ -194,6 +194,12 @@ test("choosing a version dispatches version-open and opens it; with selectOnly i
   assert.ok(!other.querySelectorAll("span").some((x) => x.getAttribute("class") === "sr-only"));
   assert.equal(other.querySelector("fluent-button").getAttribute("aria-label"), "Show version 18");
   assert.equal(other.querySelector("fluent-button").getAttribute("aria-pressed"), "false");
+  // open, compare and mark do nothing in this mode
+  assert.equal(await g.open(18), null);
+  assert.equal(await g.compare(18, 21), null);
+  g.mark("a", 21);
+  assert.equal(g.view, null);
+  assert.ok(!g.api.calls.some((c) => c.path.includes("?at=")), "still no old state read");
   // the attribute switches it as well
   const k = history();
   k.attributeChangedCallback("select-only", null, "");
