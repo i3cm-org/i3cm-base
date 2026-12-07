@@ -47,7 +47,7 @@
   header .spacer { flex: 1; }
   #pages { display: flex; flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; }
   #more .menu { left: 0; right: auto; }
-  .page-gone, .page-notice { margin-bottom: 12px; }
+  .page-gone:not(:empty), .page-notice:not(:empty) { margin-bottom: 12px; }
   header .user { opacity: .9; cursor: pointer; list-style: none; padding: 4px 8px; border-radius: var(--borderRadiusMedium); }
   header .user::-webkit-details-marker { display: none; }
   header .user:hover { background: var(--colorBrandBackgroundHover); }
@@ -66,7 +66,7 @@
   .admin-group h3 { margin: 16px 0 4px; font-size: var(--fontSizeBase400); }
   .admin-group ul { margin: 0; padding-left: 20px; }
   main { display: grid; grid-template-columns: minmax(240px, 340px) 1fr; min-height: 0; }
-  nav {
+  main > nav {
     overflow: auto; border-right: 1px solid var(--colorNeutralStroke2);
     background: var(--colorNeutralBackground1); padding: 8px 4px;
   }
@@ -131,7 +131,7 @@
   .summary .card dt { color: var(--colorNeutralForeground3); }
   .summary .card dd { margin: 0; }
   /* ---- frame components for tool pages: editor, diagram, issues, source workbench ---- */
-  #page { min-height: 0; overflow: auto; padding: 12px 16px; }
+  #page { min-height: 0; min-width: 0; overflow: auto; padding: 12px 16px; }
   base-code-editor { display: block; min-height: 240px; }
   .ce { display: grid; grid-template-columns: 48px 1fr; height: 100%; min-height: 240px; overflow: hidden;
     font-family: var(--fontFamilyMonospace, ui-monospace, monospace); font-size: 13px; line-height: 18px;
@@ -255,7 +255,7 @@
   #syncing { position: fixed; top: 0; left: 50%; transform: translateX(-50%); z-index: 100; padding: 4px 12px; border-radius: 0 0 4px 4px; background: var(--colorNeutralBackground3); color: var(--colorNeutralForeground1); border: 1px solid var(--colorNeutralStroke2); }
   @media (max-width: 720px) {
     main { grid-template-columns: 1fr; grid-template-rows: 40% 60%; }
-    nav { border-right: 0; border-bottom: 1px solid var(--colorNeutralStroke2); }
+    main > nav { border-right: 0; border-bottom: 1px solid var(--colorNeutralStroke2); }
   }
 </style>
 </head>
@@ -311,9 +311,15 @@
         <div id="panels"></div>
       </div>
     </section>
+    <!-- A page (of a module or of the frame), shown in the place of the detail pane; the tree stays. -->
+    <section id="page" hidden>
+      <div id="page-bar"></div>
+      <!-- live regions that are always there, so that a notice set later is announced -->
+      <div class="page-gone" id="page-gone" role="status"></div>
+      <div class="page-notice" id="page-notice" role="status"></div>
+      <div id="page-content"></div>
+    </section>
   </main>
-  <!-- A tool page of a module (<template data-page="<ns>">), shown instead of tree and detail. -->
-  <div id="page" hidden></div>
 </div>
 
 <!-- Templates of the modules are loaded here (modules/<namespace>.html). -->
