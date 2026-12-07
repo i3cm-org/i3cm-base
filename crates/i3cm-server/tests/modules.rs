@@ -4782,6 +4782,13 @@ fn an_older_instance_takes_tenants_back_after_the_grace_without_closing_them() {
         let c = x.client().await.unwrap();
         let cx = x.sync_status()["catalog"].as_str().unwrap().to_string();
         assert!(x.tenant_open(t).await.unwrap() && x.tenant_open(gone).await.unwrap(), "X serves both as Y left them");
+        // counted by X's heartbeat: give a slow host a few beats
+        for _ in 0..20 {
+            if x.sync_status()["supersededTenants"] == json!(2) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
         assert_eq!(x.sync_status()["supersededTenants"], json!(2), "{}", x.sync_status());
         // Y crashes: its heartbeat stops, its row stays; one tenant is deleted meanwhile
         y.stop_heartbeat();

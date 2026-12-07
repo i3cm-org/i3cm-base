@@ -446,20 +446,30 @@ impl Store {
     /// `POST /upload/{tenant}/sessions`: open a session for an upload in parts.
     pub async fn open_session(&self, tok: &UploadToken) -> Result<Value> {
         self.files()?;
-        let _slot = self.take_slot(tok, true).await?;
         let mut r = [0u8; 18];
         getrandom::fill(&mut r).map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
         let id = b64().encode(r);
         let ttl = self.blob_limits().session_ttl as f64;
-        let c = self.client().await?;
-        self.token_alive(&**c, tok.tenant, tok.account).await?;
-        let row = c
+        let limit = self.blob_limits().uploads_per_token;
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        self.token_alive(&*tx, tok.tenant, tok.account).await?;
+        // the session is the token's slot: counting and creating it under one lock per token (on
+        // every instance) keeps two requests from both seeing room for one more
+        tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("upload-token:{}", tok.id)]).await.map_err(db)?;
+        let open: i64 = tx.query_one("SELECT count(*) FROM upload_session WHERE token_id=$1 AND expires_at > now()", &[&tok.id]).await.map_err(db)?.get(0);
+        let running = self.upload_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&tok.id).copied().unwrap_or(0) as i64;
+        if running + open >= limit {
+            return Err(BaseError::conflict("upload.too_many", "this token runs as many uploads as allowed").hint("wait for one to finish, or complete open sessions").with("limit", limit));
+        }
+        let row = tx
             .query_one(
                 "INSERT INTO upload_session (id, tenant_id, token_id, issued_by, expires_at) VALUES ($1,$2,$3,$4, now() + make_interval(secs => $5)) RETURNING expires_at",
                 &[&id, &tok.tenant, &tok.id, &tok.account, &ttl],
             )
             .await
             .map_err(db)?;
+        tx.commit().await.map_err(db)?;
         let exp: chrono::DateTime<chrono::Utc> = row.get(0);
         Ok(json!({"id": id, "expiresAt": exp, "maxPartSize": MAX_UPLOAD_PART, "maxSize": MAX_UPLOAD_SIZE}))
     }
