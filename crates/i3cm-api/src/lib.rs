@@ -4,6 +4,7 @@
 /// Source revision the binaries were built from (`I3CM_REV` or git).
 pub const REVISION: &str = env!("I3CM_REV");
 
+pub mod backup;
 pub mod describe;
 pub mod dev;
 mod files;
@@ -45,6 +46,8 @@ impl IntoResponse for ApiError {
             ErrorKind::Unprocessable => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorKind::Forbidden => StatusCode::FORBIDDEN,
+            ErrorKind::TooMany => StatusCode::TOO_MANY_REQUESTS,
         };
         let mut e = self.0;
         // every error names the next step: the kernel's table fills what the code left open
@@ -345,6 +348,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/versions", get(versions))
         .route("/v1/objects/{id}/ends/{end}", get(ends))
         .route("/v1/objects/{id}/content", get(get_content).put(put_content))
+        .route("/v1/backup/tenants", get(backup::tenants))
+        .route("/v1/backup/tenants/{id}/changes", get(backup::changes))
         .route("/v1/objects/{id}/wopi-session", post(wopi::open_session))
         .route("/v1/office", get(wopi::office_info))
         .route("/v1/objects/{id}/locks", get(object_locks))
@@ -916,9 +921,27 @@ async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid,
     Ok(resp)
 }
 
-async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Response> {
+#[derive(Deserialize, Default)]
+struct ContentQuery {
+    /// The version (`_version` of the object, or the transaction of a content row).
+    at: Option<i64>,
+    /// A tenant: the caller's own, or one in the scope of a caller with the right `backup`.
+    tenant: Option<String>,
+}
+
+async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(q): Query<ContentQuery>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let info = s.content_info(&r.ctx, id).await?;
+    if let Some(t) = q.tenant.as_deref() {
+        let not_found = || ApiError::from(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+        let t = Uuid::parse_str(t).map_err(|_| not_found())?;
+        if let Some(resp) = backup::content(&s, &h, &r.ctx, id, t, q.at).await? {
+            return Ok(resp);
+        }
+        if t != r.ctx.tenant {
+            return Err(not_found());
+        }
+    }
+    let info = s.content_info_at(&r.ctx, id, q.at).await?;
     files::stream(&h, info, true).await
 }
 

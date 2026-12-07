@@ -258,6 +258,8 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
             i3cm_core::ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             i3cm_core::ErrorKind::Conflict => StatusCode::CONFLICT,
             i3cm_core::ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            i3cm_core::ErrorKind::Forbidden => StatusCode::FORBIDDEN,
+            i3cm_core::ErrorKind::TooMany => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::BAD_REQUEST,
         };
         (code, Json(serde_json::to_value(&e).unwrap_or_default()))
@@ -349,6 +351,46 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                 match st.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(&job) {
                     Some(v) => (StatusCode::OK, Json(v.clone())),
                     None => fail(i3cm_core::BaseError::not_found("operator.unknown_job", "no such sync job in this server process").with("job", job)),
+                }
+            }),
+        )
+        .route(
+            "/v1/operator/backup-scopes/{drone}",
+            get(|State(st): State<St>, h: HeaderMap, axum::extract::Path(drone): axum::extract::Path<uuid::Uuid>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                let Some(t) = q.get("tenant") else { return fail(i3cm_core::BaseError::invalid("operator.bad_request", "tenant (name of the drone's tenant) required")) };
+                match st.store.backup_scope(t, drone).await {
+                    Ok(v) => (StatusCode::OK, Json(json!({"scope": v}))),
+                    Err(e) => fail(e),
+                }
+            })
+            .put(|State(st): State<St>, h: HeaderMap, axum::extract::Path(drone): axum::extract::Path<uuid::Uuid>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>, Json(b): Json<Value>| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                let Some(t) = q.get("tenant") else { return fail(i3cm_core::BaseError::invalid("operator.bad_request", "tenant (name of the drone's tenant) required")) };
+                let all = b["allTenants"].as_bool().unwrap_or(false);
+                let tenants: Option<Vec<uuid::Uuid>> = match &b["tenants"] {
+                    Value::Null => Some(vec![]),
+                    Value::Array(a) => a.iter().map(|x| x.as_str().and_then(|x| uuid::Uuid::parse_str(x).ok())).collect(),
+                    _ => None,
+                };
+                let Some(tenants) = tenants else { return fail(i3cm_core::BaseError::invalid("operator.bad_request", "tenants must be a list of tenant ids")) };
+                match st.store.set_backup_scope(t, drone, Some((tenants, all)), "operator").await {
+                    Ok(v) => (StatusCode::OK, Json(v)),
+                    Err(e) => fail(e),
+                }
+            })
+            .delete(|State(st): State<St>, h: HeaderMap, axum::extract::Path(drone): axum::extract::Path<uuid::Uuid>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                if !ok(&st, &h) {
+                    return denied();
+                }
+                let Some(t) = q.get("tenant") else { return fail(i3cm_core::BaseError::invalid("operator.bad_request", "tenant (name of the drone's tenant) required")) };
+                match st.store.set_backup_scope(t, drone, None, "operator").await {
+                    Ok(v) => (StatusCode::OK, Json(v)),
+                    Err(e) => fail(e),
                 }
             }),
         )

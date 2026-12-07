@@ -162,6 +162,49 @@ enum Cmd {
         #[arg(long)]
         files: bool,
     },
+    /// Restore tenants from a backup directory (tenants.json, changes/<tenant id>/*.ndjson,
+    /// blobs/<aa>/<bb>/<sha256>); prints a report as JSON, exit 1 when a tenant failed
+    Restore {
+        /// Tenant to restore, by id or name in tenants.json (repeatable; default: every tenant)
+        #[arg(long)]
+        tenant: Vec<String>,
+        /// Restore the tenant OLD (id or name) under the name NEW with a new id (repeatable)
+        #[arg(long = "as", value_name = "OLD=NEW")]
+        rename: Vec<String>,
+        /// The backup directory
+        #[arg(long)]
+        from: PathBuf,
+        /// Restore up to this seq only (later purges are listed, not applied)
+        #[arg(long)]
+        until: Option<i64>,
+        /// rows (every row, the tenant usable), contents (the files), or all
+        #[arg(long, default_value = "all")]
+        phase: String,
+        /// Write the report (the JSON printed) to this file as well
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// With --phase contents: the last contents run; afterwards contents still missing are
+        /// lost (content.lost) instead of pending
+        #[arg(long)]
+        complete: bool,
+    },
+    /// Show, set or end the backup scope of a drone account: the tenants it reads with the
+    /// profile base:backupReader
+    BackupScope {
+        /// Name of the drone's tenant
+        tenant: String,
+        /// Id of the drone account
+        drone: uuid::Uuid,
+        /// Tenant ids it reads, comma-separated
+        #[arg(long, value_delimiter = ',')]
+        tenants: Vec<uuid::Uuid>,
+        /// Every tenant, also later ones
+        #[arg(long)]
+        all_tenants: bool,
+        /// End the scope
+        #[arg(long)]
+        end: bool,
+    },
     /// Print the public key upload tokens are checked with (hex, Ed25519)
     UploadKey,
     /// Catalog: check a catalog.json with the server's checker, without a database
@@ -349,6 +392,7 @@ async fn main() -> Result<()> {
             // settings that would otherwise switch something off silently are checked first
             flag("I3CM_ALLOW_DEVELOPMENT")?;
             flag("I3CM_DEV_HTTP")?;
+            i3cm_api::backup::downloads_limit().map_err(|e| anyhow::anyhow!("{}", e.description))?;
             if i3cm_api::session::dev_http() {
                 tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
             }
@@ -480,6 +524,41 @@ async fn main() -> Result<()> {
                 None => None,
             };
             let r = store.gc_blobs(t, files).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::Restore { tenant, rename, from, until, phase, report, complete } => {
+            let phase = i3cm_store::restore::Phase::parse(&phase).ok_or_else(|| anyhow::anyhow!("--phase: rows, contents or all"))?;
+            let mut renames = vec![];
+            for r in rename {
+                let (old, new) = r.split_once('=').filter(|(o, n)| !o.is_empty() && !n.is_empty()).ok_or_else(|| anyhow::anyhow!("--as {r}: give OLD=NEW"))?;
+                renames.push((old.to_string(), new.to_string()));
+            }
+            let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
+            if let Some(d) = &cli.data_dir {
+                store = with_data(store, d)?;
+            }
+            let opt = i3cm_store::restore::RestoreOptions { from, tenants: tenant, renames, until, phase, complete };
+            let r = store.restore(&opt).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let text = serde_json::to_string_pretty(&r)?;
+            println!("{text}");
+            if let Some(p) = report {
+                std::fs::write(&p, format!("{text}\n")).map_err(|e| anyhow::anyhow!("--report {}: {e}", p.display()))?;
+            }
+            if r["failed"].as_u64().unwrap_or(0) > 0 {
+                std::process::exit(1);
+            }
+        }
+        Cmd::BackupScope { tenant, drone, tenants, all_tenants, end } => {
+            let store = connect(&db()?, &catalog, 4).await?;
+            let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
+            let r = if end {
+                store.set_backup_scope(&tenant, drone, None, &who).await
+            } else if tenants.is_empty() && !all_tenants {
+                store.backup_scope(&tenant, drone).await
+            } else {
+                store.set_backup_scope(&tenant, drone, Some((tenants, all_tenants)), &who).await
+            }
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::UploadKey => {
