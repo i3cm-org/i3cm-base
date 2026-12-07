@@ -1,0 +1,75 @@
+//! Pages of a module in the catalog: what the checker accepts and refuses.
+
+use i3cm_core::Model;
+use serde_json::{json, Value};
+
+fn catalog(pages: Value) -> Value {
+    json!({
+      "format": 1,
+      "modules": [
+        {"name": "m", "requires": [], "rooms": ["mroom"], "i18n": {},
+         "profiles": [{"name": "m:reader", "rights": [{"sign": "+", "art": ["read"], "types": ["m:A"], "room": "root"}]}],
+         "pages": pages},
+        {"name": "o", "requires": [], "rooms": ["oroom"], "i18n": {}, "profiles": []}
+      ],
+      "types": [
+        {"name": "m:A", "ns": "m", "local": "A", "abstract": false, "extends": null, "attributes": [],
+         "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}
+      ],
+      "references": [],
+      "textTypes": []
+    })
+}
+
+fn check(pages: Value) -> Result<Model, String> {
+    Model::from_json(&catalog(pages).to_string()).map_err(|e| e.error_id)
+}
+
+#[test]
+fn well_formed_pages_load_and_keep_their_fields() {
+    let m = check(json!([
+        {"name": "main", "level": "work", "title": "Work"},
+        {"name": "prefs", "level": "self", "title": "Preferences", "titleKey": "m-page-prefs"},
+        {"name": "people", "level": "useradmin", "title": "People", "requires": {"profiles": ["m:reader"]}},
+        {"name": "setup-2", "level": "moduleadmin", "title": "Setup", "requires": {"may": {"art": "write", "type": "m:A", "room": "mroom"}}},
+        {"name": "tenant", "level": "tenantadmin", "title": "Tenant", "requires": {"tenantAdmin": true, "may": {"art": "read", "type": "*", "room": "root"}}},
+        {"name": "health", "level": "operator", "title": "Health"}
+    ]))
+    .unwrap();
+    let pages = &m.catalog.modules[0].pages;
+    assert_eq!(pages.len(), 6);
+    assert_eq!(pages[1].title_key.as_deref(), Some("m-page-prefs"));
+    assert_eq!(pages[2].requires.as_ref().unwrap().profiles, vec!["m:reader".to_string()]);
+    assert!(pages[4].requires.as_ref().unwrap().tenant_admin);
+    // written back as read: optional fields stay absent
+    let back = serde_json::to_value(&pages[0]).unwrap();
+    assert_eq!(back, json!({"name": "main", "level": "work", "title": "Work"}));
+    assert_eq!(serde_json::to_value(&pages[3]).unwrap()["requires"], json!({"may": {"art": "write", "type": "m:A", "room": "mroom"}}));
+    // a module without pages keeps loading, and serializes without the key
+    assert!(m.catalog.modules[1].pages.is_empty());
+    assert!(serde_json::to_value(&m.catalog.modules[1]).unwrap().get("pages").is_none());
+}
+
+#[test]
+fn malformed_pages_are_refused() {
+    let page = |extra: Value| {
+        let mut p = json!({"name": "p", "level": "work", "title": "P"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        json!([p])
+    };
+    for name in ["Main", "1st", "-x", "a_b", "", "devices", "invite-agent", "admin"] {
+        assert_eq!(check(page(json!({"name": name}))).unwrap_err(), "page.name", "{name}");
+    }
+    assert_eq!(check(json!([{"name": "p", "level": "work", "title": "A"}, {"name": "p", "level": "self", "title": "B"}])).unwrap_err(), "page.name", "duplicate");
+    assert_eq!(check(page(json!({"level": "admin"}))).unwrap_err(), "page.unknown_level");
+    assert_eq!(check(page(json!({"title": " "}))).unwrap_err(), "page.title_missing");
+    assert_eq!(check(page(json!({"level": "operator", "requires": {"tenantAdmin": true}}))).unwrap_err(), "page.operator_requires");
+    assert_eq!(check(page(json!({"requires": {"profiles": ["m:nobody"]}}))).unwrap_err(), "page.requires_unknown");
+    assert_eq!(check(page(json!({"requires": {"may": {"art": "read", "type": "m:Nothing", "room": "root"}}}))).unwrap_err(), "page.requires_unknown");
+    assert_eq!(check(page(json!({"requires": {"may": {"art": "read", "type": "m:A", "room": "oroom"}}}))).unwrap_err(), "page.foreign_room");
+    assert_eq!(check(page(json!({"requires": {"may": {"art": "read", "type": "m:A", "room": "nowhere"}}}))).unwrap_err(), "page.foreign_room");
+    // an unknown art does not parse at all
+    assert_eq!(check(page(json!({"requires": {"may": {"art": "look", "type": "m:A", "room": "root"}}}))).unwrap_err(), "catalog.parse");
+}
