@@ -737,11 +737,7 @@ async fn catalog_check(State(m): State<Mods>, h: HeaderMap, Json(b): Json<dev::C
     if !r.ctx.development {
         return Err(BaseError::invalid("check.not_development", "checking sources is only available in a development tenant").into());
     }
-    let may = r.ctx.subject.guardian
-        || (!r.ctx.inactive.contains("studio") && r.ctx.subject.may(i3cm_core::Art::Write, "studio:SourceFile", &[vec![r.ctx.root]]));
-    if !may {
-        return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("type", "studio:SourceFile").into());
-    }
+    // any signed-in account of a development tenant may check sources: the check writes nothing
     let installed: Vec<(String, Vec<String>)> = m.store.model.catalog.modules.iter().map(|x| (x.name.clone(), x.requires.clone())).collect();
     Ok(Json(dev::check(b, &installed).await?))
 }
