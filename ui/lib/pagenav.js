@@ -1,0 +1,295 @@
+// The page logic of the frame without DOM: the start of a session, what an address shows, the
+// re-checks of the list of pages, the account switch by an invitation link, and the module a
+// container belongs to. `ui/frame.js` keeps the DOM and renders what this decides. Everything that
+// reaches the network or the history is injected (fetch, api, clock, history, location), so that
+// it runs under node --test.
+import { ApiError } from "./api-error.js";
+import { describeFailure, NetworkError } from "./failure.js";
+import { pageListLoader } from "./pagelist.js";
+import { parsePageKey, pageKey, templateOf, ADMIN_LEVELS } from "./pages.js";
+
+/** A tab hidden longer than this re-checks the list of pages when it becomes visible again. */
+export const HIDDEN_RECHECK_MS = 60000;
+
+/** The overview of the administration: not in the list, there when an administration page is. */
+export const ADMIN_PAGE = Object.freeze({ key: "_/admin", frame: true, module: null, name: "admin", level: null, title: "Administration", moduleTitle: null });
+
+// `/` and `:` stay as they are: an address reads as it is documented (#p=tasks/main&a=tasks:mine)
+const enc = (v) => encodeURIComponent(String(v)).replace(/%2F/gi, "/").replace(/%3A/gi, ":");
+
+/**
+ * The fragment of an address, `#k=v&…`, in the order given; values that are null, undefined or false
+ * are left out. Only what would break the `key=value&…` form is percent-encoded, not `/` and `:`.
+ */
+export function pageAddress(params) {
+  return `#${Object.entries(params).filter(([, v]) => v != null && v !== false).map(([k, v]) => `${k}=${enc(v)}`).join("&")}`;
+}
+
+/** The parameters of an address (`p`, `a`, `n`, `f`, …); encoded and unencoded `/` and `:` read alike. */
+export function readAddress(hash) {
+  return Object.fromEntries(new URLSearchParams(String(hash ?? "").replace(/^#/, "")));
+}
+
+/** The module of an aspect `<ns>:<name>`, or null. */
+export const aspectModule = (name) => (String(name).includes(":") ? String(name).split(":")[0] : null);
+
+// the rule of module names (as in the module's declaration)
+const MODULE = /^[A-Za-z][A-Za-z0-9_-]*$/;
+/**
+ * The module a container belongs to (its `data-module`, the hook for colours): the module of a
+ * page (a module's own, or a frame page about a module), or of an aspect `<ns>:<name>`; null for
+ * the frame's own pages and aspects without a module.
+ */
+export function scopeOf({ page = null, aspect = null } = {}) {
+  const m = page ? page.module : aspect != null ? aspectModule(aspect) : null;
+  return typeof m === "string" && MODULE.test(m) ? m : null;
+}
+/** Set or remove `data-module` on an element. */
+export function setScope(element, module) {
+  if (module) element.setAttribute("data-module", module);
+  else element.removeAttribute("data-module");
+  return element;
+}
+
+/** The `context` of a page opened for a node: `{id, aspect, type, node, attrs}`; null for an answer without a node. */
+export function nodeContext(aspect, detail) {
+  if (!detail?.node) return null;
+  const attrs = Object.fromEntries((detail.attributes || []).map((a) => [a.key, Array.isArray(a.values) && a.values.length <= 1 ? a.values[0] : a.values]));
+  return { id: detail.node.id ?? null, aspect, type: detail.node.type ?? null, node: detail.node, attrs };
+}
+
+/** The text of a start error: the request that failed and the failure (lib/failure.js). */
+export function startError(e, t = (s) => s) {
+  const text = describeFailure(e, t);
+  return e?.request ? `${e.request}: ${text}` : text;
+}
+
+/**
+ * The loads of module files, one per module and session: a second call gets the first call's
+ * promise. `loadNow(ns)` loads; when it throws (a file that could not be fetched), the load is
+ * forgotten, so the next trigger asks again. The promise resolves to true or false, never rejects.
+ */
+export function moduleLoads(loadNow) {
+  const loads = new Map();
+  return {
+    load(ns) {
+      if (!loads.has(ns)) {
+        const p = Promise.resolve().then(() => loadNow(ns)).then(() => true, () => { if (loads.get(ns) === p) loads.delete(ns); return false; });
+        loads.set(ns, p);
+      }
+      return loads.get(ns);
+    },
+    has: (ns) => loads.has(ns),
+    clear() { loads.clear(); },
+  };
+}
+
+/**
+ * The navigation of one tab.
+ *   api          the frame's api() (lib/api-call.js): GET /v1/me, /v1/aspects, /v1/modules, a node
+ *   fetch        the browser's fetch: the list of pages (its own loader) and the invitation
+ *   base         the API base; headers: () => headers of the list request
+ *   now          clock; history, location: where addresses are written and read
+ *   loadModule   (ns) => promise of the module's files (moduleLoads().load)
+ *   templates    () => the page templates loaded ([{page, name}], pages.js templateOf)
+ *   framePages   names of the frame's own pages it has code for (without `admin`)
+ *   changed()    the list changed (after the modules of its pages are loaded): render it anew
+ *   failed(e)    a re-check failed (e), or succeeded again (null): the error bar
+ *   warn(list)   entries of an answer left out (texts), once per answer
+ *   unauthorized a 401 on the list: the session ends
+ */
+export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () => Date.now(), history, location,
+  loadModule = async () => true, templates = () => [], framePages = [], changed = () => {}, failed = () => {},
+  warn = () => {}, unauthorized = () => {} }) {
+  const list = pageListLoader({ fetch, url: `${base}/v1/ui/pages`, headers, now });
+  let pages = [], session = 0, opens = 0, starts = 0, shown = null, hiddenAt = null;
+  // the modules of the pages of the last list that changed: an answer is applied once they are loaded
+  let ready = Promise.resolve();
+
+  const listed = (k) => (k.frame && !k.module && k.name === "admin" ? (pages.some((p) => ADMIN_LEVELS.includes(p.level)) ? ADMIN_PAGE : null)
+    : pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name) ?? null);
+  const listedKey = (key) => { const k = parsePageKey(key); return k ? listed(k) : null; };
+  const pageModules = (list) => [...new Set(list.filter((p) => !p.frame && p.module).map((p) => p.module))];
+  const loadAll = (list) => Promise.all(pageModules(list).map((m) => Promise.resolve(loadModule(m)).catch(() => false)));
+  const sameList = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const json = async (request, path) => {
+    try { return await (await api(path)).json(); }
+    catch (e) { if (e && typeof e === "object" && !e.request) e.request = request; throw e; }
+  };
+
+  /**
+   * Re-check the list (If-None-Match). 304, or a 200 with the same list: `{changed: false}`. A new
+   * list: the modules of its pages are loaded, then `changed()`; `{changed: true}`. A failure keeps
+   * the list: `failed(e)`, `{failure}`. 401: `unauthorized()`. Overtaken by the end of the session:
+   * `{stale: true}`. A trigger while a re-check runs joins it (`after`: one more follows, lib/pagelist.js).
+   */
+  async function recheck({ after = false } = {}) {
+    const s = session;
+    let r;
+    try { r = await list.check({ after }); }
+    catch (e) {
+      if (s !== session) return { stale: true };
+      if (e?.status === 401) { unauthorized(); return { stale: true }; }
+      failed(e);
+      return { failure: e };
+    }
+    if (r.discarded || s !== session) return { stale: true };
+    failed(null);
+    if (!r.changed || sameList(r.pages, pages)) {
+      // a list another trigger is applying counts once its modules are loaded
+      await ready;
+      return s !== session ? { stale: true } : { changed: false };
+    }
+    // one warning per answer: the trigger that applies it
+    warn(r.pages.dropped ?? []);
+    pages = r.pages;
+    const mine = (ready = loadAll(pages));
+    await mine;
+    if (s !== session) return { stale: true };
+    changed();
+    return { changed: true };
+  }
+
+  /** Write the address of a page: a click a new entry; an address given stays while it names the page. */
+  function writeAddress(page, node, push) {
+    const given = parsePageKey(readAddress(location.hash).p);
+    if (!push && given && pageKey(given) === page.key) return;
+    const h = pageAddress({ p: page.key, ...(node ?? {}) });
+    if (location.hash !== h) history[push ? "pushState" : "replaceState"](null, "", h);
+  }
+
+  /** The line back to Administration above a page of an administration level: `{group, title}` (group: the module's title, null for "This tenant"). */
+  const barOf = (page) => (ADMIN_LEVELS.includes(page.level) ? { group: page.module ? page.moduleTitle ?? page.module : null, title: page.title } : null);
+
+  return {
+    get pages() { return pages; },
+    /** The key of the page shown (null: a node, a notice or nothing). */
+    get shown() { return shown; },
+    get session() { return session; },
+    /** The list of pages with its ETag (lib/pagelist.js). */
+    list,
+    listed: listedKey,
+    recheck,
+    /** Whether the page shown dropped out of the list. */
+    gone: () => !!shown && !listedKey(shown),
+    /** Wipe what belongs to the signed-in person: list, ETag, the page shown; every request still running is stale. */
+    clear() { list.reset(); pages = []; session++; opens++; starts++; shown = null; hiddenAt = null; ready = Promise.resolve(); },
+    /** A node is shown instead of a page: a page still opening gives way. */
+    hide() { opens++; shown = null; },
+    /**
+     * The start of a session: GET /v1/me, /v1/aspects, /v1/modules (then `modules(answer, aspects)`,
+     * which loads the module files), GET /v1/ui/pages, the modules of the listed pages. Every failure
+     * stops the start (thrown, with `request` naming the request). A start overtaken by a clearing or
+     * a newer start: null. Else `{me, aspects, modules, pages}`.
+     */
+    async start({ modules: onModules = async () => {} } = {}) {
+      const s = session, st = ++starts;
+      const stale = () => s !== session || st !== starts;
+      const me = await json("GET /v1/me", "/v1/me");
+      if (stale()) return null;
+      const aspects = await json("GET /v1/aspects", "/v1/aspects");
+      if (stale()) return null;
+      const mods = await json("GET /v1/modules", "/v1/modules");
+      if (stale()) return null;
+      await onModules(mods, aspects);
+      if (stale()) return null;
+      let r;
+      try { r = await list.check(); }
+      catch (e) { if (stale()) return null; if (e && typeof e === "object" && !e.request) e.request = "GET /v1/ui/pages"; throw e; }
+      if (r.discarded || stale()) return null;
+      warn(r.pages.dropped ?? []);
+      pages = r.pages;
+      await (ready = loadAll(pages));
+      if (stale()) return null;
+      return { me, aspects, modules: mods, pages };
+    },
+    /**
+     * What an address shows: `{p, a, n}` of the fragment; `push` for a click (a new history entry).
+     * An address of a page that is not listed is re-checked first unless the list is fresh; a
+     * malformed one is not. Answers `{stale: true}` when overtaken (a newer open, a node, the end of
+     * the session), else `{show, page, bar, …}` with `show`:
+     *   "not-available"  malformed or not listed
+     *   "admin"          the overview of the administration
+     *   "frame"          a frame page this frame has code for
+     *   "frame-missing"  a listed frame page this frame does not have (`about`: the module's title)
+     *   "missing"        a listed module page without template
+     *   "module"         the template, `context` (node of `a`/`n`), `notice: "unreadable"` for a
+     *                    node the caller cannot read, `failure` for any other failure of reading it
+     */
+    async resolve({ p, a = null, n = null } = {}, { push = false } = {}) {
+      const seq = ++opens, s = session;
+      const stale = () => seq !== opens || s !== session;
+      shown = null;
+      const k = parsePageKey(p);
+      if (!k) return { show: "not-available" };
+      let page = listed(k);
+      if (!page && !list.fresh()) {
+        await recheck();
+        if (stale()) return { stale: true };
+        page = listed(k);
+      }
+      if (!page) return { show: "not-available" };
+      const withNode = !page.frame && a && n ? { a, n } : null;
+      writeAddress(page, withNode, push);
+      const bar = barOf(page);
+      if (page === ADMIN_PAGE) { shown = page.key; return { show: "admin", page, bar: null }; }
+      if (page.frame) {
+        shown = page.key;
+        if (!page.module && framePages.includes(page.name)) return { show: "frame", page, bar };
+        return { show: "frame-missing", page, bar, about: page.module ? page.moduleTitle ?? page.module : null };
+      }
+      // the module's files: a load still running is awaited, not taken for a missing page
+      await loadModule(page.module);
+      if (stale()) return { stale: true };
+      const template = templateOf(templates(), page.module, page.name);
+      // the node of the address, of any aspect the caller can read: a node the caller cannot read
+      // (403, 404, an answer without a node) gives no context and a notice; another failure is named
+      let context = null, notice = null, failure = null;
+      if (template && withNode) {
+        try {
+          context = nodeContext(a, await (await api(`/v1/aspects/${encodeURIComponent(a)}/node?node=${encodeURIComponent(n)}`)).json());
+          if (!context) notice = "unreadable";
+        } catch (e) {
+          if (stale() || e?.status === 401) return { stale: true };
+          if (e?.status === 403 || e?.status === 404) notice = "unreadable";
+          else failure = e;
+        }
+        if (stale()) return { stale: true };
+      }
+      shown = page.key;
+      if (!template) return { show: "missing", page, bar };
+      return { show: "module", page, bar, template, context, notice, failure };
+    },
+    /** The tab's visibility changed: true when it comes back after more than a minute hidden (re-check due). */
+    visibility(state) {
+      if (state === "hidden") { hiddenAt = now(); return false; }
+      const away = hiddenAt == null ? 0 : now() - hiddenAt;
+      hiddenAt = null;
+      return away > HIDDEN_RECHECK_MS;
+    },
+    /**
+     * An invitation link `#invite=<secret>`: the fragment goes at once. A browser signed in already
+     * asks (`confirm()`). Declined: nothing is redeemed or cleared; a running app (`running()`)
+     * stays as it is, else the ordinary start follows. Confirmed (or not signed in): `clear()` (the
+     * frame's clearSession) and `loading()` before the redeem request, which is sent once; its
+     * failure goes to `refused(e)` and nothing starts; its success runs `start()`.
+     */
+    async invite(secret, { confirm, running = () => false, clear = () => {}, loading = () => {}, start, refused, deviceName = "browser" }) {
+      history.replaceState(null, "", location.pathname + location.search);
+      const signedIn = await Promise.resolve().then(() => fetch(`${base}/v1/me`, { credentials: "same-origin" })).then((r) => r.ok).catch(() => false);
+      if (signedIn && !confirm()) return running() ? { declined: true } : { declined: true, started: await start() };
+      if (signedIn || running()) clear();
+      loading();
+      let r;
+      try {
+        r = await fetch(`${base}/v1/invitations/redeem`, {
+          method: "POST", credentials: "same-origin",
+          headers: { ...headers(), "Content-Type": "application/json", "X-I3cm-Request": "1" },
+          body: JSON.stringify({ secret, deviceName, replace: signedIn }),
+        });
+      } catch (e) { refused(new NetworkError(e)); return { refused: true }; }
+      if (!r.ok) { refused(await ApiError.from(r)); return { refused: true }; }
+      return { started: await start() };
+    },
+  };
+}

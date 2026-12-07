@@ -83,10 +83,13 @@ export function labelled(list) {
   return list.map((p) => ({ ...p, label: count.get(p.title) > 1 && p.moduleTitle ? `${p.title} · ${p.moduleTitle}` : p.title }));
 }
 
+/** The frame's own `self` pages that come first in the person menu, in this order. */
+const FRAME_SELF = ["devices", "invite-agent"];
+
 /**
  * Where the frame shows the pages: `work` in the header (the answer's order), `self` in the person
- * menu (the frame's first), both with their `label`; the administration levels grouped: the frame's
- * own pages without a module first ("This tenant"), then one group per module sorted by its
+ * menu (the frame's first: Devices, Invite an agent, then the others), both with their `label`;
+ * the administration levels grouped: the frame's own pages without a module first ("This tenant"), then one group per module sorted by its
  * `moduleTitle` in the language `lang` (ties by module name), each in level order (the answer's
  * order within a level). A group: `{module, title, pages}` (`title` null for the frame's own).
  */
@@ -105,7 +108,10 @@ export function placePages(pages, lang = "en") {
   if (own.length) groups.unshift({ module: null, title: null, pages: own });
   for (const g of groups) g.pages.sort(byLevel);
   const self = pages.filter((p) => p.level === "self");
-  return { work: labelled(pages.filter((p) => p.level === "work")), self: labelled([...self.filter((p) => p.frame), ...self.filter((p) => !p.frame)]), admin: groups };
+  // the frame's own first: Devices, Invite an agent, then any other of the frame's in the answer's order
+  const rank = (p) => { const i = FRAME_SELF.indexOf(p.name); return i < 0 ? FRAME_SELF.length : i; };
+  const ownSelf = self.filter((p) => p.frame).map((p, i) => [p, i]).sort(([a, i], [b, j]) => rank(a) - rank(b) || i - j).map(([p]) => p);
+  return { work: labelled(pages.filter((p) => p.level === "work")), self: labelled([...ownSelf, ...self.filter((p) => !p.frame)]), admin: groups };
 }
 
 /** The template of a page among the module templates ([{page, name}]): `data-name`, for `main` also one without. */
