@@ -1049,16 +1049,16 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
 
 ```json
 [
-  {"module": "demo", "moduleTitle": "Demo", "name": "main", "level": "work", "title": "Post", "titleKey": "demo-page-main"},
+  {"module": "demo", "moduleTitle": "Demo", "name": "main", "level": "work", "title": "Mail", "titleKey": "demo-page-main"},
   {"frame": true, "name": "devices", "level": "self", "title": "Devices"},
   {"module": "demo", "moduleTitle": "Demo", "name": "people", "level": "useradmin", "title": "People"},
-  {"frame": true, "name": "drones", "level": "tenantadmin", "title": "Drones"},
-  {"frame": true, "name": "modules", "level": "tenantadmin", "title": "Modules"}
+  {"frame": true, "name": "modules", "level": "tenantadmin", "title": "Modules"},
+  {"frame": true, "name": "drones", "level": "tenantadmin", "title": "Drones"}
 ]
 ```
 
 * Sorted by level (`work`, `self`, `useradmin`, `moduleadmin`, `tenantadmin`), within a level the
-  frame's pages first, then by module and name.
+  frame's pages first, then by module, a module's pages in the order it declares them.
 * `title` and `moduleTitle` are in the caller's language (`Accept-Language`, English where a text
   is missing); `titleKey` is only a hint. A page of the frame carries `"frame": true` and no module.
 * The frame's pages: `devices` (`self`, every account but drones), `modules` and `drones`
@@ -1069,11 +1069,12 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
 * The answer carries a strong `ETag` over the caller's list and `Cache-Control: private, no-cache`;
   with `If-None-Match` naming that tag the answer is `304 Not Modified` without a body. The list
   depends on the caller, the language and the installed and active modules.
-* Errors: `401` without a token or device cookie.
+* Errors: `401` without a token or device cookie; `503 tenant.syncing` while the tenant's modules
+  are synced, as for every request ([a tenant still syncing](#a-tenant-still-syncing)).
 
 The operator lists the modules' operator pages with `GET /v1/operator/ui/pages` (operator secret,
 [operator surface](#operator-surface)): `module`, `moduleTitle`, `name`, `title` (and `titleKey`),
-sorted by module and name, of every installed module. The pages are declared and listed only; no
+sorted by module, a module's pages in the order it declares them, of every installed module. The pages are declared and listed only; no
 module code is loaded for them.
 
 ## Development tenants and source checks (studio)

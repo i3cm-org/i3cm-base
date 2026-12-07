@@ -157,30 +157,42 @@ export const pages: PageDef[] = [
 * `title`, and optionally `titleKey`: a text of the module's `.ftl` files that gives the title in
   the caller's language (English where the language lacks it, `title` where no file has it). The
   text `<module>-module-title` names the module beside its pages (default: the module's name).
-* `requires` (optional): who sees the page; every condition given must hold. `profiles`: the
-  caller holds any of them (own profiles unqualified), directly or through `includes`, at any room;
-  this is visibility, not a right, so a narrower condition takes `may`. `may`: the caller has
+* `requires` (optional): who sees the page; every condition given must hold, and at least one
+  must be given (an empty `requires` is refused). `profiles`: the caller holds any of them (own
+  profiles unqualified), directly or through `includes`, at any room;
+  this is visibility, not a right, so a narrower condition takes `may`. Only profiles the caller
+  actually holds count, as for its rights: none of a module that is not loaded, none that gives
+  nothing. Tenant administrators and guardians are no exception: they pass every `may`, but a page
+  with `profiles` is listed for them only if they hold one of the profiles. `may`: the caller has
   `art` on `type` at `room` (`root` or a room of the module). `tenantAdmin: true`: tenant
   administrators only. Operator pages take no `requires`. Without `requires` a page is listed for
-  every caller who sees the module: it is active, and the caller holds one of its profiles, reads
-  the entry type of one of its aspects, or reads one of its rooms.
+  every caller who sees the module: it is active, and the caller is a guardian, holds one of its
+  profiles, reads the entry type of one of its aspects, or reads one of its rooms.
 
 The body of a page is a template in the module's template file `ui/<ns>.html`:
 `<template data-page="<ns>" data-name="<name>">`; a template without `data-name` is the page `main`.
+Within a level a module's pages are listed in the order the module declares them; a module with
+`work` pages declares one named `main`, which the link to the module (`#p=<ns>`) opens.
 Operator pages have no template: the operator page loads no module code. A page is never a
 secret (the template file is public); the server still checks every request the page makes.
 
 A module that declares no `pages` keeps its single tool page: its template without `data-name` is
 listed as the page `main` at the level `work`, titled by `data-title-key` or `data-title`, while the
-module is active and brings aspects or browser code.
+module is active and brings aspects or browser code. The server reads the template files for
+this once, when it first lists pages after a start; a changed template file counts after the next
+start, as an installation does. A module that declares only an operator page declares pages: its
+tool page is no longer listed.
 
 `typecat` checks the pages and stops with `page.name` (malformed, duplicate or reserved),
 `page.unknown_level`, `page.title_missing` (no title, or a `titleKey` no `.ftl` file of the module
-defines), `page.operator_requires`, `page.requires_unknown` (an unknown profile, type or art),
+defines), `page.operator_requires`, `page.requires_empty` (a `requires` without any condition),
+`page.requires_unknown` (an unknown profile, type or art),
 `page.foreign_room` (a room other than `root` or the module's), `page.unknown_field` and
 `page.no_template` (a page other than an operator page without its template). A template with
-`data-name` that no page declares is the warning `page.undeclared_template` of `typecat check`.
-The server checks the catalog the same way when it loads a module (without the templates).
+`data-name` that no page declares is the warning `page.undeclared_template` of `typecat check`, and
+`work` pages without one named `main` the warning `page.no_main`. The server checks the names,
+levels, titles and `requires` of the pages again when it loads a module (not the templates, not
+`titleKey` and not unknown fields).
 
 ## Module code (WebAssembly)
 

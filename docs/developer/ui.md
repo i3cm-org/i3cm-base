@@ -996,9 +996,9 @@ table styled with the theme tokens. A few texts of the frame are English in ever
 tree's "Loading…", "Load more (n shown)…" and "(empty)", the tab title "Preview" of a file, the row
 count of the grid, the lock line and the notes of "Sign out".
 
-## Planned: pages by level (0.12)
+## Pages by level
 
-**Status: the server part is available, the frame part is planned for 0.12.** Modules declare
+**Status: the server part is available; the frame does not use it yet.** Modules declare
 their pages in `module.ts` ([modules.md](modules.md#pages)), and the server lists the pages a
 caller may see (`GET /v1/ui/pages`) and the modules' operator pages (`GET /v1/operator/ui/pages`),
 as described in [api.md](api.md#pages-of-the-user-interface). The frame does not read the list
@@ -1045,7 +1045,8 @@ content is shown there is not decided yet.
   with an overview page that lists the same groups. The node exists only when the list has such a
   page.
 * **The frame's own pages are listed the same way:** Devices (`self`, every person), Modules and
-  Drones (`tenantadmin`), and "Invite an agent" (`self`, below; not listed by the server yet). The fixed header buttons of today
+  Drones (`tenantadmin`), and "Invite an agent" (`self`, below; not listed by the server yet).
+  The server lists Devices for every account but drones (persons and agents). The fixed header buttons of today
   go; one rule, the server's, decides who sees a page.
 * **Addresses:** a page has an address in the fragment, `#p=<module>/<name>`, `#p=_/<name>` for
   a page of the frame and `#p=_/<name>/<module>` for a frame page about one module; a page can be
