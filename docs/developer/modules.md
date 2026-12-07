@@ -130,6 +130,58 @@ Besides `@i3cm/lib` and `@i3cm/base`, the types of every module given in the sam
 importable as `@i3cm/<module>` if the module has an `i3cm/index.ts` (or `i3cm/types/index.ts`)
 that re-exports them, e.g. `import { Document } from "@i3cm/dms"`.
 
+## Pages
+
+A module declares its browser pages in `module.ts`, each for one level. The server lists the pages
+a caller may see (`GET /v1/ui/pages`, [api.md](api.md#pages-of-the-user-interface)); the browser
+frame only places them ([ui.md](ui.md)).
+
+```ts
+// i3cm/module.ts
+import type { PageDef } from "@i3cm/lib";
+export const pages: PageDef[] = [
+  { name: "main", level: "work", title: "Mail", titleKey: "demo-page-main" },
+  { name: "preferences", level: "self", title: "Preferences" },
+  { name: "people", level: "useradmin", title: "People", requires: { profiles: ["clerk"] } },
+  { name: "setup", level: "moduleadmin", title: "Setup",
+    requires: { may: { art: "write", type: "demo:Config", room: "demo" } } },
+  { name: "health", level: "operator", title: "Health" },
+];
+```
+
+* `name`: `[a-z][a-z0-9-]*`, unique in the module; `admin`, `devices`, `modules`, `drones`,
+  `profiles`, `module` and `invite-agent` are kept for the frame's own pages.
+* `level`: `work` (the module's users), `self` (every person, for themselves), `useradmin`,
+  `moduleadmin`, `tenantadmin` (tenant administrators only, whatever `requires` says) or
+  `operator` (the instance operator; declared and listed, never shown in a tenant).
+* `title`, and optionally `titleKey`: a text of the module's `.ftl` files that gives the title in
+  the caller's language (English where the language lacks it, `title` where no file has it). The
+  text `<module>-module-title` names the module beside its pages (default: the module's name).
+* `requires` (optional): who sees the page; every condition given must hold. `profiles`: the
+  caller holds any of them (own profiles unqualified), directly or through `includes`, at any room;
+  this is visibility, not a right, so a narrower condition takes `may`. `may`: the caller has
+  `art` on `type` at `room` (`root` or a room of the module). `tenantAdmin: true`: tenant
+  administrators only. Operator pages take no `requires`. Without `requires` a page is listed for
+  every caller who sees the module: it is active, and the caller holds one of its profiles, reads
+  the entry type of one of its aspects, or reads one of its rooms.
+
+The body of a page is a template in the module's template file `ui/<ns>.html`:
+`<template data-page="<ns>" data-name="<name>">`; a template without `data-name` is the page `main`.
+Operator pages have no template: the operator page loads no module code. A page is never a
+secret (the template file is public); the server still checks every request the page makes.
+
+A module that declares no `pages` keeps its single tool page: its template without `data-name` is
+listed as the page `main` at the level `work`, titled by `data-title-key` or `data-title`, while the
+module is active and brings aspects or browser code.
+
+`typecat` checks the pages and stops with `page.name` (malformed, duplicate or reserved),
+`page.unknown_level`, `page.title_missing` (no title, or a `titleKey` no `.ftl` file of the module
+defines), `page.operator_requires`, `page.requires_unknown` (an unknown profile, type or art),
+`page.foreign_room` (a room other than `root` or the module's), `page.unknown_field` and
+`page.no_template` (a page other than an operator page without its template). A template with
+`data-name` that no page declares is the warning `page.undeclared_template` of `typecat check`.
+The server checks the catalog the same way when it loads a module (without the templates).
+
 ## Module code (WebAssembly)
 
 Operations and hooks are a WebAssembly component (`wasm32-wasip2`) built from the module's `ops/`

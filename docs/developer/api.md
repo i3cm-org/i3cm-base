@@ -1031,6 +1031,40 @@ order (see [modules](modules.md)). Errors from module code come back with the mo
 the status it set (400, 404, 409 or 422; 400 otherwise); kernel errors module code passes on keep
 their status.
 
+### Pages of the user interface
+
+`GET /v1/ui/pages` lists the pages of the user interface the caller may see: the pages modules
+declare ([modules.md](modules.md#pages)) and the frame's own pages about the whole tenant.
+
+```json
+[
+  {"module": "demo", "moduleTitle": "Demo", "name": "main", "level": "work", "title": "Post", "titleKey": "demo-page-main"},
+  {"frame": true, "name": "devices", "level": "self", "title": "Devices"},
+  {"module": "demo", "moduleTitle": "Demo", "name": "people", "level": "useradmin", "title": "People"},
+  {"frame": true, "name": "drones", "level": "tenantadmin", "title": "Drones"},
+  {"frame": true, "name": "modules", "level": "tenantadmin", "title": "Modules"}
+]
+```
+
+* Sorted by level (`work`, `self`, `useradmin`, `moduleadmin`, `tenantadmin`), within a level the
+  frame's pages first, then by module and name.
+* `title` and `moduleTitle` are in the caller's language (`Accept-Language`, English where a text
+  is missing); `titleKey` is only a hint. A page of the frame carries `"frame": true` and no module.
+* The frame's pages: `devices` (`self`, every account but drones), `modules` and `drones`
+  (`tenantadmin`, for tenant administrators: those `GET /v1/workers` answers).
+* Not listed: pages of modules inactive in the tenant, pages whose `requires` do not hold,
+  `tenantadmin` pages for anyone but tenant administrators, and `operator` pages, in no tenant. A
+  hidden page is simply absent.
+* The answer carries a strong `ETag` over the caller's list and `Cache-Control: private, no-cache`;
+  with `If-None-Match` naming that tag the answer is `304 Not Modified` without a body. The list
+  depends on the caller, the language and the installed and active modules.
+* Errors: `401` without a token or device cookie.
+
+The operator lists the modules' operator pages with `GET /v1/operator/ui/pages` (operator secret,
+[operator surface](#operator-surface)): `module`, `moduleTitle`, `name`, `title` (and `titleKey`),
+sorted by module and name, of every installed module. The pages are declared and listed only; no
+module code is loaded for them.
+
 ## Development tenants and source checks (studio)
 
 The operator allows development tenants per instance with `I3CM_ALLOW_DEVELOPMENT=true`; then
@@ -1069,8 +1103,8 @@ Separate from tenant tokens and off by default: with `I3CM_OPERATOR_TOKEN` (at l
 characters) and a modules directory, the server also offers the operator calls,
 authenticated with that secret: the registry's entries and installing from it
 (`GET /v1/operator/registry`, `POST /v1/operator/modules/install`), the module sync of tenants
-(state, a forced sync and its result), removing one object for good and removing unreferenced
-blobs. The table of all seven calls is in
+(state, a forced sync and its result), removing one object for good, removing unreferenced
+blobs and the modules' operator pages (`GET /v1/operator/ui/pages`). The table of all nine calls is in
 [the operator documentation](../operator/tenants-and-modules.md#the-operator-surface-over-http);
 installing is also described in [modules.md](modules.md).
 

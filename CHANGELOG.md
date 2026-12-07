@@ -27,6 +27,10 @@ Breaking. Details in the documentation and in decisions 0014 to 0021.
   guardians and whoever could write studio source files at the root).
 - **Security:** stored contents, texts, view files and view indexes are served with `nosniff` and a
   `sandbox` content security policy.
+- **Pages per level:** a module declares its browser pages in `module.ts` (`pages`: name, level,
+  title, optional `titleKey` and `requires`), checked by `typecat` and the server.
+  `GET /v1/ui/pages` lists the pages a caller may see (with `ETag`), `GET /v1/operator/ui/pages`
+  the modules' operator pages. The frame does not use the list yet.
 
 ## 0.11.3 (2026-12-03)
 
