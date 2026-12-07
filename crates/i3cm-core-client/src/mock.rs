@@ -3,7 +3,8 @@
 //! tickets (state kept in memory), canned answers per "METHOD /path", a log
 //! of every request with its relevant headers, frozen objects (`frozen` in
 //! `GET /v1/objects/{id}`, `object.frozen` for module ops on them) and
-//! revoked bearer tokens (`auth.revoked_token`).
+//! revoked, expired and unknown bearer tokens (`auth.*`) and hooks run
+//! before an answer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,6 +30,9 @@ struct State {
     frozen: BTreeSet<String>,
     revoked: BTreeSet<String>,
     expired: BTreeSet<String>,
+    unknown: BTreeSet<String>,
+    /// Run once before the next answer to "METHOD /path", outside the lock.
+    before: BTreeMap<String, Box<dyn FnOnce() + Send>>,
 }
 
 pub struct Mock {
@@ -78,6 +82,18 @@ impl Mock {
     /// one; queued answers are given in order, once each.
     pub fn queue(&self, route: &str, status: u16, body: &str) {
         self.st.lock().unwrap().queued.entry(route.to_string()).or_default().push_back((status, body.to_string()));
+    }
+
+    /// Runs `f` once, before the next request to "METHOD /path" is answered
+    /// (for example to swap a token while a call is in flight).
+    pub fn before(&self, route: &str, f: impl FnOnce() + Send + 'static) {
+        self.st.lock().unwrap().before.insert(route.to_string(), Box::new(f));
+    }
+
+    /// The core does not know this bearer token: 401 `auth.invalid_token`
+    /// for every request with it, as for revoked ones.
+    pub fn unknown_bearer(&self, token: &str) {
+        self.st.lock().unwrap().unknown.insert(token.to_string());
     }
 
     /// Part uploads fail with 503 once this many have succeeded.
@@ -166,6 +182,10 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
         h("i3cm-lock-release"),
         h("x-filename")
     );
+    let hook = st.lock().unwrap().before.remove(&format!("{method} {path}"));
+    if let Some(f) = hook {
+        f();
+    }
     let (status, out, replay) = {
         let mut s = st.lock().unwrap();
         s.log.push(entry);
@@ -175,6 +195,8 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
             Some("auth.revoked_token")
         } else if s.expired.contains(&bearer) {
             Some("auth.expired_token")
+        } else if s.unknown.contains(&bearer) {
+            Some("auth.invalid_token")
         } else {
             None
         };
@@ -208,6 +230,9 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], au
         }
         if s.expired.contains(t) {
             return (401, r#"{"error_id":"auth.expired_token","description":"the token has expired"}"#.into(), false);
+        }
+        if s.unknown.contains(t) {
+            return (401, r#"{"error_id":"auth.invalid_token","description":"unknown token"}"#.into(), false);
         }
     }
     if let Some((st, b)) = s.queued.get_mut(&format!("{method} {path}")).and_then(|q| q.pop_front()) {
