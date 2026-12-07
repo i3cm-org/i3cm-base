@@ -186,11 +186,11 @@ export class BaseVersionHistory extends HTMLElement {
     const list = el("table", { class: "vh-list" },
       el("thead", {}, el("tr", {}, ...[t("Version"), t("Time"), t("Account"), t("Changed"), ...(sel ? [] : ["A", "B"]), t("Action")].map((h) => el("th", { scope: "col" }, h)))),
       el("tbody", {}, vs.slice(0, this.#shown).map((v, i) => el("tr", { "data-version": v.version, class: shownV === v.version ? "vh-open" : "" },
-        el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : ""),
+        el("td", {}, String(v.version), v.version === this.#current ? ` (${t("current")})` : "", sel && shownV === v.version ? el("span", { class: "sr-only" }, ` ${t("(selected)")}`) : null),
         el("td", {}, when(v.at)), el("td", {}, who(v.account)),
         el("td", { class: "vh-kinds" }, (v.kinds ?? []).map((k) => t(Object.hasOwn(KIND, k) ? KIND[k] : String(k))).join(", ")),
         sel ? null : el("td", {}, radio("a", v)), sel ? null : el("td", {}, radio("b", v)),
-        el("td", {}, el("fluent-button", { size: "small", "data-focus": `show-${v.version}`, "aria-pressed": sel ? String(shownV === v.version) : null, onclick: () => this.#reveal(this.choose(v.version)) }, t("Show")), " ",
+        el("td", {}, el("fluent-button", { size: "small", "data-focus": `show-${v.version}`, "aria-pressed": sel ? String(shownV === v.version) : null, "aria-label": sel ? fill(t("Show version {v}"), { v: v.version }) : null, onclick: () => this.#reveal(this.choose(v.version)) }, t("Show")), " ",
           !sel && v.previous != null ? el("fluent-button", { size: "small", "data-focus": `changes-${v.version}`, onclick: () => this.#reveal(this.compare(v.previous, v.version)) }, t("Changes")) : null)))));
     this.replaceChildren(el("div", { class: "vh" },
       vs.length ? el("div", { class: "vh-bar" },

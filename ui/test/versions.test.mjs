@@ -187,7 +187,13 @@ test("choosing a version dispatches version-open and opens it; with selectOnly i
   assert.ok(!g.api.calls.some((c) => c.path.includes("?at=")), "no old state read");
   const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
   assert.ok(!text(g).includes("Compare A with B") && !text(g).includes("Changes"), "no comparison controls");
-  assert.equal(g.querySelector(".vh-list").children[1].children.find((r) => r.getAttribute("data-version") === "21").getAttribute("class"), "vh-open");
+  const row = g.querySelector(".vh-list").children[1].children.find((r) => r.getAttribute("data-version") === "21");
+  assert.equal(row.getAttribute("class"), "vh-open");
+  assert.ok(row.querySelectorAll("span").some((x) => x.getAttribute("class") === "sr-only" && x.textContent.includes("(selected)")), "the chosen row says so to screen readers");
+  const other = g.querySelector(".vh-list").children[1].children.find((r) => r.getAttribute("data-version") === "18");
+  assert.ok(!other.querySelectorAll("span").some((x) => x.getAttribute("class") === "sr-only"));
+  assert.equal(other.querySelector("fluent-button").getAttribute("aria-label"), "Show version 18");
+  assert.equal(other.querySelector("fluent-button").getAttribute("aria-pressed"), "false");
   // the attribute switches it as well
   const k = history();
   k.attributeChangedCallback("select-only", null, "");

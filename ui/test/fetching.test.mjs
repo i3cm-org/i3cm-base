@@ -23,8 +23,9 @@ test("pageHref: the main page by default, parameters encoded and only where give
   assert.equal(pageHref("x", undefined, { a: "q" }), "#p=x/main&a=q");
 });
 
-test("pageHref refuses names that are not lowercase page names", () => {
-  for (const [m, n] of [["", "main"], ["Wiki", "main"], ["wiki", "Main"], ["wi/ki", "main"], ["wiki", "a/b"], ["-x", "main"], ["1x", "main"], ["wiki", "a&b"], [null, "main"], ["wiki", 3], ["_", "drones"]])
+test("pageHref takes names as the catalog check takes module names, and refuses the rest", () => {
+  for (const [m, n] of [["Wiki", "main"], ["my_mod", "a-b"], ["1x", "Page2"]]) assert.equal(pageHref(m, n), `#p=${m}/${n}`);
+  for (const [m, n] of [["", "main"], ["wiki", ""], ["wi/ki", "main"], ["wiki", "a/b"], ["wi ki", "main"], ["wiki", "a&b"], ["wiki", "a=b"], ["wiki", "é"], ["wiki", "a#b"], [null, "main"], ["wiki", 3], ["_", "drones"]])
     assert.throws(() => pageHref(m, n), TypeError, `${m}/${n}`);
 });
 
@@ -80,6 +81,16 @@ test("fetchAll passes errors on and refuses what is not a list", async () => {
   await assert.rejects(fetchAll(api, "/v1/l", { pageSize: 0 }), TypeError);
 });
 
+test("fetchAll: pageSize from 1 to 1000 only; no lists paged by key", async () => {
+  const api = fakeApi({});
+  for (const pageSize of [0, 1001, 1.5, "10"]) await assert.rejects(fetchAll(api, "/v1/l", { pageSize }), TypeError, String(pageSize));
+  for (const path of ["/v1/types/t%3AT/objects?after=abc", "/v1/types/t%3AT/objects?attr=due&after=x", "/v1/types/t%3AT/objects?where=active%20%3D%20true", "/v1/objects/o1/versions?newest=true&after=21"])
+    await assert.rejects(fetchAll(api, path), TypeError, path);
+  assert.equal(api.calls.length, 0, "refused before any request");
+  const max = fakeApi({ "GET /v1/l?offset=0&limit=1000": { body: rows(0, 3) } });
+  assert.equal((await fetchAll(max, "/v1/l", { pageSize: 1000 })).items.length, 3);
+});
+
 test("loadBatches reads ids in batches of size, in order, and leaves out the missing", async () => {
   const api = fakeApi({ "POST /v1/objects/batch": ({ body }) => ({ body: { objects: body.ids.filter((i) => i !== "b").map((id) => ({ id })), missing: body.ids.filter((i) => i === "b") } }) });
   const out = await loadBatches(api, ["a", "b", "c", "d", "e"], { size: 2 });
@@ -97,4 +108,13 @@ test("loadBatches: no ids, no request; 200 per batch by default; errors pass on"
   assert.deepEqual(out.map((o) => o.id), ids);
   assert.deepEqual(api.calls.map((c) => c.body.ids.length), [200, 200, 1]);
   await assert.rejects(loadBatches(fakeApi({}), ["x"]), (e) => e.status === 404);
+});
+
+test("loadBatches: size from 1 to 200 only; an id given twice is read once, at its first place", async () => {
+  const api = fakeApi({ "POST /v1/objects/batch": ({ body }) => ({ body: { objects: body.ids.map((id) => ({ id })), missing: [] } }) });
+  for (const size of [0, 201, 2.5]) await assert.rejects(loadBatches(api, ["a"], { size }), TypeError, String(size));
+  assert.equal(api.calls.length, 0);
+  const out = await loadBatches(api, ["a", "b", "a", "c", "b", "d"], { size: 2 });
+  assert.deepEqual(out.map((o) => o.id), ["a", "b", "c", "d"]);
+  assert.deepEqual(api.calls.map((c) => c.body.ids), [["a", "b"], ["c", "d"]]);
 });

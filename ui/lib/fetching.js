@@ -9,9 +9,16 @@ const nextOf = (r) => {
   return n == null || n === "" ? null : n;
 };
 
+/** The server's largest page of a list route, and its largest batch read. */
+export const MAX_PAGE = 1000;
+export const MAX_BATCH = 200;
+
 /**
- * Every row of a list route, page by page with `offset` and `limit` (appended to a query the path
- * may already have). Stops at a page shorter than `pageSize` or after `maxPages` pages. Where the
+ * Every row of a list route that pages with `offset` and `limit` (appended to a query the path
+ * may already have): the lists of a type (`/v1/types/{type}/objects`), of a room's objects
+ * (`/v1/rooms/{id}/objects`) and of a reference end (`/v1/objects/{id}/ends/{end}`). Not for routes paged by key: the versions of
+ * an object (there `I3cm-Next` is a version for `after=`), and lists with `after=` or `where=`
+ * (an offset would be wrong or refused), so a path with either is refused (TypeError). Stops at a page shorter than `pageSize` or after `maxPages` pages. Where the
  * server sends `I3cm-Next` (the offset of the next page), that is followed instead, also after a
  * short page, and its absence ends the list. `truncated` says that rows were left unread: the
  * last page read was full, or the server named a next page.
@@ -19,8 +26,9 @@ const nextOf = (r) => {
 export async function fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {}) {
   if (typeof api !== "function") throw new TypeError("fetchAll(api, path): api is the frame's api function");
   if (typeof path !== "string") throw new TypeError("fetchAll(api, path): path is a string");
-  if (!(Number.isInteger(pageSize) && pageSize > 0) || !(Number.isInteger(maxPages) && maxPages > 0))
-    throw new TypeError("fetchAll: pageSize and maxPages are positive integers");
+  if (/[?&](after|where)=/.test(path)) throw new TypeError("fetchAll(api, path): only for lists paged with offset and limit, not with after= or where=");
+  if (!(Number.isInteger(pageSize) && pageSize >= 1 && pageSize <= MAX_PAGE)) throw new TypeError(`fetchAll: pageSize is an integer from 1 to ${MAX_PAGE}`);
+  if (!(Number.isInteger(maxPages) && maxPages > 0)) throw new TypeError("fetchAll: maxPages is a positive integer");
   const sep = path.includes("?") ? "&" : "?";
   const items = [];
   let offset = 0, paged = false;
@@ -44,14 +52,16 @@ export async function fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {}
 }
 
 /**
- * The objects with the given ids, read with `POST /v1/objects/batch` (`{ ids }`) in batches of
- * `size` (the server takes at most 200): the `objects` of each answer, concatenated in the order
- * of the batches. Ids the caller cannot read (the answer's `missing`) are left out.
+ * The objects with the given ids (object UUIDs), read with `POST /v1/objects/batch` (`{ ids }`) in
+ * batches of `size` (1 to 200, the server's limit): the `objects` of each answer, concatenated in
+ * the order of the batches. An id given twice is read once (its first place counts). Ids the
+ * caller cannot read or that do not exist (the answer's `missing`) are left out.
  */
 export async function loadBatches(api, ids, { size = 200 } = {}) {
   if (typeof api !== "function") throw new TypeError("loadBatches(api, ids): api is the frame's api function");
   if (!Array.isArray(ids)) throw new TypeError("loadBatches(api, ids): ids is a list");
-  if (!(Number.isInteger(size) && size > 0)) throw new TypeError("loadBatches: size is a positive integer");
+  if (!(Number.isInteger(size) && size >= 1 && size <= MAX_BATCH)) throw new TypeError(`loadBatches: size is an integer from 1 to ${MAX_BATCH}`);
+  ids = [...new Set(ids)];
   const out = [];
   for (let i = 0; i < ids.length; i += size) {
     const r = await api("/v1/objects/batch", {

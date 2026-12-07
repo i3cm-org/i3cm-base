@@ -145,27 +145,36 @@ A module may bring its own web components and further code for the browser:
   (`TypeError`).
 * **Addressing a page:** `pageHref(module, name = "main", { a, n, v } = {})` is the address of a
   page of a module, `#p=<module>/<name>`, followed by `&a=`, `&n=` and `&v=` for the values given,
-  each encoded with `encodeURIComponent`. Module and page names are lowercase names
-  (`[a-z][a-z0-9-]*`); anything else is refused (`TypeError`). `#p=<module>/main` opens the same
-  page as `#p=<module>`, and the address stays as given, so the page can read `a`, `n` and `v`
-  from `location.hash`. Example: `pageHref("wiki", "main", { a: "_id", n: "o:" + id })` is
+  each encoded with `encodeURIComponent`. Module and page names are letters, digits, `_` and `-`,
+  as the catalog check takes module names (`_` alone is not a module); anything else is refused
+  (`TypeError`). Today the frame opens only the page `main` of a module: `#p=<module>/main` is
+  the same page as `#p=<module>`; any other page name, or a module without a page, shows "This
+  page is not available.". The address stays as given, so the page can read `a`, `n` and `v`
+  from `location.hash`. A change of the address opens the page again: its content is built anew,
+  so a page keeps no state of its own across such a change. Example: `pageHref("wiki", "main", { a: "_id", n: "o:" + id })` is
   `#p=wiki/main&a=_id&n=o%3A<id>`.
 * **Markdown:** `renderMarkdown(md, { wiki?, t?, origin?, base? })` returns a sanitized
   `DocumentFragment` as the frame shows Markdown files (raw HTML as text, links and images checked
   before they get an address); `splitFrontMatter(md)` returns `{ front, body }` (the `---` block at
   the start, and the rest). Example: `box.append(renderMarkdown(splitFrontMatter(md).body, { t: this.t }))`.
 * **Long lists:** `fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {})` resolves to
-  `{ items, truncated }`. It reads a list route page by page with `offset` and `limit` (appended
-  with `?` or `&`, whichever the path needs) and stops at a page shorter than `pageSize` or after
+  `{ items, truncated }`. It is for list routes paged with `offset` and `limit`: the lists of a
+  type (`GET /v1/types/{type}/objects`), of a room (`GET /v1/rooms/{id}/objects`) and of a
+  reference end (`GET /v1/objects/{id}/ends/{end}`). It is not for routes paged by key: the
+  versions of an object (there `I3cm-Next` is a version for `after=`) and lists with `after=` or
+  `where=`; a path with either is refused (`TypeError`). `pageSize` is 1 to 1000, the server's
+  largest page (else `TypeError`). It reads page by page (`offset` and `limit` appended with `?`
+  or `&`, whichever the path needs) and stops at a page shorter than `pageSize` or after
   `maxPages` pages. Where the server sends `I3cm-Next`, its value is the offset of the next page,
   also after a short page, and its absence ends the list. `truncated` is true when rows were left
   unread: after `maxPages` pages the last one was full or the server named a next page. Errors of
   `api` (`ApiError`) are passed on. Example:
   `const { items, truncated } = await fetchAll(this.api, "/v1/types/ns%3ATask/objects?attr=due");`
 * **Many objects:** `loadBatches(api, ids, { size = 200 } = {})` resolves to the objects with the
-  given ids, read with `POST /v1/objects/batch` (`{ "ids": [...] }`, at most 200 per request) in
-  batches of `size`: the `objects` of the answers, in the order of the batches. Ids the caller
-  cannot read (`missing`) are left out; no ids, no request. Example:
+  given object ids (UUIDs), read with `POST /v1/objects/batch` (`{ "ids": [...] }`) in batches of
+  `size`, 1 to 200 (the server's limit; else `TypeError`): the `objects` of the answers, in the
+  order of the batches. An id given twice is read once, at its first place. Ids that do not exist
+  or that the caller cannot read (`missing`) are left out; no ids, no request. Example:
   `const objects = await loadBatches(this.api, items.map((s) => s.id));`
 * **Same API, same rights:** module code talks to the server only through `api`; the server checks
   every order: logic in the client never has the last word.
@@ -465,7 +474,8 @@ several histories in one document do not share their marks. The component writes
 `detail: { version }` (bubbles, composed), then opens the state as described above. With the
 boolean property `selectOnly` (attribute `select-only`) it only dispatches the event: no state is
 read or opened, the marks A and B, "Changes", "Compare A with B" and "only changes" are left out,
-and the chosen row is marked (class `vh-open`, `aria-pressed` on its "Show"). A page that shows
+and the chosen row is marked (class `vh-open`, `aria-pressed` on its "Show", and "(selected)" for
+screen readers); each "Show" is labelled "Show version N". A page that shows
 the old state itself listens to the event:
 
 ```html
