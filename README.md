@@ -86,7 +86,7 @@ frozen for good.
 | `crates/i3cm-cli` | The program `i3cm`: FUSE driver, tools by their Unix names, `i3cm-init`, `i3cm studio`, `i3cm scaffold` |
 | `crates/i3cm-loadtest` | Load test with the accounting example |
 | `examples/example-module` | A complete module with Rust code, hook, schedule and release workflow |
-| `ui/` | Browser UI: static frame with Fluent 2 Web Components, data only through the API |
+| `ui/` | Browser UI: static frame (currently with Fluent 2 Web Components), data only through the API |
 | `deploy/` | Dockerfile, compose files, bundled mandatory modules |
 | `docs/` | Documentation (table above) |
 
