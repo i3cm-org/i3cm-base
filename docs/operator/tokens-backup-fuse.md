@@ -37,6 +37,104 @@ restore (a dump without it, a new database), the server creates a new one at the
 file then fails its check, is removed and its worker compiled again once.
 `I3CM_WORKER_CACHE=off` runs without the cache.
 
+## Application backup
+
+Beside the dump of the whole instance, a backup reader copies the tenants one by one, as rows and
+contents, while the instance runs. It reads what changed since its last run and can restore a single
+tenant, also into another instance, also up to an earlier transaction. The reader is a drone account
+with the profile `base:backupReader`; the API it uses is described in
+[the API reference](../developer/api.md#backup-readers).
+
+### Setting up a reader
+
+1. A tenant administrator creates a drone account with the profile and a token of at most 90 days:
+   `POST /v1/drones` with `{"name": "shipper", "profiles": ["base:backupReader"], "ttl": 90}`. The
+   profile is refused for any account that is not a drone (`grant.reserved`) and for a drone with a
+   token that lives longer (`token.ttl_required`). Rotate the token before it expires.
+2. The operator sets the reader's scope, the tenants it reads:
+
+   ```sh
+   i3cm-server backup-scope <tenant of the drone> <drone id> --tenants <id>,<id>
+   i3cm-server backup-scope <tenant of the drone> <drone id> --all-tenants
+   i3cm-server backup-scope <tenant of the drone> <drone id>            # show
+   i3cm-server backup-scope <tenant of the drone> <drone id> --end
+   ```
+
+   or over HTTP with the operator token: `GET`, `PUT` (`{"tenants": [...], "allTenants": false}`)
+   and `DELETE /v1/operator/backup-scopes/{drone}?tenant=<name>`. Each change is audited in the
+   drone's tenant and in every tenant it adds or removes.
+
+A reader in scope reads every row and every content of its tenants, also of objects nobody else may
+read, and the history up to the last transaction. Treat its token and what it writes like a dump of
+those tenants: keep both as protected as the server. Revoke the token, deactivate the drone or end
+the scope to stop it; the next request is refused.
+
+### What a backup holds and what it does not
+
+The directory a reader writes, and `restore` reads:
+
+```
+export.json                          {"exportId": "<uuid>", "createdAt": "…"}, written by the reader
+tenants.json                         the answer of GET /v1/backup/tenants
+changes/<tenant id>/<seq>.ndjson     the rows of changes, the first seq of the file in 20 digits
+blobs/<aa>/<bb>/<sha256>             contents, by the first two pairs of hex digits of the hash
+```
+
+It holds every transaction with its audit lines, every object, every version of attributes, types,
+placements, references, contents and texts, assignments of profiles and the tenant's module
+records. It does not hold tokens, invitations, profiles (the module sync writes them again),
+generators, leases, uploads in flight and the instance's own secrets. After a restore, people sign
+in again and drones get new tokens.
+
+### Restoring
+
+```sh
+i3cm-server restore --from <dir> [--tenant <id or name>]... [--as <old>=<new name>]...
+                    [--until <seq>] [--phase rows|contents|all] [--complete] [--report <file>]
+```
+
+A directory without `export.json` is refused (`restore.export_missing`).
+
+- `--tenant` picks tenants of `tenants.json` by id or name (repeatable; none: every tenant). A
+  name that matches more than one entry is refused (`restore.tenant_ambiguous`); give the id.
+- `--as OLD=NEW` restores the tenant `OLD` under the name `NEW` with a new id; the rows keep their
+  object ids. Without `--as` the tenant keeps its id and name.
+- A tenant whose id (without `--as`) or name already exists in the instance is refused with
+  `restore.tenant_exists`; nothing is written for it, the others go on. The report (JSON) names
+  every tenant with its result; `--report <file>` writes it to a file as well. The exit code is 1
+  when one failed; a tenant whose module sync failed after its rows were written counts as failed.
+- `--until <seq>` restores up to that transaction, for one tenant: with more than one selected it is
+  refused. Objects removed for good up to it stay removed;
+  removals after it are listed in the report (`purges.later`), not applied. Remove them again with
+  `i3cm-server purge-object` if they must stay removed.
+- Tokens are not restored. With `--as` or `--until`, any token the tenant has in the instance is
+  revoked as well.
+
+The restore runs in two phases:
+
+- **rows** writes every row up to `--until` with the history, applies the removals and redactions, derives what
+  the rows imply (room ancestors, the tenant's clock) and runs the ordinary module sync. The tenant is
+  usable afterwards. Until its contents are in place, reading a content answers
+  `503 content.not_restored` with `Retry-After` (the contents are loaded after the rows have been
+  restored), and `GET /v1/backup/tenants` shows `contentsPending: true`. Every restore gives the
+  tenant a new `lifeId`, also without `--as`.
+- **contents** puts the files in place, current versions first, then older ones, each checked
+  against its hash. It writes no rows, starts no module code and may run while the tenant is in
+  use. It needs no `--tenant` or `--as`: phase rows recorded the `exportId` of the directory with
+  each tenant, and contents serves the tenants restored from this export that still wait (given
+  anyway, they narrow the choice). A file missing in the directory or not matching its hash is
+  reported (count and hashes), never a reason to stop. Without `--complete` the tenants keep
+  waiting, so the run can be repeated while the reader is still downloading; it skips files
+  already there. With `--complete` the run is the last: the missing files are written to the
+  tenant's audit (`restore.contents_missing`), the tenant no longer waits, and a content still
+  missing answers `404 content.lost`.
+- **all** (the default) does both, the contents run as a complete one.
+
+The modules the tenant used must be installed in the same or a newer version
+(`restore.module_missing`, `restore.module_older`). Redactions up to `--until` are applied: their
+values replace those of the earlier versions, and a replaced content points to its replacement, so
+only that is loaded. Later redactions are listed in the report, not applied.
+
 ## FUSE and containers
 
 The program `i3cm` mounts the data as a file system (`i3cm-mount <dir>`). That needs `/dev/fuse`:

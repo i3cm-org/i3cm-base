@@ -58,6 +58,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | time of a worker preview (`PREVIEW_TIMEOUT`) | 10 s (as module code) | long runs belong in a drone | `worker.timeout` |
 | locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 (parts not counted) | protects from forgotten locks | `lock.too_many` |
 | locked objects per account with their parts (`MAX_LOCKED_ROWS_PER_ACCOUNT`) | 100 000 | bounds parts, which the limit above leaves out | `lock.too_many` |
+| rows of one `changes` answer of a backup reader (`maxRows`, `MAX_ROWS`) | 1 to 100,000, default 10,000; whole transactions, so an answer may exceed it by the rest of its last transaction | bounds one answer | `backup.max_rows_invalid` |
+| contents a backup reader downloads at the same time (operator: `I3CM_BACKUP_DOWNLOADS`) | 8 per account and server process | a backup does not take the server's bandwidth | 429 `backup.too_many` |
 | WOPI session pass (`PASS_TTL_SECS`) | 10 hours | WOPI practice | 401 `wopi.session_expired` |
 | file an online office saves, and its autosave buffer (`MAX_FILE_BYTES`) | 256 MiB; one buffer per object, kept while its lock runs and 7 days after its last write | storage | 413 `wopi.file_too_large` |
 | WOPI lock id (`MAX_LOCK_ID`) | 1024 visible ASCII characters | WOPI `SupportsExtendedLockLength` | `wopi.bad_lock` |
@@ -515,7 +517,7 @@ fresh key with every order.
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
 | `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are) |
-| `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
+| `GET /v1/objects/{id}/content` | binary content, streamed; `?at=<version>` the content of that version (needs the right `history`); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
 | `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket` | uploads and tickets (see [Uploads](#uploads)) |
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
@@ -555,6 +557,7 @@ fresh key with every order.
 | `GET /v1/aspects/{aspect}/entry?node=&name=` | the node itself with the metadata of a listing |
 | `POST /v1/aspects/{aspect}/files` | several files at once: `{"items": [{"node", "name"}, {"node", "index": true, "name"}]}`, answers `[{"data": "<base64>"}, …]` |
 | `POST /v1/tools/{tool}`, `POST /v1/tools/exec` | the Unix tools on the data, see [tools.md](tools.md) |
+| `GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes` | backup readers only, see [Backup readers](#backup-readers) |
 
 ### Functions of a node
 
@@ -1063,6 +1066,69 @@ checker. The answer lists every issue, not only the first:
 `i3cm-server catalog check [catalog.json]` runs the same checker on a catalog without a database
 (exit 1 on an error).
 
+## Backup readers
+
+A backup reader is a drone account with the profile `base:backupReader`. The profile carries the
+right `backup` on the root room; the right gives nothing else (no `read`, no `write`). Which tenants
+a reader reads is its scope: a list of tenant ids, or all tenants. The operator sets it
+([tokens-backup-fuse.md](../operator/tokens-backup-fuse.md#application-backup)); without a scope a
+reader reads nothing. Every request checks the right and the scope again, so a revoked token, a
+deactivated drone or an ended scope stops the next request. The profile is assigned only to drone
+accounts (`grant.reserved` for any other carrier), and only while every token of the drone expires
+within 90 days (`token.ttl_required`); a token issued later for it must do the same.
+
+| Call | Answer |
+|---|---|
+| `GET /v1/backup/tenants` | `{"tenants": [{"id", "name", "rootRoom", "createdAt", "development", "timeZone", "seq", "lastSeqAt", "lifeId", "contentsPending"?}]}`: the tenants of the scope with their highest transaction number `seq` and its commit time `lastSeqAt`. `lifeId` is a UUID set anew when the tenant is created and at every restore: a reader that sees it change starts the tenant's chain anew. `contentsPending: true` while a restored tenant waits for its contents (absent otherwise). Tenants removed for good appear as `{"id", "name", "purged": true, "purgedAt"}` |
+| `GET /v1/backup/tenants/{id}/changes?after=&maxRows=` | the rows of the transactions after `after` (default 0), as NDJSON (`application/x-ndjson`), followed by an end line |
+| `GET /v1/objects/{id}/content?tenant={tenant}&at={version}` | a content the rows name, also of a deleted object not yet removed for good |
+
+Errors: `403 backup.right_required` without the right, `404 backup.tenant_unknown` for a tenant
+outside the scope, `400 backup.after_invalid` for an `after` that is no number or lies beyond the
+tenant's highest `seq`, `400 backup.max_rows_invalid`, `429 backup.too_many` for a download beyond the
+limit (see [Limits](#limits)).
+
+### The rows of `changes`
+
+Each transaction of the tenant has a gapless number `seq`, starting at 1. An answer holds whole
+transactions in ascending order; it ends after the transaction that reached `maxRows`. The last line
+is `{"end": true, "seq": <last seq in the answer, or after>, "more": <true when more follow>}`;
+continue with `after` set to that `seq`. A line without `end` belongs to one transaction:
+
+- **head**, first line of a transaction: `{"seq": 7, "txn": {"id", "seq", "at", "account", "module", "function", "tool", "audit": [...]}}`.
+  `audit` holds the audit lines of the transaction.
+- **row**: `{"seq": 7, "table": "t_f_file", "op": "opened", "row": {...}}`, with `op`:
+  - `object`: the object was created (`table` is `object`);
+  - `opened`: a version row begins (`validFrom` is this transaction); also index rows such as
+    `object_change`;
+  - `closed`: a version row ends (`validTo` is this transaction); `row` holds only its key;
+  - `state`: the current state of a row of the tenant's module records (`module_*`), which the
+    transaction wrote;
+  - `purged`: an object or tenant was removed for good (`table` is `purge_log`); its rows are no
+    longer served, and a restore removes the rows of earlier transactions;
+  - `redacted`: values of an object were replaced in place (`table` is `purge_log`, `row.kind` is
+    `redact`). `row.target` is the object's id; `row.summary.values` names per table the columns
+    (camel case) and the values that replace those of every earlier version of the object, for
+    example `{"t_f_file": {"title": "xxx"}, "content": {"sha256": "…", "size": 19}}`. A restore
+    applies them; a replaced content then names its replacement. This version of the kernel does
+    not write redactions yet.
+
+Columns are named in camel case (`objectId`, `validFrom`); numbers keep every digit. Rows of a
+transaction come in a fixed order: by table in the order of the backup's table list, then by key,
+`closed` before `opened`. A `content` row that opens carries `"download"`: the path of its bytes
+(`/v1/objects/{id}/content?at=<version>&tenant=<tenant>`); compare the bytes with the row's `sha256`.
+Reading writes nothing.
+
+### A restored tenant waiting for its contents
+
+A tenant restored with `i3cm-server restore --phase rows` works at once, but its contents come
+later (`--phase contents`). Until the last contents run, a content not yet in place answers
+`GET /v1/objects/{id}/content` (and every other way to read a content) with
+`503 content.not_restored` and `Retry-After` (seconds; also `params.retryAfter`): the contents
+are loaded after the rows have been restored; repeat later. After the last run, a content that was
+not in the backup answers `404 content.lost`. Both only to callers who may read the object; others
+get `object.not_found` as for any object they cannot read.
+
 ## Operator surface
 
 Separate from tenant tokens and off by default: with `I3CM_OPERATOR_TOKEN` (at least 32
@@ -1070,7 +1136,7 @@ characters) and a modules directory, the server also offers the operator calls,
 authenticated with that secret: the registry's entries and installing from it
 (`GET /v1/operator/registry`, `POST /v1/operator/modules/install`), the module sync of tenants
 (state, a forced sync and its result), removing one object for good and removing unreferenced
-blobs. The table of all seven calls is in
+blobs, and the scope of backup readers. The table of all calls is in
 [the operator documentation](../operator/tenants-and-modules.md#the-operator-surface-over-http);
 installing is also described in [modules.md](modules.md).
 

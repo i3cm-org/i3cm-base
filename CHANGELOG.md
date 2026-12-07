@@ -6,7 +6,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12 (unreleased, in progress)
 
-Breaking. Details in the documentation and in decisions 0014 to 0021.
+Breaking. Details in the documentation and in decisions 0014 to 0021 and 0025.
 
 - **Rooms and placements:** rights act at rooms; an object lies in one or more equal rooms
   (`place`, `remove`, `move`). Rights with conditions or minus signs are refused when a catalog is
@@ -27,6 +27,14 @@ Breaking. Details in the documentation and in decisions 0014 to 0021.
   guardians and whoever could write studio source files at the root).
 - **Security:** stored contents, texts, view files and view indexes are served with `nosniff` and a
   `sandbox` content security policy.
+- **Application backup:** backup readers (drone accounts with `base:backupReader` and a scope the
+  operator sets with `backup-scope`) read a tenant's transactions as rows
+  (`GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes`) and its contents;
+  `i3cm-server restore` restores tenants from such a directory, also under a new name (`--as`), up
+  to a transaction (`--until`) and in two phases (`--phase rows|contents|all`). Removing an object
+  for good is now a numbered transaction. New errors `content.not_restored` (503), `content.lost` (404, before an internal error), `backup.*`,
+  `restore.*`, `grant.reserved`, `token.ttl_required`; new setting `I3CM_BACKUP_DOWNLOADS`.
+  Decision 0025.
 
 ## 0.11.3 (2026-12-03)
 
