@@ -989,7 +989,18 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
         assert_eq!(arts, vec!["read".to_string(), "write".to_string()]);
         let helper = store2.module_carrier(init.tenant, "example", "example:helper").await.unwrap();
         let n: i64 = c
-            .query_one("SELECT count(*) FROM assignment WHERE tenant_id=$1 AND carrier=$2 AND profile='example:auditor' AND valid_to IS NULL", &[&init.tenant, &helper])
+            .query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile='example:auditor' AND profile_rooms", &[&init.tenant, &helper])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(n, 1);
+        // and once at the module's park room, where its rights act as well
+        let n: i64 = c
+            .query_one(
+                "SELECT count(*) FROM room_grant g JOIN module_room r ON r.tenant_id=g.tenant_id AND r.room_id=g.room_id AND r.name='example:park' \
+                 WHERE g.tenant_id=$1 AND g.holder=$2 AND g.profile='example:auditor' AND NOT g.profile_rooms",
+                &[&init.tenant, &helper],
+            )
             .await
             .unwrap()
             .get(0);
@@ -3831,14 +3842,15 @@ fn guardian_profiles_cannot_be_reached_by_detours() {
         // a profile of the module inc (not loaded) including base:admin, assigned to the first agent
         client.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1, 'inc:boss', false), ($1, 'old:boss', true) ON CONFLICT DO NOTHING", &[&t]).await.unwrap();
         client.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1, 'inc:boss', 'base:admin')", &[&t]).await.unwrap();
-        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'inc:boss', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &ids[0]]).await.unwrap();
+        let root = init.root_room;
+        client.execute("INSERT INTO room_grant (tenant_id, assignment_id, profile, holder, room_id, profile_rooms) VALUES ($1, $2, 'inc:boss', $3, $4, true)", &[&t, &uuid::Uuid::new_v4(), &ids[0], &root]).await.unwrap();
         // the second agent a carrier of the loaded module ok, assigned base:admin
         client.execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'ok', 'ok:agent', $2)", &[&t, &ids[1]]).await.unwrap();
-        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'base:admin', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &ids[1]]).await.unwrap();
+        client.execute("INSERT INTO room_grant (tenant_id, assignment_id, profile, holder, room_id, profile_rooms) VALUES ($1, $2, 'base:admin', $3, $4, true)", &[&t, &uuid::Uuid::new_v4(), &ids[1], &root]).await.unwrap();
         // the third agent a carrier of the module ok, member of a group assigned base:admin: the
         // group does not make the module carrier a guardian
         client.execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'ok', 'ok:helper', $2)", &[&t, &ids[2]]).await.unwrap();
-        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'base:admin', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &gid]).await.unwrap();
+        client.execute("INSERT INTO room_grant (tenant_id, assignment_id, profile, holder, room_id, profile_rooms) VALUES ($1, $2, 'base:admin', $3, $4, true)", &[&t, &uuid::Uuid::new_v4(), &gid, &root]).await.unwrap();
         // the hint of a module not loaded is shown to guardians only
         let guardian = |tok: String| {
             let http = http.clone();

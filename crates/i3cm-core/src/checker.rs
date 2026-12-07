@@ -152,7 +152,23 @@ pub fn check(m: &Model) -> Result<()> {
     let mut profile_names = BTreeSet::new();
     let mut rooms: BTreeSet<String> = ["root".to_string()].into();
     for module in &c.modules {
-        rooms.extend(module.rooms.iter().cloned());
+        // a declared room is a path: its parent is declared by the same module (`park` exists
+        // for every module and is not declared)
+        for p in &module.rooms {
+            let bad = p.is_empty() || p == "root" || p.split('/').any(|s| s.is_empty())
+                || p.rsplit_once('/').is_some_and(|(up, _)| up != "park" && !module.rooms.iter().any(|x| x == up));
+            if bad {
+                return Err(err("rooms.bad_path", "a room path whose parent the module does not declare").with("module", module.name.clone()).with("room", p.clone()));
+            }
+        }
+        rooms.extend(module.rooms.iter().filter(|p| !crate::catalog::is_park_path(p)).cloned());
+        // the park room keeps types of the module itself or of a module it requires
+        for t in module.park.iter().flat_map(|p| &p.types) {
+            let owner = t.split(':').next().unwrap_or_default();
+            if !known(t) || t == ANY || (owner != module.name && !module.requires.iter().any(|q| q == owner)) {
+                return Err(err("park.bad_type", "park.types names a type of the module itself or of a module in `requires`").with("module", module.name.clone()).with("type", t.clone()));
+            }
+        }
     }
     for module in &c.modules {
         for r in &module.profiles {
@@ -165,21 +181,31 @@ pub fn check(m: &Model) -> Result<()> {
                         return Err(err("profile.unknown_type", "profile right names an unknown type").with("profile", r.name.clone()).with("type", t.clone()));
                     }
                 }
-                if !rooms.contains(&right.room) {
-                    return Err(err("profile.unknown_room", "profile right names an unknown room").with("profile", r.name.clone()).with("room", right.room.clone()));
-                }
-                // a room of another module only if this module requires that module (it is then
-                // active, and its rooms exist, before this one)
-                let owner = c.modules.iter().find(|x| x.rooms.contains(&right.room)).map(|x| x.name.as_str());
-                if let Some(o) = owner
-                    && o != module.name
-                    && !module.requires.iter().any(|q| q == o)
-                {
-                    return Err(err("profile.foreign_room", "profile right names a room of a module this module does not require")
-                        .hint("add the module to `requires`, or use a room of this module")
-                        .with("profile", r.name.clone())
-                        .with("room", right.room.clone())
-                        .with("module", o));
+                // no fixed room: the right acts where the profile is assigned
+                if right.room.is_empty() {
+                } else if crate::catalog::is_park_path(&right.room) {
+                    // the module's own park room, or a room it declares below it
+                    if right.room != "park" && !module.rooms.contains(&right.room) {
+                        return Err(err("profile.unknown_room", "profile right names an unknown room").with("profile", r.name.clone()).with("room", right.room.clone()));
+                    }
+                } else {
+                    if !rooms.contains(&right.room) {
+                        return Err(err("profile.unknown_room", "profile right names an unknown room").with("profile", r.name.clone()).with("room", right.room.clone()));
+                    }
+                    // a room of another module only if this module requires that module (it is
+                    // then active, and its rooms exist, before this one)
+                    let owner = c.modules.iter().find(|x| x.rooms.contains(&right.room)).map(|x| x.name.as_str());
+                    if let Some(o) = owner
+                        && o != module.name
+                        && !module.requires.iter().any(|q| q == o)
+                        && !module.rooms.contains(&right.room)
+                    {
+                        return Err(err("profile.foreign_room", "profile right names a room of a module this module does not require")
+                            .hint("add the module to `requires`, or use a room of this module")
+                            .with("profile", r.name.clone())
+                            .with("room", right.room.clone())
+                            .with("module", o));
+                    }
                 }
                 // rights come only from assignments at rooms: no conditions, no minus rights
                 if right.when.is_some() || right.sign == crate::catalog::Sign::Minus {

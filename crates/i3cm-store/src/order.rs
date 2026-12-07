@@ -18,6 +18,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio_postgres::{Client, GenericClient};
 use uuid::Uuid;
 
+mod grants;
+pub use grants::assignment_ops;
+pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES};
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Order {
     #[serde(default)]
@@ -280,9 +284,19 @@ pub fn normalize_media_type(m: &str) -> String {
     if base.is_empty() { "application/octet-stream".into() } else { base }
 }
 
-/// Art needed to create objects of a type (technical memberships grant rights).
+/// Art needed to create objects of a type: groups, memberships and assignments decide who holds
+/// which rights and are written only with `grant`.
 fn create_art(t: &str) -> Art {
-    if t == GROUP_MEMBERSHIP { Art::Grant } else { Art::Create }
+    if GRANT_TYPES.contains(&t) { Art::Grant } else { Art::Create }
+}
+
+/// Art needed to change a type part: `grant` for the types of [`GRANT_TYPES`].
+fn write_art(t: &str) -> Art {
+    if GRANT_TYPES.contains(&t) { Art::Grant } else { Art::Write }
+}
+
+fn assignment_fixed() -> BaseError {
+    BaseError::conflict("assignment.fixed", "profile, holder and profileRooms of an assignment never change").hint("end the assignment and create a new one")
 }
 
 pub(crate) struct Exec<'a> {
@@ -1384,6 +1398,15 @@ impl Exec<'_> {
                 for t in need {
                     self.check(create_art(t), t, &path)?;
                 }
+                if explicit.contains(ASSIGNMENT) {
+                    if explicit.len() > 1 {
+                        return Err(BaseError::invalid("assignment.alone", "an assignment carries no other type"));
+                    }
+                    let v = values.get(ASSIGNMENT).cloned().unwrap_or_default();
+                    let profile = v.get("profile").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("value.required", "an assignment names its profile").with("attribute", "profile"))?;
+                    let profile_rooms = v.get("profileRooms").and_then(Value::as_bool).unwrap_or(false);
+                    self.check_grant(&grants::Grant { profile: profile.to_string(), room, profile_rooms }).await?;
+                }
                 self.tx
                     .execute("INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &self.ctx.me(), &self.txn])
                     .await
@@ -1428,8 +1451,11 @@ impl Exec<'_> {
                 let values = self.distribute(types, &tables)?;
                 if !self.new_objects.contains(&id) {
                     for t in values.keys() {
-                        let r = self.check_on(Art::Write, t, &path, id).await;
+                        let r = self.check_on(write_art(t), t, &path, id).await;
                         self.hidden(id, r).await?;
+                    }
+                    if values.contains_key(ASSIGNMENT) {
+                        return Err(assignment_fixed());
                     }
                 }
                 if !values.is_empty() {
@@ -1446,6 +1472,9 @@ impl Exec<'_> {
                 // the room tree); likewise it stops being one only when it is deleted
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
                     return Err(BaseError::conflict("object.fixed_room", "an object becomes a room only when it is created as one").with("type", type_name.clone()));
+                }
+                if type_name == ASSIGNMENT {
+                    return Err(assignment_fixed().with("type", type_name.clone()));
                 }
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
@@ -1506,6 +1535,9 @@ impl Exec<'_> {
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
                     return Err(BaseError::conflict("object.fixed_room", "a room stays a room until it is deleted").with("type", type_name.clone()));
                 }
+                if type_name == ASSIGNMENT {
+                    return Err(assignment_fixed().with("type", type_name.clone()));
+                }
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
@@ -1515,7 +1547,7 @@ impl Exec<'_> {
                     Some(true) => return Err(BaseError::invalid("type.implied", "implied types are detached with the type that implies them").with("type", type_name.clone())),
                     None => return Err(BaseError::invalid("type.not_attached", "type is not attached").with("type", type_name.clone())),
                 }
-                let r = self.check_on(Art::Delete, type_name, &path, id).await;
+                let r = self.check_on(if GRANT_TYPES.contains(&type_name.as_str()) { Art::Grant } else { Art::Delete }, type_name, &path, id).await;
                 self.hidden(id, r).await?;
                 self.not_frozen(id, None).await?;
                 let explicit: BTreeSet<String> = cur.iter().filter(|(t, imp)| !**imp && *t != type_name).map(|(t, _)| t.clone()).collect();
@@ -1559,9 +1591,18 @@ impl Exec<'_> {
                 let parts = self.with_parts(id).await?;
                 self.check_content_lease(&parts).await?;
                 let (_, path) = self.live(id).await?;
-                // delete on all types, or on each type the object carries (explicit ones; implied
-                // types go with them); a block at any of its rooms stops it
-                if self.check(Art::Delete, ANY, &path).is_err() {
+                // groups, memberships and assignments end only with `grant` (an assignment with the
+                // limits of granting); other objects with delete on all types, or on each type the
+                // object carries (explicit ones; implied types go with them); a block at any of its
+                // rooms stops it
+                let now_types = types_of(self.tx, tenant, id, None).await?;
+                let granting: Vec<&str> = GRANT_TYPES.iter().copied().filter(|t| now_types.contains_key(*t)).collect();
+                if !granting.is_empty() {
+                    for t in granting {
+                        let r = if t == ASSIGNMENT { self.check_ending(id).await } else { self.check_on(Art::Grant, t, &path, id).await };
+                        self.hidden(id, r).await?;
+                    }
+                } else if self.check(Art::Delete, ANY, &path).is_err() {
                     let types = types_of(self.tx, tenant, id, None).await?;
                     for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
                         let r = self.check_on(Art::Delete, t, &path, id).await;
@@ -1616,6 +1657,12 @@ impl Exec<'_> {
                 // a delete lock of someone else on the object or a part stops it; the caller's own
                 // go with the delete
                 self.check_delete_locks(&all).await?;
+                // groups, memberships and assignments that end with it (room, group, account)
+                let cascade = self.cascade_of(id).await?;
+                if !cascade.is_empty() {
+                    self.lock(&cascade).await?;
+                    self.check_cascade(&cascade).await?;
+                }
                 let mut todo = vec![id];
                 while let Some(x) = todo.pop() {
                     self.version_state(x, true).await?;
@@ -1624,6 +1671,17 @@ impl Exec<'_> {
                     self.touched.extend(datum);
                     self.ends.extend(lookup);
                     todo.extend(self.parts_of(x).await?);
+                    self.end_references(x).await?;
+                }
+                for x in cascade {
+                    if state_of(self.tx, tenant, x, None).await?.is_none_or(|s| s.deleted.is_some()) {
+                        continue;
+                    }
+                    self.version_state(x, true).await?;
+                    self.touched.insert(x);
+                    let (datum, lookup) = self.neighbours_split(x).await?;
+                    self.touched.extend(datum);
+                    self.ends.extend(lookup);
                     self.end_references(x).await?;
                 }
             }
@@ -1735,6 +1793,9 @@ impl Exec<'_> {
                 }
                 if !self.m.set_is_a(tb.keys(), &def.target.type_name) {
                     return Err(BaseError::invalid("reference.wrong_type", "target lacks the required type").with("reference", reference.clone()).with("type", def.target.type_name.clone()));
+                }
+                if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
+                    return Err(assignment_fixed());
                 }
                 let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await;
                 let r = self.hidden(a, r).await;
@@ -1966,6 +2027,9 @@ impl Exec<'_> {
                 if self.tx.query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id]).await.map_err(db)?.is_none() {
                     return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
                 }
+                if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
+                    return Err(assignment_fixed());
+                }
                 let (_, pa) = self.live(a).await?;
                 let (_, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
@@ -2038,8 +2102,8 @@ impl Exec<'_> {
                 "SELECT count(DISTINCT p.object_id) FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
                  WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL \
                  AND NOT EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.valid_to IS NULL AND q.room_id<>$2) \
-                 AND NOT EXISTS (SELECT 1 FROM object_type t WHERE t.tenant_id=p.tenant_id AND t.object_id=p.object_id AND t.type_name='base:Room' AND t.valid_to IS NULL AND t.deleted_at IS NULL)",
-                &[&tenant, &id],
+                 AND NOT EXISTS (SELECT 1 FROM object_type t WHERE t.tenant_id=p.tenant_id AND t.object_id=p.object_id AND t.type_name = ANY($3) AND t.valid_to IS NULL AND t.deleted_at IS NULL)",
+                &[&tenant, &id, &["base:Room", ASSIGNMENT, grants::GROUP, GROUP_MEMBERSHIP].to_vec()],
             )
             .await
             .map_err(db)?
@@ -2060,10 +2124,12 @@ impl Exec<'_> {
         let rows = self
             .tx
             // deleted objects keep their placement (a restore finds the room gone)
+            // groups, memberships and assignments end with the room and keep their placement
             .query(
                 "SELECT p.object_id, p.origin FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL",
-                &[&tenant, &id],
+                 WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM object_type t WHERE t.tenant_id=p.tenant_id AND t.object_id=p.object_id AND t.type_name = ANY($3) AND t.valid_to IS NULL AND t.deleted_at IS NULL)",
+                &[&tenant, &id, &GRANT_TYPES.to_vec()],
             )
             .await
             .map_err(db)?;
@@ -2093,8 +2159,8 @@ impl Exec<'_> {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         }
         let types = types_of(self.tx, tenant, id, None).await?;
-        if [ROOM, "base:Group", GROUP_MEMBERSHIP].iter().any(|t| types.contains_key(*t)) {
-            return Err(BaseError::conflict("object.fixed_room", "rooms, groups and memberships lie in exactly one room").with("id", id.to_string()).hint("move a room with `move`; a membership lies in the room of its group"));
+        if [ROOM, "base:Group", GROUP_MEMBERSHIP, ASSIGNMENT].iter().any(|t| types.contains_key(*t)) {
+            return Err(BaseError::conflict("object.fixed_room", "rooms, groups, memberships and assignments lie in exactly one room").with("id", id.to_string()).hint("move a room with `move`; a membership lies in the room of its group"));
         }
         let parts = self.with_parts(id).await?;
         self.lock_placing(&parts).await?;
@@ -2122,8 +2188,8 @@ impl Exec<'_> {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         }
         let types = types_of(self.tx, tenant, id, None).await?;
-        if [ROOM, "base:Group", GROUP_MEMBERSHIP].iter().any(|t| types.contains_key(*t)) {
-            return Err(BaseError::conflict("object.fixed_room", "rooms, groups and memberships lie in exactly one room").with("id", id.to_string()));
+        if [ROOM, "base:Group", GROUP_MEMBERSHIP, ASSIGNMENT].iter().any(|t| types.contains_key(*t)) {
+            return Err(BaseError::conflict("object.fixed_room", "rooms, groups, memberships and assignments lie in exactly one room").with("id", id.to_string()));
         }
         let parts = self.with_parts(id).await?;
         self.lock_placing(&parts).await?;
@@ -2256,6 +2322,14 @@ impl Exec<'_> {
     /// and the tenant administrator who gets a profile.
     async fn check_link_rights(&self, def: &RefDef, a: End3<'_>, b: End3<'_>, unlink: bool) -> Result<()> {
         let (holder, target) = (&def.holder.type_name, &def.target.type_name);
+        if def.name == ASSIGNMENT_HOLDER {
+            // the limits of granting were checked when the assignment was created; the holder
+            // needs no read right (like the profile it names)
+            if !self.ctx.subject.may(Art::Grant, holder, a.1) {
+                return Err(denied(Art::Grant, holder));
+            }
+            return Ok(());
+        }
         if holder == GROUP_MEMBERSHIP {
             if !self.ctx.subject.may(Art::Grant, holder, a.1) {
                 return Err(denied(Art::Grant, holder));
@@ -2337,6 +2411,7 @@ impl Exec<'_> {
 
     pub(crate) async fn check_end_state(&mut self) -> Result<()> {
         self.restore_parent_links().await?;
+        self.settle_room_grant().await?;
         self.freeze_marked().await?;
         self.check_unique_in_room().await?;
         let tenant = self.tenant();

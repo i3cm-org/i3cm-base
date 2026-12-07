@@ -204,7 +204,17 @@ fn test_model() -> Model {
                 {"name": "t:room-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"},
                     {"sign": "block", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
                 {"name": "t:project-deleter", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Project"], "room": "root"}]},
+                // granting: a person who assigns in `tsub`, a carrier that does, everything but grant
+                {"name": "t:tsub-granter", "rights": [{"sign": "+", "art": ["grant"], "types": ["base:Assignment"], "room": "tsub"},
+                    {"sign": "+", "art": ["read", "remove", "place"], "types": ["t:LeaveRequest"], "room": "tsub"},
+                    {"sign": "+", "art": ["read", "delete", "create"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:carrier-granter", "rights": [{"sign": "+", "art": ["grant"], "types": ["base:Assignment"], "room": "tsub"},
+                    {"sign": "+", "art": ["read", "remove", "place"], "types": ["t:LeaveRequest"], "room": "tsub"}]},
+                {"name": "t:all-but-grant", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["*"], "room": "root"}]},
+                // no fixed room: acts only where it is assigned
+                {"name": "t:roomless-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"]}]},
     ])).unwrap());
+    t.carriers.push(serde_json::from_value(json!({"name": "t:granter", "profiles": ["t:carrier-granter"]})).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:keeper", "profiles": ["t:room-keeper"]})).unwrap());
     // a carrier with no profile of its own (gets rights through a group)
     t.carriers.push(serde_json::from_value(json!({"name": "t:helper", "profiles": []})).unwrap());
@@ -4264,4 +4274,127 @@ async fn written_batch_references_combined_filters_and_end_paging() {
     assert!(r.headers().get("i3cm-next").is_none(), "the real end");
     let v: Value = r.json().await.unwrap();
     assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+}
+
+/// `room_grant` agrees with a recomputation from the assignment objects.
+async fn grants_consistent(env: &Env, step: &str) {
+    let m = env.store.room_grant_mismatches(env.init.tenant).await.unwrap();
+    assert!(m.is_empty(), "room_grant after {step}: {m:?}");
+}
+
+/// Assignments are objects: `POST /v1/assignments` and an order creating a `base:Assignment` give
+/// the same; the derived rights stay in step on every way an assignment starts or ends (deleting
+/// it, its room, its group, its account; purging).
+#[tokio::test]
+async fn assignments_are_objects_and_room_grant_follows_every_write_path() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let (lea, _) = env.person("lea-asg", &[]).await;
+    // the shorthand and the order
+    let a1 = env.admin.assign_in("t:read-persons", lea, tsub).await.unwrap();
+    let mut o = Order::new();
+    o.create("a", Some(tsub), json!({"base:Assignment": {"profile": "t:read-leave"}}));
+    o.link("base:Assignment.holder", "a", lea);
+    let a2 = env.admin.order(&o).await.unwrap().created["a"];
+    let listed = env.admin.assignments(Some(lea)).await.unwrap();
+    for (id, profile) in [(a1, "t:read-persons"), (a2, "t:read-leave")] {
+        let e = listed.iter().find(|x| x["id"] == json!(id)).unwrap_or_else(|| panic!("{listed:?}"));
+        assert_eq!((e["profile"].as_str(), e["room"].clone(), e["profileRooms"].clone()), (Some(profile), json!(tsub), json!(false)), "{e}");
+    }
+    // the assignment is an object in its room
+    let v = env.admin.get_q_value(&format!("/objects/{a1}"), &[]).await.unwrap();
+    assert!(v.to_string().contains("base:Assignment"), "{v}");
+    grants_consistent(&env, "assign").await;
+    env.admin.unassign(a1).await.unwrap();
+    grants_consistent(&env, "unassign").await;
+    // a room ends with its assignments
+    let room = env.admin.order(Order::new().create("r", Some(tsub), json!({"base:Room": {"name": "asg-room"}}))).await.unwrap().created["r"];
+    let a3 = env.admin.assign_in("t:read-persons", lea, room).await.unwrap();
+    grants_consistent(&env, "assign in a room").await;
+    env.admin.order(Order::new().delete(room)).await.unwrap();
+    assert!(!env.admin.assignments(Some(lea)).await.unwrap().iter().any(|x| x["id"] == json!(a3)), "ended with its room");
+    grants_consistent(&env, "room deleted").await;
+    // a group ends with its memberships and assignments
+    let g = env.group("asg-group", None).await;
+    env.add_member(g, lea).await;
+    env.admin.assign("t:read-notes", g).await.unwrap();
+    env.admin.order(Order::new().delete(g)).await.unwrap();
+    assert!(env.admin.assignments(Some(g)).await.unwrap().is_empty());
+    grants_consistent(&env, "group deleted").await;
+    // an account ends with its assignments; purging leaves nothing behind
+    env.admin.order(Order::new().delete(lea)).await.unwrap();
+    assert!(env.admin.assignments(Some(lea)).await.unwrap().is_empty());
+    grants_consistent(&env, "account deleted").await;
+    let name = env.store.tenant_name(env.init.tenant).await.unwrap();
+    env.store.purge_object(&name, lea, Some(&name), "test").await.unwrap();
+    grants_consistent(&env, "purge").await;
+    // a rebuild gives the same
+    env.store.rebuild_room_grant(env.init.tenant).await.unwrap();
+    grants_consistent(&env, "rebuild").await;
+}
+
+/// The limit for granting: only rights one holds oneself, reserved profiles only by an
+/// administrator or the module's carrier in the module's rooms, nothing changes an assignment,
+/// and write or delete never stand in for `grant`.
+#[tokio::test]
+async fn granting_is_limited_to_own_rights_and_reserved_profiles() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let root = env.init.root_room;
+    let (target, _) = env.person("tom-target", &[]).await;
+    let (gid, granter) = env.person("gina-granter", &[]).await;
+    env.admin.assign("t:tsub-granter", gid).await.unwrap();
+    let code = |e: i3cm_client::ClientError| e.error_id().unwrap_or_default().to_string();
+    // a right the granter lacks at the room: beyond its own
+    assert_eq!(code(granter.assign_in("t:read-persons", target, tsub).await.unwrap_err()), "grant.beyond_own");
+    // a profile with place: reserved, even where the granter holds every right of it
+    assert_eq!(code(granter.assign_in("t:leave-mover", target, tsub).await.unwrap_err()), "grant.reserved");
+    // a profile without a fixed room, with rights the granter has there: allowed
+    let ok = granter.assign_in("t:roomless-reader", target, tsub).await.unwrap();
+    granter.unassign(ok).await.unwrap();
+    // outside the room it holds grant in: not allowed
+    assert_eq!(code(granter.assign_in("t:roomless-reader", target, root).await.unwrap_err()), "rights.denied");
+    // the module's carrier: the reserved profile in the module's room, never beyond its own
+    let carrier = env.store.module_carrier(env.init.tenant, "t", "t:granter").await.unwrap();
+    let tok = env.store.create_token_unchecked(env.init.tenant, carrier, Some(1)).await.unwrap().token;
+    let as_carrier = env.admin.with_token(&tok);
+    let mut o = Order::new();
+    o.create("a", Some(tsub), json!({"base:Assignment": {"profile": "t:leave-mover"}}));
+    o.link("base:Assignment.holder", "a", target);
+    let moved = as_carrier.order(&o).await.unwrap().created["a"];
+    assert_eq!(code(as_carrier.assign_in("t:read-persons", target, tsub).await.unwrap_err()), "grant.beyond_own", "also for a carrier");
+    // profileRooms and the guardian profile only in the root
+    let mut o = Order::new();
+    o.create("a", Some(tsub), json!({"base:Assignment": {"profile": "t:read-leave", "profileRooms": true}}));
+    o.link("base:Assignment.holder", "a", target);
+    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "grant.reserved");
+    assert_eq!(code(env.admin.assign_in("base:admin", target, tsub).await.unwrap_err()), "grant.reserved");
+    // nothing of an assignment changes
+    assert_eq!(code(env.admin.order(Order::new().update(moved, json!({"base:Assignment": {"profile": "t:read-leave"}}))).await.unwrap_err()), "assignment.fixed");
+    assert_eq!(code(env.admin.order(Order::new().update(moved, json!({"base:Assignment": {"profileRooms": true}}))).await.unwrap_err()), "assignment.fixed");
+    let (other, _) = env.person("otto-other", &[]).await;
+    assert_eq!(code(env.admin.order(Order::new().link("base:Assignment.holder", moved, other)).await.unwrap_err()), "assignment.fixed");
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": moved.to_string(), "end": "holder"}));
+    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "assignment.fixed");
+    // write and delete on everything, but no grant: no assignment, membership or group changes
+    let (wid, writer) = env.person("walt-writer", &[]).await;
+    env.admin.assign("t:all-but-grant", wid).await.unwrap();
+    let g = env.group("no-grant-group", None).await;
+    env.add_member(g, target).await;
+    let membership = env.store.client().await.unwrap()
+        .query_one("SELECT m.a_id FROM r_base_groupmembership_member m WHERE m.tenant_id=$1 AND m.b_id=$2 AND m.valid_to IS NULL", &[&env.init.tenant, &target])
+        .await.unwrap().get::<_, Uuid>(0);
+    for id in [moved, membership, g] {
+        assert_eq!(code(writer.order(Order::new().delete(id)).await.unwrap_err()), "rights.denied", "{id}");
+    }
+    assert_eq!(code(writer.order(Order::new().update(g, json!({"base:Group": {"name": "renamed"}}))).await.unwrap_err()), "rights.denied");
+    assert_eq!(code(writer.order(Order::new().create("g", None, json!({"base:Group": {"name": "new"}}))).await.unwrap_err()), "rights.denied");
+    // deleting a room ends its assignments with the same limits: a block there stops the granter
+    let room = granter.order(Order::new().create("r", Some(tsub), json!({"base:Room": {"name": "blocked-room"}}))).await.unwrap().created["r"];
+    env.admin.assign_in("t:block-person", target, room).await.unwrap();
+    assert_eq!(code(granter.order(Order::new().delete(room)).await.unwrap_err()), "grant.reserved");
+    granter.order(Order::new().delete(moved)).await.unwrap_err();
+    env.admin.order(Order::new().delete(room)).await.unwrap();
+    grants_consistent(&env, "limits").await;
 }

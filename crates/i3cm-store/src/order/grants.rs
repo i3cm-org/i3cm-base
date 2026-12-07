@@ -1,0 +1,449 @@
+//! Assignments as objects (`base:Assignment`) and the limit for granting rights.
+//!
+//! An assignment lies in the room it acts at. Creating or ending one needs `grant` on
+//! `base:Assignment` there, and the actor must hold every right of the profile at that room
+//! itself (`grant.beyond_own`). Profiles that hand out moving or granting rights, or a block, are
+//! reserved to the guardian role and to the carriers of the profile's module inside the module's
+//! rooms (`grant.reserved`). The kernel keeps `room_grant`, derived from the live assignments, in
+//! the same transaction as the objects; requests read their rights from it.
+
+use super::{denied, Exec, GROUP_MEMBERSHIP};
+use crate::context::db;
+use crate::read::{anc_path, types_of};
+use crate::schema::{ref_table, type_table};
+use crate::Store;
+use i3cm_core::catalog::{Art, Model, Sign};
+use i3cm_core::{BaseError, Result};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use tokio_postgres::GenericClient;
+use uuid::Uuid;
+
+pub(crate) const ASSIGNMENT: &str = "base:Assignment";
+pub(crate) const ASSIGNMENT_HOLDER: &str = "base:Assignment.holder";
+pub(crate) const GROUP: &str = "base:Group";
+
+/// Types written only with `grant` (never with `create`, `write` or `delete`): they decide who
+/// holds which rights.
+pub(crate) const GRANT_TYPES: [&str; 3] = [ASSIGNMENT, GROUP, GROUP_MEMBERSHIP];
+
+/// The rows `room_grant` should hold for tenant `$1`: one per live assignment with a live holder.
+fn derived_sql(m: &Model) -> Result<String> {
+    let at = type_table(m.require_type(ASSIGNMENT)?);
+    let hr = ref_table(m.ref_def(ASSIGNMENT_HOLDER).ok_or_else(|| BaseError::internal("catalog lacks base:Assignment.holder"))?);
+    Ok(format!(
+        "SELECT a.tenant_id, a.object_id, h.b_id, p.room_id, a.\"profile\", coalesce(a.\"profileRooms\", false) FROM {at} a \
+         JOIN object_state s ON s.tenant_id=a.tenant_id AND s.object_id=a.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+         JOIN {hr} h ON h.tenant_id=a.tenant_id AND h.a_id=a.object_id AND h.valid_to IS NULL \
+         JOIN object_state hs ON hs.tenant_id=h.tenant_id AND hs.object_id=h.b_id AND hs.valid_to IS NULL AND hs.deleted_at IS NULL \
+         JOIN object_room p ON p.tenant_id=a.tenant_id AND p.object_id=a.object_id AND p.valid_to IS NULL AND p.origin='' \
+         WHERE a.tenant_id=$1 AND a.valid_to IS NULL AND a.deleted_at IS NULL"
+    ))
+}
+
+/// Bring the rows of `room_grant` for the assignments `ids` to their state in this transaction.
+pub(crate) async fn recompute<C: GenericClient>(c: &C, m: &Model, tenant: Uuid, ids: &[Uuid]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    c.execute("DELETE FROM room_grant WHERE tenant_id=$1 AND assignment_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+    let sql = format!(
+        "INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms) {} AND a.object_id = ANY($2)",
+        derived_sql(m)?
+    );
+    c.execute(&sql, &[&tenant, &ids]).await.map_err(db)?;
+    Ok(())
+}
+
+/// One expanded right of a profile: sign, arts (`*` expanded), types, fixed room.
+#[derive(Debug, Clone)]
+pub(crate) struct ProfileRight {
+    pub sign: Sign,
+    pub arts: Vec<Art>,
+    pub types: Vec<String>,
+    pub room: Option<Uuid>,
+}
+
+/// A profile with everything it includes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProfileInfo {
+    /// The profile or one it includes is a guardian profile.
+    pub guardian: bool,
+    pub rights: Vec<ProfileRight>,
+}
+
+impl ProfileInfo {
+    /// Hands out moving or granting rights, or a block: reserved to guardians and the module's
+    /// carriers.
+    pub fn reserved(&self) -> bool {
+        self.rights.iter().any(|r| r.sign == Sign::Block || (r.sign == Sign::Plus && r.arts.iter().any(|a| matches!(a, Art::Grant | Art::Place | Art::Remove))))
+    }
+}
+
+/// The profile `name` with its includes, as the tenant holds it; `None` when it does not exist.
+pub(crate) async fn profile_info<C: GenericClient>(c: &C, tenant: Uuid, name: &str) -> Result<Option<ProfileInfo>> {
+    let rows = c
+        .query(
+            "WITH RECURSIVE p(name) AS (SELECT name FROM profile WHERE tenant_id=$1 AND name=$2 UNION \
+             SELECT i.includes FROM profile_include i JOIN p ON i.profile=p.name WHERE i.tenant_id=$1) \
+             SELECT r.name, r.guardian FROM profile r JOIN p ON p.name=r.name WHERE r.tenant_id=$1",
+            &[&tenant, &name],
+        )
+        .await
+        .map_err(db)?;
+    if !rows.iter().any(|r| r.get::<_, String>(0) == name) {
+        return Ok(None);
+    }
+    let names: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    let mut info = ProfileInfo { guardian: rows.iter().any(|r| r.get::<_, bool>(1)), rights: vec![] };
+    for r in c
+        .query("SELECT sign, arts, types, room_id FROM profile_right WHERE tenant_id=$1 AND profile = ANY($2) AND cond IS NULL ORDER BY profile, idx", &[&tenant, &names])
+        .await
+        .map_err(db)?
+    {
+        let sign = match r.get::<_, String>(0).as_str() {
+            "+" => Sign::Plus,
+            "-" => Sign::Minus,
+            _ => Sign::Block,
+        };
+        let arts = Art::expand(&r.get::<_, Vec<String>>(1).iter().filter_map(|a| Art::parse(a)).collect::<Vec<_>>());
+        info.rights.push(ProfileRight { sign, arts, types: r.get(2), room: r.get(3) });
+    }
+    Ok(Some(info))
+}
+
+/// One assignment as written: profile, room, `profileRooms`.
+#[derive(Debug, Clone)]
+pub(crate) struct Grant {
+    pub profile: String,
+    pub room: Uuid,
+    pub profile_rooms: bool,
+}
+
+impl Exec<'_> {
+    /// The kernel itself (tenant setup, module sync): no limits.
+    fn kernel(&self) -> bool {
+        self.ctx.subject.guardian && self.ctx.me().is_nil()
+    }
+
+    /// Whether `room` lies in a room the carrier's module declares under `root` (or is one): the
+    /// part of the tree a module's carrier hands out reserved profiles in.
+    async fn in_module_tree(&self, module: &str, room: Uuid) -> Result<bool> {
+        let carrier = self
+            .tx
+            .query_opt("SELECT 1 FROM module_carrier WHERE tenant_id=$1 AND module=$2 AND account=$3", &[&self.tenant(), &module, &self.ctx.me()])
+            .await
+            .map_err(db)?
+            .is_some();
+        if !carrier {
+            return Ok(false);
+        }
+        let names: Vec<String> = self.m.catalog.modules.iter().find(|x| x.name == module).map(|x| x.tree_rooms().cloned().collect()).unwrap_or_default();
+        if names.is_empty() {
+            return Ok(false);
+        }
+        Ok(self
+            .tx
+            .query_opt(
+                "SELECT 1 FROM room_anc a JOIN module_room r ON r.tenant_id=a.tenant_id AND r.room_id=a.anc_id WHERE a.tenant_id=$1 AND a.room_id=$2 AND r.name = ANY($3) LIMIT 1",
+                &[&self.tenant(), &room, &names],
+            )
+            .await
+            .map_err(db)?
+            .is_some())
+    }
+
+    /// The checks for creating or ending assignment `g` (see the module documentation).
+    pub(super) async fn check_grant(&self, g: &Grant) -> Result<()> {
+        let tenant = self.tenant();
+        let Some(info) = profile_info(self.tx, tenant, &g.profile).await? else {
+            return Err(BaseError::invalid("profile.unknown", "unknown profile").with("profile", g.profile.clone()));
+        };
+        if self.kernel() {
+            return Ok(());
+        }
+        let path = anc_path(self.tx, tenant, g.room).await?;
+        let places = [path.clone()];
+        if !self.ctx.subject.may(Art::Grant, ASSIGNMENT, &places) {
+            return Err(denied(Art::Grant, ASSIGNMENT).with("room", g.room.to_string()));
+        }
+        self.check_park_grant(g.room).await?;
+        let guardian = self.ctx.subject.guardian;
+        let reserved = |why: &str| {
+            BaseError::not_found("grant.reserved", "only an administrator, or the module's carrier in the module's rooms, may assign this profile here")
+                .with("profile", g.profile.clone())
+                .with("room", g.room.to_string())
+                .with("reason", why)
+        };
+        if g.profile_rooms && (g.room != self.ctx.root || !guardian) {
+            return Err(reserved("profileRooms"));
+        }
+        if info.guardian && (g.room != self.ctx.root || !guardian) {
+            return Err(reserved("guardian"));
+        }
+        if info.reserved() && !guardian && !self.in_module_tree(Model::module_of(&g.profile), g.room).await? {
+            return Err(reserved("rights"));
+        }
+        // every right of the profile, where it would act, must be the actor's own
+        for r in info.rights.iter().filter(|r| r.sign == Sign::Plus) {
+            let at = if g.profile_rooms {
+                match r.room {
+                    Some(x) => anc_path(self.tx, tenant, x).await?,
+                    None => continue,
+                }
+            } else {
+                path.clone()
+            };
+            let at = [at];
+            for a in &r.arts {
+                for t in &r.types {
+                    if !self.ctx.subject.may(*a, t, &at) {
+                        return Err(BaseError::not_found("grant.beyond_own", "the profile holds a right the actor does not hold there")
+                            .with("profile", g.profile.clone())
+                            .with("art", a.as_str())
+                            .with("type", t.clone())
+                            .with("room", g.room.to_string())
+                            .hint("only rights one holds oneself can be handed on"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Assignments at a park room are made only by the module sync.
+    async fn check_park_grant(&self, _room: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    /// The assignment `id` as it is now (profile, room, `profileRooms`).
+    pub(super) async fn grant_of(&self, id: Uuid) -> Result<Option<Grant>> {
+        let at = type_table(self.m.require_type(ASSIGNMENT)?);
+        let row = self
+            .tx
+            .query_opt(
+                &format!(
+                    "SELECT a.\"profile\", coalesce(a.\"profileRooms\", false), p.room_id FROM {at} a \
+                     JOIN object_room p ON p.tenant_id=a.tenant_id AND p.object_id=a.object_id AND p.valid_to IS NULL \
+                     WHERE a.tenant_id=$1 AND a.object_id=$2 AND a.valid_to IS NULL LIMIT 1"
+                ),
+                &[&self.tenant(), &id],
+            )
+            .await
+            .map_err(db)?;
+        Ok(row.map(|r| Grant { profile: r.get(0), profile_rooms: r.get(1), room: r.get(2) }))
+    }
+
+    /// The checks for an assignment `id` that ends (deleted itself or with its room or holder).
+    pub(super) async fn check_ending(&self, id: Uuid) -> Result<()> {
+        if let Some(g) = self.grant_of(id).await? {
+            // an assignment of a profile that no longer exists ends without a profile check
+            if profile_info(self.tx, self.tenant(), &g.profile).await?.is_some() {
+                return self.check_grant(&g).await;
+            }
+            let path = anc_path(self.tx, self.tenant(), g.room).await?;
+            if !self.kernel() && !self.ctx.subject.may(Art::Grant, ASSIGNMENT, &[path]) {
+                return Err(denied(Art::Grant, ASSIGNMENT));
+            }
+        }
+        Ok(())
+    }
+
+    /// The live objects a delete of `id` ends with it: in a room, its assignments, groups and
+    /// memberships; of a group, its memberships (either end) and assignments; of an account, its
+    /// memberships and assignments. Checked like ending each of them by hand.
+    pub(super) async fn cascade_of(&self, id: Uuid) -> Result<Vec<Uuid>> {
+        let tenant = self.tenant();
+        let types = types_of(self.tx, tenant, id, None).await?;
+        let mut out: Vec<Uuid> = vec![];
+        let mut carriers: Vec<Uuid> = vec![];
+        if types.contains_key("base:Room") {
+            let rows = self
+                .tx
+                .query(
+                    "SELECT DISTINCT p.object_id FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     JOIN object_type t ON t.tenant_id=p.tenant_id AND t.object_id=p.object_id AND t.valid_to IS NULL AND t.deleted_at IS NULL AND t.type_name = ANY($3) \
+                     WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL ORDER BY 1",
+                    &[&tenant, &id, &GRANT_TYPES.to_vec()],
+                )
+                .await
+                .map_err(db)?;
+            for r in rows {
+                let o: Uuid = r.get(0);
+                out.push(o);
+                if types_of(self.tx, tenant, o, None).await?.contains_key(GROUP) {
+                    carriers.push(o);
+                }
+            }
+        }
+        if self.m.set_is_a(types.keys(), "base:Carrier") {
+            carriers.push(id);
+        }
+        let member = self.m.ref_def("base:GroupMembership.member").map(ref_table);
+        let group = self.m.ref_def("base:GroupMembership.group").map(ref_table);
+        let holder = self.m.ref_def(ASSIGNMENT_HOLDER).map(ref_table);
+        for c in carriers {
+            for tb in [&member, &group, &holder].into_iter().flatten() {
+                let rows = self
+                    .tx
+                    .query(
+                        &format!(
+                            "SELECT x.a_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                             WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL"
+                        ),
+                        &[&tenant, &c],
+                    )
+                    .await
+                    .map_err(db)?;
+                out.extend(rows.iter().map(|r| r.get::<_, Uuid>(0)));
+            }
+        }
+        out.retain(|o| *o != id);
+        let mut seen = BTreeSet::new();
+        out.retain(|o| seen.insert(*o));
+        Ok(out)
+    }
+
+    /// Before a cascade ends `ids`: an assignment ends with the checks of ending it by hand; a
+    /// membership needs `grant` on memberships in its room; a group `grant` on groups there.
+    pub(super) async fn check_cascade(&self, ids: &[Uuid]) -> Result<()> {
+        for id in ids {
+            let types = types_of(self.tx, self.tenant(), *id, None).await?;
+            if types.contains_key(ASSIGNMENT) {
+                self.check_ending(*id).await?;
+            } else if !self.kernel() {
+                for t in [GROUP, GROUP_MEMBERSHIP].into_iter().filter(|t| types.contains_key(*t)) {
+                    let (_, places) = self.live(*id).await?;
+                    if !self.ctx.subject.may(Art::Grant, t, &places) {
+                        return Err(denied(Art::Grant, t).hint("deleting this ends groups, memberships or assignments, which needs `grant` on them"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep `room_grant` in step with the assignments this order wrote (created, ended, cascaded).
+    pub(crate) async fn settle_room_grant(&self) -> Result<()> {
+        let ids: Vec<Uuid> = self.touched.iter().chain(self.new_objects.iter()).chain(self.ends.iter()).copied().collect::<BTreeSet<_>>().into_iter().collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let at = type_table(self.m.require_type(ASSIGNMENT)?);
+        let asg: Vec<Uuid> = self
+            .tx
+            .query(&format!("SELECT DISTINCT object_id FROM {at} WHERE tenant_id=$1 AND object_id = ANY($2)"), &[&self.tenant(), &ids])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        recompute(self.tx, self.m, self.tenant(), &asg).await
+    }
+}
+
+/// The operations that create an assignment of `profile` for `holder` in `room` (`None`: the root
+/// with `profileRooms`); `local` names the new object in the order.
+pub fn assignment_ops(local: &str, profile: &str, holder: Uuid, room: Option<Uuid>) -> Vec<super::Op> {
+    let mut values = serde_json::Map::new();
+    values.insert("profile".into(), json!(profile));
+    values.insert("profileRooms".into(), json!(room.is_none()));
+    vec![
+        super::Op::Create { local: Some(local.to_string()), room: room.map(|r| r.to_string()), types: [(ASSIGNMENT.to_string(), values)].into() },
+        super::Op::Link { reference: ASSIGNMENT_HOLDER.into(), from: local.to_string(), to: holder.to_string(), rank: None },
+    ]
+}
+
+impl Store {
+    /// Differences between `room_grant` and a recomputation from the assignments of a tenant
+    /// (empty when they agree): rows missing (`missing`) or extra (`extra`).
+    pub async fn room_grant_mismatches(&self, tenant: Uuid) -> Result<Vec<Value>> {
+        let c = self.client().await?;
+        let want = derived_sql(&self.model)?;
+        let have = "SELECT tenant_id, assignment_id, holder, room_id, profile, profile_rooms FROM room_grant WHERE tenant_id=$1";
+        let sql = format!(
+            "SELECT 'missing', x.assignment_id, x.holder, x.room_id, x.profile, x.profile_rooms FROM (({want}) EXCEPT ({have})) x(tenant_id, assignment_id, holder, room_id, profile, profile_rooms) \
+             UNION ALL SELECT 'extra', y.assignment_id, y.holder, y.room_id, y.profile, y.profile_rooms FROM (({have}) EXCEPT ({want})) y"
+        );
+        Ok(c.query(&sql, &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| json!({"kind": r.get::<_, String>(0), "assignment": r.get::<_, Uuid>(1), "holder": r.get::<_, Uuid>(2), "room": r.get::<_, Uuid>(3), "profile": r.get::<_, String>(4), "profileRooms": r.get::<_, bool>(5)}))
+            .collect())
+    }
+
+    /// Compute `room_grant` of a tenant anew from its assignments (after a restore, or to repair).
+    pub async fn rebuild_room_grant(&self, tenant: Uuid) -> Result<u64> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        tx.execute("DELETE FROM room_grant WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
+        let n = tx.execute(&format!("INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms) {}", derived_sql(&self.model)?), &[&tenant]).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(n)
+    }
+
+    /// Move the rows of the former table `assignment` into objects `base:Assignment` (same id),
+    /// once per tenant, each tenant in a transaction of its own: an assignment with a room lies
+    /// there; one without lies in the root with `profileRooms`. The old rows stay as they are.
+    pub(crate) async fn migrate_assignments<C: GenericClient>(&self, c: &C) -> Result<()> {
+        let m = &self.model;
+        let (Some(t), Some(r)) = (m.type_def(ASSIGNMENT), m.ref_def(ASSIGNMENT_HOLDER)) else { return Ok(()) };
+        let (at, hr) = (type_table(t), ref_table(r));
+        let done: bool = c.query_one("SELECT EXISTS (SELECT 1 FROM kern_migration WHERE name='assignment-objects')", &[]).await.map_err(db)?.get(0);
+        if done {
+            return Ok(());
+        }
+        let tenants: Vec<(Uuid, Uuid)> = c
+            .query("SELECT DISTINCT a.tenant_id, t.root_room FROM assignment a JOIN tenant t ON t.id=a.tenant_id WHERE a.valid_to IS NULL AND t.root_room IS NOT NULL", &[])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        for (tenant, root) in tenants {
+            c.batch_execute("BEGIN").await.map_err(db)?;
+            let res = async {
+                let (txn, seq) = crate::session::clock(c, tenant).await?;
+                c.execute("INSERT INTO txn (tenant_id, id, seq, function) VALUES ($1,$2,$3,'upgrade')", &[&tenant, &txn, &seq]).await.map_err(db)?;
+                let rows = c
+                    .query(
+                        "SELECT a.id, a.profile, a.carrier, a.room_id FROM assignment a WHERE a.tenant_id=$1 AND a.valid_to IS NULL \
+                         AND NOT EXISTS (SELECT 1 FROM object o WHERE o.tenant_id=a.tenant_id AND o.id=a.id)",
+                        &[&tenant],
+                    )
+                    .await
+                    .map_err(db)?;
+                for row in rows {
+                    let (id, profile, carrier, room): (Uuid, String, Uuid, Option<Uuid>) = (row.get(0), row.get(1), row.get(2), row.get(3));
+                    let at_room = room.unwrap_or(root);
+                    let profile_rooms = room.is_none() || room == Some(root);
+                    c.execute("INSERT INTO object (tenant_id, id, created_txn) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
+                    c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
+                    c.execute("INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) VALUES ($1,$2,$3,'',$4)", &[&tenant, &id, &at_room, &txn]).await.map_err(db)?;
+                    c.execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,$3,false,$4)", &[&tenant, &id, &ASSIGNMENT, &txn]).await.map_err(db)?;
+                    c.execute(&format!("INSERT INTO {at} (tenant_id, object_id, valid_from, \"profile\", \"profileRooms\") VALUES ($1,$2,$3,$4,$5)"), &[&tenant, &id, &txn, &profile, &profile_rooms])
+                        .await
+                        .map_err(db)?;
+                    c.execute(&format!("INSERT INTO {hr} (tenant_id, id, a_id, b_id, valid_from) VALUES ($1,$2,$3,$4,$5)"), &[&tenant, &Uuid::new_v4(), &id, &carrier, &txn])
+                        .await
+                        .map_err(db)?;
+                    c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
+                }
+                c.execute("DELETE FROM room_grant WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
+                c.execute(&format!("INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms) {}", derived_sql(m)?), &[&tenant]).await.map_err(db)?;
+                Ok::<_, BaseError>(())
+            }
+            .await;
+            match res {
+                Ok(()) => c.batch_execute("COMMIT").await.map_err(db)?,
+                Err(e) => {
+                    let _ = c.batch_execute("ROLLBACK").await;
+                    return Err(e);
+                }
+            }
+        }
+        c.execute("INSERT INTO kern_migration (name) VALUES ('assignment-objects') ON CONFLICT DO NOTHING", &[]).await.map_err(db)?;
+        Ok(())
+    }
+}

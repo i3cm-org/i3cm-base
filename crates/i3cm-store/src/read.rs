@@ -6,7 +6,7 @@ use crate::order::{Op, Order, GROUP_MEMBERSHIP};
 use crate::schema::{col, ref_table, type_table};
 use crate::sql::{param, refs, Param};
 use crate::Store;
-use i3cm_core::catalog::{Art, Side, ValueType, ANY};
+use i3cm_core::catalog::{Art, Side, ValueType};
 use i3cm_core::values::{to_val, Col};
 use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
@@ -1446,10 +1446,11 @@ impl Store {
     }
 
     /// Assign a profile to a carrier in a room: its rights act from that room down (none given:
-    /// the root). Needs the right to grant in that room.
+    /// the root, each right at the fixed room the profile names). A shorthand for an order that
+    /// creates a `base:Assignment` there: the same rights and limits apply.
     pub async fn assign_in(&self, ctx: &Ctx, profile: &str, carrier: Uuid, room: Option<Uuid>) -> Result<Uuid> {
         let at = room.unwrap_or(ctx.root);
-        let path = {
+        {
             let c = self.client().await?;
             let live_room = c
                 .query_opt(
@@ -1462,84 +1463,50 @@ impl Store {
             if !live_room {
                 return Err(BaseError::invalid("room.unknown", "unknown room").with("room", at.to_string()));
             }
-            anc_path(&**c, ctx.tenant, at).await?
-        };
-        let places = [path];
-        if !ctx.subject.may(Art::Grant, ANY, &places) && !ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &places) {
-            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
+            let set = types_of(&**c, ctx.tenant, carrier, None).await?;
+            if !self.model.set_is_a(set.keys(), "base:Carrier") {
+                return Err(BaseError::invalid("assignment.not_a_carrier", "profiles can only be assigned to groups and accounts"));
+            }
         }
-        let _turn = self.write_turn(ctx.tenant).await;
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        let exists = tx.query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&ctx.tenant, &profile]).await.map_err(db)?.is_some();
-        if !exists {
-            return Err(BaseError::invalid("profile.unknown", "unknown profile").with("profile", profile));
-        }
-        // locks in the order orders take them: the object, the administrators, the clock
-        tx.query("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &carrier]).await.map_err(db)?;
-        let set = types_of(&*tx, ctx.tenant, carrier, None).await?;
-        if !self.model.set_is_a(set.keys(), "base:Carrier") {
-            return Err(BaseError::invalid("assignment.not_a_carrier", "profiles can only be assigned to groups and accounts"));
-        }
-        // a profile with `-` or `block` rights can take the right to grant away as well
-        crate::admin::lock_admins(&*tx, ctx.tenant).await?;
-        let (txn, seq) = crate::session::clock(&*tx, ctx.tenant).await?;
-        tx.execute("INSERT INTO txn (tenant_id, id, account, seq) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &txn, &ctx.me(), &seq]).await.map_err(db)?;
-        let had = self.has_admin(&*tx, ctx.tenant).await?;
-        let id = Uuid::new_v4();
-        let room_id: Option<Uuid> = room.filter(|r| *r != ctx.root);
-        tx.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from, room_id) VALUES ($1,$2,$3,$4,$5,$6)", &[&ctx.tenant, &id, &profile, &carrier, &txn, &room_id])
-            .await
-            .map_err(db)?;
-        if had && !self.has_admin(&*tx, ctx.tenant).await? {
-            return Err(crate::admin::last_admin_error());
-        }
-        tx.commit().await.map_err(db)?;
-        Ok(id)
+        // the root given by its id is the root
+        let room = room.filter(|r| *r != ctx.root);
+        let ops = crate::order::assignment_ops("assignment", profile, carrier, room);
+        let mut c = ctx.clone();
+        let res = self.execute(&mut c, &Order { dry_run: false, ops, ..Default::default() }).await?;
+        res.created.get("assignment").copied().ok_or_else(|| BaseError::internal("assignment not created"))
     }
 
-    /// Current profile assignments (`carrier` filters); needs the right to grant rights.
+    /// Current profile assignments (`carrier` filters); needs the right to grant rights at the
+    /// root.
     pub async fn assignments(&self, ctx: &Ctx, carrier: Option<Uuid>) -> Result<Vec<Value>> {
-        if !ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]]) && !ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &[vec![ctx.root]]) {
+        let root = [vec![ctx.root]];
+        if !ctx.subject.may(Art::Grant, crate::order::ASSIGNMENT, &root) && !ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &root) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let c = self.client().await?;
         Ok(c.query(
-            "SELECT id, profile, carrier, room_id FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL AND ($2::uuid IS NULL OR carrier=$2) ORDER BY profile, carrier, id",
+            "SELECT assignment_id, profile, holder, room_id, profile_rooms FROM room_grant WHERE tenant_id=$1 AND ($2::uuid IS NULL OR holder=$2) ORDER BY profile, holder, assignment_id",
             &[&ctx.tenant, &carrier],
         )
         .await
         .map_err(db)?
         .iter()
-        .map(|r| serde_json::json!({"id": r.get::<_, Uuid>(0), "profile": r.get::<_, String>(1), "carrier": r.get::<_, Uuid>(2), "room": r.get::<_, Option<Uuid>>(3).unwrap_or(ctx.root)}))
+        .map(|r| serde_json::json!({"id": r.get::<_, Uuid>(0), "profile": r.get::<_, String>(1), "carrier": r.get::<_, Uuid>(2), "room": r.get::<_, Uuid>(3), "profileRooms": r.get::<_, bool>(4)}))
         .collect())
     }
 
-    /// End a profile assignment (needs the right to grant rights); refused when it would leave the
-    /// tenant without an administrator.
+    /// End a profile assignment: a shorthand for an order that deletes the `base:Assignment` (the
+    /// limits of granting apply); refused when it would leave the tenant without an administrator.
     pub async fn unassign(&self, ctx: &Ctx, id: Uuid) -> Result<i64> {
-        if !ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]]) && !ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &[vec![ctx.root]]) {
-            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
-        }
-        let _turn = self.write_turn(ctx.tenant).await;
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        crate::admin::lock_admins(&*tx, ctx.tenant).await?;
-        let (txn, seq) = crate::session::clock(&*tx, ctx.tenant).await?;
-        tx.execute("INSERT INTO txn (tenant_id, id, account, seq) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &txn, &ctx.me(), &seq]).await.map_err(db)?;
-        let had = self.has_admin(&*tx, ctx.tenant).await?;
-        let n = tx
-            .execute("UPDATE assignment SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id, &txn])
-            .await
-            .map_err(db)?;
-        if n == 0 {
+        let known = {
+            let c = self.client().await?;
+            c.query_opt("SELECT 1 FROM room_grant WHERE tenant_id=$1 AND assignment_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.is_some()
+        };
+        if !known {
             return Err(BaseError::not_found("assignment.not_found", "no current assignment with this id").with("id", id.to_string()));
         }
-        if had && !self.has_admin(&*tx, ctx.tenant).await? {
-            return Err(crate::admin::last_admin_error());
-        }
-        tx.commit().await.map_err(db)?;
-        Ok(txn)
+        let mut c = ctx.clone();
+        Ok(self.execute(&mut c, &Order { dry_run: false, ops: vec![Op::Delete { id: id.to_string() }], ..Default::default() }).await?.txn)
     }
 
     pub async fn profiles(&self, ctx: &Ctx) -> Result<Vec<Value>> {

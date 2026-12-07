@@ -260,7 +260,17 @@ impl Session {
             bumped: st.bumped,
             to_freeze: st.to_freeze,
         };
-        let res = ex.apply(op).await;
+        let mut res = ex.apply(op).await;
+        // rights an assignment gives or ends act at once within the order (module code that runs
+        // later in it, a carrier set up by an activation)
+        let assigning = match op {
+            Op::Link { reference, .. } => reference == crate::order::ASSIGNMENT_HOLDER,
+            Op::Delete { .. } | Op::Unlink { .. } => true,
+            _ => false,
+        };
+        if res.is_ok() && assigning {
+            res = ex.settle_room_grant().await;
+        }
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
@@ -303,6 +313,8 @@ impl Session {
             // by end, the reference is found from the object: a membership is possible
             Op::Unlink { reference, end, .. } => return Ok(end.is_some() || reference.as_deref().is_some_and(|r| r.starts_with("base:GroupMembership."))),
             Op::Delete { id } => return Ok(Uuid::parse_str(id).is_ok()),
+            // an assignment of a profile with a block can take the right to grant away
+            Op::Create { types, .. } => return Ok(types.contains_key(crate::order::ASSIGNMENT)),
             Op::Update { id, .. } | Op::Attach { id, .. } | Op::Detach { id, .. } => id,
             _ => return Ok(false),
         };
@@ -316,21 +328,7 @@ impl Session {
     pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
         let st = std::mem::take(&mut self.state);
         let client = self.client.take().expect("session is open");
-        // the last administrator first: its message says more than an integrity violation that
-        // removing them may also cause
-        let admin = match st.admin_before {
-            Some(true) => match async {
-                crate::admin::lock_admins(&**client, ctx.tenant).await?;
-                store.has_admin(&**client, ctx.tenant).await
-            }
-            .await
-            {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(crate::admin::last_admin_error()),
-                Err(e) => Err(e),
-            },
-            _ => Ok(()),
-        };
+        let admin_before = st.admin_before;
         let warnings = st.warnings;
         let promote = st.promote;
         let staged = st.staged;
@@ -365,6 +363,24 @@ impl Session {
                 locked: st.locked,
                 bumped: st.bumped,
                 to_freeze: st.to_freeze,
+            };
+            // the rights the order leaves (assignments it wrote), then the last administrator: its
+            // message says more than an integrity violation that removing them may also cause
+            let admin = match ex.settle_room_grant().await {
+                Err(e) => Err(e),
+                Ok(()) => match admin_before {
+                    Some(true) => match async {
+                        crate::admin::lock_admins(&**client, ex.ctx.tenant).await?;
+                        store.has_admin(&**client, ex.ctx.tenant).await
+                    }
+                    .await
+                    {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(crate::admin::last_admin_error()),
+                        Err(e) => Err(e),
+                    },
+                    _ => Ok(()),
+                },
             };
             let res = match admin {
                 Ok(()) => ex.check_end_state().await,

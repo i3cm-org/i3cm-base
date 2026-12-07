@@ -218,9 +218,10 @@ impl Store {
                 counts.insert(t, n);
             }
         }
-        let n = tx.execute("DELETE FROM assignment WHERE tenant_id=$1 AND carrier = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+        // rights derived from assignments of or for the purged objects
+        let n = tx.execute("DELETE FROM room_grant WHERE tenant_id=$1 AND (holder = ANY($2) OR assignment_id = ANY($2) OR room_id = ANY($2))", &[&tenant, &ids]).await.map_err(db)?;
         if n > 0 {
-            counts.insert("assignment".into(), n);
+            counts.insert("room_grant".into(), n);
         }
         tx.execute("DELETE FROM token WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         tx.execute("DELETE FROM invitation WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;

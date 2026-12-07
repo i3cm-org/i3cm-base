@@ -342,6 +342,8 @@ impl Store {
                 }
                 c.execute("INSERT INTO schema_state (hash) VALUES ($1) ON CONFLICT DO NOTHING", &[&hash]).await.map_err(db)?;
             }
+            // assignments of an earlier version become objects (once)
+            self.migrate_assignments(&**c).await?;
             // placements through wholes in the form of an earlier version, at every start (cheap
             // when there are none)
             c.batch_execute(&schema::whole_origin_conversion(&self.model)).await.map_err(db)?;

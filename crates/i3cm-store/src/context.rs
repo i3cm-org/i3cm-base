@@ -111,10 +111,10 @@ impl Store {
         );
         let carriers: Vec<Uuid> = c.query(&sql, &[&tenant, &account]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
 
-        // profiles assigned to any carrier (with the room the assignment acts at), expanded with
-        // includes
+        // profiles assigned to any carrier (with the room the assignment lies in), expanded with
+        // includes: one index lookup in the rows derived from the assignment objects
         let rows = c
-            .query("SELECT carrier, profile, room_id FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL AND carrier = ANY($2)", &[&tenant, &carriers])
+            .query("SELECT holder, profile, room_id, profile_rooms FROM room_grant WHERE tenant_id=$1 AND holder = ANY($2)", &[&tenant, &carriers])
             .await
             .map_err(db)?;
         let includes: Vec<(String, String)> = c
@@ -150,12 +150,15 @@ impl Store {
                 "+" => Sign::Plus,
                 _ => Sign::Block,
             };
+            // a right without a fixed room acts only at the room of an assignment (marked with the
+            // nil room here; such rights are left out under `profileRooms`)
+            let fixed: Option<Uuid> = r.get(4);
             // `*` names every art: expanded here, so the arts a drone never holds can be taken out
             let arts: Vec<Art> = Art::expand(&r.get::<_, Vec<String>>(2).iter().filter_map(|a| Art::parse(a)).collect::<Vec<_>>());
             // a right on a type applies to that type's part of every object carrying it, also
             // of objects of a subtype (their supertype part); never to the subtype's own part
             let types: Vec<String> = r.get(3);
-            profile_rights.entry(profile.clone()).or_default().push(EffRight { sign, arts, types, room: r.get(4), profile });
+            profile_rights.entry(profile.clone()).or_default().push(EffRight { sign, arts, types, room: fixed.unwrap_or_default(), profile });
         }
         // profiles of modules installed but not loaded give nothing, not even what they include
         // (rows of an earlier version stay in the database)
@@ -185,9 +188,10 @@ impl Store {
         for r in rows {
             let carrier: Uuid = r.get(0);
             let profile: String = r.get(1);
-            // an assignment lies in the room it acts at; one without a room lies in the root
-            let at: Option<Uuid> = r.get(2);
-            let lies = at.unwrap_or(root);
+            // an assignment lies in the room it acts at; with `profileRooms` (only in the root)
+            // each right acts at its fixed room
+            let lies: Uuid = r.get(2);
+            let at: Option<Uuid> = if r.get::<_, bool>(3) { None } else { Some(lies) };
             if !off(&profile) && !subject.assigned_rooms.contains(&lies) {
                 subject.assigned_rooms.push(lies);
             }
@@ -203,11 +207,13 @@ impl Store {
                     let mine = subject.rights.entry(carrier).or_default();
                     // an assignment at a room gives every right of the profile there; without a
                     // room each right acts at the fixed room the profile names
-                    mine.extend(rs.iter().cloned().map(|mut e| {
-                        if let Some(room) = at {
-                            e.room = room;
+                    mine.extend(rs.iter().cloned().filter_map(|mut e| {
+                        match at {
+                            Some(room) => e.room = room,
+                            None if e.room.is_nil() => return None,
+                            None => {}
                         }
-                        e
+                        Some(e)
                     }));
                 }
             }

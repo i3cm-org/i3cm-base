@@ -50,6 +50,31 @@ pub struct Module {
     /// The module's own version (`module.version` in its declaration), if it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// What the module's park room may hold besides structure (`park.types`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub park: Option<ParkDef>,
+}
+
+/// The park room of a module: a room outside the tree under `root` that only the module writes
+/// (its carriers through `impersonate`, and the module sync).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParkDef {
+    /// Types allowed in the park room and below it, besides rooms, groups, memberships and
+    /// assignments: the module's own types and those of modules it requires.
+    #[serde(default)]
+    pub types: Vec<String>,
+}
+
+impl Module {
+    /// The declared room paths of the module under `root` (not under its park room).
+    pub fn tree_rooms(&self) -> impl Iterator<Item = &String> {
+        self.rooms.iter().filter(|r| !is_park_path(r))
+    }
+}
+
+/// Whether a declared room path lies in the module's park room (`park` or `park/...`).
+pub fn is_park_path(path: &str) -> bool {
+    path == "park" || path.starts_with("park/")
 }
 
 /// An operation exported by a module's WebAssembly component.
@@ -242,7 +267,10 @@ pub struct RightDef {
     pub sign: Sign,
     pub art: Vec<Art>,
     pub types: Vec<String>,
-    /// "root" or the name of a module room.
+    /// The fixed room of the right: "root", the path of a module room (`tpl/active`), "park" or a
+    /// path under it (the module's park room), or a room of a required module. Empty: no fixed
+    /// room; the right acts only at the room of an assignment without `profileRooms`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub room: String,
     /// Rights path: the right applies only to objects for which this condition holds, e.g.
     /// `applicant.team.leader = %me` (plus rights and blocks).
