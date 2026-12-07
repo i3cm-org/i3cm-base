@@ -49,7 +49,8 @@ is queried through one endpoint across all objects: words, phrases and filters o
 combined, ordered by relevance, with rights checked for every hit in the database. `grep` is planned to
 use the index only for single whole words (`grep -w`) and to keep its trigram prefilter for everything
 else, so its results stay exact. Today (0.11) there is only that prefilter, and no search across all
-objects. Whether attributes a type does not declare can be filtered is still open.
+objects. Only attributes a type declares are indexed and filtered; a page's frontmatter is generated
+from them.
 
 ## Kernel, mandatory modules, modules
 
