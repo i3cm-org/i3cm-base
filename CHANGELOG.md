@@ -27,6 +27,22 @@ Breaking. Details in the documentation and in decisions 0014 to 0021.
   guardians and whoever could write studio source files at the root).
 - **Security:** stored contents, texts, view files and view indexes are served with `nosniff` and a
   `sandbox` content security policy.
+- **Assignments are objects** (`base:Assignment`, linked to its holder, lying in its room): created
+  and deleted through orders, so a module's carrier assigns profiles with `impersonate`;
+  `POST`/`DELETE /v1/assignments` remain as shorthands. Granting is limited to rights the actor
+  holds (`grant.beyond_own`); guardian profiles, `profileRooms` and profiles with `place`,
+  `remove`, `grant` or a block are reserved (`grant.reserved`); an assignment never changes
+  (`assignment.fixed`). Groups and memberships need `grant`. Deleting a room, group or account
+  ends the groups, memberships and assignments that depend on it. `GET /v1/assignments` reports
+  `room` and `profileRooms`. Existing assignments are converted at the first start.
+- **Rights without a fixed room** act only where their profile is assigned.
+- **Room paths:** `rooms` in `module.ts` declares paths (`desk/archive`); `rooms()` in module code
+  resolves them by path (`rooms.bad_path` for an undeclared parent).
+- **Park rooms:** every module has a room outside the tree, written only by the module
+  (`park.write_reserved`, `park.type_not_allowed`, `room.park_boundary`), with types declared in
+  `park.types` (`park.bad_type`); neither the guardian role nor rights at the root reach it.
+  Tenant administrators read it through `GET /v1/park/{module}/objects`, recorded and limited
+  (`park.rate`, 429).
 
 ## 0.11.3 (2026-12-03)
 

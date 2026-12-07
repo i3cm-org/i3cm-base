@@ -33,7 +33,8 @@ New records start from [the template](0000-template.md).
 | [0022](0022-pages-by-level.md) | Pages per module by level, hooked into Administration by rights | proposed |
 | [0023](0023-ui-static-files-through-the-api.md) | The user interface is static files that fill templates through the same API | accepted |
 | [0024](0024-shared-markdown-renderer.md) | Markdown is rendered by one shared renderer with a fixed sanitiser profile | proposed |
+| [0025](0025-assignments-are-objects-and-park-rooms-belong-to-their-module.md) | Assignments are objects with limits on granting; park rooms belong to their module | proposed |
 
-Records 0014 to 0022 and 0024 belong to milestone 0.12, which is in progress: what they decide is built on the
+Records 0014 to 0022, 0024 and 0025 belong to milestone 0.12, which is in progress: what they decide is built on the
 development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
 that the frame has followed since before 0.12.

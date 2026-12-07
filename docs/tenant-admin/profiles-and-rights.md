@@ -32,7 +32,7 @@ A profile is a collection of rights; the word "role" is kept for business roles 
 leader of one team). Profiles come with the modules (`profiles` in `module.ts`) and are listed by
 `GET /v1/profiles`. A right names a sign (`+` or `block`), kinds (`read`, `write`, `create`,
 `place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, or `*` for all of them), types
-(or `*`) and a room.
+(or `*`) and, usually, a room. A right without a room acts only where its profile is assigned.
 
 - `freeze`: freeze an object with its parts; from then on its data stay as they are.
 - `derive`: write derived texts (renderings, OCR), also on a frozen object. It allows nothing
@@ -48,6 +48,35 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 assigns a profile to a group or an account. Assigning needs the right to grant rights in the
 assignment's room (the root when none is given); a room that does not exist is `room.unknown`.
+
+## Assignments are objects
+
+An assignment is an object of type `base:Assignment` (`profile`, `profileRooms`, and the link
+`holder` to the account or group) that lies in the room it acts at. `POST /v1/assignments` and
+`DELETE /v1/assignments/{id}` are shorthands for an order that creates or deletes one; a module's
+carrier does the same in an ordinary order with `impersonate`:
+
+```json
+{"ops": [
+  {"op": "create", "ref": "a", "room": "<room id>", "types": {"base:Assignment": {"profile": "dms:clerk"}}},
+  {"op": "link", "reference": "base:Assignment.holder", "from": "a", "to": "<group or account id>"}
+]}
+```
+
+- An assignment is created in an order of its own (`assignment.alone`) and never changes: to
+  change it, delete it and create another (`assignment.fixed`).
+- Creating or deleting it needs `grant` on `base:Assignment` at its room.
+- Nobody hands on more than they hold: each plus right of the profile must be one the actor holds
+  at that room (`grant.beyond_own`, also for a carrier).
+- Some assignments are reserved (`grant.reserved`): a guardian profile and `profileRooms` (each
+  right at its own fixed room) only by a tenant administrator at the root; a profile with `place`,
+  `remove`, `grant` or a block only by a tenant administrator, or by the module's carrier in the
+  module's own rooms; any assignment at a park room only by the module sync.
+- Groups and memberships shape rights as well: creating, renaming or deleting them needs `grant`.
+- Deleting a room ends the groups, memberships and assignments in it; deleting a group or an
+  account ends its memberships and assignments. Each of them is checked like a deletion of its own.
+
+`GET /v1/assignments` lists assignments with their `room` and `profileRooms`.
 
 ## How rights act
 
@@ -66,9 +95,10 @@ reference, no filter.
 - **Write covers read** for granted rights. A block stops exactly the kinds it names, so
   `block write` leaves an object readable.
 - **The room of an assignment.** A carrier of an assignment may read the room the assignment lies
-  in. An assignment without a room lies in the root room; each right of its profile acts at the
-  room the profile names. An assignment at a room (`room` on the assignment) makes every right of
-  the profile act at that room. `POST /v1/assignments` takes it as `room` (default: the root); `GET /v1/assignments` lists it.
+  in. An assignment at the root without a room given (`profileRooms`) lets each right of its
+  profile act at the room the profile names; a right without a room acts nowhere then. An
+  assignment at a room makes every right of the profile act at that room. `POST /v1/assignments`
+  takes it as `room` (default: the root); `GET /v1/assignments` lists it.
 
 Profiles carry no conditions and no minus rights. A module whose profile has a `when` condition
 (also a path that starts with `_room`) or a right with the sign `-` is refused when it is loaded
@@ -120,3 +150,23 @@ The module's profiles decide who may write which object, and the tenant administ
 gets a profile and at which room.
 
 Objects a caller may not read do not exist for them: the API answers `not found`, never `forbidden`.
+
+## Park rooms
+
+Every active module has a park room: a room outside the tree under the root, for what the module
+keeps for itself (templates, settings). Neither rights at the root nor a tenant administrator reach
+it through the object API; a block at the root does. Only the module writes there: its carrier
+(with `impersonate`) and the module sync. Every other write, also by a tenant administrator, is
+`park.write_reserved`. Objects do not cross between a park room and the tree (`room.park_boundary`);
+a new object is created from a template instead.
+
+A tenant administrator looks into a park room with
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/park/<module>/objects?limit=100"
+curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/park/<module>/objects/<id>"
+```
+
+Each look is recorded in the audit (`park.read`); the further pages of a list (`after` = `next` of
+the previous page) within ten minutes count as one look. More than sixty looks of one account in a
+minute are refused with `park.rate` (429).
