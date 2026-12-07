@@ -39,6 +39,22 @@ export function wire(root: ParentNode, props: Record<string, unknown>): number;
 export function objectHref(id: string): string;
 /** Open an object in the frame (the view `_id`). */
 export function open(id: string): string;
+/** The address of a page of a module: `#p=<module>/<name>`, with `a`, `n`, `v` appended (encoded) where given.
+ *  Throws a TypeError for a module or page name that is not a lowercase name (`[a-z][a-z0-9-]*`). */
+export function pageHref(module: string, name?: string, params?: { a?: string; n?: string; v?: string | number }): string;
+
+/** Options of renderMarkdown: the page's origin and base (default: location); `wiki` follows node targets; `t` translates notes. */
+export interface MarkdownOptions { origin?: string; base?: string; wiki?: boolean; t?: (key: string, args?: Record<string, unknown>) => string }
+/** Markdown as a sanitized DocumentFragment: raw HTML shown as text, links and images checked. */
+export function renderMarkdown(md: string, opts?: MarkdownOptions): DocumentFragment;
+/** Front matter (a `---` block at the start) and the rest of the Markdown. */
+export function splitFrontMatter(md: string): { front: string; body: string };
+
+/** Every row of a list route, paged with `offset` and `limit` (following `I3cm-Next` where the server sends it);
+ *  `truncated` when rows were left unread after `maxPages` pages. */
+export function fetchAll<T = unknown>(api: Api, path: string, opts?: { pageSize?: number; maxPages?: number }): Promise<{ items: T[]; truncated: boolean }>;
+/** The objects with the given ids, read with POST /v1/objects/batch in batches of `size` (at most 200); unreadable ids are left out. */
+export function loadBatches<T = Record<string, unknown>>(api: Api, ids: string[], opts?: { size?: number }): Promise<T[]>;
 /** The title of a tool page template: `data-title-key` from the module's texts, else `data-title`. */
 export function toolPageTitle(template: HTMLElement, t?: (key: string) => string): string;
 

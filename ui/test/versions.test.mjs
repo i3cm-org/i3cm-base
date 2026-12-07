@@ -162,3 +162,40 @@ test("a failed next page is shown and a retry clears it; overlapping pages are m
   assert.equal(new Set(versions).size, versions.length, "no version twice");
   assert.ok(text(h).includes("30 versions") && !text(h).includes("+"), "an empty I3cm-Next is the end");
 });
+
+test("choosing a version dispatches version-open and opens it; with selectOnly it only dispatches", async () => {
+  const h = history();
+  await settle(); await settle();
+  const seen = [];
+  h.addEventListener("version-open", (ev) => seen.push(ev));
+  const s = await h.choose(18);
+  assert.equal(s.state._version, 18, "without selectOnly the old state opens as before");
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0].detail, { version: 18 });
+  assert.ok(seen[0].bubbles && seen[0].composed);
+
+  const g = history();
+  g.selectOnly = true;
+  assert.equal(g.selectOnly, true);
+  assert.equal(g.getAttribute("select-only"), "");
+  await settle(); await settle();
+  const got = [];
+  g.addEventListener("version-open", (ev) => got.push(ev.detail.version));
+  assert.equal(await g.choose(21), null);
+  assert.deepEqual(got, [21]);
+  assert.equal(g.view, null, "nothing opened");
+  assert.ok(!g.api.calls.some((c) => c.path.includes("?at=")), "no old state read");
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  assert.ok(!text(g).includes("Compare A with B") && !text(g).includes("Changes"), "no comparison controls");
+  assert.equal(g.querySelector(".vh-list").children[1].children.find((r) => r.getAttribute("data-version") === "21").getAttribute("class"), "vh-open");
+  // the attribute switches it as well
+  const k = history();
+  k.attributeChangedCallback("select-only", null, "");
+  assert.equal(k.selectOnly, true);
+});
+
+test("the kind frozen has a label", async () => {
+  const h = history({ "GET /v1/objects/o1/versions?newest=true": { body: [{ version: 5, at: null, account: null, kinds: ["frozen"] }] } });
+  await settle(); await settle();
+  assert.equal(h.querySelector(".vh-kinds").textContent, "frozen");
+});

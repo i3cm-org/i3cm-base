@@ -61,8 +61,9 @@ A module may bring its own web components and further code for the browser:
   has an entry. If that fails, a visible message names the module above the tree (no silent fallback);
   the rest of the UI keeps working.
 * **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
-  `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire` and
-  `registerFileAction({ label, applies, run, module?, labelKey? })`: a button next to the files of an
+  `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire`,
+  `objectHref`/`open`, `pageHref`, `renderMarkdown`/`splitFrontMatter`, `fetchAll`/`loadBatches`
+  (see below) and `registerFileAction({ label, applies, run, module?, labelKey? })`: a button next to the files of an
   object where `applies({ id, name, api })` is (or resolves to) true; `run({ id, name, api, show })` may
   put an element into the file's preview area with `show`, which wires it like any module element
   (the module `office` opens files this way). With `module` the button appears only while that module
@@ -89,6 +90,30 @@ A module may bring its own web components and further code for the browser:
   entry, a row of a page). Its address `#a=_id&n=o:<id>` (`objectHref(id)`, for links) is stable:
   it keeps working across kernel versions. Anything that is not an object id is refused
   (`TypeError`).
+* **Addressing a page:** `pageHref(module, name = "main", { a, n, v } = {})` is the address of a
+  page of a module, `#p=<module>/<name>`, followed by `&a=`, `&n=` and `&v=` for the values given,
+  each encoded with `encodeURIComponent`. Module and page names are lowercase names
+  (`[a-z][a-z0-9-]*`); anything else is refused (`TypeError`). `#p=<module>/main` opens the same
+  page as `#p=<module>`, and the address stays as given, so the page can read `a`, `n` and `v`
+  from `location.hash`. Example: `pageHref("wiki", "main", { a: "_id", n: "o:" + id })` is
+  `#p=wiki/main&a=_id&n=o%3A<id>`.
+* **Markdown:** `renderMarkdown(md, { wiki?, t?, origin?, base? })` returns a sanitized
+  `DocumentFragment` as the frame shows Markdown files (raw HTML as text, links and images checked
+  before they get an address); `splitFrontMatter(md)` returns `{ front, body }` (the `---` block at
+  the start, and the rest). Example: `box.append(renderMarkdown(splitFrontMatter(md).body, { t: this.t }))`.
+* **Long lists:** `fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {})` resolves to
+  `{ items, truncated }`. It reads a list route page by page with `offset` and `limit` (appended
+  with `?` or `&`, whichever the path needs) and stops at a page shorter than `pageSize` or after
+  `maxPages` pages. Where the server sends `I3cm-Next`, its value is the offset of the next page,
+  also after a short page, and its absence ends the list. `truncated` is true when rows were left
+  unread: after `maxPages` pages the last one was full or the server named a next page. Errors of
+  `api` (`ApiError`) are passed on. Example:
+  `const { items, truncated } = await fetchAll(this.api, "/v1/types/ns%3ATask/objects?attr=due");`
+* **Many objects:** `loadBatches(api, ids, { size = 200 } = {})` resolves to the objects with the
+  given ids, read with `POST /v1/objects/batch` (`{ "ids": [...] }`, at most 200 per request) in
+  batches of `size`: the `objects` of the answers, in the order of the batches. Ids the caller
+  cannot read (`missing`) are left out; no ids, no request. Example:
+  `const objects = await loadBatches(this.api, items.map((s) => s.id));`
 * **Same API, same rights:** module code talks to the server only through `api`; the server checks
   every order: logic in the client never has the last word.
 * **Content Security Policy:** the page runs under `script-src 'self'` plus the hash of its import map
@@ -324,7 +349,8 @@ into the **Versions** tab of every object (see Layout).
   per object, so the numbers of one object are not consecutive (see
   [api.md](api.md#versions-and-conflicts)).
 * **Changed:** the column shows the `kinds` of the version as words, separated by commas:
-  `created` "created", `state` "deleted or restored", `attributes` "attributes", `type` "types",
+  `created` "created", `state` "deleted or restored", `frozen` "frozen" (the version that froze the
+  object), `attributes` "attributes", `type` "types",
   `content` "content", `text` "texts", `reference` "references", `hidden` "not visible to you".
   A kind the component does not know is shown as text, as the server names it. A version whose
   changes the caller may not read (`{"version", "at", "kinds": ["hidden"]}`) comes without
@@ -369,8 +395,21 @@ the list again from its first page), `open(version)`, `mark("a"|"b", version)`,
 another object was set or the list was loaded again meanwhile; an `open` or `compare` meanwhile
 does not make it void. While one `more()` runs, a second call for the same object does nothing;
 another object set meanwhile loads more at once. The radio groups are named per instance, so
-several histories in one document do not share their marks. The component fires no events and
-writes nothing.
+several histories in one document do not share their marks. The component writes nothing.
+
+**Choosing a version:** "Show" (and `choose(version)`) dispatches `version-open` with
+`detail: { version }` (bubbles, composed), then opens the state as described above. With the
+boolean property `selectOnly` (attribute `select-only`) it only dispatches the event: no state is
+read or opened, the marks A and B, "Changes", "Compare A with B" and "only changes" are left out,
+and the chosen row is marked (class `vh-open`, `aria-pressed` on its "Show"). A page that shows
+the old state itself listens to the event:
+
+```html
+<base-version-history select-only></base-version-history>
+```
+```js
+history.addEventListener("version-open", (ev) => showAt(ev.detail.version));
+```
 
 Keyboard and screen readers: the component renders itself anew on every change and puts the
 focus back on the control that had it (radio buttons, "only changes", "Show", "Changes",
