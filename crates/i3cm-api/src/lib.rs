@@ -7,6 +7,7 @@ pub const REVISION: &str = env!("I3CM_REV");
 pub mod describe;
 pub mod dev;
 mod files;
+pub mod pages;
 pub mod session;
 pub mod wopi;
 use axum::body::Bytes;
@@ -334,6 +335,7 @@ fn base_router(store: Store) -> Router {
         .route("/openapi.json", get(|| async { Json(describe::openapi()) }))
         .route("/skill.zip", get(|| async { ([(header::CONTENT_TYPE, "application/zip")], describe::skill_zip()) }))
         .route("/v1/ui/modules/{*path}", get(module_ui_file))
+        .route("/v1/ui/pages", get(ui_pages))
         .route("/v1/version", get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION"), "revision": env!("I3CM_REV")})) }))
         .route("/v1/catalog", get(catalog))
         .route("/v1/objects", post(create))
@@ -456,6 +458,28 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) ->
         Ok(data) if ui_file_allowed(&store.model, &path, &data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
         _ => not_found(),
     }
+}
+
+/// `GET /v1/ui/pages`: the pages of the user interface the caller may see, with a strong `ETag`
+/// over the caller's list (`If-None-Match` answers 304).
+async fn ui_pages(State(s): State<Store>, h: HeaderMap) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let facts = s.page_facts(&r.ctx).await?;
+    // the single tool page of active modules that declare no pages, from their template file
+    let dir = dev::modules_dir().join("ui");
+    let mut legacy = BTreeMap::new();
+    for m in s.model.catalog.modules.iter().filter(|m| m.pages.is_empty() && !r.ctx.inactive.contains(&m.name)) {
+        let file = format!("{}.html", m.name);
+        let Ok(data) = tokio::fs::read(dir.join(&file)).await else { continue };
+        if !ui_file_allowed(&s.model, &file, &data) {
+            continue;
+        }
+        if let Some(p) = pages::legacy_page(&m.name, &String::from_utf8_lossy(&data)) {
+            legacy.insert(m.name.clone(), p);
+        }
+    }
+    let list = pages::visible(&s.model, &s.i18n, &r.lang, &r.ctx, &facts, &legacy);
+    Ok(pages::answer(&h, &list))
 }
 
 /// Whether a file of the modules' UI (`path` below the UI directory, its bytes as read) may be

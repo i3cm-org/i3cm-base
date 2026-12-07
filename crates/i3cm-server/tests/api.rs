@@ -208,6 +208,18 @@ fn test_model() -> Model {
     t.carriers.push(serde_json::from_value(json!({"name": "t:keeper", "profiles": ["t:room-keeper"]})).unwrap());
     // a carrier with no profile of its own (gets rights through a group)
     t.carriers.push(serde_json::from_value(json!({"name": "t:helper", "profiles": []})).unwrap());
+    // pages of every level; titles of the module and of one page in two languages
+    t.pages = serde_json::from_value(json!([
+        {"name": "main", "level": "work", "title": "Leaves"},
+        {"name": "prefs", "level": "self", "title": "Prefs", "titleKey": "t-page-prefs"},
+        {"name": "people", "level": "useradmin", "title": "People", "requires": {"profiles": ["t:read-leave"]}},
+        {"name": "setup", "level": "moduleadmin", "title": "Setup", "requires": {"may": {"art": "write", "type": "t:Team", "room": "tsub"}}},
+        {"name": "tenant", "level": "tenantadmin", "title": "Tenant"},
+        {"name": "health", "level": "operator", "title": "Health"}
+    ]))
+    .unwrap();
+    t.i18n.get_mut("en").unwrap().push_str("t-page-prefs = Preferences\nt-module-title = Test module\n");
+    t.i18n.get_mut("de").unwrap().push_str("t-page-prefs = Einstellungen\n");
     // all modules active from the start, as before activation existed (0.6)
     for m in &mut c.modules {
         m.mandatory = true;
@@ -574,6 +586,92 @@ async fn tenants_are_isolated() {
     let mut o = Order::new();
     o.create("g", None, json!({"base:Group": {"name": "admins"}}));
     assert_eq!(env1.admin.order(&o).await.unwrap_err().error_id(), Some("value.not_unique"));
+}
+
+/// `GET /v1/ui/pages` as one caller in one language: status, ETag and the list.
+async fn ui_pages(env: &Env, token: &str, lang: &str, etag: Option<&str>) -> (u16, String, Value) {
+    let mut r = reqwest::Client::new().get(format!("{}/v1/ui/pages", env.admin.base_url())).bearer_auth(token).header("accept-language", lang);
+    if let Some(t) = etag {
+        r = r.header("if-none-match", t);
+    }
+    let r = r.send().await.unwrap();
+    let status = r.status().as_u16();
+    let tag = r.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    if status == 200 {
+        assert_eq!(r.headers()["cache-control"], "private, no-cache");
+    }
+    let v = if status == 200 { r.json().await.unwrap() } else { Value::Null };
+    (status, tag, v)
+}
+
+fn page_names(v: &Value) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|p| format!("{}/{}", p["module"].as_str().unwrap_or("_"), p["name"].as_str().unwrap())).collect()
+}
+
+#[tokio::test]
+async fn ui_pages_follow_level_requires_and_language() {
+    let env = env().await;
+    // the tenant administrator: the frame's pages and every module page but one asking for a profile it does not hold
+    let (st, tag, v) = ui_pages(&env, &env.init.token, "en", None).await;
+    assert_eq!(st, 200);
+    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/setup", "_/drones", "_/modules", "t/tenant"], "{v}");
+    assert!(!v.to_string().contains("health"), "never an operator page: {v}");
+    let prefs = v.as_array().unwrap().iter().find(|p| p["name"] == "prefs").unwrap();
+    assert_eq!(prefs, &json!({"module": "t", "moduleTitle": "Test module", "name": "prefs", "level": "self", "title": "Preferences", "titleKey": "t-page-prefs"}));
+    let devices = v.as_array().unwrap().iter().find(|p| p["name"] == "devices").unwrap();
+    assert_eq!(devices, &json!({"frame": true, "name": "devices", "level": "self", "title": "Devices"}));
+    // the same list again: 304 without a body; another language is another list
+    let (st, tag2, _) = ui_pages(&env, &env.init.token, "en", Some(&tag)).await;
+    assert_eq!((st, tag2.as_str()), (304, tag.as_str()));
+    let (st, tag_de, v) = ui_pages(&env, &env.init.token, "de", Some(&tag)).await;
+    assert_eq!(st, 200);
+    assert_ne!(tag_de, tag);
+    let titles: Vec<&str> = v.as_array().unwrap().iter().map(|p| p["title"].as_str().unwrap()).collect();
+    assert!(titles.contains(&"Einstellungen") && titles.contains(&"Geräte") && titles.contains(&"Drohnen"), "{v}");
+    // English where a language lacks the text: the module's title
+    assert!(v.as_array().unwrap().iter().all(|p| p.get("module").is_none() || p["moduleTitle"] == "Test module"), "{v}");
+    // a person without profiles sees only the frame's page for everyone
+    let (_, nobody) = env.person("nobody", &[]).await;
+    let (st, _, v) = ui_pages(&env, nobody.token(), "en", None).await;
+    assert_eq!(st, 200);
+    assert_eq!(page_names(&v), ["_/devices"], "{v}");
+    // a profile of the module shows its pages without requires and those asking for that profile
+    let (rid, reader) = env.person("leavereader", &[]).await;
+    env.admin.assign("t:read-leave", rid).await.unwrap();
+    let (_, _, v) = ui_pages(&env, reader.token(), "en", None).await;
+    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/people"], "{v}");
+    // a right at the root reaches the room the page names; tenant administration stays closed
+    let (wid, writer) = env.person("teamwriter", &[]).await;
+    env.admin.assign("t:team-writer", wid).await.unwrap();
+    let (_, _, v) = ui_pages(&env, writer.token(), "en", None).await;
+    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/setup"], "{v}");
+    // without sign-in: 401
+    let r = reqwest::Client::new().get(format!("{}/v1/ui/pages", env.admin.base_url())).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn operator_lists_the_operator_pages() {
+    let env = env().await;
+    let op = i3cm_server::Operator {
+        token: "o".repeat(40),
+        db_url: db_url(),
+        catalog: i3cm_server::test_catalog(),
+        modules_dir: data_dir(),
+        registry: None,
+        trust: i3cm_server::install::Trust::keys(&[]),
+    };
+    let (addr, _t) = i3cm_server::serve_full(env.store.clone(), None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let http = reqwest::Client::new();
+    let r = http.get(format!("http://{addr}/v1/operator/ui/pages")).bearer_auth("wrong").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    // a tenant token is no operator secret
+    let r = http.get(format!("http://{addr}/v1/operator/ui/pages")).bearer_auth(&env.init.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    let r = http.get(format!("http://{addr}/v1/operator/ui/pages")).bearer_auth("o".repeat(40)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v, json!([{"module": "t", "moduleTitle": "Test module", "name": "health", "title": "Health"}]));
 }
 
 #[tokio::test]
