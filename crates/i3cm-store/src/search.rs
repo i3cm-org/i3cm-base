@@ -190,11 +190,18 @@ pub struct SearchQuery {
     pub after: Option<String>,
     /// The last word is a prefix (search while typing).
     pub prefix: bool,
+    /// Also the index rows of types without a default view (without it they do not count), and
+    /// their entries in the general view in `defaultViews`.
+    pub all: bool,
+    /// The hits carry `defaultViews` (the API); module code searches without them.
+    pub views: bool,
 }
 
 impl SearchQuery {
     /// The request of module code (WIT `search`): JSON `{"q", "types": [..], "room", "where",
-    /// "cfg", "limit", "after", "prefix"}`, the parameters of `GET /v1/search`.
+    /// "cfg", "limit", "after", "prefix", "all"}`, the parameters of `GET /v1/search`. Module code
+    /// finds the types without a default view too unless it sends `"all": false`, and its hits
+    /// carry no `defaultViews`.
     pub fn from_json(text: &str) -> Result<SearchQuery> {
         let v: Value = serde_json::from_str(text).map_err(|e| BaseError::invalid("search.bad_request", format!("the request is not JSON: {e}")))?;
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.trim().is_empty());
@@ -211,7 +218,7 @@ impl SearchQuery {
         if !(1..=100).contains(&limit) {
             return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 100").with("limit", limit));
         }
-        Ok(SearchQuery { q: s("q").unwrap_or_default(), types, room, where_: s("where"), cfg: s("cfg"), limit, after: s("after"), prefix: v.get("prefix").and_then(Value::as_bool).unwrap_or(false) })
+        Ok(SearchQuery { q: s("q").unwrap_or_default(), types, room, where_: s("where"), cfg: s("cfg"), limit, after: s("after"), prefix: v.get("prefix").and_then(Value::as_bool).unwrap_or(false), all: v.get("all").and_then(Value::as_bool).unwrap_or(true), views: false })
     }
 }
 
@@ -848,6 +855,30 @@ impl Store {
                 }
             }
         }
+        // without `all`, a row counts only where the object carries a type with a default view that
+        // is the row's type part or a subtype of it: pairs (part, carried type) for the query
+        let mut dv_parts: Vec<String> = vec![];
+        let mut dv_carried: Vec<String> = vec![];
+        if !q.all {
+            for t in &types {
+                for s in self.model.subtypes_closure(t) {
+                    if self.model.default_view(&s).is_some() && !ctx.inactive.contains(i3cm_core::Model::module_of(&s)) {
+                        dv_parts.push(t.clone());
+                        dv_carried.push(s);
+                    }
+                }
+            }
+            types.retain(|t| dv_parts.contains(t));
+            // types named, none with a default view: no hits, and the answer says why
+            if !q.types.is_empty() && types.is_empty() {
+                warnings.push(json!({
+                    "id": "search.no_default_view",
+                    "types": q.types,
+                    "description": "none of the types named has a default view: without all=true their rows do not count",
+                    "hint": "search with all=true, or give the type a default view (@defaultView)",
+                }));
+            }
+        }
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
         // `where`: a filter over the one type named
         let mut extra = String::new();
@@ -870,6 +901,16 @@ impl Store {
         if let Some(room) = q.room {
             params.push(Box::new(vec![room]));
             extra.push_str(&format!(" AND {}", crate::rights::placed_below(params.len())));
+        }
+        if !q.all && !dv_parts.is_empty() {
+            params.push(Box::new(dv_parts.clone()));
+            params.push(Box::new(dv_carried.clone()));
+            extra.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM object_type ot JOIN unnest(${}::text[], ${}::text[]) dv(part, carried) ON dv.carried = ot.type_name \
+                 WHERE ot.tenant_id=x.tenant_id AND ot.object_id=x.object_id AND ot.valid_to IS NULL AND ot.deleted_at IS NULL AND dv.part = x.type)",
+                params.len() - 1,
+                params.len()
+            ));
         }
         // the page marker belongs to this query
         let fp = fingerprint(q, &cfgs);
@@ -946,18 +987,29 @@ impl Store {
         let next = if more { page.last().map(|r| encode_cursor(r.get::<_, f32>(1), r.get(0), &fp)) } else { None };
         // snippets: from the texts and searchable attributes of the best type part of each hit
         let snippets = self.snippets(c, ctx.tenant, &page, text, q.prefix).await?;
+        // the default views of the page's hits, in one batch
+        let page_ids: Vec<Uuid> = page.iter().map(|r| r.get(0)).collect();
+        let mut views: HashMap<Uuid, Vec<crate::defaultview::Entry>> = if q.views {
+            self.default_views_on(c, ctx, &page_ids, q.all, None, lang).await?.objects.into_iter().map(|o| (o.id, o.entries)).collect()
+        } else {
+            HashMap::new()
+        };
         let mut hits = vec![];
         for (i, r) in page.iter().enumerate() {
             let id: Uuid = r.get(0);
             let summary = self.summary_of(c, ctx, id, lang).await?;
-            hits.push(json!({
+            let mut hit = json!({
                 "id": id,
                 "types": r.get::<_, Vec<String>>(2),
                 "rank": r.get::<_, f32>(1),
                 "displayName": summary.map(|s| s.display_name).unwrap_or_default(),
                 "snippet": snippets.get(i).cloned().unwrap_or_default(),
                 "truncated": r.get::<_, bool>(5),
-            }));
+            });
+            if q.views {
+                hit["defaultViews"] = json!(views.remove(&id).unwrap_or_default());
+            }
+            hits.push(hit);
         }
         body.insert("hits".into(), Value::Array(hits));
         if partial {
@@ -1202,7 +1254,7 @@ fn window(src: &str, words: &[String]) -> String {
 fn fingerprint(q: &SearchQuery, cfgs: &[String]) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
-    let s = json!([q.q.trim(), q.types, q.room, q.where_, cfgs, q.prefix]).to_string();
+    let s = json!([q.q.trim(), q.types, q.room, q.where_, cfgs, q.prefix, q.all]).to_string();
     h.update(s.as_bytes());
     hex::encode(&h.finalize()[..6])
 }

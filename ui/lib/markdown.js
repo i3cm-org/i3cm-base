@@ -2,8 +2,11 @@
 // act: raw HTML is shown as text, and every link and image is classified before it gets an address.
 //   renderHtml(md, opts)      the HTML string marked makes (pure, no DOM)
 //   renderMarkdown(md, opts)  a sanitized DocumentFragment for the page (browser)
+//   renderDescription(md, opts)  the same in the mode "description" (default views): no links, no
+//                             images (their alternative text), no tables, node targets as text
 //   classifyLink(href, opts)  what a link may become: wiki, external, mailto, api, inert
-// opts: { origin, base } of the page (default: location); wiki: true where the frame follows node
+// opts: { origin, base } of the page (default: location); description: true for the mode
+// "description" (renderDescription); wiki: true where the frame follows node
 // targets (`[[target|label]]`, `#link:` and relative paths; without it they are shown as text);
 // t: translator for the note on links that are not opened.
 import { Marked } from "../vendor/marked-18.2.0/marked.esm.js";
@@ -113,15 +116,20 @@ function parser(opts) {
       checkbox: ({ checked }) => (checked ? "[x] " : "[ ] "),
       link({ href, title, text, tokens, autolink }) {
         const label = autolink || !tokens ? esc(text) : this.parser.parseInline(tokens);
+        // a description has no links: its label is text
+        if (opts.description) return label;
         return linkHtml(classifyLink(href, opts), label, title, t, !!opts.wiki);
       },
+      // a description has no tables: the source as text
+      ...(opts.description ? { table: ({ raw }) => `<p>${esc(raw)}</p>` } : {}),
       image({ href, title, text }) {
+        if (opts.description) return esc(text);
         const src = imageSource(href, opts);
         if (src == null) return esc(text);
         return `<img src="${esc(src)}" alt="${esc(text)}"${title ? ` title="${esc(title)}"` : ""}>`;
       },
     },
-    ...(opts.wiki ? { extensions: [wikiLink(t)] } : {}),
+    ...(opts.wiki && !opts.description ? { extensions: [wikiLink(t)] } : {}),
   });
   return m;
 }
@@ -140,6 +148,11 @@ export function harden(root, opts = {}) {
   const doc = root.ownerDocument ?? globalThis.document;
   // only the attributes these elements need are kept
   const keep = (e, names) => { for (const n of e.getAttributeNames()) if (!names.includes(n.toLowerCase())) e.removeAttribute(n); };
+  if (opts.description) {
+    for (const a of [...root.querySelectorAll("a")]) a.replaceWith(a.textContent);
+    for (const img of [...root.querySelectorAll("img")]) img.replaceWith(img.getAttribute("alt") ?? "");
+    return root;
+  }
   for (const a of [...root.querySelectorAll("a")]) {
     keep(a, ["href", "target", "rel", "title", "class"]);
     const c = classifyLink(a.getAttribute("href"), opts);
@@ -164,6 +177,15 @@ export function harden(root, opts = {}) {
 /** The Markdown as a sanitized DocumentFragment (browser): marked, DOMPurify, then harden. */
 export function renderMarkdown(md, opts = {}) {
   return harden(DOMPurify.sanitize(renderHtml(md, opts), PURIFY_CONFIG), opts);
+}
+
+/**
+ * The description of a default view as a sanitized DocumentFragment (browser): paragraphs, lists,
+ * emphasis and code; links show their label, images their alternative text, tables their source,
+ * node targets (`[[target]]`) stay text. The kernel has masked the values in it already.
+ */
+export function renderDescription(md, opts = {}) {
+  return renderMarkdown(md, { ...opts, wiki: false, description: true });
 }
 
 /** Front matter (`---` block at the start) and the rest of the Markdown. */

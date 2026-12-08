@@ -14,6 +14,7 @@ pub mod generators;
 pub mod invitations;
 pub mod leases;
 pub mod context;
+pub mod defaultview;
 pub mod drones;
 pub mod order;
 pub mod park;

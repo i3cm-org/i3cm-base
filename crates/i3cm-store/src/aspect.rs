@@ -413,7 +413,7 @@ impl Store {
     }
 
     /// Display name of an aspect (built-in or module).
-    fn aspect_display(&self, a: &str, lang: &str) -> String {
+    pub(crate) fn aspect_display(&self, a: &str, lang: &str) -> String {
         if is_builtin(a) { self.i18n.label("base", lang, a) } else { self.i18n.label(a, lang, "_name").replace("_name", a) }
     }
 

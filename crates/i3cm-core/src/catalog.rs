@@ -57,6 +57,10 @@ pub struct Module {
     /// Browser pages of the module, each for one level (see [`crate::pages`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<PageDef>,
+    /// The module's icons (`ui/icons/*.svg`) as typecat checked them, by file name; served under
+    /// `/v1/ui/modules/<module>/icons/<file>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub icons: BTreeMap<String, String>,
 }
 
 /// The park room of a module: a room outside the tree under `root` that only the module writes
@@ -160,6 +164,10 @@ pub struct AspectDef {
     pub name: String,
     pub entry: AspectEntry,
     pub nodes: BTreeMap<String, NodeDef>,
+    /// Per type, an icon of the aspect's module that replaces the type's default icon where the
+    /// default view is asked for in this aspect.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub icons: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,6 +383,32 @@ pub struct TypeDef {
     /// An object carrying this type cannot be frozen (`@noFreeze`).
     #[serde(rename = "noFreeze", default, skip_serializing_if = "std::ops::Not::not")]
     pub no_freeze: bool,
+    /// How an object of this type shows in mixed lists (`@defaultView`); subtypes without their
+    /// own inherit it (see [`Model::default_view`]).
+    #[serde(rename = "defaultView", default, skip_serializing_if = "Option::is_none")]
+    pub default_view: Option<DefaultViewDef>,
+    /// Order of the icons and default-view entries of an object's types (`@iconWeight`, 0 to
+    /// 1000); subtypes without their own inherit it, none anywhere is 0.
+    #[serde(rename = "iconWeight", default, skip_serializing_if = "Option::is_none")]
+    pub icon_weight: Option<i64>,
+}
+
+/// The default view of a type: an icon of its module, optionally another icon by the value of an
+/// enumeration, and the aspects that show its objects as nodes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DefaultViewDef {
+    pub icon: String,
+    #[serde(rename = "iconRule", default, skip_serializing_if = "Option::is_none")]
+    pub icon_rule: Option<IconRule>,
+    #[serde(default)]
+    pub views: Vec<String>,
+}
+
+/// An icon by the value of an enumeration attribute (`map`: value -> file; others show `icon`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IconRule {
+    pub attr: String,
+    pub map: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -729,6 +763,17 @@ impl Model {
     }
 
     /// True if `t` equals `of` or is a subtype of it; everything is a subtype of ANY.
+    /// The default view in force for type `t`: its own, else the nearest supertype's; with the
+    /// type that declares it (whose module holds its icons).
+    pub fn default_view(&self, t: &str) -> Option<(&TypeDef, &DefaultViewDef)> {
+        self.ancestors(t).into_iter().find_map(|a| a.default_view.as_ref().map(|d| (a, d)))
+    }
+
+    /// The icon weight in force for type `t`: its own, else the nearest supertype's, else 0.
+    pub fn icon_weight(&self, t: &str) -> i64 {
+        self.ancestors(t).iter().find_map(|a| a.icon_weight).unwrap_or(0)
+    }
+
     pub fn is_a(&self, t: &str, of: &str) -> bool {
         of == ANY || self.ancestors(t).iter().any(|a| a.name == of)
     }
