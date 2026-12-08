@@ -8,6 +8,12 @@
 //! flushed); each send is one order on the server, so rights and checks apply as always. A
 //! rejected write returns `EIO`, and the server's message is kept in `/.i3cm-errors`. A new
 //! file in a folder whose view declares `dropType` creates an object.
+//!
+//! Installing: `/_registry/<name>/` lists what the operator offers, a file per version and
+//! `latest`; `/_installed/<name>` is an install of the tenant. `mv _registry/<m> _installed/<m>`
+//! installs the newest version (`_installed/<m>@<version>`, or moving a version's file, a given
+//! one), `rm _installed/<m>` takes an install back. Each is one request; a refusal lands in
+//! `/.i3cm-errors`.
 
 use crate::api::{Api, Child};
 use i3cm_tools::{fs_name, project, Named, Slot};
@@ -28,6 +34,11 @@ const ERR_INO: u64 = 2;
 const ERR_NAME: &str = ".i3cm-errors";
 /// Inodes of files created in this mount but not yet sent.
 const NEW_BASE: u64 = 1 << 59;
+/// `/_registry` and `/_installed` at the root of the mount.
+const REG_INO: u64 = 3;
+const INST_INO: u64 = 4;
+const REG_NAME: &str = "_registry";
+const INST_NAME: &str = "_installed";
 
 #[derive(Debug, Clone)]
 enum Kind {
@@ -38,6 +49,13 @@ enum Kind {
     /// Created here, sent on close (drop into a folder).
     New { aspect: String, folder: String, name: String },
     Errors,
+    /// `/_registry`, `/_registry/<name>`, `/_installed`.
+    Registry,
+    RegistryName { name: String },
+    Installed,
+    /// A version of an entry (`version` none for `latest`), or an install: its JSON.
+    Offer { name: String, version: Option<String>, body: Arc<Vec<u8>> },
+    Install { id: String, body: Arc<Vec<u8>> },
 }
 
 /// A file being written.
@@ -223,6 +241,10 @@ impl Fs {
                     st.inodes.insert(iid, Ino { kind, dir: false, size: a["size"].as_u64().unwrap_or(0), nlink: 1, mtime: self.started, parent: 1, path: String::new() });
                     out.push((format!("{fname}.md"), iid));
                 }
+                for (id, name, kind) in [(REG_INO, REG_NAME, Kind::Registry), (INST_INO, INST_NAME, Kind::Installed)] {
+                    st.inodes.insert(id, Ino { kind, dir: true, size: 0, nlink: 1, mtime: self.started, parent: 1, path: format!("/{name}") });
+                    out.push((name.to_string(), id));
+                }
                 if !st.errors.is_empty() {
                     let size = st.errors.iter().map(|e| e.len() as u64 + 1).sum();
                     st.inodes.insert(ERR_INO, Ino { kind: Kind::Errors, dir: false, size, nlink: 1, mtime: SystemTime::now(), parent: 1, path: String::new() });
@@ -240,6 +262,11 @@ impl Fs {
                     out
                 };
                 self.fetch_renamed_indexes(&aspect, &children, &out);
+                out
+            }
+            Kind::Registry | Kind::RegistryName { .. } | Kind::Installed => {
+                let out = self.install_listing(dir, &kind, &path)?;
+                self.st.lock().unwrap().listings.insert(dir, (Instant::now(), out.clone()));
                 out
             }
             _ => return Err(Errno::ENOTDIR),
@@ -293,6 +320,9 @@ impl Fs {
             }
             if matches!(i.kind, Kind::New { .. }) {
                 return Ok(Arc::new(vec![]));
+            }
+            if let Kind::Offer { body, .. } | Kind::Install { body, .. } = &i.kind {
+                return Ok(body.clone());
             }
             let p = i.parent;
             (i, p)
@@ -447,6 +477,127 @@ impl Fs {
                     b.dirty = false; // the attempt is over; the file shows the server's state again
                 }
                 st.wbuf.remove(&ino);
+                Err(Errno::EIO)
+            }
+        }
+    }
+
+    /// The listing of `/_registry`, `/_registry/<name>` or `/_installed`.
+    fn install_listing(&self, dir: u64, kind: &Kind, path: &str) -> Result<Vec<(String, u64)>, Errno> {
+        let json = |v: &Value| Arc::new(serde_json::to_vec_pretty(v).unwrap_or_default());
+        let mut out = vec![];
+        match kind {
+            Kind::Installed => {
+                let list = self.api.get_json("/installs", &[]).map_err(|_| Errno::EIO)?;
+                let items = list.as_array().cloned().unwrap_or_default();
+                let mut st = self.st.lock().unwrap();
+                for v in &items {
+                    let name = v["name"].as_str().unwrap_or_default();
+                    let fname = if items.iter().filter(|x| x["name"] == v["name"]).count() > 1 { format!("{name}@{}", v["version"].as_str().unwrap_or_default()) } else { fs_name(name) };
+                    let id = i3cm_tools::ino(&["installed", v["id"].as_str().unwrap_or_default()]);
+                    let body = json(v);
+                    st.inodes.insert(id, Ino { kind: Kind::Install { id: v["id"].as_str().unwrap_or_default().into(), body: body.clone() }, dir: false, size: body.len() as u64, nlink: 1, mtime: SystemTime::now(), parent: dir, path: String::new() });
+                    out.push((fname, id));
+                }
+            }
+            Kind::Registry | Kind::RegistryName { .. } => {
+                let reg = self.api.get_json("/registry", &[]).map_err(|_| Errno::EIO)?;
+                let entries = reg["entries"].as_array().cloned().unwrap_or_default();
+                let mut st = self.st.lock().unwrap();
+                if let Kind::RegistryName { name } = kind {
+                    // the server lists the newest version of a name first
+                    let mine: Vec<&Value> = entries.iter().filter(|e| e["name"].as_str() == Some(name) && e["installable"] == true).collect();
+                    for (i, e) in mine.iter().enumerate() {
+                        let version = e["version"].as_str().unwrap_or_default().to_string();
+                        let body = json(e);
+                        let mut add = |fname: String, v: Option<String>| {
+                            let id = i3cm_tools::ino(&["registry", name, &fname]);
+                            st.inodes.insert(id, Ino { kind: Kind::Offer { name: name.clone(), version: v, body: body.clone() }, dir: false, size: body.len() as u64, nlink: 1, mtime: SystemTime::now(), parent: dir, path: String::new() });
+                            out.push((fname, id));
+                        };
+                        if i == 0 {
+                            add("latest".into(), None);
+                        }
+                        add(fs_name(&version), Some(version.clone()));
+                    }
+                } else {
+                    let mut names: Vec<String> = entries.iter().filter(|e| e["installable"] == true).filter_map(|e| e["name"].as_str().map(String::from)).collect();
+                    names.dedup();
+                    for name in names {
+                        let fname = fs_name(&name);
+                        let p = Self::child_path(path, &fname);
+                        let id = Self::dir_id(&mut st, &p);
+                        st.inodes.insert(id, Ino { kind: Kind::RegistryName { name }, dir: true, size: 0, nlink: 1, mtime: self.started, parent: dir, path: p });
+                        out.push((fname, id));
+                    }
+                }
+            }
+            _ => return Err(Errno::ENOTDIR),
+        }
+        Ok(out)
+    }
+
+    fn note_error(&self, what: &str, e: &str) {
+        let mut st = self.st.lock().unwrap();
+        st.errors.push(format!("{} {what}: {e}", chrono_now()));
+        if st.errors.len() > 100 {
+            st.errors.remove(0);
+        }
+    }
+
+    /// `mv _registry/<m>[/<version>] _installed/<m>[@<version>]`: install a module.
+    pub fn rename_entry(&self, parent: u64, name: &str, newparent: u64, newname: &str) -> Result<(), Errno> {
+        let ino = self.lookup_name(parent, name)?.ino.0;
+        let (src, target) = {
+            let st = self.st.lock().unwrap();
+            (st.inodes.get(&ino).map(|i| i.kind.clone()), st.inodes.get(&newparent).map(|i| i.kind.clone()))
+        };
+        if !matches!(target, Some(Kind::Installed)) {
+            return Err(Errno::EPERM);
+        }
+        let (module, mut version) = match src {
+            Some(Kind::RegistryName { name }) => (name, None),
+            Some(Kind::Offer { name, version, .. }) => (name, version),
+            _ => return Err(Errno::EPERM),
+        };
+        if let Some((m, v)) = newname.split_once('@') {
+            if m != fs_name(&module) {
+                return Err(Errno::EINVAL);
+            }
+            version = Some(v.to_string());
+        }
+        let mut body = json!({"name": module});
+        if let Some(v) = &version {
+            body["version"] = json!(v);
+        }
+        let res = self.api.post_json("/installs", &body);
+        let mut st = self.st.lock().unwrap();
+        st.listings.clear();
+        st.data.clear();
+        drop(st);
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.note_error(&format!("{INST_NAME}/{newname}"), &e);
+                Err(Errno::EIO)
+            }
+        }
+    }
+
+    /// `rm _installed/<m>`: take an install back.
+    pub fn unlink_entry(&self, parent: u64, name: &str) -> Result<(), Errno> {
+        let ino = self.lookup_name(parent, name)?.ino.0;
+        let kind = self.st.lock().unwrap().inodes.get(&ino).map(|i| i.kind.clone());
+        let Some(Kind::Install { id, .. }) = kind else { return Err(Errno::EPERM) };
+        let res = self.api.delete_json(&format!("/installs/{id}"));
+        let mut st = self.st.lock().unwrap();
+        st.listings.clear();
+        st.data.clear();
+        drop(st);
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.note_error(&format!("{INST_NAME}/{name}"), &e);
                 Err(Errno::EIO)
             }
         }
@@ -623,6 +774,22 @@ impl fuser::Filesystem for Fs {
         st.inodes.insert(id, ino);
         st.wbuf.insert(id, WBuf { data: vec![], dirty: true, opens: 1 });
         reply.created(&self.ttl, &attr, Generation(0), FileHandle(1), FopenFlags::FOPEN_DIRECT_IO);
+    }
+
+    fn rename(&self, _req: &Request, parent: INodeNo, name: &OsStr, newparent: INodeNo, newname: &OsStr, _flags: fuser::RenameFlags, _owner: Option<fuser::Owner>, reply: fuser::ReplyEmpty) {
+        let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else { return reply.error(Errno::ENOENT) };
+        match self.rename_entry(parent.0, name, newparent.0, newname) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+        let Some(name) = name.to_str() else { return reply.error(Errno::ENOENT) };
+        match self.unlink_entry(parent.0, name) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn readdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {

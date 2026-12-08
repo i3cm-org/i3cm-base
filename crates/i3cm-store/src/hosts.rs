@@ -1104,14 +1104,8 @@ impl Store {
             }
             deployments.push(o);
         }
-        let installs = self.installs_in_work(&**c).await?;
+        let installs = self.installs_for_hosts(&**c, row.get("restartWindow").and_then(Value::as_str)).await?;
         Ok(json!({"format": DESIRED_FORMAT, "generation": generation, "host": host, "deployments": deployments, "installs": installs}))
-    }
-
-    /// The installs in work, for the desired state of the hosts (none before installs are
-    /// objects).
-    async fn installs_in_work<C: GenericClient>(&self, _c: &C) -> Result<Vec<Value>> {
-        Ok(vec![])
     }
 
     /// Keep the controller's report of its host (at most 256 KiB, never secrets: a value that

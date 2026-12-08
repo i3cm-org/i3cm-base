@@ -908,6 +908,10 @@ impl Store {
                     tracing::warn!(tenant = %t, error_id = %e.error_id, "deployments of drone forms not requested");
                 }
             }
+            // installs whose package arrived with this start become active
+            if let Err(e) = self.settle_installs().await {
+                tracing::warn!(error_id = %e.error_id, "installs not carried out");
+            }
             Ok(out)
         }
         .await;

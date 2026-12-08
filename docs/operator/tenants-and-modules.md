@@ -253,6 +253,35 @@ on, or set the same value. The policy allows connections only to the page's own 
 (`connect-src 'self'`): an API on another host needs that host added there. Changing `ui/index.html` changes the hash (`ui/test/csp.test.mjs` fails
 until both agree).
 
+### Installs requested by tenants
+
+With an operator tenant, tenants request modules themselves, and you decide what they may request
+and when the instance restarts for it ([API](../developer/api.md#catalog-and-installs)):
+
+* **The catalog** is written by the controller of a host (`i3cm-start`) from its checked lists, one
+  call per source. It shows up as `base:RegistryEntry` objects in the operator tenant; entries
+  missing from a newer list become `withdrawn`, they are not deleted.
+* **Offer** an entry with `PATCH /v1/operator/registry/{source}/{name}/{version}`
+  `{"offered": true}` (and take the offer back with `false`). Only offered entries are visible to
+  tenants (`GET /v1/registry`). With `I3CM_REGISTRY_OFFER_DEFAULT=all` every new entry is offered
+  at once; keep the default `none` on a shared instance.
+* **An install of a package that is already in the modules directory** (in the requested version)
+  becomes active in the tenant at once. Nothing restarts.
+* **An install of a new package** needs a restart, which interrupts every tenant. The controller
+  goes ahead only within the host's `restartWindow`; outside it, or without a window, the install
+  waits (`requested`, `next` "waits for the operator's restart window") until you set a window or
+  confirm this one install: `PATCH /v1/operator/installs/{id}` `{"confirmRestart": true}`. Several
+  tenants asking for the same package share one fetch and one restart. A tenant requests at most
+  3 new packages in 24 hours.
+* **Another version** of a package that is on the instance, or being installed, is refused
+  (`install.version_conflict`): changing the version applies to all tenants, so it stays your
+  decision (`i3cm-server module install`, see above).
+* The kernel, the database and the controller are listed but never installed this way
+  (`install.not_installable`).
+
+Every step is in the tenant's audit and, for the controller's and your steps, in the operator
+tenant's.
+
 ### What module code may do with uploads
 
 An upload answers a pickup ticket `tk_…`. The ticket is a bearer credential: whoever holds it may

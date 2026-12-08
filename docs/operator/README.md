@@ -320,7 +320,9 @@ Checks that became stricter (a module that passed before may be refused on insta
   - a flag to tenants (the operator tenant), to invitations (claims), and to tokens (made in a
     browser session; the token an operator session was opened with; provisional);
   - the tables of hosts and the bridge (`host_state`, `host_generation`, `host_renewal`,
-    `bridge_token`) and the types `base:Host` and `base:Deployment`.
+    `bridge_token`) and the types `base:Host` and `base:Deployment`;
+  - the tables of the catalog and installs (`registry_source`, `install_request`), the types
+    `base:RegistryEntry` and `base:Install`, and the profile `base:installer` (assigned to no one).
 
   An instance has no operator tenant until you create one with `init-tenant <name> --operator`;
   nothing else changes for existing tenants. Once it exists, **do not run older servers beside the
@@ -329,7 +331,9 @@ Checks that became stricter (a module that passed before may be refused on insta
   the first start for modules already active, each with a new drone account
   (`drone:<module>:<form>`), also where a tenant made a drone account for the module by hand;
   without an operator tenant they request nothing until one exists and the server starts again.
-  `I3CM_BRIDGE_TOKENS_PER_DAY` is optional.
+  `I3CM_BRIDGE_TOKENS_PER_DAY` is optional. Tenants see an empty catalog
+  (`nothing_offered`) until a controller writes one and you offer entries, or set
+  `I3CM_REGISTRY_OFFER_DEFAULT=all`.
 
   What answers differently:
   - a tenant token at `GET /v1/operator/ui/pages` answers 404 `rights.denied` instead of 401, and

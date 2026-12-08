@@ -7,7 +7,7 @@
 //! or after the operator confirmed the install.
 
 use crate::context::{db, Ctx};
-use crate::hosts::{bad, denied, in_window, other_line, Actor, HostCaller, OpWrite};
+use crate::hosts::{bad, in_window, other_line, Actor, HostCaller, OpWrite};
 use crate::operator::{kernel_ctx, OperatorCaller};
 use crate::order::Op;
 use crate::schema::type_table;
@@ -51,21 +51,45 @@ fn is_word(s: &str, max: usize) -> bool {
 
 /// Compare two versions part by part, numbers as numbers (`1.10.0` after `1.9.2`).
 pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let parts = |s: &str| s.split(['.', '-', '+']).map(|p| p.parse::<u64>().map_err(|_| p.to_string())).collect::<Vec<_>>();
-    let (pa, pb) = (parts(a), parts(b));
-    for (x, y) in pa.iter().zip(pb.iter()) {
-        let o = match (x, y) {
-            (Ok(x), Ok(y)) => x.cmp(y),
-            (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
-            (Err(_), Ok(_)) => std::cmp::Ordering::Less,
-            (Err(x), Err(y)) => x.cmp(y),
-        };
-        if o != std::cmp::Ordering::Equal {
-            return o;
+    use std::cmp::Ordering;
+    // build metadata after '+' does not count; a pre-release ('-…') sorts before its release
+    let split = |s: &str| {
+        let s = s.split('+').next().unwrap_or("");
+        match s.split_once('-') {
+            Some((core, pre)) => (core.to_string(), Some(pre.to_string())),
+            None => (s.to_string(), None),
         }
+    };
+    let parts = |s: &str| s.split('.').map(|p| p.parse::<u64>().map_err(|_| p.to_string())).collect::<Vec<_>>();
+    let cmp_parts = |a: &str, b: &str| {
+        let (pa, pb) = (parts(a), parts(b));
+        for (x, y) in pa.iter().zip(pb.iter()) {
+            let o = match (x, y) {
+                (Ok(x), Ok(y)) => x.cmp(y),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(x), Err(y)) => x.cmp(y),
+            };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        pa.len().cmp(&pb.len())
+    };
+    let ((ca, pa), (cb, pb)) = (split(a), split(b));
+    match cmp_parts(&ca, &cb) {
+        Ordering::Equal => match (pa, pb) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(x), Some(y)) => cmp_parts(&x, &y),
+        },
+        o => o,
     }
-    pa.len().cmp(&pb.len())
 }
+
+/// An install with its tenant: (tenant, install, attributes).
+type TenantInstall = (Uuid, Uuid, Value);
 
 /// One entry of a list, checked.
 #[derive(Debug, Clone, PartialEq)]
@@ -328,11 +352,18 @@ impl Store {
     }
 
     /// The version of module `name` on this instance: the package the installer recorded, else
-    /// the version the loaded module names; `None` when it is not loaded.
-    async fn version_here(&self, name: &str) -> Result<Option<String>> {
+    /// the version the loaded module names (`Some(None)`: loaded, no version named); `None` when
+    /// it is not loaded.
+    async fn version_here(&self, name: &str) -> Result<Option<Option<String>>> {
         let Some(m) = self.model.catalog.modules.iter().find(|m| m.name == name) else { return Ok(None) };
         let installed = self.installed_packages().await?;
-        Ok(installed.get(name).map(|(v, _)| v.clone()).or_else(|| m.version.clone()))
+        Ok(Some(installed.get(name).map(|(v, _)| v.clone()).or_else(|| m.version.clone())))
+    }
+
+    /// Whether the package of `name` in `version` is on the instance (loaded in that version, or
+    /// loaded without naming one).
+    async fn present(&self, name: &str, version: &str) -> Result<bool> {
+        Ok(matches!(self.version_here(name).await?, Some(None)) || self.version_here(name).await?.flatten().as_deref() == Some(version))
     }
 
     /// A kernel context of `tenant` that sees which modules are inactive (for an activation).
@@ -378,8 +409,12 @@ impl Store {
                 .with("name", name.to_string())
                 .hint("the kernel and the database are renewed by a person after a backup, the controller on its machine"));
         }
+        let mine = self.live_rows(&**c, ctx.tenant, INSTALL, "x.\"name\"=$2 AND x.\"state\"<>'failed'", &[&name]).await?;
+        if let Some((id, _)) = mine.first() {
+            return Err(BaseError::conflict("install.exists", "the tenant has an install of this module").with("install", id.to_string()));
+        }
         let version = entry.version.clone();
-        let here = self.version_here(name).await?;
+        let here = self.version_here(name).await?.flatten();
         let others = self.installs_any(&**c, "x.\"name\"=$1 AND x.\"version\"<>$2 AND x.\"state\" = ANY($3)", &[&name, &version, &OPEN.iter().map(|s| s.to_string()).collect::<Vec<_>>()]).await?;
         if here.as_ref().is_some_and(|v| v != &version) || !others.is_empty() {
             return Err(BaseError::conflict("install.version_conflict", "another version of the package is on the instance")
@@ -387,10 +422,6 @@ impl Store {
                 .with("version", version.clone())
                 .with("present", here.or_else(|| others.first().map(|o| text(&o.2, "version"))).unwrap_or_default())
                 .hint("the operator confirms the change of version for all tenants"));
-        }
-        let mine = self.live_rows(&**c, ctx.tenant, INSTALL, "x.\"name\"=$2 AND x.\"state\"<>'failed'", &[&name]).await?;
-        if let Some((id, _)) = mine.first() {
-            return Err(BaseError::conflict("install.exists", "the tenant has an install of this module").with("install", id.to_string()));
         }
         let inactive = self.inactive_modules(&**c, ctx.tenant).await?;
         for r in &entry.requires {
@@ -400,7 +431,7 @@ impl Store {
                 return Err(BaseError::conflict("install.requires", "a module the package requires is neither active nor being installed in the tenant").with("name", name.to_string()).with("requires", r.clone()));
             }
         }
-        let present = here.is_some();
+        let present = self.present(name, &version).await?;
         let active = present && !inactive.contains(name);
         if !present {
             let n: i64 = c
@@ -503,7 +534,7 @@ impl Store {
             self.installs_any(&**c, "x.\"state\" = ANY($1)", &[&OPEN.iter().map(|s| s.to_string()).collect::<Vec<_>>()]).await?
         };
         for (tenant, id, v) in open {
-            if self.version_here(&text(&v, "name")).await?.as_deref() == Some(text(&v, "version").as_str()) {
+            if self.present(&text(&v, "name"), &text(&v, "version")).await? {
                 self.carry_out(tenant, id).await?;
             }
         }
@@ -583,7 +614,7 @@ impl Store {
         let mut w = self.begin_in(ctx.tenant, ctx.root, &actor, ctx.tenant == op).await?;
         let (_, v) = self.live_rows(w.sess.client(), ctx.tenant, INSTALL, "x.object_id=$2", &[&uid]).await?.into_iter().next().ok_or_else(|| install_not_found(id))?;
         let name = text(&v, "name");
-        if self.model.catalog.modules.iter().any(|m| m.name == name && m.mandatory.active_in(ctx.development)) {
+        if self.model.catalog.modules.iter().any(|m| m.name == name && m.mandatory.in_tenant(ctx.development)) {
             return Err(BaseError::conflict("install.mandatory", "a mandatory module stays").with("name", name));
         }
         if text(&v, "state") == "active" {
@@ -651,7 +682,7 @@ impl Store {
             other_line(w.sess.client(), op, h.auth.account, &format!("host:{}", h.name), &format!("install.{st}"), &format!("{uid} {}", text(&v, "name"))).await?;
         }
         self.op_end(w, &actor, &format!("install.{st}"), &format!("{uid} {}@{}", text(&v, "name"), text(&v, "version"))).await?;
-        if st == "syncing" && self.version_here(&text(&v, "name")).await?.as_deref() == Some(text(&v, "version").as_str()) {
+        if st == "syncing" && self.present(&text(&v, "name"), &text(&v, "version")).await? {
             self.carry_out(tenant, uid).await?;
         }
         self.install_view(tenant, uid).await
@@ -694,7 +725,7 @@ impl Store {
         }
         let open = self.installs_any(c, "x.\"state\" = ANY($1) AND coalesce(x.\"newPackage\", false)", &[&OPEN.iter().map(|s| s.to_string()).collect::<Vec<_>>()]).await?;
         let names = self.tenant_names().await?;
-        let mut groups: std::collections::BTreeMap<(String, String), Vec<(Uuid, Uuid, Value)>> = Default::default();
+        let mut groups: std::collections::BTreeMap<(String, String), Vec<TenantInstall>> = Default::default();
         for (t, id, v) in open {
             groups.entry((text(&v, "name"), text(&v, "version"))).or_default().push((t, id, v));
         }
@@ -756,6 +787,8 @@ mod tests {
         assert_eq!(version_cmp("1.2.0", "1.2.0"), Equal);
         assert_eq!(version_cmp("1.2", "1.2.1"), Less);
         assert_eq!(version_cmp("2.0.0", "2.0.0-rc1"), Greater);
+        assert_eq!(version_cmp("2.0.0-rc.2", "2.0.0-rc.10"), Less);
+        assert_eq!(version_cmp("2.0.0+b1", "2.0.0"), Equal);
     }
 
     #[test]

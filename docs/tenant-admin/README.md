@@ -31,6 +31,24 @@ modules that are not active do not exist for the tenant.
 
 The mandatory modules `tasks` (tasks and deadlines) and `dms` (documents) are active from the start.
 
+### Installing a module
+
+With an instance that has an operator tenant you request modules yourself. `GET /v1/registry`
+lists what the operator offers (an empty list says `nothing_offered`). `POST /v1/installs`
+`{"name": "dms"}` (or with `"version"`) requests it; `GET /v1/installs` shows the state. In the
+`i3cm` mount the same is `ls _registry`, `mv _registry/dms _installed/dms` (or
+`_installed/dms@1.2.0`) and `rm _installed/dms`; refusals are in `/.i3cm-errors`.
+
+* A module whose package is already on the instance is active at once.
+* A new package waits until the operator's restart window, or until the operator confirms it,
+  because the restart interrupts every tenant. Your tenant requests at most 3 new packages a day.
+* You can take an install back while it is not active; an active module stays (modules cannot be
+  deactivated yet), and so do mandatory ones.
+* Besides you, an account that holds the profile `base:installer` itself may install, for example
+  an agent you trust with it. Assign it like any profile.
+
+Every request, every step of the host and the activation are in your audit.
+
 ## Groups
 
 Groups are objects of type `base:Group`; membership is an object `base:GroupMembership` between a group

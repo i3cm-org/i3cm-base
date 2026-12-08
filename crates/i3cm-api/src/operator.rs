@@ -47,6 +47,9 @@ pub fn router(store: Store, secret: Option<String>) -> Router {
         .route("/v1/operator/hosts/me/token/renew", post(host_token_renew))
         .route("/v1/operator/hosts/me/deployments/{id}/token", post(bridge_token))
         .route("/v1/operator/hosts/me/deployments/{id}/token/ack", post(bridge_ack))
+        .route("/v1/operator/registry/{source}", put(registry_put))
+        .route("/v1/operator/registry/{source}/{name}/{version}", axum::routing::patch(registry_offer))
+        .route("/v1/operator/installs/{id}", axum::routing::patch(install_patch))
         .with_state(St { store, secret })
 }
 
@@ -277,4 +280,37 @@ async fn bridge_ack(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, 
     let b = object_body(body, "{\"tokenId\"}")?;
     let token = b.get("tokenId").and_then(Value::as_str).unwrap_or("");
     Ok(Json(st.store.bridge_ack(&c, &id, token).await?))
+}
+
+/// `PUT /v1/operator/registry/{source}` (`{"listVersion", "entries"}`): the controller writes the
+/// list of a source.
+async fn registry_put(State(st): State<St>, h: HeaderMap, Path(source): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+    let c = host_caller(&st, &h).await?;
+    let b = object_body(body, "{\"listVersion\", \"entries\"}")?;
+    Ok(Json(st.store.registry_put(&c, &source, &Value::Object(b)).await?))
+}
+
+/// `PATCH /v1/operator/registry/{source}/{name}/{version}` (`{"offered"}`): an operator offers an
+/// entry or takes the offer back.
+async fn registry_offer(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path((source, name, version)): Path<(String, String, String)>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
+    let c = caller(&st, &h).await?;
+    let b = object_body(body, "{\"offered\": true | false}")?;
+    Ok(Json(st.store.registry_offer(&c, &source, &name, &version, &b).await?))
+}
+
+/// `PATCH /v1/operator/installs/{id}`: the controller moves an install on (`{"state", "error"?,
+/// "next"?}`), an operator confirms its restart (`{"confirmRestart": true}`).
+async fn install_patch(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+    let b = object_body(body, "{\"state\", \"error\"?, \"next\"?} or {\"confirmRestart\": true}")?;
+    if b.contains_key("confirmRestart") {
+        let c = caller(&st, &h).await?;
+        return Ok(Json(st.store.install_confirm(&c, &id, &b).await?));
+    }
+    let c = host_caller(&st, &h).await?;
+    Ok(Json(st.store.install_progress(&c, &id, &b).await?))
 }

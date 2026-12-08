@@ -216,7 +216,7 @@ struct Mods {
 /// line), `host-objects` (hosts, deployments and the bridge for drone tokens), `operator-tenant`
 /// (operator tenant, `base:operator`, operator sessions), `ui-pages`
 /// (`GET /v1/ui/pages`).
-pub const FEATURES: &[&str] = &["cli-out", "host-objects", "operator-tenant", "solo-http", "ui-pages"];
+pub const FEATURES: &[&str] = &["cli-out", "host-objects", "install-objects", "operator-tenant", "solo-http", "ui-pages"];
 
 /// The API with the WebAssembly runtime for module operations and hooks.
 pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
@@ -421,6 +421,9 @@ fn base_router(store: Store) -> Router {
         .route("/v1/drones/{id}/deactivate", post(drone_deactivate))
         .route("/v1/drones/{id}/activate", post(drone_activate))
         .route("/v1/drones/{id}/rotate-token", post(drone_rotate))
+        .route("/v1/registry", get(registry_offered))
+        .route("/v1/installs", get(installs).post(install_create))
+        .route("/v1/installs/{id}", get(install_get).delete(install_delete))
         .route("/v1/workers", get(workers))
         .route("/v1/generators", post(create_generator).get(generators))
         .route("/v1/generators/notices", get(generator_notices))
@@ -1399,6 +1402,42 @@ async fn worker_package(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
 struct RotateBody {
     #[serde(default)]
     ttl: Option<i64>,
+}
+
+/// `GET /v1/registry`: what the operator offers, for every signed-in caller.
+async fn registry_offered(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.registry_offered(&r.ctx).await?))
+}
+
+#[derive(serde::Deserialize)]
+struct InstallBody {
+    name: String,
+    version: Option<String>,
+}
+
+/// `POST /v1/installs` (`{"name", "version"?}`): install a module for the tenant.
+async fn install_create(State(s): State<Store>, h: HeaderMap, Json(b): Json<InstallBody>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.install_create(&r.ctx, &b.name, b.version.as_deref()).await?))
+}
+
+/// `GET /v1/installs`: the tenant's installs.
+async fn installs(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.installs(&r.ctx).await?))
+}
+
+/// `GET /v1/installs/{id}`.
+async fn install_get(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.install_get(&r.ctx, &id).await?))
+}
+
+/// `DELETE /v1/installs/{id}`: take an install back while it is not active.
+async fn install_delete(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.install_delete(&r.ctx, &id).await?))
 }
 
 async fn drone_rotate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, b: Option<Json<RotateBody>>) -> R<Json<Value>> {
