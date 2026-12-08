@@ -80,6 +80,62 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Features:** `GET /v1/version` names `features` (`cli-out`, `host-objects`, `operator-tenant`,
   `solo-http`, `ui-pages`).
 
+- **Features:** `GET /v1/version` names `features` (`cli-out`, `operator-tenant`, `solo-http`,
+  `ui-pages`).
+- **View providers for default views:** `@defaultView({ …, provider: "op" })` names a data-source
+  operation of the type's module that assembles display values and fields from other attributes
+  and linked objects. The kernel calls it once per type with the objects of a request that are not
+  cached (`POST /v1/objects/default-views`, `GET /v1/objects/{id}/default-views`, the search hits),
+  in the caller's identity and read only, within 2 s for the whole request, at most a quarter of
+  the database pool at once, with 64 MiB of memory. Its values fill the name and description
+  messages (masked like attributes); its fields come as `fields: [{"key", "label", "value"}]`,
+  labelled by `<ns>-<Type>--field-<key>`. When it fails, writes, answers badly or runs out of
+  time, the entry is the declared view and `provider.state` says `failed` or `timeout`, with the
+  kernel's `error` and, for the module's own error, `moduleError`. Answers are reused per caller
+  and rights for at most 60 s (failures 30 s) while nothing is committed in the tenant.
+  `views=declared` skips the providers (`skipped`). typecat and the server refuse a provider that
+  is no data source of the module (`defaultView.provider_unknown`,
+  `defaultView.provider_not_data_source`). No new WIT function; the example module's
+  `example:Note` shows the title of the note above it and the number of notes below it
+  ([0031](docs/decisions/0031-view-providers-assemble-default-views-with-the-callers-rights.md)).
+- **Changed:** every entry of the default views carries `fields` (`[]` without a provider) and
+  `provider` (`null` without one).
+- **Changed:** every order with `hide` or `unhide` now takes a number of its tenant's sequence,
+  also when it changes nothing (hiding a hidden object, showing a visible one). The number is the
+  order's `txn`; it is no version of the object (`_version` and `ETag` stay), so versions written
+  afterwards may skip it. Answers kept while the tenant is unchanged (view providers) start
+  afresh.
+- **Changed:** module code that computes without calling the host gives its thread back at every
+  10 ms tick until its deadline, instead of holding it until the deadline traps.
+
+- **Features:** `GET /v1/version` names `features` (`agent-panes`, `cli-out`, `operator-tenant`,
+  `solo-http`, `ui-pages`).
+- **Operations only a request starts:** an operation declared `directOnly: true` runs only when an
+  account starts it with a request of its own (`POST /v1/modules/{m}/ops/{op}`, a function at a
+  node); module code calling it (also its own module, also after
+  `impersonate`), hooks, schedules and generators get 409 `operation.direct_only`.
+  `humanOnly: true` also needs a person: agent accounts, drones and module carriers get 409
+  `operation.human_only`. The device cookie and tokens made in a browser session count as the
+  person here. typecat refuses such an operation as `hookOnly`, as a hook's or a schedule's operation
+  (`typecat.direct_only_hook`, `typecat.direct_only_schedule`); the server checks the same at load
+  (`operation.direct_only`)
+  ([0030](docs/decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
+- **Panes of agents:** a module declares `export const pane = { type, show, keys }` (a type of
+  its own with exactly one reference to `base:AgentAccount`, two `directOnly` or `humanOnly`
+  operations; typecat `pane.bad_type`, `pane.agent_ref`, `pane.unknown_operation`,
+  `pane.not_direct`). The agent registers its pane: only a link the agent account wrote itself
+  counts. `GET /v1/agents/{a}/pane` runs `show` with `read` on the agent's pane object,
+  `POST /v1/agents/{a}/pane/keys` (`{"keys", "enter"?}`, at most 1,024 characters,
+  `pane.keys_too_long`) runs `keys` with `write` on it, both in the caller's identity and with
+  the object looked up again inside the operation's order. Typing refuses the device cookie and
+  tokens made in a browser session (403 `pane.token_required`). The two operations run only from
+  these routes (409 `operation.pane_only` elsewhere). Every input stands word for word in the
+  audit trail (`pane.keys`); a snapshot leaves a line without content (`pane.show`), written
+  before it is taken, at most one a minute per caller and agent. Without a readable pane object
+  `pane.no_provider` (404), with several `pane.ambiguous` (409). Command line:
+  `i3cm showpane <agent-account-id>`, `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`
+  (`-` reads standard input).
+
 ## 0.12.2 (2026-12-08)
 
 - **Hidden objects:** the right kind `hide` (on types and rooms like `freeze`) lets a caller hide

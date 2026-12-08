@@ -530,6 +530,34 @@ test("operations for hooks only: kept in the catalog, need a hook, never schedul
   assert.throws(() => buildCatalog(base(`[{ name: "h", hookOnly: true, dataSource: true }]`, `[{ type: "m:A", on: "update", op: "h" }]`)), (e) => e.id === "typecat.hook_only_data_source");
 });
 
+test("operations only a request starts: kept in the catalog, never hooks or schedules; panes need them and one reference to an agent", () => {
+  const base = (ops, { hooks = "[]", schedules = "[]", pane = "", attr = `agent?: Ref<AgentAccount, "panes">;` } = {}) => tmpTypes({
+    "base/module.ts": mod("base"),
+    "base/t.ts": `import { ns } from "../lib";\n@ns("base") export class Account { login?: string; }\n@ns("base") export class AgentAccount extends Account {}\n@ns("base") export class DroneAccount extends AgentAccount {}\n`,
+    "modules/m/module.ts": `export const module = { name: "m", requires: ["base"] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = ${ops};\nexport const hooks = ${hooks};\nexport const schedules = ${schedules};\n${pane}`,
+    "modules/m/t.ts": `import { ns, Ref } from "../../lib";\nimport { AgentAccount, DroneAccount } from "../../base/t";\n@ns("m") export class P { ${attr} }\n@ns("m") export class Other { s?: string; }\n`,
+  });
+  const ops = `[{ name: "s", directOnly: true }, { name: "k", humanOnly: true }, { name: "plain" }]`;
+  const pane = (p) => `export const pane = ${p};\n`;
+  const cat = buildCatalog(base(ops, { pane: pane(`{ type: "P", show: "s", keys: "k" }`) }));
+  const m = cat.modules.find((x) => x.name === "m");
+  assert.deepEqual(m.operations.map((o) => [o.name, o.directOnly ?? false, o.humanOnly ?? false]), [["s", true, false], ["k", false, true], ["plain", false, false]]);
+  assert.deepEqual(m.pane, { type: "m:P", show: "s", keys: "k" });
+  assert.ok(!("pane" in buildCatalog(base(ops)).modules.find((x) => x.name === "m")), "no pane unless declared");
+  assert.throws(() => buildCatalog(base(`[{ name: "s", directOnly: true, hookOnly: true }]`, { hooks: `[{ type: "m:P", on: "update", op: "s" }]` })), (e) => e.id === "typecat.direct_only_hook");
+  assert.throws(() => buildCatalog(base(ops, { hooks: `[{ type: "m:P", on: "update", op: "k" }]` })), (e) => e.id === "typecat.direct_only_hook");
+  assert.throws(() => buildCatalog(base(ops, { schedules: `[{ op: "s", rrule: "FREQ=DAILY" }]` })), (e) => e.id === "typecat.direct_only_schedule");
+  // the operations behind a pane are directOnly
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "m:P", show: "s", keys: "plain" }`) })), (e) => e.id === "pane.not_direct");
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "m:P", show: "s", keys: "nope" }`) })), (e) => e.id === "pane.unknown_operation");
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "base:AgentAccount", show: "s", keys: "k" }`) })), (e) => e.id === "pane.bad_type");
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "m:P", show: "s" }`) })), (e) => e.id === "pane.bad_type");
+  // exactly one reference to an agent account (a subtype counts)
+  assert.ok(buildCatalog(base(ops, { pane: pane(`{ type: "m:P", show: "s", keys: "k" }`), attr: `drone?: Ref<DroneAccount, "dronePanes">;` })));
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "m:Other", show: "s", keys: "k" }`) })), (e) => e.id === "pane.agent_ref");
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "m:P", show: "s", keys: "k" }`), attr: `a?: Ref<AgentAccount, "panesA">; b?: Ref<DroneAccount, "panesB">;` })), (e) => e.id === "pane.agent_ref");
+});
+
 test("a module a run depends on is read from its package or registry entry, checked against its checksums", () => {
   const sampleRepo = path.resolve(here, "../../../tests/modules/sample");
   const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pkg-"));
@@ -1085,6 +1113,26 @@ test("default views against the build: iconRule, views, texts and weight are che
   assert.deepEqual(ids(two([], "m:A")), ["defaultView.view_unknown"]);
   assert.deepEqual(ids(two(["o"], "m:A")), []);
   assert.deepEqual(ids(two(["o"], "o:X")), ["defaultView.view_type"]);
+});
+
+test("a view provider is a data-source operation of the module that declares the type", () => {
+  const withOps = (deco, ops) => tmpTypes({
+    "modules/m/module.ts": dvModule("m") + `export const operations = ${ops};\n`,
+    "modules/m/t.ts": `import { ns, defaultView } from "../../lib";\n${deco}\n@ns("m") export class A { title!: string; }\n@ns("m") export class B extends A {}\n`,
+    "modules/m/i18n/en.ftl": "m-A-name = { $title }\nm-A--view-description = *{ $title }*\n",
+    "modules/m/ui/icons/a.svg": SVG(),
+  });
+  const source = `[{ name: "describe", dataSource: true }, { name: "write" }]`;
+  const dir = withOps(`@defaultView({ icon: "a.svg", provider: "describe" })`, source);
+  assert.deepEqual(ids(dir), []);
+  const cat = buildCatalog(dir);
+  assert.equal(cat.types.find((x) => x.name === "m:A").defaultView.provider, "m:describe", "kept qualified");
+  assert.equal(cat.types.find((x) => x.name === "m:B").defaultView, undefined, "inherited at run time");
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "m:describe" })`, source)), []);
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "nope" })`, source)), ["defaultView.provider_unknown"]);
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "o:describe" })`, source)), ["defaultView.provider_unknown"]);
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "write" })`, source)), ["defaultView.provider_not_data_source"]);
+  assert.throws(() => buildCatalog(withOps(`@defaultView({ icon: "a.svg", provider: 7 } as any)`, source)), /defaultView.bad_definition|provider/);
 });
 
 test("pack carries the checked icons under ui/<name>/icons/ and refuses other files there", () => {

@@ -39,12 +39,20 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | objects per request for default views (`MAX_DEFAULT_VIEWS`) | 200 | one answer stays small; the queries do not grow with the objects | `objects.too_many` |
+| time of the view providers of one request together (`PROVIDER_BUDGET`) | 2 s | a slow module must not hold up a list | — (the declared view, `provider.state` `timeout`) |
+| view providers running at once per process (`provider_slots`) | a quarter of the database pool, at least 1 | a call holds a connection beside the request's; lists must not drain the pool | — (`timeout`, `provider.error` `defaultView.provider_busy`) |
+| linear memory of a view provider's frame (`PROVIDER_MEMORY`) | 64 MiB | a provider must not take the server's memory | — (`failed`, `module.trap`) |
+| input of a view provider: one attribute value / one call (`MAX_PROVIDER_INPUT_VALUE`, `MAX_PROVIDER_INPUT`) | 4 KiB of JSON (larger values are left out) / 1 MiB | long texts are not copied into every call | — (`failed`, `defaultView.provider_input_too_large`) |
+| reuse of a view provider's answer (`PROVIDER_CACHE_AGE`, `PROVIDER_FAILURE_AGE`, `PROVIDER_CACHE_ENTRIES`) | 60 s, failures and timeouts 30 s, only while the number of the tenant's sequence and the caller's rights are the same; at most 50,000 objects and 64 MiB per process (`PROVIDER_CACHE_BYTES`), the oldest go first | repeated lists cost no module call | — |
+| values / fields per object from a view provider (`MAX_PROVIDER_VALUES`, `MAX_PROVIDER_FIELDS`), their names, text of one (`MAX_PROVIDER_TEXT`), answer of one call (`MAX_PROVIDER_ANSWER`) | 50 / 20, names of at most 64 characters, 1000 characters, 1 MiB | one entry stays small | — (the declared view, `provider.error` `defaultView.provider_bad_answer`) |
+| module error id in `provider.moduleError` (`MAX_MODULE_ERROR_ID`) | 64 characters of letters, digits and `_.:-` | a module's text must not pose as a kernel error or carry mark-up | — (`invalid`) |
 | size of an icon of a default view (`MAX_ICON_BYTES`, typecat and server) | 32 KiB | icons are small vector drawings, carried in the catalog | `icon.too_large` (typecat) |
 | matching index rows ranked per configuration (`RANK_CAP`) | 10 000 | a word in every object still answers fast | — (`totalAtLeast`, `"ranked": "partial"`) |
 | hits per page of the search | 1 to 100, default 20 | | `value.out_of_range` |
 | text of a QR code (`MAX_QR_TEXT_BYTES`) | 2048 bytes (UTF-8); at level Q at most 1663, at H at most 1273 bytes of arbitrary text (texts of digits or upper case letters only fit more) | readable symbols | `qr.too_large` (with `ecLevel`, `maxBytes`) |
 | request for a QR code (`MAX_QR_REQUEST_BYTES`) | 16 KiB | | 413 `request.too_large` (`POST /v1/qr`), `qr.too_large` (module code) |
 | payload of a transfer (EPC QR code, GiroCode) (`MAX_EPC_PAYLOAD_BYTES`) | 331 bytes (UTF-8), as EPC069-12 sets | readers of banking apps | `qr.too_large` |
+| characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server) |
 | wait for tenant-wide setup (module sync, tenant creation, profile assignment) held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
@@ -131,7 +139,8 @@ written; the server repeats such an order once by itself, clients may repeat it 
 same `Idempotency-Key`. Linking can end the same way, also for the object at a lookup end (see
 [References](#references-rights-and-deletion)). Versions therefore form a clean chain per object, and each committed
 writing transaction gets the next number of its tenant's sequence, taken right before the commit
-(gap-free, in commit order; read-only orders and refused orders take none). A dry run reports
+(gap-free, in commit order; read-only orders and refused orders take none; orders with `hide` or
+`unhide` take one though they write no version, see [Hiding](#hiding)). A dry run reports
 the number it would have taken; it is not committed and never becomes a version. Keep orders
 short: an operation holds what it locked until its order ends.
 
@@ -564,7 +573,7 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
 
 ## Idempotent requests
 
-`POST /v1/orders` and `POST /v1/modules/{name}/ops/{op}` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, e.g. a
+`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, e.g. a
 UUID). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
 writes nothing. For orders and module operations the answer is stored in the same transaction as
@@ -614,13 +623,14 @@ fresh key with every order.
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `cli-out`, `host-objects`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-panes`, `cli-out`, `host-objects`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
 | `GET /v1/aspects/{aspect}/path?node=` | the chain of nodes from the top of the view down to `node` (to open a tree at a node) |
 | `GET /v1/aspects/{aspect}/node?node=` | details: name, description, attributes, files, tabs, functions (each `{name, label}` with `op` or `url`) |
 | `POST /v1/aspects/{aspect}/function?node=&name=` | run a function of a node that names an operation, see [Functions of a node](#functions-of-a-node) |
+| `GET /v1/agents/{a}/pane`, `POST /v1/agents/{a}/pane/keys` | a snapshot of an agent's pane, and typing into it, through the module that offers it, see [Panes of agents](#panes-of-agents) |
 | `POST /v1/aspects/{aspect}/locate` | where objects stand in the view: `{"ids": [...]}`, see [Locating objects](#locating-objects) |
 | `GET /v1/aspects/{aspect}/data?node=o:<id>` | the data of an object node as raw values, with the rights of the view: `{"aspect", "node", "id", "types", "attributes": {key: [values]}, "tabs": {key: [{"node", "id", "cells": {key: [values]}}]}}`, keys as the aspect names its attributes, tabs and columns; rows the caller cannot read are absent; a group node is `aspect.bad_node` |
 | `GET /v1/aspects/{aspect}/file?node=&name=` | a file of a node |
@@ -805,6 +815,7 @@ in the transaction of their order: what is committed is found, what an open orde
 | `all` | `true`: the index rows of types without a [default view](#default-views) count too. Without it a row counts only where the object carries a type with a default view that is the row's type part or a subtype of it: a word only in a type without one is not found, even if the object has another type with a default view. With `types`, only the named types (and subtypes) that have a default view are searched; naming only types without one gives no hits, with the warning `search.no_default_view`, unless `all=true`. `total` counts the same way. Module code searches with `all=true` unless it says otherwise |
 | `limit` | 1 to 100, default 20 (`value.out_of_range`) |
 | `after` | the marker of the next page, from the header `I3cm-Next` of the previous answer |
+| `views` | `declared`: the hits' default views without running [view providers](#default-views) (`provider.state` `skipped`) |
 
 The answer:
 
@@ -908,19 +919,21 @@ How objects show in a mixed list (search hits, the header of a viewer, any list 
 readable type with a [default view](types.md#default-views) one entry with icon, display name,
 description and the views to open the object in.
 
-`GET /v1/objects/{id}/default-views?all=&aspect=` for one object; `404 object.not_found` when the
+`GET /v1/objects/{id}/default-views?all=&aspect=&views=` for one object; `404 object.not_found` when the
 caller may read none of its types (or it is deleted or unknown).
 
 ```json
 {"id": "…", "entries": [
   {"type": "mail:Mail", "implied": false, "general": false,
    "icon": "/v1/ui/modules/mail/icons/mail-open.svg", "iconWeight": 500,
-   "displayName": "Invoice March", "description": "From **billing\\@example\\.org**, received …",
-   "views": [{"aspect": "mail:threads", "label": "Threads", "node": "o:<id>", "href": "#a=mail:threads&n=o:<id>"}]}
+   "displayName": "Invoice March", "description": "From **Billing department**, received …",
+   "views": [{"aspect": "mail:threads", "label": "Threads", "node": "o:<id>", "href": "#a=mail:threads&n=o:<id>"}],
+   "fields": [{"key": "sender", "label": "Sender", "value": "Billing department"}],
+   "provider": {"op": "mail:describeMail", "state": "ok", "cached": false}}
 ]}
 ```
 
-`POST /v1/objects/default-views` with `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` for at
+`POST /v1/objects/default-views` with `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect", "views"?: "declared"}` for at
 most 200 objects (`objects.too_many`): `{"objects": [{"id", "entries"}], "missing": [ids]}` in the
 order asked, each id once. The route only reads: no `Idempotency-Key` (it is marked `x-read-only` in
 `openapi.json`).
@@ -949,8 +962,41 @@ order asked, each id once. The route only reads: no `Idempotency-Key` (it is mar
 * Types and views of modules that are not active in the tenant do not exist here, not even with
   `all`. Frozen objects show as others.
 * The number of queries does not depend on the number of objects: one for the types, one per type
-  part and one per view named, so it grows with the kinds of objects in the list; no module code
-  runs and nothing is written.
+  part and one per view named, so it grows with the kinds of objects in the list. Nothing is
+  written. Module code runs only for types whose default view names a view provider (below).
+* `fields` and `provider` come from the **view provider** of the type's default view
+  ([types](types.md#view-providers)): without one, `fields` is `[]` and `provider` is `null`. The
+  kernel calls each provider once per type for all objects of the request that are not cached, in
+  the caller's identity and read only; its values fill the name and the description, its fields
+  come as `{"key", "label", "value"}` in plain text (render them as text, never as mark-up). `ok`
+  with `fields: []` is possible: the provider left the object out or gave no fields.
+* `provider` is `{"op": "ns:op", "state", "cached", "error"?, "moduleError"?}`. `state` is `ok`,
+  `failed`, `timeout` or `skipped`; `cached` is `true` when the outcome was reused (an answer for
+  60 s, a failure or timeout for 30 s); `error`, a kernel error id, comes only with `failed` and
+  `timeout`. `timeout` comes with `module.timeout` (the provider ran out of time),
+  `defaultView.provider_budget` (the request's 2 s were used up before it ran) or
+  `defaultView.provider_busy` (no free slot in time); every other error is `failed`:
+  `module.read_only` (it tried to write), `module.trap`, `defaultView.provider_bad_answer` (its
+  answer named an object it was not given or broke a limit),
+  `defaultView.provider_input_too_large`, `module.no_runtime`, `module.inactive`, or
+  `defaultView.provider_failed` when the module returned an error itself; its id then comes in
+  `moduleError` (letters, digits and `_.:-`, at most 64 characters, else `invalid`). With any of
+  them the entry is the declared one: name and description from the attributes alone, no fields.
+  The request itself answers 200. `error` and `moduleError` are for logs and tooltips, not texts
+  for the user.
+* `views=declared` (query parameter, or `"views": "declared"` in the body; also on
+  `GET /v1/search`) gives the declared views without running any provider: `provider.state`
+  `skipped`, `fields: []`. A client can show the list at once and ask again for the full views;
+  any other value of `views` is `400 value.out_of_range`.
+* A provider reads what the caller may read and nothing more: a linked object the caller may not
+  read does not exist for it; a hidden one exists only for a caller who may hide it, and in its
+  lists (reference ends, queries) only when the request asked with `?hidden=true`. Answers are
+  reused per caller and the caller's rights as loaded for the request (carriers, profiles, rooms,
+  inactive modules, hiding settings), whether the person made the request itself (as for
+  `person-settings`, [modules](modules.md)), language, aspect and `hidden`, for at most 60 s, and
+  only while nothing was committed in the tenant since (any write, an assignment, hiding or showing
+  an object, a module activated or deactivated). What is not committed in the tenant (the clock,
+  other tenants, the outside world) is seen once the answer has aged out.
 * The icons answer with a strong `ETag` (`If-None-Match` gives 304) and a
   `Content-Security-Policy` of `default-src 'none'; sandbox`, as does every SVG file of the
   modules' UI.
@@ -1193,7 +1239,11 @@ read.
   notice a hide, and the versions list shows nothing of it; the audit trail records it: each
   change writes an audit line (`hide` or `unhide`) with the identity that acted. Placements stay
   as they are. Hiding a hidden object again changes nothing, its reason included (to change the
-  reason, show it and hide it again); showing a visible object changes nothing either.
+  reason, show it and hide it again); showing a visible object changes nothing either. Every order
+  with `hide` or `unhide`, even one that changes nothing, takes the next number of the tenant's
+  sequence as its `txn` (it is no version of the object, so versions written afterwards may skip
+  it), so answers kept while the tenant is unchanged, such as those of view providers, start
+  afresh.
 * The object then carries `"hidden": {"at", "by", "onBehalfOf", "reason"}`: when, `by` the
   account that hid it (the carrier when module code hid it with `impersonate`), `onBehalfOf` the
   caller of that module operation (otherwise `null`), and why.
@@ -1414,7 +1464,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 | `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module loaded from the image's bundle (also one that replaced a package installed earlier) or without a package carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
-| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)) |
+| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)). An operation declared `directOnly` runs only here, at a function of a node and at the pane routes, never from module code, a hook, a schedule or a generator (`operation.direct_only`, 409); one declared `humanOnly` also only for a person (`operation.human_only`, 409, for agents, drones and module carriers). The module list does not show these flags. The two operations a module names in its `pane` declaration run only from the [pane routes](#panes-of-agents) (`operation.pane_only`, 409, here) |
 | `GET /v1/modules` (settings, colors) | Each module also carries `color` (`{"start": n}`, the number it starts at in the color scheme, 0 when it names none), `settingsType` and `configType` (its subtypes of `base:PersonSettings` and `base:ModuleConfig`, or null) |
 | `GET /v1/modules/{name}/config` | The module's configuration in the tenant ([below](#configuration-of-a-module)) |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
@@ -1528,6 +1578,63 @@ or operator session, [operator surface](#operator-surface)): `module`, `moduleTi
 sorted by module, a module's pages in the order it declares them, of every loaded module (a
 module left out at the start lists none). The pages are declared and listed only; no module code is
 loaded for them.
+
+### Panes of agents
+
+A module that runs agents declares itself the provider of their panes
+([modules](modules.md#panes-of-agents)): a type whose objects point to an agent account, and two
+operations marked `directOnly` (or `humanOnly`). The kernel routes to them:
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/agents/{a}/pane` | a snapshot: the provider's operation `show` with `{"agent", "object"}`; its answer as it is |
+| `POST /v1/agents/{a}/pane/keys` | `{"keys": "...", "enter"?: false}`: typing into the pane: the operation `keys` with `{"agent", "object", "keys", "enter"}`; its answer as it is |
+
+* `{a}` is the id of the agent account, not its login; there is no lookup by login. Tenant
+  administrators find the ids with `GET /v1/types/base:AgentAccount/objects`, drone accounts also
+  in `GET /v1/drones`.
+* **The agent registers its pane.** The kernel looks, in every active module that offers panes,
+  for objects of the provider's type that are linked to the account, and counts a link only when
+  the agent account wrote it itself (its own order, with its own token). A link anybody else made
+  to the agent is ignored: it can neither take the pane over nor make it ambiguous. Of those
+  objects, only the ones the caller reads count.
+* The kernel passes the agent and the object it resolved; nothing the caller sends besides `keys`
+  and `enter` reaches the operation. The operation runs in the caller's identity. Inside its order
+  the kernel looks the object up again and, for input, asks `write` again, so a right withdrawn
+  in the meantime stops the input.
+* Looking needs `read` on that object, typing also `write`. Rights come from the object's rooms as
+  always; the module gives whoever started an agent `write` on its object.
+* **Typing takes a token of the caller's own:** the device cookie, and a token made in a browser
+  session, get 403 `pane.token_required` at `POST …/pane/keys`, because page code of any module
+  runs in the same origin and could send them. The snapshot takes them. Agents and drones type
+  with their tokens like people.
+* The two operations run only from these routes: through `POST /v1/modules/{m}/ops/{op}`, a
+  function at a node or anywhere else they answer 409 `operation.pane_only` (a call from module
+  code: `operation.direct_only`).
+* **Audit.** Every input stands word for word in the audit trail: a line `pane.keys` with the
+  caller as identity and `{"agent", "keys", "enter"}` as target, written in the operation's own
+  order (an input whose operation fails, or that is refused before, leaves no line). Each part of a
+  split input is a line of its own. A snapshot leaves a line `pane.show` with `{"agent"}` and no
+  content, written before the snapshot is taken, at most one a minute per caller and agent,
+  counted per server process. Inputs reach every backup: type no secrets into a pane.
+* `POST …/pane/keys` takes an `Idempotency-Key` like an operation; the answer is stored in the
+  operation's order. The kernel checks the pane object and `write` before it looks at the key, so
+  a repeat after the right was withdrawn answers `rights.denied`, not the stored answer.
+* Errors:
+  * `pane.no_provider` (404): no active module offers a pane for the account, the agent registered
+    none, or the caller reads none of them (the same answer for all three);
+  * `rights.denied` (404): input without `write`;
+  * `pane.token_required` (403): input with the device cookie or a token made in a browser session;
+  * `pane.keys_too_long` (400): above 1,024 characters (not bytes), with `max` and `length`;
+  * `pane.ambiguous` (409, with `objects`, the ids found): the caller reads more than one pane
+    object the agent registered;
+  * `operation.human_only` (409): the provider marked its operation `humanOnly` and the caller is no
+    person;
+  * `module.upgrade_pending` (409) and the operation's own errors come back as from
+    `POST /v1/modules/{m}/ops/{op}`; `module.no_runtime` (404) on a server without module code.
+* Command line: `i3cm showpane <agent-account-id>` prints the answer's `text` (or the answer as
+  JSON); `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`, where `-` reads the input
+  from standard input (it then stays out of the process list and the shell history).
 
 ## Development tenants and source checks (studio)
 

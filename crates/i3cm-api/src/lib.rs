@@ -9,6 +9,7 @@ pub mod dev;
 mod icons;
 mod files;
 pub mod operator;
+mod pane;
 pub mod pages;
 pub mod session;
 pub mod wopi;
@@ -215,8 +216,8 @@ struct Mods {
 /// (sign-in over local HTTP on a single-user installation), `cli-out` (`--out` of the command
 /// line), `host-objects` (hosts, deployments and the bridge for drone tokens), `operator-tenant`
 /// (operator tenant, `base:operator`, operator sessions), `ui-pages`
-/// (`GET /v1/ui/pages`).
-pub const FEATURES: &[&str] = &["cli-out", "host-objects", "operator-tenant", "solo-http", "ui-pages"];
+/// (`GET /v1/ui/pages`), `agent-panes` (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`).
+pub const FEATURES: &[&str] = &["agent-panes", "cli-out", "host-objects", "operator-tenant", "solo-http", "ui-pages"];
 
 /// The API with the WebAssembly runtime for module operations and hooks.
 pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
@@ -232,6 +233,8 @@ pub fn router_full(store: Store, rt: Option<i3cm_wasm::Runtime>, operator_secret
         .route("/v1/modules/{m}/activate", post(activate))
         .route("/v1/modules/{m}/ops/{op}", post(module_op))
         .route("/v1/aspects/{a}/function", post(aspect_function))
+        .route("/v1/agents/{a}/pane", get(pane::show))
+        .route("/v1/agents/{a}/pane/keys", post(pane::keys))
         .route("/v1/modules/{m}/schedules/{op}/run", post(schedule_run))
         .route("/v1/modules/{m}/sources", get(module_sources))
         .route("/v1/modules/{m}/config", get(module_config))
@@ -1056,6 +1059,17 @@ struct DefaultViewQuery {
     #[serde(default, deserialize_with = "flag")]
     all: bool,
     aspect: Option<String>,
+    views: Option<String>,
+}
+
+/// `views=declared`: the default views as declared, without running view providers; any other
+/// value is refused.
+fn declared_views(v: Option<&str>) -> Result<bool, BaseError> {
+    match v.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some("declared") => Ok(true),
+        Some(other) => Err(BaseError::invalid("value.out_of_range", "views is declared or absent").with("views", other.to_string())),
+    }
 }
 
 /// A switch in a query string: `true`/`1` on, `false`/`0` or empty (`all=`) off.
@@ -1072,7 +1086,7 @@ fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
 /// the caller may not read is `404 object.not_found`.
 async fn default_views_one(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(q): Query<DefaultViewQuery>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let v = s.default_views(&r.ctx, &[id], q.all, q.aspect.as_deref(), &r.lang).await?;
+    let v = s.default_views_as(&r.ctx, &[id], q.all, q.aspect.as_deref(), &r.lang, declared_views(q.views.as_deref())?).await?;
     let Some(o) = v.objects.into_iter().next() else {
         return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()).into());
     };
@@ -1087,13 +1101,14 @@ struct DefaultViewsBody {
     #[serde(default)]
     all: bool,
     aspect: Option<String>,
+    views: Option<String>,
 }
 
-/// `POST /v1/objects/default-views {"ids", "all"?, "aspect"?}`: the default views of at most 200
+/// `POST /v1/objects/default-views {"ids", "all"?, "aspect"?, "views"?}`: the default views of at most 200
 /// objects, in the order asked; reads only.
 async fn default_views_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<DefaultViewsBody>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let v = s.default_views(&r.ctx, &b.ids, b.all, b.aspect.as_deref(), &r.lang).await?;
+    let v = s.default_views_as(&r.ctx, &b.ids, b.all, b.aspect.as_deref(), &r.lang, declared_views(b.views.as_deref())?).await?;
     let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
     content_language(&mut resp, &r.lang);
     Ok(resp)
@@ -1718,6 +1733,8 @@ struct SearchParams {
     prefix: bool,
     #[serde(default)]
     all: bool,
+    /// `declared`: the hits' default views without view providers.
+    views: Option<String>,
 }
 
 /// `GET /v1/search?q=…`: full-text search over the objects the caller may read, best first; the
@@ -1739,6 +1756,7 @@ async fn search(State(s): State<Store>, h: HeaderMap, Query(p): Query<SearchPara
         prefix: p.prefix,
         all: p.all,
         views: true,
+        declared: declared_views(p.views.as_deref())?,
     };
     if !(1..=100).contains(&q.limit) {
         return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 100").with("limit", q.limit).into());

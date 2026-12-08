@@ -609,6 +609,22 @@ export const filters: Record<string, FilterDef> = {
   (`typecat.hook_only_data_source`). The server checks the same when it loads the catalog
   (`operation.hook_only`), a generator cannot name such an operation (`module.hook_only`), and
   the module list (`GET /v1/modules`) leaves it out of `operations`.
+* An operation marked `directOnly: true` runs only when an account starts it with a request of its
+  own: `POST /v1/modules/{m}/ops/{op}` or a function at a node. Any account counts: a person (also
+  signed in through the browser), an agent, a drone. Module code calling it (`call`, `call-data`,
+  also from its own module and also after `impersonate`), a hook, a schedule and a generator are
+  refused with `operation.direct_only` (409) before it runs; module code that calls it gets that
+  error object with status 409, like any kernel error ([errors of module
+  code](#errors-of-module-code)). `humanOnly: true` means the same, and the account must be a
+  person's: agent accounts, drones and module carriers get `operation.human_only` (409). Mark
+  operations this way that act for the person beyond the tenant or that hand out rights through a
+  carrier: an agent asking with someone else's rights must not reach them. The module list
+  (`GET /v1/modules`) does not show the flags.
+  typecat refuses with `typecat.direct_only_hook` such an operation that is also `hookOnly`, and one
+  that a hook names; with `typecat.direct_only_schedule` one that a schedule names. The server runs
+  the same checks when it loads the catalog and answers both with `operation.direct_only`; a
+  generator cannot name such an operation either (`operation.direct_only`). See
+  [0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md).
 * Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
   parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
@@ -719,6 +735,140 @@ cd ops && cargo build --release --target wasm32-wasip2
 mkdir -p ../modules && cp target/wasm32-wasip2/release/<crate>.wasm ../modules/<module>.wasm
 i3cm-server serve --modules-dir ../modules
 ```
+
+### View providers
+
+A default view can name a data-source operation as its view provider
+(`@defaultView({ icon, provider: "describeMail" })`, see [types.md](types.md#view-providers)).
+The kernel calls it when a mixed list (the default views, the search) shows objects of the type,
+once per type with all objects of the page whose answer is not cached (possibly fewer than the
+page; after a change only some). Compute each object's values from that object and what it links
+to, never from the other objects of the call. The parameters:
+
+```json
+{"type": "mail:Mail", "lang": "de", "aspect": null,
+ "objects": [{"id": "…", "values": {"subject": "Invoice March", "status": "open", "…": "…"}}]}
+```
+
+`lang` is the language the answer is given in (from `Accept-Language`); `aspect` is the aspect the
+list was asked in (`aspect` of the request), else `null`. Field labels and messages are looked up
+in them; return language-dependent values in that language too. `values` are the attributes of the
+type and its supertypes that the caller may read, as the Fluent messages see them; a value whose
+JSON is larger than 4 KiB (a long text, a large structure) is left out, and a call whose input
+would exceed 1 MiB fails (`defaultView.provider_input_too_large`): read such values with `get` if
+you need them. The operation answers, for any of these objects:
+
+```json
+{"objects": {"<id>": {"values": {"senderName": "Billing department", "attachments": 2},
+                     "fields": [{"key": "sender", "value": "Billing department"}]}}}
+```
+
+* It runs in the identity of the person or agent who asked, never as the module's carrier, and it
+  only reads: a write is refused with `module.read_only`, and its transaction is rolled back.
+  Everything it reads goes through `get`, `query`, `ends` and the other host functions, so a
+  linked object the caller may not read is not there for it (`get` fails, `references` leave it
+  out); a hidden one is there only for a caller who may hide it, and in lists only when the
+  request asked with `?hidden=true`. Handle missing objects as a normal case.
+* `values`: text (at most 1000 characters), numbers, booleans or `null`, at most 50 per object,
+  names of at most 64 letters, digits and `_`, starting with a letter. They are variables of the type's name
+  and description messages, beside the attributes (a value overrides an attribute of the same
+  name), masked in the Markdown like any value. Return values, not mark-up: the message decides
+  what is emphasised.
+* `fields`: at most 20 per object, `key` as for values, `value` a text, number or boolean
+  (as text, at most 1000 characters), each key once. The label is the module's message
+  `<ns>-<Type>--field-<key>` (fallbacks in [types.md](types.md#view-providers); without any, the
+  key is shown). typecat does not check that the label exists.
+* An object left out of the answer gets no values and no fields; an answer that names an object
+  it was not given, carries other keys than `objects`, `values`, `fields`, `key` and `value`, gives
+  a field key twice, is larger than 1 MiB or breaks another limit is refused as a whole
+  (`defaultView.provider_bad_answer`).
+* All providers of one request have 2 s together (`PROVIDER_BUDGET`); the module's deadline is
+  what is left of them. Code that computes without calling the host still gives its thread back
+  every 10 ms and ends at the deadline. Its frame has at most 64 MiB of linear memory. At most a
+  quarter of the server's database pool (at least one) runs providers at once; a call that finds
+  no free slot within the budget is a `timeout` (`defaultView.provider_busy`). Read each linked
+  object once per page (several objects often share a sender or a project) and prefer one
+  `query` to many `get`s. The example module's `describeNote`
+  (`examples/example-module/ops/src/lib.rs`) reads 100 notes and their 10 notes above in about
+  0.1 s on a test machine.
+* What fails (an error, a trap, the time, a bad answer) leaves the declared view in place and
+  says so in `provider` of each entry; the server logs a warning with the module's error. An
+  error the module returns itself shows as `defaultView.provider_failed`, its id apart in
+  `provider.moduleError` (letters, digits and `_.:-`, at most 64 characters, else `invalid`).
+  Answers are reused for the same caller (and the same rights) while nothing is committed in the
+  tenant, for at most 60 s, failures and timeouts for 30 s. A provider must therefore not depend
+  on the clock to be right, nor on anything outside the tenant's data and the caller (another
+  tenant, a drone, the outside world): the cache only notices commits of this tenant. Code
+  replaced in a development tenant shows when the answers have aged out.
+* A client that wants the list at once, without providers, asks with `views=declared`.
+* The provider is an ordinary operation: anybody may also call it with
+  `POST /v1/modules/{m}/ops/{op}`, and it then reads with that caller's rights too.
+
+### Panes of agents
+
+A module that runs agents in terminal panes (as drones on hosts) lets people look at a pane and type
+into it through the kernel. It declares a type for the pane, with a reference to the agent account,
+and two operations:
+
+```ts
+// i3cm/types/session.ts
+import { ns, Ref } from "@i3cm/lib";
+import { AgentAccount } from "@i3cm/base";
+
+/** The pane of one agent; the agent creates it and links it to its own account. */
+@ns("runner")
+export class Session {
+  title?: string;
+  agent?: Ref<AgentAccount, "runner">;
+}
+
+// i3cm/module.ts
+import type { OperationDef, PaneDef, ProfileDef } from "@i3cm/lib";
+
+export const module = { name: "runner", requires: ["base"], version: "1.0.0" };
+export const profiles: ProfileDef[] = [
+  /** For the agents: register their own pane. */
+  { name: "agent", assign: "account", rights: [
+    { sign: "+", art: ["read", "write", "create"], types: ["runner:Session"], room: "root" },
+    { sign: "+", art: ["read"], types: ["base:AgentAccount"], room: "root" } ] },
+];
+export const operations: OperationDef[] = [
+  { name: "paneShow", directOnly: true },
+  { name: "paneKeys", directOnly: true },
+];
+export const pane: PaneDef = { type: "runner:Session", show: "paneShow", keys: "paneKeys" };
+```
+
+* **What typecat checks** (the server does the same when it loads the catalog):
+  * `pane.bad_type`: `pane` is not `{type, show, keys}` with three strings, or `type` is not a type
+    of this module;
+  * `pane.agent_ref`: the type (with its supertypes) has no reference, or more than one, to
+    `base:AgentAccount` or a subtype;
+  * `pane.unknown_operation`: `show` or `keys` names no operation of the module;
+  * `pane.not_direct`: one of them is neither `directOnly` nor `humanOnly`.
+* **The agent registers its pane:** its harness creates the object and links it to the agent's own
+  account, with the agent's token. The kernel counts a link only when the agent account wrote it;
+  links anybody else made to an agent are ignored. Give the agent a profile for this (as above),
+  and keep one registered object per agent that a caller can read: with several, the routes answer
+  `pane.ambiguous`.
+* **Who may look and type:** `GET /v1/agents/{a}/pane` needs `read` on the object,
+  `POST /v1/agents/{a}/pane/keys` `write`. The kernel adds no right of its own: put the object
+  where whoever starts the agent gets `write` (with the right to pass it on, if they may), and
+  others what they need. Input takes a token of the caller's own, never the browser sign-in
+  (`pane.token_required`), so the module's own pages can show a pane but not type into it.
+* **What the operations get:** `show` gets `{agent, object}`, `keys` gets
+  `{agent, object, keys, enter}`, as the kernel resolved them, in the caller's identity. They run
+  only from the pane routes: the operation route and everything else answer
+  `operation.pane_only`. Their answer goes back as it is; a snapshot that carries a string `text`
+  is printed as such by `i3cm showpane`.
+* **How the input reaches the agent** is the module's business (an object its drone works on, a
+  queue). The kernel writes every input word for word into the audit trail, in the operation's own
+  order (an input whose operation fails leaves no line). Inputs therefore stand in every backup:
+  say so in the page where people type. A snapshot leaves a line without content.
+* Errors at the routes: `pane.no_provider`, `rights.denied`, `pane.token_required`,
+  `pane.keys_too_long`, `pane.ambiguous`, `operation.human_only` (for a `humanOnly` operation and
+  a caller who is no person), and the operation's own errors; see
+  [api.md](api.md#panes-of-agents).
 
 ## The WIT interfaces as a package
 

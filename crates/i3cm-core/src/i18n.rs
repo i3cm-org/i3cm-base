@@ -258,6 +258,27 @@ impl I18n {
         String::new()
     }
 
+    /// The label of a field a view provider gave (`key`): `<ns>-<Type>--field-<key>` of the type
+    /// or, without one, of the nearest supertype (`chain`: the type first); in an aspect its
+    /// `<aspect>--<ns>-<Type>--field-<key>` first. In `lang`, else in the default language; `None`
+    /// without any (the caller shows the key).
+    pub fn field_label(&self, aspect: Option<&str>, lang: &str, chain: &[&str], key: &str) -> Option<String> {
+        let langs = if lang == DEFAULT_LANG { vec![lang] } else { vec![lang, DEFAULT_LANG] };
+        let none = Map::new();
+        for l in langs {
+            for t in chain {
+                let t = t.replace(':', "-");
+                if let Some(x) = aspect.and_then(|a| self.render(l, &format!("{}--{t}--field-{key}", a.replace(':', "-")), &none)) {
+                    return Some(x);
+                }
+                if let Some(x) = self.render(l, &format!("{t}--field-{key}"), &none) {
+                    return Some(x);
+                }
+            }
+        }
+        None
+    }
+
     /// (display name, description) of a type part.
     pub fn names(&self, lang: &str, type_name: &str, attrs: &Map<String, Value>) -> (String, String) {
         let base = type_name.replace(':', "-");
