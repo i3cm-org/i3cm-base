@@ -44,6 +44,7 @@ pub fn router(store: Store, secret: Option<String>) -> Router {
         .route("/v1/operator/hosts/me/lock", put(host_lock))
         .route("/v1/operator/hosts/me/desired", get(host_desired))
         .route("/v1/operator/hosts/me/report", post(host_report))
+        .route("/v1/operator/hosts/me/token/renew", post(host_token_renew))
         .route("/v1/operator/hosts/me/deployments/{id}/token", post(bridge_token))
         .route("/v1/operator/hosts/me/deployments/{id}/token/ack", post(bridge_ack))
         .with_state(St { store, secret })
@@ -250,6 +251,13 @@ async fn host_report(State(st): State<St>, h: HeaderMap, body: Result<Json<Value
     let c = host_caller(&st, &h).await?;
     let b = object_body(body, "a report object")?;
     Ok(Json(st.store.host_report(&c, &Value::Object(b)).await?))
+}
+
+/// `POST /v1/operator/hosts/me/token/renew`: a new token for the controller's account (once a
+/// day), provisional until its first use, which ends the old one.
+async fn host_token_renew(State(st): State<St>, h: HeaderMap) -> R<axum::response::Response> {
+    let c = host_caller(&st, &h).await?;
+    Ok(no_store(st.store.host_token_renew(&c).await?))
 }
 
 /// `POST /v1/operator/hosts/me/deployments/{id}/token` (`{"reason", "note"?}`): the bridge. The

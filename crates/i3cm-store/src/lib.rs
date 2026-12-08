@@ -507,12 +507,15 @@ impl Store {
         if row.get::<_, bool>(6) {
             c.execute("UPDATE token SET last_used=now() WHERE id=$1", &[&id]).await.map_err(db)?;
         }
-        // the first sign-in with a provisional bridge token acknowledges it: the drone's other
-        // tokens end now (a failure leaves it provisional; the next sign-in tries again)
+        // the first sign-in with a provisional token (of the bridge, or a controller's renewal)
+        // acknowledges it: the other tokens end now (a failure leaves it provisional; the next sign-in tries again)
         if row.get::<_, bool>(11) {
             drop(c);
-            if let Err(e) = self.ack_bridge(id, None).await {
-                tracing::warn!(token = %id, error_id = %e.error_id, "bridge token not acknowledged at sign-in");
+            match self.ack_provisional(id).await {
+                Ok(()) => {}
+                // two requests with the same new token at once: the other one acknowledged it
+                Err(e) if e.error_id == "bridge.not_provisional" => tracing::debug!(token = %id, "provisional token acknowledged already"),
+                Err(e) => tracing::warn!(token = %id, error_id = %e.error_id, "provisional token not acknowledged at sign-in"),
             }
             let c = self.client().await?;
             let expires = c.query_one("SELECT expires_at FROM token WHERE id=$1", &[&id]).await.map_err(db)?.get(0);

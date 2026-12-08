@@ -1525,6 +1525,11 @@ impl Store {
         if self.drone_ids_on(&*tx, ctx, Some(id)).await?.is_empty() {
             return Err(denied().with("art", "grant"));
         }
+        // the drone of an approved or running deployment gets its tokens on the host: a new token
+        // here would strand it
+        if let Some(d) = self.active_deployment_of(&*tx, ctx.tenant, Some(id)).await? {
+            return Err(crate::hosts::deployment_active(d).hint("the operator of the instance lets the controller fetch a new token (recoverAllowed on the deployment)"));
+        }
         let new_id: Uuid = tx
             .query_one(
                 "INSERT INTO token (hash, tenant_id, account, label, expires_at) VALUES ($1,$2,$3,'drone',$4) RETURNING id",

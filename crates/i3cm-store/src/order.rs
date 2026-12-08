@@ -2140,6 +2140,10 @@ impl Exec<'_> {
                     if let Some(d) = self.store.active_deployment_of(self.tx, tenant, Some(id)).await? {
                         return Err(crate::hosts::deployment_active(d));
                     }
+                    // a host's controller account goes only with a replacement of the account
+                    if crate::hosts::is_host_account(self.tx, self.m, tenant, id).await? {
+                        return Err(BaseError::conflict("host.active", "this account is the controller account of a host").with("account", id.to_string()).hint("replace the host's account with POST /v1/operator/hosts/{id}/account"));
+                    }
                 }
                 let is_room = first_types.contains_key(ROOM);
                 if is_room {

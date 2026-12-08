@@ -812,20 +812,32 @@ section in `module.json` under `drones`.
 }}}
 ```
 
-A form names an image (registry and name, never a tag or digest: the digest comes from the signed
-list), a size class (`S`, `M`, `L`), at most 4 tools, fixed outbound targets (TLS with SNI on 443,
-465 or 993; at most 10), a frame for outbound targets that are tenant data (`egressDynamic`, at
-most one entry per port, the maxima adding up to at most 20), a data volume (`data` with
-`dataMb`), a host secret, named secrets, a stop grace (at most 600 seconds) and the profiles the
-drone account needs (shown only). Nothing else: no capabilities, mounts, ports, environment, users
-or commands; settings of a drone belong in `base:DroneConfig`.
+A form's name is a lower-case letter, then lower-case letters, digits and `-`, at most 32. Its keys
+(nothing else: no capabilities, mounts, ports, environment, users or commands; settings of a drone
+belong in `base:DroneConfig`):
+
+| Key | Value |
+|---|---|
+| `description` | text, at most 200 characters |
+| `image` | registry and name, never a tag or digest (the digest comes from the signed list); required |
+| `size` | `S`, `M` or `L`; required |
+| `tools` | `{"name", "image", "version"?, "size"?, "count"?, "assets"?}`; `count` 1 to 4, the counts of all tools add up to at most 4; at most 2 asset names; the names `kern`, `egress`, `drone` and `relay` are reserved |
+| `egress` | fixed outbound targets `{"host", "port"}`, TLS with SNI on 443, 465 or 993; at most 10 |
+| `egressDynamic` | a frame for targets that are tenant data: `{"port", "max"}`, one entry per port, the maxima adding up to at most 20 |
+| `data`, `dataMb` | `none` (the default), `optional` or `required`; `dataMb` 1 to 102 400, required unless `none` |
+| `hostSecret` | `true` or `false` |
+| `secrets` | at most 8 names |
+| `stopGrace` | seconds, 0 to 600 |
+| `profiles` | the profiles the drone account needs; shown, not assigned: name them in the module's documentation, because the tenant's administrator assigns them by hand |
 
 The kernel checks the section when the package is installed and when it loads the module
 (`module.drones_invalid`, with `path` and `reason`; a module part that fails is left out, not the
 start); `module.json` and `drones.json` must agree. When the module is activated in a tenant, the
 kernel requests one deployment per form in the operator tenant, with a drone account in the tenant
 (`drone:<module>:<form>`, no profiles); an operator approves it and the host's controller starts the
-drone ([api.md](api.md#hosts-deployments-and-the-bridge-for-drone-tokens)).
+drone ([api.md](api.md#hosts-deployments-and-the-bridge-for-drone-tokens)). Without an operator
+tenant the activation only warns (`warnings` in its answer); the deployment is requested at the
+first start of the server after the operator tenant exists.
 
 ## Registry
 
