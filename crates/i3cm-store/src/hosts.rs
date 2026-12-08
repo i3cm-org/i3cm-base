@@ -63,7 +63,7 @@ pub const MAX_REPORT: usize = 256 * 1024;
 /// The reasons for a bridge token.
 pub const REASONS: &[&str] = &["start", "due", "replace", "recover"];
 
-fn denied() -> BaseError {
+pub(crate) fn denied() -> BaseError {
     BaseError::not_found("rights.denied", "not allowed or not found")
 }
 
@@ -85,7 +85,7 @@ pub fn deployment_active(deployment: Uuid) -> BaseError {
         .hint("an operator stops the deployment first (PATCH /v1/operator/deployments/{id} with state stopped)")
 }
 
-fn bad(id: &str, d: &str) -> BaseError {
+pub(crate) fn bad(id: &str, d: &str) -> BaseError {
     BaseError::invalid(id, d)
 }
 
@@ -148,14 +148,19 @@ pub enum Actor<'a> {
     Operator(&'a OperatorCaller),
     Host(&'a HostCaller),
     Kernel,
+    /// The kernel on behalf of someone named in the transaction's tool (`host:<name>` in a tenant).
+    Named(String),
+    /// An account of the tenant written in (an install it requested).
+    Account(Uuid),
 }
 
 impl Actor<'_> {
     fn identity(&self) -> Uuid {
         match self {
             Actor::Operator(OperatorCaller::Person { ctx, .. }) => ctx.me(),
-            Actor::Operator(_) | Actor::Kernel => Uuid::nil(),
+            Actor::Operator(_) | Actor::Kernel | Actor::Named(_) => Uuid::nil(),
             Actor::Host(h) => h.auth.account,
+            Actor::Account(a) => *a,
         }
     }
 
@@ -164,6 +169,8 @@ impl Actor<'_> {
             Actor::Operator(c) => c.actor(),
             Actor::Host(h) => format!("host:{}", h.name),
             Actor::Kernel => "kernel".into(),
+            Actor::Named(n) => n.clone(),
+            Actor::Account(_) => "installs".into(),
         }
     }
 }
@@ -242,9 +249,9 @@ struct Bridge {
 }
 
 /// An open write in the operator tenant: the kernel's order with its write turn.
-struct OpWrite {
-    sess: Session,
-    ctx: Ctx,
+pub(crate) struct OpWrite {
+    pub(crate) sess: Session,
+    pub(crate) ctx: Ctx,
     _turn: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -257,7 +264,7 @@ impl Store {
 
     /// Live objects of type `t` in `tenant` that meet `cond` (parameters from `$2`): id and the
     /// stored row as JSON, by id.
-    async fn live_rows<C: GenericClient>(&self, c: &C, tenant: Uuid, t: &str, cond: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<(Uuid, Value)>> {
+    pub(crate) async fn live_rows<C: GenericClient>(&self, c: &C, tenant: Uuid, t: &str, cond: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<(Uuid, Value)>> {
         let tb = type_table(self.model.require_type(t)?);
         let sql = format!(
             "SELECT x.object_id, to_jsonb(x) FROM {tb} x \
@@ -269,7 +276,7 @@ impl Store {
         Ok(c.query(&sql, &p).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
-    async fn base_park<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Uuid> {
+    pub(crate) async fn base_park<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Uuid> {
         c.query_opt("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='base:park'", &[&tenant])
             .await
             .map_err(db)?
@@ -277,15 +284,21 @@ impl Store {
             .ok_or_else(|| BaseError::internal("the operator tenant lacks the park room of base"))
     }
 
-    async fn op_begin(&self, tenant: Uuid, root: Uuid, actor: &Actor<'_>) -> Result<OpWrite> {
+    pub(crate) async fn op_begin(&self, tenant: Uuid, root: Uuid, actor: &Actor<'_>) -> Result<OpWrite> {
+        self.begin_in(tenant, root, actor, true).await
+    }
+
+    /// A kernel write in any tenant (`operator`: whether it is the operator tenant), ended with
+    /// [`Self::op_end`].
+    pub(crate) async fn begin_in(&self, tenant: Uuid, root: Uuid, actor: &Actor<'_>, operator: bool) -> Result<OpWrite> {
         let turn = self.write_turn(tenant).await;
-        let ctx = kernel_ctx(tenant, root, true);
+        let ctx = kernel_ctx(tenant, root, operator);
         let sess = self.begin(&ctx, &Audit { module: None, function: Some("operator".into()), tool: Some(actor.tool()) }).await?;
         Ok(OpWrite { sess, ctx, _turn: turn })
     }
 
     /// End a write in the operator tenant: its audit line, a new generation, the commit.
-    async fn op_end(&self, mut w: OpWrite, actor: &Actor<'_>, action: &str, target: &str) -> Result<()> {
+    pub(crate) async fn op_end(&self, mut w: OpWrite, actor: &Actor<'_>, action: &str, target: &str) -> Result<()> {
         audit_line(w.sess.client(), w.ctx.tenant, w.sess.txn, 0, None, Some("operator"), actor.identity(), action, Some(target)).await?;
         bump_generation(w.sess.client()).await?;
         w.sess.mark_wrote();
@@ -312,7 +325,7 @@ impl Store {
 
     // ------------------------------------------------------------------ hosts
 
-    async fn host_rows(&self, tenant: Uuid, id: Option<Uuid>) -> Result<Vec<(Uuid, Value)>> {
+    pub(crate) async fn host_rows(&self, tenant: Uuid, id: Option<Uuid>) -> Result<Vec<(Uuid, Value)>> {
         let c = self.client().await?;
         match id {
             Some(id) => self.live_rows(&**c, tenant, HOST, "x.object_id=$2", &[&id]).await,
@@ -518,7 +531,7 @@ impl Store {
         Ok((self.operator_host(id).await?, issued))
     }
 
-    async fn tenant_root(&self, tenant: Uuid) -> Result<Option<Uuid>> {
+    pub(crate) async fn tenant_root(&self, tenant: Uuid) -> Result<Option<Uuid>> {
         let c = self.client().await?;
         Ok(c.query_opt("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)))
     }
@@ -585,7 +598,7 @@ impl Store {
         })
     }
 
-    async fn tenant_names(&self) -> Result<std::collections::HashMap<Uuid, String>> {
+    pub(crate) async fn tenant_names(&self) -> Result<std::collections::HashMap<Uuid, String>> {
         let c = self.client().await?;
         Ok(c.query("SELECT id, name FROM tenant", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
@@ -1271,7 +1284,7 @@ pub(crate) async fn bump_generation<C: GenericClient>(c: &C) -> Result<()> {
 
 /// One audit line in `tenant` in a transaction of its own number, inside the open database
 /// transaction `c` (numbered at once: the tenant's clock stays locked until the commit).
-async fn other_line<C: GenericClient>(c: &C, tenant: Uuid, identity: Uuid, tool: &str, action: &str, target: &str) -> Result<()> {
+pub(crate) async fn other_line<C: GenericClient>(c: &C, tenant: Uuid, identity: Uuid, tool: &str, action: &str, target: &str) -> Result<()> {
     let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
     c.execute("INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1,$2,$3,NULL,'operator',$4)", &[&tenant, &txn, &identity, &tool]).await.map_err(db)?;
     audit_line(c, tenant, txn, 0, None, Some("operator"), identity, action, Some(target)).await?;

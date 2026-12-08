@@ -557,7 +557,9 @@ impl Store {
     /// back: the answer is the one a real activation gives, nothing of it stays. A dry run does
     /// not run the module's `activate` hooks (module code may reach beyond the transaction).
     pub async fn activate_module_with(&self, ctx: &Ctx, name: &str, dry_run: bool) -> Result<Activation> {
-        if !ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[vec![ctx.root]]) {
+        // the kernel itself (an install it carries out) needs no right
+        let kernel = ctx.subject.account.is_nil() && ctx.subject.guardian && ctx.subject.carriers.is_empty();
+        if !kernel && !ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[vec![ctx.root]]) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let m = self.model.catalog.modules.iter().find(|m| m.name == name).ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", name))?.clone();

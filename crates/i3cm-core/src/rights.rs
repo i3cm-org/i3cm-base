@@ -57,12 +57,12 @@ pub const STRUCTURAL: &[&str] = &[
     "base:Profile",
     "base:Registered",
     "base:Host",
-    "base:Deployment",
+    "base:Deployment", "base:RegistryEntry", "base:Install",
 ];
 
 /// Types only the module sync writes (their content comes from the module packages): any other
 /// write is `base.managed`.
-pub const MANAGED: &[&str] = &["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment"];
+pub const MANAGED: &[&str] = &["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install"];
 
 /// Where an object lies: per placement, the room and its ancestors (the room included), in any
 /// order. A room lies in its parent; a root (the tenant's root room) lies nowhere, so its list

@@ -321,7 +321,7 @@ impl Store {
 
     /// Whether the tenant is a development tenant; asked only when the catalog has a module only
     /// for development tenants (otherwise the answer changes nothing).
-    async fn development_on<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<bool> {
+    pub(crate) async fn development_on<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<bool> {
         if !self.model.has_development_modules() {
             return Ok(false);
         }
