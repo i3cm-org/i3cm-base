@@ -11,9 +11,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Pages per level:** a module declares its browser pages in `module.ts` (`pages`: name, level,
   title, optional `titleKey` and `requires`), checked by `typecat` and the server.
   `GET /v1/ui/pages` lists the pages a caller may see (with `ETag`), `GET /v1/operator/ui/pages`
-  the modules' operator pages. The frame does not use the list yet. A page names profiles and
+  the modules' operator pages. A page names profiles and
   types only of its own module, of `base` or of a module it requires; a module whose pages fail the
   server's check is left out at the start, the others load.
+- **Frame: pages by level:** the frame reads `GET /v1/ui/pages` at the start and places the pages:
+  `work` pages in the header, `self` pages in the person menu, the administration levels under a
+  node Administration at the end of the tree; a page opens beside the tree and has an address
+  (`#p=<module>/<name>`, optionally for a node). The fixed header buttons are gone; if the list
+  cannot be read, the frame does not start and names the failing request.
 
 ## 0.12.0 (2026-12-07)
 
