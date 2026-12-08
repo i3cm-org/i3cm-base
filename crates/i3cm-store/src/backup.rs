@@ -519,6 +519,13 @@ impl Store {
             if old.is_none() && scope.is_none() {
                 return Err(BaseError::not_found("backup.no_scope", "the drone has no backup scope").with("drone", drone.to_string()));
             }
+            // only tenants of this instance
+            if let Some((ts, false)) = &scope {
+                let unknown: Vec<Uuid> = tx.query_one("SELECT array(SELECT unnest($1::uuid[]) EXCEPT SELECT id FROM tenant)", &[ts]).await.map_err(db)?.get(0);
+                if !unknown.is_empty() {
+                    return Err(unknown_tenant().with("tenants", unknown.iter().map(Uuid::to_string).collect::<Vec<_>>()));
+                }
+            }
             let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
             tx.execute("INSERT INTO txn (tenant_id, id, seq, module, function, tool) VALUES ($1,$2,$3,'base','backup-scope',$4)", &[&tenant, &txn, &seq, &who]).await.map_err(db)?;
             tx.execute("UPDATE backup_scope SET valid_to=$3 WHERE tenant_id=$1 AND drone=$2 AND valid_to IS NULL", &[&tenant, &drone, &txn]).await.map_err(db)?;
@@ -539,14 +546,22 @@ impl Store {
             tx.commit().await.map_err(db)?;
             (new_set.difference(&old_set).copied().collect::<Vec<_>>(), old_set.difference(&new_set).copied().collect::<Vec<_>>(), txn)
         };
+        // the scope is changed: a line that cannot be written is a warning in the answer, not
+        // an error (a tenant removed meanwhile gets none)
         let target = format!("drone {drone} of tenant {tenant_name} ({who})");
-        for t in &granted {
-            self.audit_line(*t, "backup-scope", "backup.scope_granted", &target, who).await?;
+        let mut warnings = vec![];
+        for (list, action) in [(&granted, "backup.scope_granted"), (&ended, "backup.scope_ended")] {
+            for t in list {
+                if let Err(e) = self.audit_line(*t, "backup-scope", action, &target, who).await {
+                    warnings.push(json!({"tenant": t, "action": action, "error": e}));
+                }
+            }
         }
-        for t in &ended {
-            self.audit_line(*t, "backup-scope", "backup.scope_ended", &target, who).await?;
+        let mut out = json!({"drone": drone, "txn": txn, "scope": self.backup_scope(tenant_name, drone).await?, "granted": granted, "ended": ended});
+        if !warnings.is_empty() {
+            out["warnings"] = json!(warnings);
         }
-        Ok(json!({"drone": drone, "txn": txn, "scope": self.backup_scope(tenant_name, drone).await?, "granted": granted, "ended": ended}))
+        Ok(out)
     }
 
     /// A transaction of its own in `tenant` with one line in its audit (acts of the operator
@@ -555,6 +570,10 @@ impl Store {
         let _turn = self.write_turn(tenant).await;
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
+        // a tenant that is gone gets no line (no clock, no transaction for nobody)
+        if tx.query_opt("SELECT 1 FROM tenant WHERE id=$1 FOR SHARE", &[&tenant]).await.map_err(db)?.is_none() {
+            return Err(unknown_tenant());
+        }
         let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
         tx.execute("INSERT INTO txn (tenant_id, id, seq, module, function, tool) VALUES ($1,$2,$3,'base',$4,$5)", &[&tenant, &txn, &seq, &function, &who]).await.map_err(db)?;
         tx.execute(

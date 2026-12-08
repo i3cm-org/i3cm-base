@@ -373,6 +373,9 @@ async fn the_routes_of_a_backup_reader() {
     let id: Uuid = serde_json::from_value(d["id"].clone()).unwrap();
     assert_eq!(t.admin.assign("base:backupReader", id).await.unwrap_err().error_id(), Some("token.ttl_required"));
 
+    // a scope over a tenant the instance does not have: refused
+    let e = store.set_backup_scope(&t.name, _drone, Some((vec![Uuid::new_v4()], false)), "test").await.unwrap_err();
+    assert_eq!(e.error_id, "backup.tenant_unknown");
     // ended scope: the tenant is unknown at the next request
     store.set_backup_scope(&t.name, _drone, None, "test").await.unwrap();
     let r = get(&http, &format!("{base}/v1/backup/tenants/{}/changes", t.id), &token).send().await.unwrap();
