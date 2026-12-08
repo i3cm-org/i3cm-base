@@ -20,6 +20,7 @@ pub mod order;
 pub mod park;
 pub mod pages;
 pub mod read;
+pub mod registry;
 pub mod rights;
 pub mod purge;
 pub mod schema;

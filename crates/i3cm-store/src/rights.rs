@@ -218,10 +218,10 @@ impl Store {
             // room, may be taken as if)
             out.push("true".to_string());
         } else if a.sets.all {
-            // under the root, and the rooms outside it a right of the caller's own reaches (the
-            // person's own room)
+            // under the root, and at the rooms outside it where a right of the guardian acts (a park
+            // room, the person's own room)
             let mut rooms = vec![a.root];
-            rooms.extend(a.sets.grant.iter().copied().filter(|r| *r != a.root));
+            rooms.extend(a.sets.grant.iter().copied());
             params.push(Box::new(rooms));
             out.push(placed_below(params.len()));
         } else if !a.sets.grant.is_empty() {

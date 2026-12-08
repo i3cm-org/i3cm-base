@@ -39,8 +39,9 @@ impl EffRight {
     }
 }
 
-/// Types that shape rights and rooms. Modules cannot derive from these types (checker): only the
-/// base defines what a room, a group, a membership, an assignment or an account is.
+/// Types that shape rights and rooms, and the types the kernel keeps about its modules. Modules
+/// cannot derive from these types (checker): only the base defines what a room, a group, a
+/// membership, an assignment, an account or a module record is.
 pub const STRUCTURAL: &[&str] = &[
     "base:Room",
     "base:Group",
@@ -52,7 +53,14 @@ pub const STRUCTURAL: &[&str] = &[
     "base:AgentAccount",
     "base:DroneAccount",
     "base:DroneConfig",
+    "base:Module",
+    "base:Profile",
+    "base:Registered",
 ];
+
+/// Types only the module sync writes (their content comes from the module packages): any other
+/// write is `base.managed`.
+pub const MANAGED: &[&str] = &["base:Module", "base:Profile", "base:Registered"];
 
 /// Where an object lies: per placement, the room and its ancestors (the room included), in any
 /// order. A room lies in its parent; a root (the tenant's root room) lies nowhere, so its list
@@ -108,8 +116,9 @@ impl Decision {
 /// of its placements has an ancestor in `grant` and none has an ancestor in `block`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoomSets {
-    /// Everything (guardian): `block` is empty then, `grant` holds only the person's own room when
-    /// a right of the person reaches it (it lies outside the root).
+    /// Everything under the root (guardian): `block` is empty then, and `grant` holds only the
+    /// rooms outside the root where a right of the guardian acts (a park room, the person's own
+    /// room).
     pub all: bool,
     pub grant: Vec<Uuid>,
     pub block: Vec<Uuid>,
@@ -182,15 +191,19 @@ impl Subject {
     /// The rooms at which `art` on `type_name` is granted and blocked (see [`RoomSets`]).
     pub fn room_sets(&self, art: Art, type_name: &str) -> RoomSets {
         if self.guardian {
-            // the guardian role reaches what lies under the root; the person's own room lies
-            // outside it and is reached through the person's own rights there
-            let mut out = RoomSets { all: true, ..Default::default() };
-            let own = !self.personal.is_nil()
-                && self.carriers.iter().any(|c| self.rights.get(c).into_iter().flatten().any(|r| r.sign == Sign::Plus && r.room == self.personal && r.covers(art, type_name)));
-            if own {
-                out.grant.push(self.personal);
+            // the guardian role reaches everything under the root; rights at rooms outside it (the
+            // park room of `base`, which `base:admin` reads) are kept for queries over types that
+            // can lie in a park room
+            let mut grant: Vec<Uuid> = vec![];
+            if !self.root.is_nil() {
+                for r in self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()) {
+                    if r.sign == Sign::Plus && r.room != self.root && !r.room.is_nil() && r.covers(art, type_name) && !grant.contains(&r.room) {
+                        grant.push(r.room);
+                    }
+                }
+                grant.sort();
             }
-            return out;
+            return RoomSets { all: true, grant, ..Default::default() };
         }
         let mut out = RoomSets::default();
         for c in &self.carriers {
@@ -297,6 +310,10 @@ mod tests {
         assert!(!rs.all);
         s.guardian = true;
         assert_eq!(s.room_sets(Art::Read, "x:T"), RoomSets { all: true, ..Default::default() });
+        // with a root known, the guardian's rights outside it are kept
+        s.root = f.root;
+        s.rights.insert(f.b, vec![r(Sign::Plus, &[Art::Read], &["x:T"], f.root)]);
+        assert_eq!(s.room_sets(Art::Read, "x:T"), RoomSets { all: true, grant: want, ..Default::default() });
     }
 
     #[test]
