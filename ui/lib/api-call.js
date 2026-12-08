@@ -17,7 +17,8 @@ export const RETRY_BUDGET_MS = 60000;
  *   unauthorized  called on a 401, before the ApiError is thrown (the session ends)
  *   session       () => the current session (a counter); a 401 to a call begun in an earlier session
  *                 does not call `unauthorized` (it would end the new one), it only throws; the
- *                 ApiError of a 401 that ended the session carries `ended: true`
+ *                 ApiError of a 401 that ended the session carries `ended: true`; nor is it
+ *                 repeated after a 503 once the session changed (its 503 is thrown with `stale: true`)
  * A 503 with `Retry-After` is repeated after that time (at most 30 seconds each, a minute in all);
  * a body that is a stream is not sent twice. `opts.retry: false` sends the request exactly once.
  */
@@ -40,6 +41,9 @@ export function apiCaller({ fetch, base = "", headers = () => ({}), now = () => 
       waiting(+1);
       try {
         await sleep(secs * 1000);
+        // a request of an earlier session is not sent again (the cookie and the token are the new
+        // session's now): the 503 it got is thrown, marked `stale`
+        if (session() !== begun) { const e = await ApiError.from(r); e.stale = true; throw e; }
         r = await send();
       } finally { waiting(-1); }
     }

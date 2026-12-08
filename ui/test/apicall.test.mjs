@@ -79,3 +79,21 @@ test("a 401 ends the session only for a call begun in the current session", asyn
   assert.equal(ended, 1);
   assert.equal(now.ended, true);
 });
+
+test("a 503 of a call begun in an earlier session is not repeated: nothing is sent under the new session", async () => {
+  let session = 1, t = 0;
+  const waits = [];
+  const fetch = fakeFetch([{ status: 503, headers: { "Retry-After": "2" }, body: { error_id: "tenant.syncing" } }, { body: {} }]);
+  // the account changes while the call waits for its repetition
+  const api = apiCaller({ fetch, now: () => t, sleep: async (ms) => { t += ms; session++; }, waiting: (d) => waits.push(d), session: () => session });
+  const e = await api("/v1/x/ops/run", { method: "POST", body: "{}" }).then(() => null, (x) => x);
+  assert.equal(fetch.calls.length, 1, "sent once, not again under the new session");
+  assert.ok(e instanceof ApiError);
+  assert.equal(e.status, 503);
+  assert.equal(e.stale, true);
+  assert.deepEqual(waits, [1, -1], "the notice of the wait ends");
+  // within one session the repetition still happens
+  const same = fakeFetch([{ status: 503, headers: { "Retry-After": "2" } }, { body: {} }]);
+  await apiCaller({ fetch: same, now: () => t, sleep: async () => {}, session: () => session })("/v1/me");
+  assert.equal(same.calls.length, 2);
+});

@@ -18,7 +18,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `work` pages in the header, `self` pages in the person menu, the administration levels under a
   node Administration at the end of the tree; a page opens beside the tree and has an address
   (`#p=<module>/<name>`, optionally for a node). The fixed header buttons are gone; if the list
-  cannot be read, the frame does not start and names the failing request.
+  cannot be read, the frame does not start and names the failing request. A call waiting to be
+  repeated after a 503 is not sent again once the session has ended, and the pasted token is
+  cleared from the sign-in field with the session.
 
 ## 0.12.0 (2026-12-07)
 

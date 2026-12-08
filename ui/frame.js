@@ -184,7 +184,7 @@ async function signOut() {
  * errors of modules, the notices above a page. Every request still running becomes stale.
  */
 function clearSession() {
-  token = null; store("token");
+  token = null; store("token"); $("#token").value = ""; savedNote = null;
   nav.clear(); moduleFiles.clear();
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
@@ -201,9 +201,11 @@ function resetSession() {
 }
 $("#login form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  // a new sign-in starts from nothing (also overtaking a start still running)
+  // a new sign-in starts from nothing (also overtaking a start still running); the field is
+  // emptied with the rest of the session, so its value is read first
+  const pasted = $("#token").value.trim();
   clearSession();
-  token = $("#token").value.trim();
+  token = pasted;
   $("#login-error").textContent = "";
   try { await start(); }
   catch (e) { show("#login"); $("#login-error").textContent = e.error_id === "auth.not_signed_in" ? T("The token was not accepted.") : startError(e, T); }
@@ -345,23 +347,38 @@ async function expand(item, offset = 0) {
 
 // Pages open by activation, not by a change of the selection: a click on their entry (leaf, group,
 // the node Administration) or Enter on it, also when the entry is selected already; one gesture
-// opens once. Nodes of aspects open when the person selects them (`change`), not when the frame does.
+// opens once. Nodes of aspects open when the person selects them (`change`), not when the frame does;
+// the node entry still selected while a page opened for it is shown shows its node again when
+// activated (it reports no `change`). Space only selects: an entry of a page selected by it opens
+// nothing, and the tree goes back to what is shown.
 /** Selections the frame set itself (item -> value): the `change` they cause opens nothing. */
 const frameSet = new WeakMap();
+/** The entry the tree selects for what is shown (null: none); set by the frame and by the person's selection of a node. */
+let treeShown = null;
 // a gesture of the person: a selection the frame set on this entry earlier is forgotten, so that
 // the `change` it causes is the person's even if the component never reported the frame's own
-treeActivation($("#tree"), { pageOf: (item) => info.get(item)?.page ?? null, open: (page) => openPageSafe(page, { push: true }), acting: (item) => frameSet.delete(item) });
+const activation = treeActivation($("#tree"), {
+  pageOf: (item) => info.get(item)?.page ?? null, open: (page) => openPageSafe(page, { push: true }),
+  entry: (item) => {
+    const i = info.get(item);
+    if (item.selected && !$("#page").hidden && i?.entry && !i.page && !i.more) { treeShown = item; select(i.aspect, i.entry, i.parentName); }
+  },
+  acting: (item) => frameSet.delete(item),
+});
 $("#tree").addEventListener("change", (ev) => {
   const item = ev.target?.closest?.("fluent-tree-item") ?? null;
   if (!item) return;
   if (frameSet.has(item) && frameSet.get(item) === item.selected) { frameSet.delete(item); return; }
   if (!item.selected) return;
   const i = info.get(item);
-  if (!i || i.page || i.more || !i.entry) return;
+  if (i?.page) { if (!activation.activated(item)) selectInTree(treeShown?.isConnected ? treeShown : null); return; }
+  if (!i || i.more || !i.entry) return;
+  treeShown = item;
   select(i.aspect, i.entry, i.parentName);
 });
 /** Select one tree entry (or none) as the frame, with the groups above it expanded; this opens nothing. */
 function selectInTree(target) {
+  treeShown = target;
   const set = (item, value) => { if (item.selected !== value) { frameSet.set(item, value); item.selected = value; } };
   // the property, not the attribute: the component reflects it later
   for (const item of $("#tree").querySelectorAll("fluent-tree-item")) if (item !== target && item.selected) set(item, false);
@@ -697,8 +714,9 @@ const nav = pageNav({
 /** The list changed: navigation and menus anew, the bar of a page that dropped out, a shown overview anew. */
 function pagesChanged() {
   renderPages();
-  markShownPage();
+  // the overview first: drawn anew it would clear the bar of a page that dropped out
   if (nav.shown === ADMIN_PAGE.key && !$("#page").hidden) showAdmin();
+  markShownPage();
 }
 /** Open a page; a failure is shown in the error bar, never lost. */
 function openPageSafe(key, opts) { return openPage(key, opts).catch((e) => { if (e?.status !== 401) barMessage("open", describeFailure(e, T)); }); }
@@ -763,6 +781,12 @@ function syncItems(parent, wanted) {
 }
 /** Header overflow: the `work` buttons that do not fit the width go into the menu "More", in the same order. */
 function fitHeader() {
+  // a button with the focus keeps it while it stays in the header (a resize puts the buttons anew)
+  const focused = $("#pages").contains(document.activeElement) ? document.activeElement : null;
+  splitHeader();
+  if (focused?.isConnected && document.activeElement !== focused) focused.focus();
+}
+function splitHeader() {
   const box = $("#pages"), more = $("#more"), list = $("#more-pages");
   box.replaceChildren(...workButtons.map((w) => w.button));
   list.replaceChildren(); more.hidden = true;
@@ -923,8 +947,8 @@ let current = null;
 /** The answer of the last operation run from a node's template: { key: node|op|params, answer }. */
 let lastAction = null;
 async function select(aspect, entry, parentName) {
-  // a page still opening gives way to the node, which takes the page's place
-  nav.hide();
+  // a page still opening gives way to the node, which takes the page's place (with its message)
+  nav.hide(); barMessage("open", null);
   if (!$("#page").hidden) hidePage();
   current = { aspect, entry, parentName };
   // the detail pane of a module's aspect carries the module (hook for its colours)

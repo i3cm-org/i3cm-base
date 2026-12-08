@@ -6,6 +6,7 @@
 import { ApiError } from "./api-error.js";
 import { describeFailure, NetworkError } from "./failure.js";
 import { pageListLoader } from "./pagelist.js";
+import { MODULE_NAME } from "./names.js";
 import { parsePageKey, pageKey, templateOf, ADMIN_LEVELS } from "./pages.js";
 
 /** A tab hidden longer than this re-checks the list of pages when it becomes visible again. */
@@ -33,8 +34,6 @@ export function readAddress(hash) {
 /** The module of an aspect `<ns>:<name>`, or null. */
 export const aspectModule = (name) => (String(name).includes(":") ? String(name).split(":")[0] : null);
 
-// the rule of module names (as in the module's declaration)
-const MODULE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 /**
  * The module a container belongs to (its `data-module`, the hook for colours): the module of a
  * page (a module's own, or a frame page about a module), or of an aspect `<ns>:<name>`; null for
@@ -42,7 +41,7 @@ const MODULE = /^[A-Za-z][A-Za-z0-9_-]*$/;
  */
 export function scopeOf({ page = null, aspect = null } = {}) {
   const m = page ? page.module : aspect != null ? aspectModule(aspect) : null;
-  return typeof m === "string" && MODULE.test(m) ? m : null;
+  return typeof m === "string" && MODULE_NAME.test(m) ? m : null;
 }
 /** Set or remove `data-module` on an element. */
 export function setScope(element, module) {
@@ -173,7 +172,13 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
     if (stale()) return null;
     let r;
     try { r = await list.check(); }
-    catch (e) { if (stale()) return null; if (e && typeof e === "object" && !e.request) e.request = "GET /v1/ui/pages"; throw e; }
+    catch (e) {
+      if (stale()) return null;
+      // a 401 ends the session as api() does (lib/api-call.js); the caller still learns of it
+      if (e?.status === 401) { unauthorized(); e.ended = true; }
+      if (e && typeof e === "object" && !e.request) e.request = "GET /v1/ui/pages";
+      throw e;
+    }
     if (r.discarded || stale()) return null;
     warn(r.pages.dropped ?? []);
     pages = r.pages;
@@ -276,15 +281,20 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       return away > HIDDEN_RECHECK_MS;
     },
     /**
-     * An invitation link `#invite=<secret>`: the fragment goes at once. A browser signed in already
-     * asks (`confirm()`). Declined: nothing is redeemed or cleared; a running app (`running()`)
-     * stays as it is, else the ordinary start follows. Confirmed (or not signed in): `clear()` (the
-     * frame's clearSession) and `loading()` before the redeem request, which is sent once; its
-     * failure goes to `refused(e)` and nothing starts; its success runs `start()`.
+     * An invitation link `#invite=<secret>`: the fragment goes at once. GET /v1/me, with the headers
+     * of every call (a pasted token counts as much as the device cookie), tells whether the browser
+     * is signed in: only a 401 says it is not; any other failure (no answer, 503) leaves it open. A
+     * browser signed in already asks (`confirm()`), and so does a running app (`running()`) whose
+     * check failed. Declined: nothing is redeemed or cleared; a running app stays as it is, else
+     * the ordinary start follows. Confirmed (or not signed in): `clear()` (the frame's clearSession)
+     * and `loading()` before the redeem request, which is sent once (`replace` when the person
+     * confirmed); its failure goes to `refused(e)` and nothing starts; its success runs `start()`.
      */
     async invite(secret, { confirm, running = () => false, clear = () => {}, loading = () => {}, start, refused, deviceName = "browser" }) {
       history.replaceState(null, "", location.pathname + location.search);
-      const signedIn = await Promise.resolve().then(() => fetch(`${base}/v1/me`, { credentials: "same-origin" })).then((r) => r.ok).catch(() => false);
+      const probe = await Promise.resolve().then(() => fetch(`${base}/v1/me`, { credentials: "same-origin", headers: headers() }))
+        .then((r) => (r.ok ? "in" : r.status === 401 ? "out" : "unknown"), () => "unknown");
+      const signedIn = probe === "in" || (probe === "unknown" && running());
       if (signedIn && !confirm()) return running() ? { declined: true } : { declined: true, started: await start() };
       if (signedIn || running()) clear();
       loading();

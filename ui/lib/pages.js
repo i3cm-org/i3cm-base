@@ -1,13 +1,12 @@
 // Pages of modules and of the frame, by level: what GET /v1/ui/pages lists, where the frame
 // places it, and the addresses of pages (#p=<module>/<name>, the frame's own as #p=_/<name>).
 import { ShapeError } from "./failure.js";
+import { MODULE_NAME as MODULE, PAGE_NAME as NAME } from "./names.js";
 
 /** The levels in their order; `operator` pages never come to the tenant frame. */
 export const LEVELS = ["work", "self", "useradmin", "moduleadmin", "tenantadmin", "operator"];
 /** The levels shown under Administration. */
 export const ADMIN_LEVELS = ["useradmin", "moduleadmin", "tenantadmin"];
-
-const NAME = /^[a-z][a-z0-9-]*$/;
 
 /** A short text naming an entry of an answer (for the warning about dropped entries). */
 const named = (p) => { let s; try { s = JSON.stringify(p); } catch { s = String(p); } s = s ?? String(p); return s.length > 200 ? `${s.slice(0, 199)}…` : s; };
@@ -25,7 +24,7 @@ export function readPages(answer) {
   const out = [], seen = new Set(), dropped = [];
   for (const p of answer) {
     const ok = p && typeof p === "object" && NAME.test(p.name ?? "") && LEVELS.includes(p.level) && p.level !== "operator"
-      && (p.module == null || (typeof p.module === "string" && NAME.test(p.module))) && (p.frame === true || p.module != null);
+      && (p.module == null || (typeof p.module === "string" && MODULE.test(p.module))) && (p.frame === true || p.module != null);
     const key = ok ? pageKey({ frame: p.frame === true, module: p.module ?? null, name: p.name }) : null;
     if (!ok || seen.has(key)) { dropped.push(named(p)); continue; }
     seen.add(key);
@@ -42,16 +41,6 @@ export function readPages(answer) {
   return out;
 }
 
-/**
- * The operator pages of GET /v1/operator/ui/pages (`module`, `name`, `title`; the frame's own with
- * `frame: true`), for the list on the operator page. Not a list: thrown. Malformed entries are left out.
- */
-export function readOperatorPages(answer) {
-  if (!Array.isArray(answer)) throw new ShapeError("the answer is not a list of pages");
-  return answer.filter((p) => p && typeof p === "object" && NAME.test(p.name ?? "") && (p.frame === true || (typeof p.module === "string" && NAME.test(p.module))))
-    .map((p) => ({ frame: p.frame === true, module: p.module ?? null, name: p.name, title: typeof p.title === "string" && p.title ? p.title : p.name }));
-}
-
 /** The address part of a page: `<module>/<name>`; the frame's own `_/<name>` (`_/<name>/<module>` for one about a module). */
 export function pageKey({ frame, module, name }) {
   return frame ? (module ? `_/${name}/${module}` : `_/${name}`) : `${module}/${name}`;
@@ -64,12 +53,12 @@ export function pageKey({ frame, module, name }) {
 export function parsePageKey(p) {
   const parts = String(p ?? "").split("/");
   if (parts[0] === "_") {
-    if ((parts.length === 2 || parts.length === 3) && NAME.test(parts[1]) && (parts.length === 2 || NAME.test(parts[2])))
+    if ((parts.length === 2 || parts.length === 3) && NAME.test(parts[1]) && (parts.length === 2 || MODULE.test(parts[2])))
       return { frame: true, module: parts[2] ?? null, name: parts[1] };
     return null;
   }
-  if (parts.length === 1 && NAME.test(parts[0])) return { frame: false, module: parts[0], name: "main" };
-  if (parts.length === 2 && NAME.test(parts[0]) && NAME.test(parts[1])) return { frame: false, module: parts[0], name: parts[1] };
+  if (parts.length === 1 && MODULE.test(parts[0])) return { frame: false, module: parts[0], name: "main" };
+  if (parts.length === 2 && MODULE.test(parts[0]) && NAME.test(parts[1])) return { frame: false, module: parts[0], name: parts[1] };
   return null;
 }
 

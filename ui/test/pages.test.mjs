@@ -1,34 +1,47 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readPages, placePages, labelled, readOperatorPages, pageKey, parsePageKey, templateOf } from "../lib/pages.js";
+import { readPages, placePages, labelled, pageKey, parsePageKey, templateOf } from "../lib/pages.js";
 import { ShapeError } from "../lib/failure.js";
 
 // A mock of GET /v1/ui/pages for a tenant administrator who also connects mailboxes.
 const ANSWER = [
-  { module: "postzugang", name: "connect", level: "work", title: "Postfach verbinden", titleKey: "postzugang-page-connect" },
+  { module: "postbox", name: "connect", level: "work", title: "Postfach verbinden", titleKey: "postbox-page-connect" },
   { module: "tasks", name: "calendar", level: "work", title: "Kalender" },
-  { module: "postzugang", name: "settings", level: "self", title: "Postzugang" },
+  { module: "postbox", name: "settings", level: "self", title: "Postzugang" },
   { frame: true, name: "devices", level: "self", title: "Geräte" },
-  { module: "postzugang", name: "drone", level: "moduleadmin", title: "Drohne" },
+  { module: "postbox", name: "drone", level: "moduleadmin", title: "Drohne" },
   { module: "mail", name: "mailboxes", level: "moduleadmin", title: "Postfächer" },
   { frame: true, module: "mail", name: "profiles", level: "useradmin", title: "Profile von mail" },
   { frame: true, name: "modules", level: "tenantadmin", title: "Module" },
   { frame: true, name: "drones", level: "tenantadmin", title: "Drohnen" },
-  { module: "postzugang", name: "tenant", level: "tenantadmin", title: "Postzugang im Mandanten" },
-  { module: "postzugang", name: "fleet", level: "operator", title: "Betrieb" },
+  { module: "postbox", name: "tenant", level: "tenantadmin", title: "Postzugang im Mandanten" },
+  { module: "postbox", name: "fleet", level: "operator", title: "Betrieb" },
 ];
 
 test("the answer: keys, titles; malformed, unknown levels, operator pages and repeats are dropped", () => {
   const pages = readPages([...ANSWER, { module: "x", name: "Bad Name", level: "work" }, { module: "x", name: "p", level: "boss" },
-    { name: "orphan", level: "work" }, { frame: true, module: "Bad", name: "profiles", level: "useradmin" }, { module: "tasks", name: "calendar", level: "work", title: "again" }, null, "x"]);
-  assert.deepEqual(pages.map((p) => p.key), ["postzugang/connect", "tasks/calendar", "postzugang/settings", "_/devices",
-    "postzugang/drone", "mail/mailboxes", "_/profiles/mail", "_/modules", "_/drones", "postzugang/tenant"]);
-  assert.equal(pages[0].titleKey, "postzugang-page-connect");
+    { name: "orphan", level: "work" }, { frame: true, module: "1bad", name: "profiles", level: "useradmin" }, { module: "tasks", name: "calendar", level: "work", title: "again" }, null, "x"]);
+  assert.deepEqual(pages.map((p) => p.key), ["postbox/connect", "tasks/calendar", "postbox/settings", "_/devices",
+    "postbox/drone", "mail/mailboxes", "_/profiles/mail", "_/modules", "_/drones", "postbox/tenant"]);
+  assert.equal(pages[0].titleKey, "postbox-page-connect");
   assert.equal(pages[1].title, "Kalender");
   assert.equal(readPages([{ module: "m", name: "n", level: "work" }])[0].title, "n", "without a title: the name");
   assert.equal(pages.dropped.length, 8, "every dropped entry is named (the operator page of ANSWER included)");
   assert.ok(pages.dropped.some((d) => d.includes("Bad Name")));
   assert.deepEqual(readPages([]).dropped, []);
+});
+
+test("module names with `_` or upper case are listed (the module name rule, not the page name rule)", () => {
+  const pages = readPages([
+    { module: "my_mod", moduleTitle: "My module", name: "main", level: "work", title: "Mine" },
+    { module: "MyMod", name: "settings", level: "self", title: "Settings" },
+    { frame: true, module: "my_mod", name: "profiles", level: "useradmin", title: "Profiles" },
+    { module: "my_mod", name: "Main", level: "work" },
+    { module: "a".repeat(65), name: "main", level: "work" },
+  ]);
+  assert.deepEqual(pages.map((p) => p.key), ["my_mod/main", "MyMod/settings", "_/profiles/my_mod"]);
+  assert.equal(pages.dropped.length, 2, "an upper-case page name and a module name over 64 characters");
+  for (const p of pages) assert.deepEqual(parsePageKey(p.key), { frame: p.frame, module: p.module, name: p.name });
 });
 
 test("an answer that is not a list is an error, not an empty list", () => {
@@ -37,7 +50,7 @@ test("an answer that is not a list is an error, not an empty list", () => {
 
 test("moduleTitle falls back to the module name; frame pages without module have none; icon only as text", () => {
   const [a, b, c] = readPages([
-    { module: "postzugang", moduleTitle: "MS365.Mail", name: "connect", level: "work", icon: "mail.svg" },
+    { module: "postbox", moduleTitle: "MS365.Mail", name: "connect", level: "work", icon: "mail.svg" },
     { module: "tasks", name: "calendar", level: "work", moduleTitle: "" },
     { frame: true, name: "devices", level: "self", moduleTitle: "x", icon: 3 },
   ]);
@@ -50,12 +63,12 @@ test("moduleTitle falls back to the module name; frame pages without module have
 
 test("places: work in the header, self in the person menu, administration grouped by module", () => {
   const { work, self, admin } = placePages(readPages(ANSWER));
-  assert.deepEqual(work.map((p) => p.key), ["postzugang/connect", "tasks/calendar"]);
-  assert.deepEqual(self.map((p) => p.key), ["_/devices", "postzugang/settings"], "the frame's own settings first");
+  assert.deepEqual(work.map((p) => p.key), ["postbox/connect", "tasks/calendar"]);
+  assert.deepEqual(self.map((p) => p.key), ["_/devices", "postbox/settings"], "the frame's own settings first");
   assert.deepEqual(admin.map((g) => [g.module, g.pages.map((p) => p.name)]), [
     [null, ["modules", "drones"]],
     ["mail", ["profiles", "mailboxes"]],
-    ["postzugang", ["drone", "tenant"]],
+    ["postbox", ["drone", "tenant"]],
   ], "the frame's own pages first; modules by title; per module in level order (useradmin before moduleadmin)");
   assert.equal(admin[0].title, null);
   assert.deepEqual(placePages([]), { work: [], self: [], admin: [] });
@@ -85,12 +98,6 @@ test("equal titles in one place get the module's title; other places are not aff
   assert.deepEqual(labelled([{ title: "X", moduleTitle: null }, { title: "X", moduleTitle: null }]).map((p) => p.label), ["X", "X"]);
 });
 
-test("operator pages: module pages and the frame's own; malformed left out; not a list is an error", () => {
-  assert.deepEqual(readOperatorPages([{ module: "post", name: "fleet", title: "Fleet" }, { frame: true, name: "registry" }, { name: "x" }, { module: "Bad", name: "y" }, null]),
-    [{ frame: false, module: "post", name: "fleet", title: "Fleet" }, { frame: true, module: null, name: "registry", title: "registry" }]);
-  assert.throws(() => readOperatorPages({}), ShapeError);
-});
-
 test("addresses of pages", () => {
   assert.equal(pageKey({ frame: false, module: "mail", name: "mailboxes" }), "mail/mailboxes");
   assert.equal(pageKey({ frame: true, module: null, name: "drones" }), "_/drones");
@@ -99,13 +106,19 @@ test("addresses of pages", () => {
   assert.deepEqual(parsePageKey("studio"), { frame: false, module: "studio", name: "main" }, "the address of 0.11");
   assert.deepEqual(parsePageKey("_/admin"), { frame: true, module: null, name: "admin" });
   assert.deepEqual(parsePageKey("_/profiles/mail"), { frame: true, module: "mail", name: "profiles" });
-  for (const bad of ["", "a/b/c", "_/", "_/Bad", "A/b", "../x", "_/a/b/c", null]) assert.equal(parsePageKey(bad), null, String(bad));
+  // module names: a letter, then letters, digits, `_`, `-` (at most 64); page names stay lower case
+  for (const module of ["my_mod", "MyMod", "a".repeat(64)]) {
+    assert.deepEqual(parsePageKey(pageKey({ frame: false, module, name: "main" })), { frame: false, module, name: "main" }, module);
+    assert.deepEqual(parsePageKey(module), { frame: false, module, name: "main" }, `${module} alone`);
+    assert.deepEqual(parsePageKey(`_/profiles/${module}`), { frame: true, module, name: "profiles" });
+  }
+  for (const bad of ["", "a/b/c", "_/", "_/Bad", "1a/b", "_x/b", "../x", "_/a/b/c", "_/profiles/_x", "_/profiles/x.y", `${"a".repeat(65)}/main`, "my_mod/Main", null]) assert.equal(parsePageKey(bad), null, String(bad));
 });
 
 test("the template of a page", () => {
-  const ts = [{ page: "studio" }, { page: "postzugang", name: "connect" }, { page: "postzugang", name: "drone" }];
+  const ts = [{ page: "studio" }, { page: "postbox", name: "connect" }, { page: "postbox", name: "drone" }];
   assert.equal(templateOf(ts, "studio", "main"), ts[0], "a template without data-name is main");
-  assert.equal(templateOf(ts, "postzugang", "drone"), ts[2]);
-  assert.equal(templateOf(ts, "postzugang", "main"), null);
+  assert.equal(templateOf(ts, "postbox", "drone"), ts[2]);
+  assert.equal(templateOf(ts, "postbox", "main"), null);
   assert.equal(templateOf(ts, "mail", "main"), null);
 });

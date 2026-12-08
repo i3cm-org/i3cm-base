@@ -12,14 +12,16 @@ is no build step and no server-side rendering. Deploying is copying the director
 * **Sign-in:** people sign in by opening the invitation link they were sent (`#invite=<secret>`,
   the secret 16 to 200 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`). The frame removes the fragment at once (it stays neither in the address bar nor in the history),
   redeems the secret with `POST /v1/invitations/redeem` and from then on is signed in by an
-  HTTP-only device cookie it never sees; a browser that is signed in already asks before it
-  switches to the invited account. Confirmed, the frame first clears everything of the previous
+  HTTP-only device cookie it never sees; a browser that is signed in already (by the cookie or a
+  pasted token) asks before it switches to the invited account. Only a 401 of `GET /v1/me` counts
+  as not signed in; when that check fails otherwise (no answer, 503), a running app asks as well
+  and is not cleared before the answer. Confirmed, the frame first clears everything of the previous
   account (list of pages, page or node shown, tree, menus, module state) and shows the loading
   screen, then redeems the invitation and starts for the new account; a refusal shows the sign-in
   screen with the error. Declined, nothing is redeemed and a running app stays as it is. A token
   (`i3cm-server create-token`, `POST /v1/tokens`) can be pasted on the sign-in screen instead
   (operators, tests); it is kept in the page's memory only, not in any storage, and is gone with a
-  reload. Every API call of the frame carries
+  reload; the field is emptied when the session ends. Every API call of the frame carries
   `X-I3cm-Request: 1` (the server requires it only for requests signed in by the cookie that
   change something); a 401 ends the session and shows the sign-in screen. "Sign out" calls
   `POST /v1/session/signout`, which removes the cookie and revokes the device where it may; when
@@ -39,7 +41,7 @@ is no build step and no server-side rendering. Deploying is copying the director
   of the tab.
 * **A server that is being updated:** a call answered with 503 and `Retry-After` is repeated
   after that time (at most 30 seconds per wait and a minute in all; a streamed body is not sent
-  twice). While a call waits, a notice at the top of the page says "The workspace is being
+  twice; a call of a session that has ended meanwhile is not sent again). While a call waits, a notice at the top of the page says "The workspace is being
   brought to the installed version; retrying…". A call made with `{ retry: false }` in its
   options is sent exactly once (`api()` is `ui/lib/api-call.js`).
 
@@ -88,7 +90,7 @@ person menu, **Modules** (see Module console) and **Drones** under **Administrat
 tree, for the callers the server lists them for; the server checks every request of these pages.
 Like every page they are shown in the place of the detail pane, beside the tree.
 
-* **Devices** (every person): the devices of the account (`GET /v1/devices`, revoked ones left
+* **Devices** (every account but drones): the devices of the account (`GET /v1/devices`, revoked ones left
   out) with name, sign-in time, last use and expiry, the current browser marked, each with
   "Revoke" (`DELETE /v1/devices/{id}`); "Create a sign-in link" (`POST /v1/invitations`) shows a
   link for another device, valid for 72 hours, and copies it to the clipboard where the browser
@@ -120,7 +122,8 @@ A module may bring its own web components and further code for the browser:
   message names the module above the tree (no silent fallback); the rest of the UI keeps working.
   A template file that could not be fetched (no answer, or an error status; a 404 only for a
   module that reports `"template": true`) is named there too and asked for again the next time
-  the module is needed (a page of it, a re-check of the list of pages, an activation). A load
+  the module is needed (a page of it, a re-check that brings a changed list of pages, an
+  activation). A load
   still running when the session ends adds nothing to the next one.
 * **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
   `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire`,
@@ -896,7 +899,7 @@ Known limit:
 Besides templates for nodes, a module brings **pages**: whole views that the frame shows in the
 place of the detail pane, beside the tree. Each page belongs to one **level**, which says whom it is
 for and where the frame places it. The server lists the pages a caller may see (`GET /v1/ui/pages`,
-from 0.12), the frame's own pages (Modules, Drones, Devices) among them; the frame places them and
+from 0.12.1), the frame's own pages (Modules, Drones, Devices) among them; the frame places them and
 decides nothing itself. The frame ships with its server and needs this list: there is no other
 source of pages. The single tool page of 0.11 is the page `main` at the level `work`. The decisions
 of the frame about pages (the start, what an address shows, the re-checks of the list, the account
@@ -916,47 +919,30 @@ history (`ui/test/pagenav.test.mjs`); `ui/frame.js` renders them.
 
 A module needs none of the levels; most have a `work` page at most. A level is a place and an
 audience, **not a right**: what a page may do is still decided by the server for every order, and
-who sees a page is decided by its `requires` (below), not by its level.
+who sees a page is decided by its `requires` ([modules.md](modules.md#pages)), not by its level.
 
 Generic pages for the user administration and the tenant administration of every module, which no
 module has to build itself, are planned.
 
-### Declaring pages (from 0.12)
+### Declaring pages (from 0.12.1)
 
-With the kernel 0.12 a module declares its pages in `module.ts`, beside `profiles` and
-`operations`, and the server answers `GET /v1/ui/pages`. Before 0.12 there is neither. The
-templates (next section) are written the same way on all versions.
+A module declares its pages in `module.ts`; the declaration, who sees a page (`requires`) and what
+`typecat` and the server check are described in [modules.md](modules.md#pages), which is
+authoritative. Before 0.12.1 there is neither the declaration nor `GET /v1/ui/pages`. The frame
+needs of a declared page only its template (next section) and its entry in the list:
 
 ```ts
+// i3cm/module.ts (excerpt; the profile and the type are declared by the module)
 export const pages: PageDef[] = [
-  { name: "overview", level: "work", titleKey: "example-page-overview",
-    requires: { profiles: ["example:user"] } },
-  { name: "settings", level: "self", titleKey: "example-page-settings",
-    requires: { profiles: ["example:owner"] } },
-  { name: "setup", level: "moduleadmin", titleKey: "example-page-setup", order: 10,
+  { name: "main", level: "work", title: "Overview", titleKey: "example-page-main" },
+  { name: "settings", level: "self", title: "Settings", requires: { profiles: ["user"] } },
+  { name: "setup", level: "moduleadmin", title: "Setup",
     requires: { may: { art: "write", type: "example:Config", room: "example" } } },
 ];
 ```
 
-* `name`: `[a-z][a-z0-9-]*`, unique in the module. A page is addressed as `<module>/<name>`.
-* `level`: one of the six keys above.
-* `titleKey`: a text of the module's `.ftl` files (required; English is the fallback, as for all
-  texts).
-* `order` (optional, integer, default 0): the order among the pages of one module and level.
-* `requires` (optional): who sees the page. Without it, every caller who sees the module: it is
-  active and the caller reads at least one of its aspects or rooms (the rule of the tool pages of
-  0.11).
-  * `profiles`: the caller holds **any** of these profiles, directly or through `includes`.
-  * `may`: `{art, type, room}`: the caller has this right; `room` is `root` or a room of the
-    module.
-  * `profiles` and `may` both given: both must hold.
-  * `tenantAdmin: true`: tenant administrators only (the `grant` right at the root room).
-* A page of the level `operator` takes no `requires`.
-
-`typecat check` reports an unknown level, a duplicate name, a `titleKey` missing in `en.ftl`, an
-unknown profile or type, a room that is neither `root` nor one of the module, `requires` on an
-operator page and a declared page without its template; a template without its declaration is a
-warning.
+`title` is required, `titleKey` (a text of the module's `.ftl` files) optional. There is no field
+for the order: within a level a module's pages are listed in the order it declares them.
 
 ### The template of a page
 
@@ -964,8 +950,8 @@ The body of a page is a `<template>` in the module's file (`i3cm/ui/<ns>.html`, 
 `modules/<ns>.html`):
 
 ```html
-<template data-page="example" data-name="overview">
-  <example-overview></example-overview>
+<template data-page="example" data-name="setup">
+  <example-setup></example-setup>
 </template>
 ```
 
@@ -982,8 +968,9 @@ browser console. A template **without** `data-name` is the page `main`, the tool
 </template>
 ```
 
-* **Without a declaration:** from 0.12, when a module declares no `pages` but has such a template,
-  the server lists it as `main` at the level `work`, with the visibility of 0.11. A module of 0.11
+* **Without a declaration:** from 0.12.1, when a module declares no `pages` but has such a template,
+  the server lists it as `main` at the level `work`, for every signed-in account while the module
+  is active and brings aspects or browser code ([modules.md](modules.md#pages)). A module of 0.11
   needs no change.
 * **Title:** the server resolves it, in the language the frame sends as `Accept-Language`. The
   frame shows the `title` of the listed entry as it is (`titleKey` is only a hint) and does not
@@ -1000,22 +987,23 @@ browser console. A template **without** `data-name` is the page `main`, the tool
   templates, where `data-label` names the label of an aspect attribute (or the text
   `<ns>-<aspect>--label-<key>`).
 
-### `GET /v1/ui/pages` (from 0.12)
+### `GET /v1/ui/pages` (from 0.12.1)
 
-For a signed-in caller of a tenant. The server answers only the pages this caller may see, with
-titles in the caller's language (`Accept-Language`). They are sorted by level (the order of the
-table above); within a level the frame's own pages come first, then the modules' pages by module,
-`order` and name:
+For a signed-in caller of a tenant ([api.md](api.md#pages-of-the-user-interface)). The server
+answers only the pages this caller may see, with titles in the caller's language
+(`Accept-Language`). They are sorted by level (the order of the table above); within a level the
+frame's own pages come first, then the modules' pages by module, a module's pages in the order it
+declares them:
 
 ```json
 [
-  {"module": "example", "name": "overview", "level": "work",
-   "title": "Overview", "titleKey": "example-page-overview"},
+  {"module": "example", "moduleTitle": "Example", "name": "main", "level": "work",
+   "title": "Overview", "titleKey": "example-page-main"},
   {"frame": true, "name": "devices", "level": "self", "title": "Devices"},
-  {"module": "example", "name": "settings", "level": "self",
-   "title": "Example settings", "titleKey": "example-page-settings"},
-  {"module": "example", "name": "setup", "level": "moduleadmin",
-   "title": "Setup", "titleKey": "example-page-setup"},
+  {"module": "example", "moduleTitle": "Example", "name": "settings", "level": "self",
+   "title": "Settings"},
+  {"module": "example", "moduleTitle": "Example", "name": "setup", "level": "moduleadmin",
+   "title": "Setup"},
   {"frame": true, "name": "modules", "level": "tenantadmin", "title": "Modules"},
   {"frame": true, "name": "drones", "level": "tenantadmin", "title": "Drones"}
 ]
@@ -1026,7 +1014,7 @@ table above); within a level the frame's own pages come first, then the modules'
   texts (see the title rules above); `moduleTitle`: the module's title (the frame falls back to
   the module name).
 * `"frame": true` marks a page whose code is in the frame, not in a module. The frame has `devices`
-  (`self`, for everyone) and `modules` and `drones` (`tenantadmin`, for tenant administrators). The
+  (`self`, every account but drones) and `modules` and `drones` (`tenantadmin`, for tenant administrators). The
   server lists them so that one rule decides who sees a page, with their titles.
 * A frame entry may also carry `module`: a page of the frame about one module. The planned generic
   pages are listed this way, as `{"frame": true, "module": "<ns>", "name": "profiles"}` (user
@@ -1056,7 +1044,8 @@ except a trigger after a change (an activation), which is followed by one more r
   version." in the error bar.
 
 A failed re-check keeps the current list and says "The list of pages could not be checked: …" in
-the error bar; the next trigger asks again. A 401 ends the session and shows the sign-in screen.
+the error bar; the next trigger asks again. A 401 ends the session and shows the sign-in screen, at
+the start as on a re-check.
 
 There is no fallback at the start: if `GET /v1/me`, `GET /v1/aspects`, `GET /v1/modules` or the
 list of pages fails (also with 404, a server without the list), the frame does not start and the
@@ -1066,7 +1055,8 @@ sign-in screen names the request and the failure: the server's `error_id` and `d
 
 The frame takes the answer as it is (`readPages` in `ui/lib/pages.js`): an answer that is not a
 list is an error, never an empty list. It leaves out what it cannot place: an entry without a
-well-formed `name`, with a `module` that is not a module name, with an unknown level or the level
+well-formed `name` (lower case), with a `module` that is not a module name (a letter, then
+letters, digits, `_`, `-`, at most 64 characters; `ui/lib/names.js`), with an unknown level or the level
 `operator`, with neither `module` nor `"frame": true`, and the second entry for the same page; one
 `console.warn` per answer names the entries left out.
 
@@ -1106,8 +1096,10 @@ nothing, and a start overtaken by a newer one renders nothing.
 * **Opening from the tree is activation:** a click on a leaf, or Enter on it, opens its page, also
   when the leaf is selected already, so a page left for a node opens again from its leaf. One
   gesture opens once: Enter and a click the tree component may derive from it count as one
-  (`ui/lib/tree-activation.js`, which listens in the capture phase). Pages do not open on a change of the selection, and a selection the frame
-  sets or clears itself (below) opens nothing; nodes of aspects open when the person selects them.
+  (`ui/lib/tree-activation.js`, which listens in the capture phase). Pages do not open on a change
+  of the selection, and a selection the frame sets or clears itself (below) opens nothing; nodes
+  of aspects open when the person selects them. Space only selects, as in any tree: Space on a
+  page's entry opens nothing, and the selection goes back to the entry of what is shown.
 * **Overview:** every click on the node Administration or on one of its groups (and Enter on it)
   opens the page Administration (`showAdmin`, address `#p=_/admin`): the same groups as a list of
   links, each entry with its level (User administration, Module administration, Tenant
@@ -1128,8 +1120,9 @@ nothing, and a start overtaken by a newer one renders nothing.
 * **The tree shows what is shown:** a page with a leaf under Administration selects that leaf and
   expands its group, however it was opened (tree, overview, link, address); the overview selects
   the node Administration; a page opened for the node that is selected (`&a=&n=`, below) keeps
-  that selection; any other page leaves no entry selected. The frame does not search or expand the
-  tree for the node of an address.
+  that selection, and a click or Enter on that entry shows its node again (the way back); any other
+  page leaves no entry selected. The frame does not search or expand the tree for the node of an
+  address.
 * **`data-module`:** the page container of a module's page and of a frame page about one module,
   the detail pane of a module's aspect, the tree branch of a module's aspect and a module's group
   under Administration carry `data-module="<ns>"`; the frame's pages without a module carry none.
@@ -1153,7 +1146,7 @@ A page has an address in the fragment, so it can be linked and Back works:
 
 `pageKey` and `parsePageKey` in `ui/lib/pages.js` make and read the page part, `pageAddress` and
 `readAddress` in `ui/lib/pagenav.js` the fragment. The frame writes `/` and `:` unencoded, as in
-the table (`#p=postzugang/connect&a=tasks:mine&n=o:<id>`); only what would break the
+the table (`#p=example/main&a=tasks:mine&n=o:<id>`); only what would break the
 `key=value&…` form is percent-encoded. It reads both forms. `pageHref` (for module code, see
 above) encodes each value with `encodeURIComponent` and so writes `:` as `%3A`; such a link works
 as well. An address given as a link or typed
@@ -1189,9 +1182,9 @@ A page of the level `operator` is for the operator of the instance, who signs in
 secret on the operator page (`operator.html`), not as a person of a tenant. The tenant frame never
 shows such a page: the server does not list it there, and the frame drops it if it were listed.
 The operator page deliberately loads no module code and no module templates (see Operator page
-above), so for now an operator page is **declared, but not rendered** from a module template. It
-is planned that the operator page lists the operator pages of the installed modules from
-`GET /v1/operator/ui/pages`.
+above), so for now an operator page is **declared, but not rendered** from a module template. The
+server lists the operator pages of the loaded modules (`GET /v1/operator/ui/pages`); the operator
+page does not read that list yet and shows none of them.
 
 ### Components for tool pages
 
@@ -1285,10 +1278,11 @@ count of the grid, the lock line and the notes of "Sign out".
 ## Pages by level
 
 **Status:** what [Pages](#pages) describes is built: levels, the declaration
-([modules.md](modules.md#pages)), the list `GET /v1/ui/pages` and the operator list
-`GET /v1/operator/ui/pages` ([api.md](api.md#pages-of-the-user-interface)), the places in the
-header, the person menu and the node Administration, the page beside the tree, addresses, the
-re-checks of the list and the frame's own pages. That section is what holds; this one keeps only
+([modules.md](modules.md#pages)), the list `GET /v1/ui/pages`
+([api.md](api.md#pages-of-the-user-interface)), the places in the header, the person menu and the
+node Administration, the page beside the tree, addresses, the re-checks of the list and the
+frame's own pages. The server also lists the operator pages (`GET /v1/operator/ui/pages`); the
+operator page does not read that list yet. That section is what holds; this one keeps only
 what is still planned or proposed. The reasons are recorded in
 [decision 0022](../decisions/0022-pages-by-level.md).
 
@@ -1310,8 +1304,9 @@ what is still planned or proposed. The reasons are recorded in
   restart, syncing, active, failed), and the catalog of what the operator offers, also as
   objects; "Install…" is offered once it is decided who may install. The link to the operator
   page stays until the installation path is settled.
-* **Operator pages** of modules are declared and listed on the operator page; whether and how
-  their content is shown there is not decided yet (see [Operator pages](#operator-pages)).
+* **Operator pages** of modules are declared, and the server lists them for the operator; the
+  operator page does not read the list yet, and whether and how their content is shown there is
+  not decided yet (see [Operator pages](#operator-pages)).
 * **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
   rights or read only, and shows the finished prompt with the invitation once. Specified, not
   built: it waits for the kernel part. Where the prompt text comes from is open.

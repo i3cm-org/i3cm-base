@@ -1,6 +1,8 @@
 // @i3cm/ui: the building blocks the frame shares with module code (import map "@i3cm/ui").
 //   import { el, svg, ApiError, I3cmElement, pageHref, fetchAll } from "@i3cm/ui";
 // Module code imports nothing else but its own files (typecat check: ui.import).
+// module names as the kernel documents them, page names lower case
+import { MODULE_NAME, PAGE_NAME } from "./names.js";
 
 /** Create an element: attributes (on… names add listeners, true sets an empty attribute), children. */
 export function el(tag, attrs = {}, ...kids) {
@@ -74,11 +76,6 @@ export function objectHref(id) {
   if (!UUID.test(String(id))) throw new TypeError(`not an object id: ${id}`);
   return `#a=_id&n=o:${String(id).toLowerCase()}`;
 }
-/** Module names as the kernel documents them (a letter, then letters, digits, `_`, `-`; so `_`,
- *  the frame's own pages, is never a module); page names lower case (a letter, then lower-case
- *  letters, digits, `-`). */
-const MODULE_NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
-const PAGE_NAME = /^[a-z][a-z0-9-]*$/;
 /** The address of a page of a module: `#p=<module>/<name>`, with `a`, `n` and `v` appended where given
  *  (each encoded). Throws a TypeError for a module or page name outside these rules. */
 export function pageHref(module, name = "main", { a, n, v } = {}) {

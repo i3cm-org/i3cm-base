@@ -88,3 +88,42 @@ test("every gesture on an entry is reported before anything else runs, any key i
   item.click();
   assert.deepEqual(order, ["acting", "component", "acting"]);
 });
+
+test("an entry of an aspect is activated once by a click or by Enter (with or without a derived click); Space activates nothing", () => {
+  const entries = [];
+  const tree = node("fluent-tree");
+  const item = node("fluent-tree-item", tree);
+  tree.addEventListener("keydown", (ev) => { if (ev.key === "Enter") ev.target.closest("fluent-tree-item").click(); });
+  const later = [];
+  treeActivation(tree, { pageOf: () => null, open: () => assert.fail("not a page"), entry: (i) => entries.push(i), defer: (fn) => later.push(fn) });
+  const endTask = () => { while (later.length) later.shift()(); };
+  item.click();
+  endTask();
+  dispatch(item, { type: "keydown", key: "Enter" });
+  endTask();
+  dispatch(item, { type: "keydown", key: " " });
+  endTask();
+  assert.deepEqual(entries, [item, item]);
+});
+
+test("activated(): true for the entry of a click or Enter until the task ends; false for Space and for other entries", () => {
+  const tree = node("fluent-tree");
+  const leaf = node("fluent-tree-item", tree), other = node("fluent-tree-item", tree);
+  const later = [], seen = [];
+  let activation;
+  // the component selects in its own listener (bubble phase) and reports the change at once
+  tree.addEventListener("click", (ev) => seen.push(["click", activation.activated(ev.target)]));
+  tree.addEventListener("keydown", (ev) => seen.push([ev.key, activation.activated(ev.target)]));
+  activation = treeActivation(tree, { pageOf: (i) => (i === leaf ? "tasks/main" : null), open: () => {}, defer: (fn) => later.push(fn) });
+  const endTask = () => { while (later.length) later.shift()(); };
+  leaf.click();
+  assert.equal(activation.activated(other), false);
+  endTask();
+  assert.equal(activation.activated(leaf), false, "the task ended");
+  dispatch(leaf, { type: "keydown", key: "Enter" });
+  endTask();
+  dispatch(leaf, { type: "keydown", key: " " });
+  endTask();
+  assert.deepEqual(seen, [["click", true], ["Enter", true], [" ", false]]);
+  assert.equal(activation.activated(null), false);
+});

@@ -55,7 +55,7 @@ const startRoutes = (list = LIST, extra = {}) => ({
 });
 
 /** A navigation over the fake network, with a clock, history and location. */
-function setup({ routes = startRoutes(), hash = "", templates = TEMPLATES, loadModule } = {}) {
+function setup({ routes = startRoutes(), hash = "", templates = TEMPLATES, loadModule, headers } = {}) {
   let t = 1000;
   const log = [];
   const fetch = fakeFetch(routes, log);
@@ -70,7 +70,7 @@ function setup({ routes = startRoutes(), hash = "", templates = TEMPLATES, loadM
   const unauthorized = () => { events.push("401"); nav.clear(); };
   const api = apiCaller({ fetch, now: () => t, sleep: async () => {}, unauthorized, session: () => nav.session });
   nav = pageNav({
-    api, fetch, now: () => t, history, location, templates: () => templates, framePages: ["devices", "drones", "modules"],
+    api, fetch, ...(headers ? { headers } : {}), now: () => t, history, location, templates: () => templates, framePages: ["devices", "drones", "modules"],
     loadModule: loadModule ?? (async (m) => { loaded.push(m); return true; }),
     changed: () => events.push("changed"), failed: (e) => events.push(e ? `failed: ${describeFailure(e)}` : "ok"),
     warn: (d) => events.push(`warn ${d.length}`), unauthorized,
@@ -193,6 +193,18 @@ test("a 401 to a request of an earlier session leaves the new session alone; a 4
   assert.deepEqual(own.events, ["401"]);
 });
 
+test("a 401 to the list of pages at the start ends the session as any other request does, and is reported", async () => {
+  const s = setup({ routes: startRoutes(LIST, { "GET /v1/ui/pages": { status: 401 } }) });
+  const session = s.nav.session;
+  const e = await s.nav.start().then(() => null, (x) => x);
+  assert.equal(e?.status, 401);
+  assert.equal(e.error_id, "auth.not_signed_in", "a pasted token that is not accepted is still told as such");
+  assert.equal(e.ended, true);
+  assert.equal(e.request, "GET /v1/ui/pages");
+  assert.deepEqual(s.events, ["401"]);
+  assert.ok(s.nav.session > session, "cleared");
+});
+
 // ---- what an address shows ------------------------------------------------------------------
 
 test("addresses: the 0.11 form, a missing template, frame pages, malformed and unknown ones", async () => {
@@ -298,7 +310,7 @@ test("node context: any aspect the caller can read, also of another module; unre
 });
 
 test("addresses are written with / and : and read in both forms; an address given stays while it names the page", async () => {
-  assert.equal(pageAddress({ p: "postzugang/connect", a: "tasks:mine", n: "o:1" }), "#p=postzugang/connect&a=tasks:mine&n=o:1");
+  assert.equal(pageAddress({ p: "example/connect", a: "tasks:mine", n: "o:1" }), "#p=example/connect&a=tasks:mine&n=o:1");
   assert.equal(pageAddress({ a: "x", n: "a b&c=d#e%" }), "#a=x&n=a%20b%26c%3Dd%23e%25");
   assert.equal(pageAddress({ a: "x", n: "", f: undefined, v: null }), "#a=x&n=");
   assert.deepEqual(readAddress("#p=_%2Fadmin&a=tasks%3Amine"), { p: "_/admin", a: "tasks:mine" });
@@ -439,12 +451,13 @@ test("module loads: one per module and session; a failed one is asked for again;
 // ---- account switch by an invitation link ---------------------------------------------------
 
 /** An app with a page open, then `#invite=…` in the same tab. */
-async function switching({ redeem = { status: 200, body: {} }, confirmed = true, running = true } = {}) {
+async function switching({ redeem = { status: 200, body: {} }, confirmed = true, running = true, probe = { body: ME }, headers } = {}) {
   const routes = startRoutes(LIST, {
+    "GET /v1/me": [{ body: ME }, probe, { body: ME }],
     "GET /v1/ui/pages": [{ body: LIST, headers: { ETag: '"1"' } }, { body: LIST.slice(0, 2), headers: { ETag: '"2"' } }],
     "POST /v1/invitations/redeem": [redeem],
   });
-  const s = setup({ routes });
+  const s = setup({ routes, headers });
   await s.nav.start();
   await s.nav.resolve({ p: "tasks/config" });
   s.log.length = 0;
@@ -471,6 +484,31 @@ test("account switch confirmed: cleared and loading before the redeem request; t
   assert.deepEqual(s.nav.pages.map((p) => p.key), ["tasks/main", "tasks/board"]);
   assert.equal(s.location.hash, "", "the secret leaves the address at once");
 });
+
+test("the check whether the browser is signed in sends the headers of every call (a pasted token counts)", async () => {
+  const s = await switching({ headers: () => ({ Authorization: "Bearer t-1", "Accept-Language": "en" }) });
+  const probe = s.fetch.calls.filter((c) => c.path === "/v1/me")[1];
+  assert.equal(probe.headers.Authorization, "Bearer t-1");
+  assert.ok(s.order.includes("confirm"), "a token session is asked as well");
+});
+
+test("running app, the check answers 401: not signed in; no question, cleared, redeemed without replace", async () => {
+  const s = await switching({ probe: { status: 401 } });
+  assert.deepEqual(s.order.slice(0, 4), ["GET /v1/me", "clear", "loading", "POST /v1/invitations/redeem"]);
+  assert.equal(JSON.parse(s.fetch.calls.find((c) => c.method === "POST").body).replace, false);
+});
+
+for (const [what, probe] of [["gets no answer", "network"], ["answers 503", { status: 503 }]]) {
+  test(`running app, the check ${what}: asked, not cleared before; declined keeps the app; confirmed replaces`, async () => {
+    const declined = await switching({ probe, confirmed: false });
+    assert.deepEqual(declined.order, ["GET /v1/me", "confirm"]);
+    assert.equal(declined.nav.shown, "tasks/config", "the running app keeps its page");
+    assert.equal(declined.nav.pages.length, LIST.length);
+    const confirmed = await switching({ probe });
+    assert.deepEqual(confirmed.order.slice(0, 5), ["GET /v1/me", "confirm", "clear", "loading", "POST /v1/invitations/redeem"]);
+    assert.equal(JSON.parse(confirmed.fetch.calls.find((c) => c.method === "POST").body).replace, true);
+  });
+}
 
 test("account switch: an answer of the previous session arriving afterwards changes nothing", async () => {
   const gate = deferred();
@@ -530,6 +568,8 @@ test("data-module on containers: pages of a module and about a module, aspects o
   const detail = setScope(el("section"), scopeOf({ aspect: "mail:inbox" }));
   assert.equal(setScope(detail, scopeOf({ aspect: "_id" })).getAttribute("data-module"), null, "removed for an aspect without module");
   assert.equal(scopeOf({ aspect: "Bad Name:x" }), null);
+  assert.equal(scopeOf({ aspect: "my_mod:x" }), "my_mod");
+  assert.equal(scopeOf({ page: { module: "MyMod" } }), "MyMod");
   assert.equal(aspectModule("tasks:mine"), "tasks");
 });
 
