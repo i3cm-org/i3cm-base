@@ -71,7 +71,20 @@ impl EmbeddedDb {
         s.configuration.insert("synchronous_commit".into(), "off".into());
         s.configuration.insert("shared_buffers".into(), "256MB".into());
         let mut pg = PostgreSQL::new(s);
-        pg.setup().await.context("embedded PostgreSQL setup")?;
+        // The first setup on a machine downloads PostgreSQL through the GitHub API, which
+        // throttles shared addresses now and then (403, 504); a few waits get past that.
+        let mut wait = std::time::Duration::from_secs(10);
+        for attempt in 1.. {
+            match pg.setup().await {
+                Ok(()) => break,
+                Err(e) if attempt < 5 => {
+                    eprintln!("embedded PostgreSQL setup failed (attempt {attempt}), retrying in {}s: {e}", wait.as_secs());
+                    tokio::time::sleep(wait).await;
+                    wait *= 2;
+                }
+                Err(e) => return Err(e).context("embedded PostgreSQL setup"),
+            }
+        }
         pg.start().await.context("embedded PostgreSQL start")?;
         Ok(EmbeddedDb { pg })
     }
