@@ -39,6 +39,8 @@ struct State {
     bumped: BTreeSet<Uuid>,
     /// Objects to freeze at the end of the order.
     to_freeze: crate::order::Freezing,
+    /// Groups whose membership limits this order has already checked.
+    limits_checked: BTreeSet<Uuid>,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.
@@ -249,7 +251,7 @@ impl Session {
             local: st.local,
             new_objects: st.new_objects,
             touched: st.touched,
-            limits_checked: Default::default(),
+            limits_checked: st.limits_checked,
             ends: st.ends,
             detached: st.detached,
             links: st.links,
@@ -275,7 +277,7 @@ impl Session {
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, limits_checked: ex.limits_checked };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -354,7 +356,7 @@ impl Session {
                 local: st.local,
                 new_objects: st.new_objects,
                 touched: st.touched,
-                limits_checked: Default::default(),
+                limits_checked: st.limits_checked,
                 ends: st.ends,
                 detached: st.detached,
                 links: st.links,
