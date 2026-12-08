@@ -27,6 +27,7 @@ pub mod rules_run;
 pub mod schema;
 pub mod search;
 pub mod session;
+pub mod settings;
 pub mod sql;
 pub mod sync_gate;
 pub mod tenant;
@@ -54,6 +55,12 @@ pub trait OrderRunner: Send + Sync {
     /// Run the lifecycle hooks (`on: "activate"` or `"upgrade"`) of a module inside the open order
     /// of its activation or sync, as the module's carrier. The session comes back still open; on
     /// an error it is aborted and the activation or sync fails as a whole.
+    /// Run an order with the hooks of module code inside an already open session (which it
+    /// commits or aborts).
+    fn run_in<'a>(&'a self, store: &'a Store, session: session::Session, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>> {
+        Box::pin(store.execute_plain_in(session, ctx, order))
+    }
+
     fn lifecycle<'a>(&'a self, store: &'a Store, session: session::Session, tenant: uuid::Uuid, module: &'a str, on: &'a str, params: serde_json::Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<session::Session>> + Send + 'a>> {
         let _ = (store, tenant, module, on, params);
         Box::pin(async move { Ok(session) })
@@ -337,6 +344,38 @@ impl Store {
         self.pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")))
     }
 
+    /// Makes a missing index that keeps one live configuration per tenant; where a tenant holds two
+    /// live configurations of a type, the index cannot be made: each such tenant is logged as a
+    /// warning with the type, at every start until one of them is deleted.
+    async fn check_config_indexes<C: tokio_postgres::GenericClient>(&self, c: &C) -> Result<()> {
+        for (ty, tb, ix) in schema::config_indexes(&self.model) {
+            let have: bool = c.query_one("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname=$1)", &[&ix]).await.map_err(db)?.get(0);
+            if have {
+                continue;
+            }
+            let made = c
+                .batch_execute(&format!("CREATE UNIQUE INDEX IF NOT EXISTS {ix} ON {tb} (tenant_id) WHERE valid_to IS NULL AND deleted_at IS NULL"))
+                .await;
+            if made.is_ok() {
+                continue;
+            }
+            let rows = c
+                .query(&format!("SELECT tenant_id, count(*) FROM {tb} WHERE valid_to IS NULL AND deleted_at IS NULL GROUP BY tenant_id HAVING count(*) > 1"), &[])
+                .await
+                .map_err(db)?;
+            for r in &rows {
+                tracing::warn!(tenant = %r.get::<_, uuid::Uuid>(0), r#type = %ty, live = r.get::<_, i64>(1),
+                    "two or more live configurations of one type in a tenant: one per tenant is not enforced for this type until all but one are deleted");
+            }
+            if rows.is_empty() {
+                if let Err(e) = made {
+                    tracing::warn!(r#type = %ty, error = %e, "the index keeping one live configuration per tenant could not be made");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Create or extend the schema; returns whether the trigram index, the full-text index and
     /// the configuration `german_compound` are available.
     async fn migrate(&self) -> Result<(bool, bool, bool)> {
@@ -365,6 +404,9 @@ impl Store {
                 }
                 c.execute("INSERT INTO schema_state (hash) VALUES ($1) ON CONFLICT DO NOTHING", &[&hash]).await.map_err(db)?;
             }
+            // the configuration indexes, at every start: one left out because a tenant held two
+            // live configurations is made once that is resolved
+            self.check_config_indexes(&**c).await?;
             // assignments of an earlier version become objects (once)
             self.migrate_assignments(&**c).await?;
             // placements through wholes in the form of an earlier version, at every start (cheap

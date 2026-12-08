@@ -2,4 +2,5 @@
 export * from "./parties";
 export * from "./rooms";
 export * from "./rights";
+export * from "./settings";
 export * from "./registry";

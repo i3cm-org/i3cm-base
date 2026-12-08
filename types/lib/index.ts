@@ -129,7 +129,13 @@ export interface RightDef { sign: Sign; art: Art[]; types: string[]; room?: stri
 export interface ParkDef { types: string[] }
 /** `selfService`: why this profile may write data its own conditions depend on (silences the
  *  `rights.self_service` warning of `typecat check`). */
-export interface ProfileDef { name: string; guardian?: boolean; includes?: string[]; rights: RightDef[]; selfService?: string }
+/** `assign`: who the profile is meant for, for the generic user administration: `person`
+ *  (default; assigned to people), `account` (drones, workers, carriers) or `data` (assigned by
+ *  module code from data, never by hand). */
+export interface ProfileDef { name: string; guardian?: boolean; includes?: string[]; rights: RightDef[]; selfService?: string; assign?: "person" | "account" | "data" }
+/** `export const color: ColorDef` in module.ts: the number in the color scheme the module starts
+ *  at (an integer from 0, default 0); after the scheme's last number it goes on at 0. */
+export interface ColorDef { start: number }
 
 /* ---------- module code (WebAssembly component) ---------- */
 /** An operation exported by the module's component. `impersonates`: carriers of this module the

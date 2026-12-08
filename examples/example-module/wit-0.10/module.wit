@@ -2,7 +2,8 @@ package i3cm:module@0.10.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
 ///
-/// 0.10.0 (kernel 0.12.2) adds `qr`, a QR code as SVG for a text or a SEPA credit transfer.
+/// 0.10.0 (kernel 0.12.2) adds `qr`, a QR code as SVG for a text or a SEPA credit transfer, and
+/// `person-settings`, the settings of the person who made the request, for the calling module.
 /// `may` takes a third parameter, the fallback room of `create@ns:Type` asked on a model object,
 /// and that question has a changed meaning: would a create like that object succeed (see `may`).
 /// Components built against 0.9 and older keep the meaning they were built for. The kernel still
@@ -159,6 +160,14 @@ interface host {
     /// "info"?}}`, a SEPA credit transfer as EPC069-12 version 002 describes it (level M, at most
     /// 331 bytes of payload). Reads and writes nothing; errors `qr.bad_iban`, `qr.bad_amount`, …
     qr: func(request: string) -> result<string, string>;
+    /// The settings of the person who made this request, for the calling module only (0.10.0):
+    /// JSON `{"module", "type", "id", "version", "values"}` as `GET /v1/settings/{module}` answers
+    /// (`id` null, `version` 0 and `values` `{}` before the person first wrote them), read on the
+    /// order's connection. Errors: `settings.not_person` when the handle's account is no person
+    /// (an agent, a drone, a carrier after `impersonate`), `settings.not_requested` when the code
+    /// does not run in a request of the person (schedules, generators), `settings.no_type` when
+    /// the module declares no settings.
+    person-settings: func() -> result<string, string>;
   }
 }
 

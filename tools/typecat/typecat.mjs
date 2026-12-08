@@ -240,6 +240,7 @@ export function buildCatalog(typesDir, opts = {}) {
             if (d.name.getText() === "filters") mod.filters = v;
             if (d.name.getText() === "park") mod.park = v;
             if (d.name.getText() === "pages") mod.pages = v;
+            if (d.name.getText() === "color") mod.color = v;
             if (d.name.getText() === "placements") mod.placements = v;
             if (d.name.getText() === "assurances") mod.assurances = v;
           }
@@ -431,6 +432,18 @@ export function buildCatalog(typesDir, opts = {}) {
     }
     { const e = fs.existsSync(path.join(dir, "ui")) ? uiEntry(mod.name, path.join(dir, "ui")) : null; if (e) mod.ui = e; else delete mod.ui; }
     mod.profiles = mod.profiles.map((r) => ({ ...r, name: `${mod.name}:${r.name}`, includes: r.includes ?? [], guardian: !!r.guardian }));
+    // who a profile is meant for (`person` when not given), for the generic user administration
+    for (const r of mod.profiles)
+      if (r.assign !== undefined && !PROFILE_ASSIGN.includes(r.assign))
+        guarded(issues, null, () => { throw new CatError("profile.bad_assign", "assign is one of " + PROFILE_ASSIGN.join(", "), { module: mod.name, profile: r.name, assign: r.assign }); }, path.join(dir, "module.ts"));
+    // the module's start number in the color scheme: an integer from 0
+    if (mod.color !== undefined)
+      guarded(issues, null, () => {
+        const c = mod.color;
+        if (c === null || typeof c !== "object" || Array.isArray(c) || Object.keys(c).some((k) => k !== "start") || !Number.isInteger(c.start) || c.start < 0)
+          throw new CatError("color.bad_start", "color is { start: n } with an integer n from 0", { module: mod.name });
+        mod.color = { start: c.start };
+      }, path.join(dir, "module.ts"));
     // guardian profiles come only from the module base (the server refuses others as well)
     for (const r of mod.profiles)
       if (r.guardian && mod.name !== "base")
@@ -538,6 +551,17 @@ export function buildCatalog(typesDir, opts = {}) {
       });
     }
   }
+  // a module declares at most one subtype of base:PersonSettings and one of base:ModuleConfig
+  {
+    const byName = new Map(types.map((t) => [t.name, t]));
+    const below = (t, base) => { for (let c = byName.get(t.extends), d = 0; c && d < 64; c = byName.get(c.extends), d++) if (c.name === base) return true; return false; };
+    for (const m of modules)
+      for (const [base, id, what] of [["base:PersonSettings", "settings.multiple", "settings"], ["base:ModuleConfig", "config.multiple", "configuration"]])
+        guarded(issues, null, () => {
+          const own = types.filter((t) => moduleOf.get(t.name) === m.name && below(t, base)).map((t) => t.name);
+          if (own.length > 1) throw new CatError(id, `a module declares at most one subtype of ${base} (its ${what})`, { module: m.name, types: own.join(", ") });
+        });
+  }
   // guardian profiles stay out of reach of other modules: no profile including one (directly or
   // through other includes), no carrier holding one, no module named base beside the kernel's
   {
@@ -554,13 +578,19 @@ export function buildCatalog(typesDir, opts = {}) {
     for (const m of modules) {
       if (m.name === "base") continue;
       for (const p of m.profiles)
-        for (const i of p.includes)
+        for (const i of p.includes) {
+          if (i === "base:self")
+            throw new CatError("profile.reserved", "a module's profile may not include the person's own profile", { module: m.name, profile: p.name, includes: i });
           if (reaches(i))
             throw new CatError("profile.guardian_not_allowed", "a module's profile may not include a guardian profile (only the module base brings them)", { module: m.name, profile: p.name, includes: i });
+        }
       for (const c of m.carriers)
-        for (const p of c.profiles)
+        for (const p of c.profiles) {
+          if (p === "base:self")
+            throw new CatError("profile.reserved", "a module's carrier may not hold the person's own profile", { module: m.name, carrier: c.name, profile: p });
           if (reaches(p))
             throw new CatError("profile.guardian_not_allowed", "a module's carrier may not hold a guardian profile (only the module base brings them)", { module: m.name, carrier: c.name, profile: p });
+        }
     }
   }
   // profiles and types a page requires exist somewhere in the build, in the page's module, in
@@ -598,6 +628,7 @@ export function buildCatalog(typesDir, opts = {}) {
   return catalog;
 }
 
+const PROFILE_ASSIGN = ["person", "account", "data"];
 const PAGE_LEVELS = ["work", "self", "useradmin", "moduleadmin", "tenantadmin", "operator"];
 // names the frame keeps for its own pages
 const PAGE_RESERVED = ["admin", "devices", "modules", "drones", "profiles", "module", "invite-agent"];
