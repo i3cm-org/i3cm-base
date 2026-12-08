@@ -234,10 +234,6 @@ fn test_cat() -> Catalog {
     t.carriers.push(serde_json::from_value(json!({"name": "t:keeper", "profiles": ["t:room-keeper"]})).unwrap());
     // a carrier with no profile of its own (gets rights through a group)
     t.carriers.push(serde_json::from_value(json!({"name": "t:helper", "profiles": []})).unwrap());
-    // a carrier of another module
-    if let Some(f) = c.modules.iter_mut().find(|m| m.name == "fibu") {
-        f.carriers.push(serde_json::from_value(json!({"name": "fibu:other", "profiles": []})).unwrap());
-    }
     // pages of every level; titles of the module and of one page in two languages
     t.pages = serde_json::from_value(json!([
         {"name": "main", "level": "work", "title": "Leaves"},
@@ -250,6 +246,10 @@ fn test_cat() -> Catalog {
     .unwrap();
     t.i18n.get_mut("en").unwrap().push_str("t-page-prefs = Preferences\nt-module-title = Test module\n");
     t.i18n.get_mut("de").unwrap().push_str("t-page-prefs = Einstellungen\n");
+    // a carrier of another module
+    if let Some(f) = c.modules.iter_mut().find(|m| m.name == "fibu") {
+        f.carriers.push(serde_json::from_value(json!({"name": "fibu:other", "profiles": []})).unwrap());
+    }
     // all modules active from the start, as before activation existed (0.6)
     for m in &mut c.modules {
         m.mandatory = true;
