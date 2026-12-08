@@ -1104,6 +1104,14 @@ content is shown there is not decided yet.
 * **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
   rights or read only, and shows the finished prompt with the invitation once. Specified, not
   built: it waits for the kernel part. Where the prompt text comes from is open.
+* **Panes of agents:** the kernel routes `GET /v1/agents/{a}/pane` and
+  `POST /v1/agents/{a}/pane/keys` to the module that runs the agent
+  ([API](api.md#panes-of-agents)). They take the device cookie like every route, so a page of
+  that module can show a pane and send input with `api`; the server checks `read` and `write` on
+  the agent's pane object and writes every input into the audit trail. The frame has no pane
+  component of its own: the module brings it. Page code of any active module runs in the same
+  origin and could reach these routes for the person as well, as it reaches every other route
+  ([0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
 * **Not decided yet:** the place of own settings and of "Invite an agent" is to be confirmed; the
   answer formats of the user administration, the installations and the catalog are assumptions
   until the kernel fixes them; the operator page's session and pages wait for the kernel.

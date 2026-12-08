@@ -362,6 +362,12 @@ impl Runtime {
 
     /// Run an operation of a module as one order in the caller's identity.
     pub async fn run_op(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>) -> IResult<Value> {
+        self.run_op_lined(ctx, module, op, params, tool, None).await
+    }
+
+    /// As [`Self::run_op`], with a line of the audit trail written in the operation's own order
+    /// (gone with it when the operation fails).
+    pub async fn run_op_lined(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>, line: Option<AuditLine<'_>>) -> IResult<Value> {
         if self.inner.changed.contains(module) {
             return Err(code_changed(module));
         }
@@ -369,7 +375,14 @@ impl Runtime {
             return Err(BaseError::not_found("module.unknown_operation", "no such operation").with("module", module).with("op", op));
         }
         let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: tool.map(Into::into) };
-        let session = self.store.begin(ctx, &audit).await?;
+        let mut session = self.store.begin(ctx, &audit).await?;
+        if let Some(l) = line {
+            session.mark_wrote();
+            if let Err(e) = session.audit(ctx, 0, Some(module), Some(op), l.action, Some(l.target)).await {
+                session.abort().await;
+                return Err(e);
+            }
+        }
         let (mut v, written) = self.run_in_reporting(session, ctx, module, op, params).await?;
         // over REST the answer also says what the operation wrote (the kernel's account, not the
         // module's); an object answer gets `_written`, other answers stay as they are
@@ -399,6 +412,27 @@ impl Runtime {
         if hook_only(&self.inner.model, module, op) {
             session.abort().await;
             return Err(hook_only_error(module, op));
+        }
+        // an operation only a request starts: not a schedule or generator; for `humanOnly` the
+        // account is a person's
+        if let Some(d) = op_def(&self.inner.model, module, op).filter(|d| d.direct()) {
+            if !ctx.requested {
+                session.abort().await;
+                return Err(direct_only_error(module, op));
+            }
+            if d.human_only {
+                match self.store.is_person_on(session.client(), ctx.tenant, ctx.me()).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        session.abort().await;
+                        return Err(human_only_error(module, op));
+                    }
+                    Err(e) => {
+                        session.abort().await;
+                        return Err(e);
+                    }
+                }
+            }
         }
         // a module whose lifecycle hooks have not run for the installed version (a failed
         // upgrade) answers nothing until they have
@@ -1272,6 +1306,34 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     Ok(created)
 }
 
+/// A line of the audit trail an operation's order writes for the kernel route that started it:
+/// `action` and `target`; the caller is the identity of the line.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditLine<'a> {
+    pub action: &'a str,
+    pub target: &'a str,
+}
+
+/// The declaration of an operation.
+fn op_def<'a>(model: &'a Model, module: &str, op: &str) -> Option<&'a i3cm_core::catalog::OperationDef> {
+    model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.operations.iter().find(|o| o.name == op))
+}
+
+/// Is the operation one only a request starts (`directOnly` or `humanOnly`)?
+fn direct_only(model: &Model, module: &str, op: &str) -> bool {
+    op_def(model, module, op).is_some_and(|d| d.direct())
+}
+
+fn direct_only_error(module: &str, op: &str) -> BaseError {
+    BaseError::conflict("operation.direct_only", "the operation runs only when an account starts it with a request of its own")
+        .with("op", format!("{module}:{op}"))
+}
+
+fn human_only_error(module: &str, op: &str) -> BaseError {
+    BaseError::conflict("operation.human_only", "the operation runs only for a person who starts it with a request of their own")
+        .with("op", format!("{module}:{op}"))
+}
+
 /// Is the operation declared `hookOnly`?
 fn hook_only(model: &Model, module: &str, op: &str) -> bool {
     model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.hook_only))
@@ -1298,6 +1360,10 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
     }
     if depth + 1 >= MAX_DEPTH {
         return Err(BaseError::invalid("module.depth", "call depth limit").with("hook", format!("{module}:{op}")));
+    }
+    // the catalog check keeps operations only a request starts out of hooks; refused all the same
+    if direct_only(&rt.model, module, op) {
+        return Err(direct_only_error(module, op).with("hook", format!("{module}:{op}")));
     }
     // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
     module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
@@ -1544,6 +1610,10 @@ impl HostState {
         }
         if hook_only(&self.rt.model, module, name) {
             return Ok(Err(err(hook_only_error(module, name))));
+        }
+        // an operation only a request starts: no module code calls it, not even its own module's
+        if direct_only(&self.rt.model, module, name) {
+            return Ok(Err(err(direct_only_error(module, name))));
         }
         if let Err(e) = module_gate_in(&self.rt, &self.order, c.ctx.tenant, module).await {
             return Ok(Err(err(e.with("op", op.clone()))));

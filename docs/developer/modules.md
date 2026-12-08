@@ -609,6 +609,19 @@ export const filters: Record<string, FilterDef> = {
   (`typecat.hook_only_data_source`). The server checks the same when it loads the catalog
   (`operation.hook_only`), a generator cannot name such an operation (`module.hook_only`), and
   the module list (`GET /v1/modules`) leaves it out of `operations`.
+* An operation marked `directOnly: true` runs only when an account starts it with a request of its
+  own: `POST /v1/modules/{m}/ops/{op}`, a function at a node, the pane routes (below). Any account
+  counts: a person (also signed in through the browser), an agent, a drone. Module code calling it
+  (`call`, `call-data`, also from its own module and also after `impersonate`), a hook, a schedule
+  and a generator are refused with `operation.direct_only` (409) before it runs. `humanOnly: true`
+  means the same, and the account must be a person's: agent accounts, drones and module carriers
+  get `operation.human_only` (409). Mark operations this way that act for the person beyond the
+  tenant (typing into an agent's pane) or that hand out rights through a carrier: an agent asking
+  with someone else's rights must not reach them. typecat refuses such an operation that is also
+  `hookOnly` or that a hook names (`typecat.direct_only_hook`), and as the target of a schedule
+  (`typecat.direct_only_schedule`); the server checks the same when it loads the catalog
+  (`operation.direct_only`), and a generator cannot name it (`operation.direct_only`). See
+  [0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md).
 * Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
   parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
@@ -719,6 +732,40 @@ cd ops && cargo build --release --target wasm32-wasip2
 mkdir -p ../modules && cp target/wasm32-wasip2/release/<crate>.wasm ../modules/<module>.wasm
 i3cm-server serve --modules-dir ../modules
 ```
+
+### Panes of agents
+
+A module that runs agents in terminal panes (as drones on hosts) lets people look at a pane and type
+into it through the kernel:
+
+```ts
+export const pane: PaneDef = { type: "fleet:Session", show: "paneShow", keys: "paneKeys" };
+export const operations: OperationDef[] = [
+  { name: "paneShow", directOnly: true },
+  { name: "paneKeys", directOnly: true },
+];
+```
+
+* `type` is a type of the module with exactly one reference to `base:AgentAccount` or a subtype
+  (from the type to the account): an object of it stands for the pane of that agent. `show` and
+  `keys` name operations of the module, both `directOnly` or `humanOnly`. typecat checks this
+  (`pane.bad_type`, `pane.agent_ref`, `pane.unknown_operation`, `pane.not_direct`), and the server
+  does the same when it loads the catalog.
+* `GET /v1/agents/{a}/pane` and `POST /v1/agents/{a}/pane/keys` (`i3cm showpane`, `i3cm sendkeys`)
+  find the object of the agent that the caller reads and run `show` with `{agent, object}`, `keys`
+  with `{agent, object, keys, enter}`, in the caller's identity. Looking needs `read` on the object,
+  typing `write`. The kernel adds no right of its own: give whoever starts an agent `write` on its
+  object (with the right to pass it on, if they may), and others what they need. The answer of the
+  operation goes back as it is; a snapshot that carries a string `text` is printed as such by
+  `i3cm showpane`.
+* How the input reaches the agent is the module's business (an object its drone works on, a queue).
+  The kernel writes every input word for word into the audit trail, in the operation's own order
+  (an input whose operation fails leaves no line); a snapshot leaves a line without content. Inputs therefore stand in every backup:
+  say so where people type.
+* Keep one object per agent that a caller can read. With several, the routes answer
+  `pane.ambiguous`.
+
+See [api.md](api.md#panes-of-agents).
 
 ## The WIT interfaces as a package
 
