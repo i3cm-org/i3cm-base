@@ -9,9 +9,7 @@ fn mode(e: &Entry) -> &'static str {
 
 fn ls_time(t: Option<i64>, now: i64) -> String {
     let t = t.unwrap_or(0);
-    let Some(d) = DateTime::<Utc>::from_timestamp(t, 0) else {
-        return "Jan  1  1970".into();
-    };
+    let Some(d) = DateTime::<Utc>::from_timestamp(t, 0) else { return "Jan  1  1970".into() };
     // as GNU ls: time of day for the last six months, the year otherwise
     if (now - t).abs() < 182 * 24 * 3600 {
         d.format("%b %e %H:%M").to_string()
@@ -35,32 +33,18 @@ pub fn render(r: &Response) -> (Vec<u8>, String) {
         let mut fields = 0;
         let mut recs = 0;
         for x in &r.records {
-            if let Rec::Counts {
-                lines,
-                words,
-                bytes,
-                ..
-            } = x
-            {
+            if let Rec::Counts { lines, words, bytes, .. } = x {
                 recs += 1;
                 let v: Vec<u64> = [lines, words, bytes].iter().filter_map(|o| **o).collect();
                 fields = fields.max(v.len());
                 max = max.max(v.into_iter().max().unwrap_or(0));
             }
         }
-        if recs <= 1 && fields <= 1 {
-            1
-        } else {
-            digits(max)
-        }
+        if recs <= 1 && fields <= 1 { 1 } else { digits(max) }
     };
     for x in &r.records {
         match x {
-            Rec::Listing {
-                header,
-                long,
-                entries,
-            } => {
+            Rec::Listing { header, long, entries } => {
                 if let Some(h) = header {
                     if !first_block {
                         out.push(b'\n');
@@ -74,23 +58,9 @@ pub fn render(r: &Response) -> (Vec<u8>, String) {
                         out.extend(format!("total {blocks}\n").as_bytes());
                     }
                     let w = entries.iter().map(|e| digits(e.size)).max().unwrap_or(1);
-                    let lw = entries
-                        .iter()
-                        .map(|e| digits(e.nlink as u64))
-                        .max()
-                        .unwrap_or(1);
+                    let lw = entries.iter().map(|e| digits(e.nlink as u64)).max().unwrap_or(1);
                     for e in entries {
-                        out.extend(
-                            format!(
-                                "{} {:>lw$} base base {:>w$} {} {}\n",
-                                mode(e),
-                                e.nlink,
-                                e.size,
-                                ls_time(e.mtime, now),
-                                e.name
-                            )
-                            .as_bytes(),
-                        );
+                        out.extend(format!("{} {:>lw$} base base {:>w$} {} {}\n", mode(e), e.nlink, e.size, ls_time(e.mtime, now), e.name).as_bytes());
                     }
                 } else {
                     for e in entries {
@@ -109,17 +79,8 @@ pub fn render(r: &Response) -> (Vec<u8>, String) {
                 first_block = false;
                 out.extend(data);
             }
-            Rec::Counts {
-                path,
-                lines,
-                words,
-                bytes,
-            } => {
-                let mut cols: Vec<String> = [lines, words, bytes]
-                    .iter()
-                    .filter_map(|o| **o)
-                    .map(|n| format!("{n:>width$}"))
-                    .collect();
+            Rec::Counts { path, lines, words, bytes } => {
+                let mut cols: Vec<String> = [lines, words, bytes].iter().filter_map(|o| **o).map(|n| format!("{n:>width$}")).collect();
                 if let Some(p) = path {
                     cols.push(p.clone());
                 }
@@ -127,13 +88,8 @@ pub fn render(r: &Response) -> (Vec<u8>, String) {
                 out.push(b'\n');
             }
             Rec::Stat { path, entry } => {
-                let kind = if entry.dir {
-                    "directory"
-                } else {
-                    "regular file"
-                };
-                let t = DateTime::<Utc>::from_timestamp(entry.mtime.unwrap_or(0), 0)
-                    .unwrap_or_default();
+                let kind = if entry.dir { "directory" } else { "regular file" };
+                let t = DateTime::<Utc>::from_timestamp(entry.mtime.unwrap_or(0), 0).unwrap_or_default();
                 let perm = if entry.dir { "0555" } else { "0444" };
                 out.extend(
                     format!(
@@ -175,15 +131,9 @@ pub fn render(r: &Response) -> (Vec<u8>, String) {
                 out.extend(s.as_bytes());
             }
             Rec::Separator => out.extend(b"--\n"),
-            Rec::TreeLine { prefix, name, .. } => {
-                out.extend(format!("{prefix}{name}\n").as_bytes())
-            }
+            Rec::TreeLine { prefix, name, .. } => out.extend(format!("{prefix}{name}\n").as_bytes()),
             Rec::TreeSummary { dirs, files } => {
-                let d = if *dirs == 1 {
-                    "directory"
-                } else {
-                    "directories"
-                };
+                let d = if *dirs == 1 { "directory" } else { "directories" };
                 let f = if *files == 1 { "file" } else { "files" };
                 out.extend(format!("\n{dirs} {d}, {files} {f}\n").as_bytes());
             }

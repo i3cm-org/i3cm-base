@@ -8,89 +8,14 @@ use quick_xml::events::Event;
 pub const MAX_ICON_BYTES: usize = 32 * 1024;
 
 const ELEMENTS: &[&str] = &[
-    "svg",
-    "g",
-    "path",
-    "circle",
-    "ellipse",
-    "line",
-    "polyline",
-    "polygon",
-    "rect",
-    "title",
-    "desc",
-    "defs",
-    "symbol",
-    "use",
-    "clipPath",
-    "mask",
-    "linearGradient",
-    "radialGradient",
-    "stop",
+    "svg", "g", "path", "circle", "ellipse", "line", "polyline", "polygon", "rect", "title", "desc", "defs", "symbol", "use", "clipPath", "mask", "linearGradient", "radialGradient", "stop",
 ];
 
 const ATTRIBUTES: &[&str] = &[
-    "xmlns",
-    "xmlns:xlink",
-    "version",
-    "viewBox",
-    "preserveAspectRatio",
-    "width",
-    "height",
-    "x",
-    "y",
-    "x1",
-    "y1",
-    "x2",
-    "y2",
-    "cx",
-    "cy",
-    "r",
-    "rx",
-    "ry",
-    "fx",
-    "fy",
-    "d",
-    "points",
-    "pathLength",
-    "transform",
-    "id",
-    "class",
-    "fill",
-    "fill-rule",
-    "fill-opacity",
-    "stroke",
-    "stroke-width",
-    "stroke-linecap",
-    "stroke-linejoin",
-    "stroke-miterlimit",
-    "stroke-dasharray",
-    "stroke-dashoffset",
-    "stroke-opacity",
-    "opacity",
-    "color",
-    "clip-path",
-    "clip-rule",
-    "clipPathUnits",
-    "mask",
-    "maskUnits",
-    "maskContentUnits",
-    "offset",
-    "stop-color",
-    "stop-opacity",
-    "gradientUnits",
-    "gradientTransform",
-    "spreadMethod",
-    "href",
-    "xlink:href",
-    "vector-effect",
-    "shape-rendering",
-    "aria-hidden",
-    "aria-label",
-    "role",
-    "focusable",
-    "display",
-    "visibility",
+    "xmlns", "xmlns:xlink", "version", "viewBox", "preserveAspectRatio", "width", "height", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "fx", "fy", "d", "points", "pathLength",
+    "transform", "id", "class", "fill", "fill-rule", "fill-opacity", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset",
+    "stroke-opacity", "opacity", "color", "clip-path", "clip-rule", "clipPathUnits", "mask", "maskUnits", "maskContentUnits", "offset", "stop-color", "stop-opacity", "gradientUnits",
+    "gradientTransform", "spreadMethod", "href", "xlink:href", "vector-effect", "shape-rendering", "aria-hidden", "aria-label", "role", "focusable", "display", "visibility",
 ];
 
 /// Whether the SVG text keeps to the allowlist: one `svg` root, allowed elements and attributes
@@ -108,10 +33,7 @@ pub fn icon_is_safe(text: &str) -> bool {
         match ev {
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if (!root && name != "svg")
-                    || (root && stack.is_empty())
-                    || !ELEMENTS.contains(&name.as_str())
-                {
+                if (!root && name != "svg") || (root && stack.is_empty()) || !ELEMENTS.contains(&name.as_str()) {
                     return false;
                 }
                 root = true;
@@ -121,9 +43,7 @@ pub fn icon_is_safe(text: &str) -> bool {
                     if !ATTRIBUTES.contains(&key.as_str()) {
                         return false;
                     }
-                    let Ok(v) = a.unescape_value() else {
-                        return false;
-                    };
+                    let Ok(v) = a.unescape_value() else { return false };
                     if !value_is_local(&key, &v) {
                         return false;
                     }
@@ -137,17 +57,12 @@ pub fn icon_is_safe(text: &str) -> bool {
             }
             Event::Text(t) => {
                 let inside = stack.last().map(String::as_str);
-                if !matches!(inside, Some("title") | Some("desc"))
-                    && !t.iter().all(u8::is_ascii_whitespace)
-                {
+                if !matches!(inside, Some("title") | Some("desc")) && !t.iter().all(u8::is_ascii_whitespace) {
                     return false;
                 }
             }
             Event::GeneralRef(_) => {
-                if !matches!(
-                    stack.last().map(String::as_str),
-                    Some("title") | Some("desc")
-                ) {
+                if !matches!(stack.last().map(String::as_str), Some("title") | Some("desc")) {
                     return false;
                 }
             }

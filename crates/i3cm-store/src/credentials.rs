@@ -17,7 +17,7 @@
 
 use crate::context::db;
 use crate::schema::type_table;
-use crate::session::{Session, commit_seq};
+use crate::session::{commit_seq, Session};
 use chrono::{DateTime, SecondsFormat, Utc};
 use i3cm_core::catalog::Model;
 use i3cm_core::{BaseError, Result};
@@ -72,9 +72,7 @@ pub(crate) fn values<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, V
 }
 
 fn retry(id: Uuid) -> BaseError {
-    BaseError::conflict("order.retry", "a later order changed this object first")
-        .with("id", id.to_string())
-        .hint("repeat the request")
+    BaseError::conflict("order.retry", "a later order changed this object first").with("id", id.to_string()).hint("repeat the request")
 }
 
 /// A write of tokens and invitations of one tenant, inside an open database transaction.
@@ -95,14 +93,7 @@ pub(crate) struct CredWrite {
 impl CredWrite {
     /// A write by `by` (an account, or nil for the kernel) in `tenant`.
     pub(crate) fn new(tenant: Uuid, by: Uuid) -> Self {
-        CredWrite {
-            tenant,
-            by,
-            function: "credentials",
-            txn: None,
-            park: None,
-            now: None,
-        }
+        CredWrite { tenant, by, function: "credentials", txn: None, park: None, now: None }
     }
 
     /// A write inside the open order `sess` in its tenant: under the order's transaction once the
@@ -118,10 +109,7 @@ impl CredWrite {
     }
 
     fn upgrade(tenant: Uuid) -> Self {
-        CredWrite {
-            function: "upgrade",
-            ..Self::new(tenant, Uuid::nil())
-        }
+        CredWrite { function: "upgrade", ..Self::new(tenant, Uuid::nil()) }
     }
 
     /// The transaction time of the write (`now()` of the database).
@@ -159,17 +147,8 @@ impl CredWrite {
         if let Some(t) = self.txn {
             return Ok(t);
         }
-        let txn: i64 = c
-            .query_one("SELECT nextval('txn_seq')", &[])
-            .await
-            .map_err(db)?
-            .get(0);
-        c.execute(
-            "INSERT INTO txn (tenant_id, id, account, function) VALUES ($1,$2,$3,$4)",
-            &[&self.tenant, &txn, &self.by, &self.function],
-        )
-        .await
-        .map_err(db)?;
+        let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+        c.execute("INSERT INTO txn (tenant_id, id, account, function) VALUES ($1,$2,$3,$4)", &[&self.tenant, &txn, &self.by, &self.function]).await.map_err(db)?;
         commit_seq(c, self.tenant, txn).await?;
         self.txn = Some(txn);
         Ok(txn)
@@ -180,10 +159,7 @@ impl CredWrite {
             return Ok(p);
         }
         let p: Uuid = c
-            .query_opt(
-                "SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='base:park'",
-                &[&self.tenant],
-            )
+            .query_opt("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='base:park'", &[&self.tenant])
             .await
             .map_err(db)?
             .map(|r| r.get(0))
@@ -193,53 +169,20 @@ impl CredWrite {
     }
 
     /// Create a token or invitation (`t`) with `values`, its secret's hash in `token_hash`.
-    pub(crate) async fn create<C: GenericClient>(
-        &mut self,
-        c: &C,
-        m: &Model,
-        t: &str,
-        hash: &str,
-        values: Map<String, Value>,
-    ) -> Result<Uuid> {
+    pub(crate) async fn create<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, hash: &str, values: Map<String, Value>) -> Result<Uuid> {
         let id = Uuid::new_v4();
         self.create_with(c, m, t, id, hash, values).await?;
         Ok(id)
     }
 
-    async fn create_with<C: GenericClient>(
-        &mut self,
-        c: &C,
-        m: &Model,
-        t: &str,
-        id: Uuid,
-        hash: &str,
-        values: Map<String, Value>,
-    ) -> Result<()> {
-        let account: Uuid = values
-            .get("account")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or_else(|| BaseError::internal("a token or invitation names its account"))?;
-        let kind = if t == TOKEN {
-            HASH_TOKEN
-        } else {
-            HASH_INVITATION
-        };
+    async fn create_with<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, id: Uuid, hash: &str, values: Map<String, Value>) -> Result<()> {
+        let account: Uuid = values.get("account").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| BaseError::internal("a token or invitation names its account"))?;
+        let kind = if t == TOKEN { HASH_TOKEN } else { HASH_INVITATION };
         let park = self.park(c).await?;
         let txn = self.number(c).await?;
         let tenant = self.tenant;
-        c.execute(
-            "INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)",
-            &[&tenant, &id, &self.by, &txn],
-        )
-        .await
-        .map_err(db)?;
-        c.execute(
-            "INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)",
-            &[&tenant, &id, &txn],
-        )
-        .await
-        .map_err(db)?;
+        c.execute("INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &self.by, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
         c.execute("INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) VALUES ($1,$2,$3,'',$4)", &[&tenant, &id, &park, &txn]).await.map_err(db)?;
         let explicit: BTreeSet<String> = [t.to_string()].into();
         for ty in m.implied_closure_in(&explicit, &Default::default()) {
@@ -254,14 +197,7 @@ impl CredWrite {
     }
 
     /// A new version of the token or invitation `id` (type `t`) with `changes`.
-    pub(crate) async fn set<C: GenericClient>(
-        &mut self,
-        c: &C,
-        m: &Model,
-        t: &str,
-        id: Uuid,
-        changes: Map<String, Value>,
-    ) -> Result<()> {
+    pub(crate) async fn set<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, id: Uuid, changes: Map<String, Value>) -> Result<()> {
         self.lock(c, &[id]).await?;
         let tb = type_table(m.require_type(t)?);
         let tenant = self.tenant;
@@ -278,54 +214,28 @@ impl CredWrite {
             o.extend(changes);
         }
         if from == txn {
-            c.execute(
-                &format!("DELETE FROM {tb} WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3"),
-                &[&tenant, &id, &txn],
-            )
-            .await
-            .map_err(db)?;
+            c.execute(&format!("DELETE FROM {tb} WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3"), &[&tenant, &id, &txn]).await.map_err(db)?;
         } else {
             c.execute(&format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"), &[&tenant, &id, &txn]).await.map_err(db)?;
         }
         insert_row(c, m, t, tenant, id, txn, &row).await?;
-        c.execute(
-            "UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id=$2",
-            &[&tenant, &id, &txn],
-        )
-        .await
-        .map_err(db)?;
+        c.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, &txn]).await.map_err(db)?;
         c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
         Ok(())
     }
 
     /// Revoke the tokens `ids` that are not revoked yet (checked again under their lock); returns
     /// how many it revoked.
-    pub(crate) async fn revoke_tokens<C: GenericClient>(
-        &mut self,
-        c: &C,
-        m: &Model,
-        ids: &[Uuid],
-    ) -> Result<u64> {
+    pub(crate) async fn revoke_tokens<C: GenericClient>(&mut self, c: &C, m: &Model, ids: &[Uuid]) -> Result<u64> {
         self.revoke(c, m, TOKEN, ids).await
     }
 
     /// Revoke the invitations `ids` that are not revoked yet; returns how many it revoked.
-    pub(crate) async fn revoke_invitations<C: GenericClient>(
-        &mut self,
-        c: &C,
-        m: &Model,
-        ids: &[Uuid],
-    ) -> Result<u64> {
+    pub(crate) async fn revoke_invitations<C: GenericClient>(&mut self, c: &C, m: &Model, ids: &[Uuid]) -> Result<u64> {
         self.revoke(c, m, INVITATION, ids).await
     }
 
-    async fn revoke<C: GenericClient>(
-        &mut self,
-        c: &C,
-        m: &Model,
-        t: &str,
-        ids: &[Uuid],
-    ) -> Result<u64> {
+    async fn revoke<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, ids: &[Uuid]) -> Result<u64> {
         if ids.is_empty() {
             return Ok(0);
         }
@@ -340,64 +250,35 @@ impl CredWrite {
             .collect();
         let now = self.now(c).await?;
         for id in &open {
-            self.set(c, m, t, *id, values([("revokedAt", ts(now))]))
-                .await?;
+            self.set(c, m, t, *id, values([("revokedAt", ts(now))])).await?;
         }
         Ok(open.len() as u64)
     }
 
     /// Revoke the tokens of `tenant` that meet `cond` (on [`TOKENS`] as `t`, parameters from `$2`)
     /// and are not revoked yet; returns how many.
-    pub(crate) async fn revoke_tokens_where<C: GenericClient>(
-        &mut self,
-        c: &C,
-        m: &Model,
-        cond: &str,
-        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
-    ) -> Result<u64> {
-        let sql = format!(
-            "SELECT t.id FROM {TOKENS} t WHERE t.tenant_id=$1 AND t.revoked_at IS NULL AND ({cond})"
-        );
+    pub(crate) async fn revoke_tokens_where<C: GenericClient>(&mut self, c: &C, m: &Model, cond: &str, params: &[&(dyn tokio_postgres::types::ToSql + Sync)]) -> Result<u64> {
+        let sql = format!("SELECT t.id FROM {TOKENS} t WHERE t.tenant_id=$1 AND t.revoked_at IS NULL AND ({cond})");
         let mut p: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&self.tenant];
         p.extend_from_slice(params);
-        let ids: Vec<Uuid> = c
-            .query(&sql, &p)
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
+        let ids: Vec<Uuid> = c.query(&sql, &p).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         self.revoke_tokens(c, m, &ids).await
     }
 }
 
 /// One row of the type table of `t` for object `id`, valid from `txn`, with the attribute values
 /// of `row` (absent ones empty).
-async fn insert_row<C: GenericClient>(
-    c: &C,
-    m: &Model,
-    t: &str,
-    tenant: Uuid,
-    id: Uuid,
-    txn: i64,
-    row: &Value,
-) -> Result<()> {
+async fn insert_row<C: GenericClient>(c: &C, m: &Model, t: &str, tenant: Uuid, id: Uuid, txn: i64, row: &Value) -> Result<()> {
     let def = m.require_type(t)?;
     let tb = type_table(def);
-    let cols: Vec<String> = def
-        .attributes
-        .iter()
-        .map(|a| format!("\"{}\"", a.name.replace('"', "\"\"")))
-        .collect();
+    let cols: Vec<String> = def.attributes.iter().map(|a| format!("\"{}\"", a.name.replace('"', "\"\""))).collect();
     let picked: Vec<String> = cols.iter().map(|c| format!("r.{c}")).collect();
     let sql = format!(
         "INSERT INTO {tb} (tenant_id, object_id, valid_from, {}) SELECT $1, $2, $3, {} FROM jsonb_populate_record(NULL::{tb}, $4::jsonb) r",
         cols.join(", "),
         picked.join(", ")
     );
-    c.execute(&sql, &[&tenant, &id, &txn, row])
-        .await
-        .map_err(db)?;
+    c.execute(&sql, &[&tenant, &id, &txn, row]).await.map_err(db)?;
     Ok(())
 }
 
@@ -413,17 +294,8 @@ pub(crate) async fn note_use<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid) ->
 }
 
 /// Where the hash `hash` belongs: tenant, kind (`token` or `invitation`) and object.
-pub(crate) async fn by_hash<C: GenericClient>(
-    c: &C,
-    hash: &str,
-) -> Result<Option<(Uuid, String, Uuid)>> {
-    Ok(c.query_opt(
-        "SELECT tenant_id, kind, object_id FROM token_hash WHERE hash=$1",
-        &[&hash],
-    )
-    .await
-    .map_err(db)?
-    .map(|r| (r.get(0), r.get(1), r.get(2))))
+pub(crate) async fn by_hash<C: GenericClient>(c: &C, hash: &str) -> Result<Option<(Uuid, String, Uuid)>> {
+    Ok(c.query_opt("SELECT tenant_id, kind, object_id FROM token_hash WHERE hash=$1", &[&hash]).await.map_err(db)?.map(|r| (r.get(0), r.get(1), r.get(2))))
 }
 
 // ---------------------------------------------------------------------- migration
@@ -433,9 +305,7 @@ fn text(v: &Value, k: &str) -> Option<String> {
 }
 
 fn uuid_of(v: &Value, k: &str) -> Option<Uuid> {
-    v.get(k)
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
+    v.get(k).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok())
 }
 
 fn flag(v: &Value, k: &str) -> bool {
@@ -444,10 +314,7 @@ fn flag(v: &Value, k: &str) -> bool {
 
 /// A value of the former tables as it came out of `to_jsonb` (date-times as text, or nothing).
 fn keep(v: &Value, k: &str) -> Value {
-    v.get(k)
-        .filter(|x| !x.is_null())
-        .cloned()
-        .unwrap_or(Value::Null)
+    v.get(k).filter(|x| !x.is_null()).cloned().unwrap_or(Value::Null)
 }
 
 impl crate::Store {
@@ -538,20 +405,8 @@ impl crate::Store {
     /// The tenant's rows of the former tables, inside an open transaction.
     async fn migrate_credentials_of<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<usize> {
         // one mover at a time (a start and module syncs in several containers)
-        c.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended('i3cm-credentials-migration', 0))",
-            &[],
-        )
-        .await
-        .map_err(db)?;
-        let still: bool = c
-            .query_one(
-                "SELECT to_regclass('token') IS NOT NULL AND to_regclass('invitation') IS NOT NULL",
-                &[],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
+        c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-credentials-migration', 0))", &[]).await.map_err(db)?;
+        let still: bool = c.query_one("SELECT to_regclass('token') IS NOT NULL AND to_regclass('invitation') IS NOT NULL", &[]).await.map_err(db)?.get(0);
         if !still {
             return Ok(0);
         }
@@ -564,25 +419,13 @@ impl crate::Store {
         for (hash, v) in &tokens {
             // tables of early versions had no id column
             let id = uuid_of(v, "id").unwrap_or_else(Uuid::new_v4);
-            let Some(account) = uuid_of(v, "account") else {
-                continue;
-            };
-            if c.query_opt(
-                "SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2",
-                &[&tenant, &id],
-            )
-            .await
-            .map_err(db)?
-            .is_some()
-            {
+            let Some(account) = uuid_of(v, "account") else { continue };
+            if c.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.is_some() {
                 continue;
             }
             let vals = values([
                 ("account", self::id(account)),
-                (
-                    "kind",
-                    Value::String(text(v, "kind").unwrap_or_else(|| "bearer".into())),
-                ),
+                ("kind", Value::String(text(v, "kind").unwrap_or_else(|| "bearer".into()))),
                 ("label", keep(v, "label")),
                 ("expiresAt", keep(v, "expires_at")),
                 ("revokedAt", keep(v, "revoked_at")),
@@ -601,17 +444,8 @@ impl crate::Store {
         }
         for (hash, v) in &invitations {
             let id = uuid_of(v, "id").unwrap_or_else(Uuid::new_v4);
-            let Some(account) = uuid_of(v, "account") else {
-                continue;
-            };
-            if c.query_opt(
-                "SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2",
-                &[&tenant, &id],
-            )
-            .await
-            .map_err(db)?
-            .is_some()
-            {
+            let Some(account) = uuid_of(v, "account") else { continue };
+            if c.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.is_some() {
                 continue;
             }
             let vals = values([
@@ -623,10 +457,7 @@ impl crate::Store {
                 ("device", keep(v, "device")),
                 ("deviceExpiresAt", keep(v, "device_expires_at")),
                 ("claim", Value::Bool(flag(v, "claim"))),
-                (
-                    "kind",
-                    Value::String(text(v, "kind").unwrap_or_else(|| "device".into())),
-                ),
+                ("kind", Value::String(text(v, "kind").unwrap_or_else(|| "device".into()))),
                 ("label", keep(v, "label")),
                 ("mode", keep(v, "mode")),
                 ("attemptsAfterUse", keep(v, "attempts_after_use")),
@@ -636,12 +467,8 @@ impl crate::Store {
             c.execute("UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, v]).await.map_err(db)?;
             n += 1;
         }
-        c.execute("DELETE FROM token WHERE tenant_id=$1", &[&tenant])
-            .await
-            .map_err(db)?;
-        c.execute("DELETE FROM invitation WHERE tenant_id=$1", &[&tenant])
-            .await
-            .map_err(db)?;
+        c.execute("DELETE FROM token WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
+        c.execute("DELETE FROM invitation WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
         Ok(n)
     }
 }

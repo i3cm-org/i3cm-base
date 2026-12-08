@@ -78,14 +78,9 @@ pub struct Qr {
 /// Parse a request from JSON (the body of `POST /v1/qr`, the argument of the module function).
 pub fn parse_request(json: &str) -> Result<QrRequest> {
     if json.len() > MAX_QR_REQUEST_BYTES {
-        return Err(
-            BaseError::invalid("qr.too_large", "the request is too large")
-                .with("maxBytes", MAX_QR_REQUEST_BYTES)
-                .with("bytes", json.len()),
-        );
+        return Err(BaseError::invalid("qr.too_large", "the request is too large").with("maxBytes", MAX_QR_REQUEST_BYTES).with("bytes", json.len()));
     }
-    serde_json::from_str(json)
-        .map_err(|e| BaseError::invalid("qr.bad_request", format!("not a QR request: {e}")))
+    serde_json::from_str(json).map_err(|e| BaseError::invalid("qr.bad_request", format!("not a QR request: {e}")))
 }
 
 /// Render a request as SVG.
@@ -96,13 +91,7 @@ pub fn render(req: &QrRequest) -> Result<Qr> {
         Some("M" | "m") => EcLevel::M,
         Some("Q" | "q") => EcLevel::Q,
         Some("H" | "h") => EcLevel::H,
-        Some(x) => {
-            return Err(BaseError::invalid(
-                "qr.bad_ec_level",
-                "the error correction level is L, M, Q or H",
-            )
-            .with("ecLevel", x));
-        }
+        Some(x) => return Err(BaseError::invalid("qr.bad_ec_level", "the error correction level is L, M, Q or H").with("ecLevel", x)),
     };
     let payload = match (&req.text, &req.girocode) {
         (Some(t), None) => {
@@ -110,31 +99,17 @@ pub fn render(req: &QrRequest) -> Result<Qr> {
                 return Err(BaseError::invalid("qr.bad_request", "text is empty"));
             }
             if t.len() > MAX_QR_TEXT_BYTES {
-                return Err(BaseError::invalid(
-                    "qr.too_large",
-                    "the text is too long for a QR code",
-                )
-                .with("maxBytes", MAX_QR_TEXT_BYTES)
-                .with("bytes", t.len()));
+                return Err(BaseError::invalid("qr.too_large", "the text is too long for a QR code").with("maxBytes", MAX_QR_TEXT_BYTES).with("bytes", t.len()));
             }
             t.clone()
         }
         (None, Some(g)) => {
             if ec != EcLevel::M {
-                return Err(BaseError::invalid(
-                    "qr.bad_ec_level",
-                    "a transfer (girocode) is encoded at level M",
-                )
-                .with("ecLevel", req.ec_level.clone().unwrap_or_default()));
+                return Err(BaseError::invalid("qr.bad_ec_level", "a transfer (girocode) is encoded at level M").with("ecLevel", req.ec_level.clone().unwrap_or_default()));
             }
             epc_payload(g)?
         }
-        _ => {
-            return Err(BaseError::invalid(
-                "qr.bad_request",
-                "give exactly one of text and girocode",
-            ));
-        }
+        _ => return Err(BaseError::invalid("qr.bad_request", "give exactly one of text and girocode")),
     };
     let code = QrCode::with_error_correction_level(payload.as_bytes(), ec).map_err(|_| {
         let (level, max) = level_capacity(ec);
@@ -143,16 +118,8 @@ pub fn render(req: &QrRequest) -> Result<Qr> {
             .with("maxBytes", max.min(MAX_QR_TEXT_BYTES))
             .with("bytes", payload.len())
     })?;
-    let svg = code
-        .render::<svg::Color>()
-        .min_dimensions(200, 200)
-        .quiet_zone(true)
-        .build();
-    Ok(Qr {
-        payload,
-        svg,
-        modules: code.width(),
-    })
+    let svg = code.render::<svg::Color>().min_dimensions(200, 200).quiet_zone(true).build();
+    Ok(Qr { payload, svg, modules: code.width() })
 }
 
 /// Name and capacity of a level: the bytes of arbitrary text (byte mode) a QR code of version 40
@@ -171,10 +138,7 @@ fn level_capacity(ec: EcLevel) -> (&'static str, usize) {
 pub fn epc_payload(g: &Girocode) -> Result<String> {
     let name = text_field(&g.name, "name", 70, "qr.bad_name")?;
     if name.is_empty() {
-        return Err(BaseError::invalid(
-            "qr.bad_name",
-            "the name of the beneficiary is missing",
-        ));
+        return Err(BaseError::invalid("qr.bad_name", "the name of the beneficiary is missing"));
     }
     let iban = iban(&g.iban)?;
     let bic = match opt(&g.bic) {
@@ -190,11 +154,7 @@ pub fn epc_payload(g: &Girocode) -> Result<String> {
         None => String::new(),
         Some(p) => {
             if p.len() != 4 || !p.bytes().all(|c| c.is_ascii_uppercase()) {
-                return Err(BaseError::invalid(
-                    "qr.bad_purpose",
-                    "the purpose code is four upper case letters (ISO 20022)",
-                )
-                .with("purpose", p));
+                return Err(BaseError::invalid("qr.bad_purpose", "the purpose code is four upper case letters (ISO 20022)").with("purpose", p));
             }
             p.to_string()
         }
@@ -203,44 +163,18 @@ pub fn epc_payload(g: &Girocode) -> Result<String> {
         None => String::new(),
         Some(r) => rf_reference(r)?,
     };
-    let remittance = text_field(
-        g.remittance.as_deref().unwrap_or(""),
-        "remittance",
-        140,
-        "qr.bad_remittance",
-    )?;
+    let remittance = text_field(g.remittance.as_deref().unwrap_or(""), "remittance", 140, "qr.bad_remittance")?;
     if !reference.is_empty() && !remittance.is_empty() {
-        return Err(BaseError::invalid(
-            "qr.bad_remittance",
-            "give either a structured reference or an unstructured remittance, not both",
-        ));
+        return Err(BaseError::invalid("qr.bad_remittance", "give either a structured reference or an unstructured remittance, not both"));
     }
     let info = text_field(g.info.as_deref().unwrap_or(""), "info", 70, "qr.bad_info")?;
-    let mut lines = vec![
-        "BCD".to_string(),
-        "002".into(),
-        "1".into(),
-        "SCT".into(),
-        bic,
-        name,
-        iban,
-        amount,
-        purpose,
-        reference,
-        remittance,
-        info,
-    ];
+    let mut lines = vec!["BCD".to_string(), "002".into(), "1".into(), "SCT".into(), bic, name, iban, amount, purpose, reference, remittance, info];
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
     let payload = lines.join("\n");
     if payload.len() > MAX_EPC_PAYLOAD_BYTES {
-        return Err(BaseError::invalid(
-            "qr.too_large",
-            "the transfer is longer than an EPC payload may be",
-        )
-        .with("maxBytes", MAX_EPC_PAYLOAD_BYTES)
-        .with("bytes", payload.len()));
+        return Err(BaseError::invalid("qr.too_large", "the transfer is longer than an EPC payload may be").with("maxBytes", MAX_EPC_PAYLOAD_BYTES).with("bytes", payload.len()));
     }
     Ok(payload)
 }
@@ -259,12 +193,7 @@ fn text_field(s: &str, field: &str, max: usize, id: &str) -> Result<String> {
     }
     let n = s.chars().count();
     if n > max {
-        return Err(
-            BaseError::invalid(id, format!("{field} is longer than {max} characters"))
-                .with("field", field)
-                .with("max", max)
-                .with("length", n),
-        );
+        return Err(BaseError::invalid(id, format!("{field} is longer than {max} characters")).with("field", field).with("max", max).with("length", n));
     }
     Ok(s.to_string())
 }
@@ -275,11 +204,7 @@ fn mod97(s: &str) -> Option<u32> {
     let mut r: u32 = 0;
     for c in s.chars() {
         let v = c.to_digit(36)?;
-        r = if v < 10 {
-            (r * 10 + v) % 97
-        } else {
-            (r * 100 + v) % 97
-        };
+        r = if v < 10 { (r * 10 + v) % 97 } else { (r * 100 + v) % 97 };
     }
     Some(r)
 }
@@ -293,28 +218,17 @@ fn check_97(s: &str) -> bool {
 /// An IBAN: two letters, two check digits, up to 30 letters or digits (15 to 34 characters in
 /// all), check digits valid.
 pub fn iban(input: &str) -> Result<String> {
-    let s: String = input
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_uppercase();
+    let s: String = input.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
     let shape = (15..=34).contains(&s.len())
         && s.is_ascii()
         && s[..2].bytes().all(|c| c.is_ascii_uppercase())
         && s[2..4].bytes().all(|c| c.is_ascii_digit())
         && s[4..].bytes().all(|c| c.is_ascii_alphanumeric());
     if !shape {
-        return Err(BaseError::invalid(
-            "qr.bad_iban",
-            "not an IBAN: two letters, two check digits and up to 30 letters or digits",
-        )
-        .with("iban", input));
+        return Err(BaseError::invalid("qr.bad_iban", "not an IBAN: two letters, two check digits and up to 30 letters or digits").with("iban", input));
     }
     if !check_97(&s) {
-        return Err(
-            BaseError::invalid("qr.bad_iban", "the check digits of the IBAN do not match")
-                .with("iban", input),
-        );
+        return Err(BaseError::invalid("qr.bad_iban", "the check digits of the IBAN do not match").with("iban", input));
     }
     Ok(s)
 }
@@ -322,20 +236,11 @@ pub fn iban(input: &str) -> Result<String> {
 /// A BIC: four letters (bank), two letters (country), two letters or digits (location),
 /// optionally three letters or digits (branch).
 pub fn bic(input: &str) -> Result<String> {
-    let s: String = input
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_uppercase();
+    let s: String = input.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
     let b = s.as_bytes();
-    let ok = (b.len() == 8 || b.len() == 11)
-        && b[..6].iter().all(u8::is_ascii_uppercase)
-        && b[6..].iter().all(u8::is_ascii_alphanumeric);
+    let ok = (b.len() == 8 || b.len() == 11) && b[..6].iter().all(u8::is_ascii_uppercase) && b[6..].iter().all(u8::is_ascii_alphanumeric);
     if !ok {
-        return Err(
-            BaseError::invalid("qr.bad_bic", "not a BIC: 8 or 11 letters and digits")
-                .with("bic", input),
-        );
+        return Err(BaseError::invalid("qr.bad_bic", "not a BIC: 8 or 11 letters and digits").with("bic", input));
     }
     Ok(s)
 }
@@ -343,29 +248,13 @@ pub fn bic(input: &str) -> Result<String> {
 /// An RF creditor reference (ISO 11649): `RF`, two check digits, 1 to 21 letters or digits,
 /// check digits valid.
 pub fn rf_reference(input: &str) -> Result<String> {
-    let s: String = input
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_uppercase();
-    let shape = (5..=25).contains(&s.len())
-        && s.is_ascii()
-        && s.starts_with("RF")
-        && s[2..4].bytes().all(|c| c.is_ascii_digit())
-        && s[4..].bytes().all(|c| c.is_ascii_alphanumeric());
+    let s: String = input.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
+    let shape = (5..=25).contains(&s.len()) && s.is_ascii() && s.starts_with("RF") && s[2..4].bytes().all(|c| c.is_ascii_digit()) && s[4..].bytes().all(|c| c.is_ascii_alphanumeric());
     if !shape {
-        return Err(BaseError::invalid(
-            "qr.bad_reference",
-            "not an RF creditor reference: RF, two check digits and up to 21 letters or digits",
-        )
-        .with("reference", input));
+        return Err(BaseError::invalid("qr.bad_reference", "not an RF creditor reference: RF, two check digits and up to 21 letters or digits").with("reference", input));
     }
     if !check_97(&s) {
-        return Err(BaseError::invalid(
-            "qr.bad_reference",
-            "the check digits of the RF creditor reference do not match",
-        )
-        .with("reference", input));
+        return Err(BaseError::invalid("qr.bad_reference", "the check digits of the RF creditor reference do not match").with("reference", input));
     }
     Ok(s)
 }
@@ -376,27 +265,13 @@ pub fn amount(v: &Value) -> Result<String> {
     let raw = match v {
         Value::String(s) => s.trim().to_string(),
         Value::Number(n) => n.to_string(),
-        other => {
-            return Err(
-                BaseError::invalid("qr.bad_amount", "the amount is a string or a number")
-                    .with("amount", other.clone()),
-            );
-        }
+        other => return Err(BaseError::invalid("qr.bad_amount", "the amount is a string or a number").with("amount", other.clone())),
     };
-    let bad =
-        |d: &str| BaseError::invalid("qr.bad_amount", d.to_string()).with("amount", raw.clone());
-    if raw.is_empty()
-        || !raw.bytes().all(|c| c.is_ascii_digit() || c == b'.')
-        || raw.starts_with('.')
-        || raw.ends_with('.')
-    {
-        return Err(bad(
-            "the amount is a decimal number with a point, such as 12.30",
-        ));
+    let bad = |d: &str| BaseError::invalid("qr.bad_amount", d.to_string()).with("amount", raw.clone());
+    if raw.is_empty() || !raw.bytes().all(|c| c.is_ascii_digit() || c == b'.') || raw.starts_with('.') || raw.ends_with('.') {
+        return Err(bad("the amount is a decimal number with a point, such as 12.30"));
     }
-    let d = Decimal::from_str(&raw)
-        .map_err(|_| bad("the amount is a decimal number with a point, such as 12.30"))?
-        .normalize();
+    let d = Decimal::from_str(&raw).map_err(|_| bad("the amount is a decimal number with a point, such as 12.30"))?.normalize();
     if d.scale() > 2 {
         return Err(bad("the amount has more than two decimals"));
     }
@@ -426,10 +301,7 @@ mod tests {
         let p = giro(json!({"bic": "BPOTBEB1", "name": "Red Cross of Belgium", "iban": "BE72000000001616", "amount": "1.00", "purpose": "CHAR",
             "remittance": "Urgency fund", "info": "Sample EPC QR code"}))
         .unwrap();
-        assert_eq!(
-            p,
-            "BCD\n002\n1\nSCT\nBPOTBEB1\nRed Cross of Belgium\nBE72000000001616\nEUR1\nCHAR\n\nUrgency fund\nSample EPC QR code"
-        );
+        assert_eq!(p, "BCD\n002\n1\nSCT\nBPOTBEB1\nRed Cross of Belgium\nBE72000000001616\nEUR1\nCHAR\n\nUrgency fund\nSample EPC QR code");
     }
 
     /// A transfer with a structured reference and a name outside ASCII; trailing empty fields
@@ -439,10 +311,7 @@ mod tests {
         let p = giro(json!({"bic": "BHBLDEHHXXX", "name": "Franz Mustermänn", "iban": "DE71 1102 2033 0123 4567 89", "amount": 12.3, "purpose": "GDDS",
             "reference": "RF18 5390 0754 7034"}))
         .unwrap();
-        assert_eq!(
-            p,
-            "BCD\n002\n1\nSCT\nBHBLDEHHXXX\nFranz Mustermänn\nDE71110220330123456789\nEUR12.3\nGDDS\nRF18539007547034"
-        );
+        assert_eq!(p, "BCD\n002\n1\nSCT\nBHBLDEHHXXX\nFranz Mustermänn\nDE71110220330123456789\nEUR12.3\nGDDS\nRF18539007547034");
     }
 
     /// Version 002 needs no BIC and no amount: the reader asks for the amount.
@@ -451,70 +320,33 @@ mod tests {
         let p = giro(json!({"name": "Muster GmbH", "iban": "de89370400440532013000"})).unwrap();
         assert_eq!(p, "BCD\n002\n1\nSCT\n\nMuster GmbH\nDE89370400440532013000");
         let p = giro(json!({"name": "Muster GmbH", "iban": "DE89370400440532013000", "bic": "", "amount": null, "remittance": "Invoice 4711"})).unwrap();
-        assert_eq!(
-            p,
-            "BCD\n002\n1\nSCT\n\nMuster GmbH\nDE89370400440532013000\n\n\n\nInvoice 4711"
-        );
+        assert_eq!(p, "BCD\n002\n1\nSCT\n\nMuster GmbH\nDE89370400440532013000\n\n\n\nInvoice 4711");
     }
 
     #[test]
     fn iban_checksum() {
-        for ok in [
-            "DE89370400440532013000",
-            "AT611904300234573201",
-            "NL91ABNA0417164300",
-            "FR1420041010050500013M02606",
-            "GB82 WEST 1234 5698 7654 32",
-        ] {
+        for ok in ["DE89370400440532013000", "AT611904300234573201", "NL91ABNA0417164300", "FR1420041010050500013M02606", "GB82 WEST 1234 5698 7654 32"] {
             assert!(iban(ok).is_ok(), "{ok}");
         }
         // one digit changed, two digits swapped, wrong check digits
-        for bad in [
-            "DE89370400440532013001",
-            "DE89370400440532010300",
-            "DE00370400440532013000",
-            "AT621904300234573201",
-        ] {
+        for bad in ["DE89370400440532013001", "DE89370400440532010300", "DE00370400440532013000", "AT621904300234573201"] {
             let e = iban(bad).unwrap_err();
             assert_eq!(e.error_id, "qr.bad_iban", "{bad}");
-            assert!(
-                e.description.contains("do not match"),
-                "{bad}: {}",
-                e.description
-            );
+            assert!(e.description.contains("do not match"), "{bad}: {}", e.description);
         }
         // shape: too short, too long, no country, letters as check digits, other characters
-        for bad in [
-            "DE8937040044",
-            "DE893704004405320130000000000000000",
-            "1289370400440532013000",
-            "DEAB370400440532013000",
-            "DE89-3704-0044-0532-0130-00",
-            "DE89370400440532013ä00",
-        ] {
+        for bad in ["DE8937040044", "DE893704004405320130000000000000000", "1289370400440532013000", "DEAB370400440532013000", "DE89-3704-0044-0532-0130-00", "DE89370400440532013ä00"] {
             let e = iban(bad).unwrap_err();
             assert_eq!(e.error_id, "qr.bad_iban", "{bad}");
-            assert!(
-                !e.description.contains("do not match"),
-                "{bad}: {}",
-                e.description
-            );
+            assert!(!e.description.contains("do not match"), "{bad}: {}", e.description);
         }
-        assert_eq!(
-            id(giro(json!({"name": "X", "iban": "DE89370400440532013001"}))),
-            "qr.bad_iban"
-        );
+        assert_eq!(id(giro(json!({"name": "X", "iban": "DE89370400440532013001"}))), "qr.bad_iban");
         assert_eq!(id(giro(json!({"name": "X"}))), "qr.bad_iban");
     }
 
     #[test]
     fn rf_reference_checksum() {
-        for ok in [
-            "RF18539007547034",
-            "RF18 0000 0000 0539 0075 4703 4",
-            "rf471234567890",
-            "RF45G72UUR",
-        ] {
+        for ok in ["RF18539007547034", "RF18 0000 0000 0539 0075 4703 4", "rf471234567890", "RF45G72UUR"] {
             assert!(rf_reference(ok).is_ok(), "{ok}");
         }
         for bad in ["RF19539007547034", "RF18539007547043", "RF00G72UUR"] {
@@ -523,18 +355,8 @@ mod tests {
             assert!(e.description.contains("do not match"), "{bad}");
         }
         // not RF, too long, no check digits, other characters
-        for bad in [
-            "XX18539007547034",
-            "RF18000000000000000000539007547034",
-            "RFAB539007547034",
-            "RF18-539007547034",
-            "RF18",
-        ] {
-            assert_eq!(
-                rf_reference(bad).unwrap_err().error_id,
-                "qr.bad_reference",
-                "{bad}"
-            );
+        for bad in ["XX18539007547034", "RF18000000000000000000539007547034", "RFAB539007547034", "RF18-539007547034", "RF18"] {
+            assert_eq!(rf_reference(bad).unwrap_err().error_id, "qr.bad_reference", "{bad}");
         }
     }
 
@@ -543,13 +365,7 @@ mod tests {
         for ok in ["BPOTBEB1", "BHBLDEHHXXX", "cobadeffxxx", "DEUT DE FF"] {
             assert!(bic(ok).is_ok(), "{ok}");
         }
-        for bad in [
-            "BPOTBEB",
-            "BPOTBEB1X",
-            "BP0TBEB1",
-            "BPOTBEB1XX!",
-            "12345678",
-        ] {
+        for bad in ["BPOTBEB", "BPOTBEB1X", "BP0TBEB1", "BPOTBEB1XX!", "12345678"] {
             assert_eq!(bic(bad).unwrap_err().error_id, "qr.bad_bic", "{bad}");
         }
     }
@@ -564,22 +380,7 @@ mod tests {
         assert_eq!(ok(json!(100)), "100");
         assert_eq!(ok(json!(12.5)), "12.5");
         assert_eq!(ok(json!("12.500")), "12.5");
-        for bad in [
-            json!("0"),
-            json!("0.00"),
-            json!("0.001"),
-            json!("12.345"),
-            json!("1000000000"),
-            json!("1e3"),
-            json!("-5"),
-            json!("1,50"),
-            json!("EUR12"),
-            json!(".5"),
-            json!("5."),
-            json!(true),
-            json!(-1),
-            json!(0.005),
-        ] {
+        for bad in [json!("0"), json!("0.00"), json!("0.001"), json!("12.345"), json!("1000000000"), json!("1e3"), json!("-5"), json!("1,50"), json!("EUR12"), json!(".5"), json!("5."), json!(true), json!(-1), json!(0.005)] {
             assert_eq!(amount(&bad).unwrap_err().error_id, "qr.bad_amount", "{bad}");
         }
     }
@@ -594,35 +395,19 @@ mod tests {
         };
         assert_eq!(id(with("name", json!(""))), "qr.bad_name");
         assert_eq!(id(with("name", json!("x".repeat(71)))), "qr.bad_name");
-        assert!(
-            with("name", json!("ä".repeat(70))).is_ok(),
-            "70 characters, 140 bytes"
-        );
+        assert!(with("name", json!("ä".repeat(70))).is_ok(), "70 characters, 140 bytes");
         assert_eq!(id(with("name", json!("Muster\nGmbH"))), "qr.bad_name");
         assert_eq!(id(with("bic", json!("XYZ"))), "qr.bad_bic");
         assert_eq!(id(with("purpose", json!("char"))), "qr.bad_purpose");
         assert_eq!(id(with("purpose", json!("CHARI"))), "qr.bad_purpose");
-        assert_eq!(
-            id(with("purpose", json!("1234"))),
-            "qr.bad_purpose",
-            "letters only"
-        );
+        assert_eq!(id(with("purpose", json!("1234"))), "qr.bad_purpose", "letters only");
         assert!(with("purpose", json!("SALA")).is_ok());
         // bidi overrides and zero-width characters are refused like line breaks
         assert_eq!(id(with("name", json!("Muster\u{202E}HbmG"))), "qr.bad_name");
-        assert_eq!(
-            id(with("remittance", json!("Invoice\u{200B}4711"))),
-            "qr.bad_remittance"
-        );
+        assert_eq!(id(with("remittance", json!("Invoice\u{200B}4711"))), "qr.bad_remittance");
         assert_eq!(id(with("info", json!("\u{FEFF}thanks"))), "qr.bad_info");
-        assert_eq!(
-            id(with("reference", json!("RF19539007547034"))),
-            "qr.bad_reference"
-        );
-        assert_eq!(
-            id(with("remittance", json!("x".repeat(141)))),
-            "qr.bad_remittance"
-        );
+        assert_eq!(id(with("reference", json!("RF19539007547034"))), "qr.bad_reference");
+        assert_eq!(id(with("remittance", json!("x".repeat(141)))), "qr.bad_remittance");
         assert!(with("remittance", json!("x".repeat(140))).is_ok());
         assert_eq!(id(with("info", json!("x".repeat(71)))), "qr.bad_info");
         assert_eq!(id(with("info", json!("a\rb"))), "qr.bad_info");
@@ -655,94 +440,34 @@ mod tests {
         let r = parse_request(r#"{"girocode": {"name": "Red Cross of Belgium", "iban": "BE72000000001616", "amount": "1"}}"#).unwrap();
         let q = render(&r).unwrap();
         assert!(q.payload.starts_with("BCD\n002\n1\nSCT\n"));
-        assert!(
-            q.svg.contains("<svg") && q.svg.ends_with("</svg>"),
-            "{}",
-            q.svg
-        );
+        assert!(q.svg.contains("<svg") && q.svg.ends_with("</svg>"), "{}", q.svg);
         assert!(!q.svg.contains("script"));
         assert!(q.modules >= 21);
         // the same request, the same code
         assert_eq!(render(&r).unwrap().svg, q.svg);
-        let t =
-            render(&parse_request(r#"{"text": "https://example.org/", "ecLevel": "H"}"#).unwrap())
-                .unwrap();
+        let t = render(&parse_request(r#"{"text": "https://example.org/", "ecLevel": "H"}"#).unwrap()).unwrap();
         assert_eq!(t.payload, "https://example.org/");
-        let err = |s: &str| {
-            parse_request(s)
-                .and_then(|r| render(&r))
-                .map(|_| ())
-                .unwrap_err()
-                .error_id
-        };
+        let err = |s: &str| parse_request(s).and_then(|r| render(&r)).map(|_| ()).unwrap_err().error_id;
         assert_eq!(err("{}"), "qr.bad_request");
         assert_eq!(err("not json"), "qr.bad_request");
         assert_eq!(err(r#"{"text": ""}"#), "qr.bad_request");
-        assert_eq!(
-            err(r#"{"text": "a", "girocode": {"name": "X", "iban": "BE72000000001616"}}"#),
-            "qr.bad_request"
-        );
+        assert_eq!(err(r#"{"text": "a", "girocode": {"name": "X", "iban": "BE72000000001616"}}"#), "qr.bad_request");
         assert_eq!(err(r#"{"text": "a", "colour": "red"}"#), "qr.bad_request");
-        assert_eq!(
-            err(r#"{"girocode": {"name": "X", "iban": "BE72000000001616", "currency": "USD"}}"#),
-            "qr.bad_request"
-        );
+        assert_eq!(err(r#"{"girocode": {"name": "X", "iban": "BE72000000001616", "currency": "USD"}}"#), "qr.bad_request");
         assert_eq!(err(r#"{"text": "a", "ecLevel": "X"}"#), "qr.bad_ec_level");
-        assert_eq!(
-            err(r#"{"girocode": {"name": "X", "iban": "BE72000000001616"}, "ecLevel": "H"}"#),
-            "qr.bad_ec_level"
-        );
-        assert!(
-            render(
-                &parse_request(
-                    r#"{"girocode": {"name": "X", "iban": "BE72000000001616"}, "ecLevel": "M"}"#
-                )
-                .unwrap()
-            )
-            .is_ok()
-        );
+        assert_eq!(err(r#"{"girocode": {"name": "X", "iban": "BE72000000001616"}, "ecLevel": "H"}"#), "qr.bad_ec_level");
+        assert!(render(&parse_request(r#"{"girocode": {"name": "X", "iban": "BE72000000001616"}, "ecLevel": "M"}"#).unwrap()).is_ok());
         let long = json!({"text": "x".repeat(MAX_QR_TEXT_BYTES + 1)}).to_string();
         assert_eq!(err(&long), "qr.too_large");
-        assert!(
-            render(
-                &parse_request(&json!({"text": "x".repeat(MAX_QR_TEXT_BYTES)}).to_string())
-                    .unwrap()
-            )
-            .is_ok(),
-            "the longest text fits at level M"
-        );
+        assert!(render(&parse_request(&json!({"text": "x".repeat(MAX_QR_TEXT_BYTES)}).to_string()).unwrap()).is_ok(), "the longest text fits at level M");
         // at level H the longest text does not fit: the encoder's limit answers
-        let e = parse_request(
-            &json!({"text": "x".repeat(MAX_QR_TEXT_BYTES), "ecLevel": "H"}).to_string(),
-        )
-        .and_then(|r| render(&r))
-        .unwrap_err();
+        let e = parse_request(&json!({"text": "x".repeat(MAX_QR_TEXT_BYTES), "ecLevel": "H"}).to_string()).and_then(|r| render(&r)).unwrap_err();
         assert_eq!(e.error_id, "qr.too_large");
-        assert_eq!(
-            (e.params["ecLevel"].as_str(), e.params["maxBytes"].as_u64()),
-            (Some("H"), Some(1273)),
-            "{e:?}"
-        );
-        assert!(
-            render(
-                &parse_request(&json!({"text": "x".repeat(1663), "ecLevel": "Q"}).to_string())
-                    .unwrap()
-            )
-            .is_ok(),
-            "1663 bytes fit at Q"
-        );
-        let e = parse_request(&json!({"text": "x".repeat(1664), "ecLevel": "Q"}).to_string())
-            .and_then(|r| render(&r))
-            .unwrap_err();
+        assert_eq!((e.params["ecLevel"].as_str(), e.params["maxBytes"].as_u64()), (Some("H"), Some(1273)), "{e:?}");
+        assert!(render(&parse_request(&json!({"text": "x".repeat(1663), "ecLevel": "Q"}).to_string()).unwrap()).is_ok(), "1663 bytes fit at Q");
+        let e = parse_request(&json!({"text": "x".repeat(1664), "ecLevel": "Q"}).to_string()).and_then(|r| render(&r)).unwrap_err();
         assert_eq!(e.params["maxBytes"], 1663);
-        assert!(
-            render(
-                &parse_request(&json!({"text": "x".repeat(1273), "ecLevel": "H"}).to_string())
-                    .unwrap()
-            )
-            .is_ok(),
-            "1273 bytes fit at H"
-        );
+        assert!(render(&parse_request(&json!({"text": "x".repeat(1273), "ecLevel": "H"}).to_string()).unwrap()).is_ok(), "1273 bytes fit at H");
         let huge = format!(r#"{{"text": "{}"}}"#, "x".repeat(MAX_QR_REQUEST_BYTES));
         assert_eq!(parse_request(&huge).unwrap_err().error_id, "qr.too_large");
     }

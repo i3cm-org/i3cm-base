@@ -3,9 +3,9 @@
 //! invitation. The module `agents` (`tests/modules/agents`) runs the example module's component
 //! under its own name.
 
-use i3cm_server::{EmbeddedDb, serve_with};
+use i3cm_server::{serve_with, EmbeddedDb};
 use i3cm_store::Store;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -20,10 +20,7 @@ unsafe extern "C" {
 
 extern "C" fn stop_pg() {
     if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
-        let _ = Command::new(&pg_ctl)
-            .args(["stop", "-m", "immediate", "-D"])
-            .arg(&data)
-            .output();
+        let _ = Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
         let _ = std::fs::remove_dir_all(&data);
     }
 }
@@ -41,8 +38,7 @@ fn db_url() -> String {
                         rt.block_on(async {
                             let db = EmbeddedDb::start(None).await.expect("embedded postgres");
                             let st = db.pg.settings();
-                            *PG_STOP.lock().unwrap() =
-                                Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                            *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                             unsafe { atexit(stop_pg) };
                             &*Box::leak(Box::new(db))
                         })
@@ -60,26 +56,17 @@ fn db_url() -> String {
 }
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
 fn typecat(out: &Path, modules: &[PathBuf]) {
     let root = root();
     let mut cmd = Command::new("node");
-    cmd.arg(root.join("tools/typecat/typecat.mjs"))
-        .arg(root.join("types"));
+    cmd.arg(root.join("tools/typecat/typecat.mjs")).arg(root.join("types"));
     for m in modules {
         cmd.arg("--module").arg(m);
     }
-    let st = cmd
-        .arg("--out")
-        .arg(out)
-        .stdout(std::process::Stdio::null())
-        .status()
-        .expect("node");
+    let st = cmd.arg("--out").arg(out).stdout(std::process::Stdio::null()).status().expect("node");
     assert!(st.success(), "typecat failed");
 }
 
@@ -93,20 +80,11 @@ fn setup() -> &'static (PathBuf, PathBuf) {
         let root = root();
         let ex = root.join("examples/example-module");
         let st = Command::new("cargo")
-            .args([
-                "build",
-                "--release",
-                "--target",
-                "wasm32-wasip2",
-                "--manifest-path",
-            ])
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
             .status()
             .expect("cargo");
-        assert!(
-            st.success(),
-            "building the example component failed (rustup target add wasm32-wasip2)"
-        );
+        assert!(st.success(), "building the example component failed (rustup target add wasm32-wasip2)");
         let out = std::env::temp_dir().join(format!("i3cm-agents-test-{}", std::process::id()));
         std::fs::create_dir_all(&out).unwrap();
         let cat = out.join("catalog.json");
@@ -139,44 +117,13 @@ impl Env {
     async fn new() -> Env {
         let (cat, dir) = setup();
         let data = std::env::temp_dir().join(format!("i3cm-agents-data-{}", Uuid::new_v4()));
-        let store = Store::connect(&db_url(), i3cm_server::load_catalog(cat).unwrap(), 16)
-            .await
-            .unwrap()
-            .with_files(&data)
-            .unwrap();
-        let rt = i3cm_server::runtime_with(
-            &store,
-            dir,
-            &i3cm_server::install::Trust {
-                keys: vec![],
-                allow_unsigned: true,
-            },
-        )
-        .unwrap();
-        let init = store
-            .init_tenant(&format!("p-{}", Uuid::new_v4()), "admin")
-            .await
-            .unwrap();
-        let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let e = Env {
-            base: format!("http://{addr}"),
-            token: init.token,
-            store,
-            tenant: init.tenant,
-            root: init.root_room,
-            http: reqwest::Client::new(),
-        };
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(cat).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
+        let rt = i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { keys: vec![], allow_unsigned: true }).unwrap();
+        let init = store.init_tenant(&format!("p-{}", Uuid::new_v4()), "admin").await.unwrap();
+        let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let e = Env { base: format!("http://{addr}"), token: init.token, store, tenant: init.tenant, root: init.root_room, http: reqwest::Client::new() };
         for m in ["agents"] {
-            let (code, v) = e
-                .call(
-                    "POST",
-                    &e.token.clone(),
-                    &format!("/v1/modules/{m}/activate"),
-                    Some(json!({})),
-                )
-                .await;
+            let (code, v) = e.call("POST", &e.token.clone(), &format!("/v1/modules/{m}/activate"), Some(json!({}))).await;
             assert_eq!(code, 200, "{v}");
         }
         e
@@ -184,18 +131,9 @@ impl Env {
 
     /// A request with a bearer token. A collision with a parallel writer (`order.retry`) is
     /// repeated, as any client does.
-    async fn call(
-        &self,
-        method: &str,
-        token: &str,
-        path: &str,
-        body: Option<Value>,
-    ) -> (u16, Value) {
+    async fn call(&self, method: &str, token: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         for attempt in 0.. {
-            let mut r = self
-                .http
-                .request(method.parse().unwrap(), format!("{}{path}", self.base))
-                .bearer_auth(token);
+            let mut r = self.http.request(method.parse().unwrap(), format!("{}{path}", self.base)).bearer_auth(token);
             if let Some(b) = &body {
                 r = r.json(b);
             }
@@ -225,14 +163,7 @@ impl Env {
         for p in profiles {
             self.assign(p, id, None, false).await;
         }
-        (
-            id,
-            self.store
-                .create_token_unchecked(self.tenant, id, Some(1))
-                .await
-                .unwrap()
-                .token,
-        )
+        (id, self.store.create_token_unchecked(self.tenant, id, Some(1)).await.unwrap().token)
     }
 
     /// An agent account with a token.
@@ -240,14 +171,7 @@ impl Env {
         let (code, v) = self.admin("POST", "/v1/orders", Some(json!({"ops": [{"op": "create", "ref": "a", "types": {"base:AgentAccount": {"login": login}}}]}))).await;
         assert_eq!(code, 200, "{v}");
         let id = Uuid::parse_str(v["created"]["a"].as_str().unwrap()).unwrap();
-        (
-            id,
-            self.store
-                .create_token_unchecked(self.tenant, id, Some(1))
-                .await
-                .unwrap()
-                .token,
-        )
+        (id, self.store.create_token_unchecked(self.tenant, id, Some(1)).await.unwrap().token)
     }
 
     /// The audit lines of the tenant with this action: (identity, target).
@@ -258,9 +182,7 @@ impl Env {
 
     /// A device cookie for the holder of `token` (a self-invitation, redeemed).
     async fn cookie(&self, token: &str) -> String {
-        let (st, inv) = self
-            .call("POST", token, "/v1/invitations", Some(json!({})))
-            .await;
+        let (st, inv) = self.call("POST", token, "/v1/invitations", Some(json!({}))).await;
         assert_eq!(st, 200, "{inv}");
         let r = self
             .http
@@ -272,34 +194,12 @@ impl Env {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
-        let c = r
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        c.split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .strip_prefix("i3cm_device=")
-            .unwrap()
-            .to_string()
+        let c = r.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+        c.split(';').next().unwrap().trim().strip_prefix("i3cm_device=").unwrap().to_string()
     }
 
-    async fn with_cookie(
-        &self,
-        method: &str,
-        cookie: &str,
-        path: &str,
-        body: Option<Value>,
-    ) -> (u16, Value) {
-        let mut r = self
-            .http
-            .request(method.parse().unwrap(), format!("{}{path}", self.base))
-            .header("cookie", format!("i3cm_device={cookie}"))
-            .header("x-i3cm-request", "1");
+    async fn with_cookie(&self, method: &str, cookie: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut r = self.http.request(method.parse().unwrap(), format!("{}{path}", self.base)).header("cookie", format!("i3cm_device={cookie}")).header("x-i3cm-request", "1");
         if let Some(b) = body {
             r = r.json(&b);
         }
@@ -310,40 +210,25 @@ impl Env {
 
     /// The id the answer names under `created.<local>`.
     fn created(v: &Value, local: &str) -> Uuid {
-        Uuid::parse_str(
-            v["created"][local]
-                .as_str()
-                .unwrap_or_else(|| panic!("{local} not created: {v}")),
-        )
-        .unwrap()
+        Uuid::parse_str(v["created"][local].as_str().unwrap_or_else(|| panic!("{local} not created: {v}"))).unwrap()
     }
 
     /// An order of the holder of `token`.
     async fn order(&self, token: &str, ops: Value) -> (u16, Value) {
-        self.call("POST", token, "/v1/orders", Some(json!({"ops": ops})))
-            .await
+        self.call("POST", token, "/v1/orders", Some(json!({"ops": ops}))).await
     }
 
     /// The module's own room `agents`.
     async fn module_room(&self) -> Uuid {
-        self.sql_one(
-            "SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='agents'",
-            &[&self.tenant],
-        )
-        .await
+        self.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='agents'", &[&self.tenant]).await
     }
 
     /// A room under the root.
     async fn room(&self, name: &str) -> Uuid {
-        let (code, v) = self
-            .order(
-                &self.token,
-                json!([
-                    {"op": "create", "ref": "r", "types": {"base:Room": {"name": name}}},
-                    {"op": "link", "reference": "base:Room.parent", "from": "r", "to": self.root}
-                ]),
-            )
-            .await;
+        let (code, v) = self.order(&self.token, json!([
+            {"op": "create", "ref": "r", "types": {"base:Room": {"name": name}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "r", "to": self.root}
+        ])).await;
         assert_eq!(code, 200, "{v}");
         Self::created(&v, "r")
     }
@@ -355,13 +240,7 @@ impl Env {
     }
 
     /// Assign a profile (as the tenant administrator): its id.
-    async fn assign(
-        &self,
-        profile: &str,
-        carrier: Uuid,
-        room: Option<Uuid>,
-        profile_rooms: bool,
-    ) -> Uuid {
+    async fn assign(&self, profile: &str, carrier: Uuid, room: Option<Uuid>, profile_rooms: bool) -> Uuid {
         let mut t = json!({"profile": profile});
         if profile_rooms {
             t["profileRooms"] = json!(true);
@@ -377,12 +256,7 @@ impl Env {
 
     /// A group (with `members`); its id.
     async fn group(&self, name: &str, members: &[Uuid]) -> Uuid {
-        let (code, v) = self
-            .order(
-                &self.token,
-                json!([{"op": "create", "ref": "g", "types": {"base:Group": {"name": name}}}]),
-            )
-            .await;
+        let (code, v) = self.order(&self.token, json!([{"op": "create", "ref": "g", "types": {"base:Group": {"name": name}}}])).await;
         assert_eq!(code, 200, "{v}");
         let g = Self::created(&v, "g");
         for m in members {
@@ -402,8 +276,7 @@ impl Env {
 
     /// Invite an agent (the answer as it came).
     async fn invite(&self, token: &str, body: Value) -> (u16, Value) {
-        self.call("POST", token, "/v1/agent-invitations", Some(body))
-            .await
+        self.call("POST", token, "/v1/agent-invitations", Some(body)).await
     }
 
     /// Redeem an agent invitation: (status, answer).
@@ -418,59 +291,30 @@ impl Env {
             .await
             .unwrap();
         let code = r.status().as_u16();
-        assert!(
-            r.headers().get("set-cookie").is_none(),
-            "an agent gets no cookie"
-        );
+        assert!(r.headers().get("set-cookie").is_none(), "an agent gets no cookie");
         (code, r.json().await.unwrap_or(Value::Null))
     }
 
     /// Invite and redeem: (invitation id, agent account, agent token).
     async fn invited(&self, token: &str, mode: &str) -> (Uuid, Uuid, String) {
-        let (code, v) = self
-            .invite(
-                token,
-                json!({"label": format!("{mode} agent"), "mode": mode}),
-            )
-            .await;
+        let (code, v) = self.invite(token, json!({"label": format!("{mode} agent"), "mode": mode})).await;
         assert_eq!(code, 200, "{v}");
         let (code, r) = self.redeem(v["secret"].as_str().unwrap()).await;
         assert_eq!(code, 200, "{r}");
         assert_eq!(r["account"], v["account"]);
-        (
-            Uuid::parse_str(v["id"].as_str().unwrap()).unwrap(),
-            Uuid::parse_str(v["account"].as_str().unwrap()).unwrap(),
-            r["token"].as_str().unwrap().to_string(),
-        )
+        (Uuid::parse_str(v["id"].as_str().unwrap()).unwrap(), Uuid::parse_str(v["account"].as_str().unwrap()).unwrap(), r["token"].as_str().unwrap().to_string())
     }
 
     /// The agent's assignments as its sponsor sees them: (profile, room, profileRooms, mask, id).
-    async fn copy(
-        &self,
-        token: &str,
-        inv: Uuid,
-    ) -> Vec<(String, Uuid, bool, Option<String>, Uuid)> {
-        let (code, v) = self
-            .call(
-                "GET",
-                token,
-                &format!("/v1/agent-invitations/{inv}/assignments"),
-                None,
-            )
-            .await;
+    async fn copy(&self, token: &str, inv: Uuid) -> Vec<(String, Uuid, bool, Option<String>, Uuid)> {
+        let (code, v) = self.call("GET", token, &format!("/v1/agent-invitations/{inv}/assignments"), None).await;
         assert_eq!(code, 200, "{v}");
         v["assignments"]
             .as_array()
             .unwrap()
             .iter()
             .map(|a| {
-                (
-                    a["profile"].as_str().unwrap().to_string(),
-                    Uuid::parse_str(a["room"].as_str().unwrap()).unwrap(),
-                    a["profileRooms"].as_bool().unwrap(),
-                    a["mask"].as_str().map(str::to_string),
-                    Uuid::parse_str(a["id"].as_str().unwrap()).unwrap(),
-                )
+                (a["profile"].as_str().unwrap().to_string(), Uuid::parse_str(a["room"].as_str().unwrap()).unwrap(), a["profileRooms"].as_bool().unwrap(), a["mask"].as_str().map(str::to_string), Uuid::parse_str(a["id"].as_str().unwrap()).unwrap())
             })
             .collect()
     }
@@ -479,40 +323,20 @@ impl Env {
     async fn entry(&self, token: &str, inv: Uuid) -> Value {
         let (code, v) = self.call("GET", token, "/v1/agent-invitations", None).await;
         assert_eq!(code, 200, "{v}");
-        v.as_array()
-            .unwrap()
-            .iter()
-            .find(|i| i["id"] == json!(inv))
-            .cloned()
-            .unwrap_or_else(|| panic!("{inv} not listed: {v}"))
+        v.as_array().unwrap().iter().find(|i| i["id"] == json!(inv)).cloned().unwrap_or_else(|| panic!("{inv} not listed: {v}"))
     }
 
     async fn deactivate(&self, account: Uuid, off: bool) {
-        let (code, v) = self
-            .admin(
-                "PATCH",
-                &format!("/v1/objects/{account}"),
-                Some(json!({"types": {"base:Account": {"deactivated": off}}})),
-            )
-            .await;
+        let (code, v) = self.admin("PATCH", &format!("/v1/objects/{account}"), Some(json!({"types": {"base:Account": {"deactivated": off}}}))).await;
         assert_eq!(code, 200, "{v}");
     }
 
-    async fn sql_one<T: for<'a> tokio_postgres::types::FromSql<'a>>(
-        &self,
-        q: &str,
-        p: &[&(dyn tokio_postgres::types::ToSql + Sync)],
-    ) -> T {
-        self.store
-            .client()
-            .await
-            .unwrap()
-            .query_one(q, p)
-            .await
-            .unwrap()
-            .get(0)
+    async fn sql_one<T: for<'a> tokio_postgres::types::FromSql<'a>>(&self, q: &str, p: &[&(dyn tokio_postgres::types::ToSql + Sync)]) -> T {
+        self.store.client().await.unwrap().query_one(q, p).await.unwrap().get(0)
     }
+
 }
+
 
 fn id_of(v: &Value) -> Uuid {
     Env::created(v, "d")
@@ -720,141 +544,43 @@ fn a_delegated_account_never_reaches_administration() {
 fn a_read_agent_reads_and_runs_only_data_sources() {
     rt().block_on(async {
         let e = Env::new().await;
-        let (_, pt) = e
-            .person("cid", &["base:agentInviter", "agents:writer"])
-            .await;
+        let (_, pt) = e.person("cid", &["base:agentInviter", "agents:writer"]).await;
         let (code, v) = e.doc(&pt, None, "existing").await;
         assert_eq!(code, 200, "{v}");
         let d = id_of(&v);
         let (inv, reader, rt_) = e.invited(&pt, "read").await;
         let (_, _, ot) = e.invited(&pt, "own").await;
-        assert!(
-            e.copy(&pt, inv)
-                .await
-                .iter()
-                .all(|c| c.3.as_deref() == Some("read")),
-            "read mode copies with the mask"
-        );
+        assert!(e.copy(&pt, inv).await.iter().all(|c| c.3.as_deref() == Some("read")), "read mode copies with the mask");
 
         let (code, v) = e.call("GET", &rt_, &format!("/v1/objects/{d}"), None).await;
         assert_eq!(code, 200, "{v}");
-        let (code, v) = e
-            .call(
-                "PATCH",
-                &rt_,
-                &format!("/v1/objects/{d}"),
-                Some(json!({"types": {"agents:Doc": {"title": "no"}}})),
-            )
-            .await;
-        assert_eq!(
-            (code, v["error_id"].as_str()),
-            (404, Some("rights.denied")),
-            "{v}"
-        );
+        let (code, v) = e.call("PATCH", &rt_, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "no"}}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
         let (code, v) = e.doc(&rt_, None, "no").await;
-        assert_eq!(
-            (code, v["error_id"].as_str()),
-            (404, Some("rights.denied")),
-            "{v}"
-        );
-        let (code, v) = e
-            .call("POST", &rt_, "/v1/modules/agents/ops/echo", Some(json!({})))
-            .await;
-        assert_eq!(
-            (code, v["error_id"].as_str()),
-            (404, Some("rights.denied")),
-            "{v}"
-        );
-        let (code, v) = e
-            .call(
-                "POST",
-                &rt_,
-                "/v1/modules/agents/ops/noteData",
-                Some(json!({})),
-            )
-            .await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+        let (code, v) = e.call("POST", &rt_, "/v1/modules/agents/ops/echo", Some(json!({}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+        let (code, v) = e.call("POST", &rt_, "/v1/modules/agents/ops/noteData", Some(json!({}))).await;
         assert_eq!(code, 200, "{v}");
 
         // the other agent writes
-        let (code, v) = e
-            .call(
-                "PATCH",
-                &ot,
-                &format!("/v1/objects/{d}"),
-                Some(json!({"types": {"agents:Doc": {"title": "yes"}}})),
-            )
-            .await;
+        let (code, v) = e.call("PATCH", &ot, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "yes"}}}))).await;
         assert_eq!(code, 200, "{v}");
 
         // the tenant administrator adds to the read agent only with the mask
-        let (code, v) = e
-            .admin(
-                "POST",
-                "/v1/assignments",
-                Some(json!({"profile": "agents:writer", "carrier": reader})),
-            )
-            .await;
-        assert_eq!(
-            (code, v["error_id"].as_str()),
-            (409, Some("agent.read_only")),
-            "{v}"
-        );
-        let (code, v) = e
-            .admin(
-                "POST",
-                "/v1/assignments",
-                Some(json!({"profile": "agents:writer", "carrier": reader, "mask": "write"})),
-            )
-            .await;
-        assert_eq!(
-            (code, v["error_id"].as_str()),
-            (400, Some("assignment.bad_mask")),
-            "{v}"
-        );
-        let (code, v) = e
-            .admin(
-                "POST",
-                "/v1/assignments",
-                Some(json!({"profile": "agents:writer", "carrier": reader, "mask": "read"})),
-            )
-            .await;
+        let (code, v) = e.admin("POST", "/v1/assignments", Some(json!({"profile": "agents:writer", "carrier": reader}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("agent.read_only")), "{v}");
+        let (code, v) = e.admin("POST", "/v1/assignments", Some(json!({"profile": "agents:writer", "carrier": reader, "mask": "write"}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("assignment.bad_mask")), "{v}");
+        let (code, v) = e.admin("POST", "/v1/assignments", Some(json!({"profile": "agents:writer", "carrier": reader, "mask": "read"}))).await;
         assert_eq!(code, 200, "{v}");
         // ... and so does the person
-        let (code, v) = e
-            .call(
-                "POST",
-                &pt,
-                &format!("/v1/agent-invitations/{inv}/assignments"),
-                Some(json!({"profile": "agents:writer"})),
-            )
-            .await;
-        assert_eq!(
-            (code, v["error_id"].as_str()),
-            (409, Some("agent.read_only")),
-            "{v}"
-        );
-        let (code, v) = e
-            .call(
-                "POST",
-                &pt,
-                &format!("/v1/agent-invitations/{inv}/assignments"),
-                Some(json!({"profile": "agents:writer", "mask": "read"})),
-            )
-            .await;
+        let (code, v) = e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:writer"}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("agent.read_only")), "{v}");
+        let (code, v) = e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:writer", "mask": "read"}))).await;
         assert_eq!(code, 200, "{v}");
-        let (code, v) = e
-            .call(
-                "PATCH",
-                &rt_,
-                &format!("/v1/objects/{d}"),
-                Some(json!({"types": {"agents:Doc": {"title": "still no"}}})),
-            )
-            .await;
-        assert_eq!(
-            (code, v["error_id"].as_str()),
-            (404, Some("rights.denied")),
-            "{v}"
-        );
+        let (code, v) = e.call("PATCH", &rt_, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "still no"}}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
     });
 }
 

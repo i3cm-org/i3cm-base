@@ -265,10 +265,7 @@ impl Env {
     /// `orderAsSystem`); the created objects under `created`.
     async fn carrier_order(&self, ops: Value) -> (u16, Value) {
         let (code, v) = self
-            .post(
-                "/v1/modules/rules/ops/orderAsSystem",
-                json!({ "order": ops }),
-            )
+            .post("/v1/modules/rules/ops/orderAsSystem", json!({ "order": ops }))
             .await;
         if code != 200 {
             return (code, v);
@@ -735,13 +732,10 @@ fn a_module_update_applies_its_rules_to_the_stock() {
 /// The state of a tenant's latest sync record.
 async fn sync_state(store: &Store, tenant: Uuid) -> String {
     let c = store.client().await.unwrap();
-    c.query_one(
-        "SELECT state FROM tenant_sync WHERE tenant_id=$1 ORDER BY synced_at DESC LIMIT 1",
-        &[&tenant],
-    )
-    .await
-    .unwrap()
-    .get(0)
+    c.query_one("SELECT state FROM tenant_sync WHERE tenant_id=$1 ORDER BY synced_at DESC LIMIT 1", &[&tenant])
+        .await
+        .unwrap()
+        .get(0)
 }
 
 /// A rules run that breaks off leaves the tenant's sync record incomplete: the next start (or

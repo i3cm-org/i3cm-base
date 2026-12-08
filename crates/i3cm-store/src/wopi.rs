@@ -8,7 +8,7 @@
 //! content becomes a new version, as the manual adopt does: an office that saves only by autosave
 //! (Collabora after an idle save, closing without changes since) loses nothing.
 
-use crate::{Ctx, Op, Order, Store, db};
+use crate::{db, Ctx, Op, Order, Store};
 use i3cm_core::catalog::Art;
 use i3cm_core::{BaseError, Result};
 use sha2::Digest;
@@ -85,11 +85,7 @@ pub fn token_hash(t: &str) -> String {
 /// A lock id: visible ASCII (and space), at most [`MAX_LOCK_ID`] characters.
 pub fn check_lock_id(l: &str) -> Result<()> {
     if l.is_empty() || l.len() > MAX_LOCK_ID || !l.bytes().all(|b| (0x20..0x7f).contains(&b)) {
-        return Err(BaseError::invalid(
-            "wopi.bad_lock",
-            "a WOPI lock id is 1 to 1024 visible ASCII characters",
-        )
-        .with("max", MAX_LOCK_ID.to_string()));
+        return Err(BaseError::invalid("wopi.bad_lock", "a WOPI lock id is 1 to 1024 visible ASCII characters").with("max", MAX_LOCK_ID.to_string()));
     }
     Ok(())
 }
@@ -97,12 +93,7 @@ pub fn check_lock_id(l: &str) -> Result<()> {
 const UTC_US: &str = "to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')";
 
 fn has_content(s: &Store) -> impl Fn(&str) -> bool + '_ {
-    move |t: &str| {
-        s.model
-            .type_def(t)
-            .map(|d| d.content.is_some())
-            .unwrap_or(false)
-    }
+    move |t: &str| s.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false)
 }
 
 impl Store {
@@ -111,24 +102,13 @@ impl Store {
     /// `access_token_ttl`).
     pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str) -> Result<(String, i64)> {
         if mode != "view" && mode != "edit" {
-            return Err(BaseError::invalid(
-                "wopi.bad_mode",
-                "the mode of a WOPI session is `view` or `edit`",
-            )
-            .hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
+            return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`").hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
         }
         let c = self.client().await?;
         let (t, path, _) = self.type_with(&**c, ctx, id, has_content(self)).await?;
-        let art = if mode == "edit" {
-            Art::Write
-        } else {
-            Art::Read
-        };
+        let art = if mode == "edit" { Art::Write } else { Art::Read };
         if !self.may_obj(&**c, ctx, art, &t, &path, id).await? {
-            return Err(BaseError::not_found(
-                "rights.denied",
-                "not allowed or not found",
-            ));
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|e| BaseError::internal(format!("random: {e}")))?;
@@ -142,12 +122,7 @@ impl Store {
             .await
             .map_err(db)?;
         // passes long expired are of no use to anybody
-        let _ = c
-            .execute(
-                "DELETE FROM wopi_session WHERE expires_at < now() - interval '1 day'",
-                &[],
-            )
-            .await;
+        let _ = c.execute("DELETE FROM wopi_session WHERE expires_at < now() - interval '1 day'", &[]).await;
         Ok((token, row.get(0)))
     }
 
@@ -155,54 +130,28 @@ impl Store {
     /// (WOPI: 401); expired → `wopi.session_expired` (401).
     pub async fn wopi_pass(&self, token: &str, id: Uuid) -> Result<(Pass, Ctx)> {
         let c = self.client().await?;
-        let unknown = || {
-            BaseError::new(
-                i3cm_core::ErrorKind::Unauthenticated,
-                "wopi.bad_token",
-                "unknown WOPI access token or a token for another file",
-            )
-        };
+        let unknown = || BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.bad_token", "unknown WOPI access token or a token for another file");
         let r = c
             .query_opt("SELECT tenant_id, account, object_id, mode, expires_at > now() FROM wopi_session WHERE hash=$1", &[&token_hash(token)])
             .await
             .map_err(db)?
             .ok_or_else(unknown)?;
-        let pass = Pass {
-            tenant: r.get(0),
-            account: r.get(1),
-            object: r.get(2),
-            mode: r.get(3),
-        };
+        let pass = Pass { tenant: r.get(0), account: r.get(1), object: r.get(2), mode: r.get(3) };
         if pass.object != id {
             return Err(unknown());
         }
         if !r.get::<_, bool>(4) {
-            return Err(BaseError::new(
-                i3cm_core::ErrorKind::Unauthenticated,
-                "wopi.session_expired",
-                "the WOPI session has expired",
-            )
-            .hint("open the document again (POST /v1/objects/{id}/wopi-session)"));
+            return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.session_expired", "the WOPI session has expired").hint("open the document again (POST /v1/objects/{id}/wopi-session)"));
         }
         // the account as it is now: deactivated accounts and withdrawn rights count at once
         if !self.account_active(&**c, pass.tenant, pass.account).await? {
-            return Err(BaseError::new(
-                i3cm_core::ErrorKind::Unauthenticated,
-                "auth.account_inactive",
-                "the account is deactivated",
-            ));
+            return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "auth.account_inactive", "the account is deactivated"));
         }
         let ctx = self.ctx_on(&**c, pass.tenant, pass.account).await?;
         Ok((pass, ctx))
     }
 
-    async fn may_content<C: tokio_postgres::GenericClient>(
-        &self,
-        c: &C,
-        ctx: &Ctx,
-        id: Uuid,
-        art: Art,
-    ) -> Result<bool> {
+    async fn may_content<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art) -> Result<bool> {
         let (t, path, _) = self.type_with(c, ctx, id, has_content(self)).await?;
         self.may_obj(c, ctx, art, &t, &path, id).await
     }
@@ -212,10 +161,7 @@ impl Store {
         let c = self.client().await?;
         let id = pass.object;
         if !self.may_content(&**c, ctx, id, Art::Read).await? {
-            return Err(BaseError::not_found(
-                "rights.denied",
-                "not allowed or not found",
-            ));
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
         let may_write = pass.mode == "edit" && self.may_content(&**c, ctx, id, Art::Write).await?;
         let o = c.query_one("SELECT created_by, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
@@ -230,31 +176,14 @@ impl Store {
             .await
             .map_err(db)?;
         let (name, size, modified) = match r {
-            Some(r) => (
-                r.get::<_, Option<String>>(0)
-                    .unwrap_or_else(|| id.to_string()),
-                r.get::<_, i64>(1) as u64,
-                r.get::<_, Option<String>>(2).unwrap_or_default(),
-            ),
+            Some(r) => (r.get::<_, Option<String>>(0).unwrap_or_else(|| id.to_string()), r.get::<_, i64>(1) as u64, r.get::<_, Option<String>>(2).unwrap_or_default()),
             None => (id.to_string(), 0, String::new()),
         };
-        Ok(FileInfo {
-            name,
-            size,
-            version: o.get(1),
-            owner: o.get(0),
-            may_write,
-            modified,
-        })
+        Ok(FileInfo { name, size, version: o.get(1), owner: o.get(0), may_write, modified })
     }
 
     /// The running WOPI lock of an object: (lease id, lock id).
-    async fn wopi_lease_of<C: tokio_postgres::GenericClient>(
-        &self,
-        c: &C,
-        tenant: Uuid,
-        id: Uuid,
-    ) -> Result<Option<(String, String)>> {
+    async fn wopi_lease_of<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Option<(String, String)>> {
         Ok(c
             .query_opt("SELECT id, wopi_lock_id FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope='content' AND wopi_lock_id IS NOT NULL AND expires_at > now() LIMIT 1", &[&tenant, &id])
             .await
@@ -263,25 +192,12 @@ impl Store {
     }
 
     /// Calls that change locks or content: an edit pass and the right to write now.
-    async fn wopi_may_write<C: tokio_postgres::GenericClient>(
-        &self,
-        c: &C,
-        ctx: &Ctx,
-        pass: &Pass,
-    ) -> Result<()> {
+    async fn wopi_may_write<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, pass: &Pass) -> Result<()> {
         if pass.mode != "edit" {
-            return Err(BaseError::new(
-                i3cm_core::ErrorKind::Unauthenticated,
-                "wopi.view_only",
-                "the WOPI session was opened for viewing",
-            )
-            .hint("open the document for editing (mode `edit`)"));
+            return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.view_only", "the WOPI session was opened for viewing").hint("open the document for editing (mode `edit`)"));
         }
         if !self.may_content(c, ctx, pass.object, Art::Write).await? {
-            return Err(
-                BaseError::not_found("rights.denied", "not allowed or not found")
-                    .with("art", "write"),
-            );
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write"));
         }
         Ok(())
     }
@@ -296,26 +212,14 @@ impl Store {
     pub async fn wopi_get_lock(&self, ctx: &Ctx, pass: &Pass) -> Result<String> {
         let c = self.client().await?;
         if !self.may_content(&**c, ctx, pass.object, Art::Read).await? {
-            return Err(BaseError::not_found(
-                "rights.denied",
-                "not allowed or not found",
-            ));
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
-        Ok(self
-            .wopi_lease_of(&**c, ctx.tenant, pass.object)
-            .await?
-            .map(|(_, l)| l)
-            .unwrap_or_default())
+        Ok(self.wopi_lease_of(&**c, ctx.tenant, pass.object).await?.map(|(_, l)| l).unwrap_or_default())
     }
 
     /// Lock the object and its parts in id order (fixpoint: a part added while waiting is
     /// locked too). Answers the closure.
-    async fn wopi_lock_rows(
-        &self,
-        tx: &tokio_postgres::Transaction<'_>,
-        tenant: Uuid,
-        id: Uuid,
-    ) -> Result<Vec<Uuid>> {
+    async fn wopi_lock_rows(&self, tx: &tokio_postgres::Transaction<'_>, tenant: Uuid, id: Uuid) -> Result<Vec<Uuid>> {
         let mut held: Vec<Uuid> = vec![];
         loop {
             let mut all = self.lock_closure(tx, tenant, id).await?;
@@ -323,12 +227,7 @@ impl Store {
             if all.iter().all(|x| held.contains(x)) {
                 return Ok(all);
             }
-            tx.query(
-                "SELECT 1 FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE",
-                &[&tenant, &all],
-            )
-            .await
-            .map_err(db)?;
+            tx.query("SELECT 1 FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &all]).await.map_err(db)?;
             held = all;
         }
     }
@@ -336,13 +235,7 @@ impl Store {
     /// Lock (with `old`: UnlockAndRelock), atomically under the row locks of the object and its
     /// parts. The lock covers the parts (they are deleted or moved with the whole). A relock
     /// gets a new lease id, so a save still carrying the old lock fails.
-    pub async fn wopi_lock(
-        &self,
-        ctx: &Ctx,
-        pass: &Pass,
-        lock: &str,
-        old: Option<&str>,
-    ) -> Result<LockResult> {
+    pub async fn wopi_lock(&self, ctx: &Ctx, pass: &Pass, lock: &str, old: Option<&str>) -> Result<LockResult> {
         check_lock_id(lock)?;
         if let Some(o) = old {
             check_lock_id(o)?;
@@ -407,12 +300,7 @@ impl Store {
                 )
                 .await
                 .map_err(db)?;
-                tx.execute(
-                    "UPDATE wopi_buffer SET lease_id=$3 WHERE tenant_id=$1 AND lease_id=$2",
-                    &[&ctx.tenant, &lid, &new_lid],
-                )
-                .await
-                .map_err(db)?;
+                tx.execute("UPDATE wopi_buffer SET lease_id=$3 WHERE tenant_id=$1 AND lease_id=$2", &[&ctx.tenant, &lid, &new_lid]).await.map_err(db)?;
                 LockResult::Ok
             }
             (Some((_, cur)), _) => LockResult::Conflict(cur),
@@ -424,13 +312,7 @@ impl Store {
     /// Unlock or RefreshLock with the current lock id. Before an Unlock ends the lease, the
     /// buffer written under it becomes a version ([`Store::wopi_adopt_lease_buffer`]); when that
     /// fails (rights, hooks), the lock still ends and the buffer stays for the manual adopt.
-    pub async fn wopi_unlock(
-        &self,
-        ctx: &Ctx,
-        pass: &Pass,
-        lock: &str,
-        refresh: bool,
-    ) -> Result<LockResult> {
+    pub async fn wopi_unlock(&self, ctx: &Ctx, pass: &Pass, lock: &str, refresh: bool) -> Result<LockResult> {
         check_lock_id(lock)?;
         if !refresh {
             let lease = {
@@ -446,10 +328,7 @@ impl Store {
                 let mut tries = 0;
                 loop {
                     tries += 1;
-                    match self
-                        .adopt_lease_buffer(ctx.tenant, pass.object, &lid, Some(ctx))
-                        .await
-                    {
+                    match self.adopt_lease_buffer(ctx.tenant, pass.object, &lid, Some(ctx)).await {
                         Ok(Adopted::Overtaken) if tries < 2 => continue,
                         Ok(Adopted::Overtaken) => {
                             tracing::debug!(object = %pass.object, "the autosave was overtaken twice at unlock; it stays in the buffer");
@@ -457,11 +336,7 @@ impl Store {
                         }
                         Ok(_) => break,
                         Err(e) => {
-                            warn_adopt_failed(
-                                pass.object,
-                                &e,
-                                "the office's autosave was not taken as a version at unlock; it stays in the buffer",
-                            );
+                            warn_adopt_failed(pass.object, &e, "the office's autosave was not taken as a version at unlock; it stays in the buffer");
                             break;
                         }
                     }
@@ -479,12 +354,7 @@ impl Store {
                 if refresh {
                     tx.execute("UPDATE lease SET expires_at = now() + make_interval(secs => $3) WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lid, &LOCK_TTL_SECS]).await.map_err(db)?;
                 } else {
-                    tx.execute(
-                        "DELETE FROM lease WHERE tenant_id=$1 AND id=$2",
-                        &[&ctx.tenant, &lid],
-                    )
-                    .await
-                    .map_err(db)?;
+                    tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lid]).await.map_err(db)?;
                 }
                 LockResult::Ok
             }
@@ -501,15 +371,7 @@ impl Store {
     /// `expect` is the object version the caller checked the office's timestamp against: the
     /// order refuses a save when the object changed since (no lost update between check and
     /// write). The lock is checked again inside the writing transaction.
-    pub async fn wopi_put(
-        &self,
-        ctx: &Ctx,
-        pass: &Pass,
-        lock: Option<&str>,
-        data: &[u8],
-        autosave: bool,
-        expect: Option<i64>,
-    ) -> Result<PutResult> {
+    pub async fn wopi_put(&self, ctx: &Ctx, pass: &Pass, lock: Option<&str>, data: &[u8], autosave: bool, expect: Option<i64>) -> Result<PutResult> {
         if data.len() as u64 > MAX_FILE_BYTES {
             return Err(file_too_large());
         }
@@ -529,44 +391,24 @@ impl Store {
                 (Some((_, l)), Some(given)) if l == given => {}
                 (Some((_, l)), _) => return Ok(PutResult::Conflict(l.clone())),
                 // not locked: only an empty (or missing) file may be written
-                (None, _) if cur.as_ref().is_some_and(|r| r.get::<_, i64>(3) > 0) => {
-                    return Ok(PutResult::Conflict(String::new()));
-                }
+                (None, _) if cur.as_ref().is_some_and(|r| r.get::<_, i64>(3) > 0) => return Ok(PutResult::Conflict(String::new())),
                 (None, _) => {}
             }
             let (media, filename, sha) = match &cur {
-                Some(r) => (
-                    r.get::<_, String>(1),
-                    r.get::<_, Option<String>>(2),
-                    Some(r.get::<_, String>(0)),
-                ),
+                Some(r) => (r.get::<_, String>(1), r.get::<_, Option<String>>(2), Some(r.get::<_, String>(0))),
                 None => ("application/octet-stream".to_string(), None, None),
             };
             let r = c.query_one("SELECT now(), coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
             let (start, version): (std::time::SystemTime, i64) = (r.get(0), r.get(1));
-            (
-                lease.map(|(lid, _)| lid),
-                media,
-                filename,
-                sha,
-                start,
-                version,
-            )
+            (lease.map(|(lid, _)| lid), media, filename, sha, start, version)
         };
         // without a lock the file was empty when checked: the write expects that state (a
         // parallel write in between makes the order refuse it)
-        let expect = if lease.is_none() {
-            Some(expect.unwrap_or(version))
-        } else {
-            expect
-        };
+        let expect = if lease.is_none() { Some(expect.unwrap_or(version)) } else { expect };
         let sha = hex::encode(sha2::Sha256::digest(data));
         if autosave {
             let (Some(lid), Some(l)) = (lease, lock) else {
-                return Err(BaseError::conflict(
-                    "wopi.not_locked",
-                    "an autosave needs a WOPI lock",
-                ));
+                return Err(BaseError::conflict("wopi.not_locked", "an autosave needs a WOPI lock"));
             };
             return match self.wopi_buffer_put(ctx, id, &lid, l, data, &media).await? {
                 Some(cur) => Ok(PutResult::Conflict(cur)),
@@ -585,21 +427,10 @@ impl Store {
                     self.stage_bytes(&**c, data).await?
                 }
             };
-            let op = Op::SetContent {
-                id: id.to_string(),
-                sha256: sha,
-                media_type: media.clone(),
-                size: data.len() as i64,
-                filename: filename.clone(),
-                staged: staged.clone(),
-            };
+            let op = Op::SetContent { id: id.to_string(), sha256: sha, media_type: media.clone(), size: data.len() as i64, filename: filename.clone(), staged: staged.clone() };
             let mut c = ctx.clone();
             c.order.wopi = lease.clone();
-            let mut order = Order {
-                dry_run: false,
-                ops: vec![op],
-                ..Default::default()
-            };
+            let mut order = Order { dry_run: false, ops: vec![op], ..Default::default() };
             if let Some(v) = expect {
                 order.expect.insert(id.to_string(), v);
             }
@@ -614,12 +445,7 @@ impl Store {
                 Err(e) if e.error_id == "version.changed" => return Ok(PutResult::Stale),
                 Err(e) if e.error_id == "lock.held" || e.error_id == "wopi.not_locked" => {
                     let c = self.client().await?;
-                    return Ok(PutResult::Conflict(
-                        self.wopi_lease_of(&**c, ctx.tenant, id)
-                            .await?
-                            .map(|(_, l)| l)
-                            .unwrap_or_default(),
-                    ));
+                    return Ok(PutResult::Conflict(self.wopi_lease_of(&**c, ctx.tenant, id).await?.map(|(_, l)| l).unwrap_or_default()));
                 }
                 Err(e) => return Err(e),
             }
@@ -638,11 +464,7 @@ impl Store {
                     .map_err(db)?
                     .is_some();
                 if !live {
-                    let cur = self
-                        .wopi_lease_of(&*tx, ctx.tenant, id)
-                        .await?
-                        .map(|(_, l)| l)
-                        .unwrap_or_default();
+                    let cur = self.wopi_lease_of(&*tx, ctx.tenant, id).await?.map(|(_, l)| l).unwrap_or_default();
                     return Ok(PutResult::Conflict(cur));
                 }
             }
@@ -660,40 +482,21 @@ impl Store {
                 return Ok(PutResult::Stale);
             }
         }
-        tx.execute(
-            "DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND updated_at <= $3",
-            &[&ctx.tenant, &id, &start],
-        )
-        .await
-        .map_err(db)?;
+        tx.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND updated_at <= $3", &[&ctx.tenant, &id, &start]).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(PutResult::Saved(self.object_version(ctx, id).await?))
     }
 
     async fn object_version(&self, ctx: &Ctx, id: Uuid) -> Result<i64> {
         let c = self.client().await?;
-        Ok(c.query_one(
-            "SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2",
-            &[&ctx.tenant, &id],
-        )
-        .await
-        .map_err(db)?
-        .get(0))
+        Ok(c.query_one("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.get(0))
     }
 
     /// Replace the object's autosave buffer. The bytes are staged first (no database connection
     /// held for the file store), then, under the object's row lock, the lease is checked again
     /// with the presented lock id. In the file store the blob is in place before the row
     /// commits. Answers the current lock id when the lock no longer matches.
-    async fn wopi_buffer_put(
-        &self,
-        ctx: &Ctx,
-        id: Uuid,
-        lease: &str,
-        lock: &str,
-        data: &[u8],
-        media: &str,
-    ) -> Result<Option<String>> {
+    async fn wopi_buffer_put(&self, ctx: &Ctx, id: Uuid, lease: &str, lock: &str, data: &[u8], media: &str) -> Result<Option<String>> {
         let (sha, staged) = match self.files_opt() {
             Some(fs) => {
                 let (st, sha) = fs.stage_bytes(data).await?;
@@ -711,12 +514,7 @@ impl Store {
         };
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        tx.query_one(
-            "SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
-            &[&ctx.tenant, &id],
-        )
-        .await
-        .map_err(db)?;
+        tx.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
         let ok = tx
             .query_opt(
                 "SELECT 1 FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id=$3 AND scope='content' AND wopi_lock_id=$4 AND expires_at > now()",
@@ -727,12 +525,7 @@ impl Store {
             .is_some();
         if !ok {
             cleanup(&staged);
-            return Ok(Some(
-                self.wopi_lease_of(&*tx, ctx.tenant, id)
-                    .await?
-                    .map(|(_, l)| l)
-                    .unwrap_or_default(),
-            ));
+            return Ok(Some(self.wopi_lease_of(&*tx, ctx.tenant, id).await?.map(|(_, l)| l).unwrap_or_default()));
         }
         // the row counts in the tenant's blob and holds it; the file follows under that lock
         tx.execute(
@@ -759,14 +552,9 @@ impl Store {
 
     /// The autosave buffer of an object (right to write the content). Buffers of locks that
     /// ended more than [`BUFFER_DAYS`] ago are gone.
-    pub async fn wopi_buffer(
-        &self,
-        ctx: &Ctx,
-        id: Uuid,
-    ) -> Result<(Buffer, crate::uploads::ContentBody)> {
+    pub async fn wopi_buffer(&self, ctx: &Ctx, id: Uuid) -> Result<(Buffer, crate::uploads::ContentBody)> {
         let c = self.client().await?;
-        self.may_write_part(&**c, ctx, id, has_content(self))
-            .await?;
+        self.may_write_part(&**c, ctx, id, has_content(self)).await?;
         let r = c
             .query_opt(
                 &format!(
@@ -780,13 +568,7 @@ impl Store {
             .await
             .map_err(db)?
             .ok_or_else(|| BaseError::not_found("wopi.no_buffer", "the object has no autosave buffer"))?;
-        let b = Buffer {
-            sha256: r.get(0),
-            size: r.get::<_, i64>(1) as u64,
-            media_type: r.get(2),
-            updated: r.get(3),
-            locked: r.get(4),
-        };
+        let b = Buffer { sha256: r.get(0), size: r.get::<_, i64>(1) as u64, media_type: r.get(2), updated: r.get(3), locked: r.get(4) };
         let body = self.body_of(&**c, ctx.tenant, &b.sha256, b.size).await?;
         Ok((b, body))
     }
@@ -798,34 +580,13 @@ impl Store {
             let c = self.client().await?;
             c.query_opt("SELECT filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id]).await.map_err(db)?.and_then(|r| r.get(0))
         };
-        let op = Op::SetContent {
-            id: id.to_string(),
-            sha256: b.sha256.clone(),
-            media_type: b.media_type.clone(),
-            size: b.size as i64,
-            filename,
-            staged: None,
-        };
+        let op = Op::SetContent { id: id.to_string(), sha256: b.sha256.clone(), media_type: b.media_type.clone(), size: b.size as i64, filename, staged: None };
         let mut c = ctx.clone();
         let sha = b.sha256.clone();
-        let res = self
-            .execute(
-                &mut c,
-                &Order {
-                    dry_run: false,
-                    ops: vec![op],
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let res = self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await?;
         let cl = self.client().await?;
         // only the buffer that was adopted (an autosave in between stays)
-        cl.execute(
-            "DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND sha256=$3",
-            &[&ctx.tenant, &id, &sha],
-        )
-        .await
-        .map_err(db)?;
+        cl.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND sha256=$3", &[&ctx.tenant, &id, &sha]).await.map_err(db)?;
         Ok(res.txn)
     }
 
@@ -836,28 +597,14 @@ impl Store {
     /// the object's row lock (the lock of saves, autosaves and Lock), checks the buffer is still
     /// this one, the version unchanged since it was read and, at expiry, no lock running; else
     /// nothing is taken (`None`), the concurrent save or lock wins.
-    pub async fn wopi_adopt_lease_buffer(
-        &self,
-        tenant: Uuid,
-        id: Uuid,
-        lease: &str,
-        ctx: Option<&Ctx>,
-    ) -> Result<Option<i64>> {
-        Ok(
-            match self.adopt_lease_buffer(tenant, id, lease, ctx).await? {
-                Adopted::Taken(t) => Some(t),
-                Adopted::Nothing | Adopted::Overtaken => None,
-            },
-        )
+    pub async fn wopi_adopt_lease_buffer(&self, tenant: Uuid, id: Uuid, lease: &str, ctx: Option<&Ctx>) -> Result<Option<i64>> {
+        Ok(match self.adopt_lease_buffer(tenant, id, lease, ctx).await? {
+            Adopted::Taken(t) => Some(t),
+            Adopted::Nothing | Adopted::Overtaken => None,
+        })
     }
 
-    async fn adopt_lease_buffer(
-        &self,
-        tenant: Uuid,
-        id: Uuid,
-        lease: &str,
-        ctx: Option<&Ctx>,
-    ) -> Result<Adopted> {
+    async fn adopt_lease_buffer(&self, tenant: Uuid, id: Uuid, lease: &str, ctx: Option<&Ctx>) -> Result<Adopted> {
         let (sha, size, media, writer, filename, version) = {
             let c = self.client().await?;
             let Some(b) = c
@@ -867,8 +614,7 @@ impl Store {
             else {
                 return Ok(Adopted::Nothing);
             };
-            let (sha, size, media, writer): (String, i64, String, Uuid) =
-                (b.get(0), b.get(1), b.get(2), b.get(3));
+            let (sha, size, media, writer): (String, i64, String, Uuid) = (b.get(0), b.get(1), b.get(2), b.get(3));
             let cur = c.query_opt("SELECT sha256, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id]).await.map_err(db)?;
             let version: i64 = c.query_one("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.get(0);
             if cur.as_ref().is_some_and(|r| r.get::<_, String>(0) == sha) {
@@ -876,34 +622,19 @@ impl Store {
                 drop(c);
                 let mut cl = self.client().await?;
                 let tx = cl.transaction().await.map_err(db)?;
-                tx.query_one(
-                    "SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
-                    &[&tenant, &id],
-                )
-                .await
-                .map_err(db)?;
+                tx.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &id]).await.map_err(db)?;
                 tx.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2 AND lease_id=$3 AND sha256=$4", &[&tenant, &id, &lease, &sha]).await.map_err(db)?;
                 tx.commit().await.map_err(db)?;
                 return Ok(Adopted::Nothing);
             }
-            (
-                sha,
-                size,
-                media,
-                writer,
-                cur.and_then(|r| r.get::<_, Option<String>>(1)),
-                version,
-            )
+            (sha, size, media, writer, cur.and_then(|r| r.get::<_, Option<String>>(1)), version)
         };
         // the author: the buffer's writer if still active and allowed to write, else the caller
         let by_writer = {
             let c = self.client().await?;
             if self.account_active(&**c, tenant, writer).await? {
                 let w = self.ctx_on(&**c, tenant, writer).await?;
-                self.may_write_part(&**c, &w, id, has_content(self))
-                    .await
-                    .ok()
-                    .map(|_| w)
+                self.may_write_part(&**c, &w, id, has_content(self)).await.ok().map(|_| w)
             } else {
                 None
             }
@@ -911,45 +642,19 @@ impl Store {
         let mut c = match (by_writer, ctx) {
             (Some(w), _) => w,
             (None, Some(ctx)) => ctx.clone(),
-            (None, None) => {
-                return Err(BaseError::conflict(
-                    "wopi.writer_gone",
-                    "the account that wrote the buffer is deactivated or may no longer write the file",
-                ));
-            }
+            (None, None) => return Err(BaseError::conflict("wopi.writer_gone", "the account that wrote the buffer is deactivated or may no longer write the file")),
         };
         // at Unlock the lease still runs and is presented; at expiry none may run
         c.order.wopi = ctx.map(|_| lease.to_string());
         c.order.expect.insert(id, version);
         c.order.wopi_adopt = Some((id, lease.to_string(), sha.clone()));
-        let op = Op::SetContent {
-            id: id.to_string(),
-            sha256: sha,
-            media_type: media,
-            size,
-            filename,
-            staged: None,
-        };
-        match self
-            .execute(
-                &mut c,
-                &Order {
-                    dry_run: false,
-                    ops: vec![op],
-                    ..Default::default()
-                },
-            )
-            .await
-        {
+        let op = Op::SetContent { id: id.to_string(), sha256: sha, media_type: media, size, filename, staged: None };
+        match self.execute(&mut c, &Order { dry_run: false, ops: vec![op], ..Default::default() }).await {
             Ok(res) => Ok(Adopted::Taken(res.txn)),
             // a save or an autosave came first: what the buffer holds now may still be worth taking
-            Err(e) if matches!(e.error_id.as_str(), "wopi.buffer_gone" | "version.changed") => {
-                Ok(Adopted::Overtaken)
-            }
+            Err(e) if matches!(e.error_id.as_str(), "wopi.buffer_gone" | "version.changed") => Ok(Adopted::Overtaken),
             // a lock came first: nothing to take
-            Err(e) if matches!(e.error_id.as_str(), "lock.held" | "wopi.not_locked") => {
-                Ok(Adopted::Nothing)
-            }
+            Err(e) if matches!(e.error_id.as_str(), "lock.held" | "wopi.not_locked") => Ok(Adopted::Nothing),
             Err(e) => Err(e),
         }
     }
@@ -979,11 +684,7 @@ impl Store {
             match self.wopi_adopt_lease_buffer(tenant, id, &lease, None).await {
                 Ok(Some(_)) => n += 1,
                 Ok(None) => {}
-                Err(e) => warn_adopt_failed(
-                    id,
-                    &e,
-                    "the autosave of an expired office lock was not taken as a version; it stays in the buffer",
-                ),
+                Err(e) => warn_adopt_failed(id, &e, "the autosave of an expired office lock was not taken as a version; it stays in the buffer"),
             }
         }
         Ok(n)
@@ -992,32 +693,17 @@ impl Store {
     /// Discard the buffer.
     pub async fn wopi_drop_buffer(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
         let mut cl = self.client().await?;
-        self.may_write_part(&**cl, ctx, id, has_content(self))
-            .await?;
+        self.may_write_part(&**cl, ctx, id, has_content(self)).await?;
         let c = cl.transaction().await.map_err(db)?;
         // under the object's row lock: a lock taken in between is seen
-        c.query_one(
-            "SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
-            &[&ctx.tenant, &id],
-        )
-        .await
-        .map_err(db)?;
+        c.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
         // the office may still write the buffer while its lock runs (and an API lock protects it)
         if c.query_opt("SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope IN ('all','content') AND mode <> 'delete' AND expires_at > now() LIMIT 1", &[&ctx.tenant, &id]).await.map_err(db)?.is_some() {
             return Err(BaseError::conflict("lock.held", "the object is locked; the buffer is discarded after the lock ends").hint("wait until the office session or the lock ends, then discard the buffer"));
         }
-        let n = c
-            .execute(
-                "DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2",
-                &[&ctx.tenant, &id],
-            )
-            .await
-            .map_err(db)?;
+        let n = c.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2", &[&ctx.tenant, &id]).await.map_err(db)?;
         if n == 0 {
-            return Err(BaseError::not_found(
-                "wopi.no_buffer",
-                "the object has no autosave buffer",
-            ));
+            return Err(BaseError::not_found("wopi.no_buffer", "the object has no autosave buffer"));
         }
         c.commit().await.map_err(db)?;
         Ok(())
@@ -1036,8 +722,7 @@ enum Adopted {
 
 /// Log a failed adoption at most once per object and hour (the expiry sweep retries every minute).
 fn warn_adopt_failed(id: Uuid, e: &BaseError, what: &str) {
-    static LAST: std::sync::Mutex<Option<std::collections::HashMap<Uuid, std::time::Instant>>> =
-        std::sync::Mutex::new(None);
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<Uuid, std::time::Instant>>> = std::sync::Mutex::new(None);
     let mut g = LAST.lock().unwrap_or_else(|p| p.into_inner());
     let m = g.get_or_insert_with(Default::default);
     m.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(3600));
@@ -1057,9 +742,5 @@ pub(crate) fn live_buffer(b: &str) -> String {
 }
 
 pub fn file_too_large() -> BaseError {
-    BaseError::invalid(
-        "wopi.file_too_large",
-        "the file is larger than an office may save",
-    )
-    .with("max", MAX_FILE_BYTES.to_string())
+    BaseError::invalid("wopi.file_too_large", "the file is larger than an office may save").with("max", MAX_FILE_BYTES.to_string())
 }

@@ -10,16 +10,16 @@
 //! leaves a line without content (`pane.show`), at most one a minute per caller and agent,
 //! written before the snapshot is taken.
 
-use super::{Mods, R, auth, files};
-use axum::Json;
+use super::{auth, files, Mods, R};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use i3cm_core::{BaseError, ErrorKind};
 use i3cm_store::pane::MAX_KEYS;
 use i3cm_wasm::{AuditLine, PaneCheck};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -55,42 +55,20 @@ fn no_runtime() -> BaseError {
 }
 
 /// `GET /v1/agents/{a}/pane`: the provider's answer to `show` with `{agent, object}`.
-pub(crate) async fn show(
-    State(m): State<Mods>,
-    h: HeaderMap,
-    Path(agent): Path<Uuid>,
-) -> R<Response> {
+pub(crate) async fn show(State(m): State<Mods>, h: HeaderMap, Path(agent): Path<Uuid>) -> R<Response> {
     let r = auth(&m.store, &h).await?;
     let rt = m.rt.as_ref().ok_or_else(no_runtime)?;
     let t = m.store.pane_target(&r.ctx, agent).await?;
     // who looked is recorded before the snapshot is taken, in a transaction of its own
     if show_claim((r.ctx.tenant, r.ctx.me(), agent)) {
-        m.store
-            .audit_now(
-                &r.ctx,
-                &t.module,
-                &t.show,
-                "pane.show",
-                &json!({ "agent": agent }).to_string(),
-            )
-            .await?;
+        m.store.audit_now(&r.ctx, &t.module, &t.show, "pane.show", &json!({ "agent": agent }).to_string()).await?;
     }
     let mut ctx = r.ctx.clone();
     ctx.pane_op = Some((t.module.clone(), t.show.clone()));
     let params = json!({ "agent": agent, "object": t.object });
-    let check = Some(PaneCheck {
-        agent,
-        object: t.object,
-        write: false,
-    });
-    let v = match rt
-        .run_op_lined(&ctx, &t.module, &t.show, &params, Some("pane"), None, check)
-        .await
-    {
-        Err(e) if e.error_id == "order.retry" => {
-            rt.run_op_lined(&ctx, &t.module, &t.show, &params, Some("pane"), None, check)
-                .await
-        }
+    let check = Some(PaneCheck { agent, object: t.object, write: false });
+    let v = match rt.run_op_lined(&ctx, &t.module, &t.show, &params, Some("pane"), None, check).await {
+        Err(e) if e.error_id == "order.retry" => rt.run_op_lined(&ctx, &t.module, &t.show, &params, Some("pane"), None, check).await,
         other => other,
     }?;
     Ok(Json(v).into_response())
@@ -105,46 +83,23 @@ pub(crate) struct KeysBody {
 
 /// `POST /v1/agents/{a}/pane/keys`: `{"keys", "enter"?}`; the provider's answer to `keys` with
 /// `{agent, object, keys, enter}`. A repeat with the same `Idempotency-Key` answers the first run.
-pub(crate) async fn keys(
-    State(m): State<Mods>,
-    h: HeaderMap,
-    Path(agent): Path<Uuid>,
-    Json(b): Json<KeysBody>,
-) -> R<Response> {
+pub(crate) async fn keys(State(m): State<Mods>, h: HeaderMap, Path(agent): Path<Uuid>, Json(b): Json<KeysBody>) -> R<Response> {
     let r = auth(&m.store, &h).await?;
     // the device cookie, or a token made through it: page code of a module could send it
     if r.auth.taints() {
-        return Err(BaseError::new(
-            ErrorKind::Forbidden,
-            "pane.token_required",
-            "typing into a pane takes a token that was not made in a browser session",
-        )
-        .into());
+        return Err(BaseError::new(ErrorKind::Forbidden, "pane.token_required", "typing into a pane takes a token that was not made in a browser session").into());
     }
     let rt = m.rt.as_ref().ok_or_else(no_runtime)?.clone();
     let n = b.keys.chars().count();
     if n > MAX_KEYS {
-        return Err(BaseError::invalid(
-            "pane.keys_too_long",
-            "one input takes at most 1,024 characters",
-        )
-        .with("max", MAX_KEYS)
-        .with("length", n)
-        .into());
+        return Err(BaseError::invalid("pane.keys_too_long", "one input takes at most 1,024 characters").with("max", MAX_KEYS).with("length", n).into());
     }
     let t = m.store.pane_target(&r.ctx, agent).await?;
     if !m.store.pane_writable(&r.ctx, t.object).await? {
         return Err(i3cm_store::pane::no_write(t.object).into());
     }
     let params = json!({ "agent": agent, "object": t.object, "keys": b.keys, "enter": b.enter });
-    let idem = files::idem_start(
-        &m.store,
-        &r.ctx,
-        &h,
-        &format!("pane:{agent}"),
-        &serde_json::to_vec(&params).unwrap_or_default(),
-    )
-    .await?;
+    let idem = files::idem_start(&m.store, &r.ctx, &h, &format!("pane:{agent}"), &serde_json::to_vec(&params).unwrap_or_default()).await?;
     let mut ctx = r.ctx.clone();
     ctx.pane_op = Some((t.module.clone(), t.keys.clone()));
     if let files::Idem::Key(k) = &idem {
@@ -152,23 +107,10 @@ pub(crate) async fn keys(
     }
     let target = json!({ "agent": agent, "keys": b.keys, "enter": b.enter }).to_string();
     files::idem_run(m.store.clone(), r.ctx, idem, async move {
-        let line = Some(AuditLine {
-            action: "pane.keys",
-            target: &target,
-        });
-        let check = Some(PaneCheck {
-            agent,
-            object: t.object,
-            write: true,
-        });
-        let v: Value = match rt
-            .run_op_lined(&ctx, &t.module, &t.keys, &params, Some("pane"), line, check)
-            .await
-        {
-            Err(e) if e.error_id == "order.retry" => {
-                rt.run_op_lined(&ctx, &t.module, &t.keys, &params, Some("pane"), line, check)
-                    .await
-            }
+        let line = Some(AuditLine { action: "pane.keys", target: &target });
+        let check = Some(PaneCheck { agent, object: t.object, write: true });
+        let v: Value = match rt.run_op_lined(&ctx, &t.module, &t.keys, &params, Some("pane"), line, check).await {
+            Err(e) if e.error_id == "order.retry" => rt.run_op_lined(&ctx, &t.module, &t.keys, &params, Some("pane"), line, check).await,
             other => other,
         }?;
         Ok(v)

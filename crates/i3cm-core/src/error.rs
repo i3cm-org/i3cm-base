@@ -38,26 +38,12 @@ pub enum ErrorKind {
 
 impl BaseError {
     pub fn new(kind: ErrorKind, id: &str, description: impl Into<String>) -> Self {
-        BaseError {
-            error_id: id.to_string(),
-            description: description.into(),
-            params: Map::new(),
-            hint: None,
-            kind,
-        }
+        BaseError { error_id: id.to_string(), description: description.into(), params: Map::new(), hint: None, kind }
     }
-    pub fn invalid(id: &str, d: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Invalid, id, d)
-    }
-    pub fn not_found(id: &str, d: impl Into<String>) -> Self {
-        Self::new(ErrorKind::NotFound, id, d)
-    }
-    pub fn conflict(id: &str, d: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Conflict, id, d)
-    }
-    pub fn internal(d: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Internal, "internal", d)
-    }
+    pub fn invalid(id: &str, d: impl Into<String>) -> Self { Self::new(ErrorKind::Invalid, id, d) }
+    pub fn not_found(id: &str, d: impl Into<String>) -> Self { Self::new(ErrorKind::NotFound, id, d) }
+    pub fn conflict(id: &str, d: impl Into<String>) -> Self { Self::new(ErrorKind::Conflict, id, d) }
+    pub fn internal(d: impl Into<String>) -> Self { Self::new(ErrorKind::Internal, "internal", d) }
     /// Set the next step for the caller.
     pub fn hint(mut self, h: impl Into<String>) -> Self {
         self.hint = Some(h.into());

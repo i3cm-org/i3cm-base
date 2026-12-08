@@ -14,19 +14,12 @@ use unic_langid::LanguageIdentifier;
 pub const DEFAULT_LANG: &str = "en";
 
 pub fn parse_check(module: &str, lang: &str, src: &str) -> Result<()> {
-    FluentResource::try_new(src.to_string())
+    FluentResource::try_new(src.to_string()).map(|_| ()).map_err(|(_, errs)| {
+        BaseError::invalid("i18n.parse", "Fluent file cannot be parsed").with("module", module).with("lang", lang).with("errors", format!("{errs:?}"))
+    })?;
+    lang.parse::<LanguageIdentifier>()
         .map(|_| ())
-        .map_err(|(_, errs)| {
-            BaseError::invalid("i18n.parse", "Fluent file cannot be parsed")
-                .with("module", module)
-                .with("lang", lang)
-                .with("errors", format!("{errs:?}"))
-        })?;
-    lang.parse::<LanguageIdentifier>().map(|_| ()).map_err(|_| {
-        BaseError::invalid("i18n.lang", "unknown language tag")
-            .with("module", module)
-            .with("lang", lang)
-    })
+        .map_err(|_| BaseError::invalid("i18n.lang", "unknown language tag").with("module", module).with("lang", lang))
 }
 
 pub struct I18n {
@@ -36,20 +29,13 @@ pub struct I18n {
 }
 
 /// The variables (`$name`) an expression uses, nested ones included.
-fn inline_vars(
-    e: &fluent_syntax::ast::InlineExpression<&str>,
-    out: &mut std::collections::BTreeSet<String>,
-) {
+fn inline_vars(e: &fluent_syntax::ast::InlineExpression<&str>, out: &mut std::collections::BTreeSet<String>) {
     use fluent_syntax::ast::InlineExpression as I;
     match e {
         I::VariableReference { id } => {
             out.insert(id.name.to_string());
         }
-        I::FunctionReference { arguments, .. }
-        | I::TermReference {
-            arguments: Some(arguments),
-            ..
-        } => {
+        I::FunctionReference { arguments, .. } | I::TermReference { arguments: Some(arguments), .. } => {
             for a in &arguments.positional {
                 inline_vars(a, out);
             }
@@ -62,10 +48,7 @@ fn inline_vars(
     }
 }
 
-fn expr_vars(
-    e: &fluent_syntax::ast::Expression<&str>,
-    out: &mut std::collections::BTreeSet<String>,
-) {
+fn expr_vars(e: &fluent_syntax::ast::Expression<&str>, out: &mut std::collections::BTreeSet<String>) {
     match e {
         fluent_syntax::ast::Expression::Inline(i) => inline_vars(i, out),
         fluent_syntax::ast::Expression::Select { selector, variants } => {
@@ -77,10 +60,7 @@ fn expr_vars(
     }
 }
 
-fn pattern_vars(
-    p: &fluent_syntax::ast::Pattern<&str>,
-    out: &mut std::collections::BTreeSet<String>,
-) {
+fn pattern_vars(p: &fluent_syntax::ast::Pattern<&str>, out: &mut std::collections::BTreeSet<String>) {
     for el in &p.elements {
         if let fluent_syntax::ast::PatternElement::Placeable { expression } = el {
             expr_vars(expression, out);
@@ -94,27 +74,20 @@ impl I18n {
         let mut vars: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
         for m in &model.catalog.modules {
             for (lang, src) in &m.i18n {
-                let id: LanguageIdentifier = lang.parse().map_err(|_| {
-                    BaseError::invalid("i18n.lang", "unknown language tag")
-                        .with("lang", lang.clone())
-                })?;
+                let id: LanguageIdentifier = lang.parse().map_err(|_| BaseError::invalid("i18n.lang", "unknown language tag").with("lang", lang.clone()))?;
                 let b = bundles.entry(lang.clone()).or_insert_with(|| {
                     let mut b = FluentBundle::new_concurrent(vec![id]);
                     b.set_use_isolating(false);
                     b.set_formatter(Some(masked_placeable));
                     // TIME($dateTime): "HH:MM" (e.g. the fallback name of a mail)
                     let _ = b.add_function("TIME", |pos, _named| match pos.first() {
-                        Some(fluent_bundle::FluentValue::String(s)) => {
-                            fluent_bundle::FluentValue::String(time_of(s).into())
-                        }
+                        Some(fluent_bundle::FluentValue::String(s)) => fluent_bundle::FluentValue::String(time_of(s).into()),
                         Some(v) => v.clone(),
                         None => fluent_bundle::FluentValue::None,
                     });
                     b
                 });
-                let res = FluentResource::try_new(src.clone()).map_err(|_| {
-                    BaseError::invalid("i18n.parse", "Fluent file cannot be parsed")
-                })?;
+                let res = FluentResource::try_new(src.clone()).map_err(|_| BaseError::invalid("i18n.parse", "Fluent file cannot be parsed"))?;
                 for e in res.entries() {
                     if let fluent_syntax::ast::Entry::Message(msg) = e {
                         let set = vars.entry(msg.id.name.to_string()).or_default();
@@ -126,10 +99,7 @@ impl I18n {
                         }
                     }
                 }
-                b.add_resource(res).map_err(|e| {
-                    BaseError::invalid("i18n.duplicate", "duplicate Fluent message")
-                        .with("errors", format!("{e:?}"))
-                })?;
+                b.add_resource(res).map_err(|e| BaseError::invalid("i18n.duplicate", "duplicate Fluent message").with("errors", format!("{e:?}")))?;
             }
         }
         Ok(I18n { bundles, vars })
@@ -138,11 +108,7 @@ impl I18n {
     /// The attributes the display name of a type uses (`<ns>-<Type>-name`, every language and
     /// aspect variant counted): a change of one of them can change the name.
     pub fn name_vars(&self) -> std::collections::BTreeSet<String> {
-        self.vars
-            .iter()
-            .filter(|(k, _)| k.ends_with("-name"))
-            .flat_map(|(_, v)| v.iter().cloned())
-            .collect()
+        self.vars.iter().filter(|(k, _)| k.ends_with("-name")).flat_map(|(_, v)| v.iter().cloned()).collect()
     }
 
     /// Whether the bundle of a language exists.
@@ -176,13 +142,7 @@ impl I18n {
     }
 
     /// Render a message, or one of its attributes (`.fallback`).
-    fn render_part(
-        &self,
-        lang: &str,
-        id: &str,
-        attribute: Option<&str>,
-        attrs: &Map<String, Value>,
-    ) -> Option<String> {
+    fn render_part(&self, lang: &str, id: &str, attribute: Option<&str>, attrs: &Map<String, Value>) -> Option<String> {
         let b = self.bundles.get(lang)?;
         let msg = b.get_message(id)?;
         let pattern = match attribute {
@@ -200,13 +160,7 @@ impl I18n {
 
     /// Display name and description of a type part within an aspect; the aspect's texts
     /// (`<aspect>--<type>-name`) override the global ones.
-    pub fn names_in(
-        &self,
-        aspect: Option<&str>,
-        lang: &str,
-        type_name: &str,
-        attrs: &Map<String, Value>,
-    ) -> (String, String) {
+    pub fn names_in(&self, aspect: Option<&str>, lang: &str, type_name: &str, attrs: &Map<String, Value>) -> (String, String) {
         let (mut n, mut d) = self.names(lang, type_name, attrs);
         if let Some(a) = aspect {
             let base = format!("{}--{}", a.replace(':', "-"), type_name.replace(':', "-"));
@@ -222,13 +176,7 @@ impl I18n {
 
     /// Name by the fallback rule: the attribute `.fallback` of the name message in force (the
     /// aspect's, else the global one); used when names in a directory collide.
-    pub fn fallback_in(
-        &self,
-        aspect: Option<&str>,
-        lang: &str,
-        type_name: &str,
-        attrs: &Map<String, Value>,
-    ) -> Option<String> {
+    pub fn fallback_in(&self, aspect: Option<&str>, lang: &str, type_name: &str, attrs: &Map<String, Value>) -> Option<String> {
         let t = type_name.replace(':', "-");
         // the fallback belongs to the name rule that is in force
         if let Some(a) = aspect {
@@ -241,18 +189,8 @@ impl I18n {
     }
 
     /// Display text of an enum value: message `<ns>-<Type>-<attr>-<value>`.
-    pub fn enum_label(
-        &self,
-        lang: &str,
-        type_name: &str,
-        attr: &str,
-        value: &str,
-    ) -> Option<String> {
-        self.render(
-            lang,
-            &format!("{}-{attr}-{value}", type_name.replace(':', "-")),
-            &Map::new(),
-        )
+    pub fn enum_label(&self, lang: &str, type_name: &str, attr: &str, value: &str) -> Option<String> {
+        self.render(lang, &format!("{}-{attr}-{value}", type_name.replace(':', "-")), &Map::new())
     }
 
     /// A plain text of the modules' `.ftl` files (no variables), if the language has it.
@@ -263,28 +201,19 @@ impl I18n {
     /// Label of an attribute, folder, tab, column or function within an aspect.
     pub fn label(&self, aspect: &str, lang: &str, label: &str) -> String {
         let id = format!("{}--label-{}", aspect.replace(':', "-"), label);
-        self.render(lang, &id, &Map::new())
-            .unwrap_or_else(|| label.to_string())
+        self.render(lang, &id, &Map::new()).unwrap_or_else(|| label.to_string())
     }
 
     /// The display name of a type part in `lang`, else in the default language (the search
     /// index: a module may name its types in one language only); `None` without a name message.
-    pub fn name_or_default(
-        &self,
-        lang: &str,
-        type_name: &str,
-        attrs: &Map<String, Value>,
-    ) -> Option<String> {
+    pub fn name_or_default(&self, lang: &str, type_name: &str, attrs: &Map<String, Value>) -> Option<String> {
         let id = format!("{}-name", type_name.replace(':', "-"));
-        self.render(lang, &id, attrs)
-            .or_else(|| self.render(DEFAULT_LANG, &id, attrs))
+        self.render(lang, &id, attrs).or_else(|| self.render(DEFAULT_LANG, &id, attrs))
     }
 
     /// Whether a language has a name message for a type (`<ns>-<Type>-name`).
     pub fn has_name(&self, lang: &str, type_name: &str) -> bool {
-        self.bundles
-            .get(lang)
-            .is_some_and(|b| b.has_message(&format!("{}-name", type_name.replace(':', "-"))))
+        self.bundles.get(lang).is_some_and(|b| b.has_message(&format!("{}-name", type_name.replace(':', "-"))))
     }
 
     /// A message rendered as Markdown: the output of every placeable masked (see
@@ -304,41 +233,20 @@ impl I18n {
         MASK_PLACEABLES.with(|m| m.set(true));
         let _ = b.write_pattern(&mut s, pattern, Some(&args), &mut errs);
         MASK_PLACEABLES.with(|m| m.set(false));
-        Some(
-            s.lines()
-                .map(str::trim_end)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .trim()
-                .to_string(),
-        )
+        Some(s.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim().to_string())
     }
 
     /// The description of a default view (Markdown): `<ns>-<Type>--view-description` of the type
     /// or, without one, of the nearest supertype (`chain`: the type first, then its supertypes); in
     /// an aspect its `<aspect>--<ns>-<Type>--view-description` first. In `lang`, else in the
     /// default language; empty without any.
-    pub fn view_description(
-        &self,
-        aspect: Option<&str>,
-        lang: &str,
-        chain: &[&str],
-        attrs: &Map<String, Value>,
-    ) -> String {
-        let langs = if lang == DEFAULT_LANG {
-            vec![lang]
-        } else {
-            vec![lang, DEFAULT_LANG]
-        };
+    pub fn view_description(&self, aspect: Option<&str>, lang: &str, chain: &[&str], attrs: &Map<String, Value>) -> String {
+        let langs = if lang == DEFAULT_LANG { vec![lang] } else { vec![lang, DEFAULT_LANG] };
         for l in langs {
             for t in chain {
                 let t = t.replace(':', "-");
                 if let Some(a) = aspect {
-                    if let Some(x) = self.render_markdown(
-                        l,
-                        &format!("{}--{t}--view-description", a.replace(':', "-")),
-                        attrs,
-                    ) {
+                    if let Some(x) = self.render_markdown(l, &format!("{}--{t}--view-description", a.replace(':', "-")), attrs) {
                         return x;
                     }
                 }
@@ -354,29 +262,13 @@ impl I18n {
     /// or, without one, of the nearest supertype (`chain`: the type first); in an aspect its
     /// `<aspect>--<ns>-<Type>--field-<key>` first. In `lang`, else in the default language; `None`
     /// without any (the caller shows the key).
-    pub fn field_label(
-        &self,
-        aspect: Option<&str>,
-        lang: &str,
-        chain: &[&str],
-        key: &str,
-    ) -> Option<String> {
-        let langs = if lang == DEFAULT_LANG {
-            vec![lang]
-        } else {
-            vec![lang, DEFAULT_LANG]
-        };
+    pub fn field_label(&self, aspect: Option<&str>, lang: &str, chain: &[&str], key: &str) -> Option<String> {
+        let langs = if lang == DEFAULT_LANG { vec![lang] } else { vec![lang, DEFAULT_LANG] };
         let none = Map::new();
         for l in langs {
             for t in chain {
                 let t = t.replace(':', "-");
-                if let Some(x) = aspect.and_then(|a| {
-                    self.render(
-                        l,
-                        &format!("{}--{t}--field-{key}", a.replace(':', "-")),
-                        &none,
-                    )
-                }) {
+                if let Some(x) = aspect.and_then(|a| self.render(l, &format!("{}--{t}--field-{key}", a.replace(':', "-")), &none)) {
                     return Some(x);
                 }
                 if let Some(x) = self.render(l, &format!("{t}--field-{key}"), &none) {
@@ -388,19 +280,10 @@ impl I18n {
     }
 
     /// (display name, description) of a type part.
-    pub fn names(
-        &self,
-        lang: &str,
-        type_name: &str,
-        attrs: &Map<String, Value>,
-    ) -> (String, String) {
+    pub fn names(&self, lang: &str, type_name: &str, attrs: &Map<String, Value>) -> (String, String) {
         let base = type_name.replace(':', "-");
-        let name = self
-            .render(lang, &format!("{base}-name"), attrs)
-            .unwrap_or_else(|| type_name.to_string());
-        let desc = self
-            .render(lang, &format!("{base}-description"), attrs)
-            .unwrap_or_default();
+        let name = self.render(lang, &format!("{base}-name"), attrs).unwrap_or_else(|| type_name.to_string());
+        let desc = self.render(lang, &format!("{base}-description"), attrs).unwrap_or_default();
         (name, desc)
     }
 }
@@ -412,10 +295,7 @@ thread_local! {
 
 /// The formatter of the bundles: while a Markdown message is rendered, the text a placeable puts
 /// out (a variable, a function's result) is masked; otherwise the bundle's own formatting.
-fn masked_placeable<M: fluent_bundle::memoizer::MemoizerKind>(
-    v: &fluent_bundle::FluentValue,
-    intls: &M,
-) -> Option<String> {
+fn masked_placeable<M: fluent_bundle::memoizer::MemoizerKind>(v: &fluent_bundle::FluentValue, intls: &M) -> Option<String> {
     if !MASK_PLACEABLES.with(|m| m.get()) {
         return None;
     }
@@ -585,14 +465,8 @@ mod markdown_tests {
     #[test]
     fn values_in_markdown_are_masked() {
         assert_eq!(mask_markdown("**bold** [[x]]"), r"\*\*bold\*\* \[\[x\]\]");
-        assert_eq!(
-            mask_markdown("[x](/_id/1) `code` <script>"),
-            r"\[x\]\(\/\_id\/1\) \`code\` \<script\>"
-        );
-        assert_eq!(
-            mask_markdown("  # a\n\n- b\r\n1. c\tö "),
-            r"\# a \- b 1\. c ö"
-        );
+        assert_eq!(mask_markdown("[x](/_id/1) `code` <script>"), r"\[x\]\(\/\_id\/1\) \`code\` \<script\>");
+        assert_eq!(mask_markdown("  # a\n\n- b\r\n1. c\tö "), r"\# a \- b 1\. c ö");
         assert_eq!(mask_markdown("&amp; \\"), r"\&amp\; \\");
         assert_eq!(mask_markdown(""), "");
     }

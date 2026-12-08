@@ -3,17 +3,17 @@
 //! (preconditions, cardinalities) after all operations on the end state. A dry run performs
 //! everything and rolls back.
 
-use crate::Store;
-use crate::context::{Ctx, db};
+use crate::context::{db, Ctx};
 use crate::read::{anc_path, state_of, types_of};
+use i3cm_core::rights::{one, Places};
 use crate::schema::{col, ref_table, type_table};
-use crate::sql::{Param, param, refs};
-use i3cm_core::catalog::{ANY, Art, Model, RefDef, RequireMode, Side};
-use i3cm_core::rights::{Places, one};
-use i3cm_core::values::{Col, to_val};
+use crate::sql::{param, refs, Param};
+use crate::Store;
+use i3cm_core::catalog::{Art, Model, RefDef, RequireMode, Side, ANY};
+use i3cm_core::values::{to_val, Col};
 use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio_postgres::{Client, GenericClient};
 use uuid::Uuid;
@@ -21,12 +21,10 @@ use uuid::Uuid;
 mod grants;
 mod rules;
 pub use grants::assignment_ops;
-pub(crate) use grants::profile_info;
-pub(crate) use grants::{
-    ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER,
-};
-pub(crate) use rules::{Mode as RulesMode, count_movements, recorded_is_current};
+pub(crate) use rules::{count_movements, recorded_is_current, Mode as RulesMode};
 pub use rules::{movements_total, rules_hash};
+pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
+pub(crate) use grants::profile_info;
 
 /// References that stay when their target is deleted: the person who invited an agent stays named
 /// by the agent and its record (`base:Delegation`) after the person is deleted; the kernel settles
@@ -47,11 +45,7 @@ pub struct Order {
     pub release: bool,
     /// Expected version per object id (from `_version` or the `ETag` of a read): an object
     /// written by the order with another version refuses it with `version.changed`.
-    #[serde(
-        default,
-        rename = "expectVersions",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    #[serde(default, rename = "expectVersions", skip_serializing_if = "BTreeMap::is_empty")]
     pub expect: BTreeMap<String, i64>,
 }
 
@@ -99,24 +93,13 @@ pub enum Op {
         room: Option<String>,
         types: BTreeMap<String, Map<String, Value>>,
         /// Put the object into the rooms of its own of another object (instead of `room`).
-        #[serde(
-            rename = "sameRoomsAs",
-            default,
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(rename = "sameRoomsAs", default, skip_serializing_if = "Option::is_none")]
         same_rooms_as: Option<SameRooms>,
         /// Make the object a part of the whole of another object.
-        #[serde(
-            rename = "sameWholeAs",
-            default,
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(rename = "sameWholeAs", default, skip_serializing_if = "Option::is_none")]
         same_whole_as: Option<String>,
     },
-    Update {
-        id: String,
-        types: BTreeMap<String, Map<String, Value>>,
-    },
+    Update { id: String, types: BTreeMap<String, Map<String, Value>> },
     Attach {
         id: String,
         #[serde(rename = "type")]
@@ -129,14 +112,10 @@ pub enum Op {
         #[serde(rename = "type")]
         type_name: String,
     },
-    Delete {
-        id: String,
-    },
+    Delete { id: String },
     /// Freeze the object with its parts at the end of the order: from then on its data stay as
     /// they are (derived texts excepted).
-    Freeze {
-        id: String,
-    },
+    Freeze { id: String },
     /// Hide the object (and its parts with it): from then on only a caller with the right
     /// `hide` reads it. No new version; a frozen object can be hidden as well.
     Hide {
@@ -145,9 +124,7 @@ pub enum Op {
         reason: Option<String>,
     },
     /// Show a hidden object again (not a part hidden through its whole: `hide.inherited`).
-    Unhide {
-        id: String,
-    },
+    Unhide { id: String },
     /// Put the object into room `room` and take it out of `from` (where it lies in exactly one
     /// room of its own, `from` may be left out). For a room: hang it under `room`.
     Move {
@@ -157,15 +134,9 @@ pub enum Op {
         from: Option<String>,
     },
     /// Put the object into one more room.
-    Place {
-        id: String,
-        room: String,
-    },
+    Place { id: String, room: String },
     /// Take the object out of one of its rooms (not the last one).
-    Remove {
-        id: String,
-        room: String,
-    },
+    Remove { id: String, room: String },
     Link {
         reference: String,
         from: String,
@@ -214,21 +185,10 @@ pub enum Op {
     /// Internal (writing files through views, `sed -i`): new content version from a stored blob
     /// (`staged`: a staging copy of the bytes, put at the tenant's blob if it is missing).
     #[serde(skip_deserializing)]
-    SetContent {
-        id: String,
-        sha256: String,
-        media_type: String,
-        size: i64,
-        filename: Option<String>,
-        staged: Option<String>,
-    },
+    SetContent { id: String, sha256: String, media_type: String, size: i64, filename: Option<String>, staged: Option<String> },
     /// Internal: new version of a text.
     #[serde(skip_deserializing)]
-    SetText {
-        id: String,
-        text_type: String,
-        content: String,
-    },
+    SetText { id: String, text_type: String, content: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,30 +253,15 @@ pub const WRITTEN_MAX: usize = 1000;
 /// Links are the caller's own (linking needed read on both ends); objects count as readable
 /// when the caller may read them now, or (deleted ones) just before the order.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn written_report(
-    store: &Store,
-    c: &Client,
-    ctx: &Ctx,
-    txn: i64,
-    written: &BTreeSet<Uuid>,
-    new_objects: &BTreeSet<Uuid>,
-    links: &[Uuid],
-    unlinked: &[Uuid],
-) -> Result<Written> {
-    let mut w = Written {
-        txn,
-        ..Default::default()
-    };
+pub(crate) async fn written_report(store: &Store, c: &Client, ctx: &Ctx, txn: i64, written: &BTreeSet<Uuid>, new_objects: &BTreeSet<Uuid>, links: &[Uuid], unlinked: &[Uuid]) -> Result<Written> {
+    let mut w = Written { txn, ..Default::default() };
     // a link shows by id only to a caller who can read one of its ends (now, or before the order
     // for an end it deleted); otherwise it counts in `hidden`, like an object
     // like objects, at most WRITTEN_MAX links are judged one by one; the rest cut the lists
     let (links, unlinked) = if links.len() + unlinked.len() > WRITTEN_MAX {
         w.truncated = true;
         let l = links.len().min(WRITTEN_MAX);
-        (
-            &links[..l],
-            &unlinked[..unlinked.len().min(WRITTEN_MAX - l)],
-        )
+        (&links[..l], &unlinked[..unlinked.len().min(WRITTEN_MAX - l)])
     } else {
         (links, unlinked)
     };
@@ -324,13 +269,7 @@ pub(crate) async fn written_report(
         let ids: Vec<Uuid> = links.iter().chain(unlinked).copied().collect();
         let mut ends: HashMap<Uuid, (Uuid, Uuid)> = HashMap::new();
         let mut names: HashMap<Uuid, String> = HashMap::new();
-        let refs: Vec<(String, String)> = store
-            .model
-            .catalog
-            .references
-            .iter()
-            .map(|r| (crate::schema::ref_table(r), r.name.clone()))
-            .collect();
+        let refs: Vec<(String, String)> = store.model.catalog.references.iter().map(|r| (crate::schema::ref_table(r), r.name.clone())).collect();
         for chunk in refs.chunks(50) {
             let sql = chunk.iter().map(|(t, n)| format!("SELECT id, a_id, b_id, '{}'::text FROM {t} WHERE tenant_id=$1 AND id = ANY($2)", n.replace('\'', "''"))).collect::<Vec<_>>().join(" UNION ");
             for r in c.query(&sql, &[&ctx.tenant, &ids]).await.map_err(db)? {
@@ -348,11 +287,7 @@ pub(crate) async fn written_report(
                             let ok = match seen.get(o) {
                                 Some(x) => *x,
                                 None => {
-                                    let x = store.view(c, ctx, *o, None, "en").await.is_ok()
-                                        || store
-                                            .view(c, ctx, *o, Some(txn - 1), "en")
-                                            .await
-                                            .is_ok();
+                                    let x = store.view(c, ctx, *o, None, "en").await.is_ok() || store.view(c, ctx, *o, Some(txn - 1), "en").await.is_ok();
                                     seen.insert(*o, x);
                                     x
                                 }
@@ -365,22 +300,12 @@ pub(crate) async fn written_report(
                     None => false,
                 };
                 if visible {
-                    if out == 0 {
-                        w.linked.push(*l)
-                    } else {
-                        w.unlinked.push(*l)
-                    }
+                    if out == 0 { w.linked.push(*l) } else { w.unlinked.push(*l) }
                     if let Some((a, b)) = ends.get(l) {
                         // an end the caller cannot read stays unnamed
                         let shown = |o: &Uuid| seen.get(o).copied().unwrap_or(false).then_some(*o);
                         let from = shown(a);
-                        w.link_ends.push(LinkEnds {
-                            id: *l,
-                            reference: from.and_then(|_| names.get(l).cloned()),
-                            from,
-                            to: shown(b),
-                            ended: out == 1,
-                        });
+                        w.link_ends.push(LinkEnds { id: *l, reference: from.and_then(|_| names.get(l).cloned()), from, to: shown(b), ended: out == 1 });
                     }
                 } else {
                     w.hidden += 1;
@@ -393,25 +318,15 @@ pub(crate) async fn written_report(
             w.truncated = true;
             break;
         }
-        let deleted = crate::read::state_of(c, ctx.tenant, *id, None)
-            .await?
-            .is_none_or(|s| s.deleted.is_some());
+        let deleted = crate::read::state_of(c, ctx.tenant, *id, None).await?.is_none_or(|s| s.deleted.is_some());
         if deleted {
             if new_objects.contains(id) {
                 // created and deleted in the same order: nothing to reload
                 continue;
             }
-            if store.view(c, ctx, *id, Some(txn - 1), "en").await.is_ok() {
-                w.deleted.push(*id)
-            } else {
-                w.hidden += 1
-            }
+            if store.view(c, ctx, *id, Some(txn - 1), "en").await.is_ok() { w.deleted.push(*id) } else { w.hidden += 1 }
         } else if store.view(c, ctx, *id, None, "en").await.is_ok() {
-            if new_objects.contains(id) {
-                w.created.push(*id)
-            } else {
-                w.updated.push(*id)
-            }
+            if new_objects.contains(id) { w.created.push(*id) } else { w.updated.push(*id) }
         } else {
             w.hidden += 1;
         }
@@ -429,36 +344,19 @@ pub(crate) const DRONE_ACCOUNT: &str = "base:DroneAccount";
 /// charset=utf-8` is `text/plain`), so filters on `_content.mediaType` match whatever form a
 /// client sent; an empty value becomes `application/octet-stream`.
 pub fn normalize_media_type(m: &str) -> String {
-    let base = m
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if base.is_empty() {
-        "application/octet-stream".into()
-    } else {
-        base
-    }
+    let base = m.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if base.is_empty() { "application/octet-stream".into() } else { base }
 }
 
 /// Art needed to create objects of a type: groups, memberships and assignments decide who holds
 /// which rights and are written only with `grant`.
 fn create_art(t: &str) -> Art {
-    if GRANT_TYPES.contains(&t) {
-        Art::Grant
-    } else {
-        Art::Create
-    }
+    if GRANT_TYPES.contains(&t) { Art::Grant } else { Art::Create }
 }
 
 /// Art needed to change a type part: `grant` for the types of [`GRANT_TYPES`].
 fn write_art(t: &str) -> Art {
-    if GRANT_TYPES.contains(&t) {
-        Art::Grant
-    } else {
-        Art::Write
-    }
+    if GRANT_TYPES.contains(&t) { Art::Grant } else { Art::Write }
 }
 
 /// A write of a type only the module sync writes (`base:Module`, `base:Profile`,
@@ -470,30 +368,20 @@ fn managed(t: &str) -> BaseError {
             .hint("hosts and deployments are written through /v1/operator/hosts and /v1/operator/deployments");
     }
     if t == crate::installs::INSTALL || t == crate::installs::REGISTRY_ENTRY {
-        return BaseError::conflict(
-            "base.managed",
-            "only the kernel and the controller of a host write this type",
-        )
-        .with("type", t.to_string())
-        .hint(
-            "installs are made through POST /v1/installs; the catalog through the operator routes",
-        );
+        return BaseError::conflict("base.managed", "only the kernel and the controller of a host write this type")
+            .with("type", t.to_string())
+            .hint("installs are made through POST /v1/installs; the catalog through the operator routes");
     }
     if t == crate::credentials::TOKEN || t == crate::credentials::INVITATION {
         return BaseError::conflict("base.managed", "only the kernel writes this type")
             .with("type", t.to_string())
             .hint("tokens, devices and invitations are made and revoked through /v1/tokens, /v1/invitations and the device routes");
     }
-    BaseError::conflict("base.managed", "only the module sync writes this type")
-        .with("type", t.to_string())
+    BaseError::conflict("base.managed", "only the module sync writes this type").with("type", t.to_string())
 }
 
 fn assignment_fixed() -> BaseError {
-    BaseError::conflict(
-        "assignment.fixed",
-        "profile, holder and profileRooms of an assignment never change",
-    )
-    .hint("end the assignment and create a new one")
+    BaseError::conflict("assignment.fixed", "profile, holder and profileRooms of an assignment never change").hint("end the assignment and create a new one")
 }
 
 /// The ends `group` and `member` of a membership: fixed once the membership exists.
@@ -502,11 +390,7 @@ fn is_membership_end(reference: &str) -> bool {
 }
 
 fn membership_fixed() -> BaseError {
-    BaseError::conflict(
-        "membership.fixed",
-        "group and member of a membership never change",
-    )
-    .hint("delete the membership and create a new one")
+    BaseError::conflict("membership.fixed", "group and member of a membership never change").hint("delete the membership and create a new one")
 }
 
 pub(crate) struct Exec<'a> {
@@ -599,18 +483,13 @@ fn hide_ids<T>(r: Result<T>, hidden: &[Uuid]) -> Result<T> {
 
 /// A part of the same type as its whole below the fourth level.
 pub(crate) fn part_too_deep(def: &RefDef) -> BaseError {
-    BaseError::conflict(
-        "partOf.too_deep",
-        "parts of the same type nest at most four levels below the topmost whole",
-    )
-    .with("reference", def.name.clone())
-    .with("max", i3cm_core::catalog::INHERIT_DEPTH)
+    BaseError::conflict("partOf.too_deep", "parts of the same type nest at most four levels below the topmost whole")
+        .with("reference", def.name.clone())
+        .with("max", i3cm_core::catalog::INHERIT_DEPTH)
 }
 
 fn denied(art: Art, t: &str) -> BaseError {
-    BaseError::not_found("rights.denied", "not allowed or not found")
-        .with("art", art.as_str())
-        .with("type", t)
+    BaseError::not_found("rights.denied", "not allowed or not found").with("art", art.as_str()).with("type", t)
 }
 
 impl Store {
@@ -622,13 +501,7 @@ impl Store {
             ctx.order.release = order.release;
         }
         for (k, v) in &order.expect {
-            let id = Uuid::parse_str(k).map_err(|_| {
-                BaseError::invalid(
-                    "order.bad_expect",
-                    "expectVersions names objects by their id",
-                )
-                .with("id", k.clone())
-            })?;
+            let id = Uuid::parse_str(k).map_err(|_| BaseError::invalid("order.bad_expect", "expectVersions names objects by their id").with("id", k.clone()))?;
             ctx.order.expect.insert(id, *v);
         }
         match self.order_runner() {
@@ -639,12 +512,7 @@ impl Store {
 
     /// Execute an order inside an already open session (committed or aborted here), with the
     /// hooks of module code where they are loaded. `ctx.order` is the caller's to fill.
-    pub async fn execute_in_session(
-        &self,
-        sess: crate::session::Session,
-        ctx: &mut Ctx,
-        order: &Order,
-    ) -> Result<OrderResult> {
+    pub async fn execute_in_session(&self, sess: crate::session::Session, ctx: &mut Ctx, order: &Order) -> Result<OrderResult> {
         match self.order_runner() {
             Some(r) => r.run_in(self, sess, ctx, order).await,
             None => self.execute_plain_in(sess, ctx, order).await,
@@ -654,28 +522,17 @@ impl Store {
     /// Execute an order without hooks of module code.
     pub async fn execute_plain(&self, ctx: &mut Ctx, order: &Order) -> Result<OrderResult> {
         if order.ops.is_empty() {
-            return Err(BaseError::invalid(
-                "order.empty",
-                "order without operations",
-            ));
+            return Err(BaseError::invalid("order.empty", "order without operations"));
         }
         let sess = self.begin(ctx, &crate::session::Audit::default()).await?;
         self.execute_plain_in(sess, ctx, order).await
     }
 
     /// Execute an order without hooks of module code inside an open session.
-    pub async fn execute_plain_in(
-        &self,
-        mut sess: crate::session::Session,
-        ctx: &mut Ctx,
-        order: &Order,
-    ) -> Result<OrderResult> {
+    pub async fn execute_plain_in(&self, mut sess: crate::session::Session, ctx: &mut Ctx, order: &Order) -> Result<OrderResult> {
         if order.ops.is_empty() {
             sess.abort().await;
-            return Err(BaseError::invalid(
-                "order.empty",
-                "order without operations",
-            ));
+            return Err(BaseError::invalid("order.empty", "order without operations"));
         }
         for (i, op) in order.ops.iter().enumerate() {
             if let Err(e) = sess.apply(self, ctx, op).await {
@@ -696,11 +553,7 @@ impl Exec<'_> {
     /// Types of modules not active in the tenant do not exist for it.
     fn active(&self, t: &str) -> Result<()> {
         if self.ctx.inactive.contains(Model::module_of(t)) {
-            return Err(BaseError::not_found(
-                "module.inactive",
-                "the module of this type is not active in the tenant",
-            )
-            .with("type", t));
+            return Err(BaseError::not_found("module.inactive", "the module of this type is not active in the tenant").with("type", t));
         }
         Ok(())
     }
@@ -709,25 +562,16 @@ impl Exec<'_> {
         if let Some(id) = self.local.get(s) {
             return Ok(*id);
         }
-        Uuid::parse_str(s).map_err(|_| {
-            BaseError::invalid("order.unknown_ref", "neither a UUID nor a local reference")
-                .with("id", s)
-        })
+        Uuid::parse_str(s).map_err(|_| BaseError::invalid("order.unknown_ref", "neither a UUID nor a local reference").with("id", s))
     }
 
     fn check(&self, art: Art, t: &str, places: &Places) -> Result<()> {
-        if self.ctx.subject.may(art, t, places) {
-            Ok(())
-        } else {
-            Err(denied(art, t))
-        }
+        if self.ctx.subject.may(art, t, places) { Ok(()) } else { Err(denied(art, t)) }
     }
 
     /// Like `check`, for an existing object (rights inherited from a whole count too).
     async fn allowed_on(&self, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
-        self.store
-            .may_obj(self.tx, self.ctx, art, t, places, id)
-            .await
+        self.store.may_obj(self.tx, self.ctx, art, t, places, id).await
     }
 
     /// Rights to put object `x` into a room with ancestors `path` (`Art::Place`) or take it out
@@ -737,40 +581,19 @@ impl Exec<'_> {
     /// order is placed with create in the room as well.
     async fn check_placing(&self, x: Uuid, art: Art, path: &[Uuid]) -> Result<()> {
         let types = types_of(self.tx, self.tenant(), x, None).await?;
-        let mut explicit: Vec<&str> = types
-            .iter()
-            .filter(|(_, implied)| !**implied)
-            .map(|(t, _)| t.as_str())
-            .collect();
+        let mut explicit: Vec<&str> = types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t.as_str()).collect();
         if explicit.is_empty() {
             explicit.push(ANY);
         }
         let places = one(path);
         let new = self.new_objects.contains(&x);
-        if let Some(t) = types
-            .keys()
-            .flat_map(|t| {
-                self.m
-                    .ancestors(t)
-                    .into_iter()
-                    .map(|d| d.name.clone())
-                    .chain(std::iter::once(t.clone()))
-            })
-            .find(|t| {
-                matches!(
-                    self.ctx.subject.decide(art, t, &places),
-                    i3cm_core::rights::Decision::Blocked { .. }
-                )
-            })
-        {
+        if let Some(t) = types.keys().flat_map(|t| self.m.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).find(|t| {
+            matches!(self.ctx.subject.decide(art, t, &places), i3cm_core::rights::Decision::Blocked { .. })
+        }) {
             return Err(denied(art, &t));
         }
         for t in explicit {
-            let ok = self.ctx.subject.may(art, t, &places)
-                || (art == Art::Place
-                    && new
-                    && t != ANY
-                    && self.ctx.subject.may(create_art(t), t, &places));
+            let ok = self.ctx.subject.may(art, t, &places) || (art == Art::Place && new && t != ANY && self.ctx.subject.may(create_art(t), t, &places));
             if !ok {
                 return Err(denied(art, t));
             }
@@ -812,8 +635,7 @@ impl Exec<'_> {
         if n > 0 {
             self.note_change(id, 1).await?;
             if !origin.is_empty() {
-                self.moved
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         Ok(n > 0)
@@ -835,8 +657,7 @@ impl Exec<'_> {
         if gone + closed > 0 {
             self.note_change(id, 1).await?;
             if !origin.is_empty() {
-                self.moved
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         Ok(gone + closed > 0)
@@ -861,18 +682,8 @@ impl Exec<'_> {
             // (key lookups one after another: a join of the three tables gets a bad generic plan
             // while a tenant grows faster than its statistics)
             for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
-                let sql = format!(
-                    "SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL",
-                    ref_table(r)
-                );
-                let wholes: Vec<Uuid> = self
-                    .tx
-                    .query(&sql, &[&tenant, &x])
-                    .await
-                    .map_err(db)?
-                    .iter()
-                    .map(|row| row.get(0))
-                    .collect();
+                let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
+                let wholes: Vec<Uuid> = self.tx.query(&sql, &[&tenant, &x]).await.map_err(db)?.iter().map(|row| row.get(0)).collect();
                 for w in wholes {
                     let live = self
                         .tx
@@ -891,16 +702,8 @@ impl Exec<'_> {
                     }
                 }
             }
-            let want: BTreeSet<(Uuid, String)> = level
-                .into_iter()
-                .map(|((room, r), l)| (room, i3cm_core::catalog::whole_origin(r, l)))
-                .collect();
-            let had: BTreeSet<(Uuid, String)> = self
-                .placements(x)
-                .await?
-                .into_iter()
-                .filter(|(_, o)| o.starts_with("whole"))
-                .collect();
+            let want: BTreeSet<(Uuid, String)> = level.into_iter().map(|((room, r), l)| (room, i3cm_core::catalog::whole_origin(r, l))).collect();
+            let had: BTreeSet<(Uuid, String)> = self.placements(x).await?.into_iter().filter(|(_, o)| o.starts_with("whole")).collect();
             for (r, o) in want.difference(&had) {
                 if self.add_placement(x, *r, o).await? {
                     moved += 1;
@@ -913,12 +716,7 @@ impl Exec<'_> {
             }
             if !had.is_empty() || !want.is_empty() {
                 if self.placements(x).await?.is_empty() {
-                    return Err(BaseError::conflict(
-                        "object.last_room",
-                        "the object would lie in no room",
-                    )
-                    .with("id", x.to_string())
-                    .hint("place the part in a room of its own first"));
+                    return Err(BaseError::conflict("object.last_room", "the object would lie in no room").with("id", x.to_string()).hint("place the part in a room of its own first"));
                 }
                 self.touched.insert(x);
             }
@@ -973,9 +771,7 @@ impl Exec<'_> {
 
     /// The id of the current parent link from room `id` to `parent`.
     async fn parent_link_id(&self, id: Uuid, parent: Uuid) -> Result<Option<Uuid>> {
-        let Some(def) = self.m.ref_def(ROOM_PARENT) else {
-            return Ok(None);
-        };
+        let Some(def) = self.m.ref_def(ROOM_PARENT) else { return Ok(None) };
         Ok(self
             .tx
             .query_opt(&format!("SELECT id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND b_id=$3 AND valid_to IS NULL", ref_table(def)), &[&self.tenant(), &id, &parent])
@@ -986,9 +782,7 @@ impl Exec<'_> {
 
     /// The reference `base:Room.parent` of room `id` names `parent` (and nothing else).
     async fn set_parent_link(&mut self, id: Uuid, parent: Uuid) -> Result<Option<Uuid>> {
-        let Some(def) = self.m.ref_def(ROOM_PARENT) else {
-            return Ok(None);
-        };
+        let Some(def) = self.m.ref_def(ROOM_PARENT) else { return Ok(None) };
         let tb = ref_table(def);
         let t = self.tenant();
         if self.tx.query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND a_id=$2 AND b_id=$3 AND valid_to IS NULL"), &[&t, &id, &parent]).await.map_err(db)?.is_some() {
@@ -1017,25 +811,16 @@ impl Exec<'_> {
         let mut held = BTreeSet::new();
         for u in &checks {
             if held.insert(u.key.clone()) {
-                self.tx
-                    .execute(
-                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                        &[&u.key],
-                    )
-                    .await
-                    .map_err(db)?;
+                self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&u.key]).await.map_err(db)?;
             }
         }
         for u in &checks {
             if let Some(o) = unique_other(self.m, self.tx, tenant, u).await? {
-                let mut e = BaseError::conflict(
-                    "integrity.not_unique",
-                    "another object in this room has the value",
-                )
-                .with("type", u.carrier.clone().unwrap_or_else(|| u.t.clone()))
-                .with("attribute", u.attr.clone())
-                .with("id", u.id.to_string())
-                .hint("choose another value, or use the existing object");
+                let mut e = BaseError::conflict("integrity.not_unique", "another object in this room has the value")
+                    .with("type", u.carrier.clone().unwrap_or_else(|| u.t.clone()))
+                    .with("attribute", u.attr.clone())
+                    .with("id", u.id.to_string())
+                    .hint("choose another value, or use the existing object");
                 // the existing object is named only to who may read it
                 if self.store.readable_on(self.tx, self.ctx, o).await? {
                     e = e.with("existing", o.to_string());
@@ -1065,22 +850,12 @@ impl Exec<'_> {
     async fn lock_as(&mut self, ids: &[Uuid], bump: bool) -> Result<()> {
         // locked earlier without a new version: the version follows now
         if bump {
-            let late: Vec<Uuid> = ids
-                .iter()
-                .copied()
-                .filter(|i| self.locked.contains(i) && !self.bumped.contains(i))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
+            let late: Vec<Uuid> = ids.iter().copied().filter(|i| self.locked.contains(i) && !self.bumped.contains(i)).collect::<BTreeSet<_>>().into_iter().collect();
             if !late.is_empty() {
                 self.bump(&late).await?;
             }
         }
-        let mut want: Vec<Uuid> = ids
-            .iter()
-            .copied()
-            .filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i))
-            .collect();
+        let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
         want.sort();
         want.dedup();
         if want.is_empty() {
@@ -1095,56 +870,26 @@ impl Exec<'_> {
         self.refresh_hides().await?;
         if rows.len() < want.len() {
             let found: BTreeSet<Uuid> = rows.iter().map(|r| r.get(0)).collect();
-            let missing = want
-                .iter()
-                .find(|i| !found.contains(i))
-                .copied()
-                .unwrap_or_default();
-            return Err(BaseError::not_found("object.not_found", "object not found")
-                .with("id", missing.to_string()));
+            let missing = want.iter().find(|i| !found.contains(i)).copied().unwrap_or_default();
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", missing.to_string()));
         }
         // a later order committed one of the objects while this one waited: if this order has not
         // written anything yet, it simply takes a newer number and goes on
         let newest = rows.iter().map(|r| r.get::<_, i64>(1)).max().unwrap_or(0);
-        if newest > self.txn
-            && self.locked.is_empty()
-            && self.touched.is_empty()
-            && self.new_objects.is_empty()
-            && self.links.is_empty()
-        {
+        if newest > self.txn && self.locked.is_empty() && self.touched.is_empty() && self.new_objects.is_empty() && self.links.is_empty() {
             let old = self.txn;
-            let new: i64 = self
-                .tx
-                .query_one("SELECT nextval('txn_seq')", &[])
-                .await
-                .map_err(db)?
-                .get(0);
-            self.tx
-                .execute(
-                    "UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2",
-                    &[&tenant, &old, &new],
-                )
-                .await
-                .map_err(db)?;
-            self.tx
-                .execute(
-                    "UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2",
-                    &[&tenant, &old, &new],
-                )
-                .await
-                .map_err(db)?;
+            let new: i64 = self.tx.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+            self.tx.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            self.tx.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
             self.txn = new;
         }
         let mut changed = vec![];
         for r in &rows {
             let (id, version): (Uuid, i64) = (r.get(0), r.get(1));
             if version > self.txn {
-                return Err(BaseError::conflict(
-                    "order.retry",
-                    "a later order changed this object first",
-                )
-                .with("id", id.to_string())
-                .hint("repeat the order (with the same Idempotency-Key)"));
+                return Err(BaseError::conflict("order.retry", "a later order changed this object first")
+                    .with("id", id.to_string())
+                    .hint("repeat the order (with the same Idempotency-Key)"));
             }
             if let Some(&expected) = self.ctx.order.expect.get(&id)
                 && expected != version
@@ -1158,24 +903,16 @@ impl Exec<'_> {
             let mut objects = vec![];
             for (oid, exp, cur) in &changed {
                 if !self.store.readable_on(self.tx, self.ctx, *oid).await? {
-                    return Err(BaseError::not_found(
-                        "rights.denied",
-                        "not allowed or not found",
-                    ));
+                    return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
                 }
                 let view = self.store.view(self.tx, self.ctx, *oid, None, "en").await?;
-                objects.push(
-                    serde_json::json!({"id": oid, "expected": exp, "current": cur, "object": view}),
-                );
+                objects.push(serde_json::json!({"id": oid, "expected": exp, "current": cur, "object": view}));
             }
-            return Err(BaseError::conflict(
-                "version.changed",
-                "the object was changed since it was read",
-            )
-            .with("id", id.to_string())
-            .with("expected", expected.to_string())
-            .with("current", version.to_string())
-            .with("objects", Value::Array(objects)));
+            return Err(BaseError::conflict("version.changed", "the object was changed since it was read")
+                .with("id", id.to_string())
+                .with("expected", expected.to_string())
+                .with("current", version.to_string())
+                .with("objects", Value::Array(objects)));
         }
         if !self.ctx.subject.kernel() {
             let parks = self.parks_of_objects(&want).await?;
@@ -1225,13 +962,7 @@ impl Exec<'_> {
     /// A new version of locked objects: `_version` and the object's history.
     async fn bump(&mut self, ids: &[Uuid]) -> Result<()> {
         let tenant = self.tenant();
-        self.tx
-            .execute(
-                "UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)",
-                &[&tenant, &ids, &self.txn],
-            )
-            .await
-            .map_err(db)?;
+        self.tx.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids, &self.txn]).await.map_err(db)?;
         // every order that raises `_version` is listed in the object's history
         self.tx
             .execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) SELECT $1, x, $3, 0 FROM unnest($2::uuid[]) x ON CONFLICT DO NOTHING", &[&tenant, &ids, &self.txn])
@@ -1298,10 +1029,7 @@ impl Exec<'_> {
                     lookups.extend(lookup);
                 }
             }
-            if all
-                .iter()
-                .all(|i| self.locked.contains(i) || self.new_objects.contains(i))
-            {
+            if all.iter().all(|i| self.locked.contains(i) || self.new_objects.contains(i)) {
                 // deleting ends the links at lookup ends too: counted like an unlink
                 self.hold(&lookups, true).await?;
                 return Ok(());
@@ -1325,11 +1053,7 @@ impl Exec<'_> {
     }
 
     async fn check_on(&self, art: Art, t: &str, places: &Places, id: Uuid) -> Result<()> {
-        if self.allowed_on(art, t, places, id).await? {
-            Ok(())
-        } else {
-            Err(denied(art, t))
-        }
+        if self.allowed_on(art, t, places, id).await? { Ok(()) } else { Err(denied(art, t)) }
     }
 
     /// The guards around agents a person invited (delegated accounts):
@@ -1355,54 +1079,29 @@ impl Exec<'_> {
         };
         match op {
             Op::Create { types, .. } => {
-                if let Some(t) = types
-                    .keys()
-                    .find(|t| grant_type(t))
-                    .filter(|_| self.ctx.delegated.is_some())
-                {
+                if let Some(t) = types.keys().find(|t| grant_type(t)).filter(|_| self.ctx.delegated.is_some()) {
                     return Err(refused(t));
                 }
                 for (t, v) in types.iter().filter(|(t, _)| self.m.is_a(t, ASSIGNMENT)) {
-                    if !kernel
-                        && v.get("origin")
-                            .is_some_and(|o| !o.is_null() && o.as_str() != Some(""))
-                    {
+                    if !kernel && v.get("origin").is_some_and(|o| !o.is_null() && o.as_str() != Some("")) {
                         return Err(managed(t).with("attribute", "origin"));
                     }
                     match v.get("mask") {
                         None | Some(Value::Null) => {}
-                        Some(Value::String(m)) if m.is_empty() || m == crate::agents::MASK_READ => {
-                        }
-                        Some(other) => {
-                            return Err(BaseError::invalid(
-                                "assignment.bad_mask",
-                                "the mask of an assignment is \"read\" or nothing",
-                            )
-                            .with("mask", other.to_string()));
-                        }
+                        Some(Value::String(m)) if m.is_empty() || m == crate::agents::MASK_READ => {}
+                        Some(other) => return Err(BaseError::invalid("assignment.bad_mask", "the mask of an assignment is \"read\" or nothing").with("mask", other.to_string())),
                     }
                 }
             }
-            Op::Attach { type_name, .. }
-                if self.ctx.delegated.is_some() && grant_type(type_name) =>
-            {
-                return Err(refused(type_name));
-            }
+            Op::Attach { type_name, .. } if self.ctx.delegated.is_some() && grant_type(type_name) => return Err(refused(type_name)),
             // the sponsor of an agent is the kernel's to end as well (named by the reference or by
             // one of its ends: `sponsor` on the agent, `sponsored` on the person)
             Op::Unlink { reference, end, .. }
-                if !kernel
-                    && (reference.as_deref() == Some(crate::agents::SPONSOR)
-                        || matches!(end.as_deref(), Some("sponsor") | Some("sponsored"))) =>
+                if !kernel && (reference.as_deref() == Some(crate::agents::SPONSOR) || matches!(end.as_deref(), Some("sponsor") | Some("sponsored"))) =>
             {
                 return Err(managed("base:AgentAccount").with("reference", crate::agents::SPONSOR));
             }
-            Op::Link {
-                reference,
-                from,
-                to,
-                ..
-            } => {
+            Op::Link { reference, from, to, .. } => {
                 let grants = [ASSIGNMENT_HOLDER, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER];
                 if self.ctx.delegated.is_some() && grants.contains(&reference.as_str()) {
                     return Err(refused(reference));
@@ -1411,27 +1110,12 @@ impl Exec<'_> {
                     return Err(managed("base:AgentAccount").with("reference", reference.clone()));
                 }
                 if reference == ASSIGNMENT_HOLDER || reference == MEMBERSHIP_MEMBER {
-                    let Some(target) = self
-                        .resolve(to)
-                        .ok()
-                        .filter(|t| !self.new_objects.contains(t))
-                    else {
-                        return Ok(());
-                    };
-                    let Some(agent) = self
-                        .store
-                        .delegation_of(self.tx, self.tenant(), target)
-                        .await?
-                    else {
-                        return Ok(());
-                    };
+                    let Some(target) = self.resolve(to).ok().filter(|t| !self.new_objects.contains(t)) else { return Ok(()) };
+                    let Some(agent) = self.store.delegation_of(self.tx, self.tenant(), target).await? else { return Ok(()) };
                     let reserved = |why: &str| {
-                        BaseError::not_found(
-                            "grant.reserved",
-                            "an agent a person invited never holds this assignment or membership",
-                        )
-                        .with("holder", target.to_string())
-                        .with("reason", why.to_string())
+                        BaseError::not_found("grant.reserved", "an agent a person invited never holds this assignment or membership")
+                            .with("holder", target.to_string())
+                            .with("reason", why.to_string())
                     };
                     if reference == MEMBERSHIP_MEMBER {
                         return Err(reserved("group"));
@@ -1440,19 +1124,11 @@ impl Exec<'_> {
                         return Err(denied(Art::Grant, ASSIGNMENT).with("reason", "delegated").hint("the person who invited the agent or a tenant administrator manages its assignments"));
                     }
                     let a = self.resolve(from)?;
-                    let Some(g) = self.grant_of_any(a).await? else {
-                        return Ok(());
-                    };
-                    if let Some(why) = self
-                        .store
-                        .agent_excluded(self.tx, self.tenant(), &g.profile, g.room, g.profile_rooms)
-                        .await?
-                    {
+                    let Some(g) = self.grant_of_any(a).await? else { return Ok(()) };
+                    if let Some(why) = self.store.agent_excluded(self.tx, self.tenant(), &g.profile, g.room, g.profile_rooms).await? {
                         return Err(reserved(why).with("profile", g.profile.clone()));
                     }
-                    if agent.read_only
-                        && self.mask_of(a).await?.as_deref() != Some(crate::agents::MASK_READ)
-                    {
+                    if agent.read_only && self.mask_of(a).await?.as_deref() != Some(crate::agents::MASK_READ) {
                         return Err(crate::agents::read_only_error(target));
                     }
                 }
@@ -1476,30 +1152,14 @@ impl Exec<'_> {
 
     /// An assignment created by module code (an operation, a hook, a carrier, the module sync)
     /// carries `origin` `module:<m>`, unless it says where it comes from itself.
-    async fn mark_module_origin(
-        &self,
-        id: Uuid,
-        types: &BTreeMap<String, Map<String, Value>>,
-    ) -> Result<()> {
-        if !types.iter().any(|(t, v)| {
-            self.m.is_a(t, ASSIGNMENT)
-                && v.get("origin")
-                    .is_none_or(|o| o.is_null() || o.as_str() == Some(""))
-        }) {
+    async fn mark_module_origin(&self, id: Uuid, types: &BTreeMap<String, Map<String, Value>>) -> Result<()> {
+        if !types.iter().any(|(t, v)| self.m.is_a(t, ASSIGNMENT) && v.get("origin").is_none_or(|o| o.is_null() || o.as_str() == Some(""))) {
             return Ok(());
         }
         // the module whose code makes this part of the order, else the module of the whole order
         let module: Option<String> = match &self.ctx.order.module {
             Some(m) => Some(m.clone()),
-            None => self
-                .tx
-                .query_opt(
-                    "SELECT module FROM txn WHERE tenant_id=$1 AND id=$2",
-                    &[&self.tenant(), &self.txn],
-                )
-                .await
-                .map_err(db)?
-                .and_then(|r| r.get(0)),
+            None => self.tx.query_opt("SELECT module FROM txn WHERE tenant_id=$1 AND id=$2", &[&self.tenant(), &self.txn]).await.map_err(db)?.and_then(|r| r.get(0)),
         };
         if let Some(m) = module {
             let at = type_table(self.m.require_type(ASSIGNMENT)?);
@@ -1516,10 +1176,7 @@ impl Exec<'_> {
         if self.ctx.subject.kernel() {
             return Ok(());
         }
-        match types
-            .into_iter()
-            .find(|t| i3cm_core::rights::MANAGED.contains(&t.as_str()))
-        {
+        match types.into_iter().find(|t| i3cm_core::rights::MANAGED.contains(&t.as_str())) {
             Some(t) => Err(managed(t)),
             None => Ok(()),
         }
@@ -1546,13 +1203,7 @@ impl Exec<'_> {
     /// it does not exist (as for an unknown id).
     async fn hidden<T>(&self, id: Uuid, r: Result<T>) -> Result<T> {
         match r {
-            Err(e)
-                if e.error_id == "rights.denied"
-                    && !self.new_objects.contains(&id)
-                    && !self.store.readable_on(self.tx, self.ctx, id).await? =>
-            {
-                Err(not_found(id))
-            }
+            Err(e) if e.error_id == "rights.denied" && !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? => Err(not_found(id)),
             r => r,
         }
     }
@@ -1577,11 +1228,7 @@ impl Exec<'_> {
         if !self.store.readable_on(self.tx, self.ctx, id).await? {
             return Err(not_found(id));
         }
-        let mut e = BaseError::conflict(
-            "object.frozen",
-            "the object is frozen: its data stay as they are",
-        )
-        .with("id", id.to_string());
+        let mut e = BaseError::conflict("object.frozen", "the object is frozen: its data stay as they are").with("id", id.to_string());
         if let Some(tt) = text_type {
             e = e.with("textType", tt);
         }
@@ -1595,10 +1242,7 @@ impl Exec<'_> {
         let (datum, _) = self.neighbours_split(x).await?;
         for o in std::iter::once(x).chain(datum) {
             if self.is_frozen(o).await? {
-                let mut e = BaseError::conflict(
-                    "object.frozen",
-                    "a frozen object would change: it, or a part of it, or an object pointing to it is frozen",
-                );
+                let mut e = BaseError::conflict("object.frozen", "a frozen object would change: it, or a part of it, or an object pointing to it is frozen");
                 if self.store.readable_on(self.tx, self.ctx, o).await? {
                     e = e.with("id", o.to_string());
                 }
@@ -1624,13 +1268,10 @@ impl Exec<'_> {
             .map(|r| r.get::<_, Uuid>(0).to_string())
             .collect();
         if !holders.is_empty() {
-            return Err(BaseError::conflict(
-                "lock.held",
-                "the object or a part of it is under a delete lock of someone else",
-            )
-            .with("holders", holders)
-            .with("mode", "delete")
-            .hint("ask the holders to release their delete locks, or wait until they expire"));
+            return Err(BaseError::conflict("lock.held", "the object or a part of it is under a delete lock of someone else")
+                .with("holders", holders)
+                .with("mode", "delete")
+                .hint("ask the holders to release their delete locks, or wait until they expire"));
         }
         self.tx
             .execute("DELETE FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND mode='delete' AND holder=$3", &[&self.tenant(), &ids, &me])
@@ -1648,10 +1289,7 @@ impl Exec<'_> {
         // (object, frozen through an explicit `freeze`)
         let mut all: Vec<(Uuid, bool)> = vec![];
         for id in self.to_freeze.marked.clone() {
-            if state_of(self.tx, self.tenant(), id, None)
-                .await?
-                .is_none_or(|s| s.deleted.is_some())
-            {
+            if state_of(self.tx, self.tenant(), id, None).await?.is_none_or(|s| s.deleted.is_some()) {
                 continue;
             }
             let explicit = self.to_freeze.explicit.contains(&id);
@@ -1662,8 +1300,7 @@ impl Exec<'_> {
                 }
             }
         }
-        self.lock(&all.iter().map(|(x, _)| *x).collect::<Vec<_>>())
-            .await?;
+        self.lock(&all.iter().map(|(x, _)| *x).collect::<Vec<_>>()).await?;
         for (x, explicit) in all {
             if self.is_frozen(x).await? {
                 continue;
@@ -1672,12 +1309,7 @@ impl Exec<'_> {
             // `freeze` (or before it, in any order) count as well
             let set = types_of(self.tx, self.tenant(), x, None).await?;
             if let Some(t) = self.m.no_freeze(set.keys()) {
-                return Err(BaseError::conflict(
-                    "object.no_freeze",
-                    "an object with this type cannot be frozen",
-                )
-                .with("id", x.to_string())
-                .with("type", t));
+                return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen").with("id", x.to_string()).with("type", t));
             }
             if explicit {
                 let (_, p) = self.live(x).await?;
@@ -1703,31 +1335,18 @@ impl Exec<'_> {
     /// Before hiding or showing object `id` again: it exists for the caller (one created in this
     /// order always does), it is locked without a new version, and the caller may hide it.
     async fn hide_check(&mut self, id: Uuid) -> Result<()> {
-        if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await?
-        {
+        if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
             return Err(not_found(id));
         }
         self.lock_placing(&[id]).await?;
         let (_, path) = self.live(id).await?;
         let types = types_of(self.tx, self.tenant(), id, None).await?;
-        if !self
-            .store
-            .may_hide(self.tx, self.ctx, id, &path, &types)
-            .await?
-        {
+        if !self.store.may_hide(self.tx, self.ctx, id, &path, &types).await? {
             return Err(denied(Art::Hide, ANY));
         }
         // what shapes rights and rooms never hides: rights would act from objects nobody sees
-        if let Some(t) = types
-            .keys()
-            .find(|t| i3cm_core::rights::STRUCTURAL.contains(&t.as_str()))
-        {
-            return Err(BaseError::conflict(
-                "hide.structural",
-                "objects that shape rights, rooms and modules cannot be hidden",
-            )
-            .with("id", id.to_string())
-            .with("type", t.clone()));
+        if let Some(t) = types.keys().find(|t| i3cm_core::rights::STRUCTURAL.contains(&t.as_str())) {
+            return Err(BaseError::conflict("hide.structural", "objects that shape rights, rooms and modules cannot be hidden").with("id", id.to_string()).with("type", t.clone()));
         }
         Ok(())
     }
@@ -1749,18 +1368,7 @@ impl Exec<'_> {
             .await
             .map_err(db)?;
         if n > 0 {
-            crate::session::audit_line(
-                self.tx,
-                tenant,
-                self.txn,
-                0,
-                None,
-                None,
-                me,
-                "hide",
-                Some(&id.to_string()),
-            )
-            .await?;
+            crate::session::audit_line(self.tx, tenant, self.txn, 0, None, None, me, "hide", Some(&id.to_string())).await?;
         }
         // reads later in the order (and its hooks) ask whether an object is hidden
         self.ctx.hides = true;
@@ -1773,36 +1381,16 @@ impl Exec<'_> {
         self.hide_check(id).await?;
         let tenant = self.tenant();
         if let Some(whole) = self.store.hidden_whole(self.tx, tenant, id).await? {
-            let mut e =
-                BaseError::conflict("hide.inherited", "the object is hidden through its whole")
-                    .with("id", id.to_string());
+            let mut e = BaseError::conflict("hide.inherited", "the object is hidden through its whole").with("id", id.to_string());
             // the whole is named only to who may read it
             if self.store.readable_on(self.tx, self.ctx, whole).await? {
                 e = e.with("whole", whole.to_string());
             }
             return Err(e);
         }
-        let n = self
-            .tx
-            .execute(
-                "DELETE FROM object_hidden WHERE tenant_id=$1 AND object_id=$2",
-                &[&tenant, &id],
-            )
-            .await
-            .map_err(db)?;
+        let n = self.tx.execute("DELETE FROM object_hidden WHERE tenant_id=$1 AND object_id=$2", &[&tenant, &id]).await.map_err(db)?;
         if n > 0 {
-            crate::session::audit_line(
-                self.tx,
-                tenant,
-                self.txn,
-                0,
-                None,
-                None,
-                self.ctx.me(),
-                "unhide",
-                Some(&id.to_string()),
-            )
-            .await?;
+            crate::session::audit_line(self.tx, tenant, self.txn, 0, None, None, self.ctx.me(), "unhide", Some(&id.to_string())).await?;
         }
         Ok(())
     }
@@ -1813,46 +1401,29 @@ impl Exec<'_> {
             // a hidden object exists only for a caller who may hide it: whatever the operation,
             // the others get the answer for an unknown id
             Some(st) if st.deleted.is_none() => {
-                if self.ctx.hides
-                    && !self.new_objects.contains(&id)
-                    && !self
-                        .store
-                        .hidden_seen(self.tx, self.ctx, id, &st.places)
-                        .await?
-                {
+                if self.ctx.hides && !self.new_objects.contains(&id) && !self.store.hidden_seen(self.tx, self.ctx, id, &st.places).await? {
                     return Err(not_found(id));
                 }
                 Ok((st.rooms, st.places))
             }
-            _ => Err(BaseError::not_found("object.not_found", "object not found")
-                .with("id", id.to_string())),
+            _ => Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string())),
         }
     }
 
     /// Split values given per type to the types that define each attribute.
-    fn distribute(
-        &self,
-        given: &BTreeMap<String, Map<String, Value>>,
-        allowed: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, Map<String, Value>>> {
+    fn distribute(&self, given: &BTreeMap<String, Map<String, Value>>, allowed: &BTreeSet<String>) -> Result<BTreeMap<String, Map<String, Value>>> {
         let mut out: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
         for (t, attrs) in given {
             self.m.require_type(t)?;
             for (k, v) in attrs {
-                let def = self.m.defining_type(t, k).ok_or_else(|| {
-                    BaseError::invalid("attribute.unknown", "unknown attribute")
-                        .with("type", t.clone())
-                        .with("attribute", k.clone())
-                })?;
+                let def = self
+                    .m
+                    .defining_type(t, k)
+                    .ok_or_else(|| BaseError::invalid("attribute.unknown", "unknown attribute").with("type", t.clone()).with("attribute", k.clone()))?;
                 if !allowed.contains(&def.name) {
-                    return Err(
-                        BaseError::invalid("type.not_attached", "type is not attached")
-                            .with("type", def.name.clone()),
-                    );
+                    return Err(BaseError::invalid("type.not_attached", "type is not attached").with("type", def.name.clone()));
                 }
-                out.entry(def.name.clone())
-                    .or_default()
-                    .insert(k.clone(), v.clone());
+                out.entry(def.name.clone()).or_default().insert(k.clone(), v.clone());
             }
         }
         Ok(out)
@@ -1860,46 +1431,24 @@ impl Exec<'_> {
 
     async fn insert_type_row(&self, id: Uuid, t: &str, values: &Map<String, Value>) -> Result<()> {
         let def = self.m.require_type(t)?;
-        if let Some(k) = values
-            .keys()
-            .find(|k| !def.attributes.iter().any(|a| &a.name == *k))
-        {
-            return Err(BaseError::invalid("attribute.unknown", "unknown attribute")
-                .with("type", t)
-                .with("attribute", k.clone()));
+        if let Some(k) = values.keys().find(|k| !def.attributes.iter().any(|a| &a.name == *k)) {
+            return Err(BaseError::invalid("attribute.unknown", "unknown attribute").with("type", t).with("attribute", k.clone()));
         }
-        let mut cols = vec![
-            "tenant_id".to_string(),
-            "object_id".into(),
-            "valid_from".into(),
-        ];
-        let mut params: Vec<Param> =
-            vec![Box::new(self.tenant()), Box::new(id), Box::new(self.txn)];
+        let mut cols = vec!["tenant_id".to_string(), "object_id".into(), "valid_from".into()];
+        let mut params: Vec<Param> = vec![Box::new(self.tenant()), Box::new(id), Box::new(self.txn)];
         for a in &def.attributes {
-            let v = to_val(a, values.get(&a.name).unwrap_or(&Value::Null))
-                .map_err(|e| e.with("type", t))?;
+            let v = to_val(a, values.get(&a.name).unwrap_or(&Value::Null)).map_err(|e| e.with("type", t))?;
             cols.push(col(&a.name));
             params.push(param(&v, Col::of(&a.vt), a.list));
         }
         let ph: Vec<String> = (1..=cols.len()).map(|i| format!("${i}")).collect();
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
-            type_table(def),
-            cols.join(","),
-            ph.join(",")
-        );
+        let sql = format!("INSERT INTO {} ({}) VALUES ({})", type_table(def), cols.join(","), ph.join(","));
         self.tx.execute(&sql, &refs(&params)).await.map_err(db)?;
         Ok(())
     }
 
     /// New version of a type row with changed attributes and/or deletion mark.
-    async fn version_type_row(
-        &self,
-        id: Uuid,
-        t: &str,
-        changes: &Map<String, Value>,
-        deleted: Option<bool>,
-    ) -> Result<()> {
+    async fn version_type_row(&self, id: Uuid, t: &str, changes: &Map<String, Value>, deleted: Option<bool>) -> Result<()> {
         let def = self.m.require_type(t)?;
         let tb = type_table(def);
         let cur: Option<i64> = self
@@ -1909,23 +1458,16 @@ impl Exec<'_> {
             .map_err(db)?
             .map(|r| r.get(0));
         let Some(cur) = cur else {
-            return Err(
-                BaseError::invalid("type.not_attached", "type is not attached").with("type", t),
-            );
+            return Err(BaseError::invalid("type.not_attached", "type is not attached").with("type", t));
         };
-        let mut params: Vec<Param> =
-            vec![Box::new(self.tenant()), Box::new(id), Box::new(self.txn)];
+        let mut params: Vec<Param> = vec![Box::new(self.tenant()), Box::new(id), Box::new(self.txn)];
         let mut sets: Vec<(String, String)> = vec![];
         for (k, v) in changes {
             let a = def
                 .attributes
                 .iter()
                 .find(|a| &a.name == k)
-                .ok_or_else(|| {
-                    BaseError::invalid("attribute.unknown", "unknown attribute")
-                        .with("type", t)
-                        .with("attribute", k.clone())
-                })?;
+                .ok_or_else(|| BaseError::invalid("attribute.unknown", "unknown attribute").with("type", t).with("attribute", k.clone()))?;
             let val = to_val(a, v).map_err(|e| e.with("type", t))?;
             params.push(param(&val, Col::of(&a.vt), a.list));
             sets.push((col(k), format!("${}", params.len())));
@@ -1938,32 +1480,15 @@ impl Exec<'_> {
         if cur == self.txn {
             let mut assigns: Vec<String> = sets.iter().map(|(c, p)| format!("{c}={p}")).collect();
             assigns.push(format!("deleted_at={del_expr}"));
-            let sql = format!(
-                "UPDATE {tb} SET {} WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3",
-                assigns.join(",")
-            );
+            let sql = format!("UPDATE {tb} SET {} WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3", assigns.join(","));
             self.tx.execute(&sql, &refs(&params)).await.map_err(db)?;
             return Ok(());
         }
-        let mut cols = vec![
-            "tenant_id".to_string(),
-            "object_id".into(),
-            "valid_from".into(),
-            "deleted_at".into(),
-        ];
-        let mut exprs = vec![
-            "tenant_id".to_string(),
-            "object_id".into(),
-            "$3".into(),
-            del_expr,
-        ];
+        let mut cols = vec!["tenant_id".to_string(), "object_id".into(), "valid_from".into(), "deleted_at".into()];
+        let mut exprs = vec!["tenant_id".to_string(), "object_id".into(), "$3".into(), del_expr];
         for a in &def.attributes {
             let c = col(&a.name);
-            let e = sets
-                .iter()
-                .find(|(x, _)| *x == c)
-                .map(|(_, p)| p.clone())
-                .unwrap_or_else(|| c.clone());
+            let e = sets.iter().find(|(x, _)| *x == c).map(|(_, p)| p.clone()).unwrap_or_else(|| c.clone());
             cols.push(c);
             exprs.push(e);
         }
@@ -2042,12 +1567,7 @@ impl Exec<'_> {
                  WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL",
                 ref_table(r)
             );
-            for row in self
-                .tx
-                .query(&sql, &[&self.tenant(), &whole])
-                .await
-                .map_err(db)?
-            {
+            for row in self.tx.query(&sql, &[&self.tenant(), &whole]).await.map_err(db)? {
                 out.push(row.get(0));
             }
         }
@@ -2056,26 +1576,10 @@ impl Exec<'_> {
 
     /// End every active reference of `id` (both ends), except the room tree.
     async fn end_references(&self, id: Uuid) -> Result<()> {
-        for r in self
-            .m
-            .catalog
-            .references
-            .iter()
-            .filter(|r| r.name != "base:Room.parent")
-        {
-            let ends = if KEPT_AT_TARGET.contains(&r.name.as_str()) {
-                "a_id=$2"
-            } else {
-                "(a_id=$2 OR b_id=$2)"
-            };
-            let sql = format!(
-                "UPDATE {} SET valid_to=$3 WHERE tenant_id=$1 AND {ends} AND valid_to IS NULL",
-                ref_table(r)
-            );
-            self.tx
-                .execute(&sql, &[&self.tenant(), &id, &self.txn])
-                .await
-                .map_err(db)?;
+        for r in self.m.catalog.references.iter().filter(|r| r.name != "base:Room.parent") {
+            let ends = if KEPT_AT_TARGET.contains(&r.name.as_str()) { "a_id=$2" } else { "(a_id=$2 OR b_id=$2)" };
+            let sql = format!("UPDATE {} SET valid_to=$3 WHERE tenant_id=$1 AND {ends} AND valid_to IS NULL", ref_table(r));
+            self.tx.execute(&sql, &[&self.tenant(), &id, &self.txn]).await.map_err(db)?;
         }
         Ok(())
     }
@@ -2087,32 +1591,15 @@ impl Exec<'_> {
     async fn neighbours_split(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
         let (mut datum, mut lookup) = (vec![], vec![]);
         for r in &self.m.catalog.references {
-            let ends = if KEPT_AT_TARGET.contains(&r.name.as_str()) {
-                "a_id=$2"
-            } else {
-                "(a_id=$2 OR b_id=$2)"
-            };
+            let ends = if KEPT_AT_TARGET.contains(&r.name.as_str()) { "a_id=$2" } else { "(a_id=$2 OR b_id=$2)" };
             // `a_id = $2`: the neighbour is the target; otherwise the holder (always a datum)
             let sql = format!(
                 "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END, a_id=$2 FROM {} WHERE tenant_id=$1 AND {ends} AND valid_to IS NULL",
                 ref_table(r)
             );
-            for row in self
-                .tx
-                .query(&sql, &[&self.tenant(), &id])
-                .await
-                .map_err(db)?
-            {
-                let side = if row.get::<_, bool>(1) {
-                    Side::Target
-                } else {
-                    Side::Holder
-                };
-                if r.is_datum(side) {
-                    datum.push(row.get(0))
-                } else {
-                    lookup.push(row.get(0))
-                }
+            for row in self.tx.query(&sql, &[&self.tenant(), &id]).await.map_err(db)? {
+                let side = if row.get::<_, bool>(1) { Side::Target } else { Side::Holder };
+                if r.is_datum(side) { datum.push(row.get(0)) } else { lookup.push(row.get(0)) }
             }
         }
         Ok((datum, lookup))
@@ -2132,11 +1619,7 @@ impl Exec<'_> {
     }
 
     pub(crate) async fn hold(&mut self, ids: &[Uuid], strict: bool) -> Result<()> {
-        let mut want: Vec<Uuid> = ids
-            .iter()
-            .copied()
-            .filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i))
-            .collect();
+        let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
         want.sort();
         want.dedup();
         if want.is_empty() {
@@ -2168,44 +1651,18 @@ impl Exec<'_> {
     /// so a version or a link is never dated before the object it is about.
     async fn not_newer(&mut self, versions: &[(Uuid, i64)]) -> Result<()> {
         let newest = versions.iter().map(|v| v.1).max().unwrap_or(0);
-        if newest > self.txn
-            && self.locked.is_empty()
-            && self.touched.is_empty()
-            && self.new_objects.is_empty()
-            && self.links.is_empty()
-            && self.ends.is_empty()
-        {
+        if newest > self.txn && self.locked.is_empty() && self.touched.is_empty() && self.new_objects.is_empty() && self.links.is_empty() && self.ends.is_empty() {
             let tenant = self.tenant();
             let old = self.txn;
-            let new: i64 = self
-                .tx
-                .query_one("SELECT nextval('txn_seq')", &[])
-                .await
-                .map_err(db)?
-                .get(0);
-            self.tx
-                .execute(
-                    "UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2",
-                    &[&tenant, &old, &new],
-                )
-                .await
-                .map_err(db)?;
-            self.tx
-                .execute(
-                    "UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2",
-                    &[&tenant, &old, &new],
-                )
-                .await
-                .map_err(db)?;
+            let new: i64 = self.tx.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+            self.tx.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            self.tx.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
             self.txn = new;
         }
         if let Some((id, _)) = versions.iter().find(|v| v.1 > self.txn) {
-            return Err(BaseError::conflict(
-                "order.retry",
-                "a later order changed this object first",
-            )
-            .with("id", id.to_string())
-            .hint("repeat the order (with the same Idempotency-Key)"));
+            return Err(BaseError::conflict("order.retry", "a later order changed this object first")
+                .with("id", id.to_string())
+                .hint("repeat the order (with the same Idempotency-Key)"));
         }
         Ok(())
     }
@@ -2250,17 +1707,8 @@ impl Exec<'_> {
         let (_, path) = self.live(id).await?;
         let set = types_of(self.tx, tenant, id, None).await?;
         let tables = self.m.table_types(&set.keys().cloned().collect());
-        let t = tables
-            .into_iter()
-            .find(|t| {
-                self.m
-                    .type_def(t)
-                    .map(|d| d.content.is_some())
-                    .unwrap_or(false)
-            })
-            .ok_or_else(|| {
-                BaseError::invalid("type.no_such_part", "the object has no type with content")
-            })?;
+        let t = tables.into_iter().find(|t| self.m.type_def(t).map(|d| d.content.is_some()).unwrap_or(false))
+            .ok_or_else(|| BaseError::invalid("type.no_such_part", "the object has no type with content"))?;
         if !self.new_objects.contains(&id) {
             let r = self.check_on(Art::Write, &t, &path, id).await;
             self.hidden(id, r).await?;
@@ -2270,32 +1718,15 @@ impl Exec<'_> {
     }
 
     /// New content version of an object from a stored blob.
-    async fn set_content(
-        &mut self,
-        id: &str,
-        sha256: &String,
-        media_type: &String,
-        size: i64,
-        filename: &Option<String>,
-        staged: Option<&str>,
-    ) -> Result<()> {
+    async fn set_content(&mut self, id: &str, sha256: &String, media_type: &String, size: i64, filename: &Option<String>, staged: Option<&str>) -> Result<()> {
         let id = self.content_target(id).await?;
-        self.insert_content(id, sha256, media_type, size, filename, staged)
-            .await
+        self.insert_content(id, sha256, media_type, size, filename, staged).await
     }
 
     /// Write the content row; its trigger counts it in the tenant's blob and holds the blob's
     /// row, so the file is put in place (from `staged`, a staging id, if it is missing) while
     /// the collector cannot take it.
-    async fn insert_content(
-        &mut self,
-        id: Uuid,
-        sha256: &String,
-        media_type: &String,
-        size: i64,
-        filename: &Option<String>,
-        staged: Option<&str>,
-    ) -> Result<()> {
+    async fn insert_content(&mut self, id: Uuid, sha256: &String, media_type: &String, size: i64, filename: &Option<String>, staged: Option<&str>) -> Result<()> {
         let tenant = self.ctx.tenant;
         let media_type = &normalize_media_type(media_type);
         self.tx.execute("UPDATE content SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id, &self.txn]).await.map_err(db)?;
@@ -2310,8 +1741,7 @@ impl Exec<'_> {
             (Some(st), Some(fs)) => Some(fs.root().join("staging").join(st).join("data")),
             _ => None,
         };
-        self.store
-            .ensure_blob(tenant, sha256, size, src.as_deref())?;
+        self.store.ensure_blob(tenant, sha256, size, src.as_deref())?;
         self.touched.insert(id);
         Ok(())
     }
@@ -2343,10 +1773,7 @@ impl Exec<'_> {
         }
         match sr.fallback() {
             Some(f) => Ok((vec![self.resolve(f)?], vec![])),
-            None => Err(BaseError::conflict(
-                "create.no_rooms",
-                "the model object lies in no room of its own",
-            )),
+            None => Err(BaseError::conflict("create.no_rooms", "the model object lies in no room of its own")),
         }
     }
 
@@ -2370,33 +1797,19 @@ impl Exec<'_> {
         if wholes.is_empty() {
             return Ok(());
         }
-        let mine: BTreeSet<String> = types_of(self.tx, tenant, id, None)
-            .await?
-            .into_keys()
-            .collect();
+        let mine: BTreeSet<String> = types_of(self.tx, tenant, id, None).await?.into_keys().collect();
         for (name, w) in wholes {
-            let fits = self
-                .m
-                .ref_def(&name)
-                .is_some_and(|d| self.m.set_is_a(mine.iter(), &d.holder.type_name));
+            let fits = self.m.ref_def(&name).is_some_and(|d| self.m.set_is_a(mine.iter(), &d.holder.type_name));
             let reference = if fits {
                 name
             } else {
-                let theirs: BTreeSet<String> = types_of(self.tx, tenant, w, None)
-                    .await?
-                    .into_keys()
-                    .collect();
+                let theirs: BTreeSet<String> = types_of(self.tx, tenant, w, None).await?.into_keys().collect();
                 let cands: Vec<String> = self
                     .m
                     .catalog
                     .references
                     .iter()
-                    .filter(|r| {
-                        r.part_of
-                            && r.target.type_name != ANY
-                            && self.m.set_is_a(mine.iter(), &r.holder.type_name)
-                            && self.m.set_is_a(theirs.iter(), &r.target.type_name)
-                    })
+                    .filter(|r| r.part_of && r.target.type_name != ANY && self.m.set_is_a(mine.iter(), &r.holder.type_name) && self.m.set_is_a(theirs.iter(), &r.target.type_name))
                     .map(|r| r.name.clone())
                     .collect();
                 match cands.as_slice() {
@@ -2407,31 +1820,16 @@ impl Exec<'_> {
                 }
             };
             self.unnamed.insert(w);
-            let r = self
-                .link(&reference, &id.to_string(), &w.to_string(), &None)
-                .await;
+            let r = self.link(&reference, &id.to_string(), &w.to_string(), &None).await;
             hide_ids(r, &[w])?;
         }
         Ok(())
     }
 
     /// Link `from` to `to` over `reference` (operation `link`).
-    async fn link(
-        &mut self,
-        reference: &String,
-        from: &str,
-        to: &str,
-        rank: &Option<i32>,
-    ) -> Result<()> {
+    async fn link(&mut self, reference: &String, from: &str, to: &str, rank: &Option<i32>) -> Result<()> {
         let tenant = self.tenant();
-        let def = self
-            .m
-            .ref_def(reference)
-            .ok_or_else(|| {
-                BaseError::invalid("reference.unknown", "unknown reference")
-                    .with("reference", reference.clone())
-            })?
-            .clone();
+        let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
         self.check_managed([&def.holder.type_name])?;
         let a = self.resolve(from)?;
         let b = self.resolve(to)?;
@@ -2442,12 +1840,7 @@ impl Exec<'_> {
             // are rooms; anything else is refused like any end of the wrong type)
             for x in [a, b] {
                 if !types_of(self.tx, tenant, x, None).await?.contains_key(ROOM) {
-                    return Err(BaseError::invalid(
-                        "reference.wrong_type",
-                        "both ends of a room's parent link are rooms",
-                    )
-                    .with("reference", reference.clone())
-                    .with("type", ROOM));
+                    return Err(BaseError::invalid("reference.wrong_type", "both ends of a room's parent link are rooms").with("reference", reference.clone()).with("type", ROOM));
                 }
             }
             self.move_room(a, b).await?;
@@ -2470,29 +1863,16 @@ impl Exec<'_> {
         let (rooms_a, pa) = self.live(a).await?;
         let (rooms_b, pb) = self.live(b).await?;
         // an existing object put into the rooms of a whole must be readable (as `place`)
-        if def.part_of
-            && !self.new_objects.contains(&a)
-            && !self.store.readable_on(self.tx, self.ctx, a).await?
-        {
+        if def.part_of && !self.new_objects.contains(&a) && !self.store.readable_on(self.tx, self.ctx, a).await? {
             return Err(not_found(a));
         }
         let ta = types_of(self.tx, tenant, a, None).await?;
         let tb = types_of(self.tx, tenant, b, None).await?;
         if !self.m.set_is_a(ta.keys(), &def.holder.type_name) {
-            return Err(BaseError::invalid(
-                "reference.wrong_type",
-                "holder lacks the required type",
-            )
-            .with("reference", reference.clone())
-            .with("type", def.holder.type_name.clone()));
+            return Err(BaseError::invalid("reference.wrong_type", "holder lacks the required type").with("reference", reference.clone()).with("type", def.holder.type_name.clone()));
         }
         if !self.m.set_is_a(tb.keys(), &def.target.type_name) {
-            return Err(BaseError::invalid(
-                "reference.wrong_type",
-                "target lacks the required type",
-            )
-            .with("reference", reference.clone())
-            .with("type", def.target.type_name.clone()));
+            return Err(BaseError::invalid("reference.wrong_type", "target lacks the required type").with("reference", reference.clone()).with("type", def.target.type_name.clone()));
         }
         if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
             return Err(assignment_fixed());
@@ -2508,15 +1888,9 @@ impl Exec<'_> {
         if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
             return Err(membership_fixed());
         }
-        let r = self
-            .check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false)
-            .await;
+        let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await;
         let r = self.hidden(a, r).await;
-        let r = if def.is_datum(Side::Target) {
-            self.hidden(b, r).await
-        } else {
-            r
-        };
+        let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
         r?;
         // a room end of a placement rule or assurance: only the module's carrier (also a link
         // `sameWholeAs` makes)
@@ -2534,10 +1908,7 @@ impl Exec<'_> {
         // with it; whether it may be is checked at the end of the order (in any order of
         // link and freeze)
         if def.part_of && !self.new_objects.contains(&a) {
-            self.to_freeze
-                .attached
-                .entry(a)
-                .or_insert_with(|| pa.to_vec());
+            self.to_freeze.attached.entry(a).or_insert_with(|| pa.to_vec());
         }
         // a part lies where its whole lies: attaching an object that existed before the
         // order needs `place` in each room of the whole it does not lie in yet; checked
@@ -2548,21 +1919,13 @@ impl Exec<'_> {
             // and a person's personal room (an object without a room of its own yet takes the
             // whole's), and into a personal room only settings follow
             if !rooms_a.is_empty() {
-                let (from, to) = (
-                    self.zones_of_objects(&[a]).await?,
-                    self.zones_of_objects(&[b]).await?,
-                );
+                let (from, to) = (self.zones_of_objects(&[a]).await?, self.zones_of_objects(&[b]).await?);
                 self.check_park_boundary(from, to, a).await?;
             }
             let own = self.personal_of_objects(&[b]).await?;
             if !own.is_empty() {
                 for x in self.with_parts(a).await? {
-                    let explicit: Vec<String> = types_of(self.tx, tenant, x, None)
-                        .await?
-                        .into_iter()
-                        .filter(|(_, imp)| !*imp)
-                        .map(|(t, _)| t)
-                        .collect();
+                    let explicit: Vec<String> = types_of(self.tx, tenant, x, None).await?.into_iter().filter(|(_, imp)| !*imp).map(|(t, _)| t).collect();
                     for room in &own {
                         self.check_personal(*room, &explicit, x).await?;
                     }
@@ -2582,12 +1945,7 @@ impl Exec<'_> {
         // parts of the same type (a task in a task) nest at most as deep as rights reach
         // an object new in this order has no parts of its own yet
         let part = (!self.new_objects.contains(&a)).then_some(a);
-        if def.part_of
-            && !self
-                .store
-                .part_depth_ok(self.tx, tenant, &def, part, b)
-                .await?
-        {
+        if def.part_of && !self.store.part_depth_ok(self.tx, tenant, &def, part, b).await? {
             return Err(part_too_deep(&def));
         }
         let rid = Uuid::new_v4();
@@ -2603,41 +1961,23 @@ impl Exec<'_> {
         }
         self.links.push(rid);
         self.touched.insert(a);
-        if def.is_datum(Side::Target) {
-            self.touched.insert(b)
-        } else {
-            self.ends.insert(b)
-        };
+        if def.is_datum(Side::Target) { self.touched.insert(b) } else { self.ends.insert(b) };
         Ok(())
     }
 
     /// Create object `id` with `types` in `rooms` (each needs create there), the first room
     /// being where an assignment or a room lies.
-    async fn create_in(
-        &mut self,
-        id: Uuid,
-        rooms: &[Uuid],
-        types: &BTreeMap<String, Map<String, Value>>,
-    ) -> Result<()> {
+    async fn create_in(&mut self, id: Uuid, rooms: &[Uuid], types: &BTreeMap<String, Map<String, Value>>) -> Result<()> {
         let tenant = self.tenant();
-        let room = *rooms
-            .first()
-            .ok_or_else(|| BaseError::internal("create without a room"))?;
+        let room = *rooms.first().ok_or_else(|| BaseError::internal("create without a room"))?;
         // an assignment at a park room is reserved, before it is a write there (any type
         // that is one or brings one counts)
-        let bringing: BTreeSet<String> = types
-            .keys()
-            .filter(|t| self.m.type_def(t).is_some())
-            .cloned()
-            .collect();
+        let bringing: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
         let brought = self.m.implied_closure_in(&bringing, &self.ctx.inactive);
         self.check_managed(&brought)?;
         // a room lies in one parent, an assignment in one room
         if rooms.len() > 1 && (self.m.set_is_a(&brought, ASSIGNMENT) || brought.contains(ROOM)) {
-            return Err(BaseError::invalid(
-                "create.one_room",
-                "a room or an assignment lies in exactly one room",
-            ));
+            return Err(BaseError::invalid("create.one_room", "a room or an assignment lies in exactly one room"));
         }
         if self.m.set_is_a(&brought, ASSIGNMENT) {
             self.check_park_grant(room).await?;
@@ -2648,10 +1988,7 @@ impl Exec<'_> {
             paths.push(one(&anc_path(self.tx, tenant, *r).await?));
         }
         if types.is_empty() {
-            return Err(BaseError::invalid(
-                "order.no_types",
-                "an object needs at least one type",
-            ));
+            return Err(BaseError::invalid("order.no_types", "an object needs at least one type"));
         }
         let explicit: BTreeSet<String> = types.keys().cloned().collect();
         if !self.ctx.subject.kernel() {
@@ -2665,11 +2002,7 @@ impl Exec<'_> {
         }
         for t in &explicit {
             if self.m.require_type(t)?.is_abstract {
-                return Err(BaseError::invalid(
-                    "type.abstract",
-                    "abstract types cannot be attached",
-                )
-                .with("type", t.clone()));
+                return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", t.clone()));
             }
             self.active(t)?;
         }
@@ -2685,39 +2018,19 @@ impl Exec<'_> {
         }
         if self.m.set_is_a(&closure, ASSIGNMENT) {
             if explicit.len() > 1 || !explicit.contains(ASSIGNMENT) {
-                return Err(BaseError::invalid(
-                    "assignment.alone",
-                    "an assignment carries no other type",
-                ));
+                return Err(BaseError::invalid("assignment.alone", "an assignment carries no other type"));
             }
             let v = values.get(ASSIGNMENT).cloned().unwrap_or_default();
-            let profile = v.get("profile").and_then(Value::as_str).ok_or_else(|| {
-                BaseError::invalid("value.required", "an assignment names its profile")
-                    .with("attribute", "profile")
-            })?;
-            let profile_rooms = v
-                .get("profileRooms")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            self.check_grant(&grants::Grant {
-                profile: profile.to_string(),
-                room,
-                profile_rooms,
-            })
-            .await?;
+            let profile = v.get("profile").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("value.required", "an assignment names its profile").with("attribute", "profile"))?;
+            let profile_rooms = v.get("profileRooms").and_then(Value::as_bool).unwrap_or(false);
+            self.check_grant(&grants::Grant { profile: profile.to_string(), room, profile_rooms }).await?;
         }
         self.tx
-            .execute(
-                "INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)",
-                &[&tenant, &id, &self.ctx.me(), &self.txn],
-            )
+            .execute("INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &self.ctx.me(), &self.txn])
             .await
             .map_err(db)?;
         self.tx
-            .execute(
-                "INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)",
-                &[&tenant, &id, &self.txn],
-            )
+            .execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &self.txn])
             .await
             .map_err(db)?;
         for r in rooms {
@@ -2727,13 +2040,11 @@ impl Exec<'_> {
                 .map_err(db)?;
         }
         for t in &closure {
-            self.set_type_entry(id, t, !explicit.contains(t), false)
-                .await?;
+            self.set_type_entry(id, t, !explicit.contains(t), false).await?;
         }
         let empty = Map::new();
         for t in &tables {
-            self.insert_type_row(id, t, values.get(t).unwrap_or(&empty))
-                .await?;
+            self.insert_type_row(id, t, values.get(t).unwrap_or(&empty)).await?;
         }
         self.new_objects.insert(id);
         self.touched.insert(id);
@@ -2758,30 +2069,17 @@ impl Exec<'_> {
         let tenant = self.tenant();
         self.check_delegated(op).await?;
         match op {
-            Op::Create {
-                local,
-                room,
-                types,
-                same_rooms_as,
-                same_whole_as,
-            } => {
+            Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
                 let id = Uuid::new_v4();
                 if let Some(l) = local {
                     if self.local.insert(l.clone(), id).is_some() {
-                        return Err(BaseError::invalid(
-                            "order.duplicate_ref",
-                            "local reference used twice",
-                        )
-                        .with("ref", l.clone()));
+                        return Err(BaseError::invalid("order.duplicate_ref", "local reference used twice").with("ref", l.clone()));
                     }
                 }
                 // the rooms: given, those of a model object (never named in an answer), or the root
                 let (rooms, hidden) = match (room, same_rooms_as) {
                     (Some(_), Some(_)) => {
-                        return Err(BaseError::invalid(
-                            "create.room_and_same_rooms",
-                            "give either `room` or `sameRoomsAs`, not both",
-                        ));
+                        return Err(BaseError::invalid("create.room_and_same_rooms", "give either `room` or `sameRoomsAs`, not both"));
                     }
                     (_, Some(sr)) => self.same_rooms(sr).await?,
                     (Some(r), None) => (vec![self.resolve(r)?], vec![]),
@@ -2819,28 +2117,17 @@ impl Exec<'_> {
                 for (t, changes) in &values {
                     self.version_type_row(id, t, changes, None).await?;
                 }
-                if values
-                    .iter()
-                    .any(|(t, changes)| changes.keys().any(|k| self.store.search_relevant(t, k)))
-                {
+                if values.iter().any(|(t, changes)| changes.keys().any(|k| self.store.search_relevant(t, k))) {
                     self.searched.insert(id);
                 }
                 self.touched.insert(id);
             }
-            Op::Attach {
-                id,
-                type_name,
-                values,
-            } => {
+            Op::Attach { id, type_name, values } => {
                 self.active(type_name)?;
                 // an object becomes a room only when it is created as one (it needs a place in
                 // the room tree); likewise it stops being one only when it is deleted
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
-                    return Err(BaseError::conflict(
-                        "object.fixed_room",
-                        "an object becomes a room only when it is created as one",
-                    )
-                    .with("type", type_name.clone()));
+                    return Err(BaseError::conflict("object.fixed_room", "an object becomes a room only when it is created as one").with("type", type_name.clone()));
                 }
                 if self.m.is_a(type_name, ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
@@ -2859,26 +2146,13 @@ impl Exec<'_> {
                 let (_, path) = self.live(id).await?;
                 let def = self.m.require_type(type_name)?;
                 if def.is_abstract {
-                    return Err(BaseError::invalid(
-                        "type.abstract",
-                        "abstract types cannot be attached",
-                    )
-                    .with("type", type_name.clone()));
+                    return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", type_name.clone()));
                 }
                 let cur = types_of(self.tx, tenant, id, None).await?;
                 if cur.get(type_name) == Some(&false) {
-                    return Err(BaseError::conflict(
-                        "type.already_attached",
-                        "type already attached",
-                    )
-                    .with("type", type_name.clone()));
+                    return Err(BaseError::conflict("type.already_attached", "type already attached").with("type", type_name.clone()));
                 }
-                let explicit: BTreeSet<String> = cur
-                    .iter()
-                    .filter(|(_, imp)| !**imp)
-                    .map(|(t, _)| t.clone())
-                    .chain([type_name.clone()])
-                    .collect();
+                let explicit: BTreeSet<String> = cur.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t.clone()).chain([type_name.clone()]).collect();
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
                 // an object becomes an assignment only when it is created as one, and an
                 // assignment carries nothing else (also through a type that brings one)
@@ -2888,8 +2162,7 @@ impl Exec<'_> {
                 self.check_managed(closure.iter().filter(|t| !cur.contains_key(*t)))?;
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
-                let given: BTreeMap<String, Map<String, Value>> =
-                    [(type_name.clone(), values.clone())].into();
+                let given: BTreeMap<String, Map<String, Value>> = [(type_name.clone(), values.clone())].into();
                 let vals = self.distribute(&given, &new_tables)?;
                 // a conditional create decides on the end state of the order, as for a new object
                 let mut need: BTreeSet<&String> = [type_name].into();
@@ -2932,11 +2205,7 @@ impl Exec<'_> {
             }
             Op::Detach { id, type_name } => {
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
-                    return Err(BaseError::conflict(
-                        "object.fixed_room",
-                        "a room stays a room until it is deleted",
-                    )
-                    .with("type", type_name.clone()));
+                    return Err(BaseError::conflict("object.fixed_room", "a room stays a room until it is deleted").with("type", type_name.clone()));
                 }
                 if self.m.is_a(type_name, ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
@@ -2951,75 +2220,35 @@ impl Exec<'_> {
                 }
                 match cur.get(type_name) {
                     Some(false) => {}
-                    Some(true) => {
-                        return Err(BaseError::invalid(
-                            "type.implied",
-                            "implied types are detached with the type that implies them",
-                        )
-                        .with("type", type_name.clone()));
-                    }
-                    None => {
-                        return Err(
-                            BaseError::invalid("type.not_attached", "type is not attached")
-                                .with("type", type_name.clone()),
-                        );
-                    }
+                    Some(true) => return Err(BaseError::invalid("type.implied", "implied types are detached with the type that implies them").with("type", type_name.clone())),
+                    None => return Err(BaseError::invalid("type.not_attached", "type is not attached").with("type", type_name.clone())),
                 }
-                let r = self
-                    .check_on(
-                        if GRANT_TYPES.contains(&type_name.as_str()) {
-                            Art::Grant
-                        } else {
-                            Art::Delete
-                        },
-                        type_name,
-                        &path,
-                        id,
-                    )
-                    .await;
+                let r = self.check_on(if GRANT_TYPES.contains(&type_name.as_str()) { Art::Grant } else { Art::Delete }, type_name, &path, id).await;
                 self.hidden(id, r).await?;
                 self.not_frozen(id, None).await?;
-                let explicit: BTreeSet<String> = cur
-                    .iter()
-                    .filter(|(t, imp)| !**imp && *t != type_name)
-                    .map(|(t, _)| t.clone())
-                    .collect();
+                let explicit: BTreeSet<String> = cur.iter().filter(|(t, imp)| !**imp && *t != type_name).map(|(t, _)| t.clone()).collect();
                 if explicit.is_empty() {
-                    return Err(BaseError::invalid(
-                        "type.last",
-                        "the last type cannot be detached; delete the object instead",
-                    ));
+                    return Err(BaseError::invalid("type.last", "the last type cannot be detached; delete the object instead"));
                 }
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
                 self.check_managed(cur.keys().filter(|t| !closure.contains(*t)))?;
                 // a drone account stays one: it is deactivated or deleted, never turned into an
                 // account that may grant rights
                 if cur.contains_key(DRONE_ACCOUNT) && !closure.contains(DRONE_ACCOUNT) {
-                    return Err(BaseError::invalid(
-                        "account.drone_fixed",
-                        "a drone account cannot stop being one",
-                    )
-                    .with("type", type_name.clone())
-                    .hint("deactivate or delete the drone account instead"));
+                    return Err(BaseError::invalid("account.drone_fixed", "a drone account cannot stop being one").with("type", type_name.clone()).hint("deactivate or delete the drone account instead"));
                 }
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
                 // dropping the type that carries the content is refused while an online office
                 // edits the file
-                if old_tables.difference(&new_tables).any(|t| {
-                    self.store
-                        .model
-                        .type_def(t)
-                        .is_some_and(|d| d.content.is_some())
-                }) {
+                if old_tables.difference(&new_tables).any(|t| self.store.model.type_def(t).is_some_and(|d| d.content.is_some())) {
                     self.check_content_lease(&[id]).await?;
                 }
                 for t in cur.keys().filter(|t| !closure.contains(*t)) {
                     self.set_type_entry(id, t, cur[t], true).await?;
                 }
                 for t in old_tables.difference(&new_tables) {
-                    self.version_type_row(id, t, &Map::new(), Some(true))
-                        .await?;
+                    self.version_type_row(id, t, &Map::new(), Some(true)).await?;
                 }
                 self.touched.insert(id);
                 self.detached.insert(id);
@@ -3035,35 +2264,20 @@ impl Exec<'_> {
                 // what the module sync created for a module (its records, the rooms and carriers it
                 // registered) ends only with the module sync
                 if let Err(e) = self.check_managed(first_types.keys()) {
-                    if !self.new_objects.contains(&id)
-                        && !self.store.readable_on(self.tx, self.ctx, id).await?
-                    {
+                    if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
                         return Err(not_found(id));
                     }
                     return Err(e);
                 }
                 // a drone account with an approved or running deployment stays until an operator
                 // stops the deployment
-                if self.m.set_is_a(first_types.keys(), "base:Account")
-                    && !self.new_objects.contains(&id)
-                {
-                    if let Some(d) = self
-                        .store
-                        .active_deployment_of(self.tx, tenant, Some(id))
-                        .await?
-                    {
+                if self.m.set_is_a(first_types.keys(), "base:Account") && !self.new_objects.contains(&id) {
+                    if let Some(d) = self.store.active_deployment_of(self.tx, tenant, Some(id)).await? {
                         return Err(crate::hosts::deployment_active(d));
                     }
                     // a host's controller account goes only with a replacement of the account
                     if crate::hosts::is_host_account(self.tx, self.m, tenant, id).await? {
-                        return Err(BaseError::conflict(
-                            "host.active",
-                            "this account is the controller account of a host",
-                        )
-                        .with("account", id.to_string())
-                        .hint(
-                            "replace the host's account with POST /v1/operator/hosts/{id}/account",
-                        ));
+                        return Err(BaseError::conflict("host.active", "this account is the controller account of a host").with("account", id.to_string()).hint("replace the host's account with POST /v1/operator/hosts/{id}/account"));
                     }
                 }
                 let is_room = first_types.contains_key(ROOM);
@@ -3097,18 +2311,10 @@ impl Exec<'_> {
                 // object carries (explicit ones; implied types go with them); a block at any of its
                 // rooms stops it
                 let now_types = types_of(self.tx, tenant, id, None).await?;
-                let granting: Vec<&str> = GRANT_TYPES
-                    .iter()
-                    .copied()
-                    .filter(|t| self.m.set_is_a(now_types.keys(), t))
-                    .collect();
+                let granting: Vec<&str> = GRANT_TYPES.iter().copied().filter(|t| self.m.set_is_a(now_types.keys(), t)).collect();
                 if !granting.is_empty() {
                     for t in granting {
-                        let r = if t == ASSIGNMENT {
-                            self.check_ending(id).await
-                        } else {
-                            self.check_on(Art::Grant, t, &path, id).await
-                        };
+                        let r = if t == ASSIGNMENT { self.check_ending(id).await } else { self.check_on(Art::Grant, t, &path, id).await };
                         self.hidden(id, r).await?;
                         // taking a member out of a group: the limits of granting for what the
                         // group gives
@@ -3135,15 +2341,9 @@ impl Exec<'_> {
                 }
                 // a room is deleted only without child rooms and without a live object that lies
                 // only there; other objects lose their placement there
-                if types_of(self.tx, tenant, id, None)
-                    .await?
-                    .contains_key(ROOM)
-                {
+                if types_of(self.tx, tenant, id, None).await?.contains_key(ROOM) {
                     if id == self.ctx.root {
-                        return Err(BaseError::invalid(
-                            "room.root_fixed",
-                            "the root room cannot be deleted",
-                        ));
+                        return Err(BaseError::invalid("room.root_fixed", "the root room cannot be deleted"));
                     }
                     // deleting a room a room end of a rule or assurance points at unlinks that end
                     self.check_room_end_delete(id).await?;
@@ -3212,10 +2412,7 @@ impl Exec<'_> {
                 // the row of the room stays: purging the account finds the room and its settings
                 // through it
                 for x in cascade.into_iter().chain(own) {
-                    if state_of(self.tx, tenant, x, None)
-                        .await?
-                        .is_none_or(|s| s.deleted.is_some())
-                    {
+                    if state_of(self.tx, tenant, x, None).await?.is_none_or(|s| s.deleted.is_some()) {
                         continue;
                     }
                     self.version_state(x, true).await?;
@@ -3228,9 +2425,7 @@ impl Exec<'_> {
             }
             Op::Freeze { id } => {
                 let id = self.resolve(id)?;
-                if !self.new_objects.contains(&id)
-                    && !self.store.readable_on(self.tx, self.ctx, id).await?
-                {
+                if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
                     return Err(not_found(id));
                 }
                 self.lock_parts(&[id], false).await?;
@@ -3250,12 +2445,7 @@ impl Exec<'_> {
                     }
                     let set = types_of(self.tx, tenant, x, None).await?;
                     if let Some(t) = self.m.no_freeze(set.keys()) {
-                        return Err(BaseError::conflict(
-                            "object.no_freeze",
-                            "an object with this type cannot be frozen",
-                        )
-                        .with("id", x.to_string())
-                        .with("type", t));
+                        return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen").with("id", x.to_string()).with("type", t));
                     }
                 }
                 self.to_freeze.marked.insert(id);
@@ -3275,16 +2465,10 @@ impl Exec<'_> {
                 let target = self.resolve(room)?;
                 self.check_managed_object(id).await?;
                 // an object the caller cannot read does not exist for it (whatever it is)
-                if !self.new_objects.contains(&id)
-                    && !self.store.readable_on(self.tx, self.ctx, id).await?
-                {
-                    return Err(BaseError::not_found("object.not_found", "object not found")
-                        .with("id", id.to_string()));
+                if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                    return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
                 }
-                if types_of(self.tx, tenant, id, None)
-                    .await?
-                    .contains_key(ROOM)
-                {
+                if types_of(self.tx, tenant, id, None).await?.contains_key(ROOM) {
                     // a room moves with its subtree: it is hung under the target
                     self.move_room(id, target).await?;
                     return Ok(());
@@ -3292,13 +2476,7 @@ impl Exec<'_> {
                 let from = match from {
                     Some(f) => self.resolve(f)?,
                     None => {
-                        let own: Vec<Uuid> = self
-                            .placements(id)
-                            .await?
-                            .into_iter()
-                            .filter(|(_, o)| o.is_empty())
-                            .map(|(r, _)| r)
-                            .collect();
+                        let own: Vec<Uuid> = self.placements(id).await?.into_iter().filter(|(_, o)| o.is_empty()).map(|(r, _)| r).collect();
                         match own.as_slice() {
                             [one] => *one,
                             _ => return Err(BaseError::invalid("move.from_required", "the object lies in several rooms of its own; name the one it leaves").with("id", id.to_string()).hint("give `from`")),
@@ -3322,29 +2500,13 @@ impl Exec<'_> {
                 self.check_managed_object(id).await?;
                 self.remove(id, r).await?;
             }
-            Op::Link {
-                reference,
-                from,
-                to,
-                rank,
-            } => {
+            Op::Link { reference, from, to, rank } => {
                 self.link(reference, from, to, rank).await?;
             }
-            Op::Content {
-                id,
-                media_type,
-                filename,
-                ticket,
-                upload,
-                base64,
-            } => match (ticket.as_ref().or(upload.as_ref()), base64) {
+            Op::Content { id, media_type, filename, ticket, upload, base64 } => match (ticket.as_ref().or(upload.as_ref()), base64) {
                 (Some(t), None) => {
                     if ticket.is_some() && upload.is_some() {
-                        return Err(BaseError::invalid(
-                            "content.source",
-                            "give either `ticket` or `upload`, not both",
-                        )
-                        .hint("`upload` is the older name of `ticket`"));
+                        return Err(BaseError::invalid("content.source", "give either `ticket` or `upload`, not both").hint("`upload` is the older name of `ticket`"));
                     }
                     // rights first: a ticket is taken only by an order that may write the object
                     let target = self.content_target(id).await?;
@@ -3352,38 +2514,24 @@ impl Exec<'_> {
                     let (sha, size) = (up.sha256, up.size);
                     // what the order says wins; otherwise what the upload was sent with
                     let mt = media_type.clone().or(up.media_type).ok_or_else(|| {
-                        BaseError::invalid(
-                            "content.media_type_missing",
-                            "the content needs a media type",
-                        )
-                        .hint("give `mediaType` in the order or with the upload")
+                        BaseError::invalid("content.media_type_missing", "the content needs a media type").hint("give `mediaType` in the order or with the upload")
                     })?;
                     let filename = filename.clone().or(up.filename);
-                    self.insert_content(target, &sha, &mt, size, &filename, None)
-                        .await?;
+                    self.insert_content(target, &sha, &mt, size, &filename, None).await?;
                 }
                 (None, Some(b64)) => {
                     use base64::Engine as _;
                     let data = base64::engine::general_purpose::STANDARD
                         .decode(b64.as_bytes())
-                        .map_err(|_| {
-                            BaseError::invalid("content.bad_base64", "content is not valid base64")
-                        })?;
+                        .map_err(|_| BaseError::invalid("content.bad_base64", "content is not valid base64"))?;
                     if let Some(limit) = self.inline_limit
-                        && data.len() > limit
-                    {
-                        return Err(BaseError::invalid("content.inline_too_large", "content as base64 is limited")
+                        && data.len() > limit {
+                            return Err(BaseError::invalid("content.inline_too_large", "content as base64 is limited")
                                 .hint("upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`")
                                 .with("limit", limit.to_string()));
-                    }
+                        }
                     // rights first; the bytes wait in the staging area until the order commits
-                    let mt = media_type.clone().ok_or_else(|| {
-                        BaseError::invalid(
-                            "content.media_type_missing",
-                            "the content needs a media type",
-                        )
-                        .hint("give `mediaType`")
-                    })?;
+                    let mt = media_type.clone().ok_or_else(|| BaseError::invalid("content.media_type_missing", "the content needs a media type").hint("give `mediaType`"))?;
                     let target = self.content_target(id).await?;
                     let (sha, staged) = self.store.stage_bytes(self.tx, &data).await?;
                     let size = data.len() as i64;
@@ -3391,96 +2539,43 @@ impl Exec<'_> {
                     if let Some(st) = &staged {
                         self.promote.push((st.clone(), sha.clone()));
                     }
-                    self.insert_content(target, &sha, &mt, size, filename, staged.as_deref())
-                        .await?;
+                    self.insert_content(target, &sha, &mt, size, filename, staged.as_deref()).await?;
                     self.warnings.push(json!({"warning": "content.inline_deprecated", "description": "content as base64 is deprecated; upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`"}));
                 }
-                _ => {
-                    return Err(BaseError::invalid(
-                        "content.source",
-                        "give exactly one of `ticket` or `base64`",
-                    )
-                    .hint(
-                        "upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`",
-                    ));
-                }
+                _ => return Err(BaseError::invalid("content.source", "give exactly one of `ticket` or `base64`").hint("upload the file (POST /v1/upload-tokens) and pass its ticket as `ticket`")),
             },
-            Op::SetContent {
-                id,
-                sha256,
-                media_type,
-                size,
-                filename,
-                staged,
-            } => {
+            Op::SetContent { id, sha256, media_type, size, filename, staged } => {
                 if let Some(st) = staged {
                     self.promote.push((st.clone(), sha256.clone()));
                 }
-                self.set_content(id, sha256, media_type, *size, filename, staged.as_deref())
-                    .await?;
+                self.set_content(id, sha256, media_type, *size, filename, staged.as_deref()).await?;
             }
             Op::Text { .. } | Op::SetText { .. } => {
                 let (id, text_type, content): (&String, &String, Option<&String>) = match op {
-                    Op::Text {
-                        id,
-                        text_type,
-                        content,
-                    } => (id, text_type, content.as_ref()),
-                    Op::SetText {
-                        id,
-                        text_type,
-                        content,
-                    } => (id, text_type, Some(content)),
+                    Op::Text { id, text_type, content } => (id, text_type, content.as_ref()),
+                    Op::SetText { id, text_type, content } => (id, text_type, Some(content)),
                     _ => unreachable!(),
                 };
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
-                let def = self
-                    .m
-                    .text_type(text_type)
-                    .ok_or_else(|| {
-                        BaseError::invalid("text.unknown_type", "unknown text type")
-                            .with("textType", text_type.clone())
-                    })?
-                    .clone();
+                let def = self.m.text_type(text_type).ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type.clone()))?.clone();
                 let (_, path) = self.live(id).await?;
                 let set = types_of(self.tx, tenant, id, None).await?;
-                if !self
-                    .m
-                    .table_types(&set.keys().cloned().collect())
-                    .contains(&def.owner)
-                {
-                    return Err(BaseError::invalid(
-                        "type.no_such_part",
-                        "the object has no type with this text",
-                    )
-                    .with("textType", text_type.clone()));
+                if !self.m.table_types(&set.keys().cloned().collect()).contains(&def.owner) {
+                    return Err(BaseError::invalid("type.no_such_part", "the object has no type with this text").with("textType", text_type.clone()));
                 }
                 let frozen = self.is_frozen(id).await?;
                 if def.derived {
                     // a derived text: `derive`, or on an object not frozen `write` as well
                     let new = self.new_objects.contains(&id);
                     if !new || frozen {
-                        let write =
-                            !frozen && self.allowed_on(Art::Write, &def.owner, &path, id).await?;
-                        let ok =
-                            write || self.allowed_on(Art::Derive, &def.owner, &path, id).await?;
+                        let write = !frozen && self.allowed_on(Art::Write, &def.owner, &path, id).await?;
+                        let ok = write || self.allowed_on(Art::Derive, &def.owner, &path, id).await?;
                         // `derive` does not cover reading: an object the caller cannot read does not exist for it
-                        if ok
-                            && !write
-                            && !new
-                            && !self.store.readable_on(self.tx, self.ctx, id).await?
-                        {
+                        if ok && !write && !new && !self.store.readable_on(self.tx, self.ctx, id).await? {
                             return Err(not_found(id));
                         }
-                        let r = if ok {
-                            Ok(())
-                        } else {
-                            Err(denied(
-                                if frozen { Art::Derive } else { Art::Write },
-                                &def.owner,
-                            ))
-                        };
+                        let r = if ok { Ok(()) } else { Err(denied(if frozen { Art::Derive } else { Art::Write }, &def.owner)) };
                         self.hidden(id, r).await?;
                     }
                 } else {
@@ -3497,11 +2592,7 @@ impl Exec<'_> {
                 let Some(content) = content else {
                     // `content: null` ends the text; ending a text that is not there is an error
                     if ended == 0 {
-                        return Err(BaseError::not_found(
-                            "text.none",
-                            "the object has no such text",
-                        )
-                        .with("textType", text_type.clone()));
+                        return Err(BaseError::not_found("text.none", "the object has no such text").with("textType", text_type.clone()));
                     }
                     self.touched.insert(id);
                     if def.search {
@@ -3524,42 +2615,19 @@ impl Exec<'_> {
                     self.searched.insert(id);
                 }
             }
-            Op::Unlink {
-                reference,
-                id,
-                end: Some(end),
-                target,
-            } => {
+            Op::Unlink { reference, id, end: Some(end), target } => {
                 let obj = self.resolve(id)?;
                 let set = types_of(self.tx, tenant, obj, None).await?;
                 let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
-                let def = self
-                    .m
-                    .ref_def(&st.reference)
-                    .ok_or_else(|| BaseError::internal("checked reference"))?
-                    .clone();
+                let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
                 self.check_managed([&def.holder.type_name])?;
-                let (this, other) = if st.from_holder {
-                    ("a_id", "b_id")
-                } else {
-                    ("b_id", "a_id")
-                };
+                let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
                 let want = target.as_deref().map(|t| self.resolve(t)).transpose()?;
                 // the object and every other end in one sorted batch (no crosswise waiting); with
                 // the object locked no link can be added at it, so the links read afterwards are
                 // exactly the ones ended (and the ones the hooks saw)
-                let others_sql = format!(
-                    "SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL",
-                    ref_table(&def)
-                );
-                let others: Vec<Uuid> = self
-                    .tx
-                    .query(&others_sql, &[&tenant, &obj, &want])
-                    .await
-                    .map_err(db)?
-                    .iter()
-                    .map(|r| r.get(0))
-                    .collect();
+                let others_sql = format!("SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL", ref_table(&def));
+                let others: Vec<Uuid> = self.tx.query(&others_sql, &[&tenant, &obj, &want]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
                 let mut all = others.clone();
                 all.push(obj);
                 // ends of the other side are data when the object holds the reference and the
@@ -3567,16 +2635,8 @@ impl Exec<'_> {
                 let others_datum = !st.from_holder || def.is_datum(Side::Target);
                 let this_datum = st.from_holder || def.is_datum(Side::Target);
                 let (mut lock, mut hold) = (vec![], vec![]);
-                if this_datum {
-                    lock.push(obj)
-                } else {
-                    hold.push(obj)
-                }
-                if others_datum {
-                    lock.extend(others)
-                } else {
-                    hold.extend(others)
-                }
+                if this_datum { lock.push(obj) } else { hold.push(obj) }
+                if others_datum { lock.extend(others) } else { hold.extend(others) }
                 let strict = def.target.min > 0 || def.target.max.is_some();
                 self.lock(&lock).await?;
                 self.hold(&hold, strict).await?;
@@ -3590,58 +2650,20 @@ impl Exec<'_> {
                     .await
                     .map_err(db)?;
                 if rows.is_empty() && want.is_some() {
-                    return Err(BaseError::not_found(
-                        "reference.not_found",
-                        "no such link at this end",
-                    )
-                    .with("end", end.clone()));
+                    return Err(BaseError::not_found("reference.not_found", "no such link at this end").with("end", end.clone()));
                 }
                 // an end linked meanwhile (before the object was locked) is locked as well
-                let late: Vec<Uuid> = rows
-                    .iter()
-                    .map(|r| r.get::<_, Uuid>(1))
-                    .filter(|o| !all.contains(o))
-                    .collect();
-                if others_datum {
-                    self.lock(&late).await?
-                } else {
-                    self.hold(&late, strict).await?
-                }
+                let late: Vec<Uuid> = rows.iter().map(|r| r.get::<_, Uuid>(1)).filter(|o| !all.contains(o)).collect();
+                if others_datum { self.lock(&late).await? } else { self.hold(&late, strict).await? }
                 for r in rows {
                     let lid: Uuid = r.get(0);
-                    Box::pin(self.apply(&Op::Unlink {
-                        reference: Some(def.name.clone()),
-                        id: lid.to_string(),
-                        end: None,
-                        target: None,
-                    }))
-                    .await?;
+                    Box::pin(self.apply(&Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None })).await?;
                 }
             }
-            Op::Unlink {
-                reference,
-                id,
-                end: None,
-                ..
-            } => {
-                let reference = reference.as_ref().ok_or_else(|| {
-                    BaseError::invalid(
-                        "order.unlink_form",
-                        "unlink names a link by `reference` and `id`, or an end by `id` and `end`",
-                    )
-                })?;
-                let id = &Uuid::parse_str(id).map_err(|_| {
-                    BaseError::invalid("reference.bad_id", "a link id is a UUID")
-                        .hint("to end links without their ids, give `end`")
-                })?;
-                let def = self
-                    .m
-                    .ref_def(reference)
-                    .ok_or_else(|| {
-                        BaseError::invalid("reference.unknown", "unknown reference")
-                            .with("reference", reference.clone())
-                    })?
-                    .clone();
+            Op::Unlink { reference, id, end: None, .. } => {
+                let reference = reference.as_ref().ok_or_else(|| BaseError::invalid("order.unlink_form", "unlink names a link by `reference` and `id`, or an end by `id` and `end`"))?;
+                let id = &Uuid::parse_str(id).map_err(|_| BaseError::invalid("reference.bad_id", "a link id is a UUID").hint("to end links without their ids, give `end`"))?;
+                let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
                 self.check_managed([&def.holder.type_name])?;
                 let tb = ref_table(&def);
                 let row = self
@@ -3674,22 +2696,8 @@ impl Exec<'_> {
                 }
                 self.lock_link(&def, a, b).await?;
                 // the reference may have ended while this order waited for its ends
-                if self
-                    .tx
-                    .query_opt(
-                        &format!(
-                            "SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"
-                        ),
-                        &[&tenant, id],
-                    )
-                    .await
-                    .map_err(db)?
-                    .is_none()
-                {
-                    return Err(
-                        BaseError::not_found("reference.not_found", "reference not found")
-                            .with("id", id.to_string()),
-                    );
+                if self.tx.query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id]).await.map_err(db)?.is_none() {
+                    return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
                 }
                 if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
                     return Err(assignment_fixed());
@@ -3701,17 +2709,10 @@ impl Exec<'_> {
                 let (_, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb_types = types_of(self.tx, tenant, b, None).await?;
-                self.check_operator_holder(&def.name, a, b, &tb_types)
-                    .await?;
-                let r = self
-                    .check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true)
-                    .await;
+                self.check_operator_holder(&def.name, a, b, &tb_types).await?;
+                let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
                 let r = self.hidden(a, r).await;
-                let r = if def.is_datum(Side::Target) {
-                    self.hidden(b, r).await
-                } else {
-                    r
-                };
+                let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
                 r?;
                 self.check_room_end(&def.name).await?;
                 self.not_frozen(a, None).await?;
@@ -3727,11 +2728,7 @@ impl Exec<'_> {
                 }
                 self.unlinked.push(*id);
                 self.touched.insert(a);
-                if def.is_datum(Side::Target) {
-                    self.touched.insert(b)
-                } else {
-                    self.ends.insert(b)
-                };
+                if def.is_datum(Side::Target) { self.touched.insert(b) } else { self.ends.insert(b) };
             }
         }
         Ok(())
@@ -3745,13 +2742,7 @@ impl Exec<'_> {
             return Ok(());
         }
         let tenant = self.tenant();
-        self.tx
-            .execute(
-                "SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR SHARE",
-                &[&tenant, &room],
-            )
-            .await
-            .map_err(db)?;
+        self.tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR SHARE", &[&tenant, &room]).await.map_err(db)?;
         let alive = self
             .tx
             .query_opt(
@@ -3763,11 +2754,7 @@ impl Exec<'_> {
             .map_err(db)?
             .is_some();
         if !alive {
-            return Err(
-                BaseError::not_found("room.unknown", "the room does not exist (any more)")
-                    .with("room", room.to_string())
-                    .hint("choose a room that exists; GET /v1/rooms lists them"),
-            );
+            return Err(BaseError::not_found("room.unknown", "the room does not exist (any more)").with("room", room.to_string()).hint("choose a room that exists; GET /v1/rooms lists them"));
         }
         if !self.ctx.subject.kernel() {
             let parks = self.parks_of_rooms(&[room]).await?;
@@ -3850,29 +2837,17 @@ impl Exec<'_> {
         let tenant = self.tenant();
         let new = self.new_objects.contains(&id);
         if !new && !self.store.readable_on(self.tx, self.ctx, id).await? {
-            return Err(BaseError::not_found("object.not_found", "object not found")
-                .with("id", id.to_string()));
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         }
         let types = types_of(self.tx, tenant, id, None).await?;
-        if [ROOM, "base:Group", GROUP_MEMBERSHIP, ASSIGNMENT]
-            .iter()
-            .any(|t| types.contains_key(*t))
-        {
-            return Err(BaseError::conflict(
-                "object.fixed_room",
-                "rooms, groups, memberships and assignments lie in exactly one room",
-            )
-            .with("id", id.to_string())
-            .hint("move a room with `move`; a membership lies in the room of its group"));
+        if [ROOM, "base:Group", GROUP_MEMBERSHIP, ASSIGNMENT].iter().any(|t| types.contains_key(*t)) {
+            return Err(BaseError::conflict("object.fixed_room", "rooms, groups, memberships and assignments lie in exactly one room").with("id", id.to_string()).hint("move a room with `move`; a membership lies in the room of its group"));
         }
         let parts = self.with_parts(id).await?;
         self.lock_placing(&parts).await?;
         self.hold_target_room(target).await?;
         // neither between the tree and a park room or a person's own room, nor between those
-        let (from, to) = (
-            self.zones_of_objects(&[id]).await?,
-            self.zones_of_rooms(&[target]).await?,
-        );
+        let (from, to) = (self.zones_of_objects(&[id]).await?, self.zones_of_rooms(&[target]).await?);
         self.check_park_boundary(from, to, id).await?;
         if !self.ctx.subject.kernel() {
             for module in self.parks_of_rooms(&[target]).await? {
@@ -3883,13 +2858,7 @@ impl Exec<'_> {
         let (rooms, _) = self.live(id).await?;
         let path = anc_path(self.tx, tenant, target).await?;
         self.check_placing(id, Art::Place, &path).await?;
-        if rooms.contains(&target)
-            && self
-                .placements(id)
-                .await?
-                .iter()
-                .any(|(r, o)| *r == target && o.is_empty())
-        {
+        if rooms.contains(&target) && self.placements(id).await?.iter().any(|(r, o)| *r == target && o.is_empty()) {
             return Ok(());
         }
         self.add_placement(id, target, "").await?;
@@ -3904,21 +2873,12 @@ impl Exec<'_> {
     /// types; never its last placement, never one only a whole gives it; its parts follow.
     async fn remove(&mut self, id: Uuid, room: Uuid) -> Result<()> {
         let tenant = self.tenant();
-        if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await?
-        {
-            return Err(BaseError::not_found("object.not_found", "object not found")
-                .with("id", id.to_string()));
+        if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         }
         let types = types_of(self.tx, tenant, id, None).await?;
-        if [ROOM, "base:Group", GROUP_MEMBERSHIP, ASSIGNMENT]
-            .iter()
-            .any(|t| types.contains_key(*t))
-        {
-            return Err(BaseError::conflict(
-                "object.fixed_room",
-                "rooms, groups, memberships and assignments lie in exactly one room",
-            )
-            .with("id", id.to_string()));
+        if [ROOM, "base:Group", GROUP_MEMBERSHIP, ASSIGNMENT].iter().any(|t| types.contains_key(*t)) {
+            return Err(BaseError::conflict("object.fixed_room", "rooms, groups, memberships and assignments lie in exactly one room").with("id", id.to_string()));
         }
         let parts = self.with_parts(id).await?;
         self.lock_placing(&parts).await?;
@@ -3929,10 +2889,7 @@ impl Exec<'_> {
         }
         let here = self.placements(id).await?;
         if !here.iter().any(|(r, o)| *r == room && o.is_empty()) {
-            if let Some((_, o)) = here
-                .iter()
-                .find(|(r, o)| *r == room && o.starts_with("rule:"))
-            {
+            if let Some((_, o)) = here.iter().find(|(r, o)| *r == room && o.starts_with("rule:")) {
                 let rule = o.trim_start_matches("rule:").to_string();
                 return Err(BaseError::conflict("placement.owned", "the object lies in this room through a placement rule; it leaves when the rule no longer holds")
                     .with("id", id.to_string())
@@ -3940,26 +2897,12 @@ impl Exec<'_> {
                     .with("rule", rule));
             }
             if here.iter().any(|(r, _)| *r == room) {
-                return Err(BaseError::conflict(
-                    "placement.owned",
-                    "the object lies in this room through its whole; it leaves with it",
-                )
-                .with("id", id.to_string())
-                .with("room", room.to_string()));
+                return Err(BaseError::conflict("placement.owned", "the object lies in this room through its whole; it leaves with it").with("id", id.to_string()).with("room", room.to_string()));
             }
-            return Err(BaseError::conflict(
-                "object.not_in_room",
-                "the object does not lie in this room",
-            )
-            .with("id", id.to_string())
-            .with("room", room.to_string()));
+            return Err(BaseError::conflict("object.not_in_room", "the object does not lie in this room").with("id", id.to_string()).with("room", room.to_string()));
         }
         if !here.iter().any(|(r, o)| !(*r == room && o.is_empty())) {
-            return Err(
-                BaseError::conflict("object.last_room", "the object would lie in no room")
-                    .with("id", id.to_string())
-                    .hint("place it in another room first, or use `move`"),
-            );
+            return Err(BaseError::conflict("object.last_room", "the object would lie in no room").with("id", id.to_string()).hint("place it in another room first, or use `move`"));
         }
         self.close_placement(id, room, "").await?;
         self.touched.insert(id);
@@ -3981,23 +2924,16 @@ impl Exec<'_> {
         self.hold_target_room(parent).await?;
         // a room of this order is created in its parent: only a later move is a crossing
         if !self.new_objects.contains(&child) {
-            let (from, to) = (
-                self.zones_of_rooms(&[child]).await?,
-                self.zones_of_rooms(&[parent]).await?,
-            );
+            let (from, to) = (self.zones_of_rooms(&[child]).await?, self.zones_of_rooms(&[parent]).await?);
             self.check_park_boundary(from, to, child).await?;
         }
-        if !self.new_objects.contains(&child)
-            && !self.store.readable_on(self.tx, self.ctx, child).await?
-        {
-            return Err(BaseError::not_found("object.not_found", "object not found")
-                .with("id", child.to_string()));
+        if !self.new_objects.contains(&child) && !self.store.readable_on(self.tx, self.ctx, child).await? {
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", child.to_string()));
         }
         let (_, places) = self.live(child).await?;
         let to = one(&anc_path(self.tx, tenant, parent).await?);
         let new = self.new_objects.contains(&child);
-        let placed = self.ctx.subject.may(Art::Place, ROOM, &to)
-            || (new && self.ctx.subject.may(Art::Create, ROOM, &to));
+        let placed = self.ctx.subject.may(Art::Place, ROOM, &to) || (new && self.ctx.subject.may(Art::Create, ROOM, &to));
         if !placed {
             return Err(denied(if new { Art::Create } else { Art::Place }, ROOM).with("room", parent.to_string()).hint(
                 "hanging a room under a parent needs `place` on rooms (`base:Room`) in the new parent (`create` on rooms there for a room of the same order)",
@@ -4008,32 +2944,20 @@ impl Exec<'_> {
             return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
         }
         let parent_places = self.live(parent).await.map(|(_, p)| p).unwrap_or_default();
-        if !self
-            .store
-            .may_obj(self.tx, self.ctx, Art::Read, ROOM, &parent_places, parent)
-            .await?
-            && !self.ctx.subject.guardian
-        {
+        if !self.store.may_obj(self.tx, self.ctx, Art::Read, ROOM, &parent_places, parent).await? && !self.ctx.subject.guardian {
             return Err(denied(Art::Read, ROOM));
         }
         if child == self.ctx.root {
-            return Err(
-                BaseError::invalid("room.root_fixed", "the root room has no parent")
-                    .with("room", child.to_string()),
-            );
+            return Err(BaseError::invalid("room.root_fixed", "the root room has no parent").with("room", child.to_string()));
         }
         let cycle = self
             .tx
-            .query_opt(
-                "SELECT 1 FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND anc_id=$3",
-                &[&tenant, &parent, &child],
-            )
+            .query_opt("SELECT 1 FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND anc_id=$3", &[&tenant, &parent, &child])
             .await
             .map_err(db)?
             .is_some();
         if cycle {
-            return Err(BaseError::invalid("room.cycle", "rooms must form a tree")
-                .with("room", child.to_string()));
+            return Err(BaseError::invalid("room.cycle", "rooms must form a tree").with("room", child.to_string()));
         }
         self.reparent(child, parent).await
     }
@@ -4049,30 +2973,20 @@ impl Exec<'_> {
     /// A type of object `id` (any it carries, implied ones and supertypes included) on which a
     /// block stops `art` at one of `places`.
     async fn blocked_types(&self, art: Art, id: Uuid, places: &Places) -> Result<Option<String>> {
-        self.store
-            .blocked_on(self.tx, self.ctx, art, id, places)
-            .await
+        self.store.blocked_on(self.tx, self.ctx, art, id, places).await
     }
 
     /// Candidate types for a right at one end of a reference: the end type, or for `*` every
     /// table type of the object.
     fn end_candidates(&self, need: &str, types: &BTreeMap<String, bool>) -> Vec<String> {
-        if need == ANY {
-            self.m
-                .table_types(&types.keys().cloned().collect())
-                .into_iter()
-                .collect()
-        } else {
-            vec![need.to_string()]
-        }
+        if need == ANY { self.m.table_types(&types.keys().cloned().collect()).into_iter().collect() } else { vec![need.to_string()] }
     }
 
     /// May the caller write (create, for an object of this order) the object at this end?
     async fn may_write_end(&self, need: &str, (id, path, types): End3<'_>) -> Result<bool> {
         for t in self.end_candidates(need, types) {
             let ok = if self.new_objects.contains(&id) {
-                self.ctx.subject.may(Art::Create, &t, path)
-                    || self.ctx.subject.may(Art::Write, &t, path)
+                self.ctx.subject.may(Art::Create, &t, path) || self.ctx.subject.may(Art::Write, &t, path)
             } else {
                 self.allowed_on(Art::Write, &t, path, id).await?
             };
@@ -4091,9 +3005,7 @@ impl Exec<'_> {
             return Ok(true);
         }
         for t in self.m.table_types(&types.keys().cloned().collect()) {
-            if (need == ANY || types.contains_key(&t) || self.m.is_a(&t, need))
-                && self.allowed_on(Art::Read, &t, path, id).await?
-            {
+            if (need == ANY || types.contains_key(&t) || self.m.is_a(&t, need)) && self.allowed_on(Art::Read, &t, path, id).await? {
                 return Ok(true);
             }
         }
@@ -4109,13 +3021,7 @@ impl Exec<'_> {
     ///   on the member.
     /// Writing data never grants rights: profiles at rooms decide who may write which object,
     /// and the tenant administrator who gets a profile.
-    async fn check_link_rights(
-        &self,
-        def: &RefDef,
-        a: End3<'_>,
-        b: End3<'_>,
-        unlink: bool,
-    ) -> Result<()> {
+    async fn check_link_rights(&self, def: &RefDef, a: End3<'_>, b: End3<'_>, unlink: bool) -> Result<()> {
         let (holder, target) = (&def.holder.type_name, &def.target.type_name);
         if def.name == ASSIGNMENT_HOLDER {
             // the limits of granting were checked when the assignment was created; the holder
@@ -4136,13 +3042,7 @@ impl Exec<'_> {
             // a datum end is part of its object's data: write (create for an object of this
             // order) to link and to unlink; a lookup end is a search aid: read to link (none at
             // the caller's own account or groups), nothing to unlink
-            let art = |id: Uuid| {
-                if self.new_objects.contains(&id) {
-                    Art::Create
-                } else {
-                    Art::Write
-                }
-            };
+            let art = |id: Uuid| if self.new_objects.contains(&id) { Art::Create } else { Art::Write };
             if !self.may_write_end(holder, a).await? {
                 return Err(denied(art(a.0), holder));
             }
@@ -4167,20 +3067,13 @@ impl Exec<'_> {
              WHERE x.tenant_id=$1 AND x.{this}=$2 AND x.valid_to IS NULL",
             ref_table(r)
         );
-        Ok(self
-            .tx
-            .query_one(&sql, &[&self.tenant(), &id])
-            .await
-            .map_err(db)?
-            .get(0))
+        Ok(self.tx.query_one(&sql, &[&self.tenant(), &id]).await.map_err(db)?.get(0))
     }
 
     /// A room whose parent link ended in this order without a new one keeps lying where it lies:
     /// the link to its parent is made again.
     async fn restore_parent_links(&mut self) -> Result<()> {
-        let Some(def) = self.m.ref_def(ROOM_PARENT) else {
-            return Ok(());
-        };
+        let Some(def) = self.m.ref_def(ROOM_PARENT) else { return Ok(()) };
         let tb = ref_table(def);
         let tenant = self.tenant();
         // only rooms whose parent link ended in this order
@@ -4189,10 +3082,7 @@ impl Exec<'_> {
         }
         let cand: Vec<Uuid> = self
             .tx
-            .query(
-                &format!("SELECT a_id FROM {tb} WHERE tenant_id=$1 AND id = ANY($2)"),
-                &[&tenant, &self.unlinked],
-            )
+            .query(&format!("SELECT a_id FROM {tb} WHERE tenant_id=$1 AND id = ANY($2)"), &[&tenant, &self.unlinked])
             .await
             .map_err(db)?
             .iter()
@@ -4233,10 +3123,7 @@ impl Exec<'_> {
                 Some(st) if st.deleted.is_none() => {}
                 _ => continue, // deleted objects only matter for their neighbours
             }
-            let set: BTreeSet<String> = types_of(self.tx, tenant, id, None)
-                .await?
-                .into_keys()
-                .collect();
+            let set: BTreeSet<String> = types_of(self.tx, tenant, id, None).await?.into_keys().collect();
             for t in &set {
                 let def = self.m.require_type(t)?;
                 let req = &def.requires;
@@ -4267,29 +3154,14 @@ impl Exec<'_> {
             if self.detached.contains(&id) {
                 // references that need a type the object no longer has
                 for r in &self.m.catalog.references {
-                    for (side, col_this, need) in [
-                        (Side::Holder, "a_id", &r.holder.type_name),
-                        (Side::Target, "b_id", &r.target.type_name),
-                    ] {
+                    for (side, col_this, need) in [(Side::Holder, "a_id", &r.holder.type_name), (Side::Target, "b_id", &r.target.type_name)] {
                         if need == ANY || self.m.set_is_a(&set, need) {
                             continue;
                         }
-                        let sql = format!(
-                            "SELECT count(*) FROM {} WHERE tenant_id=$1 AND {col_this}=$2 AND valid_to IS NULL",
-                            ref_table(r)
-                        );
-                        let n: i64 = self
-                            .tx
-                            .query_one(&sql, &[&tenant, &id])
-                            .await
-                            .map_err(db)?
-                            .get(0);
+                        let sql = format!("SELECT count(*) FROM {} WHERE tenant_id=$1 AND {col_this}=$2 AND valid_to IS NULL", ref_table(r));
+                        let n: i64 = self.tx.query_one(&sql, &[&tenant, &id]).await.map_err(db)?.get(0);
                         if n > 0 {
-                            let end = if side == Side::Holder {
-                                &r.holder.end
-                            } else {
-                                &r.target.end
-                            };
+                            let end = if side == Side::Holder { &r.holder.end } else { &r.target.end };
                             violations.push(json!({"error_id": "reference.type_lost", "object": id, "reference": r.name, "end": end, "count": n, "type": need}));
                         }
                     }
@@ -4300,17 +3172,9 @@ impl Exec<'_> {
             Ok(())
         } else {
             // a violation at a room or whole taken from a model object is reported without it
-            let mut e = BaseError::conflict(
-                "integrity.violated",
-                "the end state violates integrity rules",
-            );
+            let mut e = BaseError::conflict("integrity.violated", "the end state violates integrity rules");
             let n = violations.len();
-            violations.retain(|v| {
-                v.get("object")
-                    .and_then(|o| o.as_str())
-                    .and_then(|o| Uuid::parse_str(o).ok())
-                    .is_none_or(|o| !self.unnamed.contains(&o))
-            });
+            violations.retain(|v| v.get("object").and_then(|o| o.as_str()).and_then(|o| Uuid::parse_str(o).ok()).is_none_or(|o| !self.unnamed.contains(&o)));
             if violations.len() < n {
                 e = e.with("unnamed", (n - violations.len()).to_string());
             }
@@ -4323,14 +3187,8 @@ impl Exec<'_> {
 mod media_type_tests {
     #[test]
     fn media_types_are_stored_lower_case_without_parameters() {
-        assert_eq!(
-            super::normalize_media_type("Text/Plain; charset=UTF-8"),
-            "text/plain"
-        );
-        assert_eq!(
-            super::normalize_media_type(" application/PDF "),
-            "application/pdf"
-        );
+        assert_eq!(super::normalize_media_type("Text/Plain; charset=UTF-8"), "text/plain");
+        assert_eq!(super::normalize_media_type(" application/PDF "), "application/pdf");
         assert_eq!(super::normalize_media_type(""), "application/octet-stream");
     }
 }
@@ -4347,74 +3205,40 @@ pub(crate) struct UniqueCheck {
 }
 
 /// The uniqueness checks the objects `ids` are subject to.
-pub(crate) async fn unique_checks<C: GenericClient>(
-    m: &i3cm_core::Model,
-    tx: &C,
-    tenant: Uuid,
-    ids: &BTreeSet<Uuid>,
-) -> Result<Vec<UniqueCheck>> {
+pub(crate) async fn unique_checks<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, ids: &BTreeSet<Uuid>) -> Result<Vec<UniqueCheck>> {
     let mut checks = vec![];
     for id in ids {
-        let Some(st) = state_of(tx, tenant, *id, None).await? else {
-            continue;
-        };
+        let Some(st) = state_of(tx, tenant, *id, None).await? else { continue };
         if st.deleted.is_some() {
             continue;
         }
         let set: BTreeSet<String> = types_of(tx, tenant, *id, None).await?.into_keys().collect();
         for room in st.rooms.iter().copied() {
-            for t in m.table_types(&set) {
-                let def = m.require_type(&t)?;
-                for a in def
-                    .attributes
-                    .iter()
-                    .filter(|a| a.unique_in.as_deref() == Some("room") && !a.list)
-                {
-                    checks.push(UniqueCheck {
-                        key: format!("{tenant}|{t}|{}|{room}", a.name),
-                        id: *id,
-                        t: t.clone(),
-                        attr: a.name.clone(),
-                        room,
-                        carrier: None,
-                    });
-                }
-                // declared on the class: among the objects carrying this type only
-                for a in &def.unique_in_room {
-                    let Some(owner) = m.defining_type(&t, a) else {
-                        continue;
-                    };
-                    checks.push(UniqueCheck {
-                        key: format!("{tenant}|{t}|{a}|{room}"),
-                        id: *id,
-                        t: owner.name.clone(),
-                        attr: a.clone(),
-                        room,
-                        carrier: Some(t.clone()),
-                    });
-                }
+        for t in m.table_types(&set) {
+            let def = m.require_type(&t)?;
+            for a in def.attributes.iter().filter(|a| a.unique_in.as_deref() == Some("room") && !a.list) {
+                checks.push(UniqueCheck { key: format!("{tenant}|{t}|{}|{room}", a.name), id: *id, t: t.clone(), attr: a.name.clone(), room, carrier: None });
             }
+            // declared on the class: among the objects carrying this type only
+            for a in &def.unique_in_room {
+                let Some(owner) = m.defining_type(&t, a) else { continue };
+                checks.push(UniqueCheck { key: format!("{tenant}|{t}|{a}|{room}"), id: *id, t: owner.name.clone(), attr: a.clone(), room, carrier: Some(t.clone()) });
+            }
+        }
         }
     }
     Ok(checks)
 }
 
 /// Another current object in the room with the same value, if any.
-async fn unique_other<C: GenericClient>(
-    m: &i3cm_core::Model,
-    tx: &C,
-    tenant: Uuid,
-    u: &UniqueCheck,
-) -> Result<Option<Uuid>> {
+async fn unique_other<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, u: &UniqueCheck) -> Result<Option<Uuid>> {
     let tb = type_table(m.require_type(&u.t)?);
     let c = crate::schema::col(&u.attr);
     // with a carrier type: only the other objects that carry it count
     let only = match &u.carrier {
         Some(ct) => {
             let ctb = type_table(m.require_type(ct)?);
-            format!(
-                " AND EXISTS (SELECT 1 FROM {ctb} z WHERE z.tenant_id=x.tenant_id AND z.object_id=x.object_id AND z.valid_to IS NULL AND z.deleted_at IS NULL)"
-            )
+            format!(" AND EXISTS (SELECT 1 FROM {ctb} z WHERE z.tenant_id=x.tenant_id AND z.object_id=x.object_id AND z.valid_to IS NULL AND z.deleted_at IS NULL)")
         }
         None => String::new(),
     };
@@ -4436,12 +3260,7 @@ async fn unique_other<C: GenericClient>(
 /// lock (a concurrent order is not seen): `error_id`, the existing object `id` (only if `ctx` may
 /// read it), `object` (the object checked), `type`, `attribute`, `room`. The check at the end of
 /// the order stays the one that decides.
-pub async fn unique_conflicts<C: GenericClient>(
-    store: &crate::Store,
-    tx: &C,
-    ctx: &Ctx,
-    ids: &BTreeSet<Uuid>,
-) -> Result<Vec<Value>> {
+pub async fn unique_conflicts<C: GenericClient>(store: &crate::Store, tx: &C, ctx: &Ctx, ids: &BTreeSet<Uuid>) -> Result<Vec<Value>> {
     let mut out = vec![];
     for u in unique_checks(&store.model, tx, ctx.tenant, ids).await? {
         if let Some(o) = unique_other(&store.model, tx, ctx.tenant, &u).await? {

@@ -1,7 +1,7 @@
 //! Conversion of core values to driver parameters.
 
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use i3cm_core::values::{Col, Val};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio_postgres::types::ToSql;
@@ -51,8 +51,5 @@ fn null(col: Col, list: bool) -> Param {
 }
 
 pub fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
-    params
-        .iter()
-        .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-        .collect()
+    params.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect()
 }

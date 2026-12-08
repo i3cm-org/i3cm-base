@@ -16,12 +16,9 @@
 //! `/.i3cm-errors`.
 
 use crate::api::{Api, Child};
-use fuser::{
-    Errno, FileAttr, FileHandle, FileType, FopenFlags, Generation, INodeNo, OpenFlags, ReplyAttr,
-    ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen, Request,
-};
-use i3cm_tools::{Named, Slot, fs_name, project};
-use serde_json::{Value, json};
+use i3cm_tools::{fs_name, project, Named, Slot};
+use fuser::{Errno, FileAttr, FileHandle, FileType, FopenFlags, Generation, INodeNo, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen, Request};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
@@ -46,43 +43,19 @@ const INST_NAME: &str = "_installed";
 #[derive(Debug, Clone)]
 enum Kind {
     Root,
-    Dir {
-        aspect: String,
-        node: String,
-    },
-    File {
-        aspect: String,
-        node: String,
-        name: String,
-    },
-    Index {
-        aspect: String,
-        node: String,
-        dir: String,
-    },
+    Dir { aspect: String, node: String },
+    File { aspect: String, node: String, name: String },
+    Index { aspect: String, node: String, dir: String },
     /// Created here, sent on close (drop into a folder).
-    New {
-        aspect: String,
-        folder: String,
-        name: String,
-    },
+    New { aspect: String, folder: String, name: String },
     Errors,
     /// `/_registry`, `/_registry/<name>`, `/_installed`.
     Registry,
-    RegistryName {
-        name: String,
-    },
+    RegistryName { name: String },
     Installed,
     /// A version of an entry (`version` none for `latest`), or an install: its JSON.
-    Offer {
-        name: String,
-        version: Option<String>,
-        body: Arc<Vec<u8>>,
-    },
-    Install {
-        id: String,
-        body: Arc<Vec<u8>>,
-    },
+    Offer { name: String, version: Option<String>, body: Arc<Vec<u8>> },
+    Install { id: String, body: Arc<Vec<u8>> },
 }
 
 /// A file being written.
@@ -153,10 +126,7 @@ fn chrono_like_parse(t: &str) -> Option<i64> {
     let mut secs = days * 86400 + h * 3600 + mi * 60 + s;
     let rest = &t[19..];
     let rest = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
-    if let Some(off) = rest
-        .get(0..6)
-        .filter(|o| o.starts_with('+') || o.starts_with('-'))
-    {
+    if let Some(off) = rest.get(0..6).filter(|o| o.starts_with('+') || o.starts_with('-')) {
         let sign = if off.starts_with('-') { -1 } else { 1 };
         secs -= sign * (n(&off[1..3])? * 3600 + n(&off[4..6])? * 60);
     }
@@ -166,31 +136,9 @@ fn chrono_like_parse(t: &str) -> Option<i64> {
 impl Fs {
     pub fn new(api: Api, ttl: Duration) -> Fs {
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        let mut st = State {
-            next_dir: DIR_BASE,
-            next_new: NEW_BASE,
-            ..Default::default()
-        };
-        st.inodes.insert(
-            1,
-            Ino {
-                kind: Kind::Root,
-                dir: true,
-                size: 0,
-                nlink: 1,
-                mtime: SystemTime::now(),
-                parent: 1,
-                path: "/".into(),
-            },
-        );
-        Fs {
-            api,
-            ttl,
-            uid,
-            gid,
-            started: SystemTime::now(),
-            st: Mutex::new(st),
-        }
+        let mut st = State { next_dir: DIR_BASE, next_new: NEW_BASE, ..Default::default() };
+        st.inodes.insert(1, Ino { kind: Kind::Root, dir: true, size: 0, nlink: 1, mtime: SystemTime::now(), parent: 1, path: "/".into() });
+        Fs { api, ttl, uid, gid, started: SystemTime::now(), st: Mutex::new(st) }
     }
 
     fn attr(&self, id: u64, i: &Ino) -> FileAttr {
@@ -202,18 +150,8 @@ impl Fs {
             mtime: i.mtime,
             ctime: i.mtime,
             crtime: i.mtime,
-            kind: if i.dir {
-                FileType::Directory
-            } else {
-                FileType::RegularFile
-            },
-            perm: if i.dir {
-                0o755
-            } else if matches!(i.kind, Kind::Errors) {
-                0o444
-            } else {
-                0o644
-            },
+            kind: if i.dir { FileType::Directory } else { FileType::RegularFile },
+            perm: if i.dir { 0o755 } else if matches!(i.kind, Kind::Errors) { 0o444 } else { 0o644 },
             nlink: i.nlink,
             uid: self.uid,
             gid: self.gid,
@@ -234,31 +172,12 @@ impl Fs {
     }
 
     fn child_path(parent: &str, name: &str) -> String {
-        if parent == "/" {
-            format!("/{name}")
-        } else {
-            format!("{parent}/{name}")
-        }
+        if parent == "/" { format!("/{name}") } else { format!("{parent}/{name}") }
     }
 
     /// Register the entries of a listing and return (name, node id).
-    fn register(
-        &self,
-        st: &mut State,
-        parent: u64,
-        ppath: &str,
-        aspect: &str,
-        children: &[Child],
-    ) -> Vec<(String, u64)> {
-        let named: Vec<Named> = children
-            .iter()
-            .map(|c| Named {
-                name: &c.name,
-                file: c.file,
-                fallback: c.fallback_name.as_deref(),
-                key: &c.node,
-            })
-            .collect();
+    fn register(&self, st: &mut State, parent: u64, ppath: &str, aspect: &str, children: &[Child]) -> Vec<(String, u64)> {
+        let named: Vec<Named> = children.iter().map(|c| Named { name: &c.name, file: c.file, fallback: c.fallback_name.as_deref(), key: &c.node }).collect();
         let entries = project(&named);
         let mut out = vec![];
         for (name, slot) in entries.iter().cloned() {
@@ -267,75 +186,22 @@ impl Fs {
                     let c = &children[i];
                     let path = Self::child_path(ppath, &name);
                     let id = Self::dir_id(st, &path);
-                    (
-                        id,
-                        Ino {
-                            kind: Kind::Dir {
-                                aspect: aspect.into(),
-                                node: c.node.clone(),
-                            },
-                            dir: true,
-                            size: 0,
-                            nlink: 1,
-                            mtime: time(&c.changed_at, self.started),
-                            parent,
-                            path,
-                        },
-                    )
+                    (id, Ino { kind: Kind::Dir { aspect: aspect.into(), node: c.node.clone() }, dir: true, size: 0, nlink: 1, mtime: time(&c.changed_at, self.started), parent, path })
                 }
                 Slot::Index(i) => {
                     let c = &children[i];
                     let obj = c.id.is_some() && c.node.starts_with("o:");
-                    let dir = i3cm_tools::dir_name(&entries, i)
-                        .unwrap_or(&c.name)
-                        .to_string();
+                    let dir = i3cm_tools::dir_name(&entries, i).unwrap_or(&c.name).to_string();
                     // under another name than the server assumed, the index links differ: own inode
-                    let id = if dir == c.name {
-                        c.ino
-                            .unwrap_or_else(|| i3cm_tools::ino(&["i", aspect, &c.node]))
-                    } else {
-                        i3cm_tools::ino(&["i", aspect, &c.node, &dir])
-                    };
-                    let kind = Kind::Index {
-                        aspect: aspect.into(),
-                        node: c.node.clone(),
-                        dir,
-                    };
-                    (
-                        id,
-                        Ino {
-                            kind,
-                            dir: false,
-                            size: c.size.unwrap_or(0),
-                            nlink: if obj { 2 } else { 1 },
-                            mtime: time(&c.changed_at, self.started),
-                            parent,
-                            path: String::new(),
-                        },
-                    )
+                    let id = if dir == c.name { c.ino.unwrap_or_else(|| i3cm_tools::ino(&["i", aspect, &c.node])) } else { i3cm_tools::ino(&["i", aspect, &c.node, &dir]) };
+                    let kind = Kind::Index { aspect: aspect.into(), node: c.node.clone(), dir };
+                    (id, Ino { kind, dir: false, size: c.size.unwrap_or(0), nlink: if obj { 2 } else { 1 }, mtime: time(&c.changed_at, self.started), parent, path: String::new() })
                 }
                 Slot::File(i) => {
                     let c = &children[i];
-                    let id = c.ino.unwrap_or_else(|| {
-                        i3cm_tools::ino(&["f", aspect, &c.node, &c.display_name])
-                    });
-                    let kind = Kind::File {
-                        aspect: aspect.into(),
-                        node: c.node.clone(),
-                        name: c.display_name.clone(),
-                    };
-                    (
-                        id,
-                        Ino {
-                            kind,
-                            dir: false,
-                            size: c.size.unwrap_or(0),
-                            nlink: 2,
-                            mtime: time(&c.changed_at, self.started),
-                            parent,
-                            path: String::new(),
-                        },
-                    )
+                    let id = c.ino.unwrap_or_else(|| i3cm_tools::ino(&["f", aspect, &c.node, &c.display_name]));
+                    let kind = Kind::File { aspect: aspect.into(), node: c.node.clone(), name: c.display_name.clone() };
+                    (id, Ino { kind, dir: false, size: c.size.unwrap_or(0), nlink: 2, mtime: time(&c.changed_at, self.started), parent, path: String::new() })
                 }
             };
             st.inodes.insert(id, ino);
@@ -349,10 +215,9 @@ impl Fs {
         let (kind, path) = {
             let st = self.st.lock().unwrap();
             if let Some((t, l)) = st.listings.get(&dir)
-                && t.elapsed() < self.ttl
-            {
-                return Ok(l.clone());
-            }
+                && t.elapsed() < self.ttl {
+                    return Ok(l.clone());
+                }
             let i = st.inodes.get(&dir).ok_or(Errno::ENOENT)?;
             if !i.dir {
                 return Err(Errno::ENOTDIR);
@@ -369,76 +234,20 @@ impl Fs {
                     let fname = fs_name(&name);
                     let path = Self::child_path("/", &fname);
                     let id = Self::dir_id(&mut st, &path);
-                    st.inodes.insert(
-                        id,
-                        Ino {
-                            kind: Kind::Dir {
-                                aspect: name.clone(),
-                                node: String::new(),
-                            },
-                            dir: true,
-                            size: 0,
-                            nlink: 1,
-                            mtime: self.started,
-                            parent: 1,
-                            path,
-                        },
-                    );
+                    st.inodes.insert(id, Ino { kind: Kind::Dir { aspect: name.clone(), node: String::new() }, dir: true, size: 0, nlink: 1, mtime: self.started, parent: 1, path });
                     out.push((fname.clone(), id));
-                    let iid = a["ino"]
-                        .as_u64()
-                        .unwrap_or_else(|| i3cm_tools::ino(&["i", &name, ""]));
-                    let kind = Kind::Index {
-                        aspect: name,
-                        node: String::new(),
-                        dir: fname.clone(),
-                    };
-                    st.inodes.insert(
-                        iid,
-                        Ino {
-                            kind,
-                            dir: false,
-                            size: a["size"].as_u64().unwrap_or(0),
-                            nlink: 1,
-                            mtime: self.started,
-                            parent: 1,
-                            path: String::new(),
-                        },
-                    );
+                    let iid = a["ino"].as_u64().unwrap_or_else(|| i3cm_tools::ino(&["i", &name, ""]));
+                    let kind = Kind::Index { aspect: name, node: String::new(), dir: fname.clone() };
+                    st.inodes.insert(iid, Ino { kind, dir: false, size: a["size"].as_u64().unwrap_or(0), nlink: 1, mtime: self.started, parent: 1, path: String::new() });
                     out.push((format!("{fname}.md"), iid));
                 }
-                for (id, name, kind) in [
-                    (REG_INO, REG_NAME, Kind::Registry),
-                    (INST_INO, INST_NAME, Kind::Installed),
-                ] {
-                    st.inodes.insert(
-                        id,
-                        Ino {
-                            kind,
-                            dir: true,
-                            size: 0,
-                            nlink: 1,
-                            mtime: self.started,
-                            parent: 1,
-                            path: format!("/{name}"),
-                        },
-                    );
+                for (id, name, kind) in [(REG_INO, REG_NAME, Kind::Registry), (INST_INO, INST_NAME, Kind::Installed)] {
+                    st.inodes.insert(id, Ino { kind, dir: true, size: 0, nlink: 1, mtime: self.started, parent: 1, path: format!("/{name}") });
                     out.push((name.to_string(), id));
                 }
                 if !st.errors.is_empty() {
                     let size = st.errors.iter().map(|e| e.len() as u64 + 1).sum();
-                    st.inodes.insert(
-                        ERR_INO,
-                        Ino {
-                            kind: Kind::Errors,
-                            dir: false,
-                            size,
-                            nlink: 1,
-                            mtime: SystemTime::now(),
-                            parent: 1,
-                            path: String::new(),
-                        },
-                    );
+                    st.inodes.insert(ERR_INO, Ino { kind: Kind::Errors, dir: false, size, nlink: 1, mtime: SystemTime::now(), parent: 1, path: String::new() });
                     out.push((ERR_NAME.into(), ERR_INO));
                 }
                 st.listings.insert(dir, (Instant::now(), out.clone()));
@@ -457,11 +266,7 @@ impl Fs {
             }
             Kind::Registry | Kind::RegistryName { .. } | Kind::Installed => {
                 let out = self.install_listing(dir, &kind, &path)?;
-                self.st
-                    .lock()
-                    .unwrap()
-                    .listings
-                    .insert(dir, (Instant::now(), out.clone()));
+                self.st.lock().unwrap().listings.insert(dir, (Instant::now(), out.clone()));
                 out
             }
             _ => return Err(Errno::ENOTDIR),
@@ -484,41 +289,12 @@ impl Fs {
         let mtime = time(&c.changed_at, self.started);
         if index {
             let id = c.ino?;
-            st.inodes.insert(
-                id,
-                Ino {
-                    kind: Kind::Index {
-                        aspect: "_id".into(),
-                        node,
-                        dir: u.into(),
-                    },
-                    dir: false,
-                    size: c.size.unwrap_or(0),
-                    nlink: 2,
-                    mtime,
-                    parent,
-                    path: String::new(),
-                },
-            );
+            st.inodes.insert(id, Ino { kind: Kind::Index { aspect: "_id".into(), node, dir: u.into() }, dir: false, size: c.size.unwrap_or(0), nlink: 2, mtime, parent, path: String::new() });
             Some(id)
         } else {
             let path = format!("/_id/{u}");
             let id = Self::dir_id(&mut st, &path);
-            st.inodes.insert(
-                id,
-                Ino {
-                    kind: Kind::Dir {
-                        aspect: "_id".into(),
-                        node,
-                    },
-                    dir: true,
-                    size: 0,
-                    nlink: 1,
-                    mtime,
-                    parent,
-                    path,
-                },
-            );
+            st.inodes.insert(id, Ino { kind: Kind::Dir { aspect: "_id".into(), node }, dir: true, size: 0, nlink: 1, mtime, parent, path });
             Some(id)
         }
     }
@@ -532,22 +308,15 @@ impl Fs {
         let (ino, parent) = {
             let st = self.st.lock().unwrap();
             if let Some((t, d)) = st.data.get(&id)
-                && t.elapsed() < self.ttl
-            {
-                return Ok(d.clone());
-            }
+                && t.elapsed() < self.ttl {
+                    return Ok(d.clone());
+                }
             if let Some(b) = st.wbuf.get(&id) {
                 return Ok(Arc::new(b.data.clone()));
             }
             let i = st.inodes.get(&id).ok_or(Errno::ENOENT)?.clone();
             if matches!(i.kind, Kind::Errors) {
-                return Ok(Arc::new(
-                    st.errors
-                        .iter()
-                        .map(|e| format!("{e}\n"))
-                        .collect::<String>()
-                        .into_bytes(),
-                ));
+                return Ok(Arc::new(st.errors.iter().map(|e| format!("{e}\n")).collect::<String>().into_bytes()));
             }
             if matches!(i.kind, Kind::New { .. }) {
                 return Ok(Arc::new(vec![]));
@@ -571,11 +340,7 @@ impl Fs {
         }
         .map_err(|_| Errno::EIO)?;
         let d = Arc::new(bytes);
-        self.st
-            .lock()
-            .unwrap()
-            .data
-            .insert(id, (Instant::now(), d.clone()));
+        self.st.lock().unwrap().data.insert(id, (Instant::now(), d.clone()));
         Ok(d)
     }
 
@@ -586,16 +351,10 @@ impl Fs {
         {
             let st = self.st.lock().unwrap();
             for (_, id) in out {
-                if let Some(Ino {
-                    kind: Kind::Index { node, dir, .. },
-                    ..
-                }) = st.inodes.get(id)
-                    && children
-                        .iter()
-                        .any(|c| &c.node == node && !c.file && &c.name != dir)
-                {
-                    items.push((*id, json!({"node": node, "name": dir, "index": true})));
-                }
+                if let Some(Ino { kind: Kind::Index { node, dir, .. }, .. }) = st.inodes.get(id)
+                    && children.iter().any(|c| &c.node == node && !c.file && &c.name != dir) {
+                        items.push((*id, json!({"node": node, "name": dir, "index": true})));
+                    }
             }
         }
         if items.is_empty() {
@@ -623,12 +382,7 @@ impl Fs {
             let st = self.st.lock().unwrap();
             let mut total = 0;
             for (_, id) in &list {
-                if st
-                    .data
-                    .get(id)
-                    .map(|(t, _)| t.elapsed() < self.ttl)
-                    .unwrap_or(false)
-                {
+                if st.data.get(id).map(|(t, _)| t.elapsed() < self.ttl).unwrap_or(false) {
                     continue;
                 }
                 let Some(i) = st.inodes.get(id) else { continue };
@@ -637,14 +391,8 @@ impl Fs {
                 }
                 total += i.size;
                 match &i.kind {
-                    Kind::File { aspect, node, name } => {
-                        want.push((*id, aspect.clone(), json!({"node": node, "name": name})))
-                    }
-                    Kind::Index { aspect, node, dir } => want.push((
-                        *id,
-                        aspect.clone(),
-                        json!({"node": node, "name": dir, "index": true}),
-                    )),
+                    Kind::File { aspect, node, name } => want.push((*id, aspect.clone(), json!({"node": node, "name": name}))),
+                    Kind::Index { aspect, node, dir } => want.push((*id, aspect.clone(), json!({"node": node, "name": dir, "index": true}))),
                     _ => {}
                 }
             }
@@ -673,27 +421,13 @@ impl Fs {
         if self.st.lock().unwrap().wbuf.contains_key(&ino) {
             return Ok(());
         }
-        let kind = self
-            .st
-            .lock()
-            .unwrap()
-            .inodes
-            .get(&ino)
-            .map(|i| i.kind.clone())
-            .ok_or(Errno::ENOENT)?;
+        let kind = self.st.lock().unwrap().inodes.get(&ino).map(|i| i.kind.clone()).ok_or(Errno::ENOENT)?;
         match kind {
             Kind::File { .. } | Kind::Index { .. } | Kind::New { .. } => {}
             _ => return Err(Errno::EACCES),
         }
         let cur = self.data(ino)?;
-        self.st.lock().unwrap().wbuf.insert(
-            ino,
-            WBuf {
-                data: cur.as_ref().clone(),
-                dirty: false,
-                opens: 0,
-            },
-        );
+        self.st.lock().unwrap().wbuf.insert(ino, WBuf { data: cur.as_ref().clone(), dirty: false, opens: 0 });
         Ok(())
     }
 
@@ -701,9 +435,7 @@ impl Fs {
     fn commit(&self, ino: u64) -> Result<(), Errno> {
         let (kind, data, path) = {
             let st = self.st.lock().unwrap();
-            let Some(b) = st.wbuf.get(&ino) else {
-                return Ok(());
-            };
+            let Some(b) = st.wbuf.get(&ino) else { return Ok(()) };
             if !b.dirty {
                 return Ok(());
             }
@@ -713,11 +445,7 @@ impl Fs {
         let res = match &kind {
             Kind::File { aspect, node, name } => self.api.put_file(aspect, node, name, data),
             Kind::Index { aspect, node, .. } => self.api.put_index(aspect, node, data),
-            Kind::New {
-                aspect,
-                folder,
-                name,
-            } => self.api.drop_file(aspect, folder, name, data),
+            Kind::New { aspect, folder, name } => self.api.drop_file(aspect, folder, name, data),
             _ => Err("not writable".into()),
         };
         let mut st = self.st.lock().unwrap();
@@ -755,20 +483,12 @@ impl Fs {
     }
 
     /// The listing of `/_registry`, `/_registry/<name>` or `/_installed`.
-    fn install_listing(
-        &self,
-        dir: u64,
-        kind: &Kind,
-        path: &str,
-    ) -> Result<Vec<(String, u64)>, Errno> {
+    fn install_listing(&self, dir: u64, kind: &Kind, path: &str) -> Result<Vec<(String, u64)>, Errno> {
         let json = |v: &Value| Arc::new(serde_json::to_vec_pretty(v).unwrap_or_default());
         let mut out = vec![];
         match kind {
             Kind::Installed => {
-                let list = self
-                    .api
-                    .get_json("/installs", &[])
-                    .map_err(|_| Errno::EIO)?;
+                let list = self.api.get_json("/installs", &[]).map_err(|_| Errno::EIO)?;
                 let items = list.as_array().cloned().unwrap_or_default();
                 let mut st = self.st.lock().unwrap();
                 for v in &items {
@@ -776,86 +496,31 @@ impl Fs {
                     let same = |x: &&Value| x["name"] == v["name"];
                     let fname = if items.iter().filter(same).count() <= 1 {
                         fs_name(name)
-                    } else if items
-                        .iter()
-                        .filter(same)
-                        .filter(|x| x["version"] == v["version"])
-                        .count()
-                        <= 1
-                    {
-                        format!(
-                            "{}@{}",
-                            fs_name(name),
-                            v["version"].as_str().unwrap_or_default()
-                        )
+                    } else if items.iter().filter(same).filter(|x| x["version"] == v["version"]).count() <= 1 {
+                        format!("{}@{}", fs_name(name), v["version"].as_str().unwrap_or_default())
                     } else {
                         // a failed install and a new one of the same version: the id tells them apart
-                        format!(
-                            "{}@{}~{}",
-                            fs_name(name),
-                            v["version"].as_str().unwrap_or_default(),
-                            v["id"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .chars()
-                                .take(8)
-                                .collect::<String>()
-                        )
+                        format!("{}@{}~{}", fs_name(name), v["version"].as_str().unwrap_or_default(), v["id"].as_str().unwrap_or_default().chars().take(8).collect::<String>())
                     };
                     let id = i3cm_tools::ino(&["installed", v["id"].as_str().unwrap_or_default()]);
                     let body = json(v);
-                    st.inodes.insert(
-                        id,
-                        Ino {
-                            kind: Kind::Install {
-                                id: v["id"].as_str().unwrap_or_default().into(),
-                                body: body.clone(),
-                            },
-                            dir: false,
-                            size: body.len() as u64,
-                            nlink: 1,
-                            mtime: SystemTime::now(),
-                            parent: dir,
-                            path: String::new(),
-                        },
-                    );
+                    st.inodes.insert(id, Ino { kind: Kind::Install { id: v["id"].as_str().unwrap_or_default().into(), body: body.clone() }, dir: false, size: body.len() as u64, nlink: 1, mtime: SystemTime::now(), parent: dir, path: String::new() });
                     out.push((fname, id));
                 }
             }
             Kind::Registry | Kind::RegistryName { .. } => {
-                let reg = self
-                    .api
-                    .get_json("/registry", &[])
-                    .map_err(|_| Errno::EIO)?;
+                let reg = self.api.get_json("/registry", &[]).map_err(|_| Errno::EIO)?;
                 let entries = reg["entries"].as_array().cloned().unwrap_or_default();
                 let mut st = self.st.lock().unwrap();
                 if let Kind::RegistryName { name } = kind {
                     // the server lists the newest version of a name first
-                    let mine: Vec<&Value> = entries
-                        .iter()
-                        .filter(|e| e["name"].as_str() == Some(name) && e["installable"] == true)
-                        .collect();
+                    let mine: Vec<&Value> = entries.iter().filter(|e| e["name"].as_str() == Some(name) && e["installable"] == true).collect();
                     for (i, e) in mine.iter().enumerate() {
                         let version = e["version"].as_str().unwrap_or_default().to_string();
                         let body = json(e);
                         let mut add = |fname: String, v: Option<String>| {
                             let id = i3cm_tools::ino(&["registry", name, &fname]);
-                            st.inodes.insert(
-                                id,
-                                Ino {
-                                    kind: Kind::Offer {
-                                        name: name.clone(),
-                                        version: v,
-                                        body: body.clone(),
-                                    },
-                                    dir: false,
-                                    size: body.len() as u64,
-                                    nlink: 1,
-                                    mtime: SystemTime::now(),
-                                    parent: dir,
-                                    path: String::new(),
-                                },
-                            );
+                            st.inodes.insert(id, Ino { kind: Kind::Offer { name: name.clone(), version: v, body: body.clone() }, dir: false, size: body.len() as u64, nlink: 1, mtime: SystemTime::now(), parent: dir, path: String::new() });
                             out.push((fname, id));
                         };
                         if i == 0 {
@@ -864,28 +529,13 @@ impl Fs {
                         add(fs_name(&version), Some(version.clone()));
                     }
                 } else {
-                    let mut names: Vec<String> = entries
-                        .iter()
-                        .filter(|e| e["installable"] == true)
-                        .filter_map(|e| e["name"].as_str().map(String::from))
-                        .collect();
+                    let mut names: Vec<String> = entries.iter().filter(|e| e["installable"] == true).filter_map(|e| e["name"].as_str().map(String::from)).collect();
                     names.dedup();
                     for name in names {
                         let fname = fs_name(&name);
                         let p = Self::child_path(path, &fname);
                         let id = Self::dir_id(&mut st, &p);
-                        st.inodes.insert(
-                            id,
-                            Ino {
-                                kind: Kind::RegistryName { name },
-                                dir: true,
-                                size: 0,
-                                nlink: 1,
-                                mtime: self.started,
-                                parent: dir,
-                                path: p,
-                            },
-                        );
+                        st.inodes.insert(id, Ino { kind: Kind::RegistryName { name }, dir: true, size: 0, nlink: 1, mtime: self.started, parent: dir, path: p });
                         out.push((fname, id));
                     }
                 }
@@ -898,33 +548,19 @@ impl Fs {
     fn note_error(&self, what: &str, e: &str) {
         let mut st = self.st.lock().unwrap();
         // one line per error: control characters (a newline in a file name) would forge lines
-        let clean = |x: &str| {
-            x.chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect::<String>()
-        };
-        st.errors
-            .push(format!("{} {}: {}", chrono_now(), clean(what), clean(e)));
+        let clean = |x: &str| x.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+        st.errors.push(format!("{} {}: {}", chrono_now(), clean(what), clean(e)));
         if st.errors.len() > 100 {
             st.errors.remove(0);
         }
     }
 
     /// `mv _registry/<m>[/<version>] _installed/<m>[@<version>]`: install a module.
-    pub fn rename_entry(
-        &self,
-        parent: u64,
-        name: &str,
-        newparent: u64,
-        newname: &str,
-    ) -> Result<(), Errno> {
+    pub fn rename_entry(&self, parent: u64, name: &str, newparent: u64, newname: &str) -> Result<(), Errno> {
         let ino = self.lookup_name(parent, name)?.ino.0;
         let (src, target) = {
             let st = self.st.lock().unwrap();
-            (
-                st.inodes.get(&ino).map(|i| i.kind.clone()),
-                st.inodes.get(&newparent).map(|i| i.kind.clone()),
-            )
+            (st.inodes.get(&ino).map(|i| i.kind.clone()), st.inodes.get(&newparent).map(|i| i.kind.clone()))
         };
         if !matches!(target, Some(Kind::Installed)) {
             return Err(Errno::EPERM);
@@ -961,16 +597,8 @@ impl Fs {
     /// `rm _installed/<m>`: take an install back.
     pub fn unlink_entry(&self, parent: u64, name: &str) -> Result<(), Errno> {
         let ino = self.lookup_name(parent, name)?.ino.0;
-        let kind = self
-            .st
-            .lock()
-            .unwrap()
-            .inodes
-            .get(&ino)
-            .map(|i| i.kind.clone());
-        let Some(Kind::Install { id, .. }) = kind else {
-            return Err(Errno::EPERM);
-        };
+        let kind = self.st.lock().unwrap().inodes.get(&ino).map(|i| i.kind.clone());
+        let Some(Kind::Install { id, .. }) = kind else { return Err(Errno::EPERM) };
         let res = self.api.delete_json(&format!("/installs/{id}"));
         let mut st = self.st.lock().unwrap();
         st.listings.clear();
@@ -989,22 +617,14 @@ impl Fs {
     pub fn lookup_name(&self, parent: u64, name: &str) -> Result<FileAttr, Errno> {
         let pending = {
             let st = self.st.lock().unwrap();
-            st.inodes
-                .iter()
-                .find(|(_, i)| {
-                    i.parent == parent && matches!(&i.kind, Kind::New { name: n, .. } if n == name)
-                })
-                .map(|(id, _)| *id)
+            st.inodes.iter().find(|(_, i)| i.parent == parent && matches!(&i.kind, Kind::New { name: n, .. } if n == name)).map(|(id, _)| *id)
         };
         let found = if let Some(p) = pending {
             Some(p)
         } else if self.is_id_root(parent) {
             self.by_id(parent, name)
         } else {
-            self.listing(parent)?
-                .into_iter()
-                .find(|(n, _)| n == name)
-                .map(|x| x.1)
+            self.listing(parent)?.into_iter().find(|(n, _)| n == name).map(|x| x.1)
         };
         let id = found.ok_or(Errno::ENOENT)?;
         let mut st = self.st.lock().unwrap();
@@ -1037,9 +657,7 @@ impl Fs {
 
 impl fuser::Filesystem for Fs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let Some(name) = name.to_str() else {
-            return reply.error(Errno::ENOENT);
-        };
+        let Some(name) = name.to_str() else { return reply.error(Errno::ENOENT) };
         match self.lookup_name(parent.0, name) {
             Ok(a) => reply.entry(&self.ttl, &a, Generation(0)),
             Err(e) => reply.error(e),
@@ -1065,13 +683,7 @@ impl fuser::Filesystem for Fs {
                 Err(e) => reply.error(e),
             };
         }
-        let kind = self
-            .st
-            .lock()
-            .unwrap()
-            .inodes
-            .get(&ino.0)
-            .map(|i| (i.dir, matches!(i.kind, Kind::Errors)));
+        let kind = self.st.lock().unwrap().inodes.get(&ino.0).map(|i| (i.dir, matches!(i.kind, Kind::Errors)));
         match kind {
             Some((false, true)) => reply.opened(FileHandle(0), FopenFlags::FOPEN_DIRECT_IO),
             // no kernel page cache across opens: after a write the next open reads fresh bytes (the
@@ -1082,17 +694,7 @@ impl fuser::Filesystem for Fs {
         }
     }
 
-    fn read(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
-        size: u32,
-        _flags: OpenFlags,
-        _lock: Option<fuser::LockOwner>,
-        reply: ReplyData,
-    ) {
+    fn read(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, size: u32, _flags: OpenFlags, _lock: Option<fuser::LockOwner>, reply: ReplyData) {
         match self.data(ino.0) {
             Ok(d) => {
                 let start = (offset as usize).min(d.len());
@@ -1103,18 +705,7 @@ impl fuser::Filesystem for Fs {
         }
     }
 
-    fn write(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
-        data: &[u8],
-        _wf: fuser::WriteFlags,
-        _flags: OpenFlags,
-        _lock: Option<fuser::LockOwner>,
-        reply: fuser::ReplyWrite,
-    ) {
+    fn write(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, data: &[u8], _wf: fuser::WriteFlags, _flags: OpenFlags, _lock: Option<fuser::LockOwner>, reply: fuser::ReplyWrite) {
         if let Err(e) = self.wbuf_open(ino.0) {
             return reply.error(e);
         }
@@ -1130,25 +721,8 @@ impl fuser::Filesystem for Fs {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn setattr(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<fuser::TimeOrNow>,
-        _mtime: Option<fuser::TimeOrNow>,
-        _ctime: Option<SystemTime>,
-        _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<fuser::BsdFileFlags>,
-        _kill: bool,
-        reply: ReplyAttr,
-    ) {
+    fn setattr(&self, _req: &Request, ino: INodeNo, _mode: Option<u32>, _uid: Option<u32>, _gid: Option<u32>, size: Option<u64>, _atime: Option<fuser::TimeOrNow>, _mtime: Option<fuser::TimeOrNow>,
+        _ctime: Option<SystemTime>, _fh: Option<FileHandle>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<fuser::BsdFileFlags>, _kill: bool, reply: ReplyAttr) {
         if let Some(n) = size {
             if let Err(e) = self.wbuf_open(ino.0) {
                 return reply.error(e);
@@ -1166,44 +740,21 @@ impl fuser::Filesystem for Fs {
         }
     }
 
-    fn flush(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        _lock: fuser::LockOwner,
-        reply: fuser::ReplyEmpty,
-    ) {
+    fn flush(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, _lock: fuser::LockOwner, reply: fuser::ReplyEmpty) {
         match self.commit(ino.0) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
     }
 
-    fn fsync(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        _datasync: bool,
-        reply: fuser::ReplyEmpty,
-    ) {
+    fn fsync(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: fuser::ReplyEmpty) {
         match self.commit(ino.0) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
     }
 
-    fn release(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        fh: FileHandle,
-        _flags: OpenFlags,
-        _lock: Option<fuser::LockOwner>,
-        _flush: bool,
-        reply: fuser::ReplyEmpty,
-    ) {
+    fn release(&self, _req: &Request, ino: INodeNo, fh: FileHandle, _flags: OpenFlags, _lock: Option<fuser::LockOwner>, _flush: bool, reply: fuser::ReplyEmpty) {
         if fh.0 == 1 {
             let _ = self.commit(ino.0);
             let mut st = self.st.lock().unwrap();
@@ -1218,83 +769,27 @@ impl fuser::Filesystem for Fs {
         reply.ok();
     }
 
-    fn create(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        _mode: u32,
-        _umask: u32,
-        _flags: i32,
-        _kill: bool,
-        _owner: fuser::Owner,
-        reply: fuser::ReplyCreate,
-    ) {
-        let Some(name) = name.to_str() else {
-            return reply.error(Errno::EINVAL);
-        };
+    fn create(&self, _req: &Request, parent: INodeNo, name: &OsStr, _mode: u32, _umask: u32, _flags: i32, _kill: bool, _owner: fuser::Owner, reply: fuser::ReplyCreate) {
+        let Some(name) = name.to_str() else { return reply.error(Errno::EINVAL) };
         let mut st = self.st.lock().unwrap();
-        let Some(Kind::Dir { aspect, node }) = st.inodes.get(&parent.0).map(|i| i.kind.clone())
-        else {
-            return reply.error(Errno::EACCES);
-        };
+        let Some(Kind::Dir { aspect, node }) = st.inodes.get(&parent.0).map(|i| i.kind.clone()) else { return reply.error(Errno::EACCES) };
         if !node.starts_with("f:") {
             // only folders of a view can take new files (and only those with dropType, checked by the server)
             return reply.error(Errno::EACCES);
         }
         st.next_new += 1;
         let id = st.next_new;
-        let ino = Ino {
-            kind: Kind::New {
-                aspect,
-                folder: node,
-                name: name.to_string(),
-            },
-            dir: false,
-            size: 0,
-            nlink: 1,
-            mtime: SystemTime::now(),
-            parent: parent.0,
-            path: String::new(),
-        };
+        let ino = Ino { kind: Kind::New { aspect, folder: node, name: name.to_string() }, dir: false, size: 0, nlink: 1, mtime: SystemTime::now(), parent: parent.0, path: String::new() };
         let attr = self.attr(id, &ino);
         st.inodes.insert(id, ino);
-        st.wbuf.insert(
-            id,
-            WBuf {
-                data: vec![],
-                dirty: true,
-                opens: 1,
-            },
-        );
-        reply.created(
-            &self.ttl,
-            &attr,
-            Generation(0),
-            FileHandle(1),
-            FopenFlags::FOPEN_DIRECT_IO,
-        );
+        st.wbuf.insert(id, WBuf { data: vec![], dirty: true, opens: 1 });
+        reply.created(&self.ttl, &attr, Generation(0), FileHandle(1), FopenFlags::FOPEN_DIRECT_IO);
     }
 
-    fn rename(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        newparent: INodeNo,
-        newname: &OsStr,
-        _flags: fuser::RenameFlags,
-        _owner: Option<fuser::Owner>,
-        reply: fuser::ReplyEmpty,
-    ) {
-        let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else {
-            return reply.error(Errno::ENOENT);
-        };
+    fn rename(&self, _req: &Request, parent: INodeNo, name: &OsStr, newparent: INodeNo, newname: &OsStr, _flags: fuser::RenameFlags, _owner: Option<fuser::Owner>, reply: fuser::ReplyEmpty) {
+        let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else { return reply.error(Errno::ENOENT) };
         // an exchange of two names is no install (no-replace is fine: the target is new)
-        if !_flags
-            .difference(fuser::RenameFlags::RENAME_NOREPLACE)
-            .is_empty()
-        {
+        if !_flags.difference(fuser::RenameFlags::RENAME_NOREPLACE).is_empty() {
             return reply.error(Errno::EINVAL);
         }
         match self.rename_entry(parent.0, name, newparent.0, newname) {
@@ -1304,52 +799,25 @@ impl fuser::Filesystem for Fs {
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
-        let Some(name) = name.to_str() else {
-            return reply.error(Errno::ENOENT);
-        };
+        let Some(name) = name.to_str() else { return reply.error(Errno::ENOENT) };
         match self.unlink_entry(parent.0, name) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
     }
 
-    fn readdir(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
-        mut reply: ReplyDirectory,
-    ) {
+    fn readdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
         let list = match self.listing(ino.0) {
             Ok(l) => l,
             Err(e) => return reply.error(e),
         };
-        let parent = self
-            .st
-            .lock()
-            .unwrap()
-            .inodes
-            .get(&ino.0)
-            .map(|i| i.parent)
-            .unwrap_or(1);
-        let mut all: Vec<(u64, FileType, String)> = vec![
-            (ino.0, FileType::Directory, ".".into()),
-            (parent, FileType::Directory, "..".into()),
-        ];
+        let parent = self.st.lock().unwrap().inodes.get(&ino.0).map(|i| i.parent).unwrap_or(1);
+        let mut all: Vec<(u64, FileType, String)> = vec![(ino.0, FileType::Directory, ".".into()), (parent, FileType::Directory, "..".into())];
         {
             let st = self.st.lock().unwrap();
             for (n, id) in list {
                 let dir = st.inodes.get(&id).map(|i| i.dir).unwrap_or(false);
-                all.push((
-                    id,
-                    if dir {
-                        FileType::Directory
-                    } else {
-                        FileType::RegularFile
-                    },
-                    n,
-                ));
+                all.push((id, if dir { FileType::Directory } else { FileType::RegularFile }, n));
             }
         }
         for (i, (id, kind, name)) in all.into_iter().enumerate().skip(offset as usize) {
@@ -1362,21 +830,14 @@ impl fuser::Filesystem for Fs {
 }
 
 fn chrono_now() -> String {
-    let s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let s = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     format!("@{s}")
 }
 
 /// Mount at `mountpoint` and serve until unmounted (reading and writing).
 pub fn mount(api: Api, mountpoint: &str, ttl: Duration) -> std::io::Result<()> {
     let mut cfg = fuser::Config::default();
-    cfg.mount_options = vec![
-        fuser::MountOption::FSName("i3cm".into()),
-        fuser::MountOption::Subtype("i3cm".into()),
-        fuser::MountOption::NoExec,
-    ];
+    cfg.mount_options = vec![fuser::MountOption::FSName("i3cm".into()), fuser::MountOption::Subtype("i3cm".into()), fuser::MountOption::NoExec];
     cfg.n_threads = Some(4);
     fuser::mount(Fs::new(api, ttl), mountpoint, &cfg)
 }

@@ -659,10 +659,7 @@ impl Exec<'_> {
                 continue;
             };
             let shown = self.new_objects.contains(&id)
-                || matches!(
-                    self.store.readable_on(self.tx, &*self.ctx, id).await,
-                    Ok(true)
-                );
+                || matches!(self.store.readable_on(self.tx, &*self.ctx, id).await, Ok(true));
             if !shown {
                 e.params.remove(key);
             }
@@ -692,10 +689,7 @@ impl Exec<'_> {
                     .iter()
                     .any(|(_, via, _)| self.m.set_is_a(ts, via))
         }) || (!ix.assurances.is_empty()
-            && (ix
-                .assurances
-                .iter()
-                .any(|a| self.m.set_is_a(ts, &a.def.per))
+            && (ix.assurances.iter().any(|a| self.m.set_is_a(ts, &a.def.per))
                 || [ROOM, ASSIGNMENT, GROUP_MEMBERSHIP, super::grants::GROUP]
                     .iter()
                     .any(|t| ts.contains(*t))))
@@ -1185,12 +1179,7 @@ impl Exec<'_> {
     }
 
     /// Check assurance `a` for object `v` (a live object of its type with a room).
-    pub(crate) async fn check_assurance(
-        &self,
-        a: &Assurance,
-        v: Uuid,
-        scope: &Scope,
-    ) -> Result<()> {
+    pub(crate) async fn check_assurance(&self, a: &Assurance, v: Uuid, scope: &Scope) -> Result<()> {
         let tenant = self.tenant();
         match state_of(self.tx, tenant, v, None).await? {
             Some(st) if st.deleted.is_none() => {}

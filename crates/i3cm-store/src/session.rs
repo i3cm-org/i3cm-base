@@ -2,9 +2,9 @@
 //! plain orders and by module code (one transaction per order, writes go straight in,
 //! any error aborts the whole order).
 
-use crate::Store;
-use crate::context::{Ctx, db};
+use crate::context::{db, Ctx};
 use crate::order::{Exec, Op, OrderResult};
+use crate::Store;
 use i3cm_core::Result;
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
@@ -98,17 +98,7 @@ pub struct Session {
 /// One line of the audit trail of order `txn`, numbered after the lines it has (operations of
 /// the order write lines too, such as `hide`, beside those of module code).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn audit_line<C: tokio_postgres::GenericClient>(
-    c: &C,
-    tenant: Uuid,
-    txn: i64,
-    depth: i32,
-    module: Option<&str>,
-    function: Option<&str>,
-    identity: Uuid,
-    action: &str,
-    target: Option<&str>,
-) -> Result<()> {
+pub(crate) async fn audit_line<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, txn: i64, depth: i32, module: Option<&str>, function: Option<&str>, identity: Uuid, action: &str, target: Option<&str>) -> Result<()> {
     c.execute(
         "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target, on_behalf_of) \
          SELECT $1, $2, coalesce(max(seq), 0) + 1, $3, $4, $5, $6, $7, $8, (SELECT t.on_behalf_of FROM txn t WHERE t.tenant_id=$1 AND t.id=$2) FROM txn_audit WHERE tenant_id=$1 AND txn=$2",
@@ -126,11 +116,7 @@ pub const LOCK_WAIT_SECS: u64 = 5;
 /// Number the committed writing transaction in its tenant: the last statement before COMMIT. The
 /// tenant row stays locked only until the commit that follows at once, so `seq` follows commit
 /// order without gaps (a failed commit undoes the step).
-pub(crate) async fn commit_seq<C: tokio_postgres::GenericClient>(
-    c: &C,
-    tenant: Uuid,
-    txn: i64,
-) -> Result<i64> {
+pub(crate) async fn commit_seq<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, txn: i64) -> Result<i64> {
     let seq: i64 = c
         .query_one(
             "INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1, 1) ON CONFLICT (tenant_id) DO UPDATE SET seq = tenant_clock.seq + 1 RETURNING seq",
@@ -139,12 +125,7 @@ pub(crate) async fn commit_seq<C: tokio_postgres::GenericClient>(
         .await
         .map_err(db)?
         .get(0);
-    c.execute(
-        "UPDATE txn SET seq=$3 WHERE tenant_id=$1 AND id=$2",
-        &[&tenant, &txn, &seq],
-    )
-    .await
-    .map_err(db)?;
+    c.execute("UPDATE txn SET seq=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &txn, &seq]).await.map_err(db)?;
     Ok(seq)
 }
 
@@ -159,14 +140,9 @@ pub(crate) async fn commit_seq<C: tokio_postgres::GenericClient>(
 /// Seconds a writing transaction waits for the write turn of its tenant held in another container.
 pub const WRITE_WAIT_SECS: u64 = 20;
 
-pub(crate) async fn clock<C: tokio_postgres::GenericClient>(
-    c: &C,
-    tenant: Uuid,
-) -> Result<(i64, i64)> {
+pub(crate) async fn clock<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid) -> Result<(i64, i64)> {
     // writers of other containers queue here; give up instead of waiting forever
-    c.batch_execute(&format!("SET LOCAL lock_timeout = '{}s'", WRITE_WAIT_SECS))
-        .await
-        .map_err(db)?;
+    c.batch_execute(&format!("SET LOCAL lock_timeout = '{}s'", WRITE_WAIT_SECS)).await.map_err(db)?;
     let seq: i64 = c
         .query_one(
             "INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1, 1) ON CONFLICT (tenant_id) DO UPDATE SET seq = tenant_clock.seq + 1 RETURNING seq",
@@ -183,14 +159,8 @@ pub(crate) async fn clock<C: tokio_postgres::GenericClient>(
             }
         })?
         .get(0);
-    c.batch_execute("SET LOCAL lock_timeout = 0")
-        .await
-        .map_err(db)?;
-    let txn: i64 = c
-        .query_one("SELECT nextval('txn_seq')", &[])
-        .await
-        .map_err(db)?
-        .get(0);
+    c.batch_execute("SET LOCAL lock_timeout = 0").await.map_err(db)?;
+    let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
     Ok((txn, seq))
 }
 
@@ -201,28 +171,11 @@ impl Store {
     pub async fn begin(&self, ctx: &Ctx, audit: &Audit) -> Result<Session> {
         let client = self.client().await?;
         client.batch_execute("BEGIN").await.map_err(db)?;
-        client
-            .batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'"))
-            .await
-            .map_err(db)?;
-        let inline_limit = if audit.module.is_none() {
-            Some(crate::files::MAX_INLINE_CONTENT)
-        } else {
-            None
-        };
-        let mut s = Session {
-            client: Some(client),
-            txn: 0,
-            state: State::default(),
-            inline_limit,
-            lifecycle: false,
-        };
+        client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
+        let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
+        let mut s = Session { client: Some(client), txn: 0, state: State::default(), inline_limit, lifecycle: false };
         let c = s.client();
-        let txn: i64 = c
-            .query_one("SELECT nextval('txn_seq')", &[])
-            .await
-            .map_err(db)?
-            .get(0);
+        let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
         c.execute(
             "INSERT INTO txn (tenant_id, id, account, module, function, tool, on_behalf_of) VALUES ($1, $2, $3, $4, $5, $6, $7)",
             &[&ctx.tenant, &txn, &ctx.me(), &audit.module, &audit.function, &audit.tool, &ctx.delegated.as_ref().map(|d| d.person)],
@@ -241,12 +194,7 @@ impl Session {
 
     /// Objects created or changed so far in this session.
     pub fn written(&self) -> BTreeSet<Uuid> {
-        self.state
-            .touched
-            .iter()
-            .chain(self.state.new_objects.iter())
-            .copied()
-            .collect()
+        self.state.touched.iter().chain(self.state.new_objects.iter()).copied().collect()
     }
 
     /// Hold the tenant's row for the rest of the transaction (module sync, tenant setup: writers of
@@ -278,12 +226,7 @@ impl Session {
     /// earlier in this order.
     /// Expected versions of objects this order has already locked (they are not checked again
     /// when a later operation locks them): any difference refuses with `version.changed`.
-    pub async fn check_expected_locked(
-        &self,
-        store: &Store,
-        ctx: &Ctx,
-        expect: &std::collections::BTreeMap<Uuid, i64>,
-    ) -> Result<()> {
+    pub async fn check_expected_locked(&self, store: &Store, ctx: &Ctx, expect: &std::collections::BTreeMap<Uuid, i64>) -> Result<()> {
         let mut changed = vec![];
         for (id, expected) in expect {
             if !self.state.locked.contains(id) {
@@ -295,39 +238,25 @@ impl Session {
                 changed.push((*id, *expected, current));
             }
         }
-        let Some(&(id, expected, current)) = changed.first() else {
-            return Ok(());
-        };
+        let Some(&(id, expected, current)) = changed.first() else { return Ok(()) };
         // as for every order: only a caller who may read the objects learns their versions
         let mut objects = vec![];
         for (oid, exp, cur) in &changed {
             if !store.readable_on(self.client(), ctx, *oid).await? {
-                return Err(i3cm_core::BaseError::not_found(
-                    "rights.denied",
-                    "not allowed or not found",
-                ));
+                return Err(i3cm_core::BaseError::not_found("rights.denied", "not allowed or not found"));
             }
             let view = store.view(self.client(), ctx, *oid, None, "en").await?;
-            objects.push(
-                serde_json::json!({"id": oid, "expected": exp, "current": cur, "object": view}),
-            );
+            objects.push(serde_json::json!({"id": oid, "expected": exp, "current": cur, "object": view}));
         }
-        Err(i3cm_core::BaseError::conflict(
-            "version.changed",
-            "the object was changed since it was read",
-        )
-        .with("id", id.to_string())
-        .with("expected", expected.to_string())
-        .with("current", current.to_string())
-        .with("objects", serde_json::Value::Array(objects)))
+        Err(i3cm_core::BaseError::conflict("version.changed", "the object was changed since it was read")
+            .with("id", id.to_string())
+            .with("expected", expected.to_string())
+            .with("current", current.to_string())
+            .with("objects", serde_json::Value::Array(objects)))
     }
 
     pub fn resolve_id(&self, s: &str) -> Option<Uuid> {
-        self.state
-            .local
-            .get(s)
-            .copied()
-            .or_else(|| Uuid::parse_str(s).ok())
+        self.state.local.get(s).copied().or_else(|| Uuid::parse_str(s).ok())
     }
 
     /// Apply one operation immediately inside the open transaction; returns the object created
@@ -343,8 +272,7 @@ impl Session {
         let st = std::mem::take(&mut self.state);
         let client = self.client.as_ref().expect("session is open");
         let admin_before = st.admin_before;
-        let (marked, staged, freed_before, events, answer) =
-            (st.marked, st.staged, st.freed, st.events, st.answer);
+        let (marked, staged, freed_before, events, answer) = (st.marked, st.staged, st.freed, st.events, st.answer);
         let movements = st.movements;
         let mut ex = Exec {
             store,
@@ -385,31 +313,7 @@ impl Session {
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);
-        self.state = State {
-            marked,
-            staged,
-            freed: freed_before,
-            events,
-            answer,
-            local: ex.local,
-            new_objects: ex.new_objects,
-            touched: ex.touched,
-            ends: ex.ends,
-            detached: ex.detached,
-            links: ex.links,
-            unlinked: ex.unlinked,
-            admin_before,
-            warnings: ex.warnings,
-            promote: ex.promote,
-            locked: ex.locked,
-            bumped: ex.bumped,
-            to_freeze: ex.to_freeze,
-            searched: ex.searched,
-            limits_checked: ex.limits_checked,
-            unnamed: ex.unnamed,
-            rules_dirty: true,
-            movements,
-        };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, searched: ex.searched, limits_checked: ex.limits_checked, unnamed: ex.unnamed, rules_dirty: true, movements };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
         // order gets a commit number like any write (caches keyed on it start afresh)
@@ -418,13 +322,7 @@ impl Session {
         }
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
-            Op::Update { id, types }
-                if types
-                    .values()
-                    .any(|m| m.get("deactivated") == Some(&serde_json::Value::Bool(true))) =>
-            {
-                Uuid::parse_str(id).ok()
-            }
+            Op::Update { id, types } if types.values().any(|m| m.get("deactivated") == Some(&serde_json::Value::Bool(true))) => Uuid::parse_str(id).ok(),
             Op::Delete { id } => Uuid::parse_str(id).ok(),
             _ => None,
         };
@@ -436,27 +334,8 @@ impl Session {
     }
 
     /// One line of the audit trail of this order (module code: who did what at which depth).
-    pub async fn audit(
-        &mut self,
-        ctx: &Ctx,
-        depth: i32,
-        module: Option<&str>,
-        function: Option<&str>,
-        action: &str,
-        target: Option<&str>,
-    ) -> Result<()> {
-        audit_line(
-            self.client(),
-            ctx.tenant,
-            self.txn,
-            depth,
-            module,
-            function,
-            ctx.me(),
-            action,
-            target,
-        )
-        .await
+    pub async fn audit(&mut self, ctx: &Ctx, depth: i32, module: Option<&str>, function: Option<&str>, action: &str, target: Option<&str>) -> Result<()> {
+        audit_line(self.client(), ctx.tenant, self.txn, depth, module, function, ctx.me(), action, target).await
     }
 
     /// Whether `op` could take the administrator right away from the tenant's last admin: deleting
@@ -467,12 +346,7 @@ impl Session {
         let id = match op {
             Op::Link { reference, .. } => return Ok(reference.starts_with("base:GroupMembership.")),
             // by end, the reference is found from the object: a membership is possible
-            Op::Unlink { reference, end, .. } => {
-                return Ok(end.is_some()
-                    || reference
-                        .as_deref()
-                        .is_some_and(|r| r.starts_with("base:GroupMembership.")));
-            }
+            Op::Unlink { reference, end, .. } => return Ok(end.is_some() || reference.as_deref().is_some_and(|r| r.starts_with("base:GroupMembership."))),
             Op::Delete { id } => return Ok(Uuid::parse_str(id).is_ok()),
             // an assignment of a profile with a block can take the right to grant away
             Op::Create { types, .. } => return Ok(types.contains_key(crate::order::ASSIGNMENT)),
@@ -480,14 +354,9 @@ impl Session {
             _ => return Ok(false),
         };
         // objects created in this order (local names) held no rights before it
-        let Ok(id) = Uuid::parse_str(id) else {
-            return Ok(false);
-        };
+        let Ok(id) = Uuid::parse_str(id) else { return Ok(false) };
         let set = crate::read::types_of(self.client(), ctx.tenant, id, None).await?;
-        Ok(store.model.set_is_a(set.keys(), "base:Carrier")
-            || store
-                .model
-                .set_is_a(set.keys(), crate::order::GROUP_MEMBERSHIP))
+        Ok(store.model.set_is_a(set.keys(), "base:Carrier") || store.model.set_is_a(set.keys(), crate::order::GROUP_MEMBERSHIP))
     }
 
     /// Evaluate the placement rules for what the order wrote since they last ran, then check the
@@ -607,12 +476,7 @@ impl Session {
     }
 
     /// Check the end state, then commit (or roll back for a dry run).
-    pub async fn finish(
-        mut self,
-        store: &Store,
-        ctx: &mut Ctx,
-        commit: bool,
-    ) -> Result<OrderResult> {
+    pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
         // the agents of people this order deactivated or deleted go with them
         if !self.state.freed.is_empty() {
             let freed: Vec<Uuid> = self.state.freed.iter().copied().collect();
@@ -646,10 +510,7 @@ impl Session {
                 }
             }
         };
-        let wrote = st.marked
-            || !st.touched.is_empty()
-            || !st.links.is_empty()
-            || !st.new_objects.is_empty();
+        let wrote = st.marked || !st.touched.is_empty() || !st.links.is_empty() || !st.new_objects.is_empty();
         let searched = st.searched;
         let pruned = st.detached.clone();
         let (res, created, links, written) = {
@@ -666,7 +527,7 @@ impl Session {
                 ends: st.ends,
                 detached: st.detached,
                 links: st.links,
-                unlinked: st.unlinked,
+            unlinked: st.unlinked,
                 inline_limit: self.inline_limit,
                 warnings: vec![],
                 promote: vec![],
@@ -697,43 +558,20 @@ impl Session {
             };
             // the operator tenant keeps a person with `base:operator` (`operator.last`)
             let admin = match admin {
-                Ok(()) if ex.ctx.operator && !ex.ctx.me().is_nil() && wrote => {
-                    crate::operator::check_last(&**client, &store.model, ex.ctx.tenant).await
-                }
+                Ok(()) if ex.ctx.operator && !ex.ctx.me().is_nil() && wrote => crate::operator::check_last(&**client, &store.model, ex.ctx.tenant).await,
                 other => other,
             };
             let res = match admin {
                 Ok(()) => ex.check_end_state().await,
                 Err(e) => Err(e),
             };
-            let written: BTreeSet<Uuid> = ex
-                .touched
-                .iter()
-                .chain(ex.new_objects.iter())
-                .copied()
-                .collect();
-            (
-                res,
-                ex.local.clone().into_iter().collect(),
-                ex.links.clone(),
-                (written, ex.new_objects.clone(), ex.unlinked.clone()),
-            )
+            let written: BTreeSet<Uuid> = ex.touched.iter().chain(ex.new_objects.iter()).copied().collect();
+            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), (written, ex.new_objects.clone(), ex.unlinked.clone()))
         };
         let (written, new_objects, unlinked) = written;
         // what the order wrote, as the caller may see it (also in a dry run)
         let (res, report) = match res {
-            Ok(()) => match crate::order::written_report(
-                store,
-                &client,
-                ctx,
-                self.txn,
-                &written,
-                &new_objects,
-                &links,
-                &unlinked,
-            )
-            .await
-            {
+            Ok(()) => match crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked).await {
                 Ok(w) => (Ok(()), Some(w)),
                 // a failed report ends the order like any other error: rolled back, uploads discarded
                 Err(e) => (Err(e), None),
@@ -742,37 +580,12 @@ impl Session {
         };
         match res {
             Ok(()) if commit => {
-                let result = OrderResult {
-                    txn: self.txn,
-                    dry_run: false,
-                    created,
-                    links,
-                    warnings,
-                    written: report,
-                    movements,
-                };
+                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report, movements };
                 // the full-text index of what the order changed, from its end state, in the same
                 // transaction (after the last hook and the end-state checks, before the commit
                 // number)
-                let indexed = store
-                    .index_written(&**client, ctx, &searched, &pruned, self.txn)
-                    .await;
-                if let Err(e) = match indexed {
-                    Ok(()) => {
-                        self.before_commit(
-                            &client,
-                            ctx,
-                            wrote,
-                            &result,
-                            &freed,
-                            &events,
-                            answer.as_ref(),
-                            &written,
-                        )
-                        .await
-                    }
-                    Err(e) => Err(e),
-                } {
+                let indexed = store.index_written(&**client, ctx, &searched, &pruned, self.txn).await;
+                if let Err(e) = match indexed { Ok(()) => self.before_commit(&client, ctx, wrote, &result, &freed, &events, answer.as_ref(), &written).await, Err(e) => Err(e) } {
                     let _ = client.batch_execute("ROLLBACK").await;
                     discard(store, &promote);
                     drop_staged(store);
@@ -793,15 +606,7 @@ impl Session {
                 client.batch_execute("ROLLBACK").await.map_err(db)?;
                 discard(store, &promote);
                 drop_staged(store);
-                Ok(OrderResult {
-                    txn: self.txn,
-                    dry_run: true,
-                    created,
-                    links,
-                    warnings,
-                    written: report,
-                    movements,
-                })
+                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report, movements })
             }
             Err(e) => {
                 let _ = client.batch_execute("ROLLBACK").await;
@@ -844,17 +649,10 @@ impl Session {
             .map_err(db)?;
         }
         for a in freed {
-            c.execute(
-                "DELETE FROM lease WHERE tenant_id=$1 AND holder=$2",
-                &[&ctx.tenant, a],
-            )
-            .await
-            .map_err(db)?;
+            c.execute("DELETE FROM lease WHERE tenant_id=$1 AND holder=$2", &[&ctx.tenant, a]).await.map_err(db)?;
         }
         if let Some(key) = &ctx.order.idem {
-            let v = answer
-                .cloned()
-                .unwrap_or_else(|| serde_json::to_value(result).unwrap_or_default());
+            let v = answer.cloned().unwrap_or_else(|| serde_json::to_value(result).unwrap_or_default());
             c.execute(
                 "UPDATE idempotency SET state='done', status=200, response=$4 WHERE tenant_id=$1 AND account=$2 AND key=$3",
                 &[&ctx.tenant, &ctx.me(), key, &v],
@@ -866,12 +664,7 @@ impl Session {
             let seq = commit_seq(c, ctx.tenant, self.txn).await?;
             // under the tenant's clock row: event numbers follow commit order within the tenant
             if events.len() as i64 >= EVENTS_PER_ORDER {
-                return Err(i3cm_core::BaseError::invalid(
-                    "order.too_many_events",
-                    "the order causes too many filter events",
-                )
-                .with("limit", EVENTS_PER_ORDER.to_string())
-                .hint("split the order"));
+                return Err(i3cm_core::BaseError::invalid("order.too_many_events", "the order causes too many filter events").with("limit", EVENTS_PER_ORDER.to_string()).hint("split the order"));
             }
             for (i, e) in events.iter().enumerate() {
                 c.execute(
@@ -911,12 +704,7 @@ impl Session {
             for id in &self.state.staged {
                 fs.remove_staging(id);
             }
-            for (id, _) in self
-                .state
-                .promote
-                .iter()
-                .filter(|(id, _)| id.starts_with("inline-"))
-            {
+            for (id, _) in self.state.promote.iter().filter(|(id, _)| id.starts_with("inline-")) {
                 fs.remove_staging(id);
             }
         }

@@ -1,11 +1,11 @@
 //! Protection of the last administrator: no order may leave a tenant without an active account
 //! that can grant rights at the root room.
 
-use crate::Store;
 use crate::context::db;
 use crate::credentials::TOKENS;
 use crate::schema::{ref_table, type_table};
-use i3cm_core::catalog::{ANY, Art};
+use crate::Store;
+use i3cm_core::catalog::{Art, ANY};
 use i3cm_core::{BaseError, Result};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -27,12 +27,7 @@ pub fn last_admin_error() -> BaseError {
 /// Serialize changes that could remove an administrator in one tenant, so that two concurrent
 /// orders cannot each remove a different last-but-one administrator (held until commit).
 pub(crate) async fn lock_admins<C: GenericClient>(c: &C, tenant: Uuid) -> Result<()> {
-    c.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended('i3cm-admins:' || ($1::uuid)::text, 0))",
-        &[&tenant],
-    )
-    .await
-    .map_err(db)?;
+    c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-admins:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
     Ok(())
 }
 
@@ -53,11 +48,7 @@ impl Store {
 
     /// The active person accounts (no agent or drone) that may grant rights on all types at the
     /// root room: the administrators the last-administrator rule counts. One context per candidate.
-    pub(crate) async fn human_root_admins<C: GenericClient>(
-        &self,
-        c: &C,
-        tenant: Uuid,
-    ) -> Result<Vec<Uuid>> {
+    pub(crate) async fn human_root_admins<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Vec<Uuid>> {
         let mut out = Vec::new();
         for account in self.admin_candidates(c, tenant).await? {
             let ctx = self.load_ctx(c, tenant, account).await?;
@@ -65,9 +56,7 @@ impl Store {
                 continue;
             }
             let set = crate::read::types_of(c, tenant, account, None).await?;
-            if self.model.set_is_a(set.keys(), "base:PersonAccount")
-                && !self.model.set_is_a(set.keys(), "base:AgentAccount")
-            {
+            if self.model.set_is_a(set.keys(), "base:PersonAccount") && !self.model.set_is_a(set.keys(), "base:AgentAccount") {
                 out.push(account);
             }
         }
@@ -79,14 +68,8 @@ impl Store {
     async fn admin_candidates<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Vec<Uuid>> {
         let m = &self.model;
         let acc = type_table(m.require_type("base:Account")?);
-        let member = ref_table(
-            m.ref_def("base:GroupMembership.member")
-                .ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?,
-        );
-        let group = ref_table(
-            m.ref_def("base:GroupMembership.group")
-                .ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?,
-        );
+        let member = ref_table(m.ref_def("base:GroupMembership.member").ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?);
+        let group = ref_table(m.ref_def("base:GroupMembership.group").ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?);
         // candidates: active accounts holding, directly or through groups, a profile that is a
         // guardian or grants (itself or through includes); their effective rights decide below
         let sql = format!(
@@ -101,11 +84,6 @@ impl Store {
              AND coalesce(a.\"deactivated\", false) = false \
              JOIN object_state s ON s.tenant_id=$1 AND s.object_id=a.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL"
         );
-        Ok(c.query(&sql, &[&tenant])
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect())
+        Ok(c.query(&sql, &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
     }
 }

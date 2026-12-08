@@ -25,21 +25,12 @@ pub const EGRESS_PORTS: &[i64] = &[443, 465, 993];
 const RESERVED_TOOLS: &[&str] = &["kern", "egress", "drone", "relay"];
 
 fn bad(path: &str, why: &str) -> BaseError {
-    BaseError::invalid(
-        "module.drones_invalid",
-        "the drones section of the module does not fit the drone manifest schema (format 2)",
-    )
-    .with("path", path)
-    .with("reason", why)
+    BaseError::invalid("module.drones_invalid", "the drones section of the module does not fit the drone manifest schema (format 2)").with("path", path).with("reason", why)
 }
 
 fn is_name(s: &str) -> bool {
     let b = s.as_bytes();
-    !b.is_empty()
-        && b.len() <= 32
-        && b[0].is_ascii_lowercase()
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 fn is_tool_name(s: &str) -> bool {
@@ -48,8 +39,7 @@ fn is_tool_name(s: &str) -> bool {
         && b.len() <= 32
         && b[0].is_ascii_lowercase()
         && b[b.len() - 1].is_ascii_lowercase()
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
         && !RESERVED_TOOLS.contains(&s)
 }
 
@@ -65,24 +55,14 @@ pub fn is_hostname(s: &str) -> bool {
     }
     let label_ok = |l: &str| {
         let b = l.as_bytes();
-        !b.is_empty()
-            && b.len() <= 63
-            && b[0].is_ascii_alphanumeric()
-            && b[b.len() - 1].is_ascii_alphanumeric()
-            && b.iter()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        !b.is_empty() && b.len() <= 63 && b[0].is_ascii_alphanumeric() && b[b.len() - 1].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
     };
-    labels.iter().all(|l| label_ok(l))
-        && labels
-            .last()
-            .is_some_and(|l| l.as_bytes()[0].is_ascii_lowercase() && l.len() >= 2)
+    labels.iter().all(|l| label_ok(l)) && labels.last().is_some_and(|l| l.as_bytes()[0].is_ascii_lowercase() && l.len() >= 2)
 }
 
 /// A full image name with registry, without tag or digest (`ghcr.io/i3cm-org/i3cm-drone`).
 fn is_image(s: &str) -> bool {
-    let Some((reg, path)) = s.split_once('/') else {
-        return false;
-    };
+    let Some((reg, path)) = s.split_once('/') else { return false };
     if !is_hostname(reg) || path.is_empty() {
         return false;
     }
@@ -91,33 +71,23 @@ fn is_image(s: &str) -> bool {
         !b.is_empty()
             && b[0].is_ascii_alphanumeric()
             && b[b.len() - 1].is_ascii_alphanumeric()
-            && b.iter().all(|c| {
-                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
-            })
+            && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
             && !seg.contains("..")
     })
 }
 
 fn is_version(s: &str) -> bool {
     let b = s.as_bytes();
-    !b.is_empty()
-        && b.len() <= 64
-        && b[0].is_ascii_alphanumeric()
-        && b.iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    !b.is_empty() && b.len() <= 64 && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 fn is_profile(s: &str) -> bool {
-    let Some((ns, name)) = s.split_once(':') else {
-        return false;
-    };
+    let Some((ns, name)) = s.split_once(':') else { return false };
     let nb = ns.as_bytes();
     let pb = name.as_bytes();
     !nb.is_empty()
         && nb[0].is_ascii_lowercase()
-        && nb
-            .iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && nb.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
         && !pb.is_empty()
         && pb[0].is_ascii_lowercase()
         && pb.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
@@ -168,17 +138,7 @@ fn unique_strings<'a>(v: &'a Value, path: &str, max: usize) -> Result<Vec<&'a st
 pub fn egress_of(form: &Value) -> Vec<String> {
     form.get("egress")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|e| {
-                    Some(format!(
-                        "{}:{}",
-                        e.get("host")?.as_str()?,
-                        e.get("port")?.as_i64()?
-                    ))
-                })
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(|e| Some(format!("{}:{}", e.get("host")?.as_str()?, e.get("port")?.as_i64()?))).collect())
         .unwrap_or_default()
 }
 
@@ -186,21 +146,13 @@ pub fn egress_of(form: &Value) -> Vec<String> {
 pub fn egress_dynamic_of(form: &Value) -> Vec<(i64, i64)> {
     form.get("egressDynamic")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|e| Some((e.get("port")?.as_i64()?, e.get("max")?.as_i64()?)))
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(|e| Some((e.get("port")?.as_i64()?, e.get("max")?.as_i64()?))).collect())
         .unwrap_or_default()
 }
 
 /// The forms of a checked section: name → form.
 pub fn forms(section: &Value) -> Vec<(String, Value)> {
-    section
-        .get("drones")
-        .and_then(Value::as_object)
-        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default()
+    section.get("drones").and_then(Value::as_object).map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
 
 /// Check a drones section (`{"format": 2, "drones": {...}}`) against the drone manifest schema and
@@ -213,20 +165,14 @@ pub fn check(section: &Value) -> Result<(), BaseError> {
         Some(v) if v.as_i64() == Some(FORMAT) => {}
         _ => return Err(bad("/format", "the format is 2")),
     }
-    let drones = o
-        .get("drones")
-        .and_then(Value::as_object)
-        .ok_or_else(|| bad("/drones", "an object of drone forms"))?;
+    let drones = o.get("drones").and_then(Value::as_object).ok_or_else(|| bad("/drones", "an object of drone forms"))?;
     if drones.is_empty() {
         return Err(bad("/drones", "at least one drone form"));
     }
     for (name, form) in drones {
         let p = format!("/drones/{name}");
         if !is_name(name) {
-            return Err(bad(
-                &p,
-                "a form name is a lower-case letter, then up to 31 lower-case letters, digits or hyphens",
-            ));
+            return Err(bad(&p, "a form name is a lower-case letter, then up to 31 lower-case letters, digits or hyphens"));
         }
         check_form(form, &p)?;
     }
@@ -235,43 +181,17 @@ pub fn check(section: &Value) -> Result<(), BaseError> {
 
 fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
     let f = form.as_object().ok_or_else(|| bad(p, "an object"))?;
-    only(
-        f,
-        p,
-        &[
-            "description",
-            "image",
-            "size",
-            "tools",
-            "egress",
-            "egressDynamic",
-            "data",
-            "dataMb",
-            "hostSecret",
-            "secrets",
-            "stopGrace",
-            "profiles",
-        ],
-    )?;
+    only(f, p, &["description", "image", "size", "tools", "egress", "egressDynamic", "data", "dataMb", "hostSecret", "secrets", "stopGrace", "profiles"])?;
     if let Some(d) = f.get("description")
         && str_of(d, &format!("{p}/description"))?.chars().count() > 200
     {
         return Err(bad(&format!("{p}/description"), "at most 200 characters"));
     }
-    let image = f
-        .get("image")
-        .ok_or_else(|| bad(&format!("{p}/image"), "required"))?;
+    let image = f.get("image").ok_or_else(|| bad(&format!("{p}/image"), "required"))?;
     if !is_image(str_of(image, &format!("{p}/image"))?) {
-        return Err(bad(
-            &format!("{p}/image"),
-            "a full image name with registry, without tag or digest",
-        ));
+        return Err(bad(&format!("{p}/image"), "a full image name with registry, without tag or digest"));
     }
-    size(
-        f.get("size")
-            .ok_or_else(|| bad(&format!("{p}/size"), "required"))?,
-        &format!("{p}/size"),
-    )?;
+    size(f.get("size").ok_or_else(|| bad(&format!("{p}/size"), "required"))?, &format!("{p}/size"))?;
     if let Some(tools) = f.get("tools") {
         let tp = format!("{p}/tools");
         let a = tools.as_array().ok_or_else(|| bad(&tp, "a list"))?;
@@ -283,58 +203,30 @@ fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
         for (i, t) in a.iter().enumerate() {
             let ip = format!("{tp}/{i}");
             let to = t.as_object().ok_or_else(|| bad(&ip, "an object"))?;
-            only(
-                to,
-                &ip,
-                &["name", "image", "version", "size", "count", "assets"],
-            )?;
-            let n = str_of(
-                to.get("name")
-                    .ok_or_else(|| bad(&format!("{ip}/name"), "required"))?,
-                &format!("{ip}/name"),
-            )?;
+            only(to, &ip, &["name", "image", "version", "size", "count", "assets"])?;
+            let n = str_of(to.get("name").ok_or_else(|| bad(&format!("{ip}/name"), "required"))?, &format!("{ip}/name"))?;
             if !is_tool_name(n) {
-                return Err(bad(
-                    &format!("{ip}/name"),
-                    "a logical name of lower-case letters, digits and hyphens that ends with a letter; kern, egress, drone and relay are reserved",
-                ));
+                return Err(bad(&format!("{ip}/name"), "a logical name of lower-case letters, digits and hyphens that ends with a letter; kern, egress, drone and relay are reserved"));
             }
             if names.contains(&n) {
                 return Err(bad(&format!("{ip}/name"), "tool names are unique"));
             }
             names.push(n);
-            if !is_image(str_of(
-                to.get("image")
-                    .ok_or_else(|| bad(&format!("{ip}/image"), "required"))?,
-                &format!("{ip}/image"),
-            )?) {
-                return Err(bad(
-                    &format!("{ip}/image"),
-                    "a full image name with registry, without tag or digest",
-                ));
+            if !is_image(str_of(to.get("image").ok_or_else(|| bad(&format!("{ip}/image"), "required"))?, &format!("{ip}/image"))?) {
+                return Err(bad(&format!("{ip}/image"), "a full image name with registry, without tag or digest"));
             }
             if let Some(v) = to.get("version")
                 && !is_version(str_of(v, &format!("{ip}/version"))?)
             {
-                return Err(bad(
-                    &format!("{ip}/version"),
-                    "a version name of letters, digits, dots, underscores and hyphens",
-                ));
+                return Err(bad(&format!("{ip}/version"), "a version name of letters, digits, dots, underscores and hyphens"));
             }
-            size(
-                to.get("size")
-                    .ok_or_else(|| bad(&format!("{ip}/size"), "required"))?,
-                &format!("{ip}/size"),
-            )?;
+            size(to.get("size").ok_or_else(|| bad(&format!("{ip}/size"), "required"))?, &format!("{ip}/size"))?;
             count += match to.get("count") {
                 Some(c) => int_in(c, &format!("{ip}/count"), 1, 4)?,
                 None => 1,
             };
             if let Some(assets) = to.get("assets") {
-                for (j, x) in unique_strings(assets, &format!("{ip}/assets"), 2)?
-                    .iter()
-                    .enumerate()
-                {
+                for (j, x) in unique_strings(assets, &format!("{ip}/assets"), 2)?.iter().enumerate() {
                     if !is_name(x) {
                         return Err(bad(&format!("{ip}/assets/{j}"), "an asset name"));
                     }
@@ -356,22 +248,11 @@ fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
             let ip = format!("{ep}/{i}");
             let eo = e.as_object().ok_or_else(|| bad(&ip, "an object"))?;
             only(eo, &ip, &["host", "port"])?;
-            let h = str_of(
-                eo.get("host")
-                    .ok_or_else(|| bad(&format!("{ip}/host"), "required"))?,
-                &format!("{ip}/host"),
-            )?;
+            let h = str_of(eo.get("host").ok_or_else(|| bad(&format!("{ip}/host"), "required"))?, &format!("{ip}/host"))?;
             if !is_hostname(h) {
-                return Err(bad(
-                    &format!("{ip}/host"),
-                    "a fully qualified host name; no wildcard, no address",
-                ));
+                return Err(bad(&format!("{ip}/host"), "a fully qualified host name; no wildcard, no address"));
             }
-            let port = eo
-                .get("port")
-                .and_then(Value::as_i64)
-                .filter(|x| EGRESS_PORTS.contains(x))
-                .ok_or_else(|| bad(&format!("{ip}/port"), "443, 465 or 993"))?;
+            let port = eo.get("port").and_then(Value::as_i64).filter(|x| EGRESS_PORTS.contains(x)).ok_or_else(|| bad(&format!("{ip}/port"), "443, 465 or 993"))?;
             if seen.contains(&(h.to_string(), port)) {
                 return Err(bad(&ip, "targets are unique"));
             }
@@ -390,22 +271,12 @@ fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
             let ip = format!("{dp}/{i}");
             let eo = e.as_object().ok_or_else(|| bad(&ip, "an object"))?;
             only(eo, &ip, &["port", "max"])?;
-            let port = eo
-                .get("port")
-                .and_then(Value::as_i64)
-                .filter(|x| EGRESS_PORTS.contains(x))
-                .ok_or_else(|| bad(&format!("{ip}/port"), "443, 465 or 993"))?;
+            let port = eo.get("port").and_then(Value::as_i64).filter(|x| EGRESS_PORTS.contains(x)).ok_or_else(|| bad(&format!("{ip}/port"), "443, 465 or 993"))?;
             if ports.contains(&port) {
                 return Err(bad(&ip, "at most one entry per port"));
             }
             ports.push(port);
-            sum += int_in(
-                eo.get("max")
-                    .ok_or_else(|| bad(&format!("{ip}/max"), "required"))?,
-                &format!("{ip}/max"),
-                1,
-                20,
-            )?;
+            sum += int_in(eo.get("max").ok_or_else(|| bad(&format!("{ip}/max"), "required"))?, &format!("{ip}/max"), 1, 20)?;
         }
         if sum > 20 {
             return Err(bad(&dp, "the max values add up to at most 20"));
@@ -419,19 +290,9 @@ fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
         },
     };
     match (data, f.get("dataMb")) {
-        ("none", Some(_)) => {
-            return Err(bad(
-                &format!("{p}/dataMb"),
-                "only with data optional or required",
-            ));
-        }
+        ("none", Some(_)) => return Err(bad(&format!("{p}/dataMb"), "only with data optional or required")),
         ("none", None) => {}
-        (_, None) => {
-            return Err(bad(
-                &format!("{p}/dataMb"),
-                "required with data optional or required",
-            ));
-        }
+        (_, None) => return Err(bad(&format!("{p}/dataMb"), "required with data optional or required")),
         (_, Some(v)) => {
             int_in(v, &format!("{p}/dataMb"), 1, 102_400)?;
         }
@@ -442,10 +303,7 @@ fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
         return Err(bad(&format!("{p}/hostSecret"), "true or false"));
     }
     if let Some(v) = f.get("secrets") {
-        for (i, s) in unique_strings(v, &format!("{p}/secrets"), 8)?
-            .iter()
-            .enumerate()
-        {
+        for (i, s) in unique_strings(v, &format!("{p}/secrets"), 8)?.iter().enumerate() {
             if !is_name(s) {
                 return Err(bad(&format!("{p}/secrets/{i}"), "a secret name"));
             }
@@ -455,15 +313,9 @@ fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
         int_in(v, &format!("{p}/stopGrace"), 0, 600)?;
     }
     if let Some(v) = f.get("profiles") {
-        for (i, s) in unique_strings(v, &format!("{p}/profiles"), usize::MAX)?
-            .iter()
-            .enumerate()
-        {
+        for (i, s) in unique_strings(v, &format!("{p}/profiles"), usize::MAX)?.iter().enumerate() {
             if !is_profile(s) {
-                return Err(bad(
-                    &format!("{p}/profiles/{i}"),
-                    "a profile name <module>:<name>",
-                ));
+                return Err(bad(&format!("{p}/profiles/{i}"), "a profile name <module>:<name>"));
             }
         }
     }
@@ -490,10 +342,7 @@ mod tests {
     #[test]
     fn a_full_form_passes() {
         check(&ok()).unwrap();
-        assert_eq!(
-            egress_of(&forms(&ok())[0].1),
-            vec!["backup.example.org:443".to_string()]
-        );
+        assert_eq!(egress_of(&forms(&ok())[0].1), vec!["backup.example.org:443".to_string()]);
     }
 
     #[test]
@@ -526,16 +375,10 @@ mod tests {
         // tool counts add up to more than 4
         let mut s = ok();
         s["drones"]["shipper"]["tools"] = json!([{"name": "a", "image": "docker.io/x/y", "size": "S", "count": 3}, {"name": "b", "image": "docker.io/x/y", "size": "S", "count": 2}]);
-        assert_eq!(
-            check(&s).unwrap_err().params["path"],
-            json!("/drones/shipper/tools")
-        );
+        assert_eq!(check(&s).unwrap_err().params["path"], json!("/drones/shipper/tools"));
         // data without dataMb
         let mut s = ok();
-        s["drones"]["shipper"]
-            .as_object_mut()
-            .unwrap()
-            .remove("dataMb");
+        s["drones"]["shipper"].as_object_mut().unwrap().remove("dataMb");
         assert!(check(&s).is_err());
         // an empty section
         assert!(check(&json!({"format": 2, "drones": {}})).is_err());

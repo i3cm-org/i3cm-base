@@ -1,17 +1,16 @@
 //! Blobs per tenant, upload tokens and pickup tickets, counted references and the collector.
 
 use i3cm_client::{Client, Order};
-use i3cm_core::Model;
 use i3cm_core::catalog::Catalog;
-use i3cm_server::{EmbeddedDb, serve};
+use i3cm_core::Model;
+use i3cm_server::{serve, EmbeddedDb};
 use i3cm_store::Store;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
 static DB_URL: OnceLock<String> = OnceLock::new();
-static PG_STOP: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> =
-    std::sync::Mutex::new(None);
+static PG_STOP: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::Mutex::new(None);
 
 unsafe extern "C" {
     fn atexit(cb: extern "C" fn()) -> i32;
@@ -19,10 +18,7 @@ unsafe extern "C" {
 
 extern "C" fn stop_pg() {
     if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
-        let _ = std::process::Command::new(&pg_ctl)
-            .args(["stop", "-m", "immediate", "-D"])
-            .arg(&data)
-            .output();
+        let _ = std::process::Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
         let _ = std::fs::remove_dir_all(&data);
     }
 }
@@ -36,8 +32,7 @@ fn db_url() -> String {
                     let db = EmbeddedDb::start(None).await.expect("embedded postgres");
                     let url = db.database("blobs_test").await.unwrap();
                     let st = db.pg.settings();
-                    *PG_STOP.lock().unwrap() =
-                        Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                    *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                     unsafe { atexit(stop_pg) };
                     Box::leak(Box::new(db));
                     url
@@ -51,8 +46,7 @@ fn db_url() -> String {
 
 /// The kernel catalog plus a module `f` with a file type.
 fn model() -> Model {
-    let json = std::fs::read_to_string(i3cm_server::test_catalog())
-        .expect("run typecat first: catalog.json missing");
+    let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
     c.types.push(
         serde_json::from_value(json!({"name": "f:File", "ns": "f", "local": "File", "abstract": false, "extends": null,
@@ -79,25 +73,12 @@ struct Env {
 }
 
 async fn env_in(dir: &std::path::Path) -> Env {
-    let store = Store::connect(&db_url(), model(), 8)
-        .await
-        .unwrap()
-        .with_files(dir)
-        .unwrap();
+    let store = Store::connect(&db_url(), model(), 8).await.unwrap().with_files(dir).unwrap();
     let name = format!("t-{}", Uuid::new_v4());
     let init = store.init_tenant(&name, "admin").await.unwrap();
-    let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
+    let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let base = format!("http://{addr}");
-    Env {
-        admin: Client::new(&base, &init.token),
-        base,
-        store,
-        tenant: init.tenant,
-        name,
-        dir: dir.to_path_buf(),
-    }
+    Env { admin: Client::new(&base, &init.token), base, store, tenant: init.tenant, name, dir: dir.to_path_buf() }
 }
 
 async fn env() -> Env {
@@ -151,30 +132,13 @@ impl Env {
             )
             .await
             .unwrap();
-        let bad = rows
-            .iter()
-            .filter(|r| r.get::<_, i64>(1) != r.get::<_, i64>(2))
-            .map(|r| {
-                format!(
-                    "{}: {} vs {}",
-                    r.get::<_, String>(0),
-                    r.get::<_, i64>(1),
-                    r.get::<_, i64>(2)
-                )
-            })
-            .collect();
+        let bad = rows.iter().filter(|r| r.get::<_, i64>(1) != r.get::<_, i64>(2)).map(|r| format!("{}: {} vs {}", r.get::<_, String>(0), r.get::<_, i64>(1), r.get::<_, i64>(2))).collect();
         (rows.len(), bad)
     }
 }
 
 async fn up(url: &str, token: &str, body: &[u8]) -> (u16, Value) {
-    let r = reqwest::Client::new()
-        .post(format!("{url}?single=1"))
-        .header("authorization", format!("Upload {token}"))
-        .body(body.to_vec())
-        .send()
-        .await
-        .unwrap();
+    let r = reqwest::Client::new().post(format!("{url}?single=1")).header("authorization", format!("Upload {token}")).body(body.to_vec()).send().await.unwrap();
     let st = r.status().as_u16();
     (st, r.json().await.unwrap_or(Value::Null))
 }
@@ -186,21 +150,12 @@ async fn up(url: &str, token: &str, body: &[u8]) -> (u16, Value) {
 async fn upload_tokens_are_checked_before_the_database() {
     let env = env().await;
     let t = env.admin.upload_token().await.unwrap();
-    let (url, tok) = (
-        t["url"].as_str().unwrap().to_string(),
-        t["token"].as_str().unwrap().to_string(),
-    );
+    let (url, tok) = (t["url"].as_str().unwrap().to_string(), t["token"].as_str().unwrap().to_string());
     assert!(url.ends_with(&format!("/upload/{}", env.tenant)), "{url}");
 
     // a second server on the same instance whose database is gone
-    let cut = Store::connect(&db_url(), model(), 2)
-        .await
-        .unwrap()
-        .with_files(&env.dir)
-        .unwrap();
-    let (addr, _task) = serve(cut.clone(), "127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
+    let cut = Store::connect(&db_url(), model(), 2).await.unwrap().with_files(&env.dir).unwrap();
+    let (addr, _task) = serve(cut.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
     cut.pool.close();
     let cut_url = format!("http://{addr}/upload/{}", env.tenant);
     let other_url = format!("http://{addr}/upload/{}", Uuid::new_v4());
@@ -208,22 +163,10 @@ async fn upload_tokens_are_checked_before_the_database() {
     let mut sig: Vec<char> = s.chars().collect();
     sig[3] = if sig[3] == 'A' { 'B' } else { 'A' };
     let forged = format!("{p}.{}", sig.into_iter().collect::<String>());
-    assert_eq!(
-        up(&cut_url, &forged, b"x").await,
-        (401, up(&cut_url, &forged, b"x").await.1)
-    );
-    assert_eq!(
-        up(&cut_url, &forged, b"x").await.1["error_id"],
-        "upload.bad_token"
-    );
-    assert_eq!(
-        up(&other_url, &tok, b"x").await.1["error_id"],
-        "upload.wrong_tenant"
-    );
-    assert_eq!(
-        up(&cut_url, "garbage", b"x").await.1["error_id"],
-        "upload.bad_token"
-    );
+    assert_eq!(up(&cut_url, &forged, b"x").await, (401, up(&cut_url, &forged, b"x").await.1));
+    assert_eq!(up(&cut_url, &forged, b"x").await.1["error_id"], "upload.bad_token");
+    assert_eq!(up(&other_url, &tok, b"x").await.1["error_id"], "upload.wrong_tenant");
+    assert_eq!(up(&cut_url, "garbage", b"x").await.1["error_id"], "upload.bad_token");
     // with a valid token the same server needs its database
     assert!(up(&cut_url, &tok, b"x").await.0 >= 500);
 
@@ -233,29 +176,19 @@ async fn upload_tokens_are_checked_before_the_database() {
     env.store.set_blob_limits(l.clone());
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
     let (st, v) = up(&url, &tok, b"x").await;
-    assert_eq!(
-        (st, v["error_id"].as_str()),
-        (401, Some("upload.token_expired")),
-        "{v}"
-    );
+    assert_eq!((st, v["error_id"].as_str()), (401, Some("upload.token_expired")), "{v}");
     l.token_max_age = 3600;
     env.store.set_blob_limits(l);
 
     // the same content twice: the answers differ only in the ticket
     let t = env.admin.upload_token().await.unwrap();
-    let (url, tok) = (
-        t["url"].as_str().unwrap().to_string(),
-        t["token"].as_str().unwrap().to_string(),
-    );
+    let (url, tok) = (t["url"].as_str().unwrap().to_string(), t["token"].as_str().unwrap().to_string());
     let (s1, a) = up(&url, &tok, b"same").await;
     let (s2, b) = up(&url, &tok, b"same").await;
     assert_eq!((s1, s2), (200, 200));
     let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(keys(&a), keys(&b));
-    assert_eq!(
-        (a["sha256"].clone(), a["size"].clone()),
-        (b["sha256"].clone(), b["size"].clone())
-    );
+    assert_eq!((a["sha256"].clone(), a["size"].clone()), (b["sha256"].clone(), b["size"].clone()));
     assert_ne!(a["ticket"], b["ticket"]);
 }
 
@@ -275,23 +208,13 @@ async fn tickets_are_attached_once() {
     assert_eq!(err_id(r.unwrap_err()), "content.source");
     let mut o = Order::new();
     o.content_ticket(f1, &sha_hex(data), "text/plain", None);
-    assert_eq!(
-        err_id(env.admin.order(&o).await.unwrap_err()),
-        "ticket.invalid"
-    );
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "ticket.invalid");
 
     // two orders at once: one gets it
-    let (a, b) = tokio::join!(
-        env.attach(&env.admin, f1, &t),
-        env.attach(&env.admin, f2, &t)
-    );
+    let (a, b) = tokio::join!(env.attach(&env.admin, f1, &t), env.attach(&env.admin, f2, &t));
     let mut res = vec![a, b];
     res.sort();
-    assert_eq!(
-        res,
-        vec![Ok(()), Err("ticket.invalid".to_string())],
-        "exactly one order takes the ticket"
-    );
+    assert_eq!(res, vec![Ok(()), Err("ticket.invalid".to_string())], "exactly one order takes the ticket");
 
     // a failed order leaves the ticket valid
     let t2 = env.admin.upload(b"second").await.unwrap();
@@ -305,16 +228,11 @@ async fn tickets_are_attached_once() {
     // a ticket of another tenant
     let other = env_in(&env.dir).await;
     let foreign = other.admin.upload(b"foreign").await.unwrap();
-    assert_eq!(
-        env.attach(&env.admin, f1, &foreign).await,
-        Err("ticket.invalid".into())
-    );
+    assert_eq!(env.attach(&env.admin, f1, &foreign).await, Err("ticket.invalid".into()));
 
     // content/ticket needs read; the new ticket attaches the same content elsewhere
     let nobody = env.user(None).await;
-    let r: Result<Value, _> = nobody
-        .post_value(&format!("/objects/{f2}/content/ticket"), &json!({}))
-        .await;
+    let r: Result<Value, _> = nobody.post_value(&format!("/objects/{f2}/content/ticket"), &json!({})).await;
     assert_eq!(r.unwrap_err().status(), Some(404));
     let again = env.admin.content_ticket(f2).await.unwrap();
     env.attach(&env.admin, f1, &again).await.unwrap();
@@ -328,45 +246,23 @@ async fn tickets_are_attached_once() {
     let u1 = env.user(None).await;
     let u2 = env.user(None).await;
     u1.upload(&[1u8; 60]).await.unwrap();
-    assert_eq!(
-        err_id(u1.upload(&[2u8; 60]).await.unwrap_err()),
-        "upload.staging_full"
-    );
+    assert_eq!(err_id(u1.upload(&[2u8; 60]).await.unwrap_err()), "upload.staging_full");
     let t = u1.upload_token().await.unwrap();
-    let (url, tok) = (
-        t["url"].as_str().unwrap().to_string(),
-        t["token"].as_str().unwrap().to_string(),
-    );
-    let s: Value = reqwest::Client::new()
-        .post(format!("{url}/sessions"))
-        .header("authorization", format!("Upload {tok}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let (url, tok) = (t["url"].as_str().unwrap().to_string(), t["token"].as_str().unwrap().to_string());
+    let s: Value = reqwest::Client::new().post(format!("{url}/sessions")).header("authorization", format!("Upload {tok}")).send().await.unwrap().json().await.unwrap();
     let r = reqwest::Client::new()
-        .put(format!(
-            "{url}/sessions/{}/parts/1",
-            s["id"].as_str().unwrap()
-        ))
+        .put(format!("{url}/sessions/{}/parts/1", s["id"].as_str().unwrap()))
         .header("authorization", format!("Upload {tok}"))
         .body(vec![3u8; 50])
         .send()
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 409);
-    u2.upload(&[4u8; 60])
-        .await
-        .expect("another account goes on");
+    u2.upload(&[4u8; 60]).await.expect("another account goes on");
     // tickets for existing content per account
     env.admin.content_ticket(f1).await.unwrap();
     env.admin.content_ticket(f1).await.unwrap();
-    assert_eq!(
-        err_id(env.admin.content_ticket(f1).await.unwrap_err()),
-        "ticket.too_many"
-    );
+    assert_eq!(err_id(env.admin.content_ticket(f1).await.unwrap_err()), "ticket.too_many");
     let (_, bad) = env.refs_match().await;
     assert!(bad.is_empty(), "{bad:?}");
 }
@@ -387,14 +283,8 @@ async fn blobs_are_kept_per_tenant_and_counted() {
     let pa = fs.tenant_blob_path(env.tenant, &sha_hex(data), data.len() as i64);
     let pb = fs.tenant_blob_path(other.tenant, &sha_hex(data), data.len() as i64);
     assert!(pa.is_file() && pb.is_file() && pa != pb);
-    env.store
-        .purge_tenant(&other.name, Some(&other.name), "test")
-        .await
-        .unwrap();
-    assert!(
-        !fs.tenant_blob_dir(other.tenant).exists(),
-        "the purged tenant's blobs are gone"
-    );
+    env.store.purge_tenant(&other.name, Some(&other.name), "test").await.unwrap();
+    assert!(!fs.tenant_blob_dir(other.tenant).exists(), "the purged tenant's blobs are gone");
     assert_eq!(env.admin.get_content(fa).await.unwrap(), data);
 
     // random operations: uploads, attachments, new tickets, deletions for good
@@ -409,12 +299,7 @@ async fn blobs_are_kept_per_tenant_and_counted() {
     };
     for i in 0..300 {
         match next() % 5 {
-            0 => tickets.push(
-                env.admin
-                    .upload(format!("v{}", next() % 7).as_bytes())
-                    .await
-                    .unwrap(),
-            ),
+            0 => tickets.push(env.admin.upload(format!("v{}", next() % 7).as_bytes()).await.unwrap()),
             1 if !tickets.is_empty() => {
                 let t = tickets.remove((next() as usize) % tickets.len());
                 let f = files[(next() as usize) % files.len()];
@@ -423,10 +308,7 @@ async fn blobs_are_kept_per_tenant_and_counted() {
             2 => files.push(env.file().await),
             3 if files.len() > 1 => {
                 let f = files.remove(1 + (next() as usize) % (files.len() - 1));
-                env.store
-                    .purge_object(&env.name, f, Some(&env.name), "test")
-                    .await
-                    .unwrap();
+                env.store.purge_object(&env.name, f, Some(&env.name), "test").await.unwrap();
             }
             _ => {
                 let f = files[(next() as usize) % files.len()];
@@ -489,57 +371,27 @@ async fn the_collector_removes_only_unreferenced_blobs() {
     // a counter too low is corrected, nothing is removed
     c.execute("UPDATE tenant_blob SET refs=0, unref_at = now() - interval '1 hour' WHERE tenant_id=$1 AND sha256=$2", &[&env.tenant, &sha_hex(kept)]).await.unwrap();
     let r = env.store.gc_blobs(Some(env.tenant), false).await.unwrap();
-    assert_eq!(
-        (r["mismatches"].as_u64(), r["removed"].as_u64()),
-        (Some(1), Some(0)),
-        "{r}"
-    );
+    assert_eq!((r["mismatches"].as_u64(), r["removed"].as_u64()), (Some(1), Some(0)), "{r}");
     assert!(pk.is_file());
     let (_, bad) = env.refs_match().await;
     assert!(bad.is_empty(), "{bad:?}");
 
     // the budget: none left, nothing removed
     env.admin.upload(b"budget").await.unwrap();
-    c.execute(
-        "DELETE FROM pickup WHERE tenant_id=$1 AND sha256=$2",
-        &[&env.tenant, &sha_hex(b"budget")],
-    )
-    .await
-    .unwrap();
-    c.execute(
-        "UPDATE tenant_blob SET unref_at = now() - interval '1 hour' WHERE tenant_id=$1 AND refs=0",
-        &[&env.tenant],
-    )
-    .await
-    .unwrap();
+    c.execute("DELETE FROM pickup WHERE tenant_id=$1 AND sha256=$2", &[&env.tenant, &sha_hex(b"budget")]).await.unwrap();
+    c.execute("UPDATE tenant_blob SET unref_at = now() - interval '1 hour' WHERE tenant_id=$1 AND refs=0", &[&env.tenant]).await.unwrap();
     let mut lb = l.clone();
     lb.gc_budget = std::time::Duration::ZERO;
     env.store.set_blob_limits(lb);
     let r = env.store.gc_blobs(Some(env.tenant), false).await.unwrap();
-    assert_eq!(
-        (r["removed"].as_u64(), r["unfinishedTenants"].as_u64()),
-        (Some(0), Some(1)),
-        "{r}"
-    );
+    assert_eq!((r["removed"].as_u64(), r["unfinishedTenants"].as_u64()), (Some(0), Some(1)), "{r}");
     env.store.set_blob_limits(l.clone());
 
     // one run per instance
     let guard = env.store.client().await.unwrap();
-    guard
-        .execute("SELECT pg_advisory_lock($1)", &[&0x6933_636d_6763_0002i64])
-        .await
-        .unwrap();
-    assert_eq!(
-        env.store.gc_blobs(Some(env.tenant), false).await.unwrap()["skipped"],
-        true
-    );
-    guard
-        .execute(
-            "SELECT pg_advisory_unlock($1)",
-            &[&0x6933_636d_6763_0002i64],
-        )
-        .await
-        .unwrap();
+    guard.execute("SELECT pg_advisory_lock($1)", &[&0x6933_636d_6763_0002i64]).await.unwrap();
+    assert_eq!(env.store.gc_blobs(Some(env.tenant), false).await.unwrap()["skipped"], true);
+    guard.execute("SELECT pg_advisory_unlock($1)", &[&0x6933_636d_6763_0002i64]).await.unwrap();
     let r = env.store.gc_blobs(Some(env.tenant), false).await.unwrap();
     assert_eq!(r["removed"], 1, "{r}");
 
@@ -547,12 +399,7 @@ async fn the_collector_removes_only_unreferenced_blobs() {
     let stray = fs.tenant_blob_path(env.tenant, &"ab".repeat(32), 3);
     std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
     std::fs::write(&stray, b"abc").unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&stray)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
-        .unwrap();
+    std::fs::File::options().write(true).open(&stray).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200)).unwrap();
     let r = env.store.gc_blobs(Some(env.tenant), true).await.unwrap();
     assert_eq!(r["strayFiles"], 1, "{r}");
     assert!(!stray.exists() && pk.is_file());
@@ -561,10 +408,7 @@ async fn the_collector_removes_only_unreferenced_blobs() {
     let mut o = Order::new();
     o.content_ticket(f, "tk_nothing", "text/plain", None);
     let e = format!("{:?}", env.admin.order(&o).await.unwrap_err());
-    assert!(
-        !e.contains(&sha_hex(kept)) && !e.contains(&sha_hex(gone)),
-        "{e}"
-    );
+    assert!(!e.contains(&sha_hex(kept)) && !e.contains(&sha_hex(gone)), "{e}");
     let (_, bad) = env.refs_match().await;
     assert!(bad.is_empty(), "{bad:?}");
 }

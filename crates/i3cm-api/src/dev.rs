@@ -7,7 +7,7 @@
 
 use i3cm_core::{BaseError, Model};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -36,11 +36,7 @@ pub struct CheckSlot<'a> {
 
 impl CheckLimit {
     pub const fn new(per_tenant: usize, total: usize) -> CheckLimit {
-        CheckLimit {
-            per_tenant,
-            total,
-            running: std::sync::Mutex::new(std::collections::BTreeMap::new()),
-        }
+        CheckLimit { per_tenant, total, running: std::sync::Mutex::new(std::collections::BTreeMap::new()) }
     }
 
     /// A place for one more check of `tenant`, or `check.busy` when the tenant or the instance
@@ -50,25 +46,14 @@ impl CheckLimit {
         let total: usize = running.values().sum();
         let mine = running.get(&tenant).copied().unwrap_or(0);
         if mine >= self.per_tenant || total >= self.total {
-            let scope = if mine >= self.per_tenant {
-                "tenant"
-            } else {
-                "instance"
-            };
-            return Err(BaseError::new(
-                i3cm_core::ErrorKind::TooMany,
-                "check.busy",
-                "too many checks are running; repeat the check in a moment",
-            )
-            .with("scope", scope)
-            .with("maxPerTenant", self.per_tenant as i64)
-            .with("maxPerInstance", self.total as i64));
+            let scope = if mine >= self.per_tenant { "tenant" } else { "instance" };
+            return Err(BaseError::new(i3cm_core::ErrorKind::TooMany, "check.busy", "too many checks are running; repeat the check in a moment")
+                .with("scope", scope)
+                .with("maxPerTenant", self.per_tenant as i64)
+                .with("maxPerInstance", self.total as i64));
         }
         *running.entry(tenant).or_insert(0) += 1;
-        Ok(CheckSlot {
-            limit: self,
-            tenant,
-        })
+        Ok(CheckSlot { limit: self, tenant })
     }
 }
 
@@ -90,9 +75,7 @@ pub static CHECKS: CheckLimit = CheckLimit::new(MAX_CHECKS_PER_TENANT, MAX_CHECK
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn env_path(var: &str, default: &str) -> PathBuf {
-    std::env::var(var)
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(REPO).join(default))
+    std::env::var(var).map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(REPO).join(default))
 }
 fn typecat() -> PathBuf {
     env_path("I3CM_TYPECAT", "tools/typecat/typecat.mjs")
@@ -112,10 +95,7 @@ pub fn set_modules_dir(dir: PathBuf) {
 /// The modules directory: the one the server was started with, else `I3CM_MODULES_DIR`, else
 /// `deploy/modules` (development).
 pub fn modules_dir() -> PathBuf {
-    MODULES_DIR
-        .get()
-        .cloned()
-        .unwrap_or_else(|| env_path("I3CM_MODULES_DIR", "deploy/modules"))
+    MODULES_DIR.get().cloned().unwrap_or_else(|| env_path("I3CM_MODULES_DIR", "deploy/modules"))
 }
 
 #[derive(Deserialize)]
@@ -140,38 +120,24 @@ fn safe_rel(p: &str) -> Result<PathBuf, BaseError> {
     let p = p.strip_prefix("i3cm/").unwrap_or(p);
     let rel = Path::new(p);
     if p.is_empty() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
-        return Err(BaseError::invalid(
-            "check.bad_path",
-            "file paths must be relative and stay inside the module",
-        )
-        .with("path", p));
+        return Err(BaseError::invalid("check.bad_path", "file paths must be relative and stay inside the module").with("path", p));
     }
     Ok(rel.to_path_buf())
 }
 
 fn name_ok(n: &str) -> bool {
-    !n.is_empty()
-        && n.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// `requires: ["a", "b"]` from a module.ts text.
 fn requires_of(module_ts: &str) -> Vec<String> {
-    let Some(i) = module_ts.find("requires") else {
-        return vec![];
-    };
+    let Some(i) = module_ts.find("requires") else { return vec![] };
     let rest = &module_ts[i..];
-    let (Some(a), Some(b)) = (rest.find('['), rest.find(']')) else {
-        return vec![];
-    };
+    let (Some(a), Some(b)) = (rest.find('['), rest.find(']')) else { return vec![] };
     if b < a {
         return vec![];
     }
-    rest[a + 1..b]
-        .split(',')
-        .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
-        .filter(|s| name_ok(s))
-        .collect()
+    rest[a + 1..b].split(',').map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string()).filter(|s| name_ok(s)).collect()
 }
 
 /// Sources of an installed module, if its package carried them.
@@ -185,11 +151,7 @@ pub fn read_sources(name: &str) -> Option<Vec<Value>> {
     let root = installed_sources(name)?;
     let mut out = vec![];
     fn walk(root: &Path, d: &Path, out: &mut Vec<Value>) {
-        let mut es: Vec<_> = std::fs::read_dir(d)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect();
+        let mut es: Vec<_> = std::fs::read_dir(d).into_iter().flatten().flatten().collect();
         es.sort_by_key(|e| e.file_name());
         for e in es {
             let p = e.path();
@@ -207,28 +169,15 @@ pub fn read_sources(name: &str) -> Option<Vec<Value>> {
 /// Check uploaded module sources against the installed modules: typecat (all issues with
 /// positions), then the catalog checker of the server. `installed` lists the requires of the
 /// installed modules (catalog of the running server).
-pub async fn check(
-    body: CheckBody,
-    installed: &[(String, Vec<String>)],
-) -> Result<Value, BaseError> {
+pub async fn check(body: CheckBody, installed: &[(String, Vec<String>)]) -> Result<Value, BaseError> {
     if body.modules.is_empty() {
         return Err(BaseError::invalid("check.no_modules", "nothing to check"));
     }
     let files: usize = body.modules.iter().map(|m| m.files.len()).sum();
-    let bytes: usize = body
-        .modules
-        .iter()
-        .flat_map(|m| m.files.iter())
-        .map(|f| f.text.len())
-        .sum();
+    let bytes: usize = body.modules.iter().flat_map(|m| m.files.iter()).map(|f| f.text.len()).sum();
     if body.modules.len() > MAX_MODULES || files > MAX_FILES || bytes > MAX_BYTES {
-        return Err(BaseError::invalid(
-            "check.too_large",
-            "too many modules, files or bytes for one check",
-        )
-        .with("maxModules", MAX_MODULES as i64)
-        .with("maxFiles", MAX_FILES as i64)
-        .with("maxBytes", MAX_BYTES as i64));
+        return Err(BaseError::invalid("check.too_large", "too many modules, files or bytes for one check")
+            .with("maxModules", MAX_MODULES as i64).with("maxFiles", MAX_FILES as i64).with("maxBytes", MAX_BYTES as i64));
     }
     // removed when the check ends, also when the request is dropped halfway (client gone)
     struct Work(PathBuf);
@@ -241,22 +190,14 @@ pub async fn check(
     check_in(&work.0, body, installed).await
 }
 
-async fn check_in(
-    work: &Path,
-    body: CheckBody,
-    installed: &[(String, Vec<String>)],
-) -> Result<Value, BaseError> {
+async fn check_in(work: &Path, body: CheckBody, installed: &[(String, Vec<String>)]) -> Result<Value, BaseError> {
     let io = |e: std::io::Error| BaseError::internal(format!("check: {e}"));
     let mut given: BTreeSet<String> = BTreeSet::new();
     let mut wanted: Vec<String> = vec![];
     let mut args: Vec<PathBuf> = vec![];
     for m in &body.modules {
         if !name_ok(&m.name) || !given.insert(m.name.clone()) {
-            return Err(BaseError::invalid(
-                "check.bad_module",
-                "module names must be unique words",
-            )
-            .with("module", m.name.clone()));
+            return Err(BaseError::invalid("check.bad_module", "module names must be unique words").with("module", m.name.clone()));
         }
         let root = work.join(&m.name).join("i3cm");
         for f in &m.files {
@@ -283,33 +224,18 @@ async fn check_in(
             wanted.extend(req.iter().cloned());
         }
     }
-    let mut cmd =
-        tokio::process::Command::new(std::env::var("I3CM_NODE").unwrap_or_else(|_| "node".into()));
+    let mut cmd = tokio::process::Command::new(std::env::var("I3CM_NODE").unwrap_or_else(|_| "node".into()));
     // the server checks the result itself below: typecat need not call a server binary
-    cmd.arg(typecat())
-        .arg("check")
-        .arg(types_dir())
-        .arg("--server")
-        .arg("none");
+    cmd.arg(typecat()).arg("check").arg(types_dir()).arg("--server").arg("none");
     for a in &args {
         cmd.arg("--module").arg(a);
     }
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        cmd.kill_on_drop(true).output(),
-    )
-    .await
-    .map_err(|_| BaseError::internal("check: typecat timed out"))?
-    .map_err(|e| BaseError::internal(format!("check: cannot run typecat: {e}")))?;
-    let mut v: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
-        BaseError::internal(format!(
-            "check: typecat failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-                .chars()
-                .take(500)
-                .collect::<String>()
-        ))
-    })?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.kill_on_drop(true).output())
+        .await
+        .map_err(|_| BaseError::internal("check: typecat timed out"))?
+        .map_err(|e| BaseError::internal(format!("check: cannot run typecat: {e}")))?;
+    let mut v: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| BaseError::internal(format!("check: typecat failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(500).collect::<String>())))?;
     // file paths relative to the module (i3cm/...), not to the temporary directory
     // file names without server paths: "<module>:i3cm/...", kernel types as "kernel:<path>"
     let canon = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
@@ -324,11 +250,7 @@ async fn check_in(
         if let Ok(r) = p.strip_prefix(&src_root) {
             let mut c = r.components();
             if let Some(m) = c.next() {
-                return format!(
-                    "{}:{}",
-                    m.as_os_str().to_string_lossy(),
-                    c.as_path().to_string_lossy()
-                );
+                return format!("{}:{}", m.as_os_str().to_string_lossy(), c.as_path().to_string_lossy());
             }
         }
         if let Ok(r) = p.strip_prefix(&kernel) {
@@ -342,15 +264,9 @@ async fn check_in(
             let id = i["error_id"].as_str().unwrap_or("");
             if id.starts_with("ui.") {
                 // browser code of installed modules read along is not what is being checked
-                return i["params"]["module"]
-                    .as_str()
-                    .is_some_and(|m| given.contains(m));
+                return i["params"]["module"].as_str().is_some_and(|m| given.contains(m));
             }
-            id != "rights.self_service"
-                || i["params"]["profile"]
-                    .as_str()
-                    .and_then(|p| p.split(':').next())
-                    .is_some_and(|m| given.contains(m))
+            id != "rights.self_service" || i["params"]["profile"].as_str().and_then(|p| p.split(':').next()).is_some_and(|m| given.contains(m))
         });
         for i in issues.iter_mut() {
             if let Some(f) = i["file"].as_str().map(strip) {
@@ -393,10 +309,7 @@ mod tests {
 
     #[test]
     fn paths_stay_inside_the_module() {
-        assert_eq!(
-            safe_rel("i3cm/types/a.ts").unwrap(),
-            PathBuf::from("types/a.ts")
-        );
+        assert_eq!(safe_rel("i3cm/types/a.ts").unwrap(), PathBuf::from("types/a.ts"));
         assert!(safe_rel("../x").is_err());
         assert!(safe_rel("/etc/passwd").is_err());
         assert!(safe_rel("types/../../x").is_err());
@@ -405,18 +318,11 @@ mod tests {
     #[test]
     fn checks_run_at_most_two_per_tenant_and_four_per_instance() {
         let limit = CheckLimit::new(2, 4);
-        let (a, b, c) = (
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-        );
+        let (a, b, c) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let a1 = limit.enter(a).unwrap();
         let _a2 = limit.enter(a).unwrap();
         let e = limit.enter(a).err().unwrap();
-        assert_eq!(
-            (e.error_id.as_str(), e.kind, e.params["scope"].as_str()),
-            ("check.busy", i3cm_core::ErrorKind::TooMany, Some("tenant"))
-        );
+        assert_eq!((e.error_id.as_str(), e.kind, e.params["scope"].as_str()), ("check.busy", i3cm_core::ErrorKind::TooMany, Some("tenant")));
         // the end of a check lets the next one in
         drop(a1);
         let _a3 = limit.enter(a).unwrap();
@@ -424,20 +330,14 @@ mod tests {
         let b2 = limit.enter(b).unwrap();
         // four run: another tenant waits as well
         let e = limit.enter(c).err().unwrap();
-        assert_eq!(
-            (e.error_id.as_str(), e.params["scope"].as_str()),
-            ("check.busy", Some("instance"))
-        );
+        assert_eq!((e.error_id.as_str(), e.params["scope"].as_str()), ("check.busy", Some("instance")));
         drop(b2);
         let _c1 = limit.enter(c).unwrap();
     }
 
     #[test]
     fn requires_are_read_from_module_ts() {
-        assert_eq!(
-            requires_of(r#"export const module = { name: "mail", requires: ["base", "dms"] };"#),
-            vec!["base", "dms"]
-        );
+        assert_eq!(requires_of(r#"export const module = { name: "mail", requires: ["base", "dms"] };"#), vec!["base", "dms"]);
         assert!(requires_of("export const module = { name: \"x\" };").is_empty());
     }
 }

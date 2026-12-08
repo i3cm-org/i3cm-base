@@ -4,15 +4,15 @@
 //! A module declares its pages in `module.ts` (`pages`, see the catalog's `PageDef`); the frame
 //! adds its own. The server decides who sees a page, the frame only places it.
 
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use i3cm_core::catalog::{Art, Module, ANY};
+use i3cm_core::i18n::{I18n, DEFAULT_LANG};
+use i3cm_core::pages::{PageDef, PageRequires, PAGE_LEVELS};
 use i3cm_core::Model;
-use i3cm_core::catalog::{ANY, Art, Module};
-use i3cm_core::i18n::{DEFAULT_LANG, I18n};
-use i3cm_core::pages::{PAGE_LEVELS, PageDef, PageRequires};
-use i3cm_store::Ctx;
 use i3cm_store::pages::PageFacts;
-use serde_json::{Value, json};
+use i3cm_store::Ctx;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 /// Who sees a page of the frame.
@@ -29,12 +29,7 @@ enum FrameWho {
 /// The frame's own pages about the whole tenant: name, level, who sees it, English title.
 const FRAME_PAGES: [(&str, &str, FrameWho, &str); 4] = [
     ("devices", "self", FrameWho::Everyone, "Devices"),
-    (
-        "invite-agent",
-        "self",
-        FrameWho::AgentInviter,
-        "Invite an agent",
-    ),
+    ("invite-agent", "self", FrameWho::AgentInviter, "Invite an agent"),
     ("modules", "tenantadmin", FrameWho::TenantAdmin, "Modules"),
     ("drones", "tenantadmin", FrameWho::TenantAdmin, "Drones"),
 ];
@@ -55,13 +50,8 @@ pub fn legacy_page(ns: &str, html: &str) -> Option<LegacyPage> {
         let end = after.find('>').unwrap_or(after.len());
         let attrs = attributes(&after[..end]);
         rest = &after[end..];
-        if attrs.get("data-page").map(String::as_str) == Some(ns)
-            && !attrs.contains_key("data-name")
-        {
-            return Some(LegacyPage {
-                title: attrs.get("data-title").cloned(),
-                title_key: attrs.get("data-title-key").cloned(),
-            });
+        if attrs.get("data-page").map(String::as_str) == Some(ns) && !attrs.contains_key("data-name") {
+            return Some(LegacyPage { title: attrs.get("data-title").cloned(), title_key: attrs.get("data-title-key").cloned() });
         }
     }
     None
@@ -111,9 +101,7 @@ fn attributes(s: &str) -> BTreeMap<String, String> {
 
 /// A text of the modules' `.ftl` files in `lang`, else in English.
 fn text(i18n: &I18n, lang: &str, key: &str) -> Option<String> {
-    i18n.text(lang, key)
-        .or_else(|| i18n.text(DEFAULT_LANG, key))
-        .filter(|t| !t.trim().is_empty())
+    i18n.text(lang, key).or_else(|| i18n.text(DEFAULT_LANG, key)).filter(|t| !t.trim().is_empty())
 }
 
 /// The title of a module: its text `<module>-module-title`, else its name.
@@ -123,10 +111,7 @@ pub fn module_title(i18n: &I18n, lang: &str, module: &str) -> String {
 
 /// The title of a declared page: the text of its `titleKey`, else its `title`.
 fn page_title(i18n: &I18n, lang: &str, p: &PageDef) -> String {
-    p.title_key
-        .as_deref()
-        .and_then(|k| text(i18n, lang, k))
-        .unwrap_or_else(|| p.title.clone())
+    p.title_key.as_deref().and_then(|k| text(i18n, lang, k)).unwrap_or_else(|| p.title.clone())
 }
 
 fn tenant_admin(ctx: &Ctx) -> bool {
@@ -140,87 +125,40 @@ fn sees_module(model: &Model, ctx: &Ctx, facts: &PageFacts, m: &Module) -> bool 
     if ctx.inactive.contains(&m.name) {
         return false;
     }
-    if ctx.subject.guardian
-        || m.profiles
-            .iter()
-            .any(|p| ctx.subject.profiles.contains(&p.name))
-    {
+    if ctx.subject.guardian || m.profiles.iter().any(|p| ctx.subject.profiles.contains(&p.name)) {
         return true;
     }
-    let reads_aspect = model
-        .aspects()
-        .filter(|a| Model::module_of(&a.name) == m.name)
-        .any(|a| {
-            !ctx.subject
-                .room_sets(Art::Read, &a.entry.type_name)
-                .is_empty()
-        });
+    let reads_aspect = model.aspects().filter(|a| Model::module_of(&a.name) == m.name).any(|a| !ctx.subject.room_sets(Art::Read, &a.entry.type_name).is_empty());
     reads_aspect
-        || m.rooms
-            .iter()
-            .filter_map(|r| facts.rooms.get(r))
-            .any(|path| {
-                ctx.subject.assigned_rooms.contains(&path[0])
-                    || ctx
-                        .subject
-                        .may(Art::Read, "base:Room", std::slice::from_ref(path))
-            })
+        || m.rooms.iter().filter_map(|r| facts.rooms.get(r)).any(|path| ctx.subject.assigned_rooms.contains(&path[0]) || ctx.subject.may(Art::Read, "base:Room", std::slice::from_ref(path)))
 }
 
 /// Every condition of `requires` holds for the caller.
 fn holds(ctx: &Ctx, facts: &PageFacts, r: &PageRequires) -> bool {
     (r.profiles.is_empty() || r.profiles.iter().any(|p| ctx.subject.profiles.contains(p)))
-        && r.may.as_ref().is_none_or(|may| {
-            facts.rooms.get(&may.room).is_some_and(|path| {
-                ctx.subject
-                    .may(may.art, &may.type_name, std::slice::from_ref(path))
-            })
-        })
+        && r.may.as_ref().is_none_or(|may| facts.rooms.get(&may.room).is_some_and(|path| ctx.subject.may(may.art, &may.type_name, std::slice::from_ref(path))))
         && (!r.tenant_admin || tenant_admin(ctx))
 }
 
 fn level_rank(level: &str) -> usize {
-    PAGE_LEVELS
-        .iter()
-        .position(|l| *l == level)
-        .unwrap_or(PAGE_LEVELS.len())
+    PAGE_LEVELS.iter().position(|l| *l == level).unwrap_or(PAGE_LEVELS.len())
 }
 
 /// The pages the caller may see, sorted by level, the frame's pages first within a level, then by
 /// module, a module's pages in the order it declares them. Never operator pages. `legacy` holds
 /// the single tool page of modules that declare no pages (from their template file).
-pub fn visible(
-    model: &Model,
-    i18n: &I18n,
-    lang: &str,
-    ctx: &Ctx,
-    facts: &PageFacts,
-    legacy: &BTreeMap<String, LegacyPage>,
-) -> Vec<Value> {
+pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFacts, legacy: &BTreeMap<String, LegacyPage>) -> Vec<Value> {
     let admin = tenant_admin(ctx);
     let mut out: Vec<(usize, bool, String, usize, Value)> = vec![];
     for (i, (name, level, who, en)) in FRAME_PAGES.into_iter().enumerate() {
         let ok = match who {
             FrameWho::Everyone => !ctx.subject.drone && ctx.delegated.is_none(),
             FrameWho::TenantAdmin => admin,
-            FrameWho::AgentInviter => {
-                ctx.delegated.is_none()
-                    && ctx
-                        .subject
-                        .profiles
-                        .contains(i3cm_store::agents::AGENT_INVITER)
-            }
+            FrameWho::AgentInviter => ctx.delegated.is_none() && ctx.subject.profiles.contains(i3cm_store::agents::AGENT_INVITER),
         };
         if ok {
-            let title =
-                text(i18n, lang, &format!("base-page-{name}")).unwrap_or_else(|| en.to_string());
-            out.push((
-                level_rank(level),
-                false,
-                String::new(),
-                i,
-                json!({"frame": true, "name": name, "level": level, "title": title}),
-            ));
+            let title = text(i18n, lang, &format!("base-page-{name}")).unwrap_or_else(|| en.to_string());
+            out.push((level_rank(level), false, String::new(), i, json!({"frame": true, "name": name, "level": level, "title": title})));
         }
     }
     for m in &model.catalog.modules {
@@ -241,12 +179,7 @@ pub fn visible(
             if let Some(l) = legacy.get(&m.name)
                 && (!m.aspects.is_empty() || m.ui.is_some())
             {
-                let title = l
-                    .title_key
-                    .as_deref()
-                    .and_then(|k| text(i18n, lang, k))
-                    .or_else(|| l.title.clone().filter(|t| !t.trim().is_empty()))
-                    .unwrap_or_else(|| m.name.clone());
+                let title = l.title_key.as_deref().and_then(|k| text(i18n, lang, k)).or_else(|| l.title.clone().filter(|t| !t.trim().is_empty())).unwrap_or_else(|| m.name.clone());
                 out.push(entry(0, "main", "work", title, l.title_key.as_deref()));
             }
             continue;
@@ -264,13 +197,7 @@ pub fn visible(
                 (_, None) => sees,
             };
             if ok {
-                out.push(entry(
-                    i,
-                    &p.name,
-                    &p.level,
-                    page_title(i18n, lang, p),
-                    p.title_key.as_deref(),
-                ));
+                out.push(entry(i, &p.name, &p.level, page_title(i18n, lang, p), p.title_key.as_deref()));
             }
         }
     }
@@ -284,12 +211,7 @@ pub fn visible(
 pub fn operator_pages(model: &Model, i18n: &I18n, lang: &str) -> Vec<Value> {
     let mut out: Vec<(String, usize, Value)> = vec![];
     for m in &model.catalog.modules {
-        for (i, p) in m
-            .pages
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.level == "operator")
-        {
+        for (i, p) in m.pages.iter().enumerate().filter(|(_, p)| p.level == "operator") {
             let mut v = json!({"module": m.name, "moduleTitle": module_title(i18n, lang, &m.name), "name": p.name, "title": page_title(i18n, lang, p)});
             if let Some(k) = &p.title_key {
                 v["titleKey"] = json!(k);
@@ -309,12 +231,7 @@ pub fn etag(body: &[u8]) -> String {
 
 /// `If-None-Match` names this tag (or `*`); weak tags compare by their value.
 pub fn none_match(h: &HeaderMap, tag: &str) -> bool {
-    h.get_all(header::IF_NONE_MATCH)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
+    h.get_all(header::IF_NONE_MATCH).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(str::trim).any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
 }
 
 /// The list as JSON with its tag, or `304 Not Modified` when the caller has it already. The list
@@ -322,30 +239,12 @@ pub fn none_match(h: &HeaderMap, tag: &str) -> bool {
 pub fn answer(h: &HeaderMap, list: &[Value]) -> Response {
     let body = serde_json::to_vec(list).unwrap_or_else(|_| b"[]".to_vec());
     let tag = etag(&body);
-    let cache = (
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-cache"),
-    );
-    let tag_header = (
-        header::ETAG,
-        HeaderValue::from_str(&tag).unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
-    );
+    let cache = (header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    let tag_header = (header::ETAG, HeaderValue::from_str(&tag).unwrap_or_else(|_| HeaderValue::from_static("\"\"")));
     if none_match(h, &tag) {
         return (StatusCode::NOT_MODIFIED, [tag_header, cache]).into_response();
     }
-    (
-        StatusCode::OK,
-        [
-            tag_header,
-            cache,
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            ),
-        ],
-        body,
-    )
-        .into_response()
+    (StatusCode::OK, [tag_header, cache, (header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], body).into_response()
 }
 
 #[cfg(test)]
@@ -358,25 +257,9 @@ mod tests {
 <template data-page="other">b</template>
 <template data-page="t" data-name="setup" data-title="Setup">c</template>
 <template data-title='Gantt' data-title-key=t-page-gantt data-page="t">d</template>"#;
-        assert_eq!(
-            legacy_page("t", html),
-            Some(LegacyPage {
-                title: Some("Gantt".into()),
-                title_key: Some("t-page-gantt".into())
-            })
-        );
-        assert_eq!(
-            legacy_page("t", r#"<template data-page="t">x</template>"#),
-            Some(LegacyPage::default())
-        );
-        assert_eq!(
-            legacy_page(
-                "t",
-                r#"<template data-page="t" data-name="main">x</template>"#
-            ),
-            None,
-            "a named page is declared, not legacy"
-        );
+        assert_eq!(legacy_page("t", html), Some(LegacyPage { title: Some("Gantt".into()), title_key: Some("t-page-gantt".into()) }));
+        assert_eq!(legacy_page("t", r#"<template data-page="t">x</template>"#), Some(LegacyPage::default()));
+        assert_eq!(legacy_page("t", r#"<template data-page="t" data-name="main">x</template>"#), None, "a named page is declared, not legacy");
         assert_eq!(legacy_page("t", ""), None);
     }
 
@@ -401,9 +284,6 @@ mod tests {
         let r = answer(&HeaderMap::new(), &[json!({"name": "x"})]);
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers()[header::CACHE_CONTROL], "private, no-cache");
-        assert_eq!(
-            r.headers()[header::ETAG].to_str().unwrap(),
-            etag(br#"[{"name":"x"}]"#)
-        );
+        assert_eq!(r.headers()[header::ETAG].to_str().unwrap(), etag(br#"[{"name":"x"}]"#));
     }
 }

@@ -1,9 +1,6 @@
 use anyhow::Result;
+use i3cm_server::{connect, connect_with, default_catalog, runtime, serve, serve_full, spawn_scheduler, EmbeddedDb, Operator};
 use clap::{Parser, Subcommand};
-use i3cm_server::{
-    EmbeddedDb, Operator, connect, connect_with, default_catalog, runtime, serve, serve_full,
-    spawn_scheduler,
-};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -310,32 +307,14 @@ struct SecretFile {
 impl SecretFile {
     fn create(path: &std::path::Path) -> Result<SecretFile> {
         use std::os::unix::fs::OpenOptionsExt;
-        let exists = || {
-            anyhow::anyhow!(
-                "{} exists: it is not overwritten; name a new file or remove it first",
-                path.display()
-            )
-        };
+        let exists = || anyhow::anyhow!("{} exists: it is not overwritten; name a new file or remove it first", path.display());
         if path.symlink_metadata().is_ok() {
             return Err(exists());
         }
-        let name = path
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("{}: name a file", path.display()))?
-            .to_string_lossy()
-            .to_string();
+        let name = path.file_name().ok_or_else(|| anyhow::anyhow!("{}: name a file", path.display()))?.to_string_lossy().to_string();
         let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| anyhow::anyhow!("cannot create a file beside {}: {e}", path.display()))?;
-        Ok(SecretFile {
-            path: path.to_path_buf(),
-            tmp,
-            file: Some(file),
-        })
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| anyhow::anyhow!("cannot create a file beside {}: {e}", path.display()))?;
+        Ok(SecretFile { path: path.to_path_buf(), tmp, file: Some(file) })
     }
 
     /// Write the secret (one line) and put the file in place. When that fails, nothing is left
@@ -352,14 +331,8 @@ impl SecretFile {
         })();
         match res {
             Ok(()) => Ok(self.path.clone()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(anyhow::anyhow!(
-                "{} appeared meanwhile and is not overwritten; the secret was not saved: {again}",
-                self.path.display()
-            )),
-            Err(e) => Err(anyhow::anyhow!(
-                "writing {} failed ({e}); the secret was not saved: {again}",
-                self.path.display()
-            )),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(anyhow::anyhow!("{} appeared meanwhile and is not overwritten; the secret was not saved: {again}", self.path.display())),
+            Err(e) => Err(anyhow::anyhow!("writing {} failed ({e}); the secret was not saved: {again}", self.path.display())),
         }
     }
 }
@@ -374,9 +347,7 @@ impl Drop for SecretFile {
 
 /// Use the data directory for content and uploads.
 fn with_data(store: i3cm_store::Store, dir: &std::path::Path) -> Result<i3cm_store::Store> {
-    store
-        .with_files(dir)
-        .map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))
+    store.with_files(dir).map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))
 }
 
 /// The time of day the blob collector runs (`I3CM_BLOB_GC_AT`, `HH:MM` in the server's local
@@ -415,14 +386,9 @@ fn spawn_sweep(store: i3cm_store::Store, gc_at: Option<chrono::NaiveTime>) {
             }
             // autosaves of office locks that expired without Unlock become versions
             match store.wopi_adopt_expired().await {
-                Ok(n) if n > 0 => tracing::info!(
-                    versions = n,
-                    "autosaves of expired office locks taken as versions"
-                ),
+                Ok(n) if n > 0 => tracing::info!(versions = n, "autosaves of expired office locks taken as versions"),
                 Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(error = %e.description, "taking autosaves of expired office locks failed")
-                }
+                Err(e) => tracing::warn!(error = %e.description, "taking autosaves of expired office locks failed"),
             }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
@@ -433,9 +399,7 @@ fn spawn_sweep(store: i3cm_store::Store, gc_at: Option<chrono::NaiveTime>) {
 /// search), rebuilds after changed configurations, then the background worker that runs them.
 async fn spawn_search_builds(store: &i3cm_store::Store) {
     if !store.compound {
-        tracing::warn!(
-            "the German compound dictionary is not installed: tenants configured with german_compound search with german; see the operator documentation (full-text search)"
-        );
+        tracing::warn!("the German compound dictionary is not installed: tenants configured with german_compound search with german; see the operator documentation (full-text search)");
     }
     for w in store.default_config_warnings() {
         if w["id"] == "config.unknown" {
@@ -444,13 +408,8 @@ async fn spawn_search_builds(store: &i3cm_store::Store) {
     }
     match store.schedule_search_builds().await {
         Ok(0) => {}
-        Ok(n) => tracing::info!(
-            tenants = n,
-            "search index builds queued; searches answer complete: false until a tenant's first build is done"
-        ),
-        Err(e) => {
-            tracing::warn!(error = %e.description, "queueing search index builds failed; run reindex-search")
-        }
+        Ok(n) => tracing::info!(tenants = n, "search index builds queued; searches answer complete: false until a tenant's first build is done"),
+        Err(e) => tracing::warn!(error = %e.description, "queueing search index builds failed; run reindex-search"),
     }
     store.spawn_reindexer();
 }
@@ -471,9 +430,7 @@ fn spawn_discovery(url: String, mode: i3cm_api::wopi::ProofMode, public_url: Str
         let mut backoff = 5u64;
         let mut last: Option<String> = None;
         loop {
-            let ok = match i3cm_api::wopi::refresh_discovery(&url, mode, &public_url, &mut last)
-                .await
-            {
+            let ok = match i3cm_api::wopi::refresh_discovery(&url, mode, &public_url, &mut last).await {
                 Ok(_) => true,
                 Err(e) => {
                     tracing::warn!(error = %e, retry_secs = backoff, "WOPI discovery failed; trying again");
@@ -512,29 +469,20 @@ async fn main() -> Result<()> {
     // logs go to stderr so that command output on stdout stays machine-readable
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,tokio_postgres=warn".into()),
-        )
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tokio_postgres=warn".into()))
         .init();
     let cli = Cli::parse();
     // a yes/no setting with another value stops every command instead of reading as "no"
     flag("I3CM_ALLOW_DEVELOPMENT")?;
     let catalog = cli.catalog.clone().unwrap_or_else(default_catalog);
-    let db = || {
-        cli.db
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("--db or I3CM_DATABASE_URL required"))
-    };
+    let db = || cli.db.clone().ok_or_else(|| anyhow::anyhow!("--db or I3CM_DATABASE_URL required"));
     match cli.cmd {
         Cmd::Serve { listen, pool } => {
             // settings that would otherwise switch something off silently are checked first
             flag("I3CM_ALLOW_DEVELOPMENT")?;
             flag("I3CM_DEV_HTTP")?;
             if i3cm_api::session::dev_http() {
-                tracing::warn!(
-                    "I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance"
-                );
+                tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
             }
             let solo = i3cm_api::session::solo();
             if solo.on {
@@ -549,14 +497,9 @@ async fn main() -> Result<()> {
             }
             // online office: with a discovery URL the WOPI host is on; proof keys in `enforce`
             // need the external base URL, so a missing one stops the start
-            let wopi = match std::env::var("I3CM_WOPI_DISCOVERY")
-                .ok()
-                .map(|u| u.trim().to_string())
-                .filter(|u| !u.is_empty())
-            {
+            let wopi = match std::env::var("I3CM_WOPI_DISCOVERY").ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
                 Some(url) => {
-                    let (mode, public) =
-                        i3cm_api::wopi::mode_from_env().map_err(|e| anyhow::anyhow!(e))?;
+                    let (mode, public) = i3cm_api::wopi::mode_from_env().map_err(|e| anyhow::anyhow!(e))?;
                     Some((url, mode, public.unwrap_or_default()))
                 }
                 None => None,
@@ -578,10 +521,7 @@ async fn main() -> Result<()> {
                 i3cm_api::dev::set_modules_dir(dir.clone());
                 i3cm_server::install::ensure_writable(dir)?;
                 // mandatory modules bundled with the image
-                if let Some(b) = std::env::var("I3CM_BUNDLED_MODULES")
-                    .ok()
-                    .filter(|b| !b.trim().is_empty())
-                {
+                if let Some(b) = std::env::var("I3CM_BUNDLED_MODULES").ok().filter(|b| !b.trim().is_empty()) {
                     for line in i3cm_server::install::sync_bundled(std::path::Path::new(&b), dir)? {
                         if line.contains(i3cm_server::install::REPLACED) {
                             // a version the operator installed is gone: worth their attention
@@ -595,59 +535,23 @@ async fn main() -> Result<()> {
             let data_dir = cli.data_dir.clone().ok_or_else(|| {
                 anyhow::anyhow!("I3CM_DATA_DIR is not set: set it to a writable directory on a volume (content and uploads are stored there)")
             })?;
-            let bundled = std::env::var("I3CM_BUNDLED_MODULES")
-                .ok()
-                .filter(|b| !b.trim().is_empty())
-                .map(std::path::PathBuf::from);
+            let bundled = std::env::var("I3CM_BUNDLED_MODULES").ok().filter(|b| !b.trim().is_empty()).map(std::path::PathBuf::from);
             let server_trust = i3cm_server::install::Trust::from_env(&[])?;
             let store = match &cli.modules_dir {
-                Some(dir) => with_data(
-                    i3cm_server::connect_serving(
-                        &db()?,
-                        &catalog,
-                        dir,
-                        bundled.as_deref(),
-                        &server_trust,
-                        pool,
-                    )
-                    .await?,
-                    &data_dir,
-                )?,
+                Some(dir) => with_data(i3cm_server::connect_serving(&db()?, &catalog, dir, bundled.as_deref(), &server_trust, pool).await?, &data_dir)?,
                 None => with_data(connect_with(&db()?, &catalog, None, pool).await?, &data_dir)?,
             };
             // a serving instance: its generation orders its sync records against other instances'
             // (the live instance started last decides); the command line does not register
-            store
-                .register_instance()
-                .await
-                .map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
+            store.register_instance().await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
             // modules left out because their package was not kept yet (installed before 0.11.1):
             // fetched from the registry in the background; the start does not wait
             if let Some(dir) = cli.modules_dir.clone() {
-                let missing: Vec<String> = store
-                    .model
-                    .not_loaded
-                    .iter()
-                    .filter(|n| n.fetch)
-                    .map(|n| n.name.clone())
-                    .collect();
+                let missing: Vec<String> = store.model.not_loaded.iter().filter(|n| n.fetch).map(|n| n.name.clone()).collect();
                 if !missing.is_empty() {
-                    let (url, trust, reg) = (
-                        db()?,
-                        server_trust.clone(),
-                        std::env::var("I3CM_REGISTRY").ok(),
-                    );
+                    let (url, trust, reg) = (db()?, server_trust.clone(), std::env::var("I3CM_REGISTRY").ok());
                     tokio::spawn(async move {
-                        let lines = i3cm_server::install::fetch_missing_packages(
-                            &url,
-                            &dir,
-                            reg.as_deref(),
-                            &trust,
-                            &missing,
-                            std::time::Duration::from_secs(30),
-                            std::time::Duration::from_secs(300),
-                        )
-                        .await;
+                        let lines = i3cm_server::install::fetch_missing_packages(&url, &dir, reg.as_deref(), &trust, &missing, std::time::Duration::from_secs(30), std::time::Duration::from_secs(300)).await;
                         for l in lines {
                             tracing::warn!("module packages: {l}");
                         }
@@ -664,11 +568,7 @@ async fn main() -> Result<()> {
                 None => None,
             };
             if let Some(rt) = &rt {
-                let worker = format!(
-                    "{}-{}",
-                    std::env::var("HOSTNAME").unwrap_or_else(|_| "server".into()),
-                    std::process::id()
-                );
+                let worker = format!("{}-{}", std::env::var("HOSTNAME").unwrap_or_else(|_| "server".into()), std::process::id());
                 spawn_scheduler(rt.clone(), worker, std::time::Duration::from_secs(20));
             }
             // operator surface over HTTP: only with a root secret (I3CM_OPERATOR_TOKEN)
@@ -692,19 +592,14 @@ async fn main() -> Result<()> {
             // yet synced answers `tenant.syncing` (503) and is synced ahead at its first request
             for gone in ["I3CM_MODULE_SYNC_BUDGET", "I3CM_MODULE_SYNC_PARALLEL"] {
                 if std::env::var_os(gone).is_some() {
-                    tracing::warn!(
-                        variable = gone,
-                        "no longer used: syncs run in the slots of I3CM_MODULE_SYNC_SLOTS, tenants asked for first"
-                    );
+                    tracing::warn!(variable = gone, "no longer used: syncs run in the slots of I3CM_MODULE_SYNC_SLOTS, tenants asked for first");
                 }
             }
             tokio::spawn(async move {
                 match sync_store.sync_modules_all_with(false).await {
                     Ok(all) => log_syncs(&all),
                     // a failed sync must not keep the instance down; the next start tries again
-                    Err(e) => {
-                        tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed")
-                    }
+                    Err(e) => tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed"),
                 }
             });
             task.await?;
@@ -714,80 +609,37 @@ async fn main() -> Result<()> {
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let who = format!(
-                "cli:{}",
-                std::env::var("USER").unwrap_or_else(|_| "unknown".into())
-            );
-            let r = store
-                .purge_tenant(&name, confirm.as_deref(), &who)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
+            let r = store.purge_tenant(&name, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::PurgeObject {
-            tenant,
-            id,
-            confirm,
-        } => {
+        Cmd::PurgeObject { tenant, id, confirm } => {
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let who = format!(
-                "cli:{}",
-                std::env::var("USER").unwrap_or_else(|_| "unknown".into())
-            );
-            let r = store
-                .purge_object(&tenant, id, confirm.as_deref(), &who)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
+            let r = store.purge_object(&tenant, id, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::Repair {
-            cmd:
-                RepairCmd::RoomEnd {
-                    tenant,
-                    object,
-                    end,
-                    room,
-                    clear: _,
-                    who,
-                    reason,
-                },
-        } => {
+        Cmd::Repair { cmd: RepairCmd::RoomEnd { tenant, object, end, room, clear: _, who, reason } } => {
             let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
-            let r = store
-                .repair_room_end(&tenant, object, &end, room, &who, &reason)
-                .await
-                .map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
+            let r = store.repair_room_end(&tenant, object, &end, room, &who, &reason).await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::ReindexSearch {
-            tenant,
-            types,
-            restart,
-        } => {
+        Cmd::ReindexSearch { tenant, types, restart } => {
             let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
-            let err =
-                |e: i3cm_core::BaseError| anyhow::anyhow!("{}: {}", e.error_id, e.description);
+            let err = |e: i3cm_core::BaseError| anyhow::anyhow!("{}: {}", e.error_id, e.description);
             let tenants = match tenant {
                 Some(n) => vec![store.tenant_by_name(&n).await.map_err(err)?],
                 None => store.tenant_ids().await.map_err(err)?,
             };
-            let types: Option<Vec<String>> = types.map(|t| {
-                t.split(',')
-                    .map(|x| x.trim().to_string())
-                    .filter(|x| !x.is_empty())
-                    .collect()
-            });
+            let types: Option<Vec<String>> = types.map(|t| t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
             for t in types.iter().flatten() {
                 store.model.require_type(t).map_err(err)?;
             }
             for t in &tenants {
-                store
-                    .queue_reindex(*t, types.clone(), false, restart)
-                    .await
-                    .map_err(err)?;
+                store.queue_reindex(*t, types.clone(), false, restart).await.map_err(err)?;
             }
             let started = std::time::Instant::now();
             let batches = store.reindex_all().await.map_err(err)?;
@@ -795,112 +647,56 @@ async fn main() -> Result<()> {
             let failed = store.failed_rebuilds().await.map_err(err)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"tenants": tenants.len(), "batches": batches, "seconds": started.elapsed().as_secs_f64(), "index": size, "failed": failed})
-                )?
+                serde_json::to_string_pretty(&serde_json::json!({"tenants": tenants.len(), "batches": batches, "seconds": started.elapsed().as_secs_f64(), "index": size, "failed": failed}))?
             );
         }
         Cmd::GcBlobs { tenant, files } => {
-            let d = cli
-                .data_dir
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
-            let store = with_data(
-                connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?,
-                &d,
-            )?;
+            let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
+            let store = with_data(connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?, &d)?;
             let t = match tenant {
-                Some(n) => Some(
-                    store
-                        .tenant_by_name(&n)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))?,
-                ),
+                Some(n) => Some(store.tenant_by_name(&n).await.map_err(|e| anyhow::anyhow!("{e}"))?),
                 None => None,
             };
-            let r = store
-                .gc_blobs(t, files)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let r = store.gc_blobs(t, files).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::UploadKey => {
             let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 2).await?;
-            let k = store
-                .upload_public_key()
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let k = store.upload_public_key().map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", hex::encode(k));
         }
         Cmd::MigrateBlobs => {
-            let d = cli
-                .data_dir
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
-            let store = with_data(
-                connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?,
-                &d,
-            )?;
-            let n = store
-                .migrate_blobs()
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
+            let store = with_data(connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?, &d)?;
+            let n = store.migrate_blobs().await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::json!({"moved": n}));
         }
-        Cmd::Catalog {
-            cmd: CatalogCmd::Check { file },
-        } => {
+        Cmd::Catalog { cmd: CatalogCmd::Check { file } } => {
             let path = file.unwrap_or(catalog);
-            let json = std::fs::read_to_string(&path)
-                .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+            let json = std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
             match i3cm_core::Model::from_json(&json) {
-                Ok(m) => println!(
-                    "{}",
-                    serde_json::json!({ "ok": true, "modules": m.catalog.modules.len(), "types": m.catalog.types.len() })
-                ),
+                Ok(m) => println!("{}", serde_json::json!({ "ok": true, "modules": m.catalog.modules.len(), "types": m.catalog.types.len() })),
                 Err(e) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "ok": false, "error_id": e.error_id, "description": e.description, "params": e.params })
-                    );
+                    println!("{}", serde_json::json!({ "ok": false, "error_id": e.error_id, "description": e.description, "params": e.params }));
                     std::process::exit(1);
                 }
             }
         }
-        Cmd::Worker {
-            cmd: WorkerCmd::Install { package, trusted },
-        } => {
-            let dir = cli
-                .modules_dir
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("--modules-dir or I3CM_MODULES_DIR required"))?;
+        Cmd::Worker { cmd: WorkerCmd::Install { package, trusted } } => {
+            let dir = cli.modules_dir.clone().ok_or_else(|| anyhow::anyhow!("--modules-dir or I3CM_MODULES_DIR required"))?;
             let trust = i3cm_server::install::Trust::from_env(&trusted)?;
             let server = i3cm_server::install::Trust::from_env(&[])?;
             let r = i3cm_server::install::install_worker_for(&dir, &package, &trust, &server)?;
             if r.unchanged {
-                eprintln!(
-                    "{} {}: unchanged (this package is installed already)",
-                    r.worker, r.version
-                );
+                eprintln!("{} {}: unchanged (this package is installed already)", r.worker, r.version);
             }
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::Module {
-            cmd:
-                ModuleCmd::Install {
-                    package,
-                    registry,
-                    trusted,
-                },
-        } => {
-            let dir = cli
-                .modules_dir
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("--modules-dir or I3CM_MODULES_DIR required"))?;
+        Cmd::Module { cmd: ModuleCmd::Install { package, registry, trusted } } => {
+            let dir = cli.modules_dir.clone().ok_or_else(|| anyhow::anyhow!("--modules-dir or I3CM_MODULES_DIR required"))?;
             let trust = i3cm_server::install::Trust::from_env(&trusted)?;
             if trust.keys.is_empty() && !trust.allow_unsigned {
-                anyhow::bail!(
-                    "no trusted keys (built-in key of i3cm-org, --trusted, I3CM_TRUSTED_KEYS or I3CM_TRUSTED_KEYS_FILE)"
-                );
+                anyhow::bail!("no trusted keys (built-in key of i3cm-org, --trusted, I3CM_TRUSTED_KEYS or I3CM_TRUSTED_KEYS_FILE)");
             }
             let r = match &registry {
                 Some(src) if !package.exists() => {
@@ -909,27 +705,12 @@ async fn main() -> Result<()> {
                         Some((n, v)) => (n.to_string(), Some(v.to_string())),
                         None => (spec, None),
                     };
-                    i3cm_server::install::install_from_registry_with(
-                        &db()?,
-                        &catalog,
-                        &dir,
-                        src,
-                        &name,
-                        version.as_deref(),
-                        &trust,
-                    )
-                    .await?
+                    i3cm_server::install::install_from_registry_with(&db()?, &catalog, &dir, src, &name, version.as_deref(), &trust).await?
                 }
-                _ => {
-                    i3cm_server::install::install_with(&db()?, &catalog, &dir, &package, &trust)
-                        .await?
-                }
+                _ => i3cm_server::install::install_with(&db()?, &catalog, &dir, &package, &trust).await?,
             };
             if r.unchanged {
-                eprintln!(
-                    "{}: unchanged (this package is installed already)",
-                    r.module
-                );
+                eprintln!("{}: unchanged (this package is installed already)", r.module);
             }
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
@@ -942,9 +723,7 @@ async fn main() -> Result<()> {
             out,
         } => {
             if development && !development_allowed()? {
-                anyhow::bail!(
-                    "development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)"
-                );
+                anyhow::bail!("development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)");
             }
             let file = out.as_deref().map(SecretFile::create).transpose()?;
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
@@ -952,13 +731,9 @@ async fn main() -> Result<()> {
                 store = with_data(store, d)?;
             }
             let init = if operator {
-                store
-                    .init_operator_tenant(&name, &admin, time_zone.as_deref())
-                    .await
+                store.init_operator_tenant(&name, &admin, time_zone.as_deref()).await
             } else {
-                store
-                    .init_tenant_zoned(&name, &admin, development, time_zone.as_deref())
-                    .await
+                store.init_tenant_zoned(&name, &admin, development, time_zone.as_deref()).await
             }
             .map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut v = serde_json::to_value(&init)?;
@@ -974,33 +749,16 @@ async fn main() -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
-        Cmd::CreateToken {
-            tenant,
-            login,
-            ttl,
-            out,
-        } => {
+        Cmd::CreateToken { tenant, login, ttl, out } => {
             let file = out.as_deref().map(SecretFile::create).transpose()?;
             let store = connect(&db()?, &catalog, 4).await?;
-            let t = store
-                .tenant_by_name(&tenant)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let a = store
-                .account_by_login(t, &login)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let issued = store
-                .create_token_unchecked(t, a, ttl)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let a = store.account_by_login(t, &login).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let issued = store.create_token_unchecked(t, a, ttl).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             match file {
                 Some(f) => {
                     let path = f.write(&issued.token, "issue a new token with create-token and revoke the lost one (GET /v1/tokens lists it)")?;
-                    println!(
-                        "{}",
-                        serde_json::json!({"id": issued.id, "expiresAt": issued.expires_at, "tokenFile": path})
-                    );
+                    println!("{}", serde_json::json!({"id": issued.id, "expiresAt": issued.expires_at, "tokenFile": path}));
                 }
                 None => {
                     if let Some(exp) = issued.expires_at {
@@ -1012,103 +770,46 @@ async fn main() -> Result<()> {
         }
         Cmd::Offers { what } => match what {
             OffersCmd::List => i3cm_server::offers::list(),
-            OffersCmd::Enable {
-                name,
-                public_url,
-                office_url,
-                dir,
-                key_uid,
-            } => i3cm_server::offers::enable(&dir, &name, &public_url, &office_url, key_uid)?,
-            OffersCmd::Check {
-                name,
-                dir,
-                live,
-                strict,
-            } => {
+            OffersCmd::Enable { name, public_url, office_url, dir, key_uid } => i3cm_server::offers::enable(&dir, &name, &public_url, &office_url, key_uid)?,
+            OffersCmd::Check { name, dir, live, strict } => {
                 if live && name.is_some() {
-                    eprintln!(
-                        "--live checks the running office the server is set up for; the offer name is not used"
-                    );
+                    eprintln!("--live checks the running office the server is set up for; the offer name is not used");
                 }
                 let findings = if live {
-                    i3cm_server::offers::check_live(&i3cm_server::offers::LiveSettings::from_env())
-                        .await
+                    i3cm_server::offers::check_live(&i3cm_server::offers::LiveSettings::from_env()).await
                 } else {
-                    i3cm_server::offers::check_files(
-                        &dir,
-                        name.as_deref(),
-                        &i3cm_server::offers::file_meta,
-                    )
+                    i3cm_server::offers::check_files(&dir, name.as_deref(), &i3cm_server::offers::file_meta)
                 };
                 let code = i3cm_server::offers::report(&findings, strict);
                 if code != 0 {
                     std::process::exit(code);
                 }
             }
-            OffersCmd::RotateKey { name, dir, key_uid } => {
-                i3cm_server::offers::rotate_key(&dir, &name, key_uid)?
-            }
-            OffersCmd::External {
-                office_url,
-                public_url,
-                dir,
-            } => i3cm_server::offers::external(&dir, &office_url, &public_url)?,
-            OffersCmd::Tool {
-                name,
-                runner,
-                runner_sha256,
-                dir,
-            } => i3cm_server::offers::tool(&dir, &name, &runner, &runner_sha256)?,
+            OffersCmd::RotateKey { name, dir, key_uid } => i3cm_server::offers::rotate_key(&dir, &name, key_uid)?,
+            OffersCmd::External { office_url, public_url, dir } => i3cm_server::offers::external(&dir, &office_url, &public_url)?,
+            OffersCmd::Tool { name, runner, runner_sha256, dir } => i3cm_server::offers::tool(&dir, &name, &runner, &runner_sha256)?,
         },
         Cmd::NewClaim { tenant, hash } => {
             let store = connect(&db()?, &catalog, 4).await?;
-            let t = store
-                .tenant_by_name(&tenant)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let made = store
-                .operator_reissue_claim(&i3cm_store::operator::OperatorCaller::Host, t, &hash)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!(
-                "{}",
-                serde_json::json!({"id": made.id, "name": made.name, "adminAccount": made.admin_account, "claimExpiresAt": made.claim_expires_at})
-            );
+            let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let made = store.operator_reissue_claim(&i3cm_store::operator::OperatorCaller::Host, t, &hash).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::json!({"id": made.id, "name": made.name, "adminAccount": made.admin_account, "claimExpiresAt": made.claim_expires_at}));
         }
-        Cmd::Invite {
-            tenant,
-            login,
-            ttl,
-            out,
-        } => {
+        Cmd::Invite { tenant, login, ttl, out } => {
             let file = out.as_deref().map(SecretFile::create).transpose()?;
             let store = connect(&db()?, &catalog, 4).await?;
-            let t = store
-                .tenant_by_name(&tenant)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let a = store
-                .account_by_login(t, &login)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let i = store
-                .create_invitation_unchecked(t, a, ttl)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let a = store.account_by_login(t, &login).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let i = store.create_invitation_unchecked(t, a, ttl).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let base = std::env::var("I3CM_PUBLIC_URL").unwrap_or_default();
             if base.is_empty() {
-                eprintln!(
-                    "I3CM_PUBLIC_URL is not set: put the address of the web interface in front of the link"
-                );
+                eprintln!("I3CM_PUBLIC_URL is not set: put the address of the web interface in front of the link");
             }
             let link = format!("{}/#invite={}", base.trim_end_matches('/'), i.secret);
             match file {
                 Some(f) => {
                     let path = f.write(&link, "issue a new invitation; the lost one lapses unused (or revoke it with DELETE /v1/invitations/{id})")?;
-                    println!(
-                        "{}",
-                        serde_json::json!({"id": i.id, "expiresAt": i.expires_at, "linkFile": path})
-                    );
+                    println!("{}", serde_json::json!({"id": i.id, "expiresAt": i.expires_at, "linkFile": path}));
                 }
                 None => {
                     eprintln!("expires: {}", i.expires_at.to_rfc3339());
@@ -1118,22 +819,12 @@ async fn main() -> Result<()> {
         }
         Cmd::Health { listen } => {
             let host = match listen.ip() {
-                std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
-                    std::net::IpAddr::from([127, 0, 0, 1])
-                }
-                std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
-                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-                }
+                std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::IpAddr::from([127, 0, 0, 1]),
+                std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
                 ip => ip,
             };
             let url = format!("http://{}/health", SocketAddr::new(host, listen.port()));
-            let res = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(3))
-                .no_proxy()
-                .build()?
-                .get(&url)
-                .send()
-                .await;
+            let res = reqwest::Client::builder().timeout(std::time::Duration::from_secs(3)).no_proxy().build()?.get(&url).send().await;
             match res {
                 Ok(r) if r.status().is_success() => {}
                 Ok(r) => {
@@ -1147,29 +838,17 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Dev { data, listen } => {
-            let pg = EmbeddedDb::start(Some(
-                std::fs::canonicalize(".").unwrap_or_default().join(data),
-            ))
-            .await?;
+            let pg = EmbeddedDb::start(Some(std::fs::canonicalize(".").unwrap_or_default().join(data))).await?;
             let url = pg.database("i3cm").await?;
-            let dir = cli
-                .data_dir
-                .clone()
-                .unwrap_or_else(|| std::fs::canonicalize(".").unwrap_or_default().join(".data"));
+            let dir = cli.data_dir.clone().unwrap_or_else(|| std::fs::canonicalize(".").unwrap_or_default().join(".data"));
             let store = with_data(connect(&url, &catalog, 32).await?, &dir)?;
-            store
-                .register_instance()
-                .await
-                .map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
+            store.register_instance().await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
             spawn_sweep(store.clone(), blob_gc_at()?);
             spawn_search_builds(&store).await;
             match store.tenant_by_name("dev").await {
                 Ok(_) => tracing::info!("tenant dev exists; use create-token for a new token"),
                 Err(_) => {
-                    let init = store
-                        .init_tenant("dev", "admin")
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let init = store.init_tenant("dev", "admin").await.map_err(|e| anyhow::anyhow!("{e}"))?;
                     println!("admin token: {}", init.token);
                 }
             }

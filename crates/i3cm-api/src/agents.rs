@@ -48,11 +48,7 @@ pub fn denied_to_delegated(method: &Method, path: &str) -> bool {
         return true;
     }
     // /v1/agents/{a}/pane/keys: what is typed runs on someone's host
-    segs.len() == 6
-        && segs[1] == "v1"
-        && segs[2] == "agents"
-        && segs[4] == "pane"
-        && segs[5] == "keys"
+    segs.len() == 6 && segs[1] == "v1" && segs[2] == "agents" && segs[4] == "pane" && segs[5] == "keys"
 }
 
 /// Refuse a delegated account at the routes of [`denied_to_delegated`] (`rights.denied`), before
@@ -146,15 +142,9 @@ pub struct ListQuery {
 
 /// `GET /v1/agent-invitations[?person=<id>]`: the caller's invitations and agents; a tenant
 /// administrator names another person.
-pub async fn list(
-    State(s): State<Store>,
-    h: HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> R<Json<Value>> {
+pub async fn list(State(s): State<Store>, h: HeaderMap, Query(q): Query<ListQuery>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(Value::Array(
-        s.agent_invitations(&r.ctx, q.person).await?,
-    )))
+    Ok(Json(Value::Array(s.agent_invitations(&r.ctx, q.person).await?)))
 }
 
 /// `DELETE /v1/agent-invitations/{id}`: revoke the agent in one order.

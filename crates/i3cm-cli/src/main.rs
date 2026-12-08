@@ -28,7 +28,7 @@
 //!   from standard input; every input stands word for word in the audit trail.
 
 use i3cm_cli::{api, config, fuse, scaffold, studio};
-use i3cm_tools::{Call, TOOLS, Tool, join, parse, render};
+use i3cm_tools::{join, parse, render, Call, Tool, TOOLS};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -41,18 +41,12 @@ const LOCAL: &[&str] = &["sort", "uniq", "cut"];
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let name = Path::new(args.first().map(|s| s.as_str()).unwrap_or("i3cm"))
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("i3cm")
-        .to_string();
+    let name = Path::new(args.first().map(|s| s.as_str()).unwrap_or("i3cm")).file_name().and_then(|s| s.to_str()).unwrap_or("i3cm").to_string();
     let code = match name.as_str() {
         "i3cm-init" => init(&args[1..]),
         "i3cm-mount" => mount(&args[1..]),
         "i3cm-cd" => cd(&args[1..]),
-        n if LOCAL.contains(&n) || n.strip_prefix("i3cm-").is_some_and(|x| LOCAL.contains(&x)) => {
-            local_tool(n, &args)
-        }
+        n if LOCAL.contains(&n) || n.strip_prefix("i3cm-").is_some_and(|x| LOCAL.contains(&x)) => local_tool(n, &args),
         n if n.starts_with("i3cm-") && Tool::from_name(n).is_some() => tree_tool(n, &args),
         n if Tool::from_name(n).is_some() => mounted_tool(n, &args),
         _ => base(&args[1..]),
@@ -140,18 +134,12 @@ fn studio_cmd(args: &[String], here: &Path) -> i32 {
         return register(&args[1..], here);
     }
     if let Some(bad) = args.iter().skip(1).find(|a| *a != "--force") {
-        return fail(
-            "i3cm studio",
-            &format!("unknown option {bad} (supported: --force)"),
-        );
+        return fail("i3cm studio", &format!("unknown option {bad} (supported: --force)"));
     }
     let force = args.iter().any(|a| a == "--force");
     let what = args.first().map(|s| s.as_str());
     if !matches!(what, Some("load" | "save" | "status")) {
-        return fail(
-            "i3cm studio",
-            "usage: i3cm studio load|save|status [--force] | register --tenant NAME [--server URL] [--token-file FILE]",
-        );
+        return fail("i3cm studio", "usage: i3cm studio load|save|status [--force] | register --tenant NAME [--server URL] [--token-file FILE]");
     }
     let repo = studio::find_repo(here);
     let (cfg, origin) = match config::load_for(repo.as_deref()) {
@@ -159,10 +147,7 @@ fn studio_cmd(args: &[String], here: &Path) -> i32 {
         Err(e) => return fail("i3cm studio", &e),
     };
     if what == Some("status") {
-        println!(
-            "server {} (from {}), tenant {} (from {})",
-            cfg.server, origin.server, cfg.tenant, origin.tenant
-        );
+        println!("server {} (from {}), tenant {} (from {})", cfg.server, origin.server, cfg.tenant, origin.tenant);
     }
     let api = api::Api::new(&cfg);
     // Before anything is read or written: the token's tenant must be the configured one.
@@ -173,15 +158,7 @@ fn studio_cmd(args: &[String], here: &Path) -> i32 {
                 return 3;
             }
         }
-        Err(e) => {
-            return fail(
-                "i3cm studio",
-                &format!(
-                    "token from {} rejected by {}: {e}",
-                    origin.token, cfg.server
-                ),
-            );
-        }
+        Err(e) => return fail("i3cm studio", &format!("token from {} rejected by {}: {e}", origin.token, cfg.server)),
     }
     let r = match what {
         Some("load") => studio::load(&api, here, force),
@@ -203,46 +180,22 @@ fn register(args: &[String], here: &Path) -> i32 {
                     return fail(NAME, &format!("{a} needs a value"));
                 }
             }
-            bad => {
-                return fail(
-                    NAME,
-                    &format!("unknown option {bad} (supported: --tenant, --server, --token-file)"),
-                );
-            }
+            bad => return fail(NAME, &format!("unknown option {bad} (supported: --tenant, --server, --token-file)")),
         }
     }
     let Some(tenant) = flag(args, "--tenant") else {
-        return fail(
-            NAME,
-            "usage: i3cm studio register --tenant NAME [--server URL] [--token-file FILE]",
-        );
+        return fail(NAME, "usage: i3cm studio register --tenant NAME [--server URL] [--token-file FILE]");
     };
     if let Err(e) = config::check_tenant(tenant) {
         return fail(NAME, &e);
     }
     let Some(repo) = studio::find_repo(here) else {
-        return fail(
-            NAME,
-            &format!("no i3cm/module.ts in {} or above", here.display()),
-        );
+        return fail(NAME, &format!("no i3cm/module.ts in {} or above", here.display()));
     };
-    let user: config::Config = std::fs::read_to_string(config::path())
-        .ok()
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default();
-    let server = flag(args, "--server")
-        .map(String::from)
-        .or_else(|| std::env::var("I3CM_SERVER").ok())
-        .filter(|s| !s.is_empty())
-        .or_else(|| Some(user.server.clone()).filter(|s| !s.is_empty()));
+    let user: config::Config = std::fs::read_to_string(config::path()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+    let server = flag(args, "--server").map(String::from).or_else(|| std::env::var("I3CM_SERVER").ok()).filter(|s| !s.is_empty()).or_else(|| Some(user.server.clone()).filter(|s| !s.is_empty()));
     let Some(server) = server.map(|s| s.trim_end_matches('/').to_string()) else {
-        return fail(
-            NAME,
-            &format!(
-                "no server: give --server URL (or set it with i3cm-init; expected {})",
-                config::path().display()
-            ),
-        );
+        return fail(NAME, &format!("no server: give --server URL (or set it with i3cm-init; expected {})", config::path().display()));
     };
     if let Err(e) = config::host_of(&server) {
         return fail(NAME, &e);
@@ -253,34 +206,19 @@ fn register(args: &[String], here: &Path) -> i32 {
         Some(Err(e)) => return fail(NAME, &e),
         None => None,
     };
-    let token = given
-        .clone()
-        .map(|t| (t, "--token-file".to_string()))
-        .or_else(|| match std::env::var("I3CM_TOKEN_FILE") {
-            Ok(f) => std::fs::read_to_string(&f)
-                .ok()
-                .map(|t| (t.trim().to_string(), format!("I3CM_TOKEN_FILE ({f})"))),
-            Err(_) => config::token_for(&server, tenant, &user),
-        });
+    let token = given.clone().map(|t| (t, "--token-file".to_string())).or_else(|| match std::env::var("I3CM_TOKEN_FILE") {
+        Ok(f) => std::fs::read_to_string(&f).ok().map(|t| (t.trim().to_string(), format!("I3CM_TOKEN_FILE ({f})"))),
+        Err(_) => config::token_for(&server, tenant, &user),
+    });
     if let Some((t, from)) = &token {
-        let cfg = config::Config {
-            server: server.clone(),
-            tenant: tenant.to_string(),
-            token: t.clone(),
-            lang: config::lang_from_env(),
-        };
+        let cfg = config::Config { server: server.clone(), tenant: tenant.to_string(), token: t.clone(), lang: config::lang_from_env() };
         match api::Api::new(&cfg).me() {
             Ok(me) => {
                 if let Err(e) = studio::check_tenant(&me, tenant) {
                     return fail(NAME, &format!("{e} (token from {from}); nothing written"));
                 }
             }
-            Err(e) => {
-                return fail(
-                    NAME,
-                    &format!("token from {from} rejected by {server}: {e}; nothing written"),
-                );
-            }
+            Err(e) => return fail(NAME, &format!("token from {from} rejected by {server}: {e}; nothing written")),
         }
     }
     if let Some(t) = &given {
@@ -297,21 +235,11 @@ fn register(args: &[String], here: &Path) -> i32 {
             None
         }
     };
-    let new = config::RepoConfig {
-        server: Some(server.clone()),
-        tenant: Some(tenant.to_string()),
-    };
+    let new = config::RepoConfig { server: Some(server.clone()), tenant: Some(tenant.to_string()) };
     if let Some(o) = old.filter(|o| *o != new) {
-        println!(
-            "{NAME}: was {} (tenant {}), now {server} (tenant {tenant})",
-            o.server.unwrap_or_default(),
-            o.tenant.unwrap_or_default()
-        );
+        println!("{NAME}: was {} (tenant {}), now {server} (tenant {tenant})", o.server.unwrap_or_default(), o.tenant.unwrap_or_default());
     }
-    if let Err(e) = std::fs::create_dir_all(file.parent().unwrap())
-        .map_err(|e| e.to_string())
-        .and_then(|_| config::write_atomic(&file, &config::repo_text(&new), 0o644))
-    {
+    if let Err(e) = std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string()).and_then(|_| config::write_atomic(&file, &config::repo_text(&new), 0o644)) {
         return fail(NAME, &format!("{}: {e}", file.display()));
     }
     let gi = repo.join(".gitignore");
@@ -322,27 +250,14 @@ fn register(args: &[String], here: &Path) -> i32 {
         }
         println!("{NAME}: added .i3cm/ to {}", gi.display());
     }
-    let tracked = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["ls-files", "--error-unmatch", ".i3cm/studio.toml"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let tracked = std::process::Command::new("git").arg("-C").arg(&repo).args(["ls-files", "--error-unmatch", ".i3cm/studio.toml"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     if tracked.is_ok_and(|s| s.success()) {
-        eprintln!(
-            "{NAME}: .i3cm/studio.toml is tracked by git; untrack it with: git -C {} rm --cached .i3cm/studio.toml",
-            repo.display()
-        );
+        eprintln!("{NAME}: .i3cm/studio.toml is tracked by git; untrack it with: git -C {} rm --cached .i3cm/studio.toml", repo.display());
     }
     println!("{NAME}: {} -> {server} (tenant {tenant})", repo.display());
     if token.is_none() {
-        let p = config::tenant_token_path(&server, tenant)
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        eprintln!(
-            "{NAME}: no token for tenant {tenant} on this server yet; store it with --token-file FILE (it goes to {p})"
-        );
+        let p = config::tenant_token_path(&server, tenant).map(|p| p.display().to_string()).unwrap_or_default();
+        eprintln!("{NAME}: no token for tenant {tenant} on this server yet; store it with --token-file FILE (it goes to {p})");
     }
     0
 }
@@ -362,36 +277,18 @@ fn scaffold_cmd(args: &[String], here: &Path) -> i32 {
         return fail("i3cm scaffold", "module.ts names no module");
     };
     if !scaffold::module_name_ok(&module) {
-        return fail(
-            "i3cm scaffold",
-            &format!(
-                "{module:?}: a module name for scaffolds has letters, digits, _ and -, starts with a letter, at most 64 characters"
-            ),
-        );
+        return fail("i3cm scaffold", &format!("{module:?}: a module name for scaffolds has letters, digits, _ and -, starts with a letter, at most 64 characters"));
     }
     let force = a.force;
     let files = match a.kind {
         scaffold::Kind::Ops => {
             let code = scaffold::module_code(&source);
-            if let Some(bad) = code
-                .operations
-                .iter()
-                .find(|o| !scaffold::operation_name_ok(o))
-            {
-                return fail(
-                    "i3cm scaffold",
-                    &format!(
-                        "operation {bad:?}: an operation name for scaffolds starts with a letter or _, then letters, digits, _ and -, at most 64 characters"
-                    ),
-                );
+            if let Some(bad) = code.operations.iter().find(|o| !scaffold::operation_name_ok(o)) {
+                return fail("i3cm scaffold", &format!("operation {bad:?}: an operation name for scaffolds starts with a letter or _, then letters, digits, _ and -, at most 64 characters"));
             }
             scaffold::ops_rust(&module, &code)
         }
-        scaffold::Kind::Ui { code } => scaffold::ui(
-            &module,
-            &scaffold::aspects_in(&scaffold::aspect_sources(&repo)),
-            code,
-        ),
+        scaffold::Kind::Ui { code } => scaffold::ui(&module, &scaffold::aspects_in(&scaffold::aspect_sources(&repo)), code),
         scaffold::Kind::Worker { name } => scaffold::worker_rust(&name),
     };
     match scaffold::write(&repo, &files, force) {
@@ -418,12 +315,7 @@ fn links(dir: &str) -> i32 {
         .iter()
         .chain(LOCAL.iter())
         .flat_map(|t| [t.to_string(), format!("i3cm-{t}")])
-        .chain([
-            "i3cm".to_string(),
-            "i3cm-init".to_string(),
-            "i3cm-mount".to_string(),
-            "i3cm-cd".to_string(),
-        ]);
+        .chain(["i3cm".to_string(), "i3cm-init".to_string(), "i3cm-mount".to_string(), "i3cm-cd".to_string()]);
     for n in names {
         let p = Path::new(dir).join(&n);
         match std::fs::symlink_metadata(&p) {
@@ -436,10 +328,7 @@ fn links(dir: &str) -> i32 {
         }
     }
     let abs = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
-    println!(
-        "links created; put them first in PATH:\n  export PATH=\"{}:$PATH\"",
-        abs.display()
-    );
+    println!("links created; put them first in PATH:\n  export PATH=\"{}:$PATH\"", abs.display());
     0
 }
 
@@ -457,78 +346,44 @@ fn claim(args: &[String]) -> i32 {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     const NAME: &str = "i3cm claim";
-    let (Some("new"), Some(out), 3) = (
-        args.first().map(String::as_str),
-        flag(args, "--out"),
-        args.len(),
-    ) else {
+    let (Some("new"), Some(out), 3) = (args.first().map(String::as_str), flag(args, "--out"), args.len()) else {
         return fail(NAME, "usage: i3cm claim new --out FILE");
     };
     let mut b = [0u8; 32];
     if let Err(e) = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)) {
         return fail(NAME, &format!("random source unavailable: {e}"));
     }
-    let secret = format!(
-        "clm_{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
-    );
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(out);
+    let secret = format!("clm_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b));
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(out);
     let mut file = match file {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return fail(
-                NAME,
-                &format!("{out} exists: it is not overwritten; name a new file"),
-            );
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return fail(NAME, &format!("{out} exists: it is not overwritten; name a new file")),
         Err(e) => return fail(NAME, &format!("cannot create {out}: {e}")),
     };
     if let Err(e) = writeln!(file, "{secret}").and_then(|_| file.sync_all()) {
         let _ = std::fs::remove_file(out);
         return fail(NAME, &format!("cannot write {out}: {e}"));
     }
-    let hash: String = Sha256::digest(secret.as_bytes())
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect();
+    let hash: String = Sha256::digest(secret.as_bytes()).iter().map(|x| format!("{x:02x}")).collect();
     println!("{hash}");
-    eprintln!(
-        "the secret is in {out}; give the operator only the line above (adminClaim). Redeem the secret within 7 days of the tenant's creation: open <server>/#invite=<secret>"
-    );
+    eprintln!("the secret is in {out}; give the operator only the line above (adminClaim). Redeem the secret within 7 days of the tenant's creation: open <server>/#invite=<secret>");
     0
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .map(|s| s.as_str())
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
 }
 
 fn init(args: &[String]) -> i32 {
     let (Some(server), Some(tenant)) = (flag(args, "--server"), flag(args, "--tenant")) else {
-        return fail(
-            "i3cm-init",
-            "usage: i3cm-init --server URL --tenant NAME [--token-file FILE] [--lang LANG]  (token from stdin without --token-file)",
-        );
+        return fail("i3cm-init", "usage: i3cm-init --server URL --tenant NAME [--token-file FILE] [--lang LANG]  (token from stdin without --token-file)");
     };
     let token = match config::token_from(flag(args, "--token-file")) {
         Ok(t) if !t.is_empty() => t,
         Ok(_) => return fail("i3cm-init", "empty token"),
         Err(e) => return fail("i3cm-init", &e),
     };
-    let cfg = config::Config {
-        server: server.into(),
-        tenant: tenant.into(),
-        token,
-        lang: flag(args, "--lang")
-            .map(String::from)
-            .unwrap_or_else(config::lang_from_env),
-    };
+    let cfg = config::Config { server: server.into(), tenant: tenant.into(), token, lang: flag(args, "--lang").map(String::from).unwrap_or_else(config::lang_from_env) };
     let me = match api::Api::new(&cfg).me() {
         Ok(v) => v,
         Err(e) => return fail("i3cm-init", &format!("token rejected: {e}")),
@@ -536,13 +391,7 @@ fn init(args: &[String]) -> i32 {
     match config::save(&cfg) {
         Ok(p) => {
             let who = me["types"][0]["displayName"].as_str().unwrap_or("?");
-            println!(
-                "i3cm-init: {} (tenant {}) as {who}; stored in {} and {}",
-                cfg.server,
-                cfg.tenant,
-                p.display(),
-                config::token_path().display()
-            );
+            println!("i3cm-init: {} (tenant {}) as {who}; stored in {} and {}", cfg.server, cfg.tenant, p.display(), config::token_path().display());
             0
         }
         Err(e) => fail("i3cm-init", &e),
@@ -576,12 +425,7 @@ fn plain_args<'a>(args: &'a [String], with_value: &[&str]) -> Result<Vec<&'a str
 fn default_views(args: &[String]) -> i32 {
     let ids = match plain_args(args, &["--aspect"]) {
         Ok(ids) if !ids.is_empty() => ids,
-        Ok(_) => {
-            return fail(
-                "i3cm default-views",
-                "usage: i3cm default-views <id>… [--all] [--aspect ASPECT]",
-            );
-        }
+        Ok(_) => return fail("i3cm default-views", "usage: i3cm default-views <id>… [--all] [--aspect ASPECT]"),
         Err(e) => return fail("i3cm default-views", &e),
     };
     let cfg = match config::load() {
@@ -606,12 +450,7 @@ fn default_views(args: &[String]) -> i32 {
 fn search(args: &[String]) -> i32 {
     let words = match plain_args(args, &["--limit"]) {
         Ok(w) if !w.is_empty() => w.join(" "),
-        Ok(_) => {
-            return fail(
-                "i3cm search",
-                "usage: i3cm search <words>… [--all] [--limit N]",
-            );
-        }
+        Ok(_) => return fail("i3cm search", "usage: i3cm search <words>… [--all] [--limit N]"),
         Err(e) => return fail("i3cm search", &e),
     };
     let cfg = match config::load() {
@@ -630,45 +469,11 @@ fn search(args: &[String]) -> i32 {
         Err(e) => return fail("i3cm search", &e),
     };
     for h in v["hits"].as_array().into_iter().flatten() {
-        println!(
-            "{}  {}",
-            h["id"].as_str().unwrap_or(""),
-            h["displayName"].as_str().unwrap_or("")
-        );
+        println!("{}  {}", h["id"].as_str().unwrap_or(""), h["displayName"].as_str().unwrap_or(""));
         for e in h["defaultViews"].as_array().into_iter().flatten() {
-            let desc = e["description"]
-                .as_str()
-                .unwrap_or("")
-                .lines()
-                .next()
-                .unwrap_or("");
-            let views: Vec<String> = e["views"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|w| {
-                    format!(
-                        "{} ({})",
-                        w["aspect"].as_str().unwrap_or(""),
-                        w["href"].as_str().unwrap_or("")
-                    )
-                })
-                .collect();
-            println!(
-                "    {}  {}{}{}",
-                e["type"].as_str().unwrap_or(""),
-                e["displayName"].as_str().unwrap_or(""),
-                if desc.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {desc}")
-                },
-                if views.is_empty() {
-                    String::new()
-                } else {
-                    format!("  [{}]", views.join(", "))
-                }
-            );
+            let desc = e["description"].as_str().unwrap_or("").lines().next().unwrap_or("");
+            let views: Vec<String> = e["views"].as_array().into_iter().flatten().map(|w| format!("{} ({})", w["aspect"].as_str().unwrap_or(""), w["href"].as_str().unwrap_or(""))).collect();
+            println!("    {}  {}{}{}", e["type"].as_str().unwrap_or(""), e["displayName"].as_str().unwrap_or(""), if desc.is_empty() { String::new() } else { format!(" — {desc}") }, if views.is_empty() { String::new() } else { format!("  [{}]", views.join(", ")) });
         }
     }
     0
@@ -707,9 +512,7 @@ fn sendkeys(args: &[String]) -> i32 {
         match a.as_str() {
             "--" if !literal => literal = true,
             "--enter" if !literal => enter = true,
-            x if !literal && x.starts_with("--") => {
-                return fail("i3cm sendkeys", &format!("unknown option {x} ({USAGE})"));
-            }
+            x if !literal && x.starts_with("--") => return fail("i3cm sendkeys", &format!("unknown option {x} ({USAGE})")),
             _ => words.push(a.clone()),
         }
     }
@@ -735,10 +538,7 @@ fn sendkeys(args: &[String]) -> i32 {
         Ok(c) => c,
         Err(e) => return fail("i3cm sendkeys", &e),
     };
-    match api::Api::new(&cfg).post_json(
-        &format!("/agents/{agent}/pane/keys"),
-        &serde_json::json!({ "keys": keys, "enter": enter }),
-    ) {
+    match api::Api::new(&cfg).post_json(&format!("/agents/{agent}/pane/keys"), &serde_json::json!({ "keys": keys, "enter": enter })) {
         Ok(_) => 0,
         Err(e) => fail("i3cm sendkeys", &e),
     }
@@ -746,24 +546,14 @@ fn sendkeys(args: &[String]) -> i32 {
 
 /// Whether `-` came after `--` (then it is the input itself, not standard input).
 fn literal_dash(args: &[String]) -> bool {
-    args.iter()
-        .position(|a| a == "--")
-        .is_some_and(|i| args[i + 1..].iter().any(|a| a == "-"))
+    args.iter().position(|a| a == "--").is_some_and(|i| args[i + 1..].iter().any(|a| a == "-"))
 }
 
 fn mount(args: &[String]) -> i32 {
-    let Some(mp) = args
-        .iter()
-        .find(|a| !a.starts_with("--") && Some(a.as_str()) != flag(args, "--ttl"))
-    else {
-        return fail(
-            "i3cm-mount",
-            "usage: i3cm-mount <mountpoint> [--ttl SECONDS]",
-        );
+    let Some(mp) = args.iter().find(|a| !a.starts_with("--") && Some(a.as_str()) != flag(args, "--ttl")) else {
+        return fail("i3cm-mount", "usage: i3cm-mount <mountpoint> [--ttl SECONDS]");
     };
-    let ttl = flag(args, "--ttl")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5);
+    let ttl = flag(args, "--ttl").and_then(|s| s.parse().ok()).unwrap_or(5);
     let cfg = match config::load() {
         Ok(c) => c,
         Err(e) => return fail("i3cm-mount", &e),
@@ -804,37 +594,22 @@ fn tree_tool(name: &str, args: &[String]) -> i32 {
 
 /// `i3cm-cd <path>`: check that it is a directory of the tree and remember it.
 fn cd(args: &[String]) -> i32 {
-    let target = join(
-        &config::pwd(),
-        args.first().map(|s| s.as_str()).unwrap_or("/"),
-    );
-    let call = Call {
-        tool: Tool::Stat,
-        req: i3cm_tools::Request {
-            cwd: "/".into(),
-            paths: vec![target.clone()],
-            display: vec![],
-            options: Default::default(),
-        },
-    };
+    let target = join(&config::pwd(), args.first().map(|s| s.as_str()).unwrap_or("/"));
+    let call = Call { tool: Tool::Stat, req: i3cm_tools::Request { cwd: "/".into(), paths: vec![target.clone()], display: vec![], options: Default::default() } };
     let cfg = match config::load() {
         Ok(c) => c,
         Err(e) => return fail("i3cm-cd", &e),
     };
     match api::Api::new(&cfg).tool(&call) {
         Ok(res) => match res.records.first() {
-            Some(i3cm_tools::Rec::Stat { entry, .. }) if entry.dir => {
-                match config::write_pwd(&target) {
-                    Ok(()) => {
-                        println!("{target}");
-                        0
-                    }
-                    Err(e) => fail("i3cm-cd", &e),
+            Some(i3cm_tools::Rec::Stat { entry, .. }) if entry.dir => match config::write_pwd(&target) {
+                Ok(()) => {
+                    println!("{target}");
+                    0
                 }
-            }
-            Some(i3cm_tools::Rec::Stat { .. }) => {
-                fail("i3cm-cd", &format!("{target}: Not a directory"))
-            }
+                Err(e) => fail("i3cm-cd", &e),
+            },
+            Some(i3cm_tools::Rec::Stat { .. }) => fail("i3cm-cd", &format!("{target}: Not a directory")),
             _ => fail("i3cm-cd", &format!("{target}: No such file or directory")),
         },
         Err(e) => fail("i3cm-cd", &e),
@@ -858,9 +633,7 @@ fn local_tool(name: &str, args: &[String]) -> i32 {
     let prog = name.strip_prefix("i3cm-").unwrap_or(name).to_string();
     let tree_mode = name.starts_with("i3cm-");
     let ms = if tree_mode { vec![] } else { mounts() };
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/".into());
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
     let (mut opts, mut files) = (vec![], vec![]);
     let mut i = 1;
     let mut done = false;
@@ -881,16 +654,7 @@ fn local_tool(name: &str, args: &[String]) -> i32 {
         }
         files.push(a.clone());
     }
-    let tree_paths: Vec<Option<String>> = files
-        .iter()
-        .map(|f| {
-            if tree_mode {
-                Some(join(&config::pwd(), f))
-            } else {
-                in_mount(&ms, &join(&cwd, f)).map(|x| x.1)
-            }
-        })
-        .collect();
+    let tree_paths: Vec<Option<String>> = files.iter().map(|f| if tree_mode { Some(join(&config::pwd(), f)) } else { in_mount(&ms, &join(&cwd, f)).map(|x| x.1) }).collect();
     if files.is_empty() || tree_paths.iter().all(|x| x.is_none()) {
         if tree_mode {
             return fail(name, "missing file operand");
@@ -898,24 +662,13 @@ fn local_tool(name: &str, args: &[String]) -> i32 {
         return handoff(&prog, args);
     }
     if tree_paths.iter().any(|x| x.is_none()) {
-        return fail(
-            name,
-            "paths inside and outside a i3cm mount cannot be mixed",
-        );
+        return fail(name, "paths inside and outside a i3cm mount cannot be mixed");
     }
     let cfg = match config::load() {
         Ok(c) => c,
         Err(e) => return fail(name, &e),
     };
-    let call = Call {
-        tool: Tool::Cat,
-        req: i3cm_tools::Request {
-            cwd: "/".into(),
-            paths: tree_paths.into_iter().flatten().collect(),
-            display: files.clone(),
-            options: Default::default(),
-        },
-    };
+    let call = Call { tool: Tool::Cat, req: i3cm_tools::Request { cwd: "/".into(), paths: tree_paths.into_iter().flatten().collect(), display: files.clone(), options: Default::default() } };
     let res = match api::Api::new(&cfg).tool(&call) {
         Ok(r) => r,
         Err(e) => return fail(name, &e),
@@ -932,23 +685,13 @@ fn local_tool(name: &str, args: &[String]) -> i32 {
         return res.status;
     }
     // the next program of that name in PATH, fed on stdin
-    let me = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok());
-    for dir in std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .filter(|d| !d.is_empty())
-    {
+    let me = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
+    for dir in std::env::var("PATH").unwrap_or_default().split(':').filter(|d| !d.is_empty()) {
         let cand = Path::new(dir).join(&prog);
         if !cand.is_file() || std::fs::canonicalize(&cand).ok() == me {
             continue;
         }
-        let mut child = match std::process::Command::new(&cand)
-            .args(&opts)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-        {
+        let mut child = match std::process::Command::new(&cand).args(&opts).stdin(std::process::Stdio::piped()).spawn() {
             Ok(c) => c,
             Err(e) => return fail(name, &format!("{}: {e}", cand.display())),
         };
@@ -972,20 +715,14 @@ fn fail_tool(e: &i3cm_tools::ToolError) -> i32 {
 /// Mount points of i3cm file systems (from /proc/self/mountinfo).
 fn mounts() -> Vec<String> {
     let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let unescape = |s: &str| {
-        s.replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\012", "\n")
-            .replace("\\134", "\\")
-    };
+    let unescape = |s: &str| s.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\");
     text.lines()
         .filter_map(|l| {
             let (left, right) = l.split_once(" - ")?;
             let mut r = right.split(' ');
             let (fstype, source) = (r.next()?, r.next().unwrap_or(""));
             // the kernel shows `fuse.i3cm`, or plain `fuse` with source `i3cm` when the subtype is dropped
-            (fstype == MOUNT_TYPE || (fstype == "fuse" && source == MOUNT_SOURCE))
-                .then(|| unescape(left.split(' ').nth(4).unwrap_or("")))
+            (fstype == MOUNT_TYPE || (fstype == "fuse" && source == MOUNT_SOURCE)).then(|| unescape(left.split(' ').nth(4).unwrap_or("")))
         })
         .collect()
 }
@@ -998,8 +735,7 @@ fn in_mount(mounts: &[String], abs: &str) -> Option<(String, String)> {
             if abs == m {
                 Some((m.clone(), "/".to_string()))
             } else {
-                abs.strip_prefix(&format!("{}/", m.trim_end_matches('/')))
-                    .map(|rest| (m.clone(), format!("/{rest}")))
+                abs.strip_prefix(&format!("{}/", m.trim_end_matches('/'))).map(|rest| (m.clone(), format!("/{rest}")))
             }
         })
         .max_by_key(|(m, _)| m.len())
@@ -1007,30 +743,17 @@ fn in_mount(mounts: &[String], abs: &str) -> Option<(String, String)> {
 
 /// Hand over to the next program of the same name in PATH (not this one).
 fn handoff(name: &str, args: &[String]) -> i32 {
-    let me = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok());
-    for dir in std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .filter(|d| !d.is_empty())
-    {
+    let me = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
+    for dir in std::env::var("PATH").unwrap_or_default().split(':').filter(|d| !d.is_empty()) {
         let cand = Path::new(dir).join(name);
-        let Ok(meta) = std::fs::metadata(&cand) else {
-            continue;
-        };
-        if !meta.is_file()
-            || std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0
-        {
+        let Ok(meta) = std::fs::metadata(&cand) else { continue };
+        if !meta.is_file() || std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 {
             continue;
         }
         if std::fs::canonicalize(&cand).ok() == me {
             continue;
         }
-        let e = std::process::Command::new(&cand)
-            .arg0(name)
-            .args(&args[1..])
-            .exec();
+        let e = std::process::Command::new(&cand).arg0(name).args(&args[1..]).exec();
         return fail(name, &format!("{}: {e}", cand.display()));
     }
     eprintln!("{name}: no other '{name}' in PATH");
@@ -1043,24 +766,14 @@ fn mounted_tool(name: &str, args: &[String]) -> i32 {
     if ms.is_empty() {
         return handoff(name, args);
     }
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/".into());
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
     let cwd_in = in_mount(&ms, &cwd);
     let mut call = match parse(args) {
         Ok(c) => c,
         Err(e) => {
             // an unknown option is an error only for calls on the mount
-            let touches = cwd_in.is_some()
-                || args[1..]
-                    .iter()
-                    .filter(|a| !a.starts_with('-'))
-                    .any(|a| in_mount(&ms, &join(&cwd, a)).is_some());
-            return if touches {
-                fail_tool(&e)
-            } else {
-                handoff(name, args)
-            };
+            let touches = cwd_in.is_some() || args[1..].iter().filter(|a| !a.starts_with('-')).any(|a| in_mount(&ms, &join(&cwd, a)).is_some());
+            return if touches { fail_tool(&e) } else { handoff(name, args) };
         }
     };
     let implicit = call.req.paths.is_empty();
@@ -1085,28 +798,15 @@ fn mounted_tool(name: &str, args: &[String]) -> i32 {
         if inside.iter().all(|x| x.is_none()) {
             return handoff(name, args);
         }
-        if inside.iter().any(|x| x.is_none())
-            || inside
-                .iter()
-                .any(|x| x.as_ref().map(|y| &y.0) != inside[0].as_ref().map(|y| &y.0))
-        {
-            return fail(
-                name,
-                "paths inside and outside a i3cm mount cannot be mixed",
-            );
+        if inside.iter().any(|x| x.is_none()) || inside.iter().any(|x| x.as_ref().map(|y| &y.0) != inside[0].as_ref().map(|y| &y.0)) {
+            return fail(name, "paths inside and outside a i3cm mount cannot be mixed");
         }
         call.req.display = call.req.paths.clone();
         call.req.paths = inside.into_iter().map(|x| x.unwrap().1).collect();
     }
     call.req.cwd = cwd_in.map(|x| x.1).unwrap_or_else(|| "/".into());
     // find -exec with a foreign program: the server finds, the program runs here per file
-    if let Some(exec) = call
-        .req
-        .options
-        .exec
-        .clone()
-        .filter(|e| Tool::from_name(&e.argv[0]).is_none())
-    {
+    if let Some(exec) = call.req.options.exec.clone().filter(|e| Tool::from_name(&e.argv[0]).is_none()) {
         call.req.options.exec = None;
         let cfg = match config::load() {
             Ok(c) => c,
@@ -1125,27 +825,9 @@ fn mounted_tool(name: &str, args: &[String]) -> i32 {
             }
         }
         let mut status = res.status;
-        let run = |argv: Vec<String>| {
-            std::process::Command::new(&argv[0])
-                .args(&argv[1..])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        };
+        let run = |argv: Vec<String>| std::process::Command::new(&argv[0]).args(&argv[1..]).status().map(|s| s.success()).unwrap_or(false);
         if exec.batch {
-            if !found.is_empty()
-                && !run(exec
-                    .argv
-                    .iter()
-                    .flat_map(|a| {
-                        if a == "{}" {
-                            found.clone()
-                        } else {
-                            vec![a.clone()]
-                        }
-                    })
-                    .collect())
-            {
+            if !found.is_empty() && !run(exec.argv.iter().flat_map(|a| if a == "{}" { found.clone() } else { vec![a.clone()] }).collect()) {
                 status = 1;
             }
         } else {

@@ -11,9 +11,9 @@
 //! catalog with the kernel's test module `sample`.
 
 use anyhow::{Context, Result};
+use i3cm_client::{Client, ListQuery, Order, SearchQuery};
 use chrono::{Duration as CDur, NaiveDate};
 use clap::Parser;
-use i3cm_client::{Client, ListQuery, Order, SearchQuery};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde_json::json;
@@ -24,10 +24,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Parser, Clone)]
-#[command(
-    name = "i3cm-loadtest",
-    about = "Load test for the i3cm REST API (accounting example)"
-)]
+#[command(name = "i3cm-loadtest", about = "Load test for the i3cm REST API (accounting example)")]
 struct Args {
     /// Start embedded PostgreSQL and the server in this process
     #[arg(long)]
@@ -89,20 +86,10 @@ fn pct(v: &mut [Duration], p: f64) -> Duration {
     v[((v.len() as f64 - 1.0) * p).round() as usize]
 }
 
-async fn timed<
-    T,
-    F: std::future::Future<Output = std::result::Result<T, i3cm_client::ClientError>>,
->(
-    label: &str,
-    f: F,
-) -> Result<T> {
+async fn timed<T, F: std::future::Future<Output = std::result::Result<T, i3cm_client::ClientError>>>(label: &str, f: F) -> Result<T> {
     let t = Instant::now();
     let r = f.await.with_context(|| label.to_string())?;
-    println!(
-        "  {:<58} {:>8.1} ms",
-        label,
-        t.elapsed().as_secs_f64() * 1000.0
-    );
+    println!("  {:<58} {:>8.1} ms", label, t.elapsed().as_secs_f64() * 1000.0);
     Ok(r)
 }
 
@@ -115,30 +102,15 @@ async fn main() -> Result<()> {
         println!("starting embedded PostgreSQL and server ...");
         let db = i3cm_server::EmbeddedDb::start(None).await?;
         let url = db.database("loadtest").await?;
-        let catalog = if args.wiki > 0 {
-            i3cm_server::test_catalog()
-        } else {
-            i3cm_server::default_catalog()
-        };
-        let store = i3cm_server::connect(
-            &url,
-            &catalog,
-            (args.concurrency + args.mixed_sessions + 8).max(16),
-        )
-        .await?;
-        let init = store
-            .init_tenant("loadtest", "admin")
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let catalog = if args.wiki > 0 { i3cm_server::test_catalog() } else { i3cm_server::default_catalog() };
+        let store = i3cm_server::connect(&url, &catalog, (args.concurrency + args.mixed_sessions + 8).max(16)).await?;
+        let init = store.init_tenant("loadtest", "admin").await.map_err(|e| anyhow::anyhow!("{e}"))?;
         let (addr, task) = i3cm_server::serve(store.clone(), "127.0.0.1:0".parse()?).await?;
         _store = Some(store);
         _keep = Some((db, task));
         (format!("http://{addr}"), init.token)
     } else {
-        (
-            args.server.clone().context("--server or --embedded")?,
-            args.token.clone().context("--token")?,
-        )
+        (args.server.clone().context("--server or --embedded")?, args.token.clone().context("--token")?)
     };
     let admin = Client::new(&base, &token);
     if args.wiki > 0 {
@@ -150,10 +122,7 @@ async fn main() -> Result<()> {
         return r;
     }
     // fibu is not mandatory: activate it (an already active module answers without change)
-    admin
-        .post_value("/modules/fibu/activate", &json!({}))
-        .await
-        .context("activate fibu")?;
+    admin.post_value("/modules/fibu/activate", &json!({})).await.context("activate fibu")?;
     let rooms = admin.rooms().await?;
     let fibu = *rooms.get("fibu").context("module room fibu missing")?;
     let mut rng = StdRng::seed_from_u64(args.seed);
@@ -161,11 +130,7 @@ async fn main() -> Result<()> {
     // accountants
     let t0 = Instant::now();
     let mut o = Order::new();
-    o.create(
-        "g",
-        None,
-        json!({"base:Group": {"name": format!("accountants-{}", Uuid::new_v4().simple())}}),
-    );
+    o.create("g", None, json!({"base:Group": {"name": format!("accountants-{}", Uuid::new_v4().simple())}}));
     let group = admin.order(&o).await?.created["g"];
     admin.assign("fibu:accountant", group).await?;
     let mut accountants: Vec<(Uuid, Client)> = vec![];
@@ -177,8 +142,7 @@ async fn main() -> Result<()> {
             let login = format!("acc{i:02}-{}", &Uuid::new_v4().simple().to_string()[..6]);
             o.create(&p, None, json!({"base:Person": {"firstName": "Accountant", "lastName": format!("No. {i}")}, "base:PersonAccount": {"login": login}}));
             o.create(&m, None, json!({"base:GroupMembership": {}}));
-            o.link("base:GroupMembership.group", m.as_str(), group)
-                .link("base:GroupMembership.member", m.as_str(), p.as_str());
+            o.link("base:GroupMembership.group", m.as_str(), group).link("base:GroupMembership.member", m.as_str(), p.as_str());
         }
         let r = admin.order(&o).await?;
         for i in chunk {
@@ -187,11 +151,7 @@ async fn main() -> Result<()> {
             accountants.push((id, admin.with_token(&tok)));
         }
     }
-    println!(
-        "{} accountants with logins in {:.1} s",
-        accountants.len(),
-        t0.elapsed().as_secs_f64()
-    );
+    println!("{} accountants with logins in {:.1} s", accountants.len(), t0.elapsed().as_secs_f64());
 
     // ledger accounts
     let t0 = Instant::now();
@@ -205,43 +165,23 @@ async fn main() -> Result<()> {
         let r = admin.order(&o).await?;
         ledger.extend(chunk.iter().map(|i| r.created[&format!("a{i}")]));
     }
-    println!(
-        "{} ledger accounts in {:.1} s",
-        ledger.len(),
-        t0.elapsed().as_secs_f64()
-    );
+    println!("{} ledger accounts in {:.1} s", ledger.len(), t0.elapsed().as_secs_f64());
 
     // journal entries
     let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
     let plan: Vec<(NaiveDate, usize, usize, i64)> = (0..args.entries)
-        .map(|_| {
-            (
-                start + CDur::days(rng.random_range(0..730)),
-                rng.random_range(0..ledger.len()),
-                rng.random_range(0..ledger.len()),
-                rng.random_range(100..1_000_000),
-            )
-        })
+        .map(|_| (start + CDur::days(rng.random_range(0..730)), rng.random_range(0..ledger.len()), rng.random_range(0..ledger.len()), rng.random_range(100..1_000_000)))
         .collect();
     let plan = Arc::new(plan);
     let ledger = Arc::new(ledger);
     let accountants = Arc::new(accountants);
     let next = Arc::new(AtomicUsize::new(0));
     let errors = Arc::new(AtomicUsize::new(0));
-    let stats = Arc::new(Stats {
-        lat: Mutex::new(Vec::with_capacity(args.entries / args.batch + 1)),
-    });
+    let stats = Arc::new(Stats { lat: Mutex::new(Vec::with_capacity(args.entries / args.batch + 1)) });
     let t0 = Instant::now();
     let mut tasks = vec![];
     for w in 0..args.concurrency {
-        let (plan, ledger, accountants, next, errors, stats) = (
-            plan.clone(),
-            ledger.clone(),
-            accountants.clone(),
-            next.clone(),
-            errors.clone(),
-            stats.clone(),
-        );
+        let (plan, ledger, accountants, next, errors, stats) = (plan.clone(), ledger.clone(), accountants.clone(), next.clone(), errors.clone(), stats.clone());
         let batch = args.batch;
         tasks.push(tokio::spawn(async move {
             let client = &accountants[w % accountants.len()].1;
@@ -304,119 +244,37 @@ async fn main() -> Result<()> {
 
     if let (Some(store), true) = (&_store, std::env::var("I3CM_LOADTEST_NO_ANALYZE").is_err()) {
         let t = Instant::now();
-        store
-            .client()
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .batch_execute("ANALYZE")
-            .await?;
+        store.client().await.map_err(|e| anyhow::anyhow!("{e}"))?.batch_execute("ANALYZE").await?;
         println!("ANALYZE in {:.1} s", t.elapsed().as_secs_f64());
     }
     // navigation over the date fields, as one of the accountants
     let nav = &accountants[0].1;
     println!("navigation as accountant No. 0:");
-    let years = timed(
-        "years (postingDate)",
-        nav.group_counts("fibu:JournalEntry", "postingDate", "year", None, None),
-    )
-    .await?;
+    let years = timed("years (postingDate)", nav.group_counts("fibu:JournalEntry", "postingDate", "year", None, None)).await?;
     for y in &years {
         println!("    {} {:>7}", y.key, y.count);
     }
     let y = years.iter().max_by_key(|g| g.count).context("no entries")?;
-    let months = timed(
-        &format!("months of {}", y.key),
-        nav.group_counts(
-            "fibu:JournalEntry",
-            "postingDate",
-            "month",
-            Some(&format!("{}-01-01", y.key)),
-            Some(&format!("{}-12-31", y.key)),
-        ),
-    )
-    .await?;
+    let months = timed(&format!("months of {}", y.key), nav.group_counts("fibu:JournalEntry", "postingDate", "month", Some(&format!("{}-01-01", y.key)), Some(&format!("{}-12-31", y.key)))).await?;
     let m = months.iter().max_by_key(|g| g.count).unwrap();
-    println!(
-        "    {} months, busiest {} with {}",
-        months.len(),
-        m.key,
-        m.count
-    );
-    let last = NaiveDate::parse_from_str(&format!("{}-01", m.key), "%Y-%m-%d")?
-        .checked_add_months(chrono::Months::new(1))
-        .unwrap()
-        - CDur::days(1);
-    let days = timed(
-        &format!("days of {}", m.key),
-        nav.group_counts(
-            "fibu:JournalEntry",
-            "postingDate",
-            "day",
-            Some(&format!("{}-01", m.key)),
-            Some(&last.to_string()),
-        ),
-    )
-    .await?;
+    println!("    {} months, busiest {} with {}", months.len(), m.key, m.count);
+    let last = NaiveDate::parse_from_str(&format!("{}-01", m.key), "%Y-%m-%d")?.checked_add_months(chrono::Months::new(1)).unwrap() - CDur::days(1);
+    let days = timed(&format!("days of {}", m.key), nav.group_counts("fibu:JournalEntry", "postingDate", "day", Some(&format!("{}-01", m.key)), Some(&last.to_string()))).await?;
     let d = days.iter().max_by_key(|g| g.count).unwrap();
-    println!(
-        "    {} days, busiest {} with {}",
-        days.len(),
-        d.key,
-        d.count
-    );
-    let q = ListQuery {
-        attr: Some("postingDate".into()),
-        eq: Some(d.key.clone()),
-        limit: Some(100),
-        ..Default::default()
-    };
-    let day = timed(
-        &format!("entries of {}", d.key),
-        nav.list("fibu:JournalEntry", &q),
-    )
-    .await?;
-    println!(
-        "    first: {}",
-        day.first().map(|s| s.display_name.as_str()).unwrap_or("-")
-    );
-    let q = ListQuery {
-        attr: Some("postingDate".into()),
-        from: Some(format!("{}-01", m.key)),
-        to: Some(last.to_string()),
-        limit: Some(100),
-        offset: Some(100),
-        ..Default::default()
-    };
-    timed(
-        &format!("entries of {}, page 2 (100..199)", m.key),
-        nav.list("fibu:JournalEntry", &q),
-    )
-    .await?;
+    println!("    {} days, busiest {} with {}", days.len(), d.key, d.count);
+    let q = ListQuery { attr: Some("postingDate".into()), eq: Some(d.key.clone()), limit: Some(100), ..Default::default() };
+    let day = timed(&format!("entries of {}", d.key), nav.list("fibu:JournalEntry", &q)).await?;
+    println!("    first: {}", day.first().map(|s| s.display_name.as_str()).unwrap_or("-"));
+    let q = ListQuery { attr: Some("postingDate".into()), from: Some(format!("{}-01", m.key)), to: Some(last.to_string()), limit: Some(100), offset: Some(100), ..Default::default() };
+    timed(&format!("entries of {}, page 2 (100..199)", m.key), nav.list("fibu:JournalEntry", &q)).await?;
     let e = day.first().context("empty day")?.id;
     let entry = timed("open entry", nav.get_object(e, None)).await?;
     let lines = timed("its lines (end `lines`)", nav.ends(e, "lines", 10, 0)).await?;
-    let acc = timed(
-        "account of first line (end `account`)",
-        nav.ends(lines[0].id, "account", 10, 0),
-    )
-    .await?;
-    println!(
-        "    {} -> {} -> {}",
-        entry.display_name("fibu:JournalEntry").unwrap_or(""),
-        lines[0].display_name,
-        acc[0].display_name
-    );
-    let acc_lines = timed(
-        "lines of that account, first 50 (end `lines`)",
-        nav.ends(acc[0].id, "lines", 50, 0),
-    )
-    .await?;
+    let acc = timed("account of first line (end `account`)", nav.ends(lines[0].id, "account", 10, 0)).await?;
+    println!("    {} -> {} -> {}", entry.display_name("fibu:JournalEntry").unwrap_or(""), lines[0].display_name, acc[0].display_name);
+    let acc_lines = timed("lines of that account, first 50 (end `lines`)", nav.ends(acc[0].id, "lines", 50, 0)).await?;
     println!("    {} lines shown", acc_lines.len());
-    let q = ListQuery {
-        attr: Some("documentNumber".into()),
-        eq: Some("B-000042".into()),
-        ..Default::default()
-    };
+    let q = ListQuery { attr: Some("documentNumber".into()), eq: Some("B-000042".into()), ..Default::default() };
     timed("find by document number", nav.list("fibu:JournalEntry", &q)).await?;
     timed("versions of entry", nav.versions(e)).await?;
     let mut creators = BTreeSet::new();
@@ -425,24 +283,9 @@ async fn main() -> Result<()> {
             creators.insert(c);
         }
     }
-    println!(
-        "    the {} entries of {} were created by {} different accountants",
-        day.len().min(50),
-        d.key,
-        creators.len()
-    );
+    println!("    the {} entries of {} were created by {} different accountants", day.len().min(50), d.key, creators.len());
     if args.read_requests > 0 {
-        let reads = read_bench(
-            &admin,
-            nav,
-            fibu,
-            e,
-            acc[0].id,
-            &d.key,
-            args.read_requests,
-            args.read_concurrency,
-        )
-        .await?;
+        let reads = read_bench(&admin, nav, fibu, e, acc[0].id, &d.key, args.read_requests, args.read_concurrency).await?;
         println!("BENCH {}", json!({"write": write_summary, "read": reads}));
     }
     if let Some((db, task)) = _keep {
@@ -453,11 +296,7 @@ async fn main() -> Result<()> {
 }
 
 /// One read query of the benchmark, run against a client.
-type Query = Arc<
-    dyn Fn(Client) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
-        + Send
-        + Sync,
->;
+type Query = Arc<dyn Fn(Client) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> + Send + Sync>;
 
 fn query<F, Fut>(f: F) -> Query
 where
@@ -470,102 +309,29 @@ where
 /// Runs each read query `n` times (after `n / 10` warm-up requests) with `conc` parallel clients and
 /// reports p50, p95 and p99 of the latency per query and reader.
 #[allow(clippy::too_many_arguments)]
-async fn read_bench(
-    admin: &Client,
-    acct: &Client,
-    fibu: Uuid,
-    entry: Uuid,
-    account: Uuid,
-    day: &str,
-    n: usize,
-    conc: usize,
-) -> Result<serde_json::Value> {
+async fn read_bench(admin: &Client, acct: &Client, fibu: Uuid, entry: Uuid, account: Uuid, day: &str, n: usize, conc: usize) -> Result<serde_json::Value> {
     let day = day.to_string();
     let queries: Vec<(&str, Query)> = vec![
-        (
-            "get_object",
-            query(move |c: Client| async move {
-                c.get_object(entry, None).await?;
+        ("get_object", query(move |c: Client| async move { c.get_object(entry, None).await?; Ok(()) })),
+        ("list_page1", query(|c: Client| async move {
+            c.list("fibu:JournalEntry", &ListQuery { limit: Some(100), ..Default::default() }).await?;
+            Ok(())
+        })),
+        ("list_page10", query(|c: Client| async move {
+            c.list("fibu:JournalEntry", &ListQuery { limit: Some(100), offset: Some(900), ..Default::default() }).await?;
+            Ok(())
+        })),
+        ("list_where", query(move |c: Client| {
+            let day = day.clone();
+            async move {
+                c.list("fibu:JournalEntry", &ListQuery { attr: Some("postingDate".into()), eq: Some(day), limit: Some(100), ..Default::default() }).await?;
                 Ok(())
-            }),
-        ),
-        (
-            "list_page1",
-            query(|c: Client| async move {
-                c.list(
-                    "fibu:JournalEntry",
-                    &ListQuery {
-                        limit: Some(100),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                Ok(())
-            }),
-        ),
-        (
-            "list_page10",
-            query(|c: Client| async move {
-                c.list(
-                    "fibu:JournalEntry",
-                    &ListQuery {
-                        limit: Some(100),
-                        offset: Some(900),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                Ok(())
-            }),
-        ),
-        (
-            "list_where",
-            query(move |c: Client| {
-                let day = day.clone();
-                async move {
-                    c.list(
-                        "fibu:JournalEntry",
-                        &ListQuery {
-                            attr: Some("postingDate".into()),
-                            eq: Some(day),
-                            limit: Some(100),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                    Ok(())
-                }
-            }),
-        ),
-        (
-            "ends_entry_lines",
-            query(move |c: Client| async move {
-                c.ends(entry, "lines", 10, 0).await?;
-                Ok(())
-            }),
-        ),
-        (
-            "ends_account_lines",
-            query(move |c: Client| async move {
-                c.ends(account, "lines", 50, 0).await?;
-                Ok(())
-            }),
-        ),
-        (
-            "room_objects",
-            query(move |c: Client| async move {
-                c.room_objects(fibu, 100, 0).await?;
-                Ok(())
-            }),
-        ),
-        (
-            "group_years",
-            query(|c: Client| async move {
-                c.group_counts("fibu:JournalEntry", "postingDate", "year", None, None)
-                    .await?;
-                Ok(())
-            }),
-        ),
+            }
+        })),
+        ("ends_entry_lines", query(move |c: Client| async move { c.ends(entry, "lines", 10, 0).await?; Ok(()) })),
+        ("ends_account_lines", query(move |c: Client| async move { c.ends(account, "lines", 50, 0).await?; Ok(()) })),
+        ("room_objects", query(move |c: Client| async move { c.room_objects(fibu, 100, 0).await?; Ok(()) })),
+        ("group_years", query(|c: Client| async move { c.group_counts("fibu:JournalEntry", "postingDate", "year", None, None).await?; Ok(()) })),
     ];
     let mut out = serde_json::Map::new();
     for (reader, client) in [("admin", admin), ("accountant", acct)] {
@@ -591,12 +357,7 @@ async fn read_bench(
                 if phase == "measure" {
                     let mut v = lat.lock().unwrap().clone();
                     let (p50, p95, p99) = (pct(&mut v, 0.5), pct(&mut v, 0.95), pct(&mut v, 0.99));
-                    println!(
-                        "  read {reader:<10} {name:<20} p50 {:>7.2} ms  p95 {:>7.2} ms  p99 {:>7.2} ms",
-                        p50.as_secs_f64() * 1e3,
-                        p95.as_secs_f64() * 1e3,
-                        p99.as_secs_f64() * 1e3
-                    );
+                    println!("  read {reader:<10} {name:<20} p50 {:>7.2} ms  p95 {:>7.2} ms  p99 {:>7.2} ms", p50.as_secs_f64() * 1e3, p95.as_secs_f64() * 1e3, p99.as_secs_f64() * 1e3);
                     out.insert(format!("{reader}.{name}"), json!({"p50_ms": p50.as_secs_f64() * 1e3, "p95_ms": p95.as_secs_f64() * 1e3, "p99_ms": p99.as_secs_f64() * 1e3}));
                 }
             }
@@ -615,17 +376,12 @@ struct Corpus {
 
 impl Corpus {
     fn new(n: usize, rng: &mut StdRng) -> Corpus {
-        const SYL: [&str; 24] = [
-            "ka", "lo", "mi", "ne", "ru", "sa", "te", "vo", "ber", "dan", "fel", "gor", "hin",
-            "jun", "kel", "lar", "mon", "nor", "pel", "quin", "ros", "sel", "tor", "wen",
-        ];
+        const SYL: [&str; 24] = ["ka", "lo", "mi", "ne", "ru", "sa", "te", "vo", "ber", "dan", "fel", "gor", "hin", "jun", "kel", "lar", "mon", "nor", "pel", "quin", "ros", "sel", "tor", "wen"];
         let mut seen = BTreeSet::new();
         let mut words = vec![];
         while words.len() < n {
             let k = rng.random_range(2..5);
-            let w: String = (0..k)
-                .map(|_| SYL[rng.random_range(0..SYL.len())])
-                .collect();
+            let w: String = (0..k).map(|_| SYL[rng.random_range(0..SYL.len())]).collect();
             if seen.insert(w.clone()) {
                 words.push(w);
             }
@@ -650,9 +406,7 @@ impl Corpus {
         // Box-Muller: a standard normal value, sigma 0.8
         let (u1, u2): (f64, f64) = (rng.random_range(1e-9..1.0), rng.random_range(0.0..1.0));
         let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-        let n = ((mean as f64).ln() - 0.32 + 0.8 * z)
-            .exp()
-            .clamp(5.0, 20_000.0) as usize;
+        let n = ((mean as f64).ln() - 0.32 + 0.8 * z).exp().clamp(5.0, 20_000.0) as usize;
         let mut out = String::with_capacity(n * 8);
         for i in 0..n {
             if i > 0 {
@@ -665,26 +419,14 @@ impl Corpus {
 }
 
 /// Writes `n` orders with `conc` workers; `make(i)` builds order `i`. Returns the summary.
-async fn write_phase(
-    label: &str,
-    client: &Client,
-    n: usize,
-    conc: usize,
-    make: Arc<dyn Fn(usize) -> Order + Send + Sync>,
-) -> Result<serde_json::Value> {
+async fn write_phase(label: &str, client: &Client, n: usize, conc: usize, make: Arc<dyn Fn(usize) -> Order + Send + Sync>) -> Result<serde_json::Value> {
     let next = Arc::new(AtomicUsize::new(0));
     let errors = Arc::new(AtomicUsize::new(0));
     let lat = Arc::new(Mutex::new(Vec::with_capacity(n)));
     let t0 = Instant::now();
     let mut tasks = vec![];
     for _ in 0..conc {
-        let (next, errors, lat, make, c) = (
-            next.clone(),
-            errors.clone(),
-            lat.clone(),
-            make.clone(),
-            client.clone(),
-        );
+        let (next, errors, lat, make, c) = (next.clone(), errors.clone(), lat.clone(), make.clone(), client.clone());
         tasks.push(tokio::spawn(async move {
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -718,17 +460,11 @@ async fn write_phase(
         p99.as_secs_f64() * 1e3,
         errors.load(Ordering::Relaxed)
     );
-    Ok(
-        json!({"per_s": n as f64 / secs, "p50_ms": p50.as_secs_f64() * 1e3, "p95_ms": p95.as_secs_f64() * 1e3, "p99_ms": p99.as_secs_f64() * 1e3, "errors": errors.load(Ordering::Relaxed)}),
-    )
+    Ok(json!({"per_s": n as f64 / secs, "p50_ms": p50.as_secs_f64() * 1e3, "p95_ms": p95.as_secs_f64() * 1e3, "p99_ms": p99.as_secs_f64() * 1e3, "errors": errors.load(Ordering::Relaxed)}))
 }
 
 /// The full-text search test: writes with and without searchable data, search timings, a mixed run.
-async fn wiki(
-    args: &Args,
-    admin: &Client,
-    store: Option<&i3cm_server::i3cm_store::Store>,
-) -> Result<()> {
+async fn wiki(args: &Args, admin: &Client, store: Option<&i3cm_server::i3cm_store::Store>) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(args.seed);
     let corpus = Arc::new(Corpus::new(args.vocabulary, &mut rng));
     let n = args.wiki;
@@ -737,41 +473,23 @@ async fn wiki(
     let texts: Arc<Vec<(String, String)>> = Arc::new(
         (0..n)
             .map(|_| {
-                let subject = (0..4)
-                    .map(|_| corpus.word(&mut rng).to_string())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let subject = (0..4).map(|_| corpus.word(&mut rng).to_string()).collect::<Vec<_>>().join(" ");
                 (subject, corpus.text(&mut rng, args.words))
             })
             .collect(),
     );
     let bytes: usize = texts.iter().map(|(_, t)| t.len()).sum();
-    println!(
-        "corpus: {} words, {n} texts, {:.1} MiB in {:.1} s",
-        args.vocabulary,
-        bytes as f64 / 1048576.0,
-        t0.elapsed().as_secs_f64()
-    );
+    println!("corpus: {} words, {n} texts, {:.1} MiB in {:.1} s", args.vocabulary, bytes as f64 / 1048576.0, t0.elapsed().as_secs_f64());
     // a reader who sees only documents: the search filters by rights
     let mut o = Order::new();
     o.create("p", None, json!({"base:Person": {"lastName": "reader"}, "base:PersonAccount": {"login": format!("reader-{}", Uuid::new_v4().simple())}}));
     let reader_id = admin.order(&o).await?.created["p"];
     let reader = admin.with_token(&admin.create_token(reader_id).await?);
-    let plain = write_phase(
-        "plain",
-        admin,
-        n,
-        args.concurrency,
-        Arc::new(|i: usize| {
-            let mut o = Order::new();
-            o.create(
-                "d",
-                None,
-                json!({"sample:Document": {"title": format!("document {i}")}}),
-            );
-            o
-        }),
-    )
+    let plain = write_phase("plain", admin, n, args.concurrency, Arc::new(|i: usize| {
+        let mut o = Order::new();
+        o.create("d", None, json!({"sample:Document": {"title": format!("document {i}")}}));
+        o
+    }))
     .await?;
     let t = texts.clone();
     let text = write_phase("text", admin, n, args.concurrency, Arc::new(move |i: usize| {
@@ -784,16 +502,8 @@ async fn wiki(
     }))
     .await?;
     if let Some(store) = store {
-        store
-            .client()
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .batch_execute("ANALYZE")
-            .await?;
-        let size = store
-            .index_size()
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        store.client().await.map_err(|e| anyhow::anyhow!("{e}"))?.batch_execute("ANALYZE").await?;
+        let size = store.index_size().await.map_err(|e| anyhow::anyhow!("{e}"))?;
         println!("index: {size}");
     }
     // queries: a rare word, the most common word, a phrase, a prefix, filtered by type, as a
@@ -801,77 +511,36 @@ async fn wiki(
     let rare = corpus.words[corpus.words.len() / 2].clone();
     let common = corpus.words[0].clone();
     let phrase = {
-        let first = texts[0]
-            .1
-            .split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" ");
+        let first = texts[0].1.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
         format!("\"{first}\"")
     };
     let prefix = corpus.words[10][..3].to_string();
     let grep_word = corpus.words[200].clone();
     // `all`: the rows of every type count, as before default views (comparable with older runs);
     // `search_default_views` is the default (rows of types with a default view, hits with them)
-    let sq = |q: String| SearchQuery {
-        q,
-        all: true,
-        ..Default::default()
-    };
+    let sq = |q: String| SearchQuery { q, all: true, ..Default::default() };
     let cases: Vec<(&str, Client, SearchQuery)> = vec![
         ("search_rare", admin.clone(), sq(rare.clone())),
         ("search_common", admin.clone(), sq(common.clone())),
         ("search_phrase", admin.clone(), sq(phrase)),
-        (
-            "search_prefix",
-            admin.clone(),
-            SearchQuery {
-                prefix: true,
-                ..sq(prefix)
-            },
-        ),
-        (
-            "search_filtered",
-            admin.clone(),
-            SearchQuery {
-                types: Some("sample:Mail".into()),
-                ..sq(rare.clone())
-            },
-        ),
+        ("search_prefix", admin.clone(), SearchQuery { prefix: true, ..sq(prefix) }),
+        ("search_filtered", admin.clone(), SearchQuery { types: Some("sample:Mail".into()), ..sq(rare.clone()) }),
         ("search_restricted", reader.clone(), sq(common.clone())),
-        (
-            "search_default_views",
-            admin.clone(),
-            SearchQuery {
-                all: false,
-                ..sq(common.clone())
-            },
-        ),
+        ("search_default_views", admin.clone(), SearchQuery { all: false, ..sq(common.clone()) }),
     ];
     let mut reads = serde_json::Map::new();
     let reqs = args.read_requests.max(1);
     for (name, c, q) in cases {
         let first = c.search(&q).await?;
-        let total = first
-            .body
-            .get("total")
-            .or(first.body.get("totalAtLeast"))
-            .cloned()
-            .unwrap_or_default();
+        let total = first.body.get("total").or(first.body.get("totalAtLeast")).cloned().unwrap_or_default();
         let q = Arc::new(q);
-        let r = bench(
-            name,
-            reqs,
-            args.read_concurrency,
-            query(move |_c: Client| {
-                let (c, q) = (c.clone(), q.clone());
-                async move {
-                    c.search(&q).await?;
-                    Ok(())
-                }
-            }),
-            admin.clone(),
-        )
+        let r = bench(name, reqs, args.read_concurrency, query(move |_c: Client| {
+            let (c, q) = (c.clone(), q.clone());
+            async move {
+                c.search(&q).await?;
+                Ok(())
+            }
+        }), admin.clone())
         .await?;
         println!("    {name}: hits {total}");
         reads.insert(name.into(), r);
@@ -898,87 +567,40 @@ async fn wiki(
     .await?;
     reads.insert("grep_trigram".into(), r);
     // default views of mails: 25 and 200 at once, one object, a search page that carries them
-    let mut ids: Vec<Uuid> = admin
-        .list(
-            "sample:Mail",
-            &ListQuery {
-                limit: Some(100),
-                ..Default::default()
-            },
-        )
-        .await?
-        .into_iter()
-        .map(|s| s.id)
-        .collect();
+    let mut ids: Vec<Uuid> = admin.list("sample:Mail", &ListQuery { limit: Some(100), ..Default::default() }).await?.into_iter().map(|s| s.id).collect();
     if let Some(&last) = ids.last() {
-        ids.extend(
-            admin
-                .list(
-                    "sample:Mail",
-                    &ListQuery {
-                        limit: Some(100),
-                        after: Some(last),
-                        ..Default::default()
-                    },
-                )
-                .await?
-                .into_iter()
-                .map(|s| s.id),
-        );
+        ids.extend(admin.list("sample:Mail", &ListQuery { limit: Some(100), after: Some(last), ..Default::default() }).await?.into_iter().map(|s| s.id));
     }
     let ids = Arc::new(ids);
     for (name, k) in [("default_views_25", 25usize), ("default_views_200", 200)] {
         let ids = ids.clone();
-        let r = bench(
-            name,
-            reqs,
-            args.read_concurrency,
-            query(move |c: Client| {
-                let ids = ids.clone();
-                async move {
-                    c.default_views(&ids[..k.min(ids.len())], false, None)
-                        .await?;
-                    Ok(())
-                }
-            }),
-            admin.clone(),
-        )
+        let r = bench(name, reqs, args.read_concurrency, query(move |c: Client| {
+            let ids = ids.clone();
+            async move {
+                c.default_views(&ids[..k.min(ids.len())], false, None).await?;
+                Ok(())
+            }
+        }), admin.clone())
         .await?;
         reads.insert(name.into(), r);
     }
     let one = ids.first().copied().context("no mails written")?;
-    let r = bench(
-        "default_view_one",
-        reqs,
-        args.read_concurrency,
-        query(move |c: Client| async move {
-            c.get_q_value(&format!("/objects/{one}/default-views"), &[])
-                .await?;
-            Ok(())
-        }),
-        admin.clone(),
-    )
+    let r = bench("default_view_one", reqs, args.read_concurrency, query(move |c: Client| async move {
+        c.get_q_value(&format!("/objects/{one}/default-views"), &[]).await?;
+        Ok(())
+    }), admin.clone())
     .await?;
     reads.insert("default_view_one".into(), r);
     let mut mixed = serde_json::Value::Null;
     if args.mixed_seconds > 0 {
         mixed = mixed_run(args, admin, corpus.clone(), texts.clone()).await?;
     }
-    println!(
-        "BENCH {}",
-        json!({"write": {"plain": plain, "text": text}, "read": reads, "mixed": mixed})
-    );
+    println!("BENCH {}", json!({"write": {"plain": plain, "text": text}, "read": reads, "mixed": mixed}));
     Ok(())
 }
 
 /// Runs `q` `n` times (after `n / 10` warm-up) with `conc` clients; p50, p95, p99.
-async fn bench(
-    name: &str,
-    n: usize,
-    conc: usize,
-    q: Query,
-    client: Client,
-) -> Result<serde_json::Value> {
+async fn bench(name: &str, n: usize, conc: usize, q: Query, client: Client) -> Result<serde_json::Value> {
     for (phase, count) in [("warm", n / 10), ("measure", n)] {
         let next = Arc::new(AtomicUsize::new(0));
         let lat = Arc::new(Mutex::new(Vec::with_capacity(count)));
@@ -1000,15 +622,8 @@ async fn bench(
         if phase == "measure" {
             let mut v = lat.lock().unwrap().clone();
             let (p50, p95, p99) = (pct(&mut v, 0.5), pct(&mut v, 0.95), pct(&mut v, 0.99));
-            println!(
-                "  read {name:<20} p50 {:>7.2} ms  p95 {:>7.2} ms  p99 {:>7.2} ms",
-                p50.as_secs_f64() * 1e3,
-                p95.as_secs_f64() * 1e3,
-                p99.as_secs_f64() * 1e3
-            );
-            return Ok(
-                json!({"p50_ms": p50.as_secs_f64() * 1e3, "p95_ms": p95.as_secs_f64() * 1e3, "p99_ms": p99.as_secs_f64() * 1e3}),
-            );
+            println!("  read {name:<20} p50 {:>7.2} ms  p95 {:>7.2} ms  p99 {:>7.2} ms", p50.as_secs_f64() * 1e3, p95.as_secs_f64() * 1e3, p99.as_secs_f64() * 1e3);
+            return Ok(json!({"p50_ms": p50.as_secs_f64() * 1e3, "p95_ms": p95.as_secs_f64() * 1e3, "p99_ms": p99.as_secs_f64() * 1e3}));
         }
     }
     unreachable!()
@@ -1016,26 +631,14 @@ async fn bench(
 
 /// Searches and writes together for `--mixed-seconds`, `--mixed-sessions` sessions, a share
 /// `--write-ratio` of writes (a mail with text, or a changed subject).
-async fn mixed_run(
-    args: &Args,
-    admin: &Client,
-    corpus: Arc<Corpus>,
-    texts: Arc<Vec<(String, String)>>,
-) -> Result<serde_json::Value> {
+async fn mixed_run(args: &Args, admin: &Client, corpus: Arc<Corpus>, texts: Arc<Vec<(String, String)>>) -> Result<serde_json::Value> {
     let until = Instant::now() + Duration::from_secs(args.mixed_seconds);
     let reads = Arc::new(Mutex::new(Vec::new()));
     let writes = Arc::new(Mutex::new(Vec::new()));
     let errors = Arc::new(AtomicUsize::new(0));
     let mut tasks = vec![];
     for s in 0..args.mixed_sessions {
-        let (c, corpus, texts, reads, writes, errors) = (
-            admin.clone(),
-            corpus.clone(),
-            texts.clone(),
-            reads.clone(),
-            writes.clone(),
-            errors.clone(),
-        );
+        let (c, corpus, texts, reads, writes, errors) = (admin.clone(), corpus.clone(), texts.clone(), reads.clone(), writes.clone(), errors.clone());
         let (ratio, seed) = (args.write_ratio, args.seed + 1000 + s as u64);
         tasks.push(tokio::spawn(async move {
             let mut rng = StdRng::seed_from_u64(seed);

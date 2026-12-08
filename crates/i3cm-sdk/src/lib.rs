@@ -33,11 +33,7 @@ impl Versioned<Value> {
     pub fn from_json(v: Value) -> Option<Self> {
         let id = v.get("_id").or_else(|| v.get("id"))?.as_str()?.to_string();
         let version = v.get("_version")?.as_i64()?;
-        Some(Versioned {
-            id,
-            version,
-            value: v,
-        })
+        Some(Versioned { id, version, value: v })
     }
 }
 
@@ -61,11 +57,7 @@ impl Conflict {
     /// The current state of an object of the conflict, versioned, to decide on and write again.
     pub fn current(&self, id: &str) -> Option<Versioned> {
         let c = self.objects.iter().find(|c| c.id == id)?;
-        Some(Versioned {
-            id: c.id.clone(),
-            version: c.current,
-            value: c.object.clone()?,
-        })
+        Some(Versioned { id: c.id.clone(), version: c.current, value: c.object.clone()? })
     }
 }
 
@@ -102,14 +94,7 @@ impl<T> Saved<T> {
     }
     /// A conflict over one object (tests, adapters).
     pub fn conflict_of(id: &str, expected: i64, current: i64, object: Option<Value>) -> Self {
-        Saved::Conflict(Conflict {
-            objects: vec![Changed {
-                id: id.into(),
-                expected,
-                current,
-                object,
-            }],
-        })
+        Saved::Conflict(Conflict { objects: vec![Changed { id: id.into(), expected, current, object }] })
     }
 }
 
@@ -120,30 +105,13 @@ pub fn conflict_of_error(error: &Value) -> Option<Conflict> {
         return None;
     }
     let params = error.get("params")?;
-    let num = |v: Option<&Value>| {
-        v.and_then(|x| {
-            x.as_i64()
-                .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
-        })
-    };
+    let num = |v: Option<&Value>| v.and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok())));
     let objects: Vec<Changed> = match params.get("objects").and_then(Value::as_array) {
         Some(list) => list
             .iter()
-            .filter_map(|o| {
-                Some(Changed {
-                    id: o.get("id")?.as_str()?.to_string(),
-                    expected: num(o.get("expected"))?,
-                    current: num(o.get("current"))?,
-                    object: o.get("object").filter(|v| !v.is_null()).cloned(),
-                })
-            })
+            .filter_map(|o| Some(Changed { id: o.get("id")?.as_str()?.to_string(), expected: num(o.get("expected"))?, current: num(o.get("current"))?, object: o.get("object").filter(|v| !v.is_null()).cloned() }))
             .collect(),
-        None => vec![Changed {
-            id: params.get("id")?.as_str()?.to_string(),
-            expected: num(params.get("expected"))?,
-            current: num(params.get("current"))?,
-            object: None,
-        }],
+        None => vec![Changed { id: params.get("id")?.as_str()?.to_string(), expected: num(params.get("expected"))?, current: num(params.get("current"))?, object: None }],
     };
     Some(Conflict { objects })
 }
@@ -155,10 +123,7 @@ pub fn conflict_of_error_text(error: &str) -> Option<Conflict> {
 
 /// Run `attempt` until it writes; on a conflict run it again (it rereads), at most `times`
 /// attempts. Errors of `attempt` end at once; the last conflict comes back as [`RetryError::Conflict`].
-pub fn retry<T, E>(
-    times: usize,
-    mut attempt: impl FnMut() -> Result<Saved<T>, E>,
-) -> Result<T, RetryError<E>> {
+pub fn retry<T, E>(times: usize, mut attempt: impl FnMut() -> Result<Saved<T>, E>) -> Result<T, RetryError<E>> {
     let mut last = None;
     for _ in 0..times.max(1) {
         match attempt().map_err(RetryError::Failed)? {
@@ -166,9 +131,7 @@ pub fn retry<T, E>(
             Saved::Conflict(c) => last = Some(c),
         }
     }
-    Err(RetryError::Conflict(ConflictError(
-        last.expect("at least one attempt"),
-    )))
+    Err(RetryError::Conflict(ConflictError(last.expect("at least one attempt"))))
 }
 
 /// Why [`retry`] gave up.
@@ -209,23 +172,14 @@ mod tests {
         assert!(conflict_of_error_text(&e.to_string()).is_some());
         // older answers without objects: ids and versions only
         let c = conflict_of_error(&json!({"error_id": "version.changed", "params": {"id": "b", "expected": "1", "current": "2"}})).unwrap();
-        assert_eq!(
-            (c.objects[0].expected, c.objects[0].current, c.current("b")),
-            (1, 2, None)
-        );
+        assert_eq!((c.objects[0].expected, c.objects[0].current, c.current("b")), (1, 2, None));
     }
 
     #[test]
     fn retry_gives_up_with_the_last_conflict_and_ends_at_errors() {
         let mut n = 0;
-        let r: Result<i32, RetryError<&str>> = retry(2, || {
-            n += 1;
-            Ok(Saved::conflict_of("a", 1, n + 1, None))
-        });
-        match r {
-            Err(RetryError::Conflict(ConflictError(c))) => assert_eq!(c.objects[0].current, 3),
-            other => panic!("{other:?}"),
-        }
+        let r: Result<i32, RetryError<&str>> = retry(2, || { n += 1; Ok(Saved::conflict_of("a", 1, n + 1, None)) });
+        match r { Err(RetryError::Conflict(ConflictError(c))) => assert_eq!(c.objects[0].current, 3), other => panic!("{other:?}") }
         let r: Result<i32, RetryError<&str>> = retry(5, || Err("boom"));
         assert!(matches!(r, Err(RetryError::Failed("boom"))));
     }

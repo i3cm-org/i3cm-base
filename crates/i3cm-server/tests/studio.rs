@@ -2,9 +2,9 @@
 //! development tenants, checking module sources (typecat + catalog checker) and the sources of
 //! installed modules.
 
-use i3cm_server::{EmbeddedDb, serve_with};
+use i3cm_server::{serve_with, EmbeddedDb};
 use i3cm_store::Store;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -18,10 +18,7 @@ unsafe extern "C" {
 
 extern "C" fn stop_pg() {
     if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
-        let _ = Command::new(&pg_ctl)
-            .args(["stop", "-m", "immediate", "-D"])
-            .arg(&data)
-            .output();
+        let _ = Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
         let _ = std::fs::remove_dir_all(&data);
     }
 }
@@ -35,8 +32,7 @@ fn db_url() -> String {
                     let db = EmbeddedDb::start(None).await.expect("embedded postgres");
                     let url = db.database("studio_test").await.unwrap();
                     let st = db.pg.settings();
-                    *PG_STOP.lock().unwrap() =
-                        Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                    *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                     unsafe { atexit(stop_pg) };
                     Box::leak(Box::new(db));
                     url
@@ -49,10 +45,7 @@ fn db_url() -> String {
 }
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
 /// Catalog: kernel types, the bundled dms module (sources from deploy/modules) and `devonly`.
@@ -60,8 +53,7 @@ fn catalog() -> &'static PathBuf {
     static C: OnceLock<PathBuf> = OnceLock::new();
     C.get_or_init(|| {
         let root = root();
-        let out =
-            std::env::temp_dir().join(format!("i3cm-studio-test-{}.json", std::process::id()));
+        let out = std::env::temp_dir().join(format!("i3cm-studio-test-{}.json", std::process::id()));
         let st = Command::new("node")
             .arg(root.join("tools/typecat/typecat.mjs"))
             .arg(root.join("types"))
@@ -87,42 +79,17 @@ struct Env {
 
 impl Env {
     async fn new(development: bool) -> Env {
-        let store = Store::connect(&db_url(), i3cm_server::load_catalog(catalog()).unwrap(), 8)
-            .await
-            .unwrap();
-        let init = store
-            .init_tenant_with(&format!("s-{}", uuid::Uuid::new_v4()), "admin", development)
-            .await
-            .unwrap();
-        let (addr, _t) = serve_with(store, None, "127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        Env {
-            base: format!("http://{addr}"),
-            token: init.token,
-            tenant: init.tenant,
-            http: reqwest::Client::new(),
-        }
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(catalog()).unwrap(), 8).await.unwrap();
+        let init = store.init_tenant_with(&format!("s-{}", uuid::Uuid::new_v4()), "admin", development).await.unwrap();
+        let (addr, _t) = serve_with(store, None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        Env { base: format!("http://{addr}"), token: init.token, tenant: init.tenant, http: reqwest::Client::new() }
     }
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
-        let r = self
-            .http
-            .post(format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
+        let r = self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.token).json(&body).send().await.unwrap();
         (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
     }
     async fn get(&self, path: &str) -> (u16, Value) {
-        let r = self
-            .http
-            .get(format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .unwrap();
+        let r = self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.token).send().await.unwrap();
         (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
     }
 }
@@ -142,23 +109,10 @@ fn development_only_modules_need_a_development_tenant() {
     rt().block_on(async {
         let e = Env::new(false).await;
         let (code, v) = e.get("/v1/me").await;
-        assert_eq!(
-            (code, v["_tenant"]["development"].as_bool()),
-            (200, Some(false)),
-            "{v}"
-        );
-        assert!(
-            v["_tenant"]["name"]
-                .as_str()
-                .is_some_and(|n| n.starts_with("s-")),
-            "the tenant's name: {v}"
-        );
+        assert_eq!((code, v["_tenant"]["development"].as_bool()), (200, Some(false)), "{v}");
+        assert!(v["_tenant"]["name"].as_str().is_some_and(|n| n.starts_with("s-")), "the tenant's name: {v}");
         let (code, v) = e.post("/v1/modules/devonly/activate", json!({})).await;
-        assert_eq!(
-            (code, v["error_id"].as_str()),
-            (400, Some("module.development_only")),
-            "{v}"
-        );
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.development_only")), "{v}");
 
         let d = Env::new(true).await;
         let (_, v) = d.get("/v1/me").await;
@@ -166,17 +120,8 @@ fn development_only_modules_need_a_development_tenant() {
         let (code, v) = d.post("/v1/modules/devonly/activate", json!({})).await;
         assert_eq!(code, 200, "{v}");
         let (_, v) = d.get("/v1/modules").await;
-        let m = v
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["name"] == "devonly")
-            .unwrap()
-            .clone();
-        assert_eq!(
-            (m["developmentOnly"].as_bool(), m["active"].as_bool()),
-            (Some(true), Some(true))
-        );
+        let m = v.as_array().unwrap().iter().find(|m| m["name"] == "devonly").unwrap().clone();
+        assert_eq!((m["developmentOnly"].as_bool(), m["active"].as_bool()), (Some(true), Some(true)));
     })
 }
 
@@ -269,18 +214,10 @@ fn sources_of_installed_modules() {
         let files = v["files"].as_array().unwrap();
         assert!(files.iter().any(|f| f["path"] == "i3cm/module.ts"));
         let (code, v) = e.get("/v1/modules/devonly/sources").await;
-        assert_eq!(
-            (code, v["error_id"].as_str()),
-            (404, Some("module.not_installed")),
-            "inactive outside development: {v}"
-        );
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("module.not_installed")), "inactive outside development: {v}");
         let d = Env::new(true).await;
         let (code, v) = d.get("/v1/modules/devonly/sources").await;
-        assert_eq!(
-            (code, v["error_id"].as_str()),
-            (404, Some("module.no_sources")),
-            "{v}"
-        );
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("module.no_sources")), "{v}");
     })
 }
 
@@ -304,29 +241,11 @@ fn ui_files_of_installed_modules_are_served_without_token_and_only_from_the_ui_d
         let get = |p: &str| http.get(format!("{}{p}", e.base)).send();
         let r = get("/v1/ui/modules/dms/zzprobe.js").await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
-        assert_eq!(
-            r.headers()["content-type"],
-            "text/javascript; charset=utf-8"
-        );
+        assert_eq!(r.headers()["content-type"], "text/javascript; charset=utf-8");
         assert_eq!(r.headers()["x-content-type-options"], "nosniff");
         assert_eq!(r.text().await.unwrap(), "export const a = 1;\n");
-        assert_eq!(
-            get("/v1/ui/modules/dms.html")
-                .await
-                .unwrap()
-                .status()
-                .as_u16(),
-            200,
-            "templates too"
-        );
-        for bad in [
-            "/v1/ui/modules/dms%2F..%2F..%2Fzzsecret.js",
-            "/v1/ui/modules/..%2Fzzsecret.js",
-            "/v1/ui/modules/dms/.hidden.js",
-            "/v1/ui/modules/dms/zzprobe.wasm",
-            "/v1/ui/modules/nope.js",
-            "/v1/ui/modules/zzprobe/zzprobe.js",
-        ] {
+        assert_eq!(get("/v1/ui/modules/dms.html").await.unwrap().status().as_u16(), 200, "templates too");
+        for bad in ["/v1/ui/modules/dms%2F..%2F..%2Fzzsecret.js", "/v1/ui/modules/..%2Fzzsecret.js", "/v1/ui/modules/dms/.hidden.js", "/v1/ui/modules/dms/zzprobe.wasm", "/v1/ui/modules/nope.js", "/v1/ui/modules/zzprobe/zzprobe.js"] {
             let r = get(bad).await.unwrap();
             assert_eq!(r.status().as_u16(), 404, "{bad}");
         }
@@ -338,12 +257,7 @@ fn ui_files_of_installed_modules_are_served_without_token_and_only_from_the_ui_d
         // /v1/modules names the entry of a module's browser code (none for dms)
         let (code, v) = e.get("/v1/modules").await;
         assert_eq!(code, 200);
-        let dms = v
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["name"] == "dms")
-            .unwrap();
+        let dms = v.as_array().unwrap().iter().find(|m| m["name"] == "dms").unwrap();
         assert!(dms["ui"].is_null() && dms["i18n"].is_null(), "{dms}");
     })
 }

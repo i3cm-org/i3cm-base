@@ -15,7 +15,7 @@
 //! that type in objects of its subtypes (the attributes, texts and content declared there),
 //! never the subtypes' own parts; callers check each type part separately.
 
-use crate::catalog::{ANY, Art, Sign};
+use crate::catalog::{Art, Sign, ANY};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -33,9 +33,7 @@ impl EffRight {
     pub fn covers(&self, art: Art, type_name: &str) -> bool {
         // write includes read for a granted right only: a block names exactly what it stops (a
         // sealed object stays readable under `block write`)
-        let art_ok = self.arts.contains(&art)
-            || self.arts.contains(&Art::All)
-            || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
+        let art_ok = self.arts.contains(&art) || self.arts.contains(&Art::All) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
         let type_ok = self.types.iter().any(|t| t == type_name || t == ANY);
         art_ok && type_ok
     }
@@ -59,29 +57,15 @@ pub const STRUCTURAL: &[&str] = &[
     "base:Profile",
     "base:Registered",
     "base:Host",
-    "base:Deployment",
-    "base:RegistryEntry",
-    "base:Install",
-    "base:Token",
-    "base:Invitation",
+    "base:Deployment", "base:RegistryEntry", "base:Install",
+    "base:Token", "base:Invitation",
 ];
 
 /// Types only the module sync, or the kernel, writes (their content comes from the module packages;
 /// hosts, deployments, catalog entries and installs from their routes; the record of an invited
 /// agent from the invitation route; tokens and invitations from their routes): any other write is
 /// `base.managed`.
-pub const MANAGED: &[&str] = &[
-    "base:Module",
-    "base:Profile",
-    "base:Registered",
-    "base:Host",
-    "base:Deployment",
-    "base:RegistryEntry",
-    "base:Install",
-    "base:Delegation",
-    "base:Token",
-    "base:Invitation",
-];
+pub const MANAGED: &[&str] = &["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Delegation", "base:Token", "base:Invitation"];
 
 /// Where an object lies: per placement, the room and its ancestors (the room included), in any
 /// order. A room lies in its parent; a root (the tenant's root room) lies nowhere, so its list
@@ -122,16 +106,8 @@ pub struct Subject {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    Allowed {
-        carrier: Uuid,
-        profile: String,
-        room: Uuid,
-    },
-    Blocked {
-        carrier: Uuid,
-        profile: String,
-        room: Uuid,
-    },
+    Allowed { carrier: Uuid, profile: String, room: Uuid },
+    Blocked { carrier: Uuid, profile: String, room: Uuid },
     Denied,
 }
 
@@ -164,45 +140,25 @@ impl Subject {
     /// at `places`. Use `*` as type for place/remove/delete of whole objects.
     pub fn decide(&self, art: Art, type_name: &str, places: &Places) -> Decision {
         if self.guardian && self.reaches_as_guardian(places) {
-            let room = places
-                .first()
-                .and_then(|p| p.first())
-                .copied()
-                .unwrap_or_default();
-            return Decision::Allowed {
-                carrier: self.account,
-                profile: "guardian".into(),
-                room,
-            };
+            let room = places.first().and_then(|p| p.first()).copied().unwrap_or_default();
+            return Decision::Allowed { carrier: self.account, profile: "guardian".into(), room };
         }
         let lies_below = |room: &Uuid| places.iter().any(|p| p.contains(room));
         // a block at the root also covers the park rooms, which lie outside it, but not the
         // person's own room
-        let personal = !self.personal.is_nil()
-            && !places.is_empty()
-            && places.iter().all(|p| p.contains(&self.personal));
-        let blocked_at = |room: &Uuid| {
-            lies_below(room) || (!self.root.is_nil() && *room == self.root && !personal)
-        };
+        let personal = !self.personal.is_nil() && !places.is_empty() && places.iter().all(|p| p.contains(&self.personal));
+        let blocked_at = |room: &Uuid| lies_below(room) || (!self.root.is_nil() && *room == self.root && !personal);
         for c in &self.carriers {
             for r in self.rights.get(c).into_iter().flatten() {
                 if r.sign == Sign::Block && blocked_at(&r.room) && r.covers(art, type_name) {
-                    return Decision::Blocked {
-                        carrier: *c,
-                        profile: r.profile.clone(),
-                        room: r.room,
-                    };
+                    return Decision::Blocked { carrier: *c, profile: r.profile.clone(), room: r.room };
                 }
             }
         }
         for c in &self.carriers {
             for r in self.rights.get(c).into_iter().flatten() {
                 if r.sign == Sign::Plus && lies_below(&r.room) && r.covers(art, type_name) {
-                    return Decision::Allowed {
-                        carrier: *c,
-                        profile: r.profile.clone(),
-                        room: r.room,
-                    };
+                    return Decision::Allowed { carrier: *c, profile: r.profile.clone(), room: r.room };
                 }
             }
         }
@@ -212,10 +168,7 @@ impl Subject {
     /// The guardian role reaches what lies under the root (or nowhere yet), never a park room;
     /// the kernel (no account, or no root known) reaches everything.
     pub fn reaches_as_guardian(&self, places: &Places) -> bool {
-        self.account.is_nil()
-            || self.root.is_nil()
-            || places.is_empty()
-            || places.iter().any(|p| p.contains(&self.root))
+        self.account.is_nil() || self.root.is_nil() || places.is_empty() || places.iter().any(|p| p.contains(&self.root))
     }
 
     /// The subject as module code of `module` acts with it: the person's own profile covers
@@ -223,12 +176,8 @@ impl Subject {
     pub fn for_module(&self, module: &str) -> Subject {
         let mut s = self.clone();
         for rights in s.rights.values_mut() {
-            for r in rights
-                .iter_mut()
-                .filter(|r| r.profile == crate::catalog::SELF_PROFILE)
-            {
-                r.types
-                    .retain(|t| crate::catalog::Model::module_of(t) == module);
+            for r in rights.iter_mut().filter(|r| r.profile == crate::catalog::SELF_PROFILE) {
+                r.types.retain(|t| crate::catalog::Model::module_of(t) == module);
             }
             rights.retain(|r| r.profile != crate::catalog::SELF_PROFILE || !r.types.is_empty());
         }
@@ -242,25 +191,14 @@ impl Subject {
 
     /// Whether `me` holds `art` anywhere at all, on any type (the guardian role holds every art).
     pub fn holds_anywhere(&self, art: Art) -> bool {
-        self.guardian
-            || self
-                .carriers
-                .iter()
-                .flat_map(|c| self.rights.get(c).into_iter().flatten())
-                .any(|r| {
-                    r.sign == Sign::Plus && (r.arts.contains(&art) || r.arts.contains(&Art::All))
-                })
+        self.guardian || self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()).any(|r| r.sign == Sign::Plus && (r.arts.contains(&art) || r.arts.contains(&Art::All)))
     }
 
     /// The types named by plus rights of `me` that cover `art` (`*` among them for a right on
     /// every type), each once.
     pub fn types_with(&self, art: Art) -> Vec<String> {
         let mut out: Vec<String> = vec![];
-        for r in self
-            .carriers
-            .iter()
-            .flat_map(|c| self.rights.get(c).into_iter().flatten())
-        {
+        for r in self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()) {
             if r.sign != Sign::Plus || !(r.arts.contains(&art) || r.arts.contains(&Art::All)) {
                 continue;
             }
@@ -286,27 +224,14 @@ impl Subject {
             // can lie in a park room
             let mut grant: Vec<Uuid> = vec![];
             if !self.root.is_nil() {
-                for r in self
-                    .carriers
-                    .iter()
-                    .flat_map(|c| self.rights.get(c).into_iter().flatten())
-                {
-                    if r.sign == Sign::Plus
-                        && r.room != self.root
-                        && !r.room.is_nil()
-                        && r.covers(art, type_name)
-                        && !grant.contains(&r.room)
-                    {
+                for r in self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()) {
+                    if r.sign == Sign::Plus && r.room != self.root && !r.room.is_nil() && r.covers(art, type_name) && !grant.contains(&r.room) {
                         grant.push(r.room);
                     }
                 }
                 grant.sort();
             }
-            return RoomSets {
-                all: true,
-                grant,
-                ..Default::default()
-            };
+            return RoomSets { all: true, grant, ..Default::default() };
         }
         let mut out = RoomSets::default();
         for c in &self.carriers {
@@ -336,13 +261,7 @@ mod tests {
     use super::*;
 
     fn r(sign: Sign, arts: &[Art], types: &[&str], room: Uuid) -> EffRight {
-        EffRight {
-            sign,
-            arts: arts.to_vec(),
-            types: types.iter().map(|s| s.to_string()).collect(),
-            room,
-            profile: "r".into(),
-        }
+        EffRight { sign, arts: arts.to_vec(), types: types.iter().map(|s| s.to_string()).collect(), room, profile: "r".into() }
     }
 
     struct Fx {
@@ -354,33 +273,20 @@ mod tests {
         b: Uuid,
     }
     fn fx() -> Fx {
-        Fx {
-            root: Uuid::new_v4(),
-            sub: Uuid::new_v4(),
-            other: Uuid::new_v4(),
-            me: Uuid::new_v4(),
-            a: Uuid::new_v4(),
-            b: Uuid::new_v4(),
-        }
+        Fx { root: Uuid::new_v4(), sub: Uuid::new_v4(), other: Uuid::new_v4(), me: Uuid::new_v4(), a: Uuid::new_v4(), b: Uuid::new_v4() }
     }
 
     #[test]
     fn rights_act_downwards() {
         let f = fx();
-        let mut s = Subject {
-            account: f.me,
-            carriers: vec![f.me, f.a],
-            ..Default::default()
-        };
-        s.rights
-            .insert(f.a, vec![r(Sign::Plus, &[Art::Write], &["x:T"], f.root)]);
+        let mut s = Subject { account: f.me, carriers: vec![f.me, f.a], ..Default::default() };
+        s.rights.insert(f.a, vec![r(Sign::Plus, &[Art::Write], &["x:T"], f.root)]);
         let in_sub = one(&[f.root, f.sub]);
         assert!(s.may(Art::Write, "x:T", &in_sub));
         assert!(s.may(Art::Read, "x:T", &in_sub), "write covers read");
         assert!(!s.may(Art::Write, "x:U", &in_sub));
         // a right at the subroom does not reach up
-        s.rights
-            .insert(f.a, vec![r(Sign::Plus, &[Art::Write], &["x:T"], f.sub)]);
+        s.rights.insert(f.a, vec![r(Sign::Plus, &[Art::Write], &["x:T"], f.sub)]);
         assert!(s.may(Art::Write, "x:T", &in_sub));
         assert!(!s.may(Art::Write, "x:T", &one(&[f.root])));
     }
@@ -388,96 +294,42 @@ mod tests {
     #[test]
     fn any_placement_allows() {
         let f = fx();
-        let mut s = Subject {
-            account: f.me,
-            carriers: vec![f.a],
-            ..Default::default()
-        };
-        s.rights
-            .insert(f.a, vec![r(Sign::Plus, &[Art::Read], &["*"], f.other)]);
+        let mut s = Subject { account: f.me, carriers: vec![f.a], ..Default::default() };
+        s.rights.insert(f.a, vec![r(Sign::Plus, &[Art::Read], &["*"], f.other)]);
         let two = vec![vec![f.root, f.sub], vec![f.root, f.other]];
-        assert!(
-            s.may(Art::Read, "x:T", &two),
-            "the second placement is in reach"
-        );
+        assert!(s.may(Art::Read, "x:T", &two), "the second placement is in reach");
         assert!(!s.may(Art::Read, "x:T", &two[..1]));
     }
 
     #[test]
     fn a_block_at_any_placement_wins_over_all_carriers() {
         let f = fx();
-        let mut s = Subject {
-            account: f.me,
-            carriers: vec![f.a, f.b],
-            ..Default::default()
-        };
-        s.rights
-            .insert(f.a, vec![r(Sign::Plus, &[Art::Read], &["*"], f.root)]);
-        s.rights.insert(
-            f.b,
-            vec![r(Sign::Block, &[Art::Read], &["x:Debtor"], f.other)],
-        );
+        let mut s = Subject { account: f.me, carriers: vec![f.a, f.b], ..Default::default() };
+        s.rights.insert(f.a, vec![r(Sign::Plus, &[Art::Read], &["*"], f.root)]);
+        s.rights.insert(f.b, vec![r(Sign::Block, &[Art::Read], &["x:Debtor"], f.other)]);
         let two = vec![vec![f.root, f.sub], vec![f.root, f.other]];
-        assert!(matches!(
-            s.decide(Art::Read, "x:Debtor", &two),
-            Decision::Blocked { .. }
-        ));
-        assert!(
-            s.may(Art::Read, "x:Debtor", &two[..1]),
-            "not blocked where it does not lie"
-        );
+        assert!(matches!(s.decide(Art::Read, "x:Debtor", &two), Decision::Blocked { .. }));
+        assert!(s.may(Art::Read, "x:Debtor", &two[..1]), "not blocked where it does not lie");
         assert!(s.may(Art::Read, "x:Person", &two));
         s.guardian = true;
-        assert!(
-            s.may(Art::Read, "x:Debtor", &two),
-            "guardians are not blocked"
-        );
+        assert!(s.may(Art::Read, "x:Debtor", &two), "guardians are not blocked");
     }
 
     #[test]
     fn a_block_names_exactly_what_it_stops() {
         let f = fx();
-        let mut s = Subject {
-            account: f.me,
-            carriers: vec![f.a],
-            ..Default::default()
-        };
-        s.rights.insert(
-            f.a,
-            vec![
-                r(Sign::Plus, &[Art::Write], &["x:T"], f.root),
-                r(Sign::Block, &[Art::Write], &["x:T"], f.root),
-            ],
-        );
-        assert!(
-            s.may(Art::Read, "x:T", &one(&[f.root])),
-            "a block on write leaves reading"
-        );
+        let mut s = Subject { account: f.me, carriers: vec![f.a], ..Default::default() };
+        s.rights.insert(f.a, vec![r(Sign::Plus, &[Art::Write], &["x:T"], f.root), r(Sign::Block, &[Art::Write], &["x:T"], f.root)]);
+        assert!(s.may(Art::Read, "x:T", &one(&[f.root])), "a block on write leaves reading");
         assert!(!s.may(Art::Write, "x:T", &one(&[f.root])));
     }
 
     #[test]
     fn room_sets_collect_grants_and_blocks() {
         let f = fx();
-        let mut s = Subject {
-            account: f.me,
-            carriers: vec![f.a, f.b],
-            ..Default::default()
-        };
-        s.rights.insert(
-            f.a,
-            vec![
-                r(Sign::Plus, &[Art::Read], &["x:T"], f.sub),
-                r(Sign::Plus, &[Art::Write], &["*"], f.other),
-            ],
-        );
-        s.rights.insert(
-            f.b,
-            vec![
-                r(Sign::Block, &[Art::Read], &["x:T"], f.root),
-                r(Sign::Plus, &[Art::Read], &["x:U"], f.root),
-            ],
-        );
+        let mut s = Subject { account: f.me, carriers: vec![f.a, f.b], ..Default::default() };
+        s.rights.insert(f.a, vec![r(Sign::Plus, &[Art::Read], &["x:T"], f.sub), r(Sign::Plus, &[Art::Write], &["*"], f.other)]);
+        s.rights.insert(f.b, vec![r(Sign::Block, &[Art::Read], &["x:T"], f.root), r(Sign::Plus, &[Art::Read], &["x:U"], f.root)]);
         let rs = s.room_sets(Art::Read, "x:T");
         let mut want = vec![f.sub, f.other];
         want.sort();
@@ -485,71 +337,29 @@ mod tests {
         assert_eq!(rs.block, vec![f.root]);
         assert!(!rs.all);
         s.guardian = true;
-        assert_eq!(
-            s.room_sets(Art::Read, "x:T"),
-            RoomSets {
-                all: true,
-                ..Default::default()
-            }
-        );
+        assert_eq!(s.room_sets(Art::Read, "x:T"), RoomSets { all: true, ..Default::default() });
         // with a root known, the guardian's rights outside it are kept
         s.root = f.root;
-        s.rights
-            .insert(f.b, vec![r(Sign::Plus, &[Art::Read], &["x:T"], f.root)]);
-        assert_eq!(
-            s.room_sets(Art::Read, "x:T"),
-            RoomSets {
-                all: true,
-                grant: want,
-                ..Default::default()
-            }
-        );
+        s.rights.insert(f.b, vec![r(Sign::Plus, &[Art::Read], &["x:T"], f.root)]);
+        assert_eq!(s.room_sets(Art::Read, "x:T"), RoomSets { all: true, grant: want, ..Default::default() });
     }
 
     #[test]
     fn a_block_at_the_root_does_not_reach_the_own_room() {
         let f = fx();
-        let mut s = Subject {
-            account: f.me,
-            carriers: vec![f.me],
-            root: f.root,
-            personal: f.sub,
-            ..Default::default()
-        };
-        s.rights.insert(
-            f.me,
-            vec![
-                r(Sign::Plus, &[Art::Read], &["x:S"], f.sub),
-                r(Sign::Block, &[Art::Read], &["*"], f.root),
-            ],
-        );
-        assert!(
-            s.may(Art::Read, "x:S", &one(&[f.sub])),
-            "the own room lies outside the root"
-        );
+        let mut s = Subject { account: f.me, carriers: vec![f.me], root: f.root, personal: f.sub, ..Default::default() };
+        s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::Read], &["x:S"], f.sub), r(Sign::Block, &[Art::Read], &["*"], f.root)]);
+        assert!(s.may(Art::Read, "x:S", &one(&[f.sub])), "the own room lies outside the root");
         // a park room (any other room outside the tree) is covered by the block
-        s.rights.insert(
-            f.me,
-            vec![
-                r(Sign::Plus, &[Art::Read], &["x:S"], f.other),
-                r(Sign::Block, &[Art::Read], &["*"], f.root),
-            ],
-        );
+        s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::Read], &["x:S"], f.other), r(Sign::Block, &[Art::Read], &["*"], f.root)]);
         assert!(!s.may(Art::Read, "x:S", &one(&[f.other])));
     }
 
     #[test]
     fn default_is_no() {
         let f = fx();
-        let s = Subject {
-            account: f.me,
-            carriers: vec![f.me],
-            ..Default::default()
-        };
-        assert_eq!(
-            s.decide(Art::Read, "x:T", &one(&[f.root])),
-            Decision::Denied
-        );
+        let s = Subject { account: f.me, carriers: vec![f.me], ..Default::default() };
+        assert_eq!(s.decide(Art::Read, "x:T", &one(&[f.root])), Decision::Denied);
         assert!(s.room_sets(Art::Read, "x:T").is_empty());
     }
 }
