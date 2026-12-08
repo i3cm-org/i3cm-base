@@ -199,5 +199,5 @@ curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/types/base:Registered/objects
 Only the module sync writes them: creating, changing, attaching, detaching, linking, unlinking or
 deleting them in an order is `base.managed` (409), and so is deleting, placing, removing or moving a
 room or carrier the module registered. The room or the carrier account itself can still be renamed
-or changed. Tenants created before 0.12.1 get these objects at the first module sync after the
+or changed. Tenants created before 0.12.2 get these objects at the first module sync after the
 upgrade; their module rooms and carrier accounts show one new version then.

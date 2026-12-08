@@ -241,7 +241,7 @@ Checks that became stricter (a module that passed before may be refused on insta
   carrier and does not name them answers `rights.denied` until it is updated.
 - **0.12:** ending the parent link of a room no longer takes it out of the tree: the room stays
   where it is. `room.has_parent` is gone: linking a new parent, or `move` on the room, moves it.
-- **0.12.1:** the module sync records the modules, profiles and the rooms and carriers modules
+- **0.12.2:** the module sync records the modules, profiles and the rooms and carriers modules
   brought as objects (`base:Module`, `base:Profile`, `base:Registered`). The first sync of each
   tenant after the upgrade writes them (the catalog changed, so every tenant is synced at the
   start); later syncs write nothing unless a package changed. This adds a version to every module
