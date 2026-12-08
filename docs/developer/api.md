@@ -84,6 +84,15 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | events kept (`EVENT_RETENTION`) | 24 hours | a subscriber that was away longer reads the filter again | `events.gone` |
 | events per answer (`EVENT_BATCH`) | 500 | | — (`next` continues) |
 | content module code reads or hands over (`content`, `text`, `upload`, `put-upload`, `content-ticket`) (`MAX_MODULE_CONTENT`) | 16 MiB | memory of an order in module code; larger files go through upload tokens of a client | `module.content_too_large` |
+| tools of a drone form, all counts added up (`MAX_TOOLS`); fixed outbound targets of a form (`drones::MAX_EGRESS`) | 4; 10 | the drone manifest schema | `module.drones_invalid` |
+| approved outbound targets of a deployment (`hosts::MAX_EGRESS`) | 30 | the controller's limit | `deployment.bad_egress` |
+| replacements of a provisional bridge token (`MAX_REPLACEMENTS`); its life without acknowledgement (`PROVISIONAL_MINUTES`) | 5; 10 minutes | a lost answer is repeated, not collected | 429 `bridge.retry_limit`; 401 `auth.expired_token` |
+| renewals of a controller's own token per host in 24 hours (`RENEWALS_PER_DAY`) | 1 | the old token ends at the first use of the new one | 429 `host.renew_limit` |
+| entries in one list of a catalog source (`MAX_ENTRIES`) | 5000 | the controller writes one list per source | 400 `registry.bad_request` |
+| installs of a new package per tenant in 24 hours (`NEW_PACKAGES_PER_DAY`) | 3 | taken back and failed installs count; a package already on the instance does not | 429 `install.rate` |
+| hours an operator's confirmation of a restart holds (`CONFIRM_HOURS`) | 24 | it also ends when the install fails | 409 `install.window_closed` |
+| acknowledged bridge tokens per deployment in 24 hours (`TOKENS_PER_DAY`, `I3CM_BRIDGE_TOKENS_PER_DAY`); issued ones, acknowledged or not (`ISSUES_PER_CAP` times that) | 6; 12 | bounds what a taken-over controller collects | 429 `bridge.cap` |
+| report of a host (`MAX_REPORT`); lock of a host (`LOCK_SECS`) | 256 KiB; 5 minutes | | 400 `report.too_large`; 409 `host.locked` |
 | uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (each answers a ticket) | | `module.too_many_uploads` |
 | outputs of a worker run from module code (`MAX_MODULE_OUTPUT_BYTES`), workers at the same time per process (`WORKER_SLOTS`, `I3CM_WORKER_SLOTS`) | 16 MiB; 4 (previews and module code together), one per order | each file becomes an upload module code assigns | `worker.too_large`, `worker.busy` |
 | objects per batch read (`MAX_BATCH_READ`) | 200 | size of the answer | `objects.too_many` |
@@ -618,7 +627,7 @@ fresh key with every order.
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `cli-out`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `cli-out`, `host-objects`, `install-objects`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -1827,6 +1836,307 @@ These routes take a person holding `base:operator`, and the operator secret wher
   creating a tenant and a new claim write one in that tenant as well, with the target
   `operator:<login>` (the transaction's `tool` names it too). Listing the operator pages writes
   nothing. With the operator secret the actor is `operator:secret`, from the host `operator:host`.
+
+### Hosts, deployments and the bridge for drone tokens
+
+The operator tenant also holds the machines that run drones and what runs on them. `base:Host` is a
+machine driven by its controller (`i3cm-start`); `base:Deployment` is one drone of one tenant on one
+host. Both lie in the park room of `base` in the operator tenant, carry no freeze, and are written
+only through the routes below (409 `base.managed` for every order; the operator tenant's
+administrators read them through the object API). Each change writes a line in `txn_audit` of the
+operator tenant (`function` `operator`, the person or the controller's account as identity) and
+raises the generation of the desired state: one number for the whole instance, which never falls
+and may rise without any change for a given host. Without an operator tenant every route answers 409
+`operator.no_tenant`.
+
+**Deployments come from modules.** A module whose package brings drone forms (the `drones` section,
+[modules.md](modules.md#drone-forms)) requests one deployment per form when it is activated in a
+tenant, mandatory modules at the tenant's setup and at the module sync: state `requested`, the
+form's fixed outbound targets as `egress`, the only host if the instance has exactly one, and a
+drone account the kernel creates in the tenant (`drone:<module>:<form>`, no profiles; the tenant's
+administrator gives it what it needs). Without an operator tenant the activation answers with a
+warning instead. Only a person with `base:operator` approves. A deployment that does not run and
+whose drone account was deleted gets a new account when it is approved, at the module sync or at
+the next activation (`drone:<module>:<form>:<suffix>` when the old login is still held; audited as
+`deployment.drone_renewed` in both tenants).
+
+Routes for people (as above: a person holding `base:operator` with an operator session or their own
+token, or the operator secret):
+
+| Route | Meaning |
+|---|---|
+| `GET /v1/operator/hosts` | the hosts: `id`, `name`, `account`, `restartWindow`, `confirmGeneration`, budgets, `lock` (`holder`, `until`) while held, `report` and `reportedAt` |
+| `POST /v1/operator/hosts` | `{"name", "restartWindow"?, "confirmGeneration"?, "memoryBudgetMb"?, "diskBudgetMb"?, "maxDeployments"?}`: the host and its controller's agent account; answers `{"host", "token"}`, the account's token once (90 days) |
+| `GET`, `PATCH /v1/operator/hosts/{id}` | one host; `restartWindow` (when a new module package may restart the server on this host: `"always"`, `"HH:MM-HH:MM"` in UTC, or `null` for only after an operator confirms the install), `confirmGeneration` (the generation of the desired state an operator confirmed for a controller that stopped to wait for one; the controller goes on up to it), the budgets; a host keeps its name |
+| `POST /v1/operator/hosts/{id}/account` | a new controller account (the machine or its controller was replaced): the old account is deactivated and its tokens revoked, as are the tokens of the drone accounts of the host's deployments, which get a booked host change; answers `{"host", "token"}` |
+| `GET /v1/operator/deployments` | the deployments: `id`, `host`, `tenant`, `tenantName`, `drone`, `module`, `form`, `state`, `egress`, `hostChange`, `recoverAllowed`, `formTrusted`, `tokenId`, `tokenAcknowledged`, `tokenDue`, `provisional` |
+| `POST /v1/operator/deployments` | `{"tenant", "drone", "module", "form", "host"?}`: a deployment for a drone account the tenant made itself (an active drone account in no other deployment); `requested` |
+| `GET`, `PATCH /v1/operator/deployments/{id}` | one deployment; `state` (`approved` from `requested` or `stopped`, with a host; `stopped` from `approved` or `running`), `host` (books `hostChange`), `egress`, `recoverAllowed` |
+
+* **States.** `requested` → `approved` (an operator) → `running` (the kernel, at the first
+  acknowledged bridge token) → `stopped` (an operator) → `approved` again. Another change is 409
+  `deployment.bad_state`; approving without a host 409 `deployment.no_host`; a change that crosses a
+  bridge step or another change of the same deployment 409 `deployment.bad_state` (read it again).
+  Approving and stopping write a line in the drone's tenant too (`operator:<login>`).
+* **Outbound targets.** `egress` lists `host:port` (at most 30): the form's fixed targets, which the
+  operator may shorten, and names within the form's frame for dynamic targets (`egressDynamic`: at
+  most `max` names per port). Anything else is 409 `deployment.egress_not_requested`. The desired
+  state and the lists show only the approved targets the module's current form still asks for (a
+  newer package may ask for fewer), and `formTrusted` as the package is loaded now
+  (`formTrustedAtRequest`: when the deployment was requested).
+* **Protection.** An approved or running deployment keeps its drone account and its tenant: deleting
+  the account, purging the tenant, or a new token for the drone (`POST /v1/drones/{id}/rotate-token`,
+  **New token** in the browser) is 409 `deployment.active` until an operator stops it; the operator
+  lets the controller fetch a new token instead (`recoverAllowed`). The controller account of a host
+  is not deleted either (409 `host.active`): replace it.
+
+Routes of the controller (`Authorization: Bearer` with the token of the host's account; anything
+else is 404 `rights.denied`, a person included):
+
+| Route | Meaning |
+|---|---|
+| `PUT /v1/operator/hosts/me/lock` | `{"holder"?}`: take or extend the host's lock for 5 minutes; another holder while it lasts is 409 `host.locked` with `params.holder`. Send a `holder` that differs per controller process (a boot id, at most 200 characters): without it the holder is the token, so two processes with one token share the lock. Replacing the host's account ends the lock |
+| `POST /v1/operator/hosts/me/token/renew` | a new token for the controller's account, 90 days: `{"token", "tokenId", "expires", "provisional": true}`, once; the token it was asked with ends at the first use of the new one; once per host in 24 hours (429 `host.renew_limit`) |
+| `GET /v1/operator/hosts/me/desired` | the desired state of this host (below) |
+| `POST /v1/operator/hosts/me/report` | the host's report, a JSON object of at most 256 KiB, kept as the last report; never secrets (a value that looks like a token of this kernel is 400 `report.secret`) |
+| `POST /v1/operator/hosts/me/deployments/{id}/token` | the bridge: `{"reason": "start" \| "due" \| "replace" \| "recover", "note"?}`; answers once `{"token", "tokenId", "expires", "provisional": true, "provisionalUntil"}` |
+| `POST /v1/operator/hosts/me/deployments/{id}/token/ack` | `{"tokenId"}`: acknowledges a provisional token |
+
+The controller's account can do nothing else: no profile, no group membership and no token can be
+given to it by anyone else (404 `grant.reserved`, also for the operator tenant's administrators; its
+tokens come from creating and replacing the host and from its own renewal), and it revokes no token
+but its own (`DELETE /v1/tokens/{id}`; every token may revoke itself). A token it issues itself with
+`POST /v1/tokens` never outlives the one it holds; the renewal above gives a fresh 90 days. Every
+step of the controller checks, under the host's lock, that its token is still valid and its account
+still the host's: a request that waited while the host's account was replaced is refused (401
+`auth.revoked_token`, or 404 `rights.denied`).
+
+**The desired state** (`format` 1; names and limits as the controller reads them, strictly):
+
+```json
+{"format": 1, "generation": 412,
+ "host": {"id": "<uuid>", "restartWindow": "always" | {"from": "22:00", "to": "04:00"} | null, "confirmGeneration": 7},
+ "deployments": [{"id": "<uuid>", "tenant": "<tenant name>", "state": "requested" | "approved" | "running" | "stopped",
+   "form": "<module>:<form>", "formTrusted": true, "tokenId": "<uuid>", "tokenDue": "<time>", "recoverAllowed": false,
+   "hostChange": "<time>", "egress": ["api.example.org:443"], "config": {}}],
+ "installs": [{"name": "crm", "version": "1.2.0", "source": "main", "sha256": "…", "length": 123456, "restartAllowed": false,
+   "installs": [{"id": "<uuid>", "tenant": "acme", "state": "requested", "confirmed": false, "restartAllowed": false}]}]}
+```
+
+`tokenId` (the last acknowledged token), `tokenDue`, `hostChange` and `confirmGeneration` are left
+out when unset. `formTrusted` says whether the module's package is trusted as it is loaded now.
+A deployment whose tenant was purged is left out. `installs` lists the installs of new packages in
+work that no host serves yet or that this host serves, one entry per package
+([Catalog and installs](#catalog-and-installs)).
+
+**The bridge.** The token of a drone lives in the deployment's tenant; the controller holds no right
+there, so the kernel issues it, after these checks:
+
+1. the caller is the controller of the deployment's host (another host's deployment: 404
+   `object.not_found`);
+2. the deployment is `approved` or `running` (409 `deployment.not_approved`);
+3. the reason fits the state the kernel keeps (409 `bridge.reason_mismatch`, `params.why`):
+
+   | Reason | only when |
+   |---|---|
+   | `start` | no token was acknowledged for the deployment yet |
+   | `due` | a token was acknowledged, and no valid token of the drone expires later than 14 days from now (`tokenDue` is set) |
+   | `replace` | a host change is booked later than the last acknowledged token |
+   | `recover` | an operator set `recoverAllowed`; it falls with the acknowledgement |
+
+4. at most 6 acknowledged tokens per deployment in 24 hours (`I3CM_BRIDGE_TOKENS_PER_DAY`; 429
+   `bridge.cap` with `params.limit` 6), and at most twice as many issued, acknowledged or left to
+   lapse (repeats that replace a provisional token not counted; 429 `bridge.cap` with
+   `params.limit` 12).
+
+The new token is valid at once but provisional: it lapses at `provisionalUntil` (10 minutes) unless
+it is acknowledged, by `…/token/ack` or by the drone's first sign-in with it; then it is valid
+until `expires` (90 days), the drone's other tokens are revoked, and it counts against the cap.
+Until then the drone's previous tokens stay valid. Asked again while it is provisional (the answer
+was lost), with the same reason (another one is 409 `bridge.reason_mismatch` with `params.open`),
+the kernel revokes it and issues a new one: no new count, no change of state, at most 5 times per
+provisional token (429 `bridge.retry_limit`). Unacknowledged, a
+provisional token expires after 10 minutes; stopping the deployment or moving it to another host
+ends it at once. Acknowledging a token that is acknowledged already (the drone signed in first, or
+the answer was lost) answers success. Issue and acknowledgement write a line in `txn_audit` of
+the operator tenant (the controller's account; deployment and reason) and one in the drone's tenant
+(tool `bridge:<host>` with the host's name; drone account, reason, token id), in one transaction,
+each numbered in its tenant; in the operator tenant the transaction's tool is `host:<name>`. The token is in no audit line, no log and no idempotency store; an `Idempotency-Key` makes
+no difference (a repeat is judged as above). The answer carries `Cache-Control: no-store`. The
+shipper of backups is a deployment whose tenant is the operator tenant; the same bridge serves it.
+
+Errors of these routes, besides those named above:
+
+| Error | Status | When |
+|---|---|---|
+| `host.exists` | 409 | a host of that name exists |
+| `host.bad_name` | 400 | a name is 1 to 64 letters, digits, `_` and `-` |
+| `host.bad_window`, `host.bad_value` | 400 | a restart window or a number does not fit |
+| `host.bad_holder` | 400 | a lock holder over 200 characters |
+| `host.locked` | 409 | another holder has the host's lock |
+| `host.renew_limit` | 429 | the controller renewed its token within 24 hours |
+| `host.active` | 409 | deleting a host's controller account |
+| `report.too_large`, `report.secret`, `report.bad_request` | 400 | a report over 256 KiB, holding a token, or no JSON object |
+| `deployment.exists` | 409 | the drone account, or the module's form, has a deployment in the tenant |
+| `deployment.bad_drone` | 400 | the drone is no active drone account of the tenant |
+| `deployment.no_drone` | 409 | the deployment's drone account is deleted or deactivated (also at the bridge) |
+| `deployment.bad_egress`, `deployment.bad_value`, `deployment.bad_request` | 400 | a malformed field |
+| `bridge.bad_reason` | 400 | a reason other than `start`, `due`, `replace`, `recover` |
+| `bridge.bad_note` | 400 | a note over 200 characters, with control characters or a token |
+| `bridge.not_provisional` | 409 | acknowledging an unknown, replaced or lapsed token, or one of another deployment |
+
+### Catalog and installs
+
+What a tenant may install, and its installs, are objects too. `base:RegistryEntry` objects in the
+park room of `base` in the operator tenant are the catalog (`kind` `package` or `image`, `name`,
+`version`, `sha256` and `length` for a package or `digest` for an image, `roles`, `requires`,
+`source`, `offered`, `withdrawn`). `base:Install` objects in the park room of `base` of a tenant say
+"module X in version Y for this tenant". Both are written only through the routes below
+(`base.managed` for every order). Without an operator tenant every route answers 409
+`operator.no_tenant`.
+
+| Route | Who | What |
+|---|---|---|
+| `PUT /v1/operator/registry/{source}` | the controller of a host | `{"listVersion", "entries"}`: the whole list of a source |
+| `DELETE /v1/operator/registry/{source}` | `base:operator` | reset a source: its list version is forgotten, its entries withdrawn |
+| `PATCH /v1/operator/registry/{source}/{name}/{version}` | `base:operator` | `{"offered": true \| false}` |
+| `GET /v1/registry` | every signed-in caller of every tenant | what is offered |
+| `POST /v1/installs` | the tenant's administrators, holders of `base:installer` | `{"name", "version"?}` |
+| `GET /v1/installs`, `GET /v1/installs/{id}` | the same | the tenant's installs |
+| `DELETE /v1/installs/{id}` | the same | take an install back |
+| `GET /v1/operator/installs[?state=]` | `base:operator` | every tenant's installs, with `tenant`, `tenantName` and `host` |
+| `PATCH /v1/operator/installs/{id}` | the controller of a host | `{"state", "error"?, "next"?}` |
+| `PATCH /v1/operator/installs/{id}` | `base:operator` | `{"confirmRestart": true}` |
+
+The controller sends `state`, an operator `confirmRestart`; the other combination is refused.
+
+**Writing the catalog.** The controller writes each source in one call from the list it checked
+(the signed list's version as the integer `listVersion`, at most 5000 entries). The call replaces
+the source's entries: new ones are created, changed ones updated, missing ones become `withdrawn`
+(never deleted); a withdrawn entry that a later list names again comes back, with its offer. A
+`listVersion` lower than the stored one is 409 `registry.stale_list`, and so is the same one with
+other entries; the same one with the same entries changes nothing (`"unchanged": true`; the order of
+`roles` and `requires` does not count). The answer counts `created`, `changed` and `withdrawn`. A
+package entry carries `sha256` (64 lowercase hex digits) and `length`, an image entry `digest`
+(`sha256:` and 64 hex digits); the other one is 400 `registry.bad_entry`. An entry keeps its check
+values for good: the same kind, name and version with another `sha256`, `length` or `digest` is 400
+`registry.bad_entry` (`params.field`); another artefact needs another version. Names, versions and
+sources start with a letter or digit and hold letters, digits, `.`, `-`, `_`, `+`, never `..`. No
+other account writes the catalog (404 `rights.denied`). Like every step of the controller, writing
+takes the host's lock and checks that the token is still valid and the account still the host's
+(401 `auth.revoked_token`).
+
+**Resetting a source.** A list version written by mistake (too high) would refuse every later list.
+`DELETE /v1/operator/registry/{source}` forgets the stored version and withdraws the source's
+entries; the next list of any version is taken, and entries it names again keep their offer.
+
+**Offering.** New entries are offered at once only with `I3CM_REGISTRY_OFFER_DEFAULT=all` (the
+single-user installation sets it); with `none`, the default, a person with `base:operator` offers
+each entry. The `PATCH` offers every kind of that name and version from the source (package and
+image) and answers the entries as stored. Writing, offering, taking an offer back and resetting are
+audited in the operator tenant (`registry.written`, `registry.offered`, `registry.unoffered`,
+`registry.reset`). An operator sees the whole catalog, offered or not, as objects of type
+`base:RegistryEntry` in the operator tenant (for example `GET /v1/types/base:RegistryEntry/objects?attr=name&eq=crm` with a token of that tenant).
+
+**Reading.** `GET /v1/registry` answers `{"entries": [...]}` with the offered, not withdrawn
+entries (kind, name, version, source, roles, requires, the check value, and `installable`), sorted
+by name, the newest version of a name first (versions compare part by part, numbers as numbers; a
+pre-release comes before its release; build metadata after `+` does not count). Nothing else of the
+operator tenant is reachable this way. When nothing is offered it says so:
+`{"entries": [], "note": "nothing_offered"}`.
+
+**Installing.** `POST /v1/installs` takes the version named, or else: the version on the instance
+when it is offered, or else the newest offered release. A pre-release (`2.0.0-rc.1`) is never chosen
+unless it is named. In the same transaction the kernel checks: the right (the tenant's
+administrators, and every account to which `base:installer` is assigned itself, not through a group,
+at the root; 404 `rights.denied` otherwise), the offer, the entry's origin (a known source; `dev`
+only on a development instance, `I3CM_ALLOW_DEVELOPMENT`), that the entry is not withdrawn, that the
+tenant has no install of the module yet, the modules the package requires (active in the tenant, or
+being installed there), and that no other version of the package is on the instance or being
+installed for any tenant. The answer is the install:
+
+```json
+{"id": "…", "name": "crm", "version": "1.2.0", "source": "main", "state": "requested",
+ "newPackage": true, "confirmed": false, "requestedBy": "…", "next": "waits for the operator's restart window"}
+```
+
+States: `requested` (made by the kernel), `fetching`, `waiting_restart` and `syncing` (set by the
+controller), `active` (set by the kernel), `failed` (either, with `error` and `next`). A package that
+is on the instance in the requested version (the package the operator installed in that version,
+with the catalog's `sha256`, or a loaded module that names that version) is activated at once: the
+install is `active` in the answer, without a host, a window or a restart. A module loaded without a
+version counts as no version. Otherwise `next` says what the install waits for: "no host carries
+it out", "waits for the operator's restart window", or "waits for the controller of a host".
+Activating a module with drone forms requests its deployments (see above).
+
+**A new package stops every tenant.** In 0.12 a new package needs a restart of the kernel, which
+interrupts the whole instance; no tenant decides that alone. The controller may fetch and check the
+package at any time; only the step that leads to the restart is held:
+
+- the kernel accepts `waiting_restart` only within the `restartWindow` of the host that serves the
+  install, or within 24 hours after a person with `base:operator` confirmed this install
+  (`confirmRestart`); otherwise 409 `install.window_closed`. The kernel enforces this, not only the
+  controller. A confirmation also ends when the install fails;
+- a tenant requests at most 3 installs of a new package in 24 hours (429 `install.rate`; taken back
+  and failed ones count, installs of a package already on the instance do not);
+- installs of the same package by several tenants are one entry of the host's desired state
+  (`installs`: `name`, `version`, `source`, `sha256`, `length`, `restartAllowed`, and the
+  `installs` with `id`, tenant name, state, `confirmed` and their own `restartAllowed`), so the
+  package is fetched once and one restart serves all. `restartAllowed` is per install what the
+  kernel checks (the window is open or the install is confirmed); the package's `restartAllowed`
+  says whether that holds for at least one of them;
+- the first host whose controller moves an install serves it: from then on it appears only in that
+  host's desired state, and another host's controller gets 409 `install.other_host`.
+
+After the restart the module sync carries out every install whose package arrived (`active`, or
+`failed` with the activation's error). The kernel checks the package's signature when it arrives in
+the modules directory, as for every package; the controller checks it against its signed list
+before. The controller's state changes: `fetching` from `requested`, `fetching` or `failed` (not
+when the tenant has asked for the module again meanwhile); `waiting_restart` from `requested`,
+`fetching` or `waiting_restart`; `syncing` from `waiting_restart` or `syncing`; `failed` from any
+state in work or from `failed` (an error id as `error`, `next` up to 500 characters). Anything else
+is 409 `install.bad_state`. Every step takes the host's lock and checks the controller's token, as
+above.
+
+**Taking back.** `DELETE /v1/installs/{id}` removes an install that is not active, a failed one
+included. An active one answers 409 `install.active` (modules cannot be deactivated yet), a
+mandatory module 409 `install.mandatory`.
+
+**Not through objects:** the kernel, the database and the controller. Their entries are in the
+catalog but cannot be installed (409 `install.not_installable`); a person renews them after a
+backup, the controller on its machine.
+
+**Audit.** Every change writes a line in the tenant's audit (`function` `operator`):
+`install.requested` and `install.removed` (the account), `install.<state>` (`host:<name>` for the
+controller, the kernel for `active` and `failed` after the sync), `install.confirmed`
+(`operator:<login>`). The controller's and the operator's lines are also written in the operator
+tenant.
+
+| Error | Status | When |
+|---|---|---|
+| `operator.no_tenant` | 409 | the instance has no operator tenant |
+| `rights.denied` | 404 | no right to install, or no controller or operator for the operator routes |
+| `registry.stale_list` | 409 | an older list, or the same version with other entries |
+| `registry.bad_entry`, `registry.bad_request` | 400 | a malformed entry or body; other check values for a known entry |
+| `registry.not_found` | 404 | offering an entry, or resetting a source, that is not in the catalog |
+| `install.not_offered` | 409 | no such entry, not offered, or its source unknown (`dev` outside a development instance); without a version also when only pre-releases are offered; the same answer for all |
+| `install.withdrawn` | 409 | the entry was withdrawn |
+| `install.exists` | 409 | the tenant has an install of the module that has not failed (`params.install` names it) |
+| `install.version_conflict` | 409 | another version of the package is on the instance (`params.present`) or being installed; the operator changes the version for all tenants |
+| `install.requires` | 409 | a required module is neither active nor being installed in the tenant |
+| `install.not_installable` | 409 | the kernel, the database, the controller |
+| `install.active`, `install.mandatory` | 409 | taking back an active install, a mandatory module |
+| `install.rate` | 429 | a fourth install of a new package within 24 hours |
+| `install.window_closed` | 409 | `waiting_restart` outside the window, without a confirmation of the last 24 hours |
+| `install.other_host` | 409 | another host's controller serves the install |
+| `install.bad_state`, `install.bad_request` | 409, 400 | a change of state that is not possible (also confirming an install that is not in work); a malformed body |
+| `install.not_found` | 404 | no such install |
+
+`install.version_conflict` names only the version on the instance, never another tenant's install;
+that some tenant installs another version of a module is all it tells.
+
+Accounts of people invited from another tenant (invited agents) are not built yet; when they come,
+they will not install.
 
 ### A tenant still syncing
 

@@ -4,7 +4,8 @@
 // Usage: pack <typesDir> <moduleRepo> --wasm <component.wasm> --version <x.y.z> --out <dir>
 //             [--module <repo | package | registry entry>]... [--key <ed25519 private key PEM file> | I3CM_SIGNING_KEY]
 //   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog; it names the
-//                                   version module.ts declares, else <version>), module.wasm,
+//                                   version module.ts declares, else <version>; with
+//                                   i3cm/drones.json its section under `drones`), drones.json, module.wasm,
 //                                   i18n/*.ftl, ui/*.html, ui/<name>/*.js (browser code, translated),
 //                                   ui/<name>/icons/*.svg (the checked icons of i3cm/ui/icons/),
 //                                   src/ (the sources under i3cm/), SHA256SUMS
@@ -82,7 +83,16 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
   const declared = part.modules[0].version;
   version ??= declared ?? "0.0.0";
   if (declared == null) part.modules[0] = { ...part.modules[0], version };
+  // drone forms (i3cm/drones.json): carried as the package's drones.json and, the same section,
+  // in module.json under `drones`; the kernel checks both against the drone manifest schema
+  const dronesFile = path.join(root, "drones.json");
+  let drones = null;
+  if (fs.existsSync(dronesFile)) {
+    drones = fs.readFileSync(dronesFile);
+    part.modules[0] = { ...part.modules[0], drones: JSON.parse(drones.toString("utf8")) };
+  }
   const entries = [["module.json", Buffer.from(JSON.stringify(part, null, 1))]];
+  if (drones) entries.push(["drones.json", drones]);
   if (wasm) entries.push(["module.wasm", fs.readFileSync(wasm)]);
   const i18n = path.join(root, "i18n");
   if (fs.existsSync(i18n)) for (const f of fs.readdirSync(i18n).sort()) entries.push([`i18n/${f}`, fs.readFileSync(path.join(i18n, f))]);

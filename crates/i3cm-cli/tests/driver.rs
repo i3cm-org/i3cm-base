@@ -140,3 +140,64 @@ fn uuid_of(env: &Env, mail_name: &str) -> uuid::Uuid {
     let line = v["stdout"].as_str().unwrap().lines().nth(1).unwrap().to_string();
     uuid::Uuid::parse_str(line.trim_start_matches("_id: \"").trim_end_matches('"')).unwrap()
 }
+
+/// A request with the given bearer token; the answer as JSON.
+fn call(env: &Env, method: reqwest::Method, path: &str, body: serde_json::Value, bearer: &str) -> serde_json::Value {
+    let r = reqwest::blocking::Client::new().request(method, format!("{}{path}", env.url)).bearer_auth(bearer).json(&body).send().unwrap();
+    assert!(r.status().is_success(), "{path}: {}", r.status());
+    r.json().unwrap()
+}
+
+/// The mount: `ls /_registry` shows what is offered; `mv _registry/<m> _installed/<m>` creates the same
+/// install as the API; `rm _installed/<m>` takes back a requested install and fails for an active
+/// one with a line in `/.i3cm-errors`.
+#[test]
+fn installs_through_the_mount() {
+    use reqwest::Method;
+    use serde_json::json;
+    let env = env(0, 0);
+    let ops = rt().block_on(env.store.init_operator_tenant("ops", "alice", None)).unwrap();
+    let h = call(&env, Method::POST, "/v1/operator/hosts", json!({"name": "h1"}), &ops.token);
+    let host = h["token"]["token"].as_str().unwrap().to_string();
+    let sha: String = std::iter::repeat_n('a', 64).collect();
+    let pkg = |n: &str| json!({"kind": "package", "name": n, "version": "1.0.0", "sha256": sha, "length": 10, "roles": ["module"]});
+    call(&env, Method::PUT, "/v1/operator/registry/main", json!({"listVersion": 1, "entries": [pkg("newmod"), pkg("sample"), pkg("hidden")]}), &host);
+    for n in ["newmod", "sample"] {
+        call(&env, Method::PATCH, &format!("/v1/operator/registry/main/{n}/1.0.0"), json!({"offered": true}), &ops.token);
+    }
+    let fs = driver(&env);
+    let reg = fs.lookup_name(1, "_registry").unwrap().ino.0;
+    let names: Vec<String> = fs.entries(reg).unwrap().into_iter().map(|e| e.0).collect();
+    assert_eq!(names, ["newmod", "sample"]);
+    let nm = fs.lookup_name(reg, "newmod").unwrap().ino.0;
+    let versions: Vec<String> = fs.entries(nm).unwrap().into_iter().map(|e| e.0).collect();
+    assert_eq!(versions, ["latest", "1.0.0"]);
+    let inst = fs.lookup_name(1, "_installed").unwrap().ino.0;
+    assert!(fs.entries(inst).unwrap().is_empty());
+
+    // the target is named after the module
+    assert!(fs.rename_entry(reg, "newmod", inst, "other").is_err());
+    assert!(fs.entries(inst).unwrap().is_empty());
+    // mv: the same object as through the API
+    fs.rename_entry(reg, "newmod", inst, "newmod").unwrap();
+    fs.rename_entry(reg, "sample", inst, "sample").unwrap();
+    let api = call(&env, Method::GET, "/v1/installs", json!(null), &env.token);
+    let list = api.as_array().unwrap();
+    assert_eq!(list.len(), 2, "{api}");
+    let newmod = list.iter().find(|x| x["name"] == "newmod").unwrap();
+    assert_eq!((newmod["version"].as_str(), newmod["state"].as_str(), newmod["source"].as_str()), (Some("1.0.0"), Some("requested"), Some("main")), "{api}");
+    let file = fs.lookup_name(inst, "newmod").unwrap().ino.0;
+    let shown: serde_json::Value = serde_json::from_slice(&fs.content(file).unwrap()).unwrap();
+    assert_eq!(shown["id"], newmod["id"]);
+
+    // rm: a requested install goes, an active one stays with a line in /.i3cm-errors
+    fs.unlink_entry(inst, "newmod").unwrap();
+    assert!(fs.unlink_entry(inst, "sample").is_err());
+    let names: Vec<String> = fs.entries(inst).unwrap().into_iter().map(|e| e.0).collect();
+    assert_eq!(names, ["sample"]);
+    let err = fs.lookup_name(1, ".i3cm-errors").unwrap().ino.0;
+    let text = String::from_utf8(fs.content(err).unwrap().to_vec()).unwrap();
+    assert!(text.contains("_installed/sample") && text.contains("install."), "{text}");
+    // a module that is not offered cannot be moved in: there is no such entry
+    assert!(fs.lookup_name(reg, "hidden").is_err());
+}

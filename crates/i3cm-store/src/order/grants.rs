@@ -200,6 +200,10 @@ impl Exec<'_> {
         if g.profile == crate::agents::AGENT_INVITER && g.room != self.ctx.root {
             return Err(reserved("root"));
         }
+        // `base:installer`: installs for the whole tenant, so only an administrator assigns it, at the root
+        if g.profile == crate::installs::INSTALLER_PROFILE && (g.room != self.ctx.root || !guardian) {
+            return Err(reserved("installer"));
+        }
         if g.profile_rooms && (g.room != self.ctx.root || !guardian) {
             return Err(reserved("profileRooms"));
         }
@@ -238,8 +242,12 @@ impl Exec<'_> {
 
     /// The holder of a new assignment of `base:operator` or `base:agentInviter` is a person account
     /// (no group, agent, drone or carrier of a module): `grant.reserved` otherwise, for the kernel
-    /// too.
-    pub(super) async fn check_operator_holder(&self, reference: &str, assignment: Uuid, holder_types: &std::collections::BTreeMap<String, bool>) -> Result<()> {
+    /// too. The account of a host's controller holds no profile and belongs to no group: an
+    /// assignment to it, or a membership of it, is `grant.reserved` too.
+    pub(super) async fn check_operator_holder(&self, reference: &str, assignment: Uuid, holder: Uuid, holder_types: &std::collections::BTreeMap<String, bool>) -> Result<()> {
+        if (reference == ASSIGNMENT_HOLDER || reference == crate::order::MEMBERSHIP_MEMBER) && self.ctx.operator && crate::hosts::is_host_account(self.tx, self.m, self.tenant(), holder).await? {
+            return Err(crate::hosts::host_reserved(holder));
+        }
         if reference != ASSIGNMENT_HOLDER {
             return Ok(());
         }

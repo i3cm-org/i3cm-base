@@ -56,12 +56,14 @@ pub const STRUCTURAL: &[&str] = &[
     "base:Module",
     "base:Profile",
     "base:Registered",
+    "base:Host",
+    "base:Deployment", "base:RegistryEntry", "base:Install",
 ];
 
 /// Types only the module sync, or the kernel, writes (their content comes from the module packages;
-/// the record of an invited agent comes from the invitation route): any other write is
-/// `base.managed`.
-pub const MANAGED: &[&str] = &["base:Module", "base:Profile", "base:Registered", "base:Delegation"];
+/// hosts, deployments, catalog entries and installs from their routes; the record of an invited
+/// agent from the invitation route): any other write is `base.managed`.
+pub const MANAGED: &[&str] = &["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Delegation"];
 
 /// Where an object lies: per placement, the room and its ancestors (the room included), in any
 /// order. A room lies in its parent; a root (the tenant's root room) lies nowhere, so its list

@@ -12,6 +12,8 @@ pub mod aspect;
 pub mod files;
 pub mod fs;
 pub mod generators;
+pub mod hosts;
+pub mod installs;
 pub mod invitations;
 pub mod leases;
 pub mod context;
@@ -491,7 +493,8 @@ impl Store {
                 "SELECT tenant_id, account, id, expires_at, revoked_at IS NOT NULL, expires_at IS NOT NULL AND expires_at <= now(), \
                  last_used IS NULL OR last_used < now() - interval '1 minute', \
                  coalesce(last_used, created_at) < now() - interval '90 days', kind, from_session, \
-                 parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM token p WHERE p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())) \
+                 parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM token p WHERE p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())), \
+                 provisional \
                  FROM token WHERE hash=$1",
                 &[&hash],
             )
@@ -520,6 +523,20 @@ impl Store {
         }
         if row.get::<_, bool>(6) {
             c.execute("UPDATE token SET last_used=now() WHERE id=$1", &[&id]).await.map_err(db)?;
+        }
+        // the first sign-in with a provisional token (of the bridge, or a controller's renewal)
+        // acknowledges it: the other tokens end now (a failure leaves it provisional; the next sign-in tries again)
+        if row.get::<_, bool>(11) {
+            drop(c);
+            match self.ack_provisional(id).await {
+                Ok(()) => {}
+                // two requests with the same new token at once: the other one acknowledged it
+                Err(e) if e.error_id == "bridge.not_provisional" => tracing::debug!(token = %id, "provisional token acknowledged already"),
+                Err(e) => tracing::warn!(token = %id, error_id = %e.error_id, "provisional token not acknowledged at sign-in"),
+            }
+            let c = self.client().await?;
+            let expires = c.query_one("SELECT expires_at FROM token WHERE id=$1", &[&id]).await.map_err(db)?.get(0);
+            return Ok(Auth { tenant: tenant_id, account, token: id, expires_at: expires, kind: row.get(8), from_session: row.get(9) });
         }
         Ok(Auth { tenant: tenant_id, account, token: id, expires_at: row.get(3), kind: row.get(8), from_session: row.get(9) })
     }

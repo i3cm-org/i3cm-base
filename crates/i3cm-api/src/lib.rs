@@ -97,7 +97,7 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
     let auth = s.authenticate(&token).await?;
     // an operator session counts only at the operator routes
     if auth.kind == i3cm_store::operator::SESSION_KIND {
-        return Err(BaseError::new(ErrorKind::Unauthenticated, "auth.operator_session", "an operator session is valid only at /v1/operator/session, /v1/operator/tenants and /v1/operator/ui/pages").into());
+        return Err(BaseError::new(ErrorKind::Unauthenticated, "auth.operator_session", "an operator session is valid only at the operator routes (/v1/operator/…)").into());
     }
     let mut ctx = s.ctx(auth.tenant, auth.account).await?;
     ctx.show_hidden = h.contains_key(SHOW_HIDDEN);
@@ -218,10 +218,12 @@ struct Mods {
 
 /// What this kernel offers, for tools that start or drive it (`GET /v1/version`): `solo-http`
 /// (sign-in over local HTTP on a single-user installation), `cli-out` (`--out` of the command
-/// line), `operator-tenant` (operator tenant, `base:operator`, operator sessions), `ui-pages`
-/// (`GET /v1/ui/pages`), `agent-panes` (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`),
-/// `agent-invitations` (`/v1/agent-invitations`: agents a person invites with a copy of their rights).
-pub const FEATURES: &[&str] = &["agent-invitations", "agent-panes", "cli-out", "operator-tenant", "solo-http", "ui-pages"];
+/// line), `host-objects` (hosts, deployments and the bridge for drone tokens), `install-objects`
+/// (the catalog and installs through objects), `operator-tenant` (operator tenant,
+/// `base:operator`, operator sessions), `ui-pages` (`GET /v1/ui/pages`), `agent-panes`
+/// (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`), `agent-invitations` (`/v1/agent-invitations`:
+/// agents a person invites with a copy of their rights).
+pub const FEATURES: &[&str] = &["agent-invitations", "agent-panes", "cli-out", "host-objects", "install-objects", "operator-tenant", "solo-http", "ui-pages"];
 
 /// The API with the WebAssembly runtime for module operations and hooks.
 pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
@@ -429,6 +431,9 @@ fn base_router(store: Store) -> Router {
         .route("/v1/drones/{id}/deactivate", post(drone_deactivate))
         .route("/v1/drones/{id}/activate", post(drone_activate))
         .route("/v1/drones/{id}/rotate-token", post(drone_rotate))
+        .route("/v1/registry", get(registry_offered))
+        .route("/v1/installs", get(installs).post(install_create))
+        .route("/v1/installs/{id}", get(install_get).delete(install_delete))
         .route("/v1/workers", get(workers))
         .route("/v1/generators", post(create_generator).get(generators))
         .route("/v1/generators/notices", get(generator_notices))
@@ -1425,6 +1430,42 @@ async fn worker_package(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
 struct RotateBody {
     #[serde(default)]
     ttl: Option<i64>,
+}
+
+/// `GET /v1/registry`: what the operator offers, for every signed-in caller.
+async fn registry_offered(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.registry_offered(&r.ctx).await?))
+}
+
+#[derive(serde::Deserialize)]
+struct InstallBody {
+    name: String,
+    version: Option<String>,
+}
+
+/// `POST /v1/installs` (`{"name", "version"?}`): install a module for the tenant.
+async fn install_create(State(s): State<Store>, h: HeaderMap, Json(b): Json<InstallBody>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.install_create(&r.ctx, &b.name, b.version.as_deref()).await?))
+}
+
+/// `GET /v1/installs`: the tenant's installs.
+async fn installs(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.installs(&r.ctx).await?))
+}
+
+/// `GET /v1/installs/{id}`.
+async fn install_get(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.install_get(&r.ctx, &id).await?))
+}
+
+/// `DELETE /v1/installs/{id}`: take an install back while it is not active.
+async fn install_delete(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.install_delete(&r.ctx, &id).await?))
 }
 
 async fn drone_rotate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, b: Option<Json<RotateBody>>) -> R<Json<Value>> {
