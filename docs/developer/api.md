@@ -390,10 +390,16 @@ templates, in the identity it was made for, with that identity's rights at the t
   generators), updated by later failures; after three failures in a row it rests until `POST
   /v1/generators/{id}/resume` (rule, target and identity unchanged). A generator whose account is
   deactivated or deleted rests at its next run: user generators without a notice, the others with
-  one for the tenant administrators.
+  one for the tenant administrators. A run that meets a passing conflict (`lock.held`,
+  `lock.expired`, `version.changed`, `order.retry`, `tenant.busy`) is logged with the result
+  `conflict` and does not count toward rest; the next occurrence tries again. Occurrences of a
+  module that is not installed or not active in the tenant are logged as `skipped` (not run, not
+  counted, no notice) until it is back; a user generator whose module went missing therefore
+  stays silent: its log shows it.
 * The `schedules` of a module are module generators (name `schedule:<op>`, running as the module's
   first carrier); they follow the module's catalog on every scheduler pass (new ones created,
-  removed ones deleted, changed rules taken over, a resting state kept).
+  removed ones deleted, changed rules taken over, a resting state kept); while the module is
+  missing from the catalog or inactive in the tenant they are kept as they are.
 
 ## Objects: bodies and answers
 

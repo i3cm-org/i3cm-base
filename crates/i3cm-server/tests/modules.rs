@@ -4360,6 +4360,46 @@ fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
     });
 }
 
+/// A generator of a module that is not active in the tenant is skipped, not failed: its
+/// occurrences are closed as `skipped`, no failure counted, no resting; once the module is
+/// active again, the next occurrence runs.
+#[test]
+fn scheduler_skips_an_inactive_module_without_failing() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "inactive-run"}}})).await;
+        assert_eq!(code, 200, "{g}");
+        let gid = uuid::Uuid::parse_str(g["id"].as_str().unwrap()).unwrap();
+        // one pass while active: the module's schedules become generators
+        e.rt.tick("one").await.unwrap();
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.unwrap();
+        let active = c.query("DELETE FROM module_active WHERE tenant_id=$1 AND name='example' RETURNING *", &[&e.tenant]).await.unwrap();
+        assert_eq!(active.len(), 1);
+        for _ in 0..4 {
+            e.rt.tick("one").await.unwrap();
+        }
+        let state: (String, i32) = c.query_one("SELECT state, failures FROM generator WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.map(|r| (r.get(0), r.get(1))).unwrap();
+        assert_eq!(state, ("active".to_string(), 0));
+        // the module's schedules are kept while it is inactive
+        let kept: i64 = c.query_one("SELECT count(*) FROM generator WHERE tenant_id=$1 AND module='example' AND name LIKE 'schedule:%'", &[&e.tenant]).await.unwrap().get(0);
+        let declared = e.store.model.catalog.modules.iter().find(|m| m.name == "example").unwrap().schedules.len() as i64;
+        assert_eq!(kept, declared);
+        assert!(!e.notes().await.iter().any(|n| n == "inactive-run"));
+        // the skipped occurrences are closed as such: none stays open to pile up
+        let open: i64 = c.query_one("SELECT count(*) FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND done_at IS NULL", &[&e.tenant, &gid]).await.unwrap().get(0);
+        assert_eq!(open, 0);
+        let skipped: i64 = c.query_one("SELECT count(*) FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND result='skipped'", &[&e.tenant, &gid]).await.unwrap().get(0);
+        assert!(skipped >= 1, "{skipped}");
+        // active again: the next occurrence runs
+        c.execute("INSERT INTO module_active (tenant_id, name) VALUES ($1, 'example')", &[&e.tenant]).await.unwrap();
+        c.execute("INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - interval '1 minute') ON CONFLICT DO NOTHING", &[&e.tenant, &gid]).await.unwrap();
+        e.rt.tick("one").await.unwrap();
+        assert_eq!(e.notes().await.iter().filter(|n| *n == "inactive-run").count(), 1);
+    });
+}
+
 /// A catalog with a second module `twin` running the example's code: its lifecycle hooks
 /// write templates of the example, and it has a hook on the example's templates.
 fn twin_catalog() -> (PathBuf, PathBuf) {
