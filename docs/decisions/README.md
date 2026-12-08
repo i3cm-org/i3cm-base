@@ -37,7 +37,8 @@ New records start from [the template](0000-template.md).
 | [0026](0026-modules-and-profiles-are-objects.md) | Modules, profiles and what modules register are objects | proposed |
 | [0027](0027-qr-codes-from-a-library-with-our-own-epc-payload.md) | QR codes come from a library; the kernel writes the EPC payload itself | proposed |
 | [0028](0028-one-operator-tenant-and-operator-sessions.md) | The operator works in one operator tenant, with sessions the browser cookie cannot open | proposed |
+| [0029](0029-hosts-deployments-and-a-bridge-with-acknowledgement.md) | Hosts and deployments are objects of the operator tenant; drone tokens cross over a bridge with acknowledgement | proposed |
 
-Records 0014 to 0022 and 0024 to 0028 belong to milestone 0.12, which is in progress: what they decide is built on the
+Records 0014 to 0022 and 0024 to 0029 belong to milestone 0.12, which is in progress: what they decide is built on the
 development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
 that the frame has followed since before 0.12.

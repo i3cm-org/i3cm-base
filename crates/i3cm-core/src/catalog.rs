@@ -81,6 +81,10 @@ pub struct Module {
     /// `/v1/ui/modules/<module>/icons/<file>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub icons: BTreeMap<String, String>,
+    /// The drone forms the module brings (`drones.json` of its package, see [`crate::drones`]):
+    /// activating the module in a tenant requests a deployment per form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drones: Option<serde_json::Value>,
 }
 
 /// The module's place in the color scheme: the number it starts at. The kernel does not check it

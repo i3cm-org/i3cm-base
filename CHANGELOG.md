@@ -48,8 +48,32 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   file is never overwritten, and a failed command leaves nothing behind. `module install` and
   `worker install` of the same package (same bytes, signature and version name) with all files in
   place end with 0 and say `unchanged` (`"unchanged": true`).
-- **Features:** `GET /v1/version` names `features` (`cli-out`, `operator-tenant`, `solo-http`,
-  `ui-pages`).
+- **Hosts and deployments:** the operator tenant holds `base:Host` (a machine running drones, with
+  its controller's agent account) and `base:Deployment` (one drone of one tenant on one host), in the
+  park room of `base`, written only through `/v1/operator/hosts…` and `/v1/operator/deployments…`
+  (409 `base.managed` for orders); every change is audited and raises the generation of the
+  desired state. Activating a module with drone forms requests a deployment per form, with a drone
+  account `drone:<module>-<form>` in the tenant; only a person with `base:operator` approves it
+  (`approved`, `stopped`; `running` after the first acknowledged token). The controller's account
+  reads its host's desired state (`GET /v1/operator/hosts/me/desired`, format 1), holds its lock
+  (`PUT …/me/lock`, 409 `host.locked`) and reports (`POST …/me/report`); no profile or group can be
+  given to it (404 `grant.reserved`). An approved or running deployment keeps its drone account and
+  tenant (409 `deployment.active`)
+  ([0029](docs/decisions/0029-hosts-deployments-and-a-bridge-with-acknowledgement.md)).
+- **Bridge for drone tokens:** `POST /v1/operator/hosts/me/deployments/{id}/token` with a reason
+  (`start`, `due`, `replace`, `recover`) that must fit the state the kernel keeps (409
+  `bridge.reason_mismatch`) issues a provisional token in the drone's tenant; the drone's old tokens
+  stay valid until the new one is acknowledged (`…/token/ack` or the drone's first sign-in with it).
+  A repeat while it is provisional replaces it (at most 5 times, 429 `bridge.retry_limit`); it lapses
+  unacknowledged after 10 minutes; at most 6 acknowledged tokens per deployment in 24 hours (429
+  `bridge.cap`, `I3CM_BRIDGE_TOKENS_PER_DAY`). Audited on both sides in one transaction, the token
+  in neither. `POST /v1/operator/hosts/{id}/account` replaces a host's controller account and ends
+  the tokens of its drones.
+- **Drone forms of modules:** a package may carry `drones.json` (drone manifest schema, format 2),
+  the same section in `module.json` under `drones`; `pack.mjs` takes it from `i3cm/drones.json`. The
+  kernel checks it at install and load (`module.drones_invalid`).
+- **Features:** `GET /v1/version` names `features` (`cli-out`, `host-objects`, `operator-tenant`,
+  `solo-http`, `ui-pages`).
 
 ## 0.12.2 (unreleased)
 

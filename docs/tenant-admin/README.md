@@ -170,7 +170,13 @@ profiles and answers a token once (`GET /v1/profiles` lists the profiles of your
 profiles say. Attach `base:DroneConfig` to name the filters it works on and its worker (no
 credentials: they stay in the drone's environment).
 
-The control panel is the **Drones** page in the browser (shown to tenant administrators only) and
+A module that brings its own drone creates the account itself when you activate it:
+`drone:<module>-<form>`, without profiles. Give it the profiles the module's documentation names
+and its `base:DroneConfig`; the operator of the instance approves where it runs, and the drone gets
+its token on the host, never through you. While the operator runs it, the account cannot be
+deleted (`deployment.active`).
+
+The control panel is the **Drones** page in the browserThe control panel is the **Drones** page in the browser (shown to tenant administrators only) and
 `GET /v1/drones` in the API: state (active, idle, switched off), last contact, open locks, the
 queue per configured filter, the last errors with a hint, and the workers in use. **Switch off**
 stops a drone at once (its token no longer works, its locks are released, open event streams end

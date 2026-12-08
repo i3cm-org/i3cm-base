@@ -33,7 +33,9 @@ docker compose -f deploy/compose.yaml exec server i3cm-server init-tenant acme
 
 On a new instance, create the operator tenant first (`--operator`), then the tenants for business
 data. The operator tenant is where you work as the operator: its first person holds `base:operator`
-([tenants-and-modules.md](tenants-and-modules.md#the-operator-tenant)).
+([tenants-and-modules.md](tenants-and-modules.md#the-operator-tenant)). There you also record the
+hosts that run drones and approve the deployments modules ask for
+([tenants-and-modules.md](tenants-and-modules.md#hosts-and-deployments)).
 
 Each release from 0.12.1 on also publishes the image as `ghcr.io/i3cm-org/i3cm-base:<version>`
 (linux/amd64), signed with cosign; check it with cosign v2 (v3 looks for the signature
@@ -320,6 +322,11 @@ Checks that became stricter (a module that passed before may be refused on insta
   nothing else changes for existing tenants. Once it exists, **do not run older servers beside the
   new ones**: they issue tokens without the mark that keeps tokens made in a browser away from the
   operator routes.
+- **0.12.3:** the first start adds the tables of hosts and the bridge (`host_state`,
+  `host_generation`, `bridge_token`), a mark on tokens (provisional bridge tokens), and the types
+  `base:Host` and `base:Deployment`. Modules that bring drone forms request their deployments at
+  activation, and at the first start for modules already active; without an operator tenant they
+  request nothing until one exists and the server starts again.
 - **0.12.3:** a tenant token at `GET /v1/operator/ui/pages` answers 404 `rights.denied` instead of
   401, and the route exists without `I3CM_OPERATOR_TOKEN` (for people holding `base:operator`). A
   redeem secret that is not an invitation (`inv_…`) answers 409 `claim.invalid` instead of 401
@@ -532,7 +539,7 @@ log ends with a line `ready` that names address, version and revision.
 
 ## Checking an instance
 
-* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (`cli-out`, `operator-tenant`, `solo-http`, `ui-pages`).
+* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (`cli-out`, `host-objects`, `operator-tenant`, `solo-http`, `ui-pages`).
 * `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE), and
   the placements written by placement rules and by parts following their wholes since the start
   (`placementMovements`).

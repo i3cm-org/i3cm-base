@@ -174,6 +174,18 @@ DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'from_session') THEN ALTER TABLE token ADD COLUMN from_session boolean NOT NULL DEFAULT false; END IF; END $$;
 -- an operator session: the token it was opened with; it ends with it (revoked or expired)
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'parent') THEN ALTER TABLE token ADD COLUMN parent uuid; END IF; END $$;
+-- a token issued over the bridge for a drone and not yet acknowledged: valid at once, but the
+-- drone's previous tokens stay valid until it is acknowledged (first sign-in or ack)
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'provisional') THEN ALTER TABLE token ADD COLUMN provisional boolean NOT NULL DEFAULT false; END IF; END $$;
+-- hosts of the operator tenant: the controller's lock and its last report (never secrets)
+CREATE TABLE IF NOT EXISTS host_state (host uuid PRIMARY KEY, lock_holder text, lock_until timestamptz, report jsonb, reported_at timestamptz);
+-- the generation of the desired state of the hosts: rises with every change, never falls
+CREATE TABLE IF NOT EXISTS host_generation (id int PRIMARY KEY DEFAULT 1 CHECK (id = 1), generation bigint NOT NULL);
+INSERT INTO host_generation (id, generation) VALUES (1, 1) ON CONFLICT (id) DO NOTHING;
+-- tokens issued over the bridge: per deployment, the token in the drone's tenant, the reason, how
+-- often a provisional token was replaced, and when it was acknowledged or ended unacknowledged
+CREATE TABLE IF NOT EXISTS bridge_token (token uuid PRIMARY KEY, deployment uuid NOT NULL, tenant_id uuid NOT NULL, account uuid NOT NULL, reason text NOT NULL, issued_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, replaces int NOT NULL DEFAULT 0, acked_at timestamptz, ended_at timestamptz);
+CREATE INDEX IF NOT EXISTS bridge_token_deployment ON bridge_token (deployment, issued_at);
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'profile_right' AND column_name = 'cond') THEN ALTER TABLE profile_right ADD COLUMN cond text; END IF; END $$;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'txn' AND column_name = 'module') THEN

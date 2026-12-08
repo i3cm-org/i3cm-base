@@ -95,7 +95,7 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
     let auth = s.authenticate(&token).await?;
     // an operator session counts only at the operator routes
     if auth.kind == i3cm_store::operator::SESSION_KIND {
-        return Err(BaseError::new(ErrorKind::Unauthenticated, "auth.operator_session", "an operator session is valid only at /v1/operator/session, /v1/operator/tenants and /v1/operator/ui/pages").into());
+        return Err(BaseError::new(ErrorKind::Unauthenticated, "auth.operator_session", "an operator session is valid only at the operator routes (/v1/operator/…)").into());
     }
     let mut ctx = s.ctx(auth.tenant, auth.account).await?;
     ctx.show_hidden = h.contains_key(SHOW_HIDDEN);
@@ -213,9 +213,10 @@ struct Mods {
 
 /// What this kernel offers, for tools that start or drive it (`GET /v1/version`): `solo-http`
 /// (sign-in over local HTTP on a single-user installation), `cli-out` (`--out` of the command
-/// line), `operator-tenant` (operator tenant, `base:operator`, operator sessions), `ui-pages`
+/// line), `host-objects` (hosts, deployments and the bridge for drone tokens), `operator-tenant`
+/// (operator tenant, `base:operator`, operator sessions), `ui-pages`
 /// (`GET /v1/ui/pages`).
-pub const FEATURES: &[&str] = &["cli-out", "operator-tenant", "solo-http", "ui-pages"];
+pub const FEATURES: &[&str] = &["cli-out", "host-objects", "operator-tenant", "solo-http", "ui-pages"];
 
 /// The API with the WebAssembly runtime for module operations and hooks.
 pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {

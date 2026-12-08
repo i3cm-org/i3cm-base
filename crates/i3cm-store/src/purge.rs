@@ -46,6 +46,10 @@ impl Store {
                 .with("tenant", name)
                 .hint("repeat with --confirm <tenant name>"));
         }
+        // a tenant with an approved or running deployment stays until an operator stops it
+        if let Some(d) = self.active_deployment_of(&*tx, tenant, None).await? {
+            return Err(crate::hosts::deployment_active(d));
+        }
         let mut counts = BTreeMap::new();
         // the global lock order: objects, then admins, then leases, then the tenant clock; the tenant's object
         // rows are locked first so running orders of the tenant finish or wait

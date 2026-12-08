@@ -3,6 +3,7 @@
 
 pub mod catalog;
 pub mod checker;
+pub mod drones;
 pub mod error;
 pub mod fhirpath;
 pub mod hints;

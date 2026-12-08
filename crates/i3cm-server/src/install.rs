@@ -198,6 +198,9 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
                     "module.conditions_unsupported".into(),
                     format!("the profile {profile} has a right with a condition (`when`) or a minus sign; install a version of the module without them"),
                 )
+            } else if let Some(e) = drones_refused(part) {
+                // a drones section that does not fit the schema leaves this module out, not the start
+                Verdict::Drop(e.error_id.clone(), drones_hint(&e))
             } else if let Some(e) = part_pages_refused(part, &others) {
                 // a page naming what the catalog lacks leaves this module out, not the start
                 let hint = e.hint.clone().or_else(|| i3cm_core::hints::hint_for(&e.error_id).map(str::to_string)).unwrap_or_default();
@@ -268,6 +271,37 @@ fn part_pages_refused(part: &Catalog, others: &[&Catalog]) -> Option<i3cm_core::
     let profile_known = |name: &str| all().any(|c| c.modules.iter().any(|m| m.profiles.iter().any(|p| p.name == name)));
     let type_known = |name: &str| all().any(|c| c.types.iter().any(|t| t.name == name));
     part.modules.iter().find_map(|m| i3cm_core::pages::check_module_pages(m, &profile_known, &type_known).err())
+}
+
+/// Why the drones section of a module part is refused (`module.drones_invalid`), if it is.
+fn drones_refused(part: &Catalog) -> Option<i3cm_core::BaseError> {
+    part.modules.iter().find_map(|m| m.drones.as_ref().and_then(|d| i3cm_core::drones::check(d).err()))
+}
+
+fn drones_hint(e: &i3cm_core::BaseError) -> String {
+    let at = |k: &str| e.params.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    format!("{} (at {}: {}); fix drones.json of the module and pack it again", e.description, at("path"), at("reason"))
+}
+
+/// The drones section of a package: `module.json` carries it under `drones`, and the package holds
+/// the same section as `drones.json`; a section without the file, a file without the section, a
+/// difference between them or a section that does not fit the schema is `module.drones_invalid`.
+fn check_package_drones(part: &Catalog, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let section = part.modules.first().and_then(|m| m.drones.as_ref());
+    let file = match files.get("drones.json") {
+        Some(b) => Some(serde_json::from_slice::<serde_json::Value>(b).map_err(|e| anyhow::anyhow!("module.drones_invalid: drones.json of the package is not JSON: {e}"))?),
+        None => None,
+    };
+    match (section, file) {
+        (None, None) => Ok(()),
+        (Some(s), Some(f)) if *s == f => match i3cm_core::drones::check(s) {
+            Ok(()) => Ok(()),
+            Err(e) => bail!("module.drones_invalid: {}", drones_hint(&e)),
+        },
+        (Some(_), Some(_)) => bail!("module.drones_invalid: the drones section of module.json differs from drones.json of the package; pack the module again"),
+        (Some(_), None) => bail!("module.drones_invalid: module.json names a drones section, but the package holds no drones.json; pack the module again"),
+        (None, Some(_)) => bail!("module.drones_invalid: the package holds drones.json, but module.json carries no drones section; pack the module again"),
+    }
 }
 
 fn add_part(cat: &mut Catalog, part: Catalog) {
@@ -748,6 +782,8 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     if module == "base" || part.modules.len() != 1 {
         bail!("module.bad_part: a package holds exactly one module, and never the module base (it comes only with the kernel)");
     }
+    // the drone forms the package brings, checked before anything is written
+    check_package_drones(&part, &files)?;
     // a package for a later kernel is refused before anything is written
     if let Some((min, why)) = kernel_refused(&part) {
         if why == KERNEL_TOO_OLD {
