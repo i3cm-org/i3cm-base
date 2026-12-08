@@ -282,7 +282,7 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.10.0` (kernel 0.12.1): `may` takes a third parameter, the
+The WIT package is `i3cm:module@0.10.0` (kernel 0.12.2): `may` takes a third parameter, the
 fallback room of `create@ns:Type` asked on a model object (`option<string>`: a room id or the path of
 a room of the module; an unknown path is `room.unknown`). Components built against `0.9.0` keep
 running (`wit/compat/module-0.9.0.wit`); their `may` asks without a fallback. 0.9.0 (kernel 0.12)
@@ -312,7 +312,7 @@ a `create` with `sameRoomsAs` and `sameWholeAs` of that object would succeed (e.
 beside a completed one): create in each room the object lies in of its own, else in the fallback
 room (third parameter, 0.10.0; without one such an object gives `false`), and write on the
 object's whole, which must not be frozen nor take the new part deeper than four levels. The
-object must be readable. Since kernel 0.12.1 this holds for components of every WIT version; before,
+object must be readable. Since kernel 0.12.2 this holds for components of every WIT version; before,
 `may` asked for the object's room only. Both need create on the type and on each further type whose rows get a required attribute
 (a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;

@@ -2,7 +2,7 @@ package i3cm:module@0.10.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
 ///
-/// 0.10.0 (kernel 0.12.1): `may` takes a third parameter, the fallback room of
+/// 0.10.0 (kernel 0.12.2): `may` takes a third parameter, the fallback room of
 /// `create@ns:Type` asked on a model object. The kernel still runs components built against 0.9
 /// (`wit/compat/module-0.9.0.wit`), 0.8, 0.7 and 0.6.
 ///
