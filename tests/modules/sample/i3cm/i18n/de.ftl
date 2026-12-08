@@ -24,3 +24,6 @@ sample-recipients--label-_name = Mails nach Empfänger
 sample-recipients--sample-Mail-name = { $sender } - { $subject }
     .fallback = { $sender } - { $subject } ({ TIME($receivedAt) })
 sample-recipients--label-attachments = Anhänge
+sample-Mail--view-description = Von **{ $sender }**, empfangen { $receivedAt }
+sample-mailbox--sample-Mail--view-description = In der Ablage seit { $receivedAt }
+sample-Task--view-description = Aufgabe *{ $status }*

@@ -6,6 +6,21 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.1 (unreleased)
 
+- **Default views:** a type declares how its objects show in mixed lists: `@defaultView({ icon,
+  iconRule?, views? })` and `@iconWeight(n)` in the type, the description as the Markdown message
+  `<ns>-<Type>--view-description`, icons as SVG files in `i3cm/ui/icons/` (checked by `typecat`
+  against an allowlist: `icon.*`; carried in the catalog and the package; served without a token
+  under `/v1/ui/modules/<ns>/icons/`). An aspect may give its own icon per type (`icons`) and its
+  own description. `GET /v1/objects/{id}/default-views` and `POST /v1/objects/default-views` (at
+  most 200 ids) return per readable type an entry with icon, display name, description (attribute
+  values masked, so only the message carries mark-up) and the views that would show the object;
+  `all=true` adds the other readable types in the general view. The number of queries does not grow
+  with the number of objects. The base brings default views for rooms, persons, companies, groups,
+  accounts and memberships. `i3cm default-views` and `i3cm search` on the command line;
+  `renderDescription` in the UI library.
+- **Search hits carry `defaultViews`**, and **the search counts only types with a default view**
+  unless asked with `all=true`: a word found only in a type without a default view is not found by
+  default. Module authors: give the types whose content should be found a default view.
 - **Generators no longer rest over passing conflicts:** a run that meets `lock.held`,
   `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is logged as `conflict` and
   does not count toward the three failures that put a generator to rest. Occurrences of a module that

@@ -563,6 +563,31 @@ async fn wiki(args: &Args, admin: &Client, store: Option<&i3cm_server::i3cm_stor
     }), admin.clone())
     .await?;
     reads.insert("grep_trigram".into(), r);
+    // default views of mails: 25 and 200 at once, one object, a search page that carries them
+    let mut ids: Vec<Uuid> = admin.list("sample:Mail", &ListQuery { limit: Some(100), ..Default::default() }).await?.into_iter().map(|s| s.id).collect();
+    if let Some(&last) = ids.last() {
+        ids.extend(admin.list("sample:Mail", &ListQuery { limit: Some(100), after: Some(last), ..Default::default() }).await?.into_iter().map(|s| s.id));
+    }
+    let ids = Arc::new(ids);
+    for (name, k) in [("default_views_25", 25usize), ("default_views_200", 200)] {
+        let ids = ids.clone();
+        let r = bench(name, reqs, args.read_concurrency, query(move |c: Client| {
+            let ids = ids.clone();
+            async move {
+                c.default_views(&ids[..k.min(ids.len())], false, None).await?;
+                Ok(())
+            }
+        }), admin.clone())
+        .await?;
+        reads.insert(name.into(), r);
+    }
+    let one = ids.first().copied().context("no mails written")?;
+    let r = bench("default_view_one", reqs, args.read_concurrency, query(move |c: Client| async move {
+        c.get_q_value(&format!("/objects/{one}/default-views"), &[]).await?;
+        Ok(())
+    }), admin.clone())
+    .await?;
+    reads.insert("default_view_one".into(), r);
     let mut mixed = serde_json::Value::Null;
     if args.mixed_seconds > 0 {
         mixed = mixed_run(args, admin, corpus.clone(), texts.clone()).await?;

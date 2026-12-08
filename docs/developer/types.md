@@ -44,6 +44,8 @@ export class JournalLine {
   type cannot be frozen; the base's rooms, groups, memberships and accounts carry it; in a module
   not on attachable types, `nofreeze.attachable`, nor on a part of a type without it,
   `nofreeze.part`). `@autoFreeze` and `@noFreeze` in one line of inheritance are `freeze.conflict`.
+  `@defaultView({...})` and `@iconWeight(n)` describe how objects of the type show in mixed lists
+  (see [Default views](#default-views)).
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
   on the end state of an order), `@searchable` (the value goes into the full-text search with weight
   B; `@searchable("A")` to `@searchable("D")` choose the weight, A ranks highest; only on string,
@@ -89,6 +91,77 @@ export class JournalLine {
 
 `i18n/<lang>.ftl` holds `<ns>-<Type>-name` and `<ns>-<Type>-description`; variables are the
 attributes of the type and its supertypes. The API picks the language from `Accept-Language`.
+`<ns>-<Type>--view-description` is the description of the default view (Markdown, see
+[Default views](#default-views)).
+
+## Default views
+
+A type can bring a **default view**: how an object of it shows in a mixed list (the hits of the
+search, the header of a viewer, any list of objects): an icon, the display name, a description in
+Markdown and the views it can be opened in. It only shows; what is found is decided by the search.
+
+```ts
+@ns("mail")
+@defaultView({
+  icon: "mail.svg",                                                    // i3cm/ui/icons/mail.svg
+  iconRule: { attr: "status", map: { open: "mail-open.svg", done: "mail-done.svg" } },  // optional
+  views: ["mail:threads", "mail:mailbox"],                             // optional
+})
+@iconWeight(500)
+export class Mail { … }
+```
+
+```ftl
+mail-Mail-name = { $subject }
+mail-Mail--view-description = From **{ $sender }**, received { $receivedAt }
+```
+
+* `icon` (required) names an SVG file of the module's `i3cm/ui/icons/`. `iconRule` picks another
+  file by the value of an enumeration of the type or a supertype (not of a part or a reference
+  target); a value without an entry in `map` shows `icon`. The server serves the files without a
+  token under `/v1/ui/modules/{path}` as `<ns>/icons/<file>.svg` (the base's under `base`).
+* `typecat` checks every file of `ui/icons/` against an allowlist and refuses it otherwise: only
+  `.svg` files (`icon.not_svg`), at most 32 KiB (`icon.too_large`), the elements of plain vector
+  icons (`svg`, `g`, `path`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `rect`, `title`,
+  `desc`, `defs`, `symbol`, `use`, `clipPath`, `mask`, gradients and `stop`; no `script`, `style`,
+  `image`, `foreignObject`, text, DOCTYPE or CDATA: `icon.element`), presentation and geometry
+  attributes only (no `style`, no event handlers: `icon.attribute`), references only inside the file
+  (`#id`, `url(#id)`: `icon.external`). A colour other than `currentColor` or `none` is the warning
+  `icon.color`: the frame gives the colour. A file named in `icon`, `iconRule` or an aspect's
+  `icons` that is not a checked file of the module is `icon.missing`. The checked files travel in
+  the catalog (`icons` of the module).
+* `@iconWeight(n)`, 0 to 1000 (default 0, else `defaultView.icon_weight`), orders the entries of
+  an object (and with them its icons), highest first, then by type name.
+* `views` names aspects of the module or of a module in its `requires` (`defaultView.view_unknown`)
+  whose entry type is the type or a supertype (`defaultView.view_type`), each once
+  (`defaultView.view_duplicate`). An entry offers a view only where the view would show the object
+  to the caller: the module of the view is active, the object carries the entry type (or a
+  subtype), matches `entry.where`, is readable and not deleted. Its label is the display name of
+  the view (`<aspect>--label-_name`).
+* The name is the display name (`<ns>-<Type>-name`). The description is the message
+  `<ns>-<Type>--view-description` with the attributes of the type and its supertypes as variables
+  (as `-name`), else that of the nearest supertype, else empty; `-description` stays plain text
+  for trees and type lists. It is Markdown (paragraphs, lists, emphasis, code; no images, tables,
+  HTML or links to objects). Every attribute value is inserted as text: a backslash goes before
+  each ASCII punctuation character and white space becomes one space, so a value cannot emphasise,
+  link or start a block; the mark-up comes from the message alone. A language that names the type
+  needs the description too (`defaultView.text_missing`); a language without it shows the English
+  one. An aspect overrides it as the name: `<ns>-<aspect>--<ns>-<Type>--view-description`.
+* An aspect may give its own icon per type (`icons: { "ns:Type": "file.svg" }`, a file of the
+  aspect's module, also for types of other modules). Asked in that aspect, it replaces the type's
+  icon and `iconRule`; each type keeps one icon, the icons of an object's types stand side by side.
+* A subtype without its own `@defaultView` (and `@iconWeight`) has the one of its nearest
+  supertype; its own replaces it completely. Types brought along (`@brings`, `@imprintsOn`) have
+  entries of their own.
+* Types without a default view are left out of the lists and do not count in the search unless the
+  caller asks for `all=true` (they then show in the general view: no icon, the name, no
+  description, no views). A type whose content should be found needs a default view.
+* The base brings default views for `base:Room`, `base:Person`, `base:Company`, `base:Group`,
+  `base:PersonAccount`, `base:AgentAccount`, `base:DroneAccount` and `base:GroupMembership`
+  (names and assignments only, no secrets); `base:DroneConfig` has none.
+
+The API: `GET /v1/objects/{id}/default-views` and `POST /v1/objects/default-views` (see the API
+reference).
 
 ## Profiles
 

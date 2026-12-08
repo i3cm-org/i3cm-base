@@ -45,7 +45,7 @@ is no build step and no server-side rendering. Deploying is copying the director
 `index.html` is the **frame** of the base: sign-in, theme, tree, detail pane and the web components
 modules rely on. The frame speaks the browser's language where it has texts (German, otherwise
 English) and asks the API for error hints in that same language (`Accept-Language`), so a page does
-not mix languages; display names of types and views follow the instance's `I3CM_LANG`. Texts of
+not mix languages; display names of types and views follow the browser's `Accept-Language` too. Texts of
 modules follow the browser's language with a fallback to its base language and then English
 (`translator` in `@i3cm/ui`). Each module delivers **one** file `modules/<namespace>.html` with
 `<template>` elements (no data) and, if it needs them, its own components (below). The frame loads
@@ -116,7 +116,7 @@ A module may bring its own web components and further code for the browser:
   message names the module above the tree (no silent fallback); the rest of the UI keeps working.
 * **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
   `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire`,
-  `open`/`objectHref` (below), `toolPageTitle`, `pageHref`, `renderMarkdown`/`splitFrontMatter`,
+  `open`/`objectHref` (below), `toolPageTitle`, `pageHref`, `renderMarkdown`/`renderDescription`/`splitFrontMatter`,
   `fetchAll`/`loadBatches` (see below) and
   `registerFileAction({ label, applies, run, module?, labelKey? })`: a button next to the files of an
   object where `applies({ id, name, api })` is (or resolves to) true; `run({ id, name, api, show })` may
@@ -170,6 +170,13 @@ A module may bring its own web components and further code for the browser:
   Index view); without it they are shown as text. `t` translates the frame's note on links that are
   not opened ("This link is not opened here."); without it, or with a module's `t` that lacks that
   text, the note stays English. Example: `box.append(renderMarkdown(splitFrontMatter(md).body))`.
+* **Descriptions of default views:** `renderDescription(md)` renders the `description` of a
+  [default view](api.md#default-views) in the mode "description": paragraphs, lists, emphasis and
+  code; links show their label, images their alternative text, tables their source, `[[target]]`
+  stays text. The kernel has masked the attribute values in it, so only the module's message
+  carries mark-up. The entry's `icon` is an address of `GET /v1/ui/modules/{path}` (no token);
+  show it as an image (`<img>`, never inline), in the size of the line. The frame's lists do not use
+  the default views yet.
 * **Long lists:** `fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {})` resolves to
   `{ items, truncated }`. It is for list routes paged with `offset` and `limit`: the lists of a
   type (`GET /v1/types/{type}/objects`) and of a reference end

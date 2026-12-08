@@ -210,6 +210,47 @@ impl I18n {
         self.render(lang, &id, attrs).or_else(|| self.render(DEFAULT_LANG, &id, attrs))
     }
 
+    /// Whether a language has a name message for a type (`<ns>-<Type>-name`).
+    pub fn has_name(&self, lang: &str, type_name: &str) -> bool {
+        self.bundles.get(lang).is_some_and(|b| b.has_message(&format!("{}-name", type_name.replace(':', "-"))))
+    }
+
+    /// A message rendered as Markdown: every attribute value masked (see [`mask_markdown`]), the
+    /// lines of the message kept (trailing blanks cut).
+    fn render_markdown(&self, lang: &str, id: &str, attrs: &Map<String, Value>) -> Option<String> {
+        let b = self.bundles.get(lang)?;
+        let pattern = b.get_message(id)?.value()?;
+        let mut args = FluentArgs::new();
+        for (k, v) in attrs {
+            args.set(k.clone(), mask_markdown(&display(v)));
+        }
+        let mut errs = vec![];
+        let s = b.format_pattern(pattern, Some(&args), &mut errs);
+        Some(s.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim().to_string())
+    }
+
+    /// The description of a default view (Markdown): `<ns>-<Type>--view-description` of the type
+    /// or, without one, of the nearest supertype (`chain`: the type first, then its supertypes); in
+    /// an aspect its `<aspect>--<ns>-<Type>--view-description` first. In `lang`, else in the
+    /// default language; empty without any.
+    pub fn view_description(&self, aspect: Option<&str>, lang: &str, chain: &[&str], attrs: &Map<String, Value>) -> String {
+        let langs = if lang == DEFAULT_LANG { vec![lang] } else { vec![lang, DEFAULT_LANG] };
+        for l in langs {
+            for t in chain {
+                let t = t.replace(':', "-");
+                if let Some(a) = aspect {
+                    if let Some(x) = self.render_markdown(l, &format!("{}--{t}--view-description", a.replace(':', "-")), attrs) {
+                        return x;
+                    }
+                }
+                if let Some(x) = self.render_markdown(l, &format!("{t}--view-description"), attrs) {
+                    return x;
+                }
+            }
+        }
+        String::new()
+    }
+
     /// (display name, description) of a type part.
     pub fn names(&self, lang: &str, type_name: &str, attrs: &Map<String, Value>) -> (String, String) {
         let base = type_name.replace(':', "-");
@@ -217,6 +258,26 @@ impl I18n {
         let desc = self.render(lang, &format!("{base}-description"), attrs).unwrap_or_default();
         (name, desc)
     }
+}
+
+/// A value inserted into a Markdown text (the description of a default view) as plain text: a
+/// backslash before every ASCII punctuation character, so no value can emphasise, link, quote,
+/// start a list or a heading, or carry HTML; any run of white space (line breaks included)
+/// becomes one space, so no value starts a new block. The mark-up comes from the message alone.
+pub fn mask_markdown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for c in word.chars() {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A time zone setting: an IANA name with summer time (`Europe/Berlin`), or a fixed offset from
@@ -346,5 +407,19 @@ mod zone_tests {
             time_in("2026-07-15T22:30:00Z", &Zone::Offset(3600)),
             "23:30"
         );
+    }
+}
+
+#[cfg(test)]
+mod markdown_tests {
+    use super::mask_markdown;
+
+    #[test]
+    fn values_in_markdown_are_masked() {
+        assert_eq!(mask_markdown("**bold** [[x]]"), r"\*\*bold\*\* \[\[x\]\]");
+        assert_eq!(mask_markdown("[x](/_id/1) `code` <script>"), r"\[x\]\(\/\_id\/1\) \`code\` \<script\>");
+        assert_eq!(mask_markdown("  # a\n\n- b\r\n1. c\tö "), r"\# a \- b 1\. c ö");
+        assert_eq!(mask_markdown("&amp; \\"), r"\&amp\; \\");
+        assert_eq!(mask_markdown(""), "");
     }
 }

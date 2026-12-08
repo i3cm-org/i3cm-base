@@ -15,6 +15,16 @@ base-GroupMembership-description = Zugehörigkeit zu einer Gruppe
 base-Room-name = Raum { $name }
 base-Room-description = Raum
 
+## Default views (descriptions in Markdown; values are inserted as text)
+base-Person--view-description = Person **{ $firstName } { $lastName }**
+base-Company--view-description = Gesellschaft **{ $name }**
+base-Group--view-description = Gruppe von Rechteträgern **{ $name }**
+base-PersonAccount--view-description = Zugang einer Person
+base-AgentAccount--view-description = Zugang eines Agenten
+base-DroneAccount--view-description = Zugang einer Drohne
+base-GroupMembership--view-description = Zugehörigkeit zu einer Gruppe
+base-Room--view-description = Raum **{ $name }**
+
 ## Built-in views
 base--label-_id = Nach Kennung
 base--label-_type = Nach Typ

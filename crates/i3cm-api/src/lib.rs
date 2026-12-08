@@ -341,6 +341,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/catalog", get(catalog))
         .route("/v1/objects", post(create))
         .route("/v1/objects/batch", post(objects_batch))
+        .route("/v1/objects/default-views", post(default_views_batch))
+        .route("/v1/objects/{id}/default-views", get(default_views_one))
         .route("/v1/objects/{id}", get(object).patch(update).delete(remove))
         .route("/v1/objects/{id}/types/{t}", post(attach).delete(detach))
         .route("/v1/objects/{id}/move", post(move_object))
@@ -452,6 +454,22 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) ->
     let not_found = || (StatusCode::NOT_FOUND, Json(json!({"error_id": "ui.not_found", "description": "no such file in the modules' UI", "hint": "module code is served as modules/<ns>/<file>.js, templates as modules/<ns>.html", "params": {"path": path}}))).into_response();
     if !ok || ctype.is_empty() {
         return not_found();
+    }
+    // icons (`<ns>/icons/<file>.svg`) as typecat checked them, from the catalog of the loaded
+    // modules (the base's too); as images that cannot run anything even when opened on their own
+    if let [module, "icons", file] = path.split('/').collect::<Vec<_>>()[..] {
+        if let Some(svg) = store.model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.icons.get(file)) {
+            return (
+                [
+                    (header::CONTENT_TYPE, "image/svg+xml"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+                ],
+                svg.clone(),
+            )
+                .into_response();
+        }
     }
     // the resolved file must stay inside the UI directory (no link pointing out of it)
     let base = dev::modules_dir().join("ui");
@@ -902,6 +920,51 @@ async fn objects_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<Batch
         out.push(o);
     }
     Ok(Json(json!({ "objects": out, "missing": missing })))
+}
+
+/// The language of the texts in an answer (`Content-Language`).
+fn content_language(resp: &mut Response, lang: &str) {
+    if let Ok(v) = axum::http::HeaderValue::from_str(lang) {
+        resp.headers_mut().insert(header::CONTENT_LANGUAGE, v);
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DefaultViewQuery {
+    #[serde(default)]
+    all: bool,
+    aspect: Option<String>,
+}
+
+/// `GET /v1/objects/{id}/default-views?all=&aspect=`: the default views of one object; an object
+/// the caller may not read is `404 object.not_found`.
+async fn default_views_one(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(q): Query<DefaultViewQuery>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let v = s.default_views(&r.ctx, &[id], q.all, q.aspect.as_deref(), &r.lang).await?;
+    let Some(o) = v.objects.into_iter().next() else {
+        return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()).into());
+    };
+    let mut resp = Json(json!({"id": o.id, "entries": o.entries})).into_response();
+    content_language(&mut resp, &r.lang);
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct DefaultViewsBody {
+    ids: Vec<Uuid>,
+    #[serde(default)]
+    all: bool,
+    aspect: Option<String>,
+}
+
+/// `POST /v1/objects/default-views {"ids", "all"?, "aspect"?}`: the default views of at most 200
+/// objects, in the order asked; reads only.
+async fn default_views_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<DefaultViewsBody>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let v = s.default_views(&r.ctx, &b.ids, b.all, b.aspect.as_deref(), &r.lang).await?;
+    let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
+    content_language(&mut resp, &r.lang);
+    Ok(resp)
 }
 
 async fn update(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<UpdateBody>) -> R<Json<Value>> {
@@ -1521,6 +1584,8 @@ struct SearchParams {
     after: Option<String>,
     #[serde(default)]
     prefix: bool,
+    #[serde(default)]
+    all: bool,
 }
 
 /// `GET /v1/search?q=…`: full-text search over the objects the caller may read, best first; the
@@ -1540,12 +1605,15 @@ async fn search(State(s): State<Store>, h: HeaderMap, Query(p): Query<SearchPara
         limit: p.limit.unwrap_or(20),
         after: p.after,
         prefix: p.prefix,
+        all: p.all,
+        views: true,
     };
     if !(1..=100).contains(&q.limit) {
         return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 100").with("limit", q.limit).into());
     }
     let res = s.search(&r.ctx, &q, &r.lang).await?;
     let mut resp = Json(res.body).into_response();
+    content_language(&mut resp, &r.lang);
     if let Some(n) = res.next.and_then(|n| axum::http::HeaderValue::from_str(&n).ok()) {
         resp.headers_mut().insert("i3cm-next", n);
     }
