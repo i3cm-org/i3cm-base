@@ -149,7 +149,8 @@ async fn rebuilt(e: &Env) {
 }
 
 fn q(text: &str) -> SearchQuery {
-    SearchQuery { q: text.into(), ..Default::default() }
+    // every type counts here; the default views decide what counts without `all` (defaultview.rs)
+    SearchQuery { q: text.into(), all: true, ..Default::default() }
 }
 
 /// The ids of the hits of a search (one page).
