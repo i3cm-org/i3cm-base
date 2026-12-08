@@ -184,6 +184,29 @@ impl Subject {
         self.guardian && self.account.is_nil()
     }
 
+    /// Whether `me` holds `art` anywhere at all, on any type (the guardian role holds every art).
+    pub fn holds_anywhere(&self, art: Art) -> bool {
+        self.guardian || self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()).any(|r| r.sign == Sign::Plus && (r.arts.contains(&art) || r.arts.contains(&Art::All)))
+    }
+
+    /// The types named by plus rights of `me` that cover `art` (`*` among them for a right on
+    /// every type), each once.
+    pub fn types_with(&self, art: Art) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for r in self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()) {
+            if r.sign != Sign::Plus || !(r.arts.contains(&art) || r.arts.contains(&Art::All)) {
+                continue;
+            }
+            for t in &r.types {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     pub fn may(&self, art: Art, type_name: &str, places: &Places) -> bool {
         self.decide(art, type_name, places).allowed()
     }

@@ -82,6 +82,8 @@ generator-too_many = lösche einen Generator, den du nicht mehr brauchst
 generator-too_many_templates = fasse Vorlagen zusammen oder lege einen zweiten Generator an
 group-unit = nimm eine Einheit als Einheit der Gruppe
 group-unsupported_attribute = gruppiere nach einem Attribut, das die Liste unterstützt
+hide-inherited = das Objekt ist über sein Ganzes verborgen: zeige das Ganze wieder an oder nimm das Objekt aus ihm heraus
+hide-structural = verbirg die Objekte, die die Daten tragen; Räume, Gruppen, Konten, Zuweisungen und Modulobjekte bleiben sichtbar
 i18n-duplicate = entferne die doppelte Meldung aus den Übersetzungen des Moduls und packe es neu
 i18n-lang = benenne Übersetzungsdateien nach dem Sprachcode, z. B. de.ftl
 i18n-parse = korrigiere die Fluent-Syntax in den Übersetzungen des Moduls und packe es neu
@@ -123,7 +125,7 @@ lock-source = sperre Objekte über Kennungen oder über einen Filter, nicht beid
 lock-too_many = gib Sperren frei, die du nicht mehr brauchst
 lock-unknown = die Sperre ist abgelaufen oder freigegeben; sperre die Objekte neu
 module-active = deaktiviere das Modul zuerst in jedem Mandanten
-module-bad_art = frage mit read, write, remove, delete, freeze, derive, history oder create@ns:Typ (write@ns:Typ fragt nach einem Typ)
+module-bad_art = frage mit read, write, remove, delete, freeze, derive, history, hide oder create@ns:Typ (write@ns:Typ fragt nach einem Typ)
 module-bad_op = rufe eine Operation auf, die das Modul erklärt
 module-catch_up_value = gib dem neuen Pflichtattribut einen Wert für bestehende Objekte
 module-content_too_large = sende große Originale als Uploads in Teilen
@@ -177,6 +179,7 @@ path-ambiguous = nenne den Typ des Schritts ausdrücklich
 path-arguments = übergib so viele Argumente, wie die Funktion nimmt
 path-bad_filter = schreibe den Filter in der dokumentierten Filtersprache
 path-bad_room_step = führe den Pfad vom Raum weiter zu den Personen, etwa _room.roomProject.projectMembers = %me
+path-hidden_in_catalog = filtere auf `_hidden` in einer Abfrage (where=) mit dem Recht `hide`; ein Filter des Katalogs kann nicht davon abhängen
 path-function_not_allowed = nimm hier nur erlaubte Funktionen
 path-rights_form = Rechtspfade haben nur die dokumentierten Formen
 path-syntax = prüfe die Pfadsyntax an der Doku der Filtersprache
@@ -205,6 +208,7 @@ qr-too_large = kürze den Text oder die Felder der Überweisung; ein Text passt 
 query-bad_after = gib den after-Wert an, den die vorige Seite geliefert hat
 query-bad_filter = schreibe where= in der dokumentierten Filtersprache
 query-path_not_allowed = filtere hier auf Attribute des gelisteten Typs
+query-hidden_needs_right = nur wer das Recht `hide` hat, filtert auf `_hidden`; lass es weg
 query-unknown_attribute = nimm ein Attribut des gelisteten Typs
 reference-bad_id = gib die Kennung der Verknüpfung an (eine UUID)
 reference-inherits_any = erbe Rechte nur von einem benannten Typ: gib der Referenz einen Zieltyp statt *

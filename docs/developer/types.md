@@ -66,7 +66,7 @@ export class JournalLine {
   the referenced whole: parts lie in every room the whole lies in (they may have
   rooms of their own in addition) and are deleted with it. A part always takes the rights the
   caller has on the whole (catalog `"inheritRights": true` on every `@partOf`): `read`, `write`,
-  `delete`, `freeze`, `derive` and `history`, never `create`, `place`, `remove` or `grant`; over a
+  `delete`, `freeze`, `hide`, `derive` and `history`, never `create`, `place`, `remove` or `grant`; over a
   chain of parts up to four levels; a block on the part's type still stops it. Freezing a whole
   freezes its parts. `typecat check` warns `partOf.rights_widened` for a `@partOf` without
   `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
@@ -191,7 +191,8 @@ export const profiles: ProfileDef[] = [
 ```
 
 `sign`: `+` or `block`. `art`: read, write (includes read), create, place, remove, delete, grant,
-freeze, derive, history (see [profiles and rights](../tenant-admin/profiles-and-rights.md)).
+freeze, derive, history, hide (see [profiles and rights](../tenant-admin/profiles-and-rights.md));
+`*` names every art, `hide` among them.
 `types`: type names or `*`. `room`: `root`, a room path of the module, `park` (or a path under it),
 or a room of a module in `requires`; without `room` the right acts only where the profile is
 assigned (see [modules](modules.md#rooms-the-park-room-and-profiles)). `includes` lists profiles that

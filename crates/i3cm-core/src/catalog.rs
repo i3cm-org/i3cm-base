@@ -406,6 +406,8 @@ pub enum Art {
     Derive,
     /// Read earlier versions of an object.
     History,
+    /// Hide an object and show it again, and see hidden objects.
+    Hide,
     /// Every art (`*` in a profile): expanded into [`Art::EVERY`] when rights are loaded.
     #[serde(rename = "*")]
     All,
@@ -413,11 +415,11 @@ pub enum Art {
 
 impl Art {
     /// Every art a right can name, without the joker.
-    pub const EVERY: [Art; 10] = [Art::Read, Art::Write, Art::Create, Art::Place, Art::Remove, Art::Delete, Art::Grant, Art::Freeze, Art::Derive, Art::History];
+    pub const EVERY: [Art; 11] = [Art::Read, Art::Write, Art::Create, Art::Place, Art::Remove, Art::Delete, Art::Grant, Art::Freeze, Art::Derive, Art::History, Art::Hide];
 
     /// Arts checked on an object (not on a room or a type): a part takes them from its whole.
     pub fn on_object(&self) -> bool {
-        matches!(self, Art::Read | Art::Write | Art::Delete | Art::Freeze | Art::Derive | Art::History)
+        matches!(self, Art::Read | Art::Write | Art::Delete | Art::Freeze | Art::Derive | Art::History | Art::Hide)
     }
 
     /// The arts of a right with the joker `*` expanded, each once.
@@ -440,6 +442,7 @@ impl Art {
             Art::Freeze => "freeze",
             Art::Derive => "derive",
             Art::History => "history",
+            Art::Hide => "hide",
             Art::All => "*",
         }
     }
@@ -680,6 +683,12 @@ pub struct Model {
 /// How many levels of wholes a part takes its rights from (part of a part of …): a part deeper
 /// down still lies where its wholes lie, but needs rights of its own.
 pub const INHERIT_DEPTH: usize = 4;
+
+/// How far down parts take the hidden state of their whole: four times as far as rights reach,
+/// so a part is hidden with its whole however its chain mixes part types (each nesting up to
+/// [`INHERIT_DEPTH`] levels); the bound also ends a cycle of part references. A part further
+/// down is not hidden through that whole.
+pub const HIDDEN_DEPTH: usize = 4 * INHERIT_DEPTH;
 
 /// One origin of the placements a part has through its wholes: `whole:<reference>:<level>`, and
 /// the whole types up the chain whose rights reach a placement of that origin.

@@ -394,6 +394,83 @@ fn written_hides_what_the_carrier_wrote_for_the_caller() {
 
 /// `_written` judges at most 1000 links one by one; beyond that the lists are cut and the report
 /// says `truncated`.
+/// Hiding as the module's carrier records the carrier and, on whose behalf, the caller; hooks
+/// on `hide` and `unhide` run after the operation; events of a hidden object reach only a
+/// subscriber who asks for hidden objects.
+#[test]
+fn hide_as_carrier_runs_hooks_and_silences_events() {
+    rt().block_on(async {
+        let (model, _) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        for p in ex["profiles"].as_array_mut().unwrap() {
+            if p["name"] == "example:writer" || p["name"] == "writer" {
+                p["rights"][0]["art"].as_array_mut().unwrap().push(json!("hide"));
+            }
+        }
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "hide", "phase": "after", "op": "onEnter"}));
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "unhide", "phase": "after", "op": "onLeave"}));
+        let p = model.with_file_name("catalog-hide.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        let e = Env::with_catalog(&p, &db_named("hide_hooks")).await;
+        e.activate().await;
+        let admin = e.store.account_by_login(e.tenant, "admin").await.unwrap().to_string();
+        let system = e.store.module_carrier(e.tenant, "example", "example:system").await.unwrap().to_string();
+        let (_, v) = e.get("/v1/filters/example:open/events").await;
+        let head = v["next"].as_i64().unwrap();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "spam", "status": "open"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "o", "types": {"example:Note": {"title": "ham", "status": "done"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+
+        // the carrier hides on behalf of the caller of the operation
+        let (code, v) = e.op("orderAsSystem", json!({"order": {"ops": [{"op": "hide", "id": n, "reason": "spam"}]}})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, o) = e.get(&format!("/v1/objects/{n}")).await;
+        assert_eq!(code, 200, "the administrator holds hide: {o}");
+        assert_eq!((o["hidden"]["by"].as_str(), o["hidden"]["onBehalfOf"].as_str(), o["hidden"]["reason"].as_str()), (Some(system.as_str()), Some(admin.as_str()), Some("spam")), "{o}");
+        assert!(o["hidden"]["at"].is_string(), "{o}");
+        assert!(e.notes().await.contains(&format!("enter {n}")), "the hook on hide ran");
+
+        // the enter event of the hidden note: only with hidden=true
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={head}&wait=1")).await;
+        assert!(!v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n)), "{v}");
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={head}&wait=1&hidden=true")).await;
+        assert!(v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n) && x["kind"] == "enter"), "{v}");
+
+        // the carrier lists the hidden note only when the caller holds hide and asks for it
+        let found = |v: &Value| v["ids"].as_array().unwrap().iter().any(|x| x == &json!(n));
+        let (code, v) = e.post("/v1/modules/example/ops/queryAsSystem?hidden=true", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(found(&v), "the administrator holds hide: {v}");
+        let (_, v) = e.op("queryAsSystem", json!({})).await;
+        assert!(!found(&v), "without hidden=true: {v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "p", "types": {"base:Person": {"firstName": "N", "lastName": "H"}, "base:PersonAccount": {"login": "nohide"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let pid = v["created"]["p"].as_str().unwrap().to_string();
+        let (_, t) = e.post("/v1/tokens", json!({"account": pid})).await;
+        let ptoken = t["token"].as_str().unwrap().to_string();
+        let r = e.http.post(format!("{}/v1/modules/example/ops/queryAsSystem?hidden=true", e.base)).bearer_auth(&ptoken).json(&json!({})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        assert_eq!(code, 200, "{v}");
+        assert!(!v["ids"].as_array().unwrap().is_empty(), "the carrier finds the other notes: {v}");
+        assert!(!found(&v), "a caller without hide gets nothing hidden through the carrier: {v}");
+
+        // showing it again runs the hook on unhide and the note enters `open` again
+        let (_, v) = e.get("/v1/filters/example:open/events").await;
+        let before_unhide = v["next"].as_i64().unwrap();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unhide", "id": n}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={before_unhide}&wait=2")).await;
+        assert!(v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n) && x["kind"] == "enter"), "an enter on unhide: {v}");
+        let (_, o) = e.get(&format!("/v1/objects/{n}")).await;
+        assert!(o.get("hidden").is_none_or(Value::is_null), "{o}");
+        assert!(e.notes().await.contains(&format!("leave {n}")), "the hook on unhide ran");
+    });
+}
+
 #[test]
 fn written_cuts_more_than_1000_links() {
     rt().block_on(async {

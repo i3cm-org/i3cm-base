@@ -195,6 +195,10 @@ pub struct ObjectView {
     /// The version in which the object was frozen.
     #[serde(rename = "frozenVersion", default)]
     pub frozen_version: Option<i64>,
+    /// Hidden (only a caller with the right `hide` reads it then): when, by whom, on whose
+    /// behalf and why; `inheritedFrom` names the whole it is hidden through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<crate::rights::Hidden>,
 }
 
 /// A room an object lies in and the origin of that placement.
@@ -350,13 +354,26 @@ impl Store {
         // `me` may always read its own login parts (me can always be queried after login)
         let own = id == ctx.me();
         let path = st.places.clone();
+        // a hidden object (as it is now, also when read at an earlier version) exists only for a
+        // caller who may hide it
+        let mut hidden = if ctx.hides { self.hidden_of(c, ctx, id).await? } else { None };
+        if hidden.is_some() && !self.may_hide(c, ctx, id, &path, &types_of(c, ctx.tenant, id, None).await?).await? {
+            return Err(nf());
+        }
+        // the whole it is hidden through is named only to a caller who may read the whole
+        if let Some(h) = hidden.as_mut()
+            && let Some(w) = h.from
+            && !self.readable_on(c, ctx, w).await?
+        {
+            h.from = None;
+        }
         let mut set = types_of(c, ctx.tenant, id, at).await?;
         set.retain(|t, _| !ctx.inactive.contains(i3cm_core::Model::module_of(t)));
         let tables = self.model.table_types(&set.keys().cloned().collect());
         let mut parts = vec![];
         let mut readable: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
         for t in &tables {
-            if !((own && self.model.is_a(t, "base:Carrier")) || self.may_obj(c, ctx, Art::Read, t, &path, id).await?) {
+            if !((own && self.model.is_a(t, "base:Carrier")) || self.may_obj_raw(c, ctx, Art::Read, t, &path, id).await?) {
                 continue;
             }
             if let Some(attrs) = self.row_json(c, ctx.tenant, id, t, at).await? {
@@ -495,7 +512,7 @@ impl Store {
         }
         // the first visible room; none visible: no room (a room the caller may not read is not named)
         let room = rooms.first().copied();
-        Ok(ObjectView { id, room, rooms, placements, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version, frozen: frozen_version.is_some(), frozen_version })
+        Ok(ObjectView { id, room, rooms, placements, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version, frozen: frozen_version.is_some(), frozen_version, hidden })
     }
 
     /// The type that names an object: an attached (not implied) type that is not a facet of
@@ -765,10 +782,11 @@ impl Store {
         Ok((refs_out, truncated))
     }
 
-    /// Whether the caller can read the object at all.
+    /// Whether the caller can read the object at all, as an entry of a list (a hidden object
+    /// only with `hidden=true`).
     async fn readable<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
         match self.view(c, ctx, id, None, "en").await {
-            Ok(v) => Ok(!v.deleted),
+            Ok(v) => Ok(!v.deleted && (v.hidden.is_none() || self.lists_hidden(ctx, v.types.iter().map(|t| t.type_name.as_str())))),
             Err(e) if e.kind == i3cm_core::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
@@ -805,9 +823,11 @@ impl Store {
         Ok((found, missing))
     }
 
+    /// An object as an entry of a list: none when the caller cannot read it, or it is hidden and
+    /// the list does not ask for hidden objects (`hidden=true`).
     pub(crate) async fn summary<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, lang: &str) -> Result<Option<Summary>> {
         match self.view(c, ctx, id, None, lang).await {
-            Ok(v) if !v.deleted => Ok(Some(Summary {
+            Ok(v) if !v.deleted && (v.hidden.is_none() || self.lists_hidden(ctx, v.types.iter().map(|t| t.type_name.as_str()))) => Ok(Some(Summary {
                 id,
                 display_name: self.main_type(&v.types).map(|t| t.display_name.clone()).unwrap_or_default(),
                 types: v.types.iter().map(|t| t.type_name.clone()).collect(),
@@ -855,8 +875,9 @@ impl Store {
         let tables = self.model.table_types(&ever);
         let mut readable: BTreeSet<String> = BTreeSet::new();
         let own = id == ctx.me();
+        // hidden: the view above has decided already
         for t in &tables {
-            if (own && self.model.is_a(t, "base:Carrier")) || self.may_obj(c, ctx, Art::Read, t, &path, id).await? {
+            if (own && self.model.is_a(t, "base:Carrier")) || self.may_obj_raw(c, ctx, Art::Read, t, &path, id).await? {
                 readable.insert(t.clone());
             }
         }

@@ -110,6 +110,15 @@ pub enum Op {
     /// Freeze the object with its parts at the end of the order: from then on its data stay as
     /// they are (derived texts excepted).
     Freeze { id: String },
+    /// Hide the object (and its parts with it): from then on only a caller with the right
+    /// `hide` reads it. No new version; a frozen object can be hidden as well.
+    Hide {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Show a hidden object again (not a part hidden through its whole: `hide.inherited`).
+    Unhide { id: String },
     /// Put the object into room `room` and take it out of `from` (where it lies in exactly one
     /// room of its own, `from` may be left out). For a room: hang it under `room`.
     Move {
@@ -837,6 +846,7 @@ impl Exec<'_> {
             .query("SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &want])
             .await
             .map_err(db)?;
+        self.refresh_hides().await?;
         if rows.len() < want.len() {
             let found: BTreeSet<Uuid> = rows.iter().map(|r| r.get(0)).collect();
             let missing = want.iter().find(|i| !found.contains(i)).copied().unwrap_or_default();
@@ -1186,10 +1196,80 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// Before hiding or showing object `id` again: it exists for the caller (one created in this
+    /// order always does), it is locked without a new version, and the caller may hide it.
+    async fn hide_check(&mut self, id: Uuid) -> Result<()> {
+        if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+            return Err(not_found(id));
+        }
+        self.lock_placing(&[id]).await?;
+        let (_, path) = self.live(id).await?;
+        let types = types_of(self.tx, self.tenant(), id, None).await?;
+        if !self.store.may_hide(self.tx, self.ctx, id, &path, &types).await? {
+            return Err(denied(Art::Hide, ANY));
+        }
+        // what shapes rights and rooms never hides: rights would act from objects nobody sees
+        if let Some(t) = types.keys().find(|t| i3cm_core::rights::STRUCTURAL.contains(&t.as_str())) {
+            return Err(BaseError::conflict("hide.structural", "objects that shape rights, rooms and modules cannot be hidden").with("id", id.to_string()).with("type", t.clone()));
+        }
+        Ok(())
+    }
+
+    /// Hide object `id`: a row in `object_hidden` and a line in the audit trail; its parts are
+    /// hidden through it. Hiding a hidden object again changes nothing.
+    async fn hide(&mut self, id: Uuid, reason: Option<&str>) -> Result<()> {
+        self.hide_check(id).await?;
+        let tenant = self.tenant();
+        // the carrier a module operation swapped to hides on behalf of the order's caller
+        let me = self.ctx.me();
+        let behalf = self.ctx.order.holder.filter(|h| *h != me);
+        let n = self
+            .tx
+            .execute(
+                "INSERT INTO object_hidden (tenant_id, object_id, by_account, on_behalf_of, reason) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+                &[&tenant, &id, &me, &behalf, &reason],
+            )
+            .await
+            .map_err(db)?;
+        if n > 0 {
+            crate::session::audit_line(self.tx, tenant, self.txn, 0, None, None, me, "hide", Some(&id.to_string())).await?;
+        }
+        // reads later in the order (and its hooks) ask whether an object is hidden
+        self.ctx.hides = true;
+        Ok(())
+    }
+
+    /// Show object `id` again. A part hidden through its whole stays hidden with it:
+    /// `hide.inherited`. Showing an object that is not hidden changes nothing.
+    async fn unhide(&mut self, id: Uuid) -> Result<()> {
+        self.hide_check(id).await?;
+        let tenant = self.tenant();
+        if let Some(whole) = self.store.hidden_whole(self.tx, tenant, id).await? {
+            let mut e = BaseError::conflict("hide.inherited", "the object is hidden through its whole").with("id", id.to_string());
+            // the whole is named only to who may read it
+            if self.store.readable_on(self.tx, self.ctx, whole).await? {
+                e = e.with("whole", whole.to_string());
+            }
+            return Err(e);
+        }
+        let n = self.tx.execute("DELETE FROM object_hidden WHERE tenant_id=$1 AND object_id=$2", &[&tenant, &id]).await.map_err(db)?;
+        if n > 0 {
+            crate::session::audit_line(self.tx, tenant, self.txn, 0, None, None, self.ctx.me(), "unhide", Some(&id.to_string())).await?;
+        }
+        Ok(())
+    }
+
     /// The rooms an existing, not deleted object lies in, and per room its ancestors.
     async fn live(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Vec<Uuid>>)> {
         match state_of(self.tx, self.tenant(), id, None).await? {
-            Some(st) if st.deleted.is_none() => Ok((st.rooms, st.places)),
+            // a hidden object exists only for a caller who may hide it: whatever the operation,
+            // the others get the answer for an unknown id
+            Some(st) if st.deleted.is_none() => {
+                if self.ctx.hides && !self.new_objects.contains(&id) && !self.store.hidden_seen(self.tx, self.ctx, id, &st.places).await? {
+                    return Err(not_found(id));
+                }
+                Ok((st.rooms, st.places))
+            }
             _ => Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string())),
         }
     }
@@ -1390,6 +1470,16 @@ impl Exec<'_> {
     /// Hold existing objects at lookup ends until commit (shared row lock: they cannot be deleted
     /// meanwhile) without giving them a version; they count for the cardinality checks at the
     /// end of the order. A write lock of someone else on them does not stop the link.
+    /// The context was loaded before the order (and it may have waited for a lock): while it says
+    /// the tenant hides nothing, ask again after each lock, so an object hidden meanwhile is not
+    /// written or read as visible. A stale `true` only costs a lookup.
+    async fn refresh_hides(&mut self) -> Result<()> {
+        if !self.ctx.hides {
+            self.ctx.hides = self.store.tenant_hides(self.tx, self.tenant()).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn hold(&mut self, ids: &[Uuid], strict: bool) -> Result<()> {
         let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
         want.sort();
@@ -1408,6 +1498,7 @@ impl Exec<'_> {
             "SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR SHARE"
         };
         let rows = self.tx.query(sql, &[&tenant, &want]).await.map_err(db)?;
+        self.refresh_hides().await?;
         if rows.len() < want.len() {
             return Err(BaseError::not_found("object.not_found", "object not found"));
         }
@@ -2208,6 +2299,14 @@ impl Exec<'_> {
                 self.to_freeze.marked.insert(id);
                 self.to_freeze.explicit.insert(id);
                 self.touched.insert(id);
+            }
+            Op::Hide { id, reason } => {
+                let id = self.resolve(id)?;
+                self.hide(id, reason.as_deref()).await?;
+            }
+            Op::Unhide { id } => {
+                let id = self.resolve(id)?;
+                self.unhide(id).await?;
             }
             Op::Move { id, room, from } => {
                 let id = self.resolve(id)?;

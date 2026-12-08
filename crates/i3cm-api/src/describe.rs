@@ -237,7 +237,7 @@ list of ids with `POST /v1/objects/default-views {"ids": [...]}`.
 Every write is one order: rights, required attributes and checks apply, all or nothing.
 
 * Orders: `POST /v1/orders` with operations create, update, attach, detach, delete, move,
-  link, unlink, content and text; objects created in the same order are referenced by their
+  link, unlink, content, text, hide and unhide; objects created in the same order are referenced by their
   `ref`. Send a header `Idempotency-Key` (e.g. a UUID) and reuse it when you retry after a
   network error: the order is then written once.
 * Files: upload first, attach afterwards. `POST /v1/upload-tokens` gives `url` and `token`;

@@ -212,6 +212,10 @@ CREATE TABLE IF NOT EXISTS generator_run (tenant_id uuid NOT NULL, generator_id 
 CREATE INDEX IF NOT EXISTS generator_run_open ON generator_run (due) WHERE done_at IS NULL;
 CREATE TABLE IF NOT EXISTS generator_notice (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, error jsonb NOT NULL, count int NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, generator_id));
 CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, name));
+-- hidden objects (their parts are hidden through them, computed when read): the current state
+-- only, no version of the object; hiding and showing again are lines in txn_audit
+CREATE TABLE IF NOT EXISTS object_hidden (tenant_id uuid NOT NULL, object_id uuid NOT NULL, at timestamptz NOT NULL DEFAULT now(), by_account uuid NOT NULL, on_behalf_of uuid, reason text, PRIMARY KEY (tenant_id, object_id));
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'object_hidden' AND column_name = 'txn') THEN ALTER TABLE object_hidden DROP COLUMN txn; END IF; END $$;
 -- the own room of a person account (outside the tree under the root), created at its first use
 CREATE TABLE IF NOT EXISTS person_room (tenant_id uuid NOT NULL, account uuid NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, account));
 CREATE UNIQUE INDEX IF NOT EXISTS person_room_room ON person_room (tenant_id, room_id);

@@ -185,6 +185,9 @@ impl Store {
                         development: ctx.development,
                         time_zone: ctx.time_zone.clone(),
                         search_configs: None,
+                        hides: ctx.hides,
+                        show_hidden: false,
+                        hide_limit: None,
                         order: Default::default(),
                         requested: false,
                     };

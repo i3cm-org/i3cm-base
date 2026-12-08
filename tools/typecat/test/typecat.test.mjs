@@ -684,6 +684,34 @@ test("hooks on freeze run before or at commit", () => {
   assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("after"), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
 });
 
+test("hooks on hide and unhide name a type, in any phase", () => {
+  const m = (on, phase, extra = "") => `export const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n` +
+    `export const operations = [{ name: "check" }];\nexport const hooks = [{ type: "x:Doc", on: "${on}", phase: "${phase}", op: "check"${extra} }];\n`;
+  const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t?: string; }\n`;
+  for (const on of ["hide", "unhide"])
+    for (const phase of ["before", "after", "commit"]) {
+      const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": m(on, phase), "modules/x/types.ts": types }));
+      const h = cat.modules.find((x) => x.name === "x").hooks[0];
+      assert.equal(h.on, on);
+      assert.equal(h.phase, phase);
+    }
+  assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("hide", "after", ', textType: "x:note"'), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
+});
+
+test("the right kind hide: in profiles, and pages may require it", () => {
+  const head = `import type { ProfileDef } from "../../lib";\nexport const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = ["xroom"];\n` +
+    `export const profiles: ProfileDef[] = [{ name: "spamReviewer", rights: [{ sign: "+", art: ["read", "hide"], types: ["x:Doc"], room: "root" }] }];\n`;
+  const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t!: string; }\n`;
+  const html = `<template data-page="x">main</template>\n`;
+  const cat = buildCatalog(tmpTypes({
+    "modules/x/module.ts": head + `export const pages = [{ name: "main", level: "work", title: "Review", requires: { may: { art: "hide", type: "x:Doc", room: "xroom" } } }];\n`,
+    "modules/x/types.ts": types, "modules/x/ui/x.html": html,
+  }));
+  const m = cat.modules.find((x) => x.name === "x");
+  assert.deepEqual(m.profiles[0].rights[0].art, ["read", "hide"]);
+  assert.equal(m.pages[0].requires.may.art, "hide");
+});
+
 test("room paths need a declared parent; park.types names own or required types", () => {
   const mkRepo = (moduleTs) => {
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-park-"));

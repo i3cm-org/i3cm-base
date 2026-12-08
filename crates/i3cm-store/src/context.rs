@@ -25,6 +25,15 @@ pub struct Ctx {
     /// The tenant's text search configurations (its own list or the server's default), as loaded
     /// with the context; `None`: not loaded, looked up when needed.
     pub search_configs: Option<Vec<String>>,
+    /// The tenant had hidden objects when the context was loaded (or an order of it hid one): only
+    /// then do reads ask whether an object is hidden. The kernel's own contexts leave it off.
+    pub hides: bool,
+    /// Lists, searches and counts take in the hidden objects the caller may see (`hidden=true`);
+    /// otherwise they leave out every hidden object. Reads by id are not affected.
+    pub show_hidden: bool,
+    /// A carrier reached with `impersonate` lists hidden objects only of the types the calling
+    /// identity may hide (`Some`); `None`: no limit beyond the carrier's own rights.
+    pub hide_limit: Option<Vec<String>>,
     /// What the current order brings beyond its operations: locks it holds, expected versions,
     /// its idempotency key.
     pub order: OrderCtx,
@@ -259,15 +268,19 @@ impl Store {
                 }
             }
         }
-        let (development, time_zone, configs): (bool, Option<String>, Option<Vec<String>>) = c
-            .query_opt("SELECT development, time_zone, search_configs FROM tenant WHERE id=$1", &[&tenant])
+        // whether the tenant hides anything: one index lookup in the same round trip
+        let (development, time_zone, configs, hides): (bool, Option<String>, Option<Vec<String>>, bool) = c
+            .query_opt(
+                "SELECT development, time_zone, search_configs, EXISTS (SELECT 1 FROM object_hidden h WHERE h.tenant_id=$1) FROM tenant WHERE id=$1",
+                &[&tenant],
+            )
             .await
             .map_err(db)?
-            .map(|r| (r.get(0), r.get(1), r.get(2)))
-            .unwrap_or((false, None, None));
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .unwrap_or((false, None, None, false));
         let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
-        Ok(Ctx { tenant, subject, root, inactive, development, time_zone, search_configs, order: Default::default(), requested: false })
+        Ok(Ctx { tenant, subject, root, inactive, development, time_zone, search_configs, hides, show_hidden: false, hide_limit: None, order: Default::default(), requested: false })
     }
 
     /// Modules of the catalog that are neither default (in this tenant) nor activated in the tenant.

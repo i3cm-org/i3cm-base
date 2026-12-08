@@ -530,9 +530,22 @@ among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
 document); `remove@` and `delete@` hold only for a type of the object itself. `may` also knows
 `freeze` (as the operation `freeze` needs it; `false` when the object or a part cannot be frozen),
-`derive` (write derived texts, also on a frozen object) and `history` (the right to read earlier
-versions; reads of versions do not check it yet). `derive` and `history` give `false` for an
+`derive` (write derived texts, also on a frozen object), `hide` (as the operations `hide` and
+`unhide` need it: read on the object and `hide` on one of its types in one of its rooms, or
+through its whole) and `history` (the right to read earlier
+versions; reads of versions do not check it yet). On a hidden object `may` gives `false` for every
+art to an identity that may not hide it. `derive` and `history` give `false` for an
 object the identity cannot read.
+
+Module code sees hidden objects as the API does (see [Hiding](api.md#hiding)). For an identity
+that may not hide the object, `get` of a hidden object fails as not found, queries, lists and
+searches leave it out, and writes to it fail as for an unknown id. An identity that may hide it
+reads it by id; its lists take it in only when the request that started the operation carried
+`?hidden=true`. A carrier reached with `impersonate` needs `hide` itself (in its profile) to read
+a hidden object, for example in an `after` hook that impersonates; its lists take in hidden
+objects only when the caller holds `hide` and asked with `?hidden=true`, and then only of the
+types the caller may hide. Filter on `_hidden` in a query only, never in a named filter of the
+catalog (`path.hidden_in_catalog` when the catalog is loaded).
 
 `module.ts` declares the code:
 
@@ -551,6 +564,7 @@ export const hooks: HookDef[] = [
   { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
   { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
   { type: "example:Doc", on: "freeze", phase: "before", op: "render" },                // may still write
+  { type: "example:Note", on: "hide", op: "onHidden" },          // also "unhide"; any phase, after by default
   { on: "activate", op: "setup" },                               // once per tenant, as the carrier
   { on: "upgrade", op: "setup" },                                // a new module version in the tenant
 ];
@@ -619,6 +633,13 @@ export const filters: Record<string, FilterDef> = {
   `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
   be a text an object of the type can carry (`text.wrong_type`). Hooks of a module not active in a
   tenant do not run there.
+* Hooks on `hide` and `unhide` (`type` only, no `end` or `textType`) run in any phase (default
+  `after`) for the object the operation names, not for its parts hidden with it, also when the
+  object was hidden already (or visible already, for `unhide`). They get `{"phase", "on", "type",
+  "id", "op"}` with `op` `{"op": "hide", "id", "reason"?}` or `{"op": "unhide", "id"}`. A `before`
+  hook reads only and refuses the order by returning an error. Hiding is no update: `update` hooks
+  and filter hooks (`enter`/`leave`) do not run for it; showing an object again only writes
+  `enter` events for subscribers (see [Hiding](api.md#hiding)).
 * Filter hooks (`filter`, `on: "enter" | "leave"`) run after the operations of an order, for every
   object written in it that entered or left the named filter: the state when the order first
   touched the object against its state at the end (created into the filter is `enter`, deleted out
