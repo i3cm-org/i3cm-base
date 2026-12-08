@@ -127,7 +127,18 @@ impl Env {
         let data = std::env::temp_dir().join(format!("i3cm-mod-data-{}", uuid::Uuid::new_v4()));
         let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
         let rt = i3cm_server::runtime_with(&store, dir, trust).unwrap();
-        let init = store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        // tests run side by side on one database: a collision with another test's writes answers
+        // `order.retry`, and like any client the harness repeats the request then
+        let mut attempt = 0;
+        let init = loop {
+            match store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await {
+                Err(e) if e.error_id == "order.retry" && attempt < 5 => {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50 << attempt)).await;
+                }
+                r => break r.unwrap(),
+            }
+        };
         let (addr, _t) = serve_with(store.clone(), Some(rt.clone()), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         Env { base: format!("http://{addr}"), token: init.token, store, rt, tenant: init.tenant, http: reqwest::Client::new(), data }
     }

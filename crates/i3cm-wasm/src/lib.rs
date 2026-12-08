@@ -318,13 +318,13 @@ impl Runtime {
             // the code checked at the start (kept package or image bundle): the bytes compiled
             // are those read here, and they must be the checked ones
             let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
-            if let Some(code) = store.model.code.get(&m.name) {
-                if code.wasm.as_deref() != Some(got.as_str()) {
-                    // only this module is left without code; the start goes on (partial failure)
-                    tracing::error!(module = %m.name, "module code differs from the checked package or bundle; the file changed after the start check; its operations and hooks are refused");
-                    changed.insert(m.name.clone());
-                    continue;
-                }
+            if let Some(code) = store.model.code.get(&m.name)
+                && code.wasm.as_deref() != Some(got.as_str())
+            {
+                // only this module is left without code; the start goes on (partial failure)
+                tracing::error!(module = %m.name, "module code differs from the checked package or bundle; the file changed after the start check; its operations and hooks are refused");
+                changed.insert(m.name.clone());
+                continue;
             }
             // compiled once per code, wasmtime and kernel version; later starts take the
             // precompiled code (a damaged or foreign file is compiled again, never a start error)
