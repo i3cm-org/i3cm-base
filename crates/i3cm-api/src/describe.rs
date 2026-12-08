@@ -107,6 +107,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("delete", "/v1/devices/{id}", "Revoke a device (never the last way in of the last administrator)"),
     ("post", "/v1/session/signout", "Sign out: removes the device cookie, revokes the device where allowed"),
     ("get", "/v1/modules", "Installed modules, whether active in the tenant, their operations"),
+    ("get", "/v1/ui/pages", "The pages of the user interface the caller may see, per level, with titles in the caller's language (ETag, If-None-Match)"),
     ("post", "/v1/modules/{m}/activate", "Activate an installed module in the tenant (tenant administrator)"),
     ("post", "/v1/modules/{m}/ops/{op}", "Run an operation of a module as one order"),
     ("post", "/v1/modules/{m}/schedules/{op}/run", "Run a schedule of a module once now (development tenants, tenant administrators)"),

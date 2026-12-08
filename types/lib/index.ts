@@ -131,6 +131,18 @@ export type HookDef =
 export interface ScheduleDef { op: string; rrule: string }
 /** A rights carrier owned by the module (an agent account created on activation); `forTenantGenerators` lets tenant administrators run tenant generators as it. */
 export interface CarrierDef { name: string; profiles: string[]; forTenantGenerators?: boolean }
+/** The level of a page: where the frame places it and for whom. `operator` pages are declared and
+ *  listed for the instance operator only, never in a tenant. */
+export type PageLevel = "work" | "self" | "useradmin" | "moduleadmin" | "tenantadmin" | "operator";
+/** Who sees a page; every condition given must hold. `profiles`: the caller holds any of them
+ *  (own ones unqualified), directly or through includes, at any room. `may`: the caller has `art` on
+ *  `type` at `room` (`root` or a room of the module). `tenantAdmin`: tenant administrators only. */
+export interface PageRequires { profiles?: string[]; may?: { art: Art; type: string; room: string }; tenantAdmin?: boolean }
+/** A browser page of the module. `name`: `[a-z][a-z0-9-]*`, unique in the module; the body is
+ *  `<template data-page="<module>" data-name="<name>">` in the module's `ui/<module>.html` (not for
+ *  operator pages). `title`: the title where the module's texts have none for `titleKey`.
+ *  Without `requires`, everyone who sees the module sees the page; operator pages take none. */
+export interface PageDef { name: string; level: PageLevel; title: string; titleKey?: string; requires?: PageRequires }
 /** A named filter on objects of `type` (and its subtypes), referenced as `@name` (own module) or
  *  `@ns:name` in `when` and `where`. */
 export interface FilterDef { type: string; where: string }

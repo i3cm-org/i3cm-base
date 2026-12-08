@@ -1,6 +1,7 @@
 //! The type catalog produced by `typecat` from the TypeScript type definitions.
 
 use crate::error::{BaseError, Result};
+use crate::pages::PageDef;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -50,6 +51,9 @@ pub struct Module {
     /// The module's own version (`module.version` in its declaration), if it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Browser pages of the module, each for one level (see [`crate::pages`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageDef>,
 }
 
 /// An operation exported by a module's WebAssembly component.
