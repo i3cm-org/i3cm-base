@@ -212,8 +212,8 @@ async fn dump(store: &Store, tenant: Uuid, last: i64) -> BTreeMap<String, Vec<St
             "txn" => ("", format!("AND seq <= {last}")),
             "txn_audit" => ("", format!("AND txn <= {max_txn}")),
             "purge_log" => (" - 'id'", String::new()),
-            "token" => (" - 'last_used'", format!("AND txn <= {max_txn}")),
-            "invitation" => ("", format!("AND txn <= {max_txn}")),
+            // credentials as restored: a restore may revoke them (checked on their own)
+            "token" | "invitation" => (" - 'last_used' - 'revoked_at' - 'txn'", format!("AND (txn <= {max_txn} OR txn IN (SELECT id FROM txn WHERE tenant_id=$1 AND function='restore'))")),
             // a restore ends the scopes: compared as they stood at `last`
             "backup_scope" => (" - 'valid_to'", format!("AND valid_from <= {max_txn}")),
             _ => ("", String::new()),
