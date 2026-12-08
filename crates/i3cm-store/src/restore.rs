@@ -366,8 +366,30 @@ impl Store {
         tx.execute("INSERT INTO tenant (id, name, root_room, created_at, development, time_zone) VALUES ($1,$2,$3,coalesce($4, now()),$5,$6)", &[&tenant, &name, &root, &created, &development, &zone])
             .await
             .map_err(db)?;
+        // a tenant purged earlier under this id left its entries in `purge_log`: the backup
+        // brings them again (the entry for the tenant itself stays, as the record of its purge)
+        tx.execute("DELETE FROM purge_log WHERE tenant_id=$1 AND kind <> 'tenant'", &[&tenant]).await.map_err(db)?;
         let rows = self.write_rows(&tx, tenant).await?;
-        let derived = self.derive(&tx, tenant, until).await?;
+        // an earlier state (--until, or a directory that ends before the backup): a module whose
+        // version was recorded again later has no version row up to here. Its version is not
+        // known; recorded as unknown, the module sync runs its upgrade hooks instead of treating
+        // it as new
+        let behind = t.get("seq").and_then(Value::as_i64).is_none_or(|s| last < s);
+        let unknown_versions: Vec<String> = if opt.until.is_some() || behind {
+            tx.query(
+                "INSERT INTO module_version (tenant_id, name, version, txn) SELECT $1, a.name, NULL, a.txn FROM module_active a \
+                 WHERE a.tenant_id=$1 AND NOT EXISTS (SELECT 1 FROM module_version v WHERE v.tenant_id=$1 AND v.name=a.name) RETURNING name",
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+        } else {
+            vec![]
+        };
+        let derived = self.derive(&tx, tenant, until, &cols).await?;
         // contents follow in phase contents; until then they answer `content.not_restored`
         if rows.get("content").copied().unwrap_or(0) > 0 {
             tx.execute("INSERT INTO restore_pending (tenant_id, until, origin_tenant, origin) VALUES ($1,$2,$3,$4)", &[&tenant, &until, &src, &origin]).await.map_err(db)?;
@@ -377,7 +399,6 @@ impl Store {
         // new name, when cut at --until, or when the directory ends before the backup did (its
         // last transaction is below the tenant's `seq` in tenants.json, or that `seq` is missing);
         // otherwise the tokens of backup readers. Backup scopes come back ended either way.
-        let behind = t.get("seq").and_then(Value::as_i64).is_none_or(|s| last < s);
         let all_credentials = renamed || opt.until.is_some() || behind;
         let reason = if renamed {
             "restored under a new name"
@@ -446,7 +467,7 @@ impl Store {
             json!({
                 "until": until, "last": last, "rows": rows, "derived": derived,
                 "purges": {"applied": purges, "later": later}, "redactions": redactions,
-                "tokens": {"restored": restored, "revoked": revoked, "invitationsRevoked": withdrawn, "reason": reason}, "scopesEnded": scopes, "exportId": origin,
+                "tokens": {"restored": restored, "revoked": revoked, "invitationsRevoked": withdrawn, "reason": reason}, "scopesEnded": scopes, "moduleVersionsUnknown": unknown_versions, "exportId": origin,
                 "sync": sync,
             }),
         ))
@@ -593,9 +614,15 @@ impl Store {
     }
 
     /// Every module the rows name is installed here, in the same or a newer version.
+    /// Every module the rows name (active, with a version, with carriers) must be installed
+    /// here, in the recorded version or a newer one.
     async fn check_modules(&self, tx: &tokio_postgres::Transaction<'_>) -> Result<()> {
         for r in tx
-            .query("SELECT r.data->>'name', max(CASE WHEN r.tbl='module_version' THEN r.data->>'version' END) FROM restore_row r WHERE r.tbl IN ('module_active','module_version') GROUP BY 1", &[])
+            .query(
+                "SELECT CASE WHEN r.tbl='module_carrier' THEN r.data->>'module' ELSE r.data->>'name' END, max(CASE WHEN r.tbl='module_version' THEN r.data->>'version' END) \
+                 FROM restore_row r WHERE r.tbl IN ('module_active','module_version','module_carrier') GROUP BY 1",
+                &[],
+            )
             .await
             .map_err(db)?
         {

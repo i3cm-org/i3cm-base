@@ -349,7 +349,8 @@ impl Store {
 
     /// Every tenant of the instance (id, name, root room, creation, highest `seq` and its commit
     /// time, the life id that changes when the tenant is created or restored anew, whether it
-    /// waits for the contents of a restore) and the tenants purged for good (from `purge_log`).
+    /// waits for the contents of a restore) and the tenants purged for good (from `purge_log`,
+    /// once each, and not while a tenant of the same id lives again).
     pub async fn backup_tenants(&self) -> Result<Vec<Value>> {
         let c = self.client().await?;
         let mut out = vec![];
@@ -374,7 +375,7 @@ impl Store {
             }
             out.push(v);
         }
-        for r in c.query("SELECT tenant_id, target, at FROM purge_log WHERE kind='tenant' ORDER BY at, id", &[]).await.map_err(db)? {
+        for r in c.query("SELECT * FROM (SELECT DISTINCT ON (p.tenant_id) p.tenant_id, p.target, p.at FROM purge_log p WHERE p.kind='tenant' AND NOT EXISTS (SELECT 1 FROM tenant t WHERE t.id=p.tenant_id) ORDER BY p.tenant_id, p.at DESC, p.id DESC) x ORDER BY at, tenant_id", &[]).await.map_err(db)? {
             out.push(json!({"id": r.get::<_, Uuid>(0), "name": r.get::<_, String>(1), "purged": true, "purgedAt": r.get::<_, chrono::DateTime<chrono::Utc>>(2)}));
         }
         Ok(out)

@@ -503,6 +503,22 @@ async fn restore_round_trip() {
     for admin in [&v, &w] {
         assert_eq!(get(&http, &format!("{dbase}/v1/modules"), admin.admin.token()).send().await.unwrap().status(), 401);
     }
+
+    // purged and restored under the same id: listed once, as a living tenant, its entries of
+    // `purge_log` not doubled
+    dst.purge_tenant(&t.name, Some(&t.name), "test").await.unwrap();
+    assert!(dst.backup_tenants().await.unwrap().iter().any(|x| x["id"] == t.id.to_string() && x["purged"] == true));
+    let r = dst.restore(&opts(&dir, &[&t.name], &[], None, Phase::All)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    let list: Vec<Value> = dst.backup_tenants().await.unwrap().into_iter().filter(|x| x["id"] == t.id.to_string()).collect();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert!(list[0].get("purged").is_none());
+    let tid = t.id;
+    let entries = move |s: Store| async move {
+        let n: i64 = s.client().await.unwrap().query_one("SELECT count(*) FROM purge_log WHERE tenant_id=$1 AND kind <> 'tenant'", &[&tid]).await.unwrap().get(0);
+        n
+    };
+    assert_eq!(entries(dst.clone()).await, entries(src.clone()).await);
 }
 
 #[tokio::test]
