@@ -720,14 +720,18 @@ impl Store {
 
     // ---------------------------------------------------------------- module code
 
-    /// The rooms of a module as `{name: id}` (the names its catalog declares).
+    /// The rooms of a module as `{path: id}`: the paths its catalog declares (`desk`,
+    /// `desk/archive`) and its park room (`park`, and the rooms it declares below it). Module
+    /// code resolves a declared room by its path with it.
     pub async fn module_rooms_on<C: GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<BTreeMap<String, Uuid>> {
-        let names: Vec<String> = self.model.catalog.modules.iter().find(|m| m.name == module).map(|m| m.rooms.clone()).unwrap_or_default();
-        let mut out = BTreeMap::new();
-        for r in c.query("SELECT name, room_id FROM module_room WHERE tenant_id=$1 AND name = ANY($2)", &[&tenant, &names]).await.map_err(db)? {
-            out.insert(r.get(0), r.get(1));
+        let mut paths: Vec<String> = self.model.catalog.modules.iter().find(|m| m.name == module).map(|m| m.rooms.clone()).unwrap_or_default();
+        if !paths.iter().any(|p| p == "park") {
+            paths.push("park".into());
         }
-        Ok(out)
+        let keys: Vec<String> = paths.iter().map(|p| crate::tenant::room_key(module, p)).collect();
+        let by_key: std::collections::HashMap<String, Uuid> =
+            c.query("SELECT name, room_id FROM module_room WHERE tenant_id=$1 AND name = ANY($2)", &[&tenant, &keys]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        Ok(paths.into_iter().zip(keys).filter_map(|(p, k)| by_key.get(&k).map(|id| (p, *id))).collect())
     }
 
     /// Content of an object for module code, inside the open order.
@@ -1188,7 +1192,7 @@ impl Store {
             })
             .collect();
         let profiles: Vec<String> = c
-            .query("SELECT DISTINCT profile FROM assignment WHERE tenant_id=$1 AND carrier=$2 AND valid_to IS NULL ORDER BY profile", &[&ctx.tenant, &id])
+            .query("SELECT DISTINCT profile FROM room_grant WHERE tenant_id=$1 AND holder=$2 ORDER BY profile", &[&ctx.tenant, &id])
             .await
             .map(|rows| rows.iter().map(|r| r.get(0)).collect())
             .unwrap_or_default();

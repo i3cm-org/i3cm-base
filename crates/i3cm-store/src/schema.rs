@@ -128,6 +128,14 @@ CREATE TABLE IF NOT EXISTS assignment (tenant_id uuid NOT NULL, id uuid NOT NULL
 CREATE INDEX IF NOT EXISTS assignment_cur ON assignment (tenant_id, carrier) WHERE valid_to IS NULL;
 -- the room an assignment acts at; NULL: each right at the fixed room the profile names
 ALTER TABLE assignment ADD COLUMN IF NOT EXISTS room_id uuid;
+-- assignments are objects (`base:Assignment`); `room_grant` is derived from them in the same
+-- transaction: one row per live assignment with a live holder (the rows of `assignment` are moved
+-- into objects once, see `migrate_assignments`)
+CREATE TABLE IF NOT EXISTS room_grant (tenant_id uuid NOT NULL, assignment_id uuid NOT NULL, holder uuid NOT NULL, room_id uuid NOT NULL, profile text NOT NULL, profile_rooms boolean NOT NULL, PRIMARY KEY (tenant_id, assignment_id));
+CREATE INDEX IF NOT EXISTS room_grant_holder ON room_grant (tenant_id, holder);
+CREATE INDEX IF NOT EXISTS room_grant_room ON room_grant (tenant_id, room_id);
+-- a right without a fixed room acts only at the room of an assignment
+ALTER TABLE profile_right ALTER COLUMN room_id DROP NOT NULL;
 CREATE TABLE IF NOT EXISTS token (hash text PRIMARY KEY, tenant_id uuid NOT NULL, account uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'id') THEN ALTER TABLE token ADD COLUMN id uuid NOT NULL DEFAULT gen_random_uuid(); END IF; END $$;
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'label') THEN ALTER TABLE token ADD COLUMN label text; END IF; END $$;

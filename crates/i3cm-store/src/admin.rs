@@ -73,7 +73,7 @@ impl Store {
             "WITH RECURSIVE p(name) AS (SELECT name FROM profile WHERE tenant_id=$1 AND guardian UNION \
              SELECT profile FROM profile_right WHERE tenant_id=$1 AND sign='+' AND 'grant' = ANY(arts) UNION \
              SELECT i.profile FROM profile_include i JOIN p ON i.includes=p.name WHERE i.tenant_id=$1), \
-             c(id) AS (SELECT carrier FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL AND profile IN (SELECT name FROM p) UNION \
+             c(id) AS (SELECT holder FROM room_grant WHERE tenant_id=$1 AND profile IN (SELECT name FROM p) UNION \
              SELECT mm.b_id FROM c JOIN {group} g ON g.tenant_id=$1 AND g.b_id=c.id AND g.valid_to IS NULL \
              JOIN {member} mm ON mm.tenant_id=$1 AND mm.a_id=g.a_id AND mm.valid_to IS NULL \
              JOIN object_state s ON s.tenant_id=$1 AND s.object_id=g.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL) \

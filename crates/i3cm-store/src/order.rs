@@ -18,6 +18,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio_postgres::{Client, GenericClient};
 use uuid::Uuid;
 
+mod grants;
+pub use grants::assignment_ops;
+pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Order {
     #[serde(default)]
@@ -280,9 +284,28 @@ pub fn normalize_media_type(m: &str) -> String {
     if base.is_empty() { "application/octet-stream".into() } else { base }
 }
 
-/// Art needed to create objects of a type (technical memberships grant rights).
+/// Art needed to create objects of a type: groups, memberships and assignments decide who holds
+/// which rights and are written only with `grant`.
 fn create_art(t: &str) -> Art {
-    if t == GROUP_MEMBERSHIP { Art::Grant } else { Art::Create }
+    if GRANT_TYPES.contains(&t) { Art::Grant } else { Art::Create }
+}
+
+/// Art needed to change a type part: `grant` for the types of [`GRANT_TYPES`].
+fn write_art(t: &str) -> Art {
+    if GRANT_TYPES.contains(&t) { Art::Grant } else { Art::Write }
+}
+
+fn assignment_fixed() -> BaseError {
+    BaseError::conflict("assignment.fixed", "profile, holder and profileRooms of an assignment never change").hint("end the assignment and create a new one")
+}
+
+/// The ends `group` and `member` of a membership: fixed once the membership exists.
+fn is_membership_end(reference: &str) -> bool {
+    reference == MEMBERSHIP_GROUP || reference == MEMBERSHIP_MEMBER
+}
+
+fn membership_fixed() -> BaseError {
+    BaseError::conflict("membership.fixed", "group and member of a membership never change").hint("delete the membership and create a new one")
 }
 
 pub(crate) struct Exec<'a> {
@@ -294,6 +317,9 @@ pub(crate) struct Exec<'a> {
     pub(crate) local: HashMap<String, Uuid>,
     pub(crate) new_objects: BTreeSet<Uuid>,
     pub(crate) touched: BTreeSet<Uuid>,
+    /// Groups whose granting limits this run of operations already checked for the actor: a
+    /// change of membership checks each group once, however many members it adds or takes.
+    pub(crate) limits_checked: BTreeSet<Uuid>,
     /// Objects at a lookup end of a link made or ended in this order: they get no version, only
     /// their cardinalities are checked on the end state.
     pub(crate) ends: BTreeSet<Uuid>,
@@ -750,6 +776,10 @@ impl Exec<'_> {
                 .with("expected", expected.to_string())
                 .with("current", version.to_string())
                 .with("objects", Value::Array(objects)));
+        }
+        if !self.ctx.subject.kernel() {
+            let parks = self.parks_of_objects(&want).await?;
+            self.check_park_write(&parks).await?;
         }
         if let Some(r) = self
             .tx
@@ -1367,12 +1397,23 @@ impl Exec<'_> {
                     Some(r) => self.resolve(r)?,
                     None => self.ctx.root,
                 };
+                // an assignment at a park room is reserved, before it is a write there (any type
+                // that is one or brings one counts)
+                let bringing: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
+                if self.m.set_is_a(&self.m.implied_closure_in(&bringing, &self.ctx.inactive), ASSIGNMENT) {
+                    self.check_park_grant(room).await?;
+                }
                 self.hold_target_room(room).await?;
                 let path = one(&anc_path(self.tx, tenant, room).await?);
                 if types.is_empty() {
                     return Err(BaseError::invalid("order.no_types", "an object needs at least one type"));
                 }
                 let explicit: BTreeSet<String> = types.keys().cloned().collect();
+                if !self.ctx.subject.kernel() {
+                    for module in self.parks_of_rooms(&[room]).await? {
+                        self.check_park_types(&module, &explicit)?;
+                    }
+                }
                 for t in &explicit {
                     if self.m.require_type(t)?.is_abstract {
                         return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", t.clone()));
@@ -1386,6 +1427,15 @@ impl Exec<'_> {
                 need.extend(values.keys());
                 for t in need {
                     self.check(create_art(t), t, &path)?;
+                }
+                if self.m.set_is_a(&closure, ASSIGNMENT) {
+                    if explicit.len() > 1 || !explicit.contains(ASSIGNMENT) {
+                        return Err(BaseError::invalid("assignment.alone", "an assignment carries no other type"));
+                    }
+                    let v = values.get(ASSIGNMENT).cloned().unwrap_or_default();
+                    let profile = v.get("profile").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("value.required", "an assignment names its profile").with("attribute", "profile"))?;
+                    let profile_rooms = v.get("profileRooms").and_then(Value::as_bool).unwrap_or(false);
+                    self.check_grant(&grants::Grant { profile: profile.to_string(), room, profile_rooms }).await?;
                 }
                 self.tx
                     .execute("INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &self.ctx.me(), &self.txn])
@@ -1432,9 +1482,13 @@ impl Exec<'_> {
                 let values = self.distribute(types, &tables)?;
                 if !self.new_objects.contains(&id) {
                     for t in values.keys() {
-                        let r = self.check_on(Art::Write, t, &path, id).await;
+                        let r = self.check_on(write_art(t), t, &path, id).await;
                         self.hidden(id, r).await?;
                     }
+                }
+                // not even in the order that created it: its values were checked as created
+                if !values.is_empty() && self.m.set_is_a(set.keys(), ASSIGNMENT) {
+                    return Err(assignment_fixed());
                 }
                 if !values.is_empty() {
                     self.not_frozen(id, None).await?;
@@ -1454,8 +1508,16 @@ impl Exec<'_> {
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
                     return Err(BaseError::conflict("object.fixed_room", "an object becomes a room only when it is created as one").with("type", type_name.clone()));
                 }
+                if self.m.is_a(type_name, ASSIGNMENT) {
+                    return Err(assignment_fixed().with("type", type_name.clone()));
+                }
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
+                if !self.ctx.subject.kernel() {
+                    for module in self.parks_of_objects(&[id]).await? {
+                        self.check_park_types(&module, [type_name])?;
+                    }
+                }
                 let (_, path) = self.live(id).await?;
                 let def = self.m.require_type(type_name)?;
                 if def.is_abstract {
@@ -1467,6 +1529,11 @@ impl Exec<'_> {
                 }
                 let explicit: BTreeSet<String> = cur.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t.clone()).chain([type_name.clone()]).collect();
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+                // an object becomes an assignment only when it is created as one, and an
+                // assignment carries nothing else (also through a type that brings one)
+                if self.m.set_is_a(&closure, ASSIGNMENT) {
+                    return Err(assignment_fixed().with("type", type_name.clone()));
+                }
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
                 let given: BTreeMap<String, Map<String, Value>> = [(type_name.clone(), values.clone())].into();
@@ -1514,16 +1581,22 @@ impl Exec<'_> {
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
                     return Err(BaseError::conflict("object.fixed_room", "a room stays a room until it is deleted").with("type", type_name.clone()));
                 }
+                if self.m.is_a(type_name, ASSIGNMENT) {
+                    return Err(assignment_fixed().with("type", type_name.clone()));
+                }
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
                 let cur = types_of(self.tx, tenant, id, None).await?;
+                if self.m.set_is_a(cur.keys(), ASSIGNMENT) {
+                    return Err(assignment_fixed().with("type", type_name.clone()));
+                }
                 match cur.get(type_name) {
                     Some(false) => {}
                     Some(true) => return Err(BaseError::invalid("type.implied", "implied types are detached with the type that implies them").with("type", type_name.clone())),
                     None => return Err(BaseError::invalid("type.not_attached", "type is not attached").with("type", type_name.clone())),
                 }
-                let r = self.check_on(Art::Delete, type_name, &path, id).await;
+                let r = self.check_on(if GRANT_TYPES.contains(&type_name.as_str()) { Art::Grant } else { Art::Delete }, type_name, &path, id).await;
                 self.hidden(id, r).await?;
                 self.not_frozen(id, None).await?;
                 let explicit: BTreeSet<String> = cur.iter().filter(|(t, imp)| !**imp && *t != type_name).map(|(t, _)| t.clone()).collect();
@@ -1563,14 +1636,39 @@ impl Exec<'_> {
                 if is_room {
                     self.lock_room_tree().await?;
                 }
-                // the object, its parts and everything a reference of them ends at
+                // the object, its parts and the groups, memberships and assignments that end with
+                // it in one batch in id order (two deletes of overlapping cascades never wait on
+                // each other crosswise), then everything a reference of them ends at
+                let mut first = self.with_parts(id).await?;
+                first.extend(self.cascade_of(id).await?);
+                self.lock(&first).await?;
                 self.lock_parts(&[id], true).await?;
                 let parts = self.with_parts(id).await?;
                 self.check_content_lease(&parts).await?;
                 let (_, path) = self.live(id).await?;
-                // delete on all types, or on each type the object carries (explicit ones; implied
-                // types go with them); a block at any of its rooms stops it
-                if self.check(Art::Delete, ANY, &path).is_err() {
+                // groups, memberships and assignments end only with `grant` (an assignment with the
+                // limits of granting); other objects with delete on all types, or on each type the
+                // object carries (explicit ones; implied types go with them); a block at any of its
+                // rooms stops it
+                let now_types = types_of(self.tx, tenant, id, None).await?;
+                let granting: Vec<&str> = GRANT_TYPES.iter().copied().filter(|t| self.m.set_is_a(now_types.keys(), t)).collect();
+                if !granting.is_empty() {
+                    for t in granting {
+                        let r = if t == ASSIGNMENT { self.check_ending(id).await } else { self.check_on(Art::Grant, t, &path, id).await };
+                        self.hidden(id, r).await?;
+                        // taking a member out of a group: the limits of granting for what the
+                        // group gives
+                        if t == GROUP_MEMBERSHIP {
+                            if let Some(g) = self.group_of_membership(id).await?
+                                && !self.limits_checked.contains(&g)
+                            {
+                                let r = self.check_membership_limits(g).await;
+                                self.hidden(id, r).await?;
+                                self.limits_checked.insert(g);
+                            }
+                        }
+                    }
+                } else if self.check(Art::Delete, ANY, &path).is_err() {
                     let types = types_of(self.tx, tenant, id, None).await?;
                     for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
                         let r = self.check_on(Art::Delete, t, &path, id).await;
@@ -1625,6 +1723,12 @@ impl Exec<'_> {
                 // a delete lock of someone else on the object or a part stops it; the caller's own
                 // go with the delete
                 self.check_delete_locks(&all).await?;
+                // groups, memberships and assignments that end with it (room, group, account)
+                let cascade = self.cascade_of(id).await?;
+                if !cascade.is_empty() {
+                    self.lock(&cascade).await?;
+                    self.check_cascade(&cascade).await?;
+                }
                 let mut todo = vec![id];
                 while let Some(x) = todo.pop() {
                     self.version_state(x, true).await?;
@@ -1633,6 +1737,17 @@ impl Exec<'_> {
                     self.touched.extend(datum);
                     self.ends.extend(lookup);
                     todo.extend(self.parts_of(x).await?);
+                    self.end_references(x).await?;
+                }
+                for x in cascade {
+                    if state_of(self.tx, tenant, x, None).await?.is_none_or(|s| s.deleted.is_some()) {
+                        continue;
+                    }
+                    self.version_state(x, true).await?;
+                    self.touched.insert(x);
+                    let (datum, lookup) = self.neighbours_split(x).await?;
+                    self.touched.extend(datum);
+                    self.ends.extend(lookup);
                     self.end_references(x).await?;
                 }
             }
@@ -1745,10 +1860,28 @@ impl Exec<'_> {
                 if !self.m.set_is_a(tb.keys(), &def.target.type_name) {
                     return Err(BaseError::invalid("reference.wrong_type", "target lacks the required type").with("reference", reference.clone()).with("type", def.target.type_name.clone()));
                 }
+                if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
+                    return Err(assignment_fixed());
+                }
+                // one holder: a second link would give the assignment rights twice over
+                if def.name == ASSIGNMENT_HOLDER && self.count_end(&def, Side::Holder, a).await? > 0 {
+                    return Err(BaseError::conflict("integrity.violated", "the end state violates integrity rules").with(
+                        "violations",
+                        json!([{"error_id": "cardinality.violated", "object": a, "end": def.holder.end, "reference": def.name, "count": 2, "min": def.holder.min, "max": def.holder.max}]),
+                    ));
+                }
+                if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
+                    return Err(membership_fixed());
+                }
                 let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await;
                 let r = self.hidden(a, r).await;
                 let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
                 r?;
+                // adding a member to a group: the limits of granting for what the group gives
+                if def.name == MEMBERSHIP_GROUP && !self.limits_checked.contains(&b) {
+                    self.check_membership_limits(b).await?;
+                    self.limits_checked.insert(b);
+                }
                 self.not_frozen(a, None).await?;
                 if def.is_datum(Side::Target) {
                     self.not_frozen(b, None).await?;
@@ -1981,6 +2114,12 @@ impl Exec<'_> {
                 if self.tx.query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id]).await.map_err(db)?.is_none() {
                     return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
                 }
+                if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
+                    return Err(assignment_fixed());
+                }
+                if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
+                    return Err(membership_fixed());
+                }
                 let (_, pa) = self.live(a).await?;
                 let (_, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
@@ -2030,6 +2169,10 @@ impl Exec<'_> {
         if !alive {
             return Err(BaseError::not_found("room.unknown", "the room does not exist (any more)").with("room", room.to_string()).hint("choose a room that exists; GET /v1/rooms lists them"));
         }
+        if !self.ctx.subject.kernel() {
+            let parks = self.parks_of_rooms(&[room]).await?;
+            self.check_park_write(&parks).await?;
+        }
         Ok(())
     }
 
@@ -2053,8 +2196,8 @@ impl Exec<'_> {
                 "SELECT count(DISTINCT p.object_id) FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
                  WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL \
                  AND NOT EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.valid_to IS NULL AND q.room_id<>$2) \
-                 AND NOT EXISTS (SELECT 1 FROM object_type t WHERE t.tenant_id=p.tenant_id AND t.object_id=p.object_id AND t.type_name='base:Room' AND t.valid_to IS NULL AND t.deleted_at IS NULL)",
-                &[&tenant, &id],
+                 AND NOT EXISTS (SELECT 1 FROM object_type t WHERE t.tenant_id=p.tenant_id AND t.object_id=p.object_id AND t.type_name = ANY($3) AND t.valid_to IS NULL AND t.deleted_at IS NULL)",
+                &[&tenant, &id, &["base:Room", ASSIGNMENT, grants::GROUP, GROUP_MEMBERSHIP].to_vec()],
             )
             .await
             .map_err(db)?
@@ -2075,10 +2218,12 @@ impl Exec<'_> {
         let rows = self
             .tx
             // deleted objects keep their placement (a restore finds the room gone)
+            // groups, memberships and assignments end with the room and keep their placement
             .query(
                 "SELECT p.object_id, p.origin FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL",
-                &[&tenant, &id],
+                 WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM object_type t WHERE t.tenant_id=p.tenant_id AND t.object_id=p.object_id AND t.type_name = ANY($3) AND t.valid_to IS NULL AND t.deleted_at IS NULL)",
+                &[&tenant, &id, &GRANT_TYPES.to_vec()],
             )
             .await
             .map_err(db)?;
@@ -2108,12 +2253,19 @@ impl Exec<'_> {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         }
         let types = types_of(self.tx, tenant, id, None).await?;
-        if [ROOM, "base:Group", GROUP_MEMBERSHIP].iter().any(|t| types.contains_key(*t)) {
-            return Err(BaseError::conflict("object.fixed_room", "rooms, groups and memberships lie in exactly one room").with("id", id.to_string()).hint("move a room with `move`; a membership lies in the room of its group"));
+        if [ROOM, "base:Group", GROUP_MEMBERSHIP, ASSIGNMENT].iter().any(|t| types.contains_key(*t)) {
+            return Err(BaseError::conflict("object.fixed_room", "rooms, groups, memberships and assignments lie in exactly one room").with("id", id.to_string()).hint("move a room with `move`; a membership lies in the room of its group"));
         }
         let parts = self.with_parts(id).await?;
         self.lock_placing(&parts).await?;
         self.hold_target_room(target).await?;
+        let (from, to) = (self.parks_of_objects(&[id]).await?, self.parks_of_rooms(&[target]).await?);
+        self.check_park_boundary(from, to.clone(), id).await?;
+        if !self.ctx.subject.kernel() {
+            for module in &to {
+                self.check_park_types(module, types.keys())?;
+            }
+        }
         self.check_content_lease(&parts).await?;
         let (rooms, _) = self.live(id).await?;
         let path = anc_path(self.tx, tenant, target).await?;
@@ -2137,8 +2289,8 @@ impl Exec<'_> {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         }
         let types = types_of(self.tx, tenant, id, None).await?;
-        if [ROOM, "base:Group", GROUP_MEMBERSHIP].iter().any(|t| types.contains_key(*t)) {
-            return Err(BaseError::conflict("object.fixed_room", "rooms, groups and memberships lie in exactly one room").with("id", id.to_string()));
+        if [ROOM, "base:Group", GROUP_MEMBERSHIP, ASSIGNMENT].iter().any(|t| types.contains_key(*t)) {
+            return Err(BaseError::conflict("object.fixed_room", "rooms, groups, memberships and assignments lie in exactly one room").with("id", id.to_string()));
         }
         let parts = self.with_parts(id).await?;
         self.lock_placing(&parts).await?;
@@ -2175,6 +2327,11 @@ impl Exec<'_> {
         // a placement changes no data: the room's version stays
         self.lock_placing(&[child]).await?;
         self.hold_target_room(parent).await?;
+        // a room of this order is created in its parent: only a later move is a crossing
+        if !self.new_objects.contains(&child) {
+            let (from, to) = (self.parks_of_rooms(&[child]).await?, self.parks_of_rooms(&[parent]).await?);
+            self.check_park_boundary(from, to, child).await?;
+        }
         if !self.new_objects.contains(&child) && !self.store.readable_on(self.tx, self.ctx, child).await? {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", child.to_string()));
         }
@@ -2271,6 +2428,14 @@ impl Exec<'_> {
     /// and the tenant administrator who gets a profile.
     async fn check_link_rights(&self, def: &RefDef, a: End3<'_>, b: End3<'_>, unlink: bool) -> Result<()> {
         let (holder, target) = (&def.holder.type_name, &def.target.type_name);
+        if def.name == ASSIGNMENT_HOLDER {
+            // the limits of granting were checked when the assignment was created; the holder
+            // needs no read right (like the profile it names)
+            if !self.ctx.subject.may(Art::Grant, holder, a.1) {
+                return Err(denied(Art::Grant, holder));
+            }
+            return Ok(());
+        }
         if holder == GROUP_MEMBERSHIP {
             if !self.ctx.subject.may(Art::Grant, holder, a.1) {
                 return Err(denied(Art::Grant, holder));
@@ -2352,6 +2517,7 @@ impl Exec<'_> {
 
     pub(crate) async fn check_end_state(&mut self) -> Result<()> {
         self.restore_parent_links().await?;
+        self.settle_room_grant().await?;
         self.freeze_marked().await?;
         self.check_unique_in_room().await?;
         let tenant = self.tenant();

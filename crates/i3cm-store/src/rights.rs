@@ -28,6 +28,9 @@ pub struct Access {
     pub own_rooms: Vec<Uuid>,
     /// The tenant's root: a grant there covers every placed object without asking for its rooms.
     pub root: Uuid,
+    /// Objects of the type may lie in a park room, which neither the guardian role nor a right at
+    /// the root reaches: "everything" then means "everything under the root" (not for the kernel).
+    pub parks: bool,
     /// Parts take the rights on their wholes: per group of placement origins
     /// (`whole:<reference>:<level>`), the rooms where a right on a whole type up the chain acts.
     pub wholes: Vec<WholeAccess>,
@@ -109,6 +112,7 @@ impl Store {
             return Ok(a);
         }
         a.sets = ctx.subject.room_sets(art, t);
+        a.parks = !ctx.subject.root.is_nil() && !ctx.subject.account.is_nil() && self.model.parkable(t);
         if art == Art::Read && t == ROOM {
             a.own_rooms = ctx.subject.assigned_rooms.clone();
         }
@@ -116,7 +120,7 @@ impl Store {
             // a branch through wholes whose rooms the direct right covers adds nothing: such a
             // placement lies below a room of the direct right already
             let direct = &a.sets.grant;
-            a.wholes = self.whole_access(ctx, art, t).into_iter().filter(|w| !(direct.contains(&a.root) || (!w.all && w.grant.iter().all(|r| direct.contains(r))))).collect();
+            a.wholes = self.whole_access(ctx, art, t).into_iter().filter(|w| !((!a.parks && direct.contains(&a.root)) || (!w.all && w.grant.iter().all(|r| direct.contains(r))))).collect();
         }
         Ok(a)
     }
@@ -156,6 +160,10 @@ impl Store {
         if a.sets.block.is_empty() {
             return String::new();
         }
+        // a block at the root covers everything, the park rooms outside it included
+        if a.sets.block.contains(&a.root) {
+            return " AND false".to_string();
+        }
         params.push(Box::new(a.sets.block.clone()));
         format!(" AND NOT {}", placed_below(params.len()))
     }
@@ -165,13 +173,19 @@ impl Store {
     fn whole_sql(a: &Access, w: &WholeAccess, params: &mut Vec<Param>) -> String {
         params.push(Box::new(w.origins.clone()));
         let o = params.len();
-        let grant = if w.all || w.grant.contains(&a.root) {
+        let grant = if !a.parks && (w.all || w.grant.contains(&a.root)) {
             None
+        } else if w.all {
+            params.push(Box::new(vec![a.root]));
+            Some(params.len())
         } else {
             params.push(Box::new(w.grant.clone()));
             Some(params.len())
         };
         let mut s = placed_by(o, grant);
+        if w.block.contains(&a.root) {
+            return "false".to_string();
+        }
         if !w.block.is_empty() {
             params.push(Box::new(w.block.clone()));
             s = format!("{s} AND NOT {}", placed_by(o, Some(params.len())));
@@ -182,9 +196,13 @@ impl Store {
     /// The direct (not through wholes) branches of an access, each a condition on `x`.
     fn direct_branches(a: &Access, params: &mut Vec<Param>) -> Vec<String> {
         let mut out = vec![];
-        if a.sets.all || a.sets.grant.contains(&a.root) {
-            // everything placed lies below the root
+        if !a.parks && (a.sets.all || a.sets.grant.contains(&a.root)) {
+            // everything placed lies below the root (or, for a type that never lies in a park
+            // room, may be taken as if)
             out.push("true".to_string());
+        } else if a.sets.all {
+            params.push(Box::new(vec![a.root]));
+            out.push(placed_below(params.len()));
         } else if !a.sets.grant.is_empty() {
             params.push(Box::new(a.sets.grant.clone()));
             out.push(placed_below(params.len()));
@@ -260,7 +278,8 @@ impl Store {
         let rows: Vec<(String, Vec<Uuid>)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
         Ok(wholes.iter().any(|w| {
             let mine = || rows.iter().filter(|(o, _)| w.origins.contains(o));
-            mine().any(|(_, path)| w.all || path.iter().any(|r| w.grant.contains(r))) && !mine().any(|(_, path)| path.iter().any(|r| w.block.contains(r)))
+            let all = |path: &Vec<Uuid>| w.all && ctx.subject.reaches_as_guardian(&vec![path.clone()]);
+            mine().any(|(_, path)| all(path) || path.iter().any(|r| w.grant.contains(r))) && !w.block.contains(&ctx.root) && !mine().any(|(_, path)| path.iter().any(|r| w.block.contains(r)))
         }))
     }
 

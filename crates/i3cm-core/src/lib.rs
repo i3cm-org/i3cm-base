@@ -71,6 +71,21 @@ mod tests {
         assert_eq!(e.error_id, "type.structural_subtype");
     }
 
+    /// An assignment decides who holds which rights: a module's subtype of it would be an
+    /// assignment the kernel's limits of granting do not see.
+    #[test]
+    fn a_module_cannot_derive_from_an_assignment() {
+        let mut c = catalog();
+        let mut asg = c["types"][1].clone();
+        asg["name"] = json!("base:Assignment");
+        asg["ns"] = json!("base");
+        asg["local"] = json!("Assignment");
+        c["types"].as_array_mut().unwrap().push(asg);
+        c["types"][2]["extends"] = json!("base:Assignment");
+        let e = Model::new(serde_json::from_value(c).unwrap()).unwrap_err();
+        assert_eq!(e.error_id, "type.structural_subtype");
+    }
+
     #[test]
     fn rejects_unknown_supertype_and_reserved_names() {
         let mut c = catalog();

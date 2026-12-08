@@ -39,6 +39,8 @@ struct State {
     bumped: BTreeSet<Uuid>,
     /// Objects to freeze at the end of the order.
     to_freeze: crate::order::Freezing,
+    /// Groups whose membership limits this order has already checked.
+    limits_checked: BTreeSet<Uuid>,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.
@@ -251,6 +253,7 @@ impl Session {
             local: st.local,
             new_objects: st.new_objects,
             touched: st.touched,
+            limits_checked: st.limits_checked,
             ends: st.ends,
             detached: st.detached,
             links: st.links,
@@ -263,11 +266,21 @@ impl Session {
             to_freeze: st.to_freeze,
             searched: st.searched,
         };
-        let res = ex.apply(op).await;
+        let mut res = ex.apply(op).await;
+        // rights an assignment gives or ends act at once within the order (module code that runs
+        // later in it, a carrier set up by an activation)
+        let assigning = match op {
+            Op::Link { reference, .. } => reference == crate::order::ASSIGNMENT_HOLDER,
+            Op::Delete { .. } | Op::Unlink { .. } => true,
+            _ => false,
+        };
+        if res.is_ok() && assigning {
+            res = ex.settle_room_grant().await;
+        }
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, searched: ex.searched };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, searched: ex.searched, limits_checked: ex.limits_checked };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -306,6 +319,8 @@ impl Session {
             // by end, the reference is found from the object: a membership is possible
             Op::Unlink { reference, end, .. } => return Ok(end.is_some() || reference.as_deref().is_some_and(|r| r.starts_with("base:GroupMembership."))),
             Op::Delete { id } => return Ok(Uuid::parse_str(id).is_ok()),
+            // an assignment of a profile with a block can take the right to grant away
+            Op::Create { types, .. } => return Ok(types.contains_key(crate::order::ASSIGNMENT)),
             Op::Update { id, .. } | Op::Attach { id, .. } | Op::Detach { id, .. } => id,
             _ => return Ok(false),
         };
@@ -319,21 +334,7 @@ impl Session {
     pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
         let st = std::mem::take(&mut self.state);
         let client = self.client.take().expect("session is open");
-        // the last administrator first: its message says more than an integrity violation that
-        // removing them may also cause
-        let admin = match st.admin_before {
-            Some(true) => match async {
-                crate::admin::lock_admins(&**client, ctx.tenant).await?;
-                store.has_admin(&**client, ctx.tenant).await
-            }
-            .await
-            {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(crate::admin::last_admin_error()),
-                Err(e) => Err(e),
-            },
-            _ => Ok(()),
-        };
+        let admin_before = st.admin_before;
         let warnings = st.warnings;
         let promote = st.promote;
         let staged = st.staged;
@@ -360,6 +361,7 @@ impl Session {
                 local: st.local,
                 new_objects: st.new_objects,
                 touched: st.touched,
+                limits_checked: st.limits_checked,
                 ends: st.ends,
                 detached: st.detached,
                 links: st.links,
@@ -371,6 +373,24 @@ impl Session {
                 bumped: st.bumped,
                 to_freeze: st.to_freeze,
                 searched: BTreeSet::new(),
+            };
+            // the rights the order leaves (assignments it wrote), then the last administrator: its
+            // message says more than an integrity violation that removing them may also cause
+            let admin = match ex.settle_room_grant().await {
+                Err(e) => Err(e),
+                Ok(()) => match admin_before {
+                    Some(true) => match async {
+                        crate::admin::lock_admins(&**client, ex.ctx.tenant).await?;
+                        store.has_admin(&**client, ex.ctx.tenant).await
+                    }
+                    .await
+                    {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(crate::admin::last_admin_error()),
+                        Err(e) => Err(e),
+                    },
+                    _ => Ok(()),
+                },
             };
             let res = match admin {
                 Ok(()) => ex.check_end_state().await,
