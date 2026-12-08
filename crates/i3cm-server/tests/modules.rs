@@ -5595,6 +5595,42 @@ fn modules_built_against_wit_0_9_search_committed_objects() {
     });
 }
 
+/// Components built against WIT `i3cm:module@0.10.0` render QR codes: the same SVG as
+/// `POST /v1/qr`, the same errors.
+#[test]
+fn modules_built_against_wit_0_10_render_qr_codes() {
+    rt().block_on(async {
+        let ex = root().join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v10-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v10", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success());
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.10.0".len()).any(|w| w == b"i3cm:module/host@0.10.0"), "built against 0.10.0");
+        let (cat, _) = example().clone();
+        let dir = std::env::temp_dir().join(format!("i3cm-v10-mods-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&wasm, dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let giro = json!({"girocode": {"name": "Red Cross of Belgium", "iban": "BE72000000001616", "bic": "BPOTBEB1", "amount": "1.00", "purpose": "CHAR", "remittance": "Urgency fund"}});
+        let (code, v) = e.op("qr", giro.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let expected = i3cm_core::qr::render(&serde_json::from_value(giro).unwrap()).unwrap().svg;
+        assert_eq!(v["svg"].as_str(), Some(expected.as_str()), "{v}");
+        let (code, v) = e.op("qr", json!({"girocode": {"name": "X", "iban": "BE72000000001617"}})).await;
+        assert!(code >= 400 && v.to_string().contains("qr.bad_iban"), "{code} {v}");
+        let (code, v) = e.op("qr", json!({"text": "hello", "ecLevel": "Z"})).await;
+        assert!(code >= 400 && v.to_string().contains("qr.bad_ec_level"), "{code} {v}");
+    });
+}
+
 /// A tenant created on the command line (not a serving instance: its record carries no
 /// generation, and it has no module code) is synced by a running server at the first request:
 /// the lifecycle hooks of the mandatory module run there and its operations answer.

@@ -1,6 +1,10 @@
-package i3cm:module@0.9.0;
+package i3cm:module@0.10.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
+///
+/// 0.10.0 (kernel 0.12) adds `qr`, a QR code as SVG for a text or a SEPA credit transfer. The
+/// kernel still runs components built against 0.9 (`wit/compat/module-0.9.0.wit`), 0.8, 0.7 and
+/// 0.6.
 ///
 /// 0.9.0 (kernel 0.12) adds `search`, the full-text search with the rights of the handle. The
 /// kernel still runs components built against 0.8 (`wit/compat/module-0.8.0.wit`), 0.7 and 0.6.
@@ -139,6 +143,12 @@ interface host {
     /// marker of the next page in `next` (pass it as `after`). The index holds what was
     /// committed: what the open order wrote is found only after its commit.
     search: func(request: string) -> result<string, string>;
+    /// A QR code as SVG (0.10.0), as `POST /v1/qr`: `request` is JSON with exactly one of
+    /// `{"text": "...", "ecLevel"?: "L" | "M" | "Q" | "H"}` (default M, at most 2048 bytes) and
+    /// `{"girocode": {"name", "iban", "bic"?, "amount"?, "purpose"?, "reference"?, "remittance"?,
+    /// "info"?}}`, a SEPA credit transfer as EPC069-12 version 002 describes it (level M, at most
+    /// 331 bytes of payload). Reads and writes nothing; errors `qr.bad_iban`, `qr.bad_amount`, …
+    qr: func(request: string) -> result<string, string>;
   }
 }
 

@@ -265,6 +265,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `upload(ticket)` | the bytes of a pickup ticket (`tk_…`) without using it up, e.g. one a client handed to an operation |
 | `content-ticket(id)` | a fresh pickup ticket for the content of an object the identity may read (0.8.0) |
 | `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore", "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor` (a page can be shorter and still carry `next`); child rooms only under `rooms`, with the first page, at most 500 (`roomsMore` when there are more) (0.6.6) |
+| `qr(request)` | a QR code as SVG (0.10.0), as `POST /v1/qr`: `request` is JSON with exactly one of `{"text", "ecLevel"?}` and `{"girocode": {"name", "iban", "bic"?, "amount"?, "purpose"?, "reference"?, "remittance"?, "info"?}}` (a SEPA credit transfer, EPC069-12), the answer the SVG. Reads and writes nothing, needs no right; errors as the route (`qr.bad_iban`, `qr.bad_amount`, `qr.too_large`, …; a request over 16 KiB is `qr.too_large`); fields, limits and errors in [QR codes](api.md#qr-codes) |
 | `search(request)` | full-text search (0.9.0) with the rights of the handle, as `GET /v1/search`: `request` is JSON `{"q", "types": [...], "room", "where", "cfg", "limit", "after", "prefix", "all"}` (only `q` is needed), the answer the JSON of the route with the marker of the next page in `next` (pass it as `after`). Unlike the route, module code finds the types without a default view too (`all` is `true` unless it sends `false`), and its hits carry no `defaultViews`. The index holds committed writes: what the open order wrote is found only after its commit. Errors as the route (`search.missing_query`, `value.out_of_range`, …; `search.bad_request` for a request that is not JSON) |
 | `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
 
@@ -285,13 +286,16 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.9.0` (kernel 0.12): it adds `search`. In 0.8.0 (also kernel 0.12)
-files travel as pickup tickets, `content-ticket` is new, and worker inputs and outputs name
-`ticket`. Components built against `i3cm:module@0.8.0`, `0.7.0` (`call-data`, `run-worker`,
-`aspect-data`) and `0.6.x` keep running unchanged (the kernel offers `wit/compat/module-0.8.0.wit`,
-`wit/compat/module-0.7.0.wit` and `wit/compat/module-0.6.6.wit` beside 0.9.0); for 0.7 and 0.6 the
-strings `put-upload` answers and `upload` takes are tickets too, and a 0.7.0 worker input `upload` is
-a ticket. Move a module to 0.8.0 when it uses `content-ticket`, to 0.9.0 when it uses `search`. Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
+The WIT package is `i3cm:module@0.10.0` (kernel 0.12): it adds `qr`. 0.9.0 (also kernel 0.12)
+added `search`. In 0.8.0 (also kernel 0.12) files travel as pickup tickets, `content-ticket` is new,
+and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.9.0`,
+`0.8.0`, `0.7.0` (`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged
+(the kernel offers `wit/compat/module-0.9.0.wit`, `wit/compat/module-0.8.0.wit`,
+`wit/compat/module-0.7.0.wit` and `wit/compat/module-0.6.6.wit` beside 0.10.0); for 0.7 and 0.6
+the strings `put-upload` answers and `upload` takes are tickets too, and a 0.7.0 worker input
+`upload` is a ticket. Move a module to 0.8.0 when it uses `content-ticket`, to 0.9.0 when it uses
+`search`, to 0.10.0 when it uses `qr`.
+Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
 for `expectVersions` in `order` and `status` in errors, `0.6.6` for `room-children` (a module
@@ -489,7 +493,7 @@ Both write `dist/i3cm-wit-<version>.tar.gz` and `dist/i3cm-wit-<version>.tar.gz.
 | `wit/module.wit` | the current world `i3cm:module` |
 | `wit/worker/worker.wit` | the world `i3cm:worker` (see [workers.md](workers.md)) |
 | `wit/compat/` | older versions of `i3cm:module` the kernel still offers |
-| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.9.0  wit/module.wit` |
+| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.10.0  wit/module.wit` |
 | `SHA256SUMS` | the checksum of every file above |
 
 The `wit/` tree is the one of the kernel repo, unchanged. The archive is reproducible (files

@@ -33,6 +33,8 @@ export const operations: OperationDef[] = [
   /** 0.9: search, and a search after a write in the same order. */
   { name: "search" },
   { name: "searchAfterWrite" },
+  /** 0.10: a QR code as SVG. */
+  { name: "qr" },
   { name: "setup" },
   { name: "stampDenied" },
   { name: "callGreet" },
