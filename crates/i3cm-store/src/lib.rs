@@ -125,8 +125,10 @@ pub struct Store {
     pub(crate) blob_limits: Arc<std::sync::RwLock<blobs::BlobLimits>>,
     /// Uploads running per upload token in this process.
     pub(crate) upload_slots: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
-    /// What view providers answered, per caller and tenant commit number (see `defaultview`).
+    /// What view providers answered, per caller, rights and number of the tenant's sequence (see `defaultview`).
     pub(crate) view_cache: Arc<defaultview::ViewCache>,
+    /// View providers running at once in this process (see `defaultview::provider_slots`).
+    pub(crate) provider_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -285,6 +287,7 @@ impl Store {
             blob_limits: Arc::new(std::sync::RwLock::new(blobs::BlobLimits::from_env()?)),
             upload_slots: Default::default(),
             view_cache: Default::default(),
+            provider_slots: Arc::new(tokio::sync::Semaphore::new(defaultview::provider_slots(pool_size))),
         };
         let zone = Zone::from_env().map_err(|m| {
             BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")

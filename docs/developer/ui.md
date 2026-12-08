@@ -187,10 +187,13 @@ A module may bring its own web components and further code for the browser:
   not use the default views yet.
 * **Fields of default views:** every entry carries `fields`, a list of `{key, label, value}` in
   plain text (the sender's name, a count; `[]` without a view provider), and `provider` with its
-  `state` (`null` without one). Show the fields as text below the description (`el("dt", {}, f.label)`,
-  `el("dd", {}, f.value)`; never as HTML or Markdown), in the order given. With `state` `failed` or
-  `timeout` the entry is the declared view without fields; a frame may mark it quietly, but it
-  must not hide the entry. `cached: true` needs no display.
+  `state` (`null` without one). Show the fields as text below the description, in the order
+  given and never as HTML or Markdown:
+  `el("dl", {}, ...entry.fields.flatMap((f) => [el("dt", {}, f.label), el("dd", {}, f.value)]))`.
+  With `state` `failed`, `timeout` or `skipped` the entry is the declared view without fields; a
+  frame may mark it quietly, but it must not hide the entry. `cached: true` needs no display;
+  `provider.error` and `provider.moduleError` are for logs and tooltips, not for the user. A long
+  list may be asked first with `views=declared` and then again in full.
 * **Long lists:** `fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {})` resolves to
   `{ items, truncated }`. It is for list routes paged with `offset` and `limit`: the lists of a
   type (`GET /v1/types/{type}/objects`) and of a reference end
@@ -1127,8 +1130,7 @@ The kernel's full-text search (`GET /v1/search`, see [api.md](api.md#full-text-s
 default views of its hits (`defaultViews`, [api.md](api.md#default-views)) are available; the frame
 does not offer them yet. Planned: one search field on the main view, hits shown with icon, display
 name, description (`renderDescription`) and the fields of a view provider, and their views as
-links; the reference picker of the
-object form searching through the same route.
+links; the reference picker of the object form searching through the same route.
 
 ## Running it
 

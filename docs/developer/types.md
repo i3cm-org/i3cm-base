@@ -95,7 +95,8 @@ export class JournalLine {
 `i18n/<lang>.ftl` holds `<ns>-<Type>-name` and `<ns>-<Type>-description`; variables are the
 attributes of the type and its supertypes. The API picks the language from `Accept-Language`.
 `<ns>-<Type>--view-description` is the description of the default view (Markdown, see
-[Default views](#default-views)).
+[Default views](#default-views)). `<ns>-<Type>--field-<key>` labels a field of a
+[view provider](#view-providers).
 
 ## Default views
 
@@ -197,7 +198,14 @@ export const operations: OperationDef[] = [ { name: "describeMail", dataSource: 
 ```
 
 ```ftl
-mail-Mail--view-description = From **{ $senderName }**, { $attachments } attachments
+mail-Mail--view-description = { $hasSender ->
+        [yes] From **{ $senderName }**
+       *[other] An e-mail
+    }{ $attachments ->
+        [0] {""}
+        [one] , one attachment
+       *[other] , { $attachments } attachments
+    }
 mail-Mail--field-sender = Sender
 ```
 
@@ -207,11 +215,12 @@ mail-Mail--field-sender = Sender
   `hookOnly`. The server
   checks the same when it loads the catalog. A subtype without its own `@defaultView` inherits the
   provider with the rest; it is then called with the subtype's name as `type`.
-* The kernel calls it once per provider and type for all objects of a request (a page of the
-  search, up to 200 ids of `POST /v1/objects/default-views`), in the **caller's identity**, read
-  only, and rolls its transaction back. What it reads goes through the host functions and their
-  rights: a linked object the caller may not read, or a hidden one the caller may not hide, does
-  not exist for it. How to write one: [modules.md](modules.md#view-providers).
+* The kernel calls it once per provider and type with the objects of a request whose answer is
+  not cached (of a page of the search, of up to 200 ids of `POST /v1/objects/default-views`;
+  possibly fewer than the page), in the **caller's identity**, read only, and rolls its
+  transaction back. What it reads goes through the host functions and their rights: a linked
+  object the caller may not read does not exist for it, nor does a hidden one in a list (see
+  [modules.md](modules.md#view-providers), also for how to write one).
 * Its `values` become variables of the name and description messages (next to the attributes,
   overriding one of the same name) and are masked in the Markdown like any placeable. Its `fields`
   are display fields `{key, label, value}` in plain text; the label is the message
@@ -219,8 +228,9 @@ mail-Mail--field-sender = Sender
   `<ns>-<aspect>--<ns>-<Type>--field-<key>`), in the language asked, else in English, else the key.
 * Without an answer (the provider fails, writes, answers what it was not asked, or runs out of
   time) the entry is the declared default view, and its `provider` says why. Write the messages so
-  that they read well without the provider's values: a selector on a value the provider sets falls
-  back to its default variant (`{ $hasParent -> [yes] … *[other] … }`).
+  that they read well without the provider's values: a variable the provider did not set shows as
+  `{$name}` in a placeable, while a selector on it falls back to its default variant
+  (`{ $hasSender -> [yes] … *[other] … }`, as above).
 * The example module's `example:Note` names `describeNote`: the title of the note above it and
   the number of notes below it.
 
@@ -390,7 +400,7 @@ is read; writing the file always writes the first source, never a fallback (a mi
 created; content takes its media type from the file name).
 
 Display texts within an aspect: `<ns>-<aspect>--<ns>-<Type>-name`/`-description`/
-`--view-description` override the global texts; `<ns>-<aspect>--label-<key>` names attributes, folders, tabs, columns and functions.
+`--view-description`/`--field-<key>` override the global texts; `<ns>-<aspect>--label-<key>` names attributes, folders, tabs, columns and functions.
 Folders keep their key as their name in paths (FUSE, tools, links in Markdown), whatever the
 language; the translated label is only their display name.
 A name rule may carry a fallback as the Fluent attribute `.fallback`; it applies when names in one

@@ -96,6 +96,8 @@ pub const ORDER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DEPTH: u32 = 16;
 /// Targets per reference end reported by `get`; more are read with `ends`.
 const REFS_PER_END: i64 = 100;
+/// Most linear memory of a view provider's frame.
+pub const PROVIDER_MEMORY: usize = 64 << 20;
 /// Uploads module code may create with `put-upload` in one order.
 pub const MAX_ORDER_PUT_UPLOADS: u32 = 200;
 
@@ -129,6 +131,8 @@ struct Shared {
     commit: std::sync::Mutex<Vec<CommitHook>>,
     /// State of objects before the order deleted them (for `leave` hooks fired by the delete).
     old: std::sync::Mutex<BTreeMap<Uuid, Value>>,
+    /// Most linear memory per frame (view providers); `None`: as wasmtime allows.
+    memory: Option<usize>,
     /// The first `order` or `call` of module code that failed. What it did before failing stays
     /// in the open transaction, so the whole order is aborted with this error even if the module
     /// goes on and returns a result (an order is never committed half done).
@@ -174,6 +178,8 @@ impl Shared {
 }
 
 struct HostState {
+    /// Memory limits of the frame (only a view provider's frames have any).
+    limits: wasmtime::StoreLimits,
     table: ResourceTable,
     wasi: WasiCtx,
     rt: Arc<Inner>,
@@ -566,12 +572,12 @@ async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx
 }
 
 fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
-    shared_within(inner, store, session, ORDER_TIMEOUT)
+    shared_within(inner, store, session, ORDER_TIMEOUT, None)
 }
 
 /// The shared state of an order whose module code has `budget` (the order deadline, or the
 /// shorter time of a view provider).
-fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duration) -> Arc<Shared> {
+fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duration, memory: Option<usize>) -> Arc<Shared> {
     let now = inner.ticks.load(Ordering::SeqCst);
     Arc::new(Shared {
         store: store.clone(),
@@ -582,6 +588,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         worker_running: std::sync::atomic::AtomicBool::new(false),
         commit: std::sync::Mutex::new(vec![]),
         old: std::sync::Mutex::new(BTreeMap::new()),
+        memory,
         failed: std::sync::Mutex::new(None),
     })
 }
@@ -668,7 +675,7 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
         session.abort().await;
         return Err(e.with("op", name));
     }
-    let order = shared_within(inner, store, session, budget);
+    let order = shared_within(inner, store, session, budget, Some(PROVIDER_MEMORY));
     let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), name.to_string(), 0, false, "data source", params.to_string(), false).await;
     if let Some(session) = order.session.lock().await.take() {
         session.discard_staged(store);
@@ -682,7 +689,8 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
     match res {
         Ok(Ok(out)) if out.len() > i3cm_store::defaultview::MAX_PROVIDER_ANSWER => Err(BaseError::invalid("defaultView.provider_bad_answer", "the view provider's answer is too large").with("module", module).with("op", name).with("limit", i3cm_store::defaultview::MAX_PROVIDER_ANSWER as u64)),
         Ok(Ok(out)) => serde_json::from_str(&out).map_err(|_| BaseError::invalid("defaultView.provider_bad_answer", "the view provider answered no JSON").with("module", module).with("op", name)),
-        Ok(Err(e)) => Err(module_error(&e).with("module", module).with("op", name)),
+        // the module's own error: under a kernel id, its id apart (it must not pose as a kernel error)
+        Ok(Err(e)) => Err(BaseError::invalid("defaultView.provider_failed", "the view provider returned an error").with("module", module).with("op", name).with("moduleError", i3cm_store::defaultview::module_error_id(&module_error(&e).error_id))),
         Err(trap) => {
             let timeout = is_timeout(&trap);
             Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "the view provider failed").with("module", module).with("op", name).with("detail", format!("{trap:#}")))
@@ -1368,10 +1376,19 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
 #[allow(clippy::too_many_arguments)]
 async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String, grant: bool) -> wasmtime::Result<std::result::Result<String, String>> {
     let pre = rt.pres.get(&module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
-    let mut store = wasmtime::Store::new(&rt.engine, HostState { table: ResourceTable::new(), wasi: WasiCtx::builder().build(), rt: rt.clone(), order: order.clone() });
-    let now = rt.ticks.load(Ordering::SeqCst);
-    store.set_epoch_deadline(order.deadline_tick.saturating_sub(now).max(1));
-    store.epoch_deadline_trap();
+    let limits = match order.memory {
+        Some(m) => wasmtime::StoreLimitsBuilder::new().memory_size(m).build(),
+        None => wasmtime::StoreLimits::default(),
+    };
+    let mut store = wasmtime::Store::new(&rt.engine, HostState { limits, table: ResourceTable::new(), wasi: WasiCtx::builder().build(), rt: rt.clone(), order: order.clone() });
+    if order.memory.is_some() {
+        store.limiter(|s| &mut s.limits);
+    }
+    // every tick the code gives the thread back to the other requests, until the order's deadline
+    // ends it (a loop without host calls must not hold a thread that serves requests)
+    let (ticks, end) = (rt.ticks.clone(), order.deadline_tick);
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| Ok(if ticks.load(Ordering::SeqCst) >= end { wasmtime::UpdateDeadline::Interrupt } else { wasmtime::UpdateDeadline::Yield(1) }));
     let inst = pre.instantiate_async(&mut store).await?;
     {
         let mut g = order.session.lock().await;

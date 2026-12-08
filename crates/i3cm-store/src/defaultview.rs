@@ -17,9 +17,12 @@
 //! that are not cached, in the caller's identity and read only, within [`PROVIDER_BUDGET`] for the
 //! whole request. Its values become variables of the name and description messages, its fields
 //! come out as `fields` with labels from the module's texts. When it fails or runs out of time,
-//! the entry is the declared one and `provider.state` says so. Answers are cached per caller,
-//! tenant commit number, language, aspect and object: any committed write in the tenant (a value,
-//! a link, an assignment, a hidden object) starts afresh.
+//! the entry is the declared one and `provider.state` says so. At most [`provider_slots`] calls run
+//! at once in a process. Answers are cached per caller (with a fingerprint of the caller's rights),
+//! number of the tenant's sequence, language, aspect and object: any committed write in the tenant
+//! (a value, a link, an assignment, hiding or showing an object) starts afresh; failures are kept
+//! for [`PROVIDER_FAILURE_AGE`]. What is not a commit (the clock, module code replaced on disk in
+//! a development tenant) is seen only when the answer has aged out.
 
 use crate::context::{db, Ctx};
 use crate::schema::type_table;
@@ -42,6 +45,15 @@ pub const MAX_DEFAULT_VIEWS: usize = 200;
 pub const PROVIDER_BUDGET: Duration = Duration::from_secs(2);
 /// How long an answer of a view provider is reused for the same caller and tenant state.
 pub const PROVIDER_CACHE_AGE: Duration = Duration::from_secs(60);
+/// How long a failure or timeout of a view provider is reused (the declared view without asking
+/// the provider again).
+pub const PROVIDER_FAILURE_AGE: Duration = Duration::from_secs(30);
+/// Largest attribute value handed to a provider (bytes of JSON); larger ones are left out.
+pub const MAX_PROVIDER_INPUT_VALUE: usize = 4 << 10;
+/// Largest input of one provider call (bytes of JSON).
+pub const MAX_PROVIDER_INPUT: usize = 1 << 20;
+/// Longest module error id kept in `provider.moduleError`.
+pub const MAX_MODULE_ERROR_ID: usize = 64;
 /// Most cached provider answers (objects) per process.
 pub const PROVIDER_CACHE_ENTRIES: usize = 50_000;
 /// Most bytes of cached provider answers per process (texts counted).
@@ -64,8 +76,9 @@ pub struct Field {
     pub value: String,
 }
 
-/// How the view provider of an entry did: `ok`, `failed` or `timeout` (then the entry is the
-/// declared view), whether the answer came from the cache, and the error of a failure.
+/// How the view provider of an entry did: `ok`, `failed`, `timeout` (then the entry is the
+/// declared view) or `skipped` (asked for the declared views), whether the answer came from the
+/// cache, the kernel's error of a failure and, when the module returned an error itself, its id.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderState {
     pub op: String,
@@ -73,6 +86,24 @@ pub struct ProviderState {
     pub cached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(rename = "moduleError", skip_serializing_if = "Option::is_none")]
+    pub module_error: Option<String>,
+}
+
+/// A module's error id as `provider.moduleError` shows it: at most [`MAX_MODULE_ERROR_ID`]
+/// characters of letters, digits and `_.:-`, else `invalid`.
+pub fn module_error_id(id: &str) -> String {
+    if !id.is_empty() && id.len() <= MAX_MODULE_ERROR_ID && id.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c)) {
+        id.to_string()
+    } else {
+        "invalid".into()
+    }
+}
+
+/// The view providers may run in this process at once: a quarter of the database pool, at
+/// least one (a call holds a connection of its own beside the request's).
+pub fn provider_slots(pool_size: usize) -> usize {
+    (pool_size / 4).max(1)
 }
 
 /// What a provider gave for one object.
@@ -82,15 +113,46 @@ struct Provided {
     fields: Vec<(String, String)>,
 }
 
+/// What the cache keeps for one object: an answer, or how the provider failed.
+#[derive(Debug, Clone)]
+enum Cached {
+    Answer(Provided),
+    Failed { state: &'static str, error: String, module_error: Option<String> },
+}
+
+/// A fingerprint of what decides the caller's rights: the subject (carriers, profiles, rights,
+/// assigned rooms), the modules not active and the hidden-object settings. A context loaded
+/// before a change of rights gets a key of its own, even under the newer number of the sequence.
+fn rights_print(ctx: &Ctx) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let s = &ctx.subject;
+    s.account.hash(&mut h);
+    let mut carriers = s.carriers.clone();
+    carriers.sort();
+    carriers.hash(&mut h);
+    s.profiles.hash(&mut h);
+    let mut rooms = s.assigned_rooms.clone();
+    rooms.sort();
+    rooms.hash(&mut h);
+    let mut rights: Vec<(Uuid, String)> = s.rights.iter().map(|(k, v)| (*k, format!("{v:?}"))).collect();
+    rights.sort();
+    rights.hash(&mut h);
+    (s.guardian, s.drone, s.root, s.personal).hash(&mut h);
+    ctx.inactive.hash(&mut h);
+    (ctx.hides, &ctx.hide_limit).hash(&mut h);
+    h.finish()
+}
+
 /// One cached answer: who asked, in which state of the tenant, for what.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct CacheKey {
     tenant: Uuid,
     account: Uuid,
-    /// The tenant's commit number: any committed write gives a new key.
+    /// The number of the tenant's sequence: any committed write gives a new key.
     seq: i64,
-    /// A hash of the modules not active in the tenant.
-    inactive: u64,
+    /// See [`rights_print`].
+    rights: u64,
     hidden: bool,
     requested: bool,
     lang: String,
@@ -108,32 +170,47 @@ pub struct ViewCache {
 
 #[derive(Default)]
 struct CacheInner {
-    map: HashMap<CacheKey, (Instant, usize, Provided)>,
+    map: HashMap<CacheKey, (Instant, usize, Cached)>,
     bytes: usize,
 }
 
-impl Provided {
-    /// The bytes an answer takes in the cache, roughly (its texts and a share for the key).
-    fn size(&self) -> usize {
-        let v: usize = self.values.iter().map(|(k, v)| k.len() + v.as_str().map_or(16, str::len)).sum();
-        let f: usize = self.fields.iter().map(|(k, v)| k.len() + v.len()).sum();
-        256 + v + f
+impl Cached {
+    /// The bytes an entry takes in the cache, roughly: the key with its strings, the map's nodes
+    /// and the texts.
+    fn size(&self, k: &CacheKey) -> usize {
+        let key = 160 + k.lang.len() + k.aspect.as_ref().map_or(0, String::len) + k.op.len() + k.type_name.len();
+        key + match self {
+            Cached::Answer(p) => {
+                let v: usize = p.values.iter().map(|(k, v)| 96 + k.len() + v.as_str().map_or(0, str::len)).sum();
+                let f: usize = p.fields.iter().map(|(k, v)| 64 + k.len() + v.len()).sum();
+                64 + v + f
+            }
+            Cached::Failed { error, module_error, .. } => 64 + error.len() + module_error.as_ref().map_or(0, String::len),
+        }
+    }
+
+    fn age(&self) -> Duration {
+        match self {
+            Cached::Answer(_) => PROVIDER_CACHE_AGE,
+            Cached::Failed { .. } => PROVIDER_FAILURE_AGE,
+        }
     }
 }
 
 impl ViewCache {
-    fn get(&self, k: &CacheKey) -> Option<Provided> {
+    fn get(&self, k: &CacheKey) -> Option<Cached> {
         let m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        m.map.get(k).filter(|(at, _, _)| at.elapsed() < PROVIDER_CACHE_AGE).map(|(_, _, p)| p.clone())
+        m.map.get(k).filter(|(at, _, c)| at.elapsed() < c.age()).map(|(_, _, c)| c.clone())
     }
 
-    /// Keep an answer; beyond the limits the expired answers go first, then the oldest.
-    fn put(&self, k: CacheKey, v: Provided) {
+    /// Keep an entry; beyond the limits the expired entries go first, then the oldest. (The
+    /// eviction sorts under the lock: a few milliseconds at the limit, rare.)
+    fn put(&self, k: CacheKey, v: Cached) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let m = &mut *g;
-        let size = v.size();
+        let size = v.size(&k);
         if m.map.len() >= PROVIDER_CACHE_ENTRIES || m.bytes + size > PROVIDER_CACHE_BYTES {
-            m.map.retain(|_, (at, _, _)| at.elapsed() < PROVIDER_CACHE_AGE);
+            m.map.retain(|_, (at, _, c)| at.elapsed() < c.age());
             m.bytes = m.map.values().map(|(_, s, _)| s).sum();
             if m.map.len() >= PROVIDER_CACHE_ENTRIES || m.bytes + size > PROVIDER_CACHE_BYTES {
                 // down to three quarters of both limits, oldest first
@@ -175,10 +252,8 @@ fn provider_text(v: &Value) -> Option<String> {
 /// Check a provider's answer `{"objects": {"<id>": {"values": {...}, "fields": [...]}}}`: only
 /// objects it was asked for, keys that are identifiers, scalar values, texts within the limits.
 /// Anything else refuses the whole answer (the detail says what).
+/// (The size of the answer, [`MAX_PROVIDER_ANSWER`], is checked by the runtime on the raw text.)
 fn parse_provided(v: &Value, asked: &HashSet<Uuid>) -> std::result::Result<HashMap<Uuid, Provided>, String> {
-    if v.to_string().len() > MAX_PROVIDER_ANSWER {
-        return Err(format!("the answer is larger than {MAX_PROVIDER_ANSWER} bytes"));
-    }
     let Some(objects) = v.get("objects").and_then(Value::as_object) else {
         return Err("the answer has no object `objects`".into());
     };
@@ -292,6 +367,12 @@ impl Store {
     /// The default views of objects (at most [`MAX_DEFAULT_VIEWS`]); `aspect` gives the texts and
     /// icons of that view as context.
     pub async fn default_views(&self, ctx: &Ctx, ids: &[Uuid], all: bool, aspect: Option<&str>, lang: &str) -> Result<DefaultViews> {
+        self.default_views_as(ctx, ids, all, aspect, lang, false).await
+    }
+
+    /// As [`Store::default_views`]; `declared`: without running view providers (their entries
+    /// are the declared views, `provider.state` `skipped`).
+    pub async fn default_views_as(&self, ctx: &Ctx, ids: &[Uuid], all: bool, aspect: Option<&str>, lang: &str, declared: bool) -> Result<DefaultViews> {
         if ids.len() > MAX_DEFAULT_VIEWS {
             return Err(BaseError::invalid("objects.too_many", "too many objects in one request")
                 .with("limit", MAX_DEFAULT_VIEWS.to_string())
@@ -299,11 +380,12 @@ impl Store {
                 .hint("split the ids into batches of at most 200"));
         }
         let c = self.client().await?;
-        self.default_views_on(&**c, ctx, ids, all, aspect, lang).await
+        self.default_views_on(&**c, ctx, ids, all, aspect, lang, declared).await
     }
 
     /// As [`Store::default_views`], on a given connection.
-    pub async fn default_views_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, ids: &[Uuid], all: bool, aspect: Option<&str>, lang: &str) -> Result<DefaultViews> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn default_views_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, ids: &[Uuid], all: bool, aspect: Option<&str>, lang: &str, declared: bool) -> Result<DefaultViews> {
         let aspect = match aspect.map(str::trim).filter(|a| !a.is_empty()) {
             None => None,
             Some(a) if crate::aspect::is_builtin(a) => Some(a),
@@ -352,7 +434,8 @@ impl Store {
         }
         // with a view provider among the types: the tenant's commit number before the values are
         // read, so a cached answer is never filed under a newer state than what it was built from
-        let with_provider = carried.values().flat_map(|set| set.keys()).any(|t| self.model.ancestors(t).iter().any(|a| a.default_view.as_ref().is_some_and(|d| d.provider.is_some())));
+        let with_provider = !declared
+            && carried.values().flat_map(|set| set.keys()).any(|t| self.model.ancestors(t).iter().any(|a| a.default_view.as_ref().is_some_and(|d| d.provider.is_some())));
         let seq = if with_provider {
             crate::read::trip();
             Some(c.query_opt("SELECT seq FROM tenant_clock WHERE tenant_id=$1", &[&caller.tenant]).await.map_err(db)?.map(|r| r.get::<_, i64>(0)).unwrap_or(0))
@@ -461,15 +544,23 @@ impl Store {
         }
         // the view providers: per provider and type one call for the objects not cached
         let mut groups: BTreeMap<(String, String), Vec<(Uuid, Map<String, Value>)>> = BTreeMap::new();
-        for (id, list) in &found {
-            for p in list {
+        for (id, list) in found.iter_mut() {
+            for p in list.iter_mut() {
+                // asked for the declared views: the provider does not run
+                if declared {
+                    if let Some((op, _, _)) = p.provider.take() {
+                        p.entry.provider = Some(ProviderState { op, state: "skipped", cached: false, error: None, module_error: None });
+                    }
+                    continue;
+                }
                 if let Some((op, _, merged)) = &p.provider {
                     groups.entry((op.clone(), p.entry.type_name.clone())).or_default().push((*id, merged.clone()));
                 }
             }
         }
         if !groups.is_empty() {
-            let provided = self.run_providers(caller, seq.unwrap_or(0), groups, aspect, lang).await?;
+            let seq = seq.ok_or_else(|| BaseError::internal("view providers without the number of the tenant's sequence"))?;
+            let provided = self.run_providers(caller, seq, groups, aspect, lang).await?;
             // the entries with what their providers gave: values as variables of the messages,
             // fields with their labels
             for (id, list) in found.iter_mut() {
@@ -526,8 +617,9 @@ impl Store {
     }
 
     /// Run the view providers: per (provider, type) one call with the objects not cached, in the
-    /// caller's identity, all of them within [`PROVIDER_BUDGET`]. Per (type, object) what was
-    /// given (`None` when the provider failed or ran out of time) and how the provider did.
+    /// caller's identity, all of them within [`PROVIDER_BUDGET`] and at most
+    /// [`provider_slots`] at once in the process. Per (type, object) what was given (`None` when
+    /// the provider failed or ran out of time) and how the provider did.
     async fn run_providers(
         &self,
         caller: &Ctx,
@@ -537,19 +629,12 @@ impl Store {
         lang: &str,
     ) -> Result<HashMap<(String, Uuid), (Option<Provided>, ProviderState)>> {
         let mut provided = HashMap::new();
-        // the modules not active in the tenant (their activation is a write as well; kept in the
-        // key in case one is not)
-        let inactive = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            caller.inactive.hash(&mut h);
-            h.finish()
-        };
+        let rights = rights_print(caller);
         let key = |op: &str, t: &str, id: Uuid| CacheKey {
             tenant: caller.tenant,
             account: caller.me(),
             seq,
-            inactive,
+            rights,
             hidden: caller.show_hidden,
             requested: caller.requested,
             lang: lang.to_string(),
@@ -561,12 +646,15 @@ impl Store {
         let deadline = Instant::now() + PROVIDER_BUDGET;
         let runner = self.order_runner();
         for ((op, t), objs) in groups {
-            let state = |state: &'static str, cached: bool, error: Option<String>| ProviderState { op: op.clone(), state, cached, error };
+            let state = |state: &'static str, cached: bool, error: Option<String>, module_error: Option<String>| ProviderState { op: op.clone(), state, cached, error, module_error };
             let mut misses = vec![];
             for (id, merged) in objs {
                 match self.view_cache.get(&key(&op, &t, id)) {
-                    Some(p) => {
-                        provided.insert((t.clone(), id), (Some(p), state("ok", true, None)));
+                    Some(Cached::Answer(p)) => {
+                        provided.insert((t.clone(), id), (Some(p), state("ok", true, None, None)));
+                    }
+                    Some(Cached::Failed { state: st, error, module_error }) => {
+                        provided.insert((t.clone(), id), (None, state(st, true, Some(error), module_error)));
                     }
                     None => misses.push((id, merged)),
                 }
@@ -575,36 +663,61 @@ impl Store {
                 continue;
             }
             let asked: HashSet<Uuid> = misses.iter().map(|(id, _)| *id).collect();
-            let params = serde_json::json!({
-                "type": t,
-                "lang": lang,
-                "aspect": aspect,
-                "objects": misses.iter().map(|(id, m)| serde_json::json!({ "id": id, "values": m })).collect::<Vec<_>>(),
-            });
+            // large attribute values stay out of what the provider gets
+            let objects: Vec<Value> = misses
+                .iter()
+                .map(|(id, m)| {
+                    let small: Map<String, Value> = m.iter().filter(|(_, v)| v.to_string().len() <= MAX_PROVIDER_INPUT_VALUE).map(|(k, v)| (k.clone(), v.clone())).collect();
+                    serde_json::json!({ "id": id, "values": small })
+                })
+                .collect();
+            let params = serde_json::json!({ "type": t, "lang": lang, "aspect": aspect, "objects": objects });
             let left = deadline.saturating_duration_since(Instant::now());
-            let outcome: std::result::Result<HashMap<Uuid, Provided>, (&'static str, String, String)> = match &runner {
-                _ if left.is_zero() => Err(("timeout", "defaultView.provider_budget".into(), "the time of the request's view providers was used up".into())),
-                None => Err(("failed", "module.no_runtime".into(), "no module code runs on this server".into())),
-                // the runtime keeps the budget itself; this is the guard around it
-                Some(r) => match tokio::time::timeout(left + Duration::from_millis(250), r.provide_view(self, caller, &op, params, left)).await {
-                    Err(_) => Err(("timeout", "module.timeout".into(), "the view provider did not answer in time".into())),
-                    Ok(Err(e)) if e.error_id == "module.timeout" => Err(("timeout", e.error_id.clone(), e.description.clone())),
-                    Ok(Err(e)) => Err(("failed", e.error_id.clone(), e.description.clone())),
-                    Ok(Ok(v)) => parse_provided(&v, &asked).map_err(|d| ("failed", "defaultView.provider_bad_answer".to_string(), d)),
-                },
+            // (state, kernel error, the module's own error id, detail for the log, keep it)
+            type Failure = (&'static str, String, Option<String>, String, bool);
+            let fail = |st: &'static str, id: &str, detail: String, keep: bool| -> Failure { (st, id.to_string(), None, detail, keep) };
+            let outcome: std::result::Result<HashMap<Uuid, Provided>, Failure> = if left.is_zero() {
+                Err(fail("timeout", "defaultView.provider_budget", "the time of the request's view providers was used up".into(), false))
+            } else if params.to_string().len() > MAX_PROVIDER_INPUT {
+                Err(fail("failed", "defaultView.provider_input_too_large", format!("the input is larger than {MAX_PROVIDER_INPUT} bytes"), false))
+            } else if let Some(r) = &runner {
+                // a slot of the process, waited for within the budget
+                match tokio::time::timeout(left, self.provider_slots.clone().acquire_owned()).await {
+                    Err(_) | Ok(Err(_)) => Err(fail("timeout", "defaultView.provider_busy", "no slot for view providers became free in time".into(), false)),
+                    Ok(Ok(_slot)) => {
+                        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+                        // the runtime keeps the budget itself; this is the guard around it
+                        match tokio::time::timeout(left + Duration::from_millis(250), r.provide_view(self, caller, &op, params, left)).await {
+                            Err(_) => Err(fail("timeout", "module.timeout", "the view provider did not answer in time".into(), true)),
+                            Ok(Err(e)) if e.error_id == "module.timeout" => Err(fail("timeout", "module.timeout", e.description.clone(), true)),
+                            Ok(Err(e)) => {
+                                let module_error = e.params.get("moduleError").and_then(Value::as_str).map(module_error_id);
+                                let detail = e.params.get("detail").and_then(Value::as_str).map_or_else(|| e.description.clone(), str::to_string);
+                                Err(("failed", e.error_id.clone(), module_error, detail, true))
+                            }
+                            Ok(Ok(v)) => parse_provided(&v, &asked).map_err(|d| fail("failed", "defaultView.provider_bad_answer", d, true)),
+                        }
+                    }
+                }
+            } else {
+                Err(fail("failed", "module.no_runtime", "no module code runs on this server".into(), true))
             };
             match outcome {
                 Ok(mut answers) => {
                     for id in asked {
                         let p = answers.remove(&id).unwrap_or_default();
-                        self.view_cache.put(key(&op, &t, id), p.clone());
-                        provided.insert((t.clone(), id), (Some(p), state("ok", false, None)));
+                        self.view_cache.put(key(&op, &t, id), Cached::Answer(p.clone()));
+                        provided.insert((t.clone(), id), (Some(p), state("ok", false, None, None)));
                     }
                 }
-                Err((st, error_id, detail)) => {
-                    tracing::warn!(tenant = %caller.tenant, provider = %op, type_name = %t, error = %error_id, detail = %detail, "view provider failed; the declared default view is shown");
+                Err((st, error_id, module_error, detail, keep)) => {
+                    tracing::warn!(tenant = %caller.tenant, provider = %op, type_name = %t, error = %error_id, module_error = ?module_error, detail = %detail, "view provider failed; the declared default view is shown");
                     for id in asked {
-                        provided.insert((t.clone(), id), (None, state(st, false, Some(error_id.clone()))));
+                        // a provider that ran and failed is not asked again for a while
+                        if keep {
+                            self.view_cache.put(key(&op, &t, id), Cached::Failed { state: st, error: error_id.clone(), module_error: module_error.clone() });
+                        }
+                        provided.insert((t.clone(), id), (None, state(st, false, Some(error_id.clone()), module_error.clone())));
                     }
                 }
             }
@@ -662,5 +775,40 @@ impl Store {
         );
         crate::read::trip();
         Ok(c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_module_error_id_cannot_pose_as_anything_else() {
+        assert_eq!(module_error_id("example.provider_refused"), "example.provider_refused");
+        assert_eq!(module_error_id("ns:op-1"), "ns:op-1");
+        assert_eq!(module_error_id(""), "invalid");
+        assert_eq!(module_error_id("<script>"), "invalid");
+        assert_eq!(module_error_id("a b"), "invalid");
+        assert_eq!(module_error_id(&"x".repeat(MAX_MODULE_ERROR_ID + 1)), "invalid");
+    }
+
+    #[test]
+    fn providers_get_a_quarter_of_the_pool() {
+        assert_eq!((provider_slots(1), provider_slots(16), provider_slots(32)), (1, 4, 8));
+    }
+
+    #[test]
+    fn failures_age_sooner_than_answers_and_count_their_size() {
+        let k = CacheKey { tenant: Uuid::nil(), account: Uuid::nil(), seq: 1, rights: 0, hidden: false, requested: true, lang: "en".into(), aspect: None, op: "a:b".into(), type_name: "a:T".into(), id: Uuid::nil() };
+        let f = Cached::Failed { state: "failed", error: "defaultView.provider_failed".into(), module_error: None };
+        assert_eq!(f.age(), PROVIDER_FAILURE_AGE);
+        let mut values = Map::new();
+        values.insert("name".into(), Value::String("x".repeat(1000)));
+        let a = Cached::Answer(Provided { values, fields: vec![] });
+        assert_eq!(a.age(), PROVIDER_CACHE_AGE);
+        assert!(a.size(&k) > 1000 && a.size(&k) > f.size(&k));
+        let c = ViewCache::default();
+        c.put(k.clone(), f);
+        assert!(matches!(c.get(&k), Some(Cached::Failed { .. })));
     }
 }
