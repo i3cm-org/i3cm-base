@@ -222,16 +222,19 @@ async fn held(store: &i3cm_store::Store, g: &Generator) -> Result<Gate> {
     };
     match module {
         Some(m) => {
-            if store.module_held(g.tenant, &m).await? {
+            // a tenant still syncing first: what is installed and active is not settled yet
+            if !store.tenant_synced(g.tenant).await? {
                 return Ok(Gate::Wait);
             }
+            // then a missing or inactive module (before the hook check, which a module never
+            // activated would never pass: it would stay open for good)
             if !store.model.catalog.modules.iter().any(|x| x.name == m) {
                 return Ok(Gate::Skip(BaseError::not_found("module.not_installed", "module is not installed").with("module", m)));
             }
             if !store.module_active(g.tenant, &m).await? {
                 return Ok(Gate::Skip(BaseError::not_found("module.inactive", "module is not active in the tenant").with("module", m)));
             }
-            Ok(Gate::Run)
+            Ok(if store.module_held(g.tenant, &m).await? { Gate::Wait } else { Gate::Run })
         }
         None => Ok(if store.tenant_synced(g.tenant).await? { Gate::Run } else { Gate::Wait }),
     }
