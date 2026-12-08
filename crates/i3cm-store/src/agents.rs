@@ -107,6 +107,7 @@ fn kernel_of(ctx: &Ctx) -> Ctx {
         order: Default::default(),
         requested: false,
         delegated: None,
+        pane_op: None,
     }
 }
 

@@ -184,6 +184,7 @@ fn kernel_ctx(tenant: Uuid, root: Uuid, operator: bool) -> Ctx {
         order: Default::default(),
         requested: false,
         delegated: None,
+        pane_op: None,
     }
 }
 

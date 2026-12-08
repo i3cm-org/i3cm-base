@@ -47,6 +47,10 @@ pub struct Ctx {
     /// code acts for it as a carrier (`impersonate` carries it over): such an order never creates
     /// assignments, memberships or tokens, and its audit names the person (`onBehalfOf`).
     pub delegated: Option<Delegated>,
+    /// Set only by the pane routes (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`): the module and
+    /// operation they resolved. The operations a module names in its `pane` declaration run only
+    /// with it (`operation.pane_only` otherwise).
+    pub pane_op: Option<(String, String)>,
 }
 
 /// An agent account a person invited through the invitation dialog: its sponsor and its mode.
@@ -359,7 +363,7 @@ impl Store {
             .unwrap_or((false, None, None, false, false));
         let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
-        Ok(Ctx { tenant, subject, root, inactive, development, operator, time_zone, search_configs, hides, show_hidden: false, hide_limit: None, order: Default::default(), requested: false, delegated })
+        Ok(Ctx { tenant, subject, root, inactive, development, operator, time_zone, search_configs, hides, show_hidden: false, hide_limit: None, order: Default::default(), requested: false, pane_op: None, delegated })
     }
 
     /// Whether `account` is a delegated account (an agent a person invited: a `base:Delegation`

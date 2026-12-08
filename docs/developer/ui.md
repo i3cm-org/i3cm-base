@@ -1106,11 +1106,14 @@ content is shown there is not decided yet.
   built: it waits for the kernel part. Where the prompt text comes from is open.
 * **Panes of agents:** the kernel routes `GET /v1/agents/{a}/pane` and
   `POST /v1/agents/{a}/pane/keys` to the module that runs the agent
-  ([API](api.md#panes-of-agents)). They take the device cookie like every route, so a page of
-  that module can show a pane and send input with `api`; the server checks `read` and `write` on
-  the agent's pane object and writes every input into the audit trail. The frame has no pane
-  component of its own: the module brings it. Page code of any active module runs in the same
-  origin and could reach these routes for the person as well, as it reaches every other route
+  ([API](api.md#panes-of-agents)). Unlike the operator routes, the snapshot takes the device
+  cookie, so a page of that module can show a pane with `api`; the server checks `read` on the
+  agent's pane object and records who looked. Typing does not take the cookie nor a token made in
+  a browser session (`pane.token_required`): page code of any active module runs in the same
+  origin and could otherwise type into every pane the person may write. Input goes through the
+  command line (`i3cm sendkeys`) or another client with a token of the person's own. A way to type
+  from the browser, with a confirmation page code cannot give, is open. The frame has no pane
+  component of its own: the module brings it
   ([0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
 * **Not decided yet:** the place of own settings and of "Invite an agent" is to be confirmed; the
   answer formats of the user administration, the installations and the catalog are assumptions

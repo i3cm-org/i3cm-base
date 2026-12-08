@@ -184,6 +184,16 @@ their agents. After a module update the module sync names each agent whose copie
 carries `grant` and so gives it nothing. Details: [API](../developer/api.md#agents-a-person-invites)
 and [profiles and rights](profiles-and-rights.md#agents-people-invite).
 
+## Panes of agents
+
+A module that runs agents may let people look at an agent's terminal and type into it
+(`i3cm showpane`, `i3cm sendkeys`). Looking needs `read`, typing `write` on the agent's pane object;
+the module gives these to whoever started the agent, and the agent registers the object itself.
+Typing takes a token of the person's own, not the browser sign-in. Every input stands word for
+word in the audit trail, with who typed it; every look leaves a line too (at most one a minute per
+person and agent). Tell people never to type secrets into a pane: they stay in the audit and in
+every backup.
+
 ## Drone accounts
 
 Programs that work for the tenant on their own (text recognition, conversion, import) get a drone

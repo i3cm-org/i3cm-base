@@ -40,6 +40,6 @@ New records start from [the template](0000-template.md).
 | [0030](0030-direct-operations-and-agent-panes-through-their-module.md) | Some operations run only on an account's own request; agent panes go through their module | proposed |
 | [0032](0032-agents-a-person-invites-get-a-copy-of-their-rights.md) | Agents a person invites get a copy of the person's rights, never administration | proposed |
 
-Records 0014 to 0022, 0024 to 0028, 0030 and 0032 belong to milestone 0.12, which is in progress: what they decide is built on the
+Records 0014 to 0022, 0024 to 0028, 0030 and 0032 (0029 and 0031 are reserved) belong to milestone 0.12, which is in progress: what they decide is built on the
 development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
 that the frame has followed since before 0.12.

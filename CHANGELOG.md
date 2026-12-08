@@ -52,24 +52,29 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `operator-tenant`, `solo-http`, `ui-pages`).
 - **Operations only a request starts:** an operation declared `directOnly: true` runs only when an
   account starts it with a request of its own (`POST /v1/modules/{m}/ops/{op}`, a function at a
-  node, the pane routes); module code calling it (also its own module, also after
+  node); module code calling it (also its own module, also after
   `impersonate`), hooks, schedules and generators get 409 `operation.direct_only`.
   `humanOnly: true` also needs a person: agent accounts, drones and module carriers get 409
   `operation.human_only`. The device cookie and tokens made in a browser session count as the
-  person. typecat refuses such an operation as `hookOnly`, as a hook's or a schedule's operation
+  person here. typecat refuses such an operation as `hookOnly`, as a hook's or a schedule's operation
   (`typecat.direct_only_hook`, `typecat.direct_only_schedule`); the server checks the same at load
   (`operation.direct_only`)
   ([0030](docs/decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
-- **Panes of agents:** a module declares `export const pane = { type, show, keys }` (a type of its
-  own with exactly one reference to `base:AgentAccount`, two `directOnly` or `humanOnly` operations; typecat
-  `pane.bad_type`, `pane.agent_ref`, `pane.unknown_operation`, `pane.not_direct`).
-  `GET /v1/agents/{a}/pane` runs `show` with `read` on the agent's pane object,
+- **Panes of agents:** a module declares `export const pane = { type, show, keys }` (a type of
+  its own with exactly one reference to `base:AgentAccount`, two `directOnly` or `humanOnly`
+  operations; typecat `pane.bad_type`, `pane.agent_ref`, `pane.unknown_operation`,
+  `pane.not_direct`). The agent registers its pane: only a link the agent account wrote itself
+  counts. `GET /v1/agents/{a}/pane` runs `show` with `read` on the agent's pane object,
   `POST /v1/agents/{a}/pane/keys` (`{"keys", "enter"?}`, at most 1,024 characters,
-  `pane.keys_too_long`) runs `keys` with `write` on it, both in the caller's identity. Every input
-  stands word for word in the audit trail (`pane.keys`); a snapshot leaves a line without content
-  (`pane.show`), at most one a minute per caller and agent. Without a readable pane object
+  `pane.keys_too_long`) runs `keys` with `write` on it, both in the caller's identity and with
+  the object looked up again inside the operation's order. Typing refuses the device cookie and
+  tokens made in a browser session (403 `pane.token_required`). The two operations run only from
+  these routes (409 `operation.pane_only` elsewhere). Every input stands word for word in the
+  audit trail (`pane.keys`); a snapshot leaves a line without content (`pane.show`), written
+  before it is taken, at most one a minute per caller and agent. Without a readable pane object
   `pane.no_provider` (404), with several `pane.ambiguous` (409). Command line:
-  `i3cm showpane <agent>`, `i3cm sendkeys <agent> [--enter] [--] <input>`.
+  `i3cm showpane <agent-account-id>`, `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`
+  (`-` reads standard input).
 - **Agents a person invites:** a person holding the new profile `base:agentInviter` invites agents
   of their own with `POST /v1/agent-invitations` (`label`, `mode` `own` or `read`, `ttlMinutes`
   1–60, `tokenDays` 1–365, `invitation.ttl` otherwise) and redeems the secret once with
