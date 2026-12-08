@@ -62,6 +62,20 @@ export function derivedTexts(..._names: string[]): ClassDeco { return noopC; }
 export const autoFreeze: ClassDeco = noopC;
 /** An object carrying this type cannot be frozen (`object.no_freeze`). */
 export const noFreeze: ClassDeco = noopC;
+/** The default view of a type: how an object of it shows in a mixed list (search hits, the header
+ *  of a viewer, generic lists). `icon`: an SVG file of the module under `ui/icons/`; `iconRule`:
+ *  another icon by the value of an enumeration of the type or a supertype (a value without an
+ *  entry shows `icon`); `views`: aspects that show the object as a node, offered as links. The
+ *  description is the Fluent message `<ns>-<Type>--view-description`. Subtypes inherit it along
+ *  `extends`; a subtype's own one replaces it. */
+export interface DefaultViewDef {
+  icon: string;
+  iconRule?: { attr: string; map: Record<string, string> };
+  views?: string[];
+}
+export function defaultView(_def: DefaultViewDef): ClassDeco { return noopC; }
+/** Order of the icons and entries of an object's types, highest first: 0 to 1000, default 0. */
+export function iconWeight(_n: number): ClassDeco { return noopC; }
 
 /* ---------- field decorators ---------- */
 /** Minimum number of entries for a list reference at this end. */
@@ -193,6 +207,9 @@ export interface AspectDef {
    *  `columns` shown as a grid, without as a list. */
   entry: { type: string; groupBy?: string[]; where?: string; groupTabs?: Record<string, { columns?: Record<string, string> }>[] };
   nodes: Record<string, NodeDef>;
+  /** Per type (`ns:Type`, also of other modules) an icon of the aspect's module (`ui/icons/`) that
+   *  replaces the type's default icon where the default view is asked for in this aspect. */
+  icons?: Record<string, string>;
 }
 /** A business aspect: traversal and display rules. The order of keys is the display order. */
 export function aspect(_name: string, def: AspectDef): AspectDef { return def; }

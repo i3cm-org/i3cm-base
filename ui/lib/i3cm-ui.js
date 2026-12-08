@@ -26,7 +26,7 @@ export function svg(tag, attrs = {}, ...kids) {
 }
 
 export { ApiError } from "./api-error.js";
-export { renderMarkdown, splitFrontMatter } from "./markdown.js";
+export { renderMarkdown, renderDescription, splitFrontMatter } from "./markdown.js";
 export { fetchAll, loadBatches } from "./fetching.js";
 
 /**
@@ -44,6 +44,13 @@ export function registerFileAction(action) {
 }
 
 export { apiPath } from "./api-path.js";
+
+// helpers for tool pages built from the frame's <base-code-editor>, <base-diagram> and
+// <base-issue-list> (registered by the frame for every page)
+export { packages } from "./catalog.js";
+export { fromCheckApi, positionOf, modeOf } from "./issues.js";
+export { languageOf } from "./highlight.js";
+export { referenceSnippet } from "./diagram.js";
 
 /**
  * The invitation secret in a location hash (`#invite=<secret>`), or null. The frame redeems it

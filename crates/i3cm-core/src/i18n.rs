@@ -78,6 +78,7 @@ impl I18n {
                 let b = bundles.entry(lang.clone()).or_insert_with(|| {
                     let mut b = FluentBundle::new_concurrent(vec![id]);
                     b.set_use_isolating(false);
+                    b.set_formatter(Some(masked_placeable));
                     // TIME($dateTime): "HH:MM" (e.g. the fallback name of a mail)
                     let _ = b.add_function("TIME", |pos, _named| match pos.first() {
                         Some(fluent_bundle::FluentValue::String(s)) => fluent_bundle::FluentValue::String(time_of(s).into()),
@@ -210,6 +211,53 @@ impl I18n {
         self.render(lang, &id, attrs).or_else(|| self.render(DEFAULT_LANG, &id, attrs))
     }
 
+    /// Whether a language has a name message for a type (`<ns>-<Type>-name`).
+    pub fn has_name(&self, lang: &str, type_name: &str) -> bool {
+        self.bundles.get(lang).is_some_and(|b| b.has_message(&format!("{}-name", type_name.replace(':', "-"))))
+    }
+
+    /// A message rendered as Markdown: the output of every placeable masked (see
+    /// [`mask_markdown`]), so values reach functions (`TIME`) and selectors unchanged and come out
+    /// as text; the lines of the message kept (trailing blanks cut).
+    fn render_markdown(&self, lang: &str, id: &str, attrs: &Map<String, Value>) -> Option<String> {
+        let b = self.bundles.get(lang)?;
+        let pattern = b.get_message(id)?.value()?;
+        let mut args = FluentArgs::new();
+        for (k, v) in attrs {
+            args.set(k.clone(), display(v));
+        }
+        let mut errs = vec![];
+        // written element by element: the message's text as it is, each placeable through the
+        // formatter (format_pattern would pass the finished text through it once more)
+        let mut s = String::new();
+        MASK_PLACEABLES.with(|m| m.set(true));
+        let _ = b.write_pattern(&mut s, pattern, Some(&args), &mut errs);
+        MASK_PLACEABLES.with(|m| m.set(false));
+        Some(s.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim().to_string())
+    }
+
+    /// The description of a default view (Markdown): `<ns>-<Type>--view-description` of the type
+    /// or, without one, of the nearest supertype (`chain`: the type first, then its supertypes); in
+    /// an aspect its `<aspect>--<ns>-<Type>--view-description` first. In `lang`, else in the
+    /// default language; empty without any.
+    pub fn view_description(&self, aspect: Option<&str>, lang: &str, chain: &[&str], attrs: &Map<String, Value>) -> String {
+        let langs = if lang == DEFAULT_LANG { vec![lang] } else { vec![lang, DEFAULT_LANG] };
+        for l in langs {
+            for t in chain {
+                let t = t.replace(':', "-");
+                if let Some(a) = aspect {
+                    if let Some(x) = self.render_markdown(l, &format!("{}--{t}--view-description", a.replace(':', "-")), attrs) {
+                        return x;
+                    }
+                }
+                if let Some(x) = self.render_markdown(l, &format!("{t}--view-description"), attrs) {
+                    return x;
+                }
+            }
+        }
+        String::new()
+    }
+
     /// (display name, description) of a type part.
     pub fn names(&self, lang: &str, type_name: &str, attrs: &Map<String, Value>) -> (String, String) {
         let base = type_name.replace(':', "-");
@@ -217,6 +265,46 @@ impl I18n {
         let desc = self.render(lang, &format!("{base}-description"), attrs).unwrap_or_default();
         (name, desc)
     }
+}
+
+thread_local! {
+    /// Set while a message is rendered as Markdown: placeables come out masked.
+    static MASK_PLACEABLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The formatter of the bundles: while a Markdown message is rendered, the text a placeable puts
+/// out (a variable, a function's result) is masked; otherwise the bundle's own formatting.
+fn masked_placeable<M: fluent_bundle::memoizer::MemoizerKind>(v: &fluent_bundle::FluentValue, intls: &M) -> Option<String> {
+    if !MASK_PLACEABLES.with(|m| m.get()) {
+        return None;
+    }
+    let text = match v {
+        fluent_bundle::FluentValue::String(s) => s.to_string(),
+        fluent_bundle::FluentValue::Number(n) => n.as_string().to_string(),
+        fluent_bundle::FluentValue::Custom(c) => intls.stringify_value(&**c).to_string(),
+        fluent_bundle::FluentValue::Error | fluent_bundle::FluentValue::None => String::new(),
+    };
+    Some(mask_markdown(&text))
+}
+
+/// A value inserted into a Markdown text (the description of a default view) as plain text: a
+/// backslash before every ASCII punctuation character, so no value can emphasise, link, quote,
+/// start a list or a heading, or carry HTML; any run of white space (line breaks included)
+/// becomes one space, so no value starts a new block. The mark-up comes from the message alone.
+pub fn mask_markdown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for c in word.chars() {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A time zone setting: an IANA name with summer time (`Europe/Berlin`), or a fixed offset from
@@ -346,5 +434,19 @@ mod zone_tests {
             time_in("2026-07-15T22:30:00Z", &Zone::Offset(3600)),
             "23:30"
         );
+    }
+}
+
+#[cfg(test)]
+mod markdown_tests {
+    use super::mask_markdown;
+
+    #[test]
+    fn values_in_markdown_are_masked() {
+        assert_eq!(mask_markdown("**bold** [[x]]"), r"\*\*bold\*\* \[\[x\]\]");
+        assert_eq!(mask_markdown("[x](/_id/1) `code` <script>"), r"\[x\]\(\/\_id\/1\) \`code\` \<script\>");
+        assert_eq!(mask_markdown("  # a\n\n- b\r\n1. c\tö "), r"\# a \- b 1\. c ö");
+        assert_eq!(mask_markdown("&amp; \\"), r"\&amp\; \\");
+        assert_eq!(mask_markdown(""), "");
     }
 }

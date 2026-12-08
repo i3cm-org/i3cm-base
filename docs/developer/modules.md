@@ -24,6 +24,7 @@ error: [api.md](api.md#limits).
     i18n/de.ftl        display texts, one file per language
     i18n/en.ftl
     ui/<ns>.html       <template> elements for the UI frame (see ui.md)
+    ui/icons/*.svg     icons of the default views (see types.md), nothing else in this directory
   ops/                 code for operations, hooks and schedules (WebAssembly component)
 ```
 
@@ -302,7 +303,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `upload(ticket)` | the bytes of a pickup ticket (`tk_…`) without using it up, e.g. one a client handed to an operation |
 | `content-ticket(id)` | a fresh pickup ticket for the content of an object the identity may read (0.8.0) |
 | `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore", "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor` (a page can be shorter and still carry `next`); child rooms only under `rooms`, with the first page, at most 500 (`roomsMore` when there are more) (0.6.6) |
-| `search(request)` | full-text search (0.9.0) with the rights of the handle, as `GET /v1/search`: `request` is JSON `{"q", "types": [...], "room", "where", "cfg", "limit", "after", "prefix"}` (only `q` is needed), the answer the JSON of the route with the marker of the next page in `next` (pass it as `after`). The index holds committed writes: what the open order wrote is found only after its commit. Errors as the route (`search.missing_query`, `value.out_of_range`, …; `search.bad_request` for a request that is not JSON) |
+| `search(request)` | full-text search (0.9.0) with the rights of the handle, as `GET /v1/search`: `request` is JSON `{"q", "types": [...], "room", "where", "cfg", "limit", "after", "prefix", "all"}` (only `q` is needed), the answer the JSON of the route with the marker of the next page in `next` (pass it as `after`). Unlike the route, module code finds the types without a default view too (`all` is `true` unless it sends `false`), and its hits carry no `defaultViews`. The index holds committed writes: what the open order wrote is found only after its commit. Errors as the route (`search.missing_query`, `value.out_of_range`, …; `search.bad_request` for a request that is not JSON) |
 | `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`) may
@@ -360,7 +361,8 @@ object the identity cannot read.
 
 ```ts
 export const module = { name: "example", requires: ["base"], version: "1.1.0" };  // mandatory: true for kernel-delivered
-                                                                    // modules, developmentOnly: true for tools such as the studio
+                                                                    // modules, developmentOnly: true for tools such as the studio,
+                                                                    // minKernel: "0.12.2" for the smallest kernel it runs on
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["writer"] } ];
 export const operations: OperationDef[] = [ { name: "greet" }, { name: "stamp", impersonates: ["system"] } ];
 export const hooks: HookDef[] = [
@@ -571,7 +573,7 @@ node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
 
 | File | Content |
 |---|---|
-| `<name>-<version>.tar.gz` | `module.json` (the module's part of the catalog), `module.wasm`, `i18n/*.ftl`, `ui/*.html`, `src/` (the sources under `i3cm/`), `SHA256SUMS`; reproducible (file times 0) |
+| `<name>-<version>.tar.gz` | `module.json` (the module's part of the catalog, with the checked icons), `module.wasm`, `i18n/*.ftl`, `ui/*.html`, `ui/<name>/*.js` (browser code), `ui/<name>/icons/*.svg` (the icons of `i3cm/ui/icons/`; a file there that typecat refuses, any file that is no SVG included, stops the packing: `icon.*`), `src/` (the sources under `i3cm/`), `SHA256SUMS`; reproducible (file times 0) |
 | `<name>-<version>.tar.gz.sig` | ed25519 signature over the SHA-256 of the package, hex |
 | `<name>-<version>.json` | the registry entry for this package |
 
@@ -602,11 +604,35 @@ differs from the entry or whose signature matches none of the trusted keys (see 
 
 ## Activation
 
-A tenant has the base and the mandatory modules from its creation. Other installed modules are
-activated by the tenant administrator: `POST /v1/modules/{name}/activate` checks that required
-modules are active, creates the module's rooms, profiles and carriers, applies imprinting rules to
-existing objects, runs its `activate` hooks, all or nothing, and reports the new rights (`red` where they reach the root room
-or types of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
+A tenant has the base and the mandatory modules from its creation. In `module.ts`, `mandatory` is
+`true` (active in every tenant), `false` (the default) or `"development"`: active in every
+development tenant (in a new one from its creation, in an existing one after the module sync at
+the next start) and in no other tenant, also not where an earlier version of it was activated;
+such a module also declares `developmentOnly: true` (`typecat` refuses it otherwise,
+`typecat.mandatory`), so that it cannot be activated elsewhere (`module.development_only`):
+
+```ts
+export const module = { name: "studio", requires: ["base"], mandatory: "development",
+  developmentOnly: true, minKernel: "0.12.2" };
+```
+
+`typecat` writes the word `"development"` into the catalog. Kernels before 0.12.2 read `mandatory`
+as true or false only: they refuse to install such a package with a parse error of `module.json`
+("expected a boolean") and do not start with its files in the modules directory.
+
+`minKernel` names the smallest kernel version the module runs on, as `MAJOR.MINOR.PATCH`
+(`typecat.min_kernel` otherwise; a catalog not built by `typecat` with another form is refused as
+`module.bad_part`); `typecat` copies it into the catalog. A kernel older than that refuses to
+install the package (`module.kernel_too_old`) and leaves the module out at start if its files are
+there anyway (with the modules that require it); the start goes on. A pre-release kernel counts as
+its release (kernel `0.12.2-rc.1` counts as `0.12.2`). Kernels before 0.12.2 do not know the field
+and ignore it.
+
+Other installed modules are activated by the tenant administrator:
+`POST /v1/modules/{name}/activate` checks that required modules are active, creates the module's
+rooms, profiles and carriers, applies imprinting rules to existing objects, runs its `activate`
+hooks, all or nothing, and reports the new rights (`red` where they reach the root room or types
+of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
 modules not active in a tenant do not exist for it.
 
 ## Installing (operator)
@@ -643,11 +669,24 @@ Packages carry the module's sources (`src/`, the files under `i3cm/`); the insta
 `<modules-dir>/src/<module>/i3cm/`. They serve `GET /v1/modules/{name}/sources` and source checks
 of modules that depend on it (`POST /v1/catalog/check`, see api.md).
 
-Installed modules are in force after the next start of the main container. Mandatory modules of
-the image are bundled with `tools/bundle-modules.sh` (sources and refs in `deploy/modules/SOURCES`):
-catalog part, UI templates, sources and, for modules with code, `<module>.wasm`, taken from the
-module's release package when a fourth column names it (checked against its `SHA256SUMS`), else
-built from `ops/` at the ref.
+Installed modules are in force after the next start of the main container. The image bundles
+modules from two places ([deploy/modules/README.md](../../deploy/modules/README.md)):
+
+* Published packages named in `deploy/modules.lock.json`, a JSON array with one entry per module:
+  `{ "name": "dms", "version": "0.4.3", "sha256": "<SHA-256 of the package>", "url":
+  "https://…/dms-0.4.3.tar.gz" }`. The image build (`tools/typecat/bundle.mjs`) fetches each
+  package over https, checks it against `sha256` and its `SHA256SUMS`, checks that it holds the
+  module of the entry and names that version in `module.json` (`pack` writes the package's
+  version there when `module.ts` declares none), and unpacks catalog part, `module.wasm`, UI templates, browser code and sources
+  into the bundle. A mismatch stops the build. The same lock gives the same bundled packages.
+* Modules kept in `deploy/modules` until they have a published package, written there with
+  `tools/bundle-modules.sh` (sources and refs in `deploy/modules/SOURCES`): catalog part, UI
+  templates, sources and, for modules with code, `<module>.wasm`, taken from the module's release
+  package when a fourth column names it (checked against its `SHA256SUMS`), else built from `ops/`
+  at the ref.
+
+A bundled module with a higher version replaces one the operator installed at the next start
+(see the operator documentation, "Upgrades").
 The kernel itself carries no business types; its own tests use the test module
 `tests/modules/sample`.
 

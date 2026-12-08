@@ -19,6 +19,16 @@ base-PersonSettings-description = Settings of a person for a module
 base-ModuleConfig-name = Configuration
 base-ModuleConfig-description = Configuration of a module in the tenant
 
+## Default views (descriptions in Markdown; values are inserted as text)
+base-Person--view-description = Person { $firstName } **{ $lastName }**
+base-Company--view-description = Company **{ $name }**
+base-Group--view-description = Group of rights carriers **{ $name }**
+base-PersonAccount--view-description = Login of a person
+base-AgentAccount--view-description = Login of an agent
+base-DroneAccount--view-description = Login of a drone
+base-GroupMembership--view-description = Membership in a group
+base-Room--view-description = Room **{ $name }**
+
 ## Built-in views
 base--label-_id = By id
 base--label-_type = By type

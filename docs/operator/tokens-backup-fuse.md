@@ -42,6 +42,9 @@ Back up and restore the database and the modules volume together, from the same 
 modules volume restored apart from the database still loads packages the database records as
 installed at some point (their signatures checked under the current trust); a package the restored
 database never saw installed stays out (`module.untrusted`) until it is installed again.
+A development tenant stays one in a restored database (the flag is part of the tenant), with the
+modules that are active there by themselves; do not restore a development instance's database
+into a production instance.
 
 The database holds the instance's secrets (table `instance_secret`), among them the key that
 signs precompiled workers on the modules volume (`workers/.cache`). Every database dump contains

@@ -10,6 +10,9 @@
 //! * `i3cm-cd <path>`: remember the working path of the `i3cm-*` tools for this shell session.
 //! * `sort`, `uniq`, `cut`: run here as usual; files in a mount are fetched in one request.
 //! * `i3cm config`: every setting with its source. `i3cm --version`: version and revision.
+//! * `i3cm default-views <id>… [--all] [--aspect A]`: the default views of objects (JSON, as
+//!   `POST /v1/objects/default-views`). `i3cm search <words>… [--all] [--limit N]`: the hits of
+//!   the full-text search with their default-view entries.
 //! * `i3cm studio load|save|status [--force]`: the module repository's `i3cm/` and its copy in a
 //!   development tenant (no merging; refuses to throw away changes of the other side).
 //!   `i3cm studio register --tenant NAME`: server and tenant of this repository in
@@ -49,6 +52,8 @@ fn usage() -> i32 {
         "usage: i3cm links <dir>            create links for all tools and i3cm-* names\n       \
          i3cm init --server URL --tenant NAME [--token-file FILE] [--lang LANG]\n       \
          i3cm mount <mountpoint> [--ttl SECONDS]\n       \
+         i3cm default-views <id>… [--all] [--aspect ASPECT]\n       \
+         i3cm search <words>… [--all] [--limit N]\n       \
          i3cm [-C PATH] studio load|save|status [--force]   module repository <-> development tenant\n       \
          i3cm [-C PATH] studio register --tenant NAME [--server URL] [--token-file FILE]\n       \
          i3cm [-C PATH] scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]\n       \
@@ -90,6 +95,8 @@ fn base(args: &[String]) -> i32 {
             0
         }
         Some("cd") => cd(&args[1..]),
+        Some("default-views") => default_views(&args[1..]),
+        Some("search") => search(&args[1..]),
         Some("studio") => studio_cmd(&args[1..], &start),
         Some("scaffold") => scaffold_cmd(&args[1..], &start),
         Some("config") => {
@@ -342,6 +349,87 @@ fn init(args: &[String]) -> i32 {
         }
         Err(e) => fail("i3cm-init", &e),
     }
+}
+
+/// The words of a command without its options (`--all`, and `--aspect`/`--limit` with a value).
+fn plain_args<'a>(args: &'a [String], with_value: &[&str]) -> Result<Vec<&'a str>, String> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if with_value.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a == "--all" {
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") {
+            return Err(format!("unknown option {a}"));
+        }
+        out.push(a);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// `i3cm default-views <id>… [--all] [--aspect A]`: the answer of `POST /v1/objects/default-views`.
+fn default_views(args: &[String]) -> i32 {
+    let ids = match plain_args(args, &["--aspect"]) {
+        Ok(ids) if !ids.is_empty() => ids,
+        Ok(_) => return fail("i3cm default-views", "usage: i3cm default-views <id>… [--all] [--aspect ASPECT]"),
+        Err(e) => return fail("i3cm default-views", &e),
+    };
+    let cfg = match config::load() {
+        Ok(c) => c,
+        Err(e) => return fail("i3cm default-views", &e),
+    };
+    let mut body = serde_json::json!({"ids": ids, "all": args.iter().any(|a| a == "--all")});
+    if let Some(a) = flag(args, "--aspect") {
+        body["aspect"] = serde_json::Value::String(a.to_string());
+    }
+    match api::Api::new(&cfg).post_json("/objects/default-views", &body) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            0
+        }
+        Err(e) => fail("i3cm default-views", &e),
+    }
+}
+
+/// `i3cm search <words>… [--all] [--limit N]`: one line per hit, below it its default-view
+/// entries (type, display name, first line of the description, the views).
+fn search(args: &[String]) -> i32 {
+    let words = match plain_args(args, &["--limit"]) {
+        Ok(w) if !w.is_empty() => w.join(" "),
+        Ok(_) => return fail("i3cm search", "usage: i3cm search <words>… [--all] [--limit N]"),
+        Err(e) => return fail("i3cm search", &e),
+    };
+    let cfg = match config::load() {
+        Ok(c) => c,
+        Err(e) => return fail("i3cm search", &e),
+    };
+    let mut q: Vec<(&str, &str)> = vec![("q", words.as_str())];
+    if args.iter().any(|a| a == "--all") {
+        q.push(("all", "true"));
+    }
+    if let Some(l) = flag(args, "--limit") {
+        q.push(("limit", l));
+    }
+    let v = match api::Api::new(&cfg).get_json("/search", &q) {
+        Ok(v) => v,
+        Err(e) => return fail("i3cm search", &e),
+    };
+    for h in v["hits"].as_array().into_iter().flatten() {
+        println!("{}  {}", h["id"].as_str().unwrap_or(""), h["displayName"].as_str().unwrap_or(""));
+        for e in h["defaultViews"].as_array().into_iter().flatten() {
+            let desc = e["description"].as_str().unwrap_or("").lines().next().unwrap_or("");
+            let views: Vec<String> = e["views"].as_array().into_iter().flatten().map(|w| format!("{} ({})", w["aspect"].as_str().unwrap_or(""), w["href"].as_str().unwrap_or(""))).collect();
+            println!("    {}  {}{}{}", e["type"].as_str().unwrap_or(""), e["displayName"].as_str().unwrap_or(""), if desc.is_empty() { String::new() } else { format!(" — {desc}") }, if views.is_empty() { String::new() } else { format!("  [{}]", views.join(", ")) });
+        }
+    }
+    0
 }
 
 fn mount(args: &[String]) -> i32 {
