@@ -179,6 +179,8 @@ INSERT INTO module_install_history (name, version, sha256, installed_at) SELECT 
 CREATE TABLE IF NOT EXISTS module_active (tenant_id uuid NOT NULL, name text NOT NULL, activated_at timestamptz NOT NULL DEFAULT now(), txn bigint, PRIMARY KEY (tenant_id, name));
 -- the module version a tenant last ran its lifecycle hooks for (`on: activate`, `on: upgrade`)
 CREATE TABLE IF NOT EXISTS module_version (tenant_id uuid NOT NULL, name text NOT NULL, version text, PRIMARY KEY (tenant_id, name));
+-- `sections`: the state of lifecycle hooks that answered `more` (the module waits until they end)
+ALTER TABLE module_version ADD COLUMN IF NOT EXISTS sections jsonb;
 -- the tenants whose module sync ran for a catalog (fingerprint); `state`: complete, held_modules
 -- (open, failed modules held), stale (another catalog synced the tenant since); `complete` is
 -- kept for older servers

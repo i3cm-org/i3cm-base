@@ -136,6 +136,8 @@ impl Runtime {
         let store = self.store();
         let mut ctx = store.ctx(g.tenant, g.identity).await?;
         let op = g.target.get("op").and_then(Value::as_str).map(str::to_string);
+        // a module's operation run by the generator is module code
+        ctx.order.as_module = op.is_some();
         let (module, function) = match &op {
             Some(op) => {
                 let (m, f) = op.split_once(':').unwrap_or((op.as_str(), ""));
@@ -261,7 +263,8 @@ impl Runtime {
         }
         let carrier = m.carriers.first().ok_or_else(|| BaseError::invalid("module.no_carrier", "a schedule runs as a carrier of its module, and the module has none").with("module", module))?;
         let identity = store.module_carrier(caller.tenant, module, &carrier.name).await?;
-        let ctx = store.ctx(caller.tenant, identity).await?;
+        let mut ctx = store.ctx(caller.tenant, identity).await?;
+        ctx.order.as_module = true;
         let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: Some(format!("schedule run by {}", caller.me())) };
         let mut session = store.begin(&ctx, &audit).await?;
         // as the scheduler: the carrier must still be active, checked inside this order
