@@ -33,7 +33,9 @@ docker compose -f deploy/compose.yaml exec server i3cm-server init-tenant acme
 
 On a new instance, create the operator tenant first (`--operator`), then the tenants for business
 data. The operator tenant is where you work as the operator: its first person holds `base:operator`
-([tenants-and-modules.md](tenants-and-modules.md#the-operator-tenant)).
+([tenants-and-modules.md](tenants-and-modules.md#the-operator-tenant)). There you also record the
+hosts that run drones and approve the deployments modules ask for
+([tenants-and-modules.md](tenants-and-modules.md#hosts-and-deployments)).
 
 Each release from 0.12.1 on also publishes the image as `ghcr.io/i3cm-org/i3cm-base:<version>`
 (linux/amd64), signed with cosign; check it with cosign v2 (v3 looks for the signature
@@ -314,16 +316,34 @@ Checks that became stricter (a module that passed before may be refused on insta
   carrier and does not name them answers `rights.denied` until it is updated.
 - **0.12:** ending the parent link of a room no longer takes it out of the tree: the room stays
   where it is. `room.has_parent` is gone: linking a new parent, or `move` on the room, moves it.
-- **0.12.3:** the first start adds a flag to tenants (the operator tenant), to invitations (claims)
-  and two to tokens (made in a browser session; the token an operator session was opened with).
+- **0.12.3:** the first start adds:
+  - a flag to tenants (the operator tenant), to invitations (claims), and to tokens (made in a
+    browser session; the token an operator session was opened with; provisional);
+  - the tables of hosts and the bridge (`host_state`, `host_generation`, `host_renewal`,
+    `bridge_token`) and the types `base:Host` and `base:Deployment`.
+
   An instance has no operator tenant until you create one with `init-tenant <name> --operator`;
   nothing else changes for existing tenants. Once it exists, **do not run older servers beside the
   new ones**: they issue tokens without the mark that keeps tokens made in a browser away from the
-  operator routes.
-- **0.12.3:** a tenant token at `GET /v1/operator/ui/pages` answers 404 `rights.denied` instead of
-  401, and the route exists without `I3CM_OPERATOR_TOKEN` (for people holding `base:operator`). A
-  redeem secret that is not an invitation (`inv_…`) answers 409 `claim.invalid` instead of 401
-  `invitation.unknown`.
+  operator routes. Modules that bring drone forms request their deployments at activation, and at
+  the first start for modules already active, each with a new drone account
+  (`drone:<module>:<form>`), also where a tenant made a drone account for the module by hand;
+  without an operator tenant they request nothing until one exists and the server starts again.
+  `I3CM_BRIDGE_TOKENS_PER_DAY` is optional.
+
+  What answers differently:
+  - a tenant token at `GET /v1/operator/ui/pages` answers 404 `rights.denied` instead of 401, and
+    the route exists without `I3CM_OPERATOR_TOKEN` (for people holding `base:operator`);
+  - a redeem secret that is not an invitation (`inv_…`) answers 409 `claim.invalid` instead of 401
+    `invitation.unknown`;
+  - deleting a drone account or purging a tenant with an approved or running deployment, and a new
+    token for such a drone, is 409 `deployment.active`;
+  - `POST /v1/tokens` for a host's controller account by anyone else is 404 `grant.reserved`, and
+    deleting that account is 409 `host.active`;
+  - the answer of a module activation may carry `warnings`;
+  - stricter: a package whose `module.json` or `drones.json` carries a `drones` section that does
+    not fit, or where the two differ, is refused at install, and a module part with such a section
+    is left out at load (`module.drones_invalid`).
 - **0.12.2:** the module sync records the modules, profiles and the rooms and carriers modules
   brought as objects (`base:Module`, `base:Profile`, `base:Registered`). The first sync of each
   tenant after the upgrade writes them (the catalog changed, so every tenant is synced at the
@@ -532,7 +552,7 @@ log ends with a line `ready` that names address, version and revision.
 
 ## Checking an instance
 
-* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (`cli-out`, `operator-tenant`, `solo-http`, `ui-pages`).
+* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (`cli-out`, `host-objects`, `operator-tenant`, `solo-http`, `ui-pages`).
 * `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE), and
   the placements written by placement rules and by parts following their wholes since the start
   (`placementMovements`).

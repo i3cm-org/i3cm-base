@@ -356,6 +356,11 @@ fn write_art(t: &str) -> Art {
 /// A write of a type only the module sync writes (`base:Module`, `base:Profile`,
 /// `base:Registered`).
 fn managed(t: &str) -> BaseError {
+    if crate::hosts::OPERATOR_TYPES.contains(&t) {
+        return BaseError::conflict("base.managed", "only the operator routes write this type")
+            .with("type", t.to_string())
+            .hint("hosts and deployments are written through /v1/operator/hosts and /v1/operator/deployments");
+    }
     BaseError::conflict("base.managed", "only the module sync writes this type").with("type", t.to_string())
 }
 
@@ -1739,7 +1744,7 @@ impl Exec<'_> {
         if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
             return Err(assignment_fixed());
         }
-        self.check_operator_holder(&def.name, a, &tb).await?;
+        self.check_operator_holder(&def.name, a, b, &tb).await?;
         // one holder: a second link would give the assignment rights twice over
         if def.name == ASSIGNMENT_HOLDER && self.count_end(&def, Side::Holder, a).await? > 0 {
             return Err(BaseError::conflict("integrity.violated", "the end state violates integrity rules").with(
@@ -2128,6 +2133,17 @@ impl Exec<'_> {
                         return Err(not_found(id));
                     }
                     return Err(e);
+                }
+                // a drone account with an approved or running deployment stays until an operator
+                // stops the deployment
+                if self.m.set_is_a(first_types.keys(), "base:Account") && !self.new_objects.contains(&id) {
+                    if let Some(d) = self.store.active_deployment_of(self.tx, tenant, Some(id)).await? {
+                        return Err(crate::hosts::deployment_active(d));
+                    }
+                    // a host's controller account goes only with a replacement of the account
+                    if crate::hosts::is_host_account(self.tx, self.m, tenant, id).await? {
+                        return Err(BaseError::conflict("host.active", "this account is the controller account of a host").with("account", id.to_string()).hint("replace the host's account with POST /v1/operator/hosts/{id}/account"));
+                    }
                 }
                 let is_room = first_types.contains_key(ROOM);
                 if is_room {
@@ -2558,7 +2574,7 @@ impl Exec<'_> {
                 let (_, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb_types = types_of(self.tx, tenant, b, None).await?;
-                self.check_operator_holder(&def.name, a, &tb_types).await?;
+                self.check_operator_holder(&def.name, a, b, &tb_types).await?;
                 let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
                 let r = self.hidden(a, r).await;
                 let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };

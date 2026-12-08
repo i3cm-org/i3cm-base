@@ -230,6 +230,11 @@ impl Store {
                 }
                 Err(e) => warnings.push(format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))),
             }
+            // mandatory modules with drone forms: their deployments wait for an operator
+            match self.ensure_deployments(tenant).await {
+                Ok(w) => warnings.extend(w.into_iter().filter(|w| !operator || !w.starts_with("operator.no_tenant"))),
+                Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of the mandatory modules: {}", e.error_id, e.description)),
+            }
             Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token: String::new(), warnings })
         }
         .await;
@@ -370,6 +375,10 @@ impl Store {
                     return Err(BaseError::invalid("token.carrier_account", "a module's carrier acts only through the module's code; no token is issued for it")
                         .hint("use the module's operations"));
                 }
+                // a host controller's tokens come only from the operator routes for hosts
+                if crate::hosts::is_host_account(&**c, &self.model, ctx.tenant, a).await? {
+                    return Err(BaseError::not_found("grant.reserved", "a host controller's account gets its tokens only from the operator routes for hosts").with("reason", "host"));
+                }
                 a
             }
             _ => {
@@ -475,6 +484,9 @@ pub struct Activation {
     /// A dry run: everything was checked and computed, nothing was kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    /// What did not happen beside the activation (no deployment requested for a drone form).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl Store {
@@ -700,7 +712,15 @@ impl Store {
                         }
                     }
                 }
-                Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, dry_run })
+                // a module with drone forms: a deployment per form waits for an operator
+                let mut warnings = vec![];
+                if !dry_run && m.drones.is_some() {
+                    match self.ensure_deployments(tenant).await {
+                        Ok(w) => warnings = w,
+                        Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of {name}: {}", e.error_id, e.description)),
+                    }
+                }
+                Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, dry_run, warnings })
             }
             Err(e) => {
                 sess.abort().await;

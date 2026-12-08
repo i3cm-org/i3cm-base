@@ -934,7 +934,7 @@ node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
 
 | File | Content |
 |---|---|
-| `<name>-<version>.tar.gz` | `module.json` (the module's part of the catalog, with the checked icons), `module.wasm`, `i18n/*.ftl`, `ui/*.html`, `ui/<name>/*.js` (browser code), `ui/<name>/icons/*.svg` (the icons of `i3cm/ui/icons/`; a file there that typecat refuses, any file that is no SVG included, stops the packing: `icon.*`), `src/` (the sources under `i3cm/`), `SHA256SUMS`; reproducible (file times 0) |
+| `<name>-<version>.tar.gz` | `module.json` (the module's part of the catalog, with the checked icons and the drone forms), `drones.json` (with `i3cm/drones.json`, [Drone forms](#drone-forms)), `module.wasm`, `i18n/*.ftl`, `ui/*.html`, `ui/<name>/*.js` (browser code), `ui/<name>/icons/*.svg` (the icons of `i3cm/ui/icons/`; a file there that typecat refuses, any file that is no SVG included, stops the packing: `icon.*`), `src/` (the sources under `i3cm/`), `SHA256SUMS`; reproducible (file times 0) |
 | `<name>-<version>.tar.gz.sig` | ed25519 signature over the SHA-256 of the package, hex |
 | `<name>-<version>.json` | the registry entry for this package |
 
@@ -945,6 +945,49 @@ A module without code packs without `--wasm`. The release workflow of
 `examples/example-module/.github/workflows/release.yml` packs and attaches the files to a GitHub
 release on every tag `v*`; it needs the secret `I3CM_SIGNING_KEY` (for modules of i3cm-org the
 organisation's key).
+
+### Drone forms
+
+A module that needs a drone, a worker outside the kernel running in a container of its own, says
+so in `i3cm/drones.json`: the drone forms it brings, in the drone manifest schema (format 2, the
+schema of `i3cm-start`). `pack.mjs` carries the file as `drones.json` in the package and the same
+section in `module.json` under `drones`.
+
+```json
+{"format": 2, "drones": {"shipper": {
+  "image": "ghcr.io/i3cm-org/i3cm-backup", "size": "S",
+  "egress": [{"host": "backup.example.org", "port": 443}],
+  "data": "required", "dataMb": 1024, "stopGrace": 300,
+  "profiles": ["backup:shipper"]
+}}}
+```
+
+A form's name is a lower-case letter, then lower-case letters, digits and `-`, at most 32. Its keys
+(nothing else: no capabilities, mounts, ports, environment, users or commands; settings of a drone
+belong in `base:DroneConfig`):
+
+| Key | Value |
+|---|---|
+| `description` | text, at most 200 characters |
+| `image` | registry and name, never a tag or digest (the digest comes from the signed list); required |
+| `size` | `S`, `M` or `L`; required |
+| `tools` | `{"name", "image", "version"?, "size"?, "count"?, "assets"?}`; `count` 1 to 4, the counts of all tools add up to at most 4; at most 2 asset names; the names `kern`, `egress`, `drone` and `relay` are reserved |
+| `egress` | fixed outbound targets `{"host", "port"}`, TLS with SNI on 443, 465 or 993; at most 10 |
+| `egressDynamic` | a frame for targets that are tenant data: `{"port", "max"}`, one entry per port, the maxima adding up to at most 20 |
+| `data`, `dataMb` | `none` (the default), `optional` or `required`; `dataMb` 1 to 102 400, required unless `none` |
+| `hostSecret` | `true` or `false` |
+| `secrets` | at most 8 names |
+| `stopGrace` | seconds, 0 to 600 |
+| `profiles` | the profiles the drone account needs; shown, not assigned: name them in the module's documentation, because the tenant's administrator assigns them by hand |
+
+The kernel checks the section when the package is installed and when it loads the module
+(`module.drones_invalid`, with `path` and `reason`; a module part that fails is left out, not the
+start); `module.json` and `drones.json` must agree. When the module is activated in a tenant, the
+kernel requests one deployment per form in the operator tenant, with a drone account in the tenant
+(`drone:<module>:<form>`, no profiles); an operator approves it and the host's controller starts the
+drone ([api.md](api.md#hosts-deployments-and-the-bridge-for-drone-tokens)). Without an operator
+tenant the activation only warns (`warnings` in its answer); the deployment is requested at the
+first start of the server after the operator tenant exists.
 
 ## Registry
 

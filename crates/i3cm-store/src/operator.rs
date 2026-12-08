@@ -168,7 +168,7 @@ pub struct TenantCreated {
 }
 
 /// A context for the kernel acting in `tenant` (audit lines of the operator routes).
-fn kernel_ctx(tenant: Uuid, root: Uuid, operator: bool) -> Ctx {
+pub(crate) fn kernel_ctx(tenant: Uuid, root: Uuid, operator: bool) -> Ctx {
     Ctx {
         tenant,
         subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil(), personal: Uuid::nil() },

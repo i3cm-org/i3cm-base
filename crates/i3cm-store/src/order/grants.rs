@@ -234,7 +234,12 @@ impl Exec<'_> {
 
     /// The holder of a new assignment of `base:operator` is a person account (no group, agent,
     /// drone or carrier of a module): `grant.reserved` otherwise, for the kernel too.
-    pub(super) async fn check_operator_holder(&self, reference: &str, assignment: Uuid, holder_types: &std::collections::BTreeMap<String, bool>) -> Result<()> {
+    /// The account of a host's controller holds no profile and belongs to no group: an assignment
+    /// to it, or a membership of it, is `grant.reserved` too.
+    pub(super) async fn check_operator_holder(&self, reference: &str, assignment: Uuid, holder: Uuid, holder_types: &std::collections::BTreeMap<String, bool>) -> Result<()> {
+        if (reference == ASSIGNMENT_HOLDER || reference == crate::order::MEMBERSHIP_MEMBER) && self.ctx.operator && crate::hosts::is_host_account(self.tx, self.m, self.tenant(), holder).await? {
+            return Err(crate::hosts::host_reserved(holder));
+        }
         if reference != ASSIGNMENT_HOLDER {
             return Ok(());
         }

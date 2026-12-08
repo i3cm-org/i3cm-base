@@ -2,13 +2,14 @@ import type { ProfileDef } from "../lib";
 
 export const module = { name: "base", requires: [] as string[] };
 export const rooms: string[] = [];
-/** The park room of `base` keeps what the kernel writes about the modules of the tenant. */
-export const park = { types: ["base:Module", "base:Profile", "base:Registered"] };
+/** The park room of `base` keeps what the kernel writes about the modules of the tenant, and in the
+ * operator tenant the hosts and deployments of the instance. */
+export const park = { types: ["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment"] };
 export const profiles: ProfileDef[] = [
   { name: "admin", guardian: true, rights: [
     { sign: "+", art: ["read", "write", "create", "place", "remove", "delete", "grant"], types: ["*"], room: "root" },
     // the guardian role does not reach park rooms: the modules of the tenant are read here
-    { sign: "+", art: ["read"], types: ["base:Module", "base:Profile", "base:Registered"], room: "park" } ] },
+    { sign: "+", art: ["read"], types: ["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment"], room: "park" } ] },
   // the operator of the instance: assigned only in the operator tenant, at its root, to person
   // accounts, by a person who holds it (the kernel checks); it gives no rights on objects, it opens
   // the operator routes

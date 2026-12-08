@@ -64,6 +64,89 @@ read their data indirectly, and approves what runs on the hosts. Each such step 
 audit of both sides; it is not prevented. Whoever has access to the host or the database can do
 everything anyway.
 
+### Hosts and deployments
+
+The operator tenant also records the machines that run drones (hosts) and what runs on them
+(deployments: one drone of one tenant on one host). The controller on a host (`i3cm-start`) works
+through an agent account of the operator tenant bound to that host; it reads the desired state of
+its host, holds the host's lock, reports, renews its own token, and fetches the tokens of the
+drones of its host. It can do nothing else: no profile, no group and no token can be given to it,
+not even by the operator tenant's administrators, and its account cannot be deleted
+(`host.active`). The examples use an operator session in `$SESSION`
+([below](#the-operator-surface-over-http)).
+
+```sh
+# a host and its controller's token (shown once; hand it to the controller, see the documentation of i3cm-start)
+curl -s -X POST -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+     -d '{"name": "box1", "restartWindow": "02:00-04:00"}' https://<instance>/v1/operator/hosts
+```
+
+The answer is `{"host", "token"}`. The token is valid for 90 days; the controller renews it itself
+(once a day at most; the old token ends when the new one is first used). A host keeps its name and
+is not deleted; its account is named `host:<name>:<suffix>`.
+
+`restartWindow` is when a new module package may restart the server on this host: `"always"`,
+`"HH:MM-HH:MM"` in UTC, or `null` (only after you confirm the install). It counts once modules are
+installed through objects. `confirmGeneration` is for a controller that stops and waits for your
+confirmation before it acts on a change: set it to the generation of the desired state you
+confirmed, and the controller goes on up to that generation.
+
+**Deployments come from modules.** When a module whose package brings a drone form is activated in a
+tenant, the kernel requests a deployment for each form, with a drone account in that tenant
+(`drone:<module>:<form>`, without profiles: the tenant's administrator gives it what it needs and
+configures it). It waits as `requested` until you approve it; `GET /v1/operator/deployments` lists
+them (`"state": "requested"`):
+
+```sh
+curl -s -X PATCH -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+     -d '{"state": "approved", "host": "<host id>", "egress": ["api.example.org:443"]}' \
+     https://<instance>/v1/operator/deployments/<id>
+```
+
+You may shorten the outbound targets the module asks for, never extend them; without `egress` the
+form's fixed targets stay as requested. Stopping (`"state": "stopped"`) and approving write a line
+in the audit of the operator tenant and of the tenant concerned. While a deployment is approved or
+running, its drone account and its tenant cannot be removed, and the tenant's administrator issues
+no new token for the drone (`deployment.active`). If the tenant deleted the drone account before
+you approved it, approving gives the deployment a new one. A module activated before the operator
+tenant exists requests its deployments at the next start of the server.
+
+**The bridge.** A drone's token lives in its own tenant, where the controller has no right. The
+controller asks the kernel for it with a reason the kernel checks against what it records itself:
+`start` (no token acknowledged yet), `due` (the running token expires within 14 days), `replace`
+(you moved the deployment to another host, or replaced the host's account), `recover` (you set
+`recoverAllowed` on the deployment; it falls with the next acknowledged token). The new token is
+provisional for 10 minutes: the drone's old token keeps working until the new one is acknowledged,
+by the controller or by the drone's first sign-in with it; then it is valid for 90 days and the old
+ones end. At most 6 tokens per deployment and 24 hours are acknowledged
+(`I3CM_BRIDGE_TOKENS_PER_DAY`), and at most 12 issued, acknowledged or not. Every issue and
+acknowledgement stands in the audit of the operator tenant and of the drone's tenant
+(`bridge:<host>`), never the token itself. You, as a person, get no drone token over the bridge:
+tokens go as files into the containers.
+
+**A lost drone token.** If a drone's token file is lost or unreadable while its token is still
+valid, no reason fits and the controller cannot fetch a new one. Allow it once:
+
+```sh
+curl -s -X PATCH -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+     -d '{"recoverAllowed": true}' https://<instance>/v1/operator/deployments/<id>
+```
+
+**Moving a deployment** to another host: `PATCH /v1/operator/deployments/<id>` with
+`{"host": "<new host id>"}`. The new host's controller fetches a token with the reason `replace`;
+the drone on the old host keeps its token until the new one is acknowledged.
+
+**Replacing a host.** When a machine or its controller is replaced or may be compromised,
+`POST /v1/operator/hosts/{id}/account` gives the host a new controller account (its token in the
+answer, once). The old account is deactivated, its tokens and those of the drone accounts of the
+host's deployments end, and its lock is released. **The drones of the host stop at once**; they
+run again when the new controller has fetched and acknowledged new tokens with the reason
+`replace`. Requests of the old controller that are still under way are refused. For a token that
+is only about to expire, the controller's renewal is enough.
+
+The routes, the desired state and the errors are in
+[api.md](../developer/api.md#hosts-deployments-and-the-bridge-for-drone-tokens).
+
 ### Creating a tenant without handing out its secret
 
 Through the operator routes a tenant is created without any start token or invitation passing
@@ -451,6 +534,9 @@ operator session. The routes for people, marked below, are also open to a person
 | `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator` | yes |
 | `POST /v1/operator/tenants` | create a tenant with a claim (above) | yes |
 | `POST /v1/operator/tenants/{id}/claim` | a new claim for a tenant nobody claimed (above) | yes |
+| `GET`, `POST /v1/operator/hosts`, `GET`, `PATCH /v1/operator/hosts/{id}`, `POST /v1/operator/hosts/{id}/account` | hosts and their controller's account ([above](#hosts-and-deployments)) | yes |
+| `GET`, `POST /v1/operator/deployments`, `GET`, `PATCH /v1/operator/deployments/{id}` | deployments: approve, stop, host, outbound targets, `recoverAllowed` ([above](#hosts-and-deployments)) | yes |
+| `/v1/operator/hosts/me/…` | the controller of a host with its account's token: lock, desired state, report, the bridge ([api.md](../developer/api.md#hosts-deployments-and-the-bridge-for-drone-tokens)) | controller |
 | `POST /v1/operator/session` | open an operator session; not with the secret (below) | only |
 | `DELETE /v1/operator/session` | end the operator session sent with it (below) | only |
 
