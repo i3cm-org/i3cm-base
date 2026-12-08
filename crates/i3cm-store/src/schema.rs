@@ -189,6 +189,8 @@ CREATE TABLE IF NOT EXISTS install_request (id uuid PRIMARY KEY, tenant_id uuid 
 CREATE INDEX IF NOT EXISTS install_request_tenant ON install_request (tenant_id, created_at);
 -- tokens issued over the bridge: per deployment, the token in the drone's tenant, the reason, how
 -- often a provisional token was replaced, and when it was acknowledged or ended unacknowledged
+-- a controller's renewal of its own token: the old one ends at the first use of the new one
+CREATE TABLE IF NOT EXISTS host_renewal (token uuid PRIMARY KEY, old uuid NOT NULL, host uuid NOT NULL, issued_at timestamptz NOT NULL DEFAULT now(), used_at timestamptz);
 CREATE TABLE IF NOT EXISTS bridge_token (token uuid PRIMARY KEY, deployment uuid NOT NULL, tenant_id uuid NOT NULL, account uuid NOT NULL, reason text NOT NULL, issued_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, replaces int NOT NULL DEFAULT 0, acked_at timestamptz, ended_at timestamptz);
 CREATE INDEX IF NOT EXISTS bridge_token_deployment ON bridge_token (deployment, issued_at);
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'profile_right' AND column_name = 'cond') THEN ALTER TABLE profile_right ADD COLUMN cond text; END IF; END $$;

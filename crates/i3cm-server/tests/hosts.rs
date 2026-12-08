@@ -453,6 +453,11 @@ async fn bridge_reasons_repeats_and_cap() {
     }
     let (st, v) = e.bridge(&t1, &dep, "start").await;
     assert_eq!((st, err(&v)), (429, "bridge.retry_limit"), "{v}");
+    // a repeat names the reason of the open provisional token, even when another one fits
+    e.ok("PATCH", &path, Some(json!({"recoverAllowed": true})), &e.ops.token).await;
+    let (st, v) = e.bridge(&t1, &dep, "recover").await;
+    assert_eq!((st, err(&v)), (409, "bridge.reason_mismatch"), "{v}");
+    assert_eq!(v["params"]["open"], "start", "{v}");
     // the replacements did not count against the cap
     let c = e.store.client().await.unwrap();
     let acked = |dep: Uuid| {
@@ -611,4 +616,94 @@ async fn packages_with_drone_forms() {
     let merged = i3cm_server::install::merged_catalog_checked(&cat, Some(&dir), &|_, _, _| i3cm_server::install::Verdict::Load).unwrap();
     assert!(merged.not_loaded.iter().any(|n| n.name == "dloaded" && n.error_id == "module.drones_invalid"), "{:?}", merged.not_loaded.iter().map(|n| (&n.name, &n.error_id)).collect::<Vec<_>>());
     assert!(merged.catalog.modules.iter().any(|m| m.name == "dgood" && m.drones.is_some()));
+}
+
+/// The controller's own token, and what the operator and the tenant can repair or must not break:
+/// a renewal ends the old token at its first use; a request of a controller whose token ended while
+/// it waited for the host is refused; a deployment whose drone account the tenant deleted gets a new
+/// one; a host's account and a deployed drone's token are not the tenant's or an administrator's to
+/// remove or replace.
+#[tokio::test]
+async fn renewal_replacement_in_flight_and_repairs() {
+    let e = env("hosts_repair").await;
+    let (h1, t1, acc1) = e.host("h1").await;
+    let (plain, dep) = e.tenant_with_drone("plain").await;
+
+    // the tenant's administrator deletes the drone account of a requested deployment: approving
+    // gives the deployment a new one
+    let pc = i3cm_client::Client::new(&e.base, &plain.token);
+    let mut o = Order::new();
+    o.delete(dep["drone"].as_str().unwrap());
+    pc.order(&o).await.unwrap();
+    let v = e.approve(&dep).await;
+    assert_eq!(v["state"], "approved", "{v}");
+    assert_ne!(v["drone"], dep["drone"], "{v}");
+    assert!(e.audit(plain.tenant).await.iter().any(|(_, a, _, _)| a == "deployment.drone_renewed"));
+    let dep = e.deployment_of(plain.tenant).await;
+    let drone = dep["drone"].clone();
+
+    // "New token" on the drone of an approved deployment would strand it
+    let (st, v) = e.req("POST", &format!("/v1/drones/{}/rotate-token", drone.as_str().unwrap()), None, &plain.token).await;
+    assert_eq!((st, err(&v)), (409, "deployment.active"), "{v}");
+
+    // the host's account is not deleted, also not by the operator tenant's administrator
+    let alice = i3cm_client::Client::new(&e.base, &e.ops.token);
+    let mut o = Order::new();
+    o.delete(acc1);
+    let er = alice.order(&o).await.unwrap_err();
+    assert!(format!("{er:?}").contains("host.active"), "{er:?}");
+
+    // the controller renews its own token once a day; the old one ends at the first use of the new
+    let v = e.ok("POST", "/v1/operator/hosts/me/token/renew", None, &t1).await;
+    let t1b = v["token"].as_str().unwrap().to_string();
+    assert_eq!(e.me(&t1).await.0, 200, "the old token works until the new one is used");
+    let (st, v) = e.req("POST", "/v1/operator/hosts/me/token/renew", None, &t1).await;
+    assert_eq!((st, err(&v)), (429, "host.renew_limit"), "{v}");
+    e.ok("GET", "/v1/operator/hosts/me/desired", None, &t1b).await;
+    let (st, v) = e.me(&t1).await;
+    assert_eq!((st, err(&v)), (401, "auth.revoked_token"), "{v}");
+    let c = e.store.client().await.unwrap();
+    let days: f64 = c
+        .query_one("SELECT extract(epoch FROM expires_at - now())::float8 / 86400 FROM token t JOIN host_renewal r ON r.token=t.id", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(days > 89.0, "{days}");
+
+    // a request of the controller that waits for the host's lock while its token ends (a
+    // replacement committing meanwhile) is refused once it gets the lock
+    let mut lc = e.store.client().await.unwrap();
+    let hold = lc.transaction().await.unwrap();
+    hold.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-host:' || ($1::uuid)::text, 0))", &[&h1]).await.unwrap();
+    let base = e.base.clone();
+    let tok = t1b.clone();
+    let dep_id = dep["id"].as_str().unwrap().to_string();
+    let waiting = tokio::spawn(async move {
+        let r = reqwest::Client::new().post(format!("{base}/v1/operator/hosts/me/deployments/{dep_id}/token")).bearer_auth(&tok).json(&json!({"reason": "start"})).send().await.unwrap();
+        let st = r.status().as_u16();
+        (st, r.json::<Value>().await.unwrap_or(Value::Null))
+    });
+    let lock_wait = {
+        let base = e.base.clone();
+        let tok = t1b.clone();
+        tokio::spawn(async move {
+            let r = reqwest::Client::new().put(format!("{base}/v1/operator/hosts/me/lock")).bearer_auth(&tok).json(&json!({"holder": "late"})).send().await.unwrap();
+            let st = r.status().as_u16();
+            (st, r.json::<Value>().await.unwrap_or(Value::Null))
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished() && !lock_wait.is_finished(), "the requests wait for the host's lock");
+    c.execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL", &[&e.ops.tenant, &acc1]).await.unwrap();
+    hold.commit().await.unwrap();
+    let (st, v) = waiting.await.unwrap();
+    assert_eq!((st, err(&v)), (401, "auth.revoked_token"), "{v}");
+    let (st, v) = lock_wait.await.unwrap();
+    assert_eq!((st, err(&v)), (401, "auth.revoked_token"), "{v}");
+    let issued: i64 = c.query_one("SELECT count(*) FROM bridge_token WHERE deployment=$1", &[&id_of(&dep["id"])]).await.unwrap().get(0);
+    assert_eq!(issued, 0);
+    // the real replacement: the new controller is not held up by the old one's lock
+    let v = e.ok("POST", &format!("/v1/operator/hosts/{h1}/account"), None, &e.ops.token).await;
+    let t1c = v["token"]["token"].as_str().unwrap().to_string();
+    e.ok("PUT", "/v1/operator/hosts/me/lock", Some(json!({"holder": "new"})), &t1c).await;
 }

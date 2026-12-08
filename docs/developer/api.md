@@ -79,6 +79,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | tools of a drone form, all counts added up (`MAX_TOOLS`); fixed outbound targets of a form (`drones::MAX_EGRESS`) | 4; 10 | the drone manifest schema | `module.drones_invalid` |
 | approved outbound targets of a deployment (`hosts::MAX_EGRESS`) | 30 | the controller's limit | `deployment.bad_egress` |
 | replacements of a provisional bridge token (`MAX_REPLACEMENTS`); its life without acknowledgement (`PROVISIONAL_MINUTES`) | 5; 10 minutes | a lost answer is repeated, not collected | 429 `bridge.retry_limit`; 401 `auth.expired_token` |
+| renewals of a controller's own token per host in 24 hours (`RENEWALS_PER_DAY`) | 1 | the old token ends at the first use of the new one | 429 `host.renew_limit` |
 | acknowledged bridge tokens per deployment in 24 hours (`TOKENS_PER_DAY`, `I3CM_BRIDGE_TOKENS_PER_DAY`); issued ones, acknowledged or not (`ISSUES_PER_CAP` times that) | 6; 12 | bounds what a taken-over controller collects | 429 `bridge.cap` |
 | report of a host (`MAX_REPORT`); lock of a host (`LOCK_SECS`) | 256 KiB; 5 minutes | | 400 `report.too_large`; 409 `host.locked` |
 | uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (each answers a ticket) | | `module.too_many_uploads` |
@@ -1625,8 +1626,9 @@ host. Both lie in the park room of `base` in the operator tenant, carry no freez
 only through the routes below (409 `base.managed` for every order; the operator tenant's
 administrators read them through the object API). Each change writes a line in `txn_audit` of the
 operator tenant (`function` `operator`, the person or the controller's account as identity) and
-raises the generation of the desired state, which never falls. Without an operator tenant every
-route answers 409 `operator.no_tenant`.
+raises the generation of the desired state: one number for the whole instance, which never falls
+and may rise without any change for a given host. Without an operator tenant every route answers 409
+`operator.no_tenant`.
 
 **Deployments come from modules.** A module whose package brings drone forms (the `drones` section,
 [modules.md](modules.md#drone-forms)) requests one deployment per form when it is activated in a
@@ -1634,7 +1636,10 @@ tenant, mandatory modules at the tenant's setup and at the module sync: state `r
 form's fixed outbound targets as `egress`, the only host if the instance has exactly one, and a
 drone account the kernel creates in the tenant (`drone:<module>:<form>`, no profiles; the tenant's
 administrator gives it what it needs). Without an operator tenant the activation answers with a
-warning instead. Only a person with `base:operator` approves.
+warning instead. Only a person with `base:operator` approves. A deployment that does not run and
+whose drone account was deleted gets a new account when it is approved, at the module sync or at
+the next activation (`drone:<module>:<form>:<suffix>` when the old login is still held; audited as
+`deployment.drone_renewed` in both tenants).
 
 Routes for people (as above: a person holding `base:operator` with an operator session or their own
 token, or the operator secret):
@@ -1643,7 +1648,7 @@ token, or the operator secret):
 |---|---|
 | `GET /v1/operator/hosts` | the hosts: `id`, `name`, `account`, `restartWindow`, `confirmGeneration`, budgets, `lock` (`holder`, `until`) while held, `report` and `reportedAt` |
 | `POST /v1/operator/hosts` | `{"name", "restartWindow"?, "confirmGeneration"?, "memoryBudgetMb"?, "diskBudgetMb"?, "maxDeployments"?}`: the host and its controller's agent account; answers `{"host", "token"}`, the account's token once (90 days) |
-| `GET`, `PATCH /v1/operator/hosts/{id}` | one host; `restartWindow` (`"always"`, `"HH:MM-HH:MM"` in UTC, or `null`), `confirmGeneration`, the budgets; a host keeps its name |
+| `GET`, `PATCH /v1/operator/hosts/{id}` | one host; `restartWindow` (when a new module package may restart the server on this host: `"always"`, `"HH:MM-HH:MM"` in UTC, or `null` for only after an operator confirms the install), `confirmGeneration` (the generation of the desired state an operator confirmed for a controller that stopped to wait for one; the controller goes on up to it), the budgets; a host keeps its name |
 | `POST /v1/operator/hosts/{id}/account` | a new controller account (the machine or its controller was replaced): the old account is deactivated and its tokens revoked, as are the tokens of the drone accounts of the host's deployments, which get a booked host change; answers `{"host", "token"}` |
 | `GET /v1/operator/deployments` | the deployments: `id`, `host`, `tenant`, `tenantName`, `drone`, `module`, `form`, `state`, `egress`, `hostChange`, `recoverAllowed`, `formTrusted`, `tokenId`, `tokenAcknowledged`, `tokenDue`, `provisional` |
 | `POST /v1/operator/deployments` | `{"tenant", "drone", "module", "form", "host"?}`: a deployment for a drone account the tenant made itself (an active drone account in no other deployment); `requested` |
@@ -1651,30 +1656,41 @@ token, or the operator secret):
 
 * **States.** `requested` → `approved` (an operator) → `running` (the kernel, at the first
   acknowledged bridge token) → `stopped` (an operator) → `approved` again. Another change is 409
-  `deployment.bad_state`; approving without a host 409 `deployment.no_host`. Approving and stopping
-  write a line in the drone's tenant too (`operator:<login>`).
+  `deployment.bad_state`; approving without a host 409 `deployment.no_host`; a change that crosses a
+  bridge step or another change of the same deployment 409 `deployment.bad_state` (read it again).
+  Approving and stopping write a line in the drone's tenant too (`operator:<login>`).
 * **Outbound targets.** `egress` lists `host:port` (at most 30): the form's fixed targets, which the
   operator may shorten, and names within the form's frame for dynamic targets (`egressDynamic`: at
-  most `max` names per port). Anything else is 409 `deployment.egress_not_requested`.
+  most `max` names per port). Anything else is 409 `deployment.egress_not_requested`. The desired
+  state and the lists show only the approved targets the module's current form still asks for (a
+  newer package may ask for fewer), and `formTrusted` as the package is loaded now
+  (`formTrustedAtRequest`: when the deployment was requested).
 * **Protection.** An approved or running deployment keeps its drone account and its tenant: deleting
-  the account, or purging the tenant, is 409 `deployment.active` until an operator stops it.
+  the account, purging the tenant, or a new token for the drone (`POST /v1/drones/{id}/rotate-token`,
+  **New token** in the browser) is 409 `deployment.active` until an operator stops it; the operator
+  lets the controller fetch a new token instead (`recoverAllowed`). The controller account of a host
+  is not deleted either (409 `host.active`): replace it.
 
 Routes of the controller (`Authorization: Bearer` with the token of the host's account; anything
 else is 404 `rights.denied`, a person included):
 
 | Route | Meaning |
 |---|---|
-| `PUT /v1/operator/hosts/me/lock` | `{"holder"?}`: take or extend the host's lock for 5 minutes; another holder while it lasts is 409 `host.locked` with `params.holder` |
+| `PUT /v1/operator/hosts/me/lock` | `{"holder"?}`: take or extend the host's lock for 5 minutes; another holder while it lasts is 409 `host.locked` with `params.holder`. Send a `holder` that differs per controller process (a boot id, at most 200 characters): without it the holder is the token, so two processes with one token share the lock. Replacing the host's account ends the lock |
+| `POST /v1/operator/hosts/me/token/renew` | a new token for the controller's account, 90 days: `{"token", "tokenId", "expires", "provisional": true}`, once; the token it was asked with ends at the first use of the new one; once per host in 24 hours (429 `host.renew_limit`) |
 | `GET /v1/operator/hosts/me/desired` | the desired state of this host (below) |
 | `POST /v1/operator/hosts/me/report` | the host's report, a JSON object of at most 256 KiB, kept as the last report; never secrets (a value that looks like a token of this kernel is 400 `report.secret`) |
 | `POST /v1/operator/hosts/me/deployments/{id}/token` | the bridge: `{"reason": "start" \| "due" \| "replace" \| "recover", "note"?}`; answers once `{"token", "tokenId", "expires", "provisional": true, "provisionalUntil"}` |
 | `POST /v1/operator/hosts/me/deployments/{id}/token/ack` | `{"tokenId"}`: acknowledges a provisional token |
 
 The controller's account can do nothing else: no profile, no group membership and no token can be
-given to it (404 `grant.reserved`, also for the operator tenant's administrators; its tokens come
-from creating and replacing the host), it revokes no token but its
-own (`DELETE /v1/tokens/{id}`; every token may revoke itself) and renews its own with
-`POST /v1/tokens`.
+given to it by anyone else (404 `grant.reserved`, also for the operator tenant's administrators; its
+tokens come from creating and replacing the host and from its own renewal), and it revokes no token
+but its own (`DELETE /v1/tokens/{id}`; every token may revoke itself). A token it issues itself with
+`POST /v1/tokens` never outlives the one it holds; the renewal above gives a fresh 90 days. Every
+step of the controller checks, under the host's lock, that its token is still valid and its account
+still the host's: a request that waited while the host's account was replaced is refused (401
+`auth.revoked_token`, or 404 `rights.denied`).
 
 **The desired state** (`format` 1; names and limits as the controller reads them, strictly):
 
@@ -1688,8 +1704,8 @@ own (`DELETE /v1/tokens/{id}`; every token may revoke itself) and renews its own
 ```
 
 `tokenId` (the last acknowledged token), `tokenDue`, `hostChange` and `confirmGeneration` are left
-out when unset. `formTrusted` says whether the module's package was trusted when the deployment was
-requested. `installs` stays empty until installs are objects.
+out when unset. `formTrusted` says whether the module's package is trusted as it is loaded now.
+A deployment whose tenant was purged is left out. `installs` stays empty until installs are objects.
 
 **The bridge.** The token of a drone lives in the deployment's tenant; the controller holds no right
 there, so the kernel issues it, after these checks:
@@ -1707,22 +1723,45 @@ there, so the kernel issues it, after these checks:
    | `recover` | an operator set `recoverAllowed`; it falls with the acknowledgement |
 
 4. at most 6 acknowledged tokens per deployment in 24 hours (`I3CM_BRIDGE_TOKENS_PER_DAY`; 429
-   `bridge.cap`), and at most twice as many issued, acknowledged or left to lapse (repeats that
-   replace a provisional token not counted; 429 `bridge.cap` as well).
+   `bridge.cap` with `params.limit` 6), and at most twice as many issued, acknowledged or left to
+   lapse (repeats that replace a provisional token not counted; 429 `bridge.cap` with
+   `params.limit` 12).
 
-The new token (90 days) is valid at once but provisional: the drone's previous tokens stay valid
-until it is acknowledged, by `…/token/ack` or by the drone's first sign-in with it. Then the
-drone's other tokens are revoked and it counts against the cap. Asked again while it is provisional
-(the answer was lost), the kernel revokes it and issues a new one: no new count, no change of
-state, at most 5 times per provisional token (429 `bridge.retry_limit`). Unacknowledged, a
+The new token is valid at once but provisional: it lapses at `provisionalUntil` (10 minutes) unless
+it is acknowledged, by `…/token/ack` or by the drone's first sign-in with it; then it is valid
+until `expires` (90 days), the drone's other tokens are revoked, and it counts against the cap.
+Until then the drone's previous tokens stay valid. Asked again while it is provisional (the answer
+was lost), with the same reason (another one is 409 `bridge.reason_mismatch` with `params.open`),
+the kernel revokes it and issues a new one: no new count, no change of state, at most 5 times per
+provisional token (429 `bridge.retry_limit`). Unacknowledged, a
 provisional token expires after 10 minutes; stopping the deployment or moving it to another host
 ends it at once. Acknowledging a token that is acknowledged already (the drone signed in first, or
 the answer was lost) answers success. Issue and acknowledgement write a line in `txn_audit` of
 the operator tenant (the controller's account; deployment and reason) and one in the drone's tenant
-(tool `bridge:<host>`; drone account, reason, token id), in one transaction, each numbered in its
-tenant. The token is in no audit line, no log and no idempotency store; an `Idempotency-Key` makes
+(tool `bridge:<host>` with the host's name; drone account, reason, token id), in one transaction,
+each numbered in its tenant; in the operator tenant the transaction's tool is `host:<name>`. The token is in no audit line, no log and no idempotency store; an `Idempotency-Key` makes
 no difference (a repeat is judged as above). The answer carries `Cache-Control: no-store`. The
 shipper of backups is a deployment whose tenant is the operator tenant; the same bridge serves it.
+
+Errors of these routes, besides those named above:
+
+| Error | Status | When |
+|---|---|---|
+| `host.exists` | 409 | a host of that name exists |
+| `host.bad_name` | 400 | a name is 1 to 64 letters, digits, `_` and `-` |
+| `host.bad_window`, `host.bad_value` | 400 | a restart window or a number does not fit |
+| `host.bad_holder` | 400 | a lock holder over 200 characters |
+| `host.locked` | 409 | another holder has the host's lock |
+| `host.renew_limit` | 429 | the controller renewed its token within 24 hours |
+| `host.active` | 409 | deleting a host's controller account |
+| `report.too_large`, `report.secret`, `report.bad_request` | 400 | a report over 256 KiB, holding a token, or no JSON object |
+| `deployment.exists` | 409 | the drone account, or the module's form, has a deployment in the tenant |
+| `deployment.bad_drone` | 400 | the drone is no active drone account of the tenant |
+| `deployment.no_drone` | 409 | the deployment's drone account is deleted or deactivated (also at the bridge) |
+| `deployment.bad_egress`, `deployment.bad_value`, `deployment.bad_request` | 400 | a malformed field |
+| `bridge.bad_reason` | 400 | a reason other than `start`, `due`, `replace`, `recover` |
+| `bridge.bad_note` | 400 | a note over 200 characters, with control characters or a token |
+| `bridge.not_provisional` | 409 | acknowledging an unknown, replaced or lapsed token, or one of another deployment |
 
 ### A tenant still syncing
 

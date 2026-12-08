@@ -174,9 +174,17 @@ A module that brings its own drone creates the account itself when you activate 
 `drone:<module>:<form>`, without profiles. Give it the profiles the module's documentation names
 and its `base:DroneConfig`; the operator of the instance approves where it runs, and the drone gets
 its token on the host, never through you. While the operator runs it, the account cannot be
-deleted (`deployment.active`).
+deleted and gets no **New token** (`deployment.active`): a token from you would leave the drone on
+the host without one. **Switch off** works as for any drone; it runs again once you switch it on.
+If you delete the account before the operator approved the deployment, the kernel makes a new one
+(`drone:<module>:<form>:<suffix>`) when the operator approves it.
 
-The control panel is the **Drones** page in the browserThe control panel is the **Drones** page in the browser (shown to tenant administrators only) and
+Your audit shows what happens to it: lines from `operator:<login>` when the operator approves or
+stops the drone, and from `bridge:<host>` when its token is issued or acknowledged on the host
+(never the token itself). The state of the deployment is the operator's; the **Drones** page shows
+the drone as idle until it runs.
+
+The control panel is the **Drones** page in the browser (shown to tenant administrators only) and
 `GET /v1/drones` in the API: state (active, idle, switched off), last contact, open locks, the
 queue per configured filter, the last errors with a hint, and the workers in use. **Switch off**
 stops a drone at once (its token no longer works, its locks are released, open event streams end
