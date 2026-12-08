@@ -202,6 +202,18 @@ pub const GUIDE: &str = r#"# Working with an i3cm base (for agents)
 You need the address of the server and a token. Keep them together; the token goes nowhere
 but to this address and never into a file in a repository.
 
+## 0. If you were given an invitation secret instead of a token
+
+Redeem it once, within its lifetime (at most 60 minutes):
+
+    curl -X POST -H "X-I3cm-Request: 1" -H "Content-Type: application/json" \
+         -d '{"secret": "..."}' $SERVER/v1/invitations/redeem
+
+The answer `{account, token, expires}` holds your bearer token. Store it in a file only you can
+read (`umask 077`), never in a chat or a repository. A second attempt fails and is shown to the
+person who invited you. What you may do is a copy of that person's rights at the invitation; some
+routes (tokens, devices, invitations, assignments, administration) refuse you whatever they are.
+
 ## 1. Check the token
 
     curl -H "Authorization: Bearer $TOKEN" $SERVER/v1/me

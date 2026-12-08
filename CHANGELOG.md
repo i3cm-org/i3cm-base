@@ -109,21 +109,35 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   profile that carries `grant`; blocks on the person act on it. Read mode puts `mask: "read"` on
   the assignments and allows only data sources. The person lists, shortens, adds to, renews,
   revokes and reactivates (`GET /v1/agent-invitations`, `/{id}/assignments`, `/{id}/renew`,
-  `DELETE /{id}`, `/{id}/reactivate`); `copyWider` says when the agent holds more than the person
-  does now. Delegated accounts are refused at the routes of tokens, devices, invitations,
-  assignments, drones, workers, module activation, installations, generators, settings, operator
-  and backup, never join a group, never break someone else's lock, and module code acting for them
-  creates no assignment, membership or token. Deactivating or deleting the person deactivates their
+  `DELETE /{id}`, `/{id}/reactivate`); a tenant administrator lists a person's agents with
+  `GET /v1/agent-invitations?person=<id>`; `copyWider` says when the agent holds more than the
+  person does now. At most 20 agents per person that are not revoked (`agent.limit`). Delegated
+  accounts are refused at every route under tokens, devices, invitations, assignments, drones,
+  workers, installations, generators, settings, operator, hosts, deployments and backup, at
+  registry writes, module activation and typing into a pane; they never join a group, never break
+  someone else's lock, take a lock only with the right it protects, and module code acting for
+  them creates no assignment, membership or token. Deactivating or deleting the person deactivates their
   agents (deleting also ends their copied assignments; the record says `personDeleted`).
   New: `base:AgentAccount.sponsor`, the kernel-written `base:Delegation`, `base:Assignment.mask`
-  and `.origin` (the kernel stamps `module:<m>` on assignments made by module code), `on_behalf_of`
-  in `txn` and `txn_audit`, `read_only` in `room_grant`, `mask` on `POST /v1/assignments`; the
-  module sync warns about agents whose copied profile gained `grant`; the frame lists the page
+  and `.origin`, `read_only` in `room_grant`; the module sync warns about agents whose copied profile gained `grant`; the frame lists the page
   `invite-agent` for holders of the profile. typecat warns with `operation.grants_without_human`
   about an operation that impersonates a granting carrier without `humanOnly`. New errors:
   `agent.bad_label`, `agent.bad_mode`, `assignment.bad_mask`, `agent.read_only`,
-  `agent.token_expired`, `agent.inactive`, `agent.sponsor_inactive`, `invitation.inactive` for agents
+  `agent.token_expired`, `agent.inactive`, `agent.sponsor_inactive`, `agent.limit`,
+  `invitation.inactive` for agents
   ([0032](docs/decisions/0032-agents-a-person-invites-get-a-copy-of-their-rights.md)).
+- **Changed:** an assignment created in an order of module code (also a hook inside a plain
+  request's order) carries `origin` `module:<m>`; `origin` is set only by the kernel
+  (`base.managed`).
+- **Changed:** `POST /v1/assignments` takes `"mask": "read"`, and `GET /v1/assignments` names
+  `mask` and `origin`. An assignment of an agent a person invited is made or ended only by that
+  person, a tenant administrator or the kernel; anyone else gets `rights.denied`.
+- **Changed:** `txn` and `txn_audit` get the column `on_behalf_of` (the person an invited agent
+  acts for); a backup that copies `txn` rows should carry it, and a restore must accept rows
+  without it.
+- **Changed:** an administrator's `GET /v1/invitations` also lists agent invitations.
+- **Changed:** `POST /v1/upload-tokens` needs a right to write or create somewhere; an account that
+  only reads gets `rights.denied`.
 - **Changed:** deleting a person keeps `base:AgentAccount.sponsor` and `base:Delegation.person`
   pointing at the deleted account.
 

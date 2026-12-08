@@ -587,6 +587,11 @@ export const filters: Record<string, FilterDef> = {
   `impersonate` is allowed only for operations listing the carrier. What the carrier writes inside
   the order of someone else (module code after `impersonate`, a hook acting as the carrier) needs
   the carrier's rights only, not those of the identity of the whole order.
+  Every assignment created in an order of module code (an operation, a hook, also one inside a
+  plain request's order, a schedule) carries `origin` `module:<m>`. The kernel sets it, and module
+  code cannot set or change `origin` (`base.managed`). Such assignments are module state: they are
+  never copied to an agent a person invites, so when the module ends the person's assignment, no
+  copy is left behind. The person can add such a pair to their agent by hand.
 * Profiles carry no conditions and no minus rights: a right with `when` (also a path that starts
   with `_room`) or with the sign `-` refuses the module at load (`module.conditions_unsupported`).
   Rights act at rooms. To give people access to a set of objects, put the objects into a room
@@ -628,10 +633,11 @@ export const filters: Record<string, FilterDef> = {
   `typecat check` warns with `operation.grants_without_human` about an operation that impersonates
   a carrier whose profiles (with what they include) carry `grant` and that is not `humanOnly`:
   an agent a person invited could start it. Operations that create assignments, memberships, tokens
-  or accounts, or set blocks, through a carrier must be marked `humanOnly` (none in `base` or the
-  bundled modules do so today). The kernel refuses such an operation to create assignments,
-  memberships or tokens for an invited agent anyway (`grant.reserved`). An invited agent in mode `read` runs only data sources
-  (`dataSource: true`), see [agents a person invites](api.md#agents-a-person-invites).
+  or accounts, or set blocks, through a carrier must be marked `humanOnly` (`base` and the
+  bundled modules have no such operation today). The kernel refuses such an operation to create
+  assignments, memberships or tokens for an invited agent anyway (`grant.reserved`). An invited
+  agent in mode `read` runs only data sources (`dataSource: true`), see
+  [agents a person invites](api.md#agents-a-person-invites).
 * Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
   parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write

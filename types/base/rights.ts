@@ -9,7 +9,8 @@ import { Carrier } from "./parties";
  * it comes from: empty for an ordinary assignment, `agentCopy` for one the kernel made for an agent
  * a person invited (copied at the invitation, or added by that person later), `module:<m>` and
  * `rule:<m>:<r>` for one module code or a placement rule made. Both are set when the assignment is
- * created and never change; only the kernel sets `agentCopy` and `mask`. */
+ * created and never change. `origin` is set only by the kernel (`base.managed`); `mask` is `read`
+ * or empty (`assignment.bad_mask`). */
 @ns("base") @noFreeze
 export class Assignment {
   @indexed profile!: string;

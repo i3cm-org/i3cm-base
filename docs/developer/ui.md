@@ -1114,9 +1114,13 @@ content is shown there is not decided yet.
 * **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
   rights or read only, and shows the invitation once. Built as a simple page (the **Agents** button,
   for people holding `base:agentInviter`): the person's agents with renew and revoke, and a form
-  for a new one that shows the secret and the instance address once. Still open: showing the copy
-  before inviting (with `delete`, `freeze`, `place` and `remove` flagged) and the finished prompt
-  text.
+  for a new one that shows the secret and the instance address once. The secret works once,
+  within its lifetime (at most 60 minutes), for whoever has it: hand it to the agent only, through
+  a private channel. If the list shows later attempts (`attemptsAfterUse` above 0), or you are
+  unsure who saw it, revoke the agent and invite anew. The agent finds how to redeem it in
+  `/guide/agents`. Still open: showing the copy before inviting (with `delete`, `freeze`, `place`
+  and `remove` flagged), the finished prompt text (with the tenant and the end of the invitation),
+  showing `attemptsAfterUse` and `redeemedAt` in the list, and a reactivate button.
 * **Panes of agents:** the kernel routes `GET /v1/agents/{a}/pane` and
   `POST /v1/agents/{a}/pane/keys` to the module that runs the agent
   ([API](api.md#panes-of-agents)). Unlike the operator routes, the snapshot takes the device

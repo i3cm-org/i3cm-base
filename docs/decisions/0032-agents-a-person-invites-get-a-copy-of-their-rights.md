@@ -22,11 +22,17 @@ of the person's rights.
 2. The rights are a **copy at the moment of invitation**, not a delegation that follows the person:
    one direct `base:Assignment` per pair (profile, room) acting for the person, own and through
    (nested) groups, `profileRooms` kept, duplicates once, `origin` `agentCopy`, author the person.
-   Not copied: memberships, park rooms, the person's own room, profiles with an explicit
-   `assign: "person"` or `"data"`, and assignments a module manages. An assignment counts as
+   Not copied: memberships, park rooms, the person's own room (also as a fixed room of the
+   profile), profiles that declare `assign: "person"` (themselves or through a profile they
+   include), and assignments a module manages. Only an explicit `"person"` counts: the user
+   administration reads a profile without `assign` as `person`, but counting that default here
+   would leave almost nothing to copy; profiles meant for data are made by module code and so are
+   module-managed anyway. An assignment counts as
    module-managed when its `origin` is `module:<m>` or `rule:<m>:<r>`, or its creating order came from
    module code; the kernel now stamps `origin` `module:<m>` on every assignment created in an order
-   of module code.
+   of module code, taken from the module whose code makes that part of the order (also a hook inside
+   a plain request's order). Older assignments made by module code without the stamp also count as
+   module-managed (the safer reading).
 3. **Exclusions** are enforced where rights are loaded, in both modes, permanently, whoever made the
    assignment: no `grant`, no guardian role, none of `base:admin`, `base:operator`,
    `base:installer`, `base:agentInviter`, `base:backupReader`, and no profile that carries `grant`
@@ -39,10 +45,15 @@ of the person's rights.
 5. Orders of a delegated account, also module code acting for it through `impersonate`, never create
    assignments, memberships or tokens (`rights.denied` for its own request, `grant.reserved` under a
    carrier). Nobody adds it to a group. Only its person, a tenant administrator and the kernel make
-   or end its assignments; the person adds only pairs they hold now, minus the exclusions, without
-   needing `grant`. A delegated account never breaks a lock of someone else. Its routes are limited
-   by a fixed deny list (tokens, devices, invitations, agent invitations, assignments, drones,
-   workers, module activation, installations, generators, settings, operator, backup).
+   or end its assignments; the person adds only pairs they hold now with the same `profileRooms`,
+   minus the exclusions, without needing `grant`. These checks run inside the order's transaction,
+   under the locks of the invitation, the person and the agent, in the same order redeeming and
+   deactivating the person take them. A delegated account never breaks a lock of someone else and
+   takes a lock only with the right it protects (none in read mode). Its routes are limited by a
+   deny list by path prefix (tokens, devices, invitations, agent invitations, assignments, drones,
+   workers, installations, generators, settings, operator, hosts, deployments, backup, registry
+   writes), plus module activation and typing into a pane. A person has at most 20 agents that are
+   not revoked (`agent.limit`).
 6. The invitation is a row of the existing invitation table (`kind = 'agent'`), not an object: it
    lives 1–60 minutes (default 60), is redeemed once (attempts after use are counted) and yields a
    bearer token of 1–365 days (default 90). `renew` extends valid tokens by the asked days (default
@@ -72,15 +83,34 @@ of the person's rights.
 - **A separate read-only profile per agent:** would need a profile per copied profile. A mask on
   the assignment keeps the profiles as they are.
 - **The invitation as a `base:Invitation` object:** the existing invitation table already has
-  hashing, single use, rate limits and expiry; an object would add versions without a reader.
+  hashing, single use, rate limits and expiry; an object would add versions without a reader. The
+  cost: an invitation row has no version history and is not in the objects' audit trail; its life
+  is recorded only through the orders around it (inviting, revoking).
+- **Dropping only `grant` from a profile that carries it** instead of the whole profile: the agent
+  would keep the rest of a working profile. But a profile is assigned as a whole and judged as a
+  whole; a partial profile would be a new profile nobody declared. The whole profile goes, and the
+  administrator assigns a profile without `grant` where the agent should work.
+- **Reactivating through the ordinary account update:** the account lies in the park room of
+  `base`, which the ordinary object routes do not write, and the checks (person active, record
+  active) would have to live in the order code. One route keeps them in one place.
+- **Renewing an expired token:** an expired agent is a lapsed credential; a fresh invitation shows
+  the copy again and asks the person to hand over a new secret, so expiry means something.
 
 ## Consequences
 
-- An agent can always do less than or as much as its person could at the moment of invitation,
-  never administration; a person who loses rights must shorten their agents' copies themselves
-  (`copyWider` tells them).
+- An agent starts with at most what its person could do at the invitation, never administration or
+  granting. A tenant administrator may give it more, within the same exclusions.
+- **Risk:** the copy does not follow the person. An agent keeps rights its person loses later
+  (leaving a project, a group) until the person or an administrator ends them. `copyWider` shows it
+  to the person and to administrators (`GET /v1/agent-invitations?person=<id>`); administrators
+  taking rights from a person must check that person's agents. Deactivating or deleting the person
+  is the exception: their agents stop at once.
+- A working profile that also carries `grant` gives an agent nothing; administrators assign a
+  profile without `grant` instead.
 - Modules that hand out rights through a carrier should mark such operations `humanOnly`; typecat
   warns (`operation.grants_without_human`) and the kernel refuses them for delegated accounts anyway.
 - `room_grant` gains `read_only`, `txn`/`txn_audit` gain `on_behalf_of`; a backup that writes the
   rows of `txn` should carry `onBehalfOf`, and a restore must accept rows without it.
 - Room locks for agents and creating tokens from module code are not offered; both stay refused.
+- Upload tokens now need a right to write or create somewhere, for every account; an account that
+  only reads gets `rights.denied`.
