@@ -77,3 +77,99 @@ export interface FileAction {
 }
 export const fileActions: FileAction[];
 export function registerFileAction(action: FileAction): void;
+
+/** One module of a catalog for a tool page's left column (`packages`): names of its types,
+ *  aspects, profiles, rooms, operations, named filters and carriers, and its hooks and schedules
+ *  (`name` the operation they run, `nth` its count among entries naming it). */
+export interface Package {
+  name: string;
+  requires: string[];
+  /** The module `packages` was asked for as editable. */
+  editable: boolean;
+  types: string[];
+  aspects: string[];
+  profiles: string[];
+  rooms: string[];
+  operations: string[];
+  hooks: Array<{ name: string; label: string; nth: number }>;
+  schedules: Array<{ name: string; label: string; nth: number }>;
+  filters: string[];
+  carriers: string[];
+}
+/** The modules of a catalog (as from `GET /v1/catalog` or a check's `catalog`), the editable one first, then by name. */
+export function packages(catalog: { modules?: unknown[]; types?: unknown[] }, editable?: string | null): Package[];
+
+/** An issue as `<base-issue-list>` shows it. `file` is relative to `i3cm/` for the own module,
+ *  `<module>:<path>` for another module's file, null without one. */
+export interface Issue {
+  severity: "error" | "warning" | "info";
+  source: string;
+  errorId: string;
+  description: string;
+  params: Record<string, unknown>;
+  file: string | null;
+  line: number | null;
+  column: number | null;
+}
+/** One issue of `POST /v1/catalog/check` as an {@link Issue}; files of `ownModule` lose their `<module>:` prefix. */
+export function fromCheckApi(
+  issue: { severity?: string; source?: string; error_id?: string; description?: string; params?: Record<string, unknown>; file?: string | null; line?: number | null; column?: number | null },
+  ownModule?: string | null,
+): Issue;
+/** Where a check's `positions` place a declaration (`kind` `type` or `aspect`); null when unknown or in another module. */
+export function positionOf(
+  positions: Record<string, { file: string; line?: number; column?: number }> | null | undefined,
+  kind: "type" | "aspect",
+  name: string,
+  ownModule?: string | null,
+): { file: string | null; line: number; column: number } | null;
+/** Editor mode of a source file: `aspect` below `aspects/`, `view` below `ui/`, else `type`. */
+export function modeOf(path: string | null | undefined): "type" | "aspect" | "view";
+/** Highlighting language of a file name: `.ts`/`.js` TypeScript, `.html` HTML, else plain. */
+export function languageOf(path: string | null | undefined): "typescript" | "html" | "plain";
+/** The declaration "set reference" inserts: `name!: Ref<Target, "end">;`. */
+export function referenceSnippet(targetLocal: string, ownEnd?: string, oppositeEnd?: string): string;
+
+/** `<base-code-editor>`: a plain text editor with highlighting, line numbers and markers.
+ *  Attributes: `language` (`typescript`, `html`, `plain`), `readonly`, `label` (accessible name),
+ *  `mode` (a word the frame maps to a background: `type`, `aspect`, `view`). The background is the
+ *  CSS variable `--ce-bg` on the element; a page sets it to give its own modes their background.
+ *  Events: `change` (after typing, debounced), `save` (Ctrl+S / Cmd+S). */
+export interface BaseCodeEditor extends HTMLElement {
+  value: string;
+  markers: Array<{ line: number; severity: "error" | "warning" | "info"; message: string }>;
+  /** Changed since `value` was last set or `markSaved()` was called. */
+  readonly dirty: boolean;
+  markSaved(): void;
+  reveal(line: number, column?: number): void;
+  insert(text: string): void;
+  /** Line and column of the caret (1-based). */
+  caret(): { line: number; column: number };
+}
+/** `<base-diagram>`: a simplified UML class diagram of catalog types. Attribute `storage-key`
+ *  keeps shown types and moved boxes in localStorage. Events: `open-type` (`detail: { name }`),
+ *  `change` when the shown set changes. */
+export interface BaseDiagram extends HTMLElement {
+  /** The catalog to draw from (as from `GET /v1/catalog`). */
+  catalog: unknown;
+  readonly shown: string[];
+  show(...names: string[]): void;
+  hide(name: string): void;
+  expand(name: string, direction: "referenced" | "referencing"): void;
+  /** The next type the user clicks (for "set reference"); null when Escape cancels. */
+  pick(prompt?: string): Promise<string | null>;
+}
+/** `<base-issue-list>`: issues sorted by severity, file and line, with a summary. Event `reveal`
+ *  (`detail`: the chosen {@link Issue}). */
+export interface BaseIssueList extends HTMLElement {
+  issues: Issue[];
+  /** A line shown instead of the list (e.g. while a check runs); cleared by setting `issues`. */
+  note: string;
+}
+declare global {
+  interface HTMLElementTagNameMap {
+    "base-code-editor": BaseCodeEditor;
+    "base-diagram": BaseDiagram;
+    "base-issue-list": BaseIssueList;
+  }
+}

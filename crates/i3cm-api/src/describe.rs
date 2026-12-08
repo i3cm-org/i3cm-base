@@ -18,6 +18,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/orders", "Run an order (all operations or none)"),
     ("post", "/v1/objects", "Create an object"),
     ("post", "/v1/objects/batch", "Read several objects with their versions (at most 200)"),
+    ("post", "/v1/objects/default-views", "Default views of several objects (at most 200; reads only): {ids, all?, aspect?} -> {objects: [{id, entries}], missing}"),
+    ("get", "/v1/objects/{id}/default-views", "Default views of one object: per readable type icon, display name, description (Markdown) and the views that show it; all=true adds the other types, aspect= the texts and icons of a view"),
     ("get", "/v1/objects/{id}", "Read an object (readable type parts)"),
     ("patch", "/v1/objects/{id}", "Change attributes"),
     ("delete", "/v1/objects/{id}", "Delete an object"),
@@ -83,7 +85,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/me", "The caller"),
     ("put", "/v1/tenant/time-zone", "The tenant's time zone for today() (tenant administrators)"),
     ("put", "/v1/tenant/search-configs", "The tenant's text search configurations; the index is rebuilt (tenant administrators)"),
-    ("get", "/v1/search", "Full-text search over the readable objects: q, types, room, where, cfg, prefix, limit, after (next page in I3cm-Next)"),
+    ("get", "/v1/search", "Full-text search over the readable objects: q, types, room, where, cfg, prefix, all, limit, after (next page in I3cm-Next); each hit with its defaultViews"),
     ("get", "/v1/me/groups", "The caller's groups"),
     ("get", "/v1/groups/{id}/members", "Members of a group"),
     ("get", "/v1/rooms", "Rooms"),
@@ -116,7 +118,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/modules/{m}/ops/{op}", "Run an operation of a module as one order"),
     ("post", "/v1/modules/{m}/schedules/{op}/run", "Run a schedule of a module once now (development tenants, tenant administrators)"),
     ("get", "/v1/modules/{m}/sources", "Sources of an installed module (i3cm/ files), if its package carries them"),
-    ("get", "/v1/ui/modules/{*path}", "Files of the installed modules' UI without a token: templates <ns>.html, browser code <ns>/*.js"),
+    ("get", "/v1/ui/modules/{*path}", "Files of the installed modules' UI without a token: templates <ns>.html, browser code <ns>/*.js, icons <ns>/icons/<file>.svg"),
     ("post", "/v1/catalog/check", "Development tenant: check module sources with typecat and the catalog checker; all issues with positions"),
     ("get", "/v1/metrics", "Request counter"),
     ("get", "/v1/aspects", "Aspects (views) and built-in views"),
@@ -152,6 +154,10 @@ pub fn openapi() -> Value {
         let mut op = json!({"summary": summary, "parameters": params, "responses": {"200": {"description": "OK"}, "default": {"description": "Error: {error_id, description, params}"}}});
         if open {
             op["security"] = json!([]);
+        }
+        // a POST that only reads (a list of ids in the body): no Idempotency-Key needed
+        if matches!((*m, *p), ("post", "/v1/objects/batch") | ("post", "/v1/objects/default-views")) {
+            op["x-read-only"] = json!(true);
         }
         entry[*m] = op;
     }
@@ -217,7 +223,10 @@ To find objects by their words across all views, search the index:
 
 Hits come best first with `id`, `displayName` and a `snippet`; `types=ns:Type`, `room=<id>`
 (and rooms below) and `where=<filter>` (with one type) narrow it, `I3cm-Next` carries the next
-page (`after=`). `grep -w` with one word uses the same index to choose its files.
+page (`after=`). `grep -w` with one word uses the same index to choose its files. Only types with
+a default view count, unless `all=true`. Each hit has `defaultViews`: per type an icon, a display
+name, a description in Markdown and the views to open it in (`aspect`, `node`); the same for any
+list of ids with `POST /v1/objects/default-views {"ids": [...]}`.
 
 ## 4. Writing
 

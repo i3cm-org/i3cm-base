@@ -364,6 +364,25 @@ test("lifecycle hooks need a semantic version of the module", () => {
   assert.throws(() => buildCatalog(base("")), (e) => e.id === "typecat.lifecycle_version", "no version");
 });
 
+test("mandatory: \"development\" goes into the catalog as the word, with developmentOnly; minKernel as given", () => {
+  const cat = (fields) => buildCatalog(tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[]${fields} };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`,
+  })).modules.find((m) => m.name === "m");
+  const dev = cat(`, mandatory: "development", developmentOnly: true, minKernel: "0.12.1"`);
+  assert.equal(dev.mandatory, "development");
+  assert.equal(dev.developmentOnly, true);
+  assert.equal(dev.minKernel, "0.12.1");
+  assert.equal(cat(`, mandatory: true`).mandatory, true);
+  assert.equal(cat(`, mandatory: false`).mandatory, false);
+  const plain = cat("");
+  assert.equal(plain.mandatory, false);
+  assert.ok(!("minKernel" in plain), "no minKernel unless the module names one");
+  assert.throws(() => cat(`, mandatory: "development"`), (e) => e.id === "typecat.mandatory", "needs developmentOnly");
+  assert.throws(() => cat(`, mandatory: "always", developmentOnly: true`), (e) => e.id === "typecat.mandatory");
+  for (const bad of [`">=0.12.1"`, `"0.12"`, `"0.12.1-rc.1"`, `12`])
+    assert.throws(() => cat(`, minKernel: ${bad}`), (e) => e.id === "typecat.min_kernel", bad);
+});
+
 test("hooks on links (with end) and in phase commit; @uniqueIn(\"room\")", () => {
   const base = (hooks, attr = "@uniqueIn(\"room\") s?: string;") => tmpTypes({
     "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = [{ name: "h" }];\nexport const hooks = ${hooks};\n`,
@@ -735,4 +754,238 @@ test("pages: declared in module.ts, checked, with their templates", () => {
   const noMain = build([{ name: "setup", level: "work", title: "Setup" }, { name: "prefs", level: "work", title: "Prefs" }]);
   assert.deepEqual(noMain.modules.find((x) => x.name === "x").pages.map((p) => p.name), ["setup", "prefs"]);
   assert.deepEqual(checkUi(noMain).map((i) => [i.error_id, i.severity]), [["page.no_main", "warning"]]);
+});
+
+// ---- bundling published packages into the image (deploy/modules.lock.json) ----
+import { bundle, readLock } from "../bundle.mjs";
+
+test("bundle: the locked package is checked and unpacked into the layout the server loads", async () => {
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bcache-"));
+  pack({ typesDir, repo: uiRepo, version: "0.1.0", out: cache });
+  const gz = fs.readFileSync(path.join(cache, "test-0.1.0.tar.gz"));
+  const sha = (await import("node:crypto")).createHash("sha256").update(gz).digest("hex");
+  const lockFile = path.join(cache, "lock.json");
+  const write = (entries) => fs.writeFileSync(lockFile, JSON.stringify(entries));
+  write([{ name: "test", version: "0.1.0", sha256: sha, url: "https://example.invalid/test-0.1.0.tar.gz" }]);
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
+  assert.deepEqual(await bundle(lockFile, out, cache), ["test 0.1.0"]);
+  const files = (d, rel = "") => fs.readdirSync(path.join(d, rel), { withFileTypes: true }).flatMap((e) => e.isDirectory() ? files(d, `${rel}${e.name}/`) : [`${rel}${e.name}`]).sort();
+  const got = files(out);
+  for (const f of ["test.json", "ui/test.html", "ui/test/test.js", "ui/test/hello.js", "src/test/i3cm/module.ts"]) assert.ok(got.includes(f), `${f} in ${got}`);
+  assert.ok(!got.some((f) => f.startsWith("i18n/") || f === "SHA256SUMS"), `${got}`);
+  const part = JSON.parse(fs.readFileSync(path.join(out, "test.json"), "utf8"));
+  assert.deepEqual(part.modules.map((m) => m.name), ["test"]);
+  assert.equal(part.modules[0].version, "0.1.0", "pack names the package's version in module.json");
+  // the same lock gives the same files
+  const again = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
+  await bundle(lockFile, again, cache);
+  for (const f of got) assert.deepEqual(fs.readFileSync(path.join(again, f)), fs.readFileSync(path.join(out, f)), f);
+  // a module of the same name already in the output directory (kept in the repository) stops it
+  await assert.rejects(bundle(lockFile, out, cache), /already in the output directory/);
+  // a wrong checksum stops it, and nothing is written
+  write([{ name: "test", version: "0.1.0", sha256: "0".repeat(64), url: "https://example.invalid/test-0.1.0.tar.gz" }]);
+  const none = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
+  await assert.rejects(bundle(lockFile, none, cache), /SHA-256/);
+  assert.deepEqual(fs.readdirSync(none), []);
+  // a package under another module's name
+  fs.copyFileSync(path.join(cache, "test-0.1.0.tar.gz"), path.join(cache, "other-0.1.0.tar.gz"));
+  write([{ name: "other", version: "0.1.0", sha256: sha, url: "https://example.invalid/other-0.1.0.tar.gz" }]);
+  await assert.rejects(bundle(lockFile, none, cache), /holds the module test, not other/);
+  // an empty lock bundles nothing
+  write([]);
+  assert.deepEqual(await bundle(lockFile, none, cache), []);
+});
+
+test("bundle: the lock file names each module once with version, SHA-256 and an https URL", () => {
+  const ok = { name: "dms", version: "0.4.3", sha256: "a".repeat(64), url: "https://github.com/o/r/releases/download/v0.4.3/dms-0.4.3.tar.gz" };
+  assert.deepEqual(readLock(JSON.stringify([ok])), [ok]);
+  for (const [bad, why] of [
+    [{}, /array/],
+    [[{ ...ok, name: "base" }], /never base/],
+    [[{ ...ok, version: "1.0" }], /version/],
+    [[{ ...ok, sha256: "A".repeat(64) }], /sha256/],
+    [[{ ...ok, url: "http://x/y.tar.gz" }], /https/],
+    [[{ ...ok, extra: 1 }], /unknown fields/],
+    [[ok, ok], /named twice/],
+  ]) assert.throws(() => readLock(JSON.stringify(bad)), why);
+});
+
+test("module browser code: the tool page helpers and the frame's editor, diagram and issue list are typed", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-uitool-"));
+  fs.writeFileSync(path.join(dir, "test.ts"), `import { I3cmElement, el, packages, fromCheckApi, positionOf, modeOf, languageOf, referenceSnippet } from "@i3cm/ui";
+import type { Issue, Package } from "@i3cm/ui";
+class TestBench extends I3cmElement {
+  override update(): void {
+    const editor = document.createElement("base-code-editor");
+    const path = "aspects/list.ts";
+    editor.setAttribute("mode", modeOf(path));
+    editor.setAttribute("language", languageOf(path));
+    editor.style.setProperty("--ce-bg", "lightyellow");
+    editor.value = "export class A {}";
+    editor.markers = [{ line: 1, severity: "error", message: "x" }];
+    if (editor.dirty) editor.markSaved();
+    editor.reveal(1, 2);
+    editor.insert(referenceSnippet("Target", "owner", "items"));
+    const at: { line: number; column: number } = editor.caret();
+    const diagram = document.createElement("base-diagram");
+    diagram.catalog = { modules: [], types: [] };
+    diagram.show("test:A");
+    diagram.expand("test:A", "referenced");
+    void diagram.pick().then((name: string | null) => name && diagram.hide(name));
+    const list = document.createElement("base-issue-list");
+    const issues: Issue[] = [fromCheckApi({ severity: "error", error_id: "x.y", file: "test:i3cm/types/a.ts", line: 3 }, "test")];
+    list.issues = issues;
+    list.note = "";
+    const p = positionOf({ "type:test:A": { file: "test:i3cm/types/a.ts", line: 3 } }, "type", "test:A", "test");
+    const mods: Package[] = packages({ modules: [], types: [] }, "test");
+    this.replaceChildren(el("div", {}, editor, diagram, list), String(at.line + (p?.line ?? 0) + mods.length));
+  }
+}
+customElements.define("test-bench", TestBench);
+`);
+  const { issues } = compileUi("test", dir);
+  assert.deepEqual(issues, []);
+  // a wrong use is reported
+  fs.writeFileSync(path.join(dir, "test.ts"), `import { modeOf } from "@i3cm/ui";\nconst m: "view" = modeOf("ui/x.ts");\ndocument.createElement("base-code-editor").markers = [{ line: "1" }];\nexport { m };\n`);
+  assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3]]);
+});
+
+test("pack: module.json names the version module.ts declares, else the package's", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pver-"));
+  fs.cpSync(uiRepo, repo, { recursive: true });
+  const ts = path.join(repo, "i3cm/module.ts");
+  fs.writeFileSync(ts, fs.readFileSync(ts, "utf8").replace('name: "test",', 'name: "test", version: "0.2.0",'));
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pverout-"));
+  pack({ typesDir, repo, out });
+  assert.ok(fs.existsSync(path.join(out, "test-0.2.0.tar.gz")), "without --version the declared one");
+});
+
+// ---- default views and icons ----
+import { checkSvg, readIcons } from "../icons.mjs";
+const SVG = (body = '<path d="M1 1h2"/>') => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor">${body}</svg>\n`;
+const dvModule = (n, extra = "") => `export const module = { name: "${n}", requires: [] as string[] ${extra} };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`;
+// a module m with a type A (enum status), its subtype B, icons a.svg and b.svg, an aspect m:list over A
+function dvTypes({ deco = `@defaultView({ icon: "a.svg", iconRule: { attr: "status", map: { open: "b.svg" } }, views: ["m:list"] })`, en = "m-A-name = { $title }\nm-A--view-description = **{ $title }**\n", de = null, files = {}, aspect = "" } = {}) {
+  return tmpTypes({
+    "modules/m/module.ts": dvModule("m"),
+    "modules/m/t.ts": `import { ns, defaultView, iconWeight, aspect, Enum } from "../../lib";\n` +
+      `${deco}\n@ns("m") export class A { title!: string; status?: Enum<"open" | "done">; count?: string; }\n` +
+      `@ns("m") export class B extends A {}\n` +
+      `export const list = aspect("list", { entry: { type: "m:A" }, nodes: {}${aspect} });\n`,
+    "modules/m/i18n/en.ftl": en,
+    ...(de ? { "modules/m/i18n/de.ftl": de } : {}),
+    "modules/m/ui/icons/a.svg": SVG(),
+    "modules/m/ui/icons/b.svg": SVG(),
+    ...files,
+  });
+}
+const issuesOf = (dir) => { const issues = []; buildCatalog(dir, { issues }); return issues.filter((i) => i.source === "typecat"); };
+const ids = (dir) => issuesOf(dir).filter((i) => i.severity === "error").map((i) => i.error_id);
+
+test("@defaultView and @iconWeight go into the catalog; the module's icons with it; subtypes carry no copy", () => {
+  const dir = dvTypes({ deco: `@defaultView({ icon: "a.svg", iconRule: { attr: "status", map: { open: "b.svg" } }, views: ["m:list"] }) @iconWeight(700)`, aspect: `, icons: { "m:B": "b.svg" }` });
+  const cat = buildCatalog(dir);
+  const a = cat.types.find((t) => t.name === "m:A");
+  assert.deepEqual(a.defaultView, { icon: "a.svg", iconRule: { attr: "status", map: { open: "b.svg" } }, views: ["m:list"] });
+  assert.equal(a.iconWeight, 700);
+  const b = cat.types.find((t) => t.name === "m:B");
+  assert.equal(b.defaultView, undefined, "inherited at run time, not copied");
+  const m = cat.modules.find((x) => x.name === "m");
+  assert.deepEqual(Object.keys(m.icons), ["a.svg", "b.svg"]);
+  assert.ok(m.icons["a.svg"].startsWith("<svg"));
+  assert.deepEqual(m.aspects[0].icons, { "m:B": "b.svg" });
+  // the shipped base: its listed types carry default views and icons, DroneConfig none
+  const base = buildCatalog(typesDir);
+  for (const t of ["base:Room", "base:Person", "base:Company", "base:Group", "base:PersonAccount", "base:AgentAccount", "base:DroneAccount", "base:GroupMembership"])
+    assert.ok(base.types.find((x) => x.name === t).defaultView, t);
+  assert.equal(base.types.find((x) => x.name === "base:DroneConfig").defaultView, undefined);
+  assert.ok(Object.keys(base.modules.find((x) => x.name === "base").icons).includes("person.svg"));
+});
+
+test("icons: a missing file, script, handlers, outside references and foreign files are refused; colours warn", () => {
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "nope.svg" })` })), ["icon.missing"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ views: [] } as any)` })), ["icon.missing"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", iconRule: { attr: "status", map: { done: "gone.svg" } } })` })), ["icon.missing"]);
+  assert.deepEqual(ids(dvTypes({ aspect: `, icons: { "m:A": "gone.svg" }` })), ["icon.missing"]);
+  // a file with an error is left out of the catalog, and the type naming it misses its icon
+  assert.deepEqual(ids(dvTypes({ files: { "modules/m/ui/icons/a.svg": SVG('<script>alert(1)</script>') } })), ["icon.element", "icon.missing"]);
+  assert.deepEqual(ids(dvTypes({ files: { "modules/m/ui/icons/c.svg": SVG('<foreignObject/>'), "modules/m/ui/icons/notes.txt": "x" } })).sort(), ["icon.element", "icon.not_svg"]);
+  // a link in ui/icons/ is refused, even to a valid icon
+  {
+    const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "icon-link-")), "x.svg");
+    fs.writeFileSync(outside, SVG());
+    const { icons, issues } = readIcons(null);
+    assert.deepEqual([icons, issues], [{}, []]);
+    const ui = fs.mkdtempSync(path.join(os.tmpdir(), "icon-ui-"));
+    fs.mkdirSync(path.join(ui, "icons"));
+    fs.symlinkSync(outside, path.join(ui, "icons", "x.svg"));
+    const r = readIcons(ui);
+    assert.deepEqual([Object.keys(r.icons), r.issues.map((i) => i.error_id)], [[], ["icon.not_svg"]]);
+  }
+  const one = (body) => checkSvg(SVG(body)).map((i) => [i.severity, i.error_id]);
+  assert.deepEqual(one('<path onload="x()" d="M0 0"/>'), [["error", "icon.attribute"]]);
+  assert.deepEqual(one('<path style="fill:red" d="M0 0"/>'), [["error", "icon.attribute"]]);
+  assert.deepEqual(one('<use href="https://example.org/a.svg#x"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<rect fill="url(https://example.org/x)" width="1" height="1"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<use href="#x"/><rect fill="url(#g)" width="1" height="1"/>'), []);
+  // entities are decoded before the check: a hidden url() is refused, in any attribute
+  assert.deepEqual(one('<rect fill="u&#114;l(https://example.org/x)" width="1" height="1"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<rect mask="&#x75;rl(//example.org/x)" width="1" height="1"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<use href="&#x23;x"/><title>A &amp; B</title>'), []);
+  assert.deepEqual(one('<rect fill="&nbsp;" width="1" height="1"/>'), [["error", "icon.element"]]);
+  assert.deepEqual(checkSvg('<svg xmlns="http://www.w3.org/1999/xhtml"/>').map((i) => i.error_id), ["icon.external"]);
+  assert.deepEqual(one('<rect fill="#ff0000" width="1" height="1"/>'), [["warning", "icon.color"]]);
+  assert.deepEqual(one('<image href="#x"/>'), [["error", "icon.element"]]);
+  assert.deepEqual(checkSvg('<!DOCTYPE svg [<!ENTITY x "y">]><svg/>').map((i) => i.error_id), ["icon.element"]);
+  assert.deepEqual(checkSvg('<html><svg/></html>').map((i) => i.error_id), ["icon.element"]);
+  assert.deepEqual(checkSvg('<svg><g></svg>').map((i) => i.error_id), ["icon.element"]);
+  assert.deepEqual(checkSvg(`<svg>${"<!-- x -->".repeat(4000)}</svg>`).map((i) => i.error_id), ["icon.too_large"]);
+  assert.deepEqual(checkSvg('<?xml version="1.0"?>\n<!-- icon -->\n<svg xmlns="http://www.w3.org/2000/svg"><title>A</title></svg>'), []);
+  // in check mode a colour is a warning, the build goes on
+  const warned = issuesOf(dvTypes({ files: { "modules/m/ui/icons/a.svg": SVG('<rect fill="red" width="1" height="1"/>') } }));
+  assert.deepEqual(warned.map((i) => [i.severity, i.error_id]), [["warning", "icon.color"]]);
+});
+
+test("default views against the build: iconRule, views, texts and weight are checked", () => {
+  assert.deepEqual(ids(dvTypes()), []);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", iconRule: { attr: "title", map: {} } })` })), ["defaultView.icon_rule"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", iconRule: { attr: "status", map: { closed: "b.svg" } } })` })), ["defaultView.icon_rule"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", views: ["m:nope"] })` })), ["defaultView.view_unknown"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", views: ["m:list", "m:list"] })` })), ["defaultView.view_duplicate"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", views: [] }) @iconWeight(1001)` })), ["defaultView.icon_weight"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", views: [] }) @iconWeight(-1)` })), ["defaultView.icon_weight"]);
+  // the description is missing where the language names the type
+  assert.deepEqual(ids(dvTypes({ en: "m-A-name = { $title }\n" })), ["defaultView.text_missing"]);
+  assert.deepEqual(ids(dvTypes({ de: "m-A-name = { $title }\n" })), ["defaultView.text_missing"]);
+  // a subtype naming itself in a language finds the description of its supertype there
+  assert.deepEqual(ids(dvTypes({ en: "m-A-name = { $title }\nm-B-name = B\nm-A--view-description = A\n" })), []);
+  // a view of another module: only of a module in requires, and only over the type or a supertype
+  const two = (requires, entry) => tmpTypes({
+    "modules/o/module.ts": dvModule("o"),
+    "modules/o/t.ts": `import { ns, aspect } from "../../lib";\n@ns("o") export class X {}\nexport const other = aspect("other", { entry: { type: "${entry}" }, nodes: {} });\n`,
+    "modules/m/module.ts": `export const module = { name: "m", requires: ${JSON.stringify(requires)} };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`,
+    "modules/m/t.ts": `import { ns, defaultView } from "../../lib";\n@defaultView({ icon: "a.svg", views: ["o:other"] })\n@ns("m") export class A {}\n`,
+    "modules/m/ui/icons/a.svg": SVG(),
+  });
+  assert.deepEqual(ids(two([], "m:A")), ["defaultView.view_unknown"]);
+  assert.deepEqual(ids(two(["o"], "m:A")), []);
+  assert.deepEqual(ids(two(["o"], "o:X")), ["defaultView.view_type"]);
+});
+
+test("pack carries the checked icons under ui/<name>/icons/ and refuses other files there", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-iconpack-"));
+  const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true }); fs.writeFileSync(path.join(repo, rel), text); };
+  put("i3cm/module.ts", `export const module = { name: "ic", requires: ["base"] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`);
+  put("i3cm/types/t.ts", `import { ns, defaultView } from "@i3cm/lib";\n@defaultView({ icon: "ic.svg" })\n@ns("ic") export class T { title!: string; }\n`);
+  put("i3cm/i18n/en.ftl", "ic-T-name = { $title }\nic-T--view-description = *{ $title }*\n");
+  put("i3cm/ui/icons/ic.svg", SVG());
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-iconpack-out-"));
+  pack({ typesDir, repo, version: "0.1.0", out });
+  const files = new Map(untar(zlib.gunzipSync(fs.readFileSync(path.join(out, "ic-0.1.0.tar.gz")))));
+  const names = [...files.keys()];
+  assert.ok(names.includes("ui/ic/icons/ic.svg"), names.join(" "));
+  const part = JSON.parse(files.get("module.json").toString());
+  assert.ok(part.modules[0].icons["ic.svg"].startsWith("<svg"));
+  put("i3cm/ui/icons/readme.md", "x");
+  assert.throws(() => pack({ typesDir, repo, version: "0.1.1", out }), (e) => e.id === "icon.not_svg");
 });

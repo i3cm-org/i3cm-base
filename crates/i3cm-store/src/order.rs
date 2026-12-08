@@ -333,6 +333,12 @@ fn write_art(t: &str) -> Art {
     if GRANT_TYPES.contains(&t) { Art::Grant } else { Art::Write }
 }
 
+/// A write of a type only the module sync writes (`base:Module`, `base:Profile`,
+/// `base:Registered`).
+fn managed(t: &str) -> BaseError {
+    BaseError::conflict("base.managed", "only the module sync writes this type").with("type", t.to_string())
+}
+
 fn assignment_fixed() -> BaseError {
     BaseError::conflict("assignment.fixed", "profile, holder and profileRooms of an assignment never change").hint("end the assignment and create a new one")
 }
@@ -982,6 +988,34 @@ impl Exec<'_> {
         if self.allowed_on(art, t, places, id).await? { Ok(()) } else { Err(denied(art, t)) }
     }
 
+    /// Types `types` are written by the module sync only: anyone else gets `base.managed`.
+    fn check_managed<'t>(&self, types: impl IntoIterator<Item = &'t String>) -> Result<()> {
+        if self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        match types.into_iter().find(|t| i3cm_core::rights::MANAGED.contains(&t.as_str())) {
+            Some(t) => Err(managed(t)),
+            None => Ok(()),
+        }
+    }
+
+    /// Object `id` carries a type only the module sync writes (a module record, a room or carrier
+    /// it registered): placing, removing or moving it is the module sync's too. To a caller who
+    /// cannot read the object it does not exist.
+    async fn check_managed_object(&self, id: Uuid) -> Result<()> {
+        if self.ctx.subject.kernel() || self.new_objects.contains(&id) {
+            return Ok(());
+        }
+        let types = types_of(self.tx, self.tenant(), id, None).await?;
+        if let Err(e) = self.check_managed(types.keys()) {
+            if !self.store.readable_on(self.tx, self.ctx, id).await? {
+                return Err(not_found(id));
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// A refusal for want of rights on an existing object: to a caller who cannot read the object
     /// it does not exist (as for an unknown id).
     async fn hidden<T>(&self, id: Uuid, r: Result<T>) -> Result<T> {
@@ -1530,9 +1564,12 @@ impl Exec<'_> {
     async fn link(&mut self, reference: &String, from: &str, to: &str, rank: &Option<i32>) -> Result<()> {
         let tenant = self.tenant();
         let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
+        self.check_managed([&def.holder.type_name])?;
         let a = self.resolve(from)?;
         let b = self.resolve(to)?;
         if def.name == ROOM_PARENT {
+            // a room a module registered is moved by the module sync only
+            self.check_managed_object(a).await?;
             // the parent of a room is where it lies: linking it moves the room (both ends
             // are rooms; anything else is refused like any end of the wrong type)
             for x in [a, b] {
@@ -1649,6 +1686,7 @@ impl Exec<'_> {
         // that is one or brings one counts)
         let bringing: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
         let brought = self.m.implied_closure_in(&bringing, &self.ctx.inactive);
+        self.check_managed(&brought)?;
         // a room lies in one parent, an assignment in one room
         if rooms.len() > 1 && (self.m.set_is_a(&brought, ASSIGNMENT) || brought.contains(ROOM)) {
             return Err(BaseError::invalid("create.one_room", "a room or an assignment lies in exactly one room"));
@@ -1763,6 +1801,7 @@ impl Exec<'_> {
             }
             Op::Update { id, types } => {
                 let id = self.resolve(id)?;
+                self.check_managed(types.keys())?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
                 let set = types_of(self.tx, tenant, id, None).await?;
@@ -1799,6 +1838,7 @@ impl Exec<'_> {
                 if self.m.is_a(type_name, ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
+                self.check_managed([type_name])?;
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 if !self.ctx.subject.kernel() {
@@ -1822,6 +1862,7 @@ impl Exec<'_> {
                 if self.m.set_is_a(&closure, ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
+                self.check_managed(closure.iter().filter(|t| !cur.contains_key(*t)))?;
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
                 let given: BTreeMap<String, Map<String, Value>> = [(type_name.clone(), values.clone())].into();
@@ -1872,6 +1913,7 @@ impl Exec<'_> {
                 if self.m.is_a(type_name, ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
+                self.check_managed([type_name])?;
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
@@ -1892,6 +1934,7 @@ impl Exec<'_> {
                     return Err(BaseError::invalid("type.last", "the last type cannot be detached; delete the object instead"));
                 }
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+                self.check_managed(cur.keys().filter(|t| !closure.contains(*t)))?;
                 // a drone account stays one: it is deactivated or deleted, never turned into an
                 // account that may grant rights
                 if cur.contains_key(DRONE_ACCOUNT) && !closure.contains(DRONE_ACCOUNT) {
@@ -1920,7 +1963,16 @@ impl Exec<'_> {
             Op::Delete { id } => {
                 let id = self.resolve(id)?;
                 // the room tree before any object (the order moves take the locks in)
-                let is_room = types_of(self.tx, tenant, id, None).await?.contains_key(ROOM);
+                let first_types = types_of(self.tx, tenant, id, None).await?;
+                // what the module sync created for a module (its records, the rooms and carriers it
+                // registered) ends only with the module sync
+                if let Err(e) = self.check_managed(first_types.keys()) {
+                    if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                        return Err(not_found(id));
+                    }
+                    return Err(e);
+                }
+                let is_room = first_types.contains_key(ROOM);
                 if is_room {
                     self.lock_room_tree().await?;
                 }
@@ -2071,6 +2123,7 @@ impl Exec<'_> {
             Op::Move { id, room, from } => {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
+                self.check_managed_object(id).await?;
                 // an object the caller cannot read does not exist for it (whatever it is)
                 if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
                     return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
@@ -2098,11 +2151,13 @@ impl Exec<'_> {
             Op::Place { id, room } => {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
+                self.check_managed_object(id).await?;
                 self.place(id, target).await?;
             }
             Op::Remove { id, room } => {
                 let id = self.resolve(id)?;
                 let r = self.resolve(room)?;
+                self.check_managed_object(id).await?;
                 self.remove(id, r).await?;
             }
             Op::Link { reference, from, to, rank } => {
@@ -2225,6 +2280,7 @@ impl Exec<'_> {
                 let set = types_of(self.tx, tenant, obj, None).await?;
                 let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
                 let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
+                self.check_managed([&def.holder.type_name])?;
                 let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
                 let want = target.as_deref().map(|t| self.resolve(t)).transpose()?;
                 // the object and every other end in one sorted batch (no crosswise waiting); with
@@ -2268,6 +2324,7 @@ impl Exec<'_> {
                 let reference = reference.as_ref().ok_or_else(|| BaseError::invalid("order.unlink_form", "unlink names a link by `reference` and `id`, or an end by `id` and `end`"))?;
                 let id = &Uuid::parse_str(id).map_err(|_| BaseError::invalid("reference.bad_id", "a link id is a UUID").hint("to end links without their ids, give `end`"))?;
                 let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
+                self.check_managed([&def.holder.type_name])?;
                 let tb = ref_table(&def);
                 let row = self
                     .tx
@@ -2277,6 +2334,7 @@ impl Exec<'_> {
                     .ok_or_else(|| BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()))?;
                 let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
                 if def.name == ROOM_PARENT {
+                    self.check_managed_object(a).await?;
                     // a room always lies in its parent: ending the link alone moves nothing (the
                     // room stays where it is until a new parent is linked in the same order, and
                     // the link is restored at the end otherwise); it needs `remove` on rooms in

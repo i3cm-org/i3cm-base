@@ -73,6 +73,7 @@ fn catalog() -> &'static PathBuf {
 struct Env {
     base: String,
     token: String,
+    tenant: uuid::Uuid,
     http: reqwest::Client,
 }
 
@@ -81,7 +82,7 @@ impl Env {
         let store = Store::connect(&db_url(), i3cm_server::load_catalog(catalog()).unwrap(), 8).await.unwrap();
         let init = store.init_tenant_with(&format!("s-{}", uuid::Uuid::new_v4()), "admin", development).await.unwrap();
         let (addr, _t) = serve_with(store, None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        Env { base: format!("http://{addr}"), token: init.token, http: reqwest::Client::new() }
+        Env { base: format!("http://{addr}"), token: init.token, tenant: init.tenant, http: reqwest::Client::new() }
     }
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         let r = self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.token).json(&body).send().await.unwrap();
@@ -176,6 +177,31 @@ fn check_reports_all_issues_with_positions_in_development_tenants_only() {
             let id = a.order(&o).await.unwrap().created["p"]; Env { token: a.create_token(id).await.unwrap(), ..e } };
         let (code, v) = plain_e.post("/v1/catalog/check", json!({"modules": [{"name": "probe", "files": good}]})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("check.not_development")), "{v}");
+    })
+}
+
+/// At most two checks of a tenant run at the same time: the third is refused with
+/// `429 check.busy` until one of them ended.
+#[test]
+fn a_third_check_of_a_tenant_at_the_same_time_is_busy() {
+    rt().block_on(async {
+        let d = Env::new(true).await;
+        let body = json!({"modules": [{"name": "probe", "files": [{"path": "i3cm/module.ts", "text": MODULE_TS}]}]});
+        // two checks of the tenant hold their places (as long-running ones would)
+        let first = i3cm_api::dev::CHECKS.enter(d.tenant).unwrap();
+        let second = i3cm_api::dev::CHECKS.enter(d.tenant).unwrap();
+        let (code, v) = d.post("/v1/catalog/check", body.clone()).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["scope"].as_str()), (429, Some("check.busy"), Some("tenant")), "{v}");
+        assert!(v["hint"].as_str().is_some_and(|h| !h.is_empty()), "{v}");
+        // another tenant is not held up by them
+        let other = Env::new(true).await;
+        let (code, v) = other.post("/v1/catalog/check", body.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        // once one ended, the next goes through
+        drop(first);
+        let (code, v) = d.post("/v1/catalog/check", body.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        drop(second);
     })
 }
 

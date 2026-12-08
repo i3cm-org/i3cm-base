@@ -287,7 +287,7 @@ export class BaseModuleConsole extends HTMLElement {
       el("td", { class: m.loaded === false ? "mc-inactive" : m.active ? "mc-active" : "mc-inactive" },
         m.loaded === false ? t("not loaded") : m.active ? t("active") : t("not active"),
         m.loaded === false && m.loadError ? el("div", { class: "error-hint" }, typeof m.loadError === "string" ? m.loadError : m.loadError.description ?? m.loadError.error_id ?? "", m.loadError?.hint ? ` ${m.loadError.hint}` : "") : null),
-      el("td", {}, [m.mandatory ? t("mandatory") : null, m.developmentOnly ? t("development only") : null, m.code ? t("with code") : null].filter(Boolean).join(", ")),
+      el("td", {}, [m.mandatory === "development" ? t("mandatory in development tenants") : m.mandatory ? t("mandatory") : null, m.developmentOnly ? t("development only") : null, m.code ? t("with code") : null].filter(Boolean).join(", ")),
       el("td", {}, (m.requires ?? []).join(", ") || "—"),
       el("td", {}, m.active || m.loaded === false ? "" : el("fluent-button", { size: "small", "data-focus": `activate-${m.name}`, onclick: () => this.prepare(m.name), disabled: this.#busy }, t("Activate…")))); });
     const stale = mods.find((m) => m.stale)?.stale;

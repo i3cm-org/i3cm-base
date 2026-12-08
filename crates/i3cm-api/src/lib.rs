@@ -6,6 +6,7 @@ pub const REVISION: &str = env!("I3CM_REV");
 
 pub mod describe;
 pub mod dev;
+mod icons;
 mod files;
 pub mod pages;
 pub mod session;
@@ -345,6 +346,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/catalog", get(catalog))
         .route("/v1/objects", post(create))
         .route("/v1/objects/batch", post(objects_batch))
+        .route("/v1/objects/default-views", post(default_views_batch))
+        .route("/v1/objects/{id}/default-views", get(default_views_one))
         .route("/v1/objects/{id}", get(object).patch(update).delete(remove))
         .route("/v1/objects/{id}/types/{t}", post(attach).delete(detach))
         .route("/v1/objects/{id}/move", post(move_object))
@@ -444,7 +447,7 @@ fn base_router(store: Store) -> Router {
 /// A file of the installed modules' UI (`<modules dir>/ui/…`): templates (`<ns>.html`) and browser
 /// code (`<ns>/….js`). Public like the packages they come from; the frame loads them before it has
 /// a token (`import()` sends no Authorization header).
-async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) -> Response {
+async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>, h: HeaderMap) -> Response {
     let ok = !path.is_empty()
         && path.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch)));
     let ctype = match path.rsplit('.').next() {
@@ -459,6 +462,28 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) ->
     if !ok || ctype.is_empty() {
         return not_found();
     }
+    // icons (`<ns>/icons/<file>.svg`) only from the catalog of the loaded modules (the base's
+    // too), checked once more here; never from the disk. A strong ETag over the content.
+    if let [module, "icons", file] = path.split('/').collect::<Vec<_>>()[..] {
+        let Some(svg) = store.model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.icons.get(file)).filter(|svg| icons::icon_is_safe(svg)) else {
+            return not_found();
+        };
+        let etag = {
+            use sha2::Digest;
+            let d = sha2::Sha256::digest(svg.as_bytes());
+            format!("\"{}\"", d.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>())
+        };
+        if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|x| x.trim() == etag || x.trim() == "*")) {
+            return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
+        }
+        let mut resp = (
+            [(header::CONTENT_TYPE, "image/svg+xml".to_string()), (header::CACHE_CONTROL, "no-cache".to_string()), (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()), (header::ETAG, etag)],
+            svg.clone(),
+        )
+            .into_response();
+        svg_policy(&mut resp);
+        return resp;
+    }
     // the resolved file must stay inside the UI directory (no link pointing out of it)
     let base = dev::modules_dir().join("ui");
     let (Ok(root), Ok(file)) = (tokio::fs::canonicalize(&base).await, tokio::fs::canonicalize(base.join(&path)).await) else { return not_found() };
@@ -466,9 +491,21 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) ->
         return not_found();
     }
     match tokio::fs::read(&file).await {
-        Ok(data) if ui_file_allowed(&store.model, &path, &data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
+        Ok(data) if ui_file_allowed(&store.model, &path, &data) => {
+            let mut resp = ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response();
+            // an SVG never runs anything, also when opened on its own
+            if ctype == "image/svg+xml" {
+                svg_policy(&mut resp);
+            }
+            resp
+        }
         _ => not_found(),
     }
+}
+
+/// The policy of every SVG served: nothing loads, nothing runs (sandbox).
+fn svg_policy(resp: &mut Response) {
+    resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static("default-src 'none'; sandbox"));
 }
 
 /// `GET /v1/ui/pages`: the pages of the user interface the caller may see, with a strong `ETag`
@@ -734,6 +771,9 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                     .unwrap_or_default();
                 Some((version, sha))
             }
+            // the image's bundle (also one that replaced a package installed earlier): the
+            // version the module declares
+            None if m.store.model.bundled.iter().any(|b| b == name) => None,
             None => installed.get(name).cloned(),
         }
     };
@@ -751,7 +791,7 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 Value::Null
             };
             json!({
-                "name": x.name, "requires": x.requires, "mandatory": x.mandatory || x.name == "base", "developmentOnly": x.development_only,
+                "name": x.name, "requires": x.requires, "mandatory": if x.name == "base" { i3cm_core::catalog::Mandatory::Yes } else { x.mandatory }, "developmentOnly": x.development_only,
                 "active": !r.ctx.inactive.contains(&x.name),
                 // operations a caller may start (those for hooks only are not)
                 "operations": x.operations.iter().filter(|o| !o.hook_only).map(|o| o.name.clone()).collect::<Vec<_>>(),
@@ -797,7 +837,9 @@ async fn catalog_check(State(m): State<Mods>, h: HeaderMap, Json(b): Json<dev::C
     if !r.ctx.development {
         return Err(BaseError::invalid("check.not_development", "checking sources is only available in a development tenant").into());
     }
-    // any signed-in account of a development tenant may check sources: the check writes nothing
+    // any signed-in account of a development tenant may check sources: the check writes nothing;
+    // only a few run at the same time (each runs a node process)
+    let _slot = dev::CHECKS.enter(r.ctx.tenant)?;
     let installed: Vec<(String, Vec<String>)> = m.store.model.catalog.modules.iter().map(|x| (x.name.clone(), x.requires.clone())).collect();
     Ok(Json(dev::check(b, &installed).await?))
 }
@@ -908,6 +950,61 @@ async fn objects_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<Batch
         out.push(o);
     }
     Ok(Json(json!({ "objects": out, "missing": missing })))
+}
+
+/// The language of the texts in an answer (`Content-Language`).
+fn content_language(resp: &mut Response, lang: &str) {
+    if let Ok(v) = axum::http::HeaderValue::from_str(lang) {
+        resp.headers_mut().insert(header::CONTENT_LANGUAGE, v);
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DefaultViewQuery {
+    #[serde(default, deserialize_with = "flag")]
+    all: bool,
+    aspect: Option<String>,
+}
+
+/// A switch in a query string: `true`/`1` on, `false`/`0` or empty (`all=`) off.
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = String::deserialize(d)?;
+    match v.trim() {
+        "true" | "1" => Ok(true),
+        "" | "false" | "0" => Ok(false),
+        other => Err(serde::de::Error::custom(format!("{other} is not true or false"))),
+    }
+}
+
+/// `GET /v1/objects/{id}/default-views?all=&aspect=`: the default views of one object; an object
+/// the caller may not read is `404 object.not_found`.
+async fn default_views_one(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(q): Query<DefaultViewQuery>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let v = s.default_views(&r.ctx, &[id], q.all, q.aspect.as_deref(), &r.lang).await?;
+    let Some(o) = v.objects.into_iter().next() else {
+        return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()).into());
+    };
+    let mut resp = Json(json!({"id": o.id, "entries": o.entries})).into_response();
+    content_language(&mut resp, &r.lang);
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct DefaultViewsBody {
+    ids: Vec<Uuid>,
+    #[serde(default)]
+    all: bool,
+    aspect: Option<String>,
+}
+
+/// `POST /v1/objects/default-views {"ids", "all"?, "aspect"?}`: the default views of at most 200
+/// objects, in the order asked; reads only.
+async fn default_views_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<DefaultViewsBody>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let v = s.default_views(&r.ctx, &b.ids, b.all, b.aspect.as_deref(), &r.lang).await?;
+    let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
+    content_language(&mut resp, &r.lang);
+    Ok(resp)
 }
 
 async fn update(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<UpdateBody>) -> R<Json<Value>> {
@@ -1527,6 +1624,8 @@ struct SearchParams {
     after: Option<String>,
     #[serde(default)]
     prefix: bool,
+    #[serde(default)]
+    all: bool,
 }
 
 /// `GET /v1/search?q=…`: full-text search over the objects the caller may read, best first; the
@@ -1546,12 +1645,15 @@ async fn search(State(s): State<Store>, h: HeaderMap, Query(p): Query<SearchPara
         limit: p.limit.unwrap_or(20),
         after: p.after,
         prefix: p.prefix,
+        all: p.all,
+        views: true,
     };
     if !(1..=100).contains(&q.limit) {
         return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 100").with("limit", q.limit).into());
     }
     let res = s.search(&r.ctx, &q, &r.lang).await?;
     let mut resp = Json(res.body).into_response();
+    content_language(&mut resp, &r.lang);
     if let Some(n) = res.next.and_then(|n| axum::http::HeaderValue::from_str(&n).ok()) {
         resp.headers_mut().insert("i3cm-next", n);
     }

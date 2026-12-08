@@ -240,7 +240,7 @@ pub struct ListQuery {
 
 impl Store {
     /// Unset attributes render as empty text in display templates.
-    fn fill_missing(&self, t: &str, attrs: &mut Map<String, Value>) {
+    pub(crate) fn fill_missing(&self, t: &str, attrs: &mut Map<String, Value>) {
         for a in self.model.ancestors(t) {
             for x in &a.attributes {
                 attrs.entry(x.name.clone()).or_insert_with(|| Value::String(String::new()));
@@ -249,7 +249,7 @@ impl Store {
     }
 
     /// Current attributes of type part `t` for several objects in one query.
-    async fn rows_json<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid], t: &str) -> Result<std::collections::HashMap<Uuid, Map<String, Value>>> {
+    pub(crate) async fn rows_json<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid], t: &str) -> Result<std::collections::HashMap<Uuid, Map<String, Value>>> {
         let def = self.model.require_type(t)?;
         if ids.is_empty() {
             return Ok(Default::default());
@@ -270,7 +270,7 @@ impl Store {
 
     /// Like `rows_json`, only for the objects whose part of type `t` the caller may read: one
     /// query for a whole page (display names from host attributes).
-    async fn rows_json_readable<C: GenericClient>(&self, c: &C, ctx: &Ctx, ids: &[Uuid], t: &str) -> Result<std::collections::HashMap<Uuid, Map<String, Value>>> {
+    pub(crate) async fn rows_json_readable<C: GenericClient>(&self, c: &C, ctx: &Ctx, ids: &[Uuid], t: &str) -> Result<std::collections::HashMap<Uuid, Map<String, Value>>> {
         let def = self.model.require_type(t)?;
         let access = self.access(ctx, Art::Read, t)?;
         if ids.is_empty() || access.is_empty() {

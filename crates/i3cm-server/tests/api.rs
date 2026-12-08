@@ -259,7 +259,7 @@ fn test_cat() -> Catalog {
     }
     // all modules active from the start, as before activation existed (0.6)
     for m in &mut c.modules {
-        m.mandatory = true;
+        m.mandatory = i3cm_core::catalog::Mandatory::Yes;
     }
     c
 }
@@ -5291,4 +5291,194 @@ async fn park_rooms_are_the_modules_own() {
         calls += 1;
     }
     assert_eq!(code(env.admin.get_q_value("/park/t/objects", &[("limit", "1")]).await.unwrap_err()), "park.rate");
+}
+
+/// The catalog of the test with module `t` activated by hand (not mandatory) in `version`; with
+/// `more` its profile `t:read-leave` has a second right.
+fn records_model(version: &str, more: bool) -> Model {
+    let mut c = test_cat();
+    let t = c.modules.iter_mut().find(|m| m.name == "t").unwrap();
+    t.mandatory = i3cm_core::catalog::Mandatory::No;
+    t.version = Some(version.into());
+    if more {
+        let p = t.profiles.iter_mut().find(|p| p.name == "t:read-leave").unwrap();
+        p.rights.push(serde_json::from_value(json!({"sign": "+", "art": ["read"], "types": ["t:Team"], "room": "tsub"})).unwrap());
+    }
+    Model::new(c).unwrap()
+}
+
+/// Live objects of a record type in a tenant by their key attribute.
+async fn records_of(c: &tokio_postgres::Client, tenant: Uuid, table: &str, attr: &str) -> std::collections::BTreeMap<String, Uuid> {
+    c.query(
+        &format!(
+            "SELECT x.\"{attr}\", x.object_id FROM {table} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+             WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL"
+        ),
+        &[&tenant],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect()
+}
+
+/// The targets of a reference held by `holder`.
+async fn targets(c: &tokio_postgres::Client, tenant: Uuid, table: &str, holder: Uuid) -> Vec<Uuid> {
+    c.query(&format!("SELECT b_id FROM {table} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&tenant, &holder]).await.unwrap().iter().map(|r| r.get(0)).collect()
+}
+
+/// Everything as an object, part 1: activating a module writes base:Module, base:Profile and
+/// base:Registered (base and the mandatory modules have theirs from the start); only the module
+/// sync writes them (`base.managed`); the tenant administrator reads them through the object API;
+/// a sync writes what is missing and nothing more; an upgrade brings the same objects to the new
+/// package.
+#[tokio::test]
+async fn modules_profiles_and_registered_rooms_are_objects() {
+    let code = |e: i3cm_client::ClientError| e.error_id().unwrap_or_default().to_string();
+    let env = env_with(Store::connect(&db_url(), records_model("1.0.0", false), 16).await.unwrap().with_files(&data_dir()).unwrap()).await;
+    let tenant = env.init.tenant;
+    let name = env.store.tenant_name(tenant).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let room = |k: &'static str| {
+        let c = &c;
+        async move { c.query_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name=$2", &[&tenant, &k]).await.unwrap().get::<_, Uuid>(0) }
+    };
+    // base and the mandatory modules have their records from the start, in the park room of base
+    let modules = records_of(&c, tenant, "t_base_module", "name").await;
+    assert!(modules.contains_key("base") && modules.contains_key("fibu"), "{modules:?}");
+    assert!(!modules.contains_key("t"), "t is not active yet");
+    let base_park = room("base:park").await;
+    let lies: Uuid = c.query_one("SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &modules["base"]]).await.unwrap().get(0);
+    assert_eq!(lies, base_park);
+    let profiles = records_of(&c, tenant, "t_base_profile", "name").await;
+    assert!(profiles.contains_key("base:admin"));
+
+    // activation writes the module, its profiles and what it registered
+    env.admin.post_value("/modules/t/activate", &json!({})).await.unwrap();
+    let modules = records_of(&c, tenant, "t_base_module", "name").await;
+    let t = modules["t"];
+    let v = env.admin.get_object(t, None).await.unwrap();
+    assert_eq!(v.attr("name"), Some(&json!("t")));
+    assert_eq!(v.attr("version"), Some(&json!("1.0.0")));
+    assert_eq!(v.attr("mandatory"), Some(&json!(false)));
+    assert!(v.attr("rulesHash").and_then(Value::as_str).is_some_and(|h| h.len() == 64), "{v:?}");
+    let (t_park, tsub, drafts) = (room("t:park").await, room("tsub").await, room("t:park/drafts").await);
+    assert_eq!(targets(&c, tenant, "r_base_module_park", t).await, vec![t_park]);
+    let profiles = records_of(&c, tenant, "t_base_profile", "name").await;
+    let read_leave = profiles["t:read-leave"];
+    assert_eq!(targets(&c, tenant, "r_base_profile_module", read_leave).await, vec![t]);
+    let p = env.admin.get_object(read_leave, None).await.unwrap();
+    assert_eq!(p.attr("rights"), Some(&json!([{"sign": "+", "arts": "read", "types": "t:LeaveRequest", "room": "root"}])));
+    let registered = records_of(&c, tenant, "t_base_registered", "key").await;
+    let parker = env.store.module_carrier(tenant, "t", "t:parker").await.unwrap();
+    for (key, id) in [("t:tsub", tsub), ("t:park/drafts", drafts), ("t:parker", parker)] {
+        assert_eq!(registered.get(key), Some(&id), "{key}: {registered:?}");
+        assert_eq!(targets(&c, tenant, "r_base_registered_module", id).await, vec![t], "{key}");
+    }
+    // a park room carries no mark: base:Module.park names it
+    assert!(!registered.contains_key("t:park") && !registered.contains_key("base:park"), "{registered:?}");
+    let marked: i64 = c
+        .query_one("SELECT count(*) FROM t_base_registered WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL", &[&tenant, &vec![t_park, base_park]])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(marked, 0);
+    let r = env.admin.get_object(tsub, None).await.unwrap();
+    assert!(r.has_type("base:Registered") && r.attr("key") == Some(&json!("t:tsub")), "{r:?}");
+    grants_consistent(&env, "activation").await;
+
+    // the administrator lists them through the object API; others do not read them
+    let listed: Vec<Uuid> = env.admin.list("base:Profile", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().iter().map(|s| s.id).collect();
+    assert!(listed.contains(&read_leave) && listed.contains(&profiles["base:admin"]), "{listed:?}");
+    let listed: Vec<Uuid> = env.admin.list("base:Module", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().iter().map(|s| s.id).collect();
+    assert!(listed.contains(&t) && listed.contains(&modules["base"]));
+    // base:Registered: on rooms and carriers in the tree through list and read alike; on a room in
+    // another module's park room neither, only through the recorded look
+    let listed: Vec<Uuid> = env.admin.list("base:Registered", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().iter().map(|s| s.id).collect();
+    assert!(listed.contains(&tsub) && listed.contains(&parker), "{listed:?}");
+    assert!(!listed.contains(&drafts), "{listed:?}");
+    assert!(env.admin.get_object(drafts, None).await.is_err());
+    let look = env.admin.get_q_value(&format!("/park/t/objects/{drafts}"), &[]).await.unwrap();
+    assert!(look.to_string().contains("t:park/drafts"), "{look}");
+    let (wid, writer) = env.person("records-writer", &[]).await;
+    env.admin.assign("t:all-but-grant", wid).await.unwrap();
+    assert!(writer.get_object(t, None).await.is_err(), "a right on everything at the root does not reach the park room of base");
+    assert!(!writer.list("base:Module", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().iter().any(|s| s.id == t));
+
+    // only the module sync writes them
+    let refused = [
+        Order::new().update(read_leave, json!({"base:Profile": {"guardian": true}})).clone(),
+        Order::new().update(tsub, json!({"base:Registered": {"key": "t:other"}})).clone(),
+        Order::new().create("m", None, json!({"base:Module": {"name": "fake"}})).clone(),
+        Order::new().create("r", Some(tsub), json!({"base:Room": {"name": "x"}, "base:Registered": {"key": "t:x"}})).clone(),
+        Order::new().detach(tsub, "base:Registered").clone(),
+        Order::new().delete(tsub).clone(),
+        Order::new().delete(read_leave).clone(),
+        Order::new().link("base:Profile.module", read_leave, modules["fibu"]).clone(),
+    ];
+    for o in &refused {
+        assert_eq!(code(env.admin.order(o).await.unwrap_err()), "base.managed", "{o:?}");
+    }
+    let fresh = env.admin.order(Order::new().create("r", Some(tsub), json!({"base:Room": {"name": "fresh"}}))).await.unwrap().created["r"];
+    assert_eq!(code(env.admin.order(Order::new().attach(fresh, "base:Registered", json!({"key": "t:fresh"}))).await.unwrap_err()), "base.managed");
+    assert_eq!(code(writer.order(Order::new().update(tsub, json!({"base:Registered": {"key": "t:other"}}))).await.unwrap_err()), "base.managed");
+    // nor placed, removed or moved: a registered room stays where the module put it
+    let (mid, mover) = env.person("records-mover", &[]).await;
+    env.admin.assign("base:person-clerk", mid).await.unwrap();
+    env.admin.assign("base:reader", mid).await.unwrap();
+    let elsewhere = env.admin.order(Order::new().create("r", None, json!({"base:Room": {"name": "elsewhere"}}))).await.unwrap().created["r"];
+    for (who, cl) in [("mover", &mover), ("admin", &env.admin)] {
+        for o in [
+            Order::new().move_to(tsub, elsewhere).clone(),
+            Order::new().link("base:Room.parent", tsub, elsewhere).clone(),
+            Order::new().place(parker, elsewhere).clone(),
+        ] {
+            assert_eq!(code(cl.order(&o).await.unwrap_err()), "base.managed", "{who} {o:?}");
+        }
+    }
+    assert_eq!(code(env.admin.order(Order::new().place(read_leave, elsewhere)).await.unwrap_err()), "base.managed");
+    let parent_link: Uuid = c
+        .query_one("SELECT id FROM r_base_room_parent WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", &[&tenant, &tsub])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(code(env.admin.order(Order::new().unlink("base:Room.parent", parent_link)).await.unwrap_err()), "base.managed");
+
+    // a sync writes nothing more; what is missing it writes again
+    let records_written = |s: &i3cm_store::tenant::ModuleSync| s.changes.iter().filter(|c| c.ends_with("module records written")).cloned().collect::<Vec<_>>();
+    let s = env.store.sync_modules_named(&name).await.unwrap();
+    assert!(records_written(&s).is_empty(), "{s:?}");
+    env.store.purge_object(&name, t, Some(&name), "test").await.unwrap();
+    env.store.purge_object(&name, read_leave, Some(&name), "test").await.unwrap();
+    let s = env.store.sync_modules_named(&name).await.unwrap();
+    assert_eq!(records_written(&s), vec!["t: module records written".to_string()], "{s:?}");
+    let t2 = records_of(&c, tenant, "t_base_module", "name").await["t"];
+    assert_ne!(t2, t);
+    let read_leave2 = records_of(&c, tenant, "t_base_profile", "name").await["t:read-leave"];
+    assert_eq!(targets(&c, tenant, "r_base_profile_module", read_leave2).await, vec![t2]);
+    assert_eq!(targets(&c, tenant, "r_base_registered_module", tsub).await, vec![t2]);
+    assert_eq!(targets(&c, tenant, "r_base_module_park", t2).await, vec![t_park]);
+    let s = env.store.sync_modules_named(&name).await.unwrap();
+    assert!(records_written(&s).is_empty(), "{s:?}");
+
+    // an upgrade brings the same objects to the new package
+    let version_of = |id: Uuid| {
+        let c = &c;
+        async move { c.query_one("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.unwrap().get::<_, i64>(0) }
+    };
+    let before = version_of(read_leave2).await;
+    let upgraded = Store::connect(&db_url(), records_model("1.1.0", true), 4).await.unwrap();
+    let s = upgraded.sync_modules_named(&name).await.unwrap();
+    assert!(records_written(&s).contains(&"t: module records written".to_string()), "{s:?}");
+    assert_eq!(records_of(&c, tenant, "t_base_module", "name").await["t"], t2, "the same module object");
+    let version: Option<String> = c.query_one("SELECT \"version\" FROM t_base_module WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &t2]).await.unwrap().get(0);
+    assert_eq!(version.as_deref(), Some("1.1.0"));
+    assert_eq!(records_of(&c, tenant, "t_base_profile", "name").await["t:read-leave"], read_leave2, "the same profile object");
+    let rights: Value = c.query_one("SELECT rights FROM t_base_profile WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &read_leave2]).await.unwrap().get(0);
+    assert_eq!(rights.as_array().map(Vec::len), Some(2), "{rights}");
+    assert!(version_of(read_leave2).await > before, "a new version of the profile");
+    assert_eq!(records_of(&c, tenant, "t_base_registered", "key").await.get("t:tsub"), Some(&tsub), "found again by its key");
+    let s = upgraded.sync_modules_named(&name).await.unwrap();
+    assert!(records_written(&s).is_empty(), "{s:?}");
 }

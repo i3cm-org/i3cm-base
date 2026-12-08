@@ -21,6 +21,8 @@ export const mailbox = aspect("mailbox", {
       files: { "{filename}": "_content" },
     },
   },
+  // in this view a mail shows the mailbox icon instead of its default one
+  icons: { "sample:Mail": "mailbox.svg" },
 });
 
 /** Mails by recipient: a mail with several recipients appears under each of them (the mail exists once). */

@@ -10,12 +10,32 @@
 import ts from "typescript";
 import { compileUi, checkUiCode, uiEntry } from "./ui.mjs";
 import { isPublished, unpackModule } from "./deps.mjs";
+import { readIcons } from "./icons.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
 
 export const FORMAT = 1;
+
+// `mandatory` of a module: true (every tenant), false, or "development" (every development
+// tenant, nowhere else; needs developmentOnly: true so that other tenants cannot activate it)
+function mandatoryOf(v) {
+  if (v.mandatory === undefined || v.mandatory === null || v.mandatory === false) return false;
+  if (v.mandatory === true) return true;
+  if (v.mandatory !== "development")
+    throw new CatError("typecat.mandatory", 'module.mandatory is true, false or "development"', { module: v.name, mandatory: JSON.stringify(v.mandatory) });
+  if (v.developmentOnly !== true)
+    throw new CatError("typecat.mandatory", 'a module with mandatory: "development" declares developmentOnly: true as well', { module: v.name });
+  return "development";
+}
+
+// `minKernel` of a module: the smallest kernel version it runs on, MAJOR.MINOR.PATCH
+function minKernelOf(v) {
+  if (typeof v.minKernel !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(v.minKernel))
+    throw new CatError("typecat.min_kernel", 'module.minKernel is a kernel version as MAJOR.MINOR.PATCH, like "0.12.1"', { module: v.name, minKernel: JSON.stringify(v.minKernel) });
+  return v.minKernel;
+}
 
 class CatError extends Error {
   constructor(id, description, params = {}) { super(description); this.id = id; this.params = params; }
@@ -210,7 +230,7 @@ export function buildCatalog(typesDir, opts = {}) {
           if (!ts.isVariableStatement(st)) continue;
           for (const d of st.declarationList.declarations) {
             const v = d.initializer ? literalJson(d.initializer) : null;
-            if (d.name.getText() === "module") { mod.name = v.name; mod.requires = v.requires ?? []; mod.mandatory = !!v.mandatory; mod.developmentOnly = !!v.developmentOnly; if (v.version != null) { if (typeof v.version !== "string" || !/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(v.version)) throw new Error(`module.version must be a version like "1.2.0": ${JSON.stringify(v.version)}`); mod.version = v.version; } }
+            if (d.name.getText() === "module") { mod.name = v.name; mod.requires = v.requires ?? []; mod.mandatory = mandatoryOf(v); mod.developmentOnly = !!v.developmentOnly; if (v.minKernel != null) mod.minKernel = minKernelOf(v); if (v.version != null) { if (typeof v.version !== "string" || !/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(v.version)) throw new Error(`module.version must be a version like "1.2.0": ${JSON.stringify(v.version)}`); mod.version = v.version; } }
             if (d.name.getText() === "rooms") mod.rooms = v;
             if (d.name.getText() === "profiles") mod.profiles = v;
             if (d.name.getText() === "operations") mod.operations = v;
@@ -274,6 +294,15 @@ export function buildCatalog(typesDir, opts = {}) {
               case "noGrep": noGrep.push(...d.args.map((a) => a.text)); break;
               case "noSearch": noSearch.push(...d.args.map((a) => a.text)); break;
               case "derivedTexts": derivedOf.set(full, [...(derivedOf.get(full) ?? []), ...d.args.map((a) => a.text)]); break;
+              case "defaultView": t.defaultView = defaultViewOf(full, d.args, consts); break;
+              case "iconWeight": {
+                const txt = d.args.length === 1 ? d.args[0].getText() : "";
+                const n = /^-?\d+$/.test(txt) ? Number(txt) : NaN;
+                if (!Number.isInteger(n) || n < 0 || n > 1000)
+                  throw new CatError("defaultView.icon_weight", "@iconWeight takes a whole number from 0 to 1000", { class: full, weight: d.args[0]?.getText() ?? null });
+                t.iconWeight = n;
+                break;
+              }
               case "autoFreeze": t.autoFreeze = true; break;
               case "noFreeze": t.noFreeze = true; break;
               case "uniqueIn": {
@@ -391,6 +420,13 @@ export function buildCatalog(typesDir, opts = {}) {
         mod.i18n[path.basename(f, ".ftl")] = fs.readFileSync(path.join(i18nDir, f), "utf8");
     }
     if (fs.existsSync(path.join(dir, "ui"))) uiDirs.set(mod.name, path.join(dir, "ui"));
+    // icons (ui/icons/*.svg), checked here and carried in the catalog
+    {
+      const r = readIcons(uiDirs.get(mod.name) ?? null);
+      if (issues) issues.push(...r.issues);
+      else { const e = r.issues.find((x) => x.severity === "error"); if (e) throw new CatError(e.error_id, e.description, { ...e.params, file: e.file, line: e.line }); }
+      if (Object.keys(r.icons).length) mod.icons = r.icons;
+    }
     { const e = fs.existsSync(path.join(dir, "ui")) ? uiEntry(mod.name, path.join(dir, "ui")) : null; if (e) mod.ui = e; else delete mod.ui; }
     mod.profiles = mod.profiles.map((r) => ({ ...r, name: `${mod.name}:${r.name}`, includes: r.includes ?? [], guardian: !!r.guardian }));
     // guardian profiles come only from the module base (the server refuses others as well)
@@ -545,6 +581,7 @@ export function buildCatalog(typesDir, opts = {}) {
         });
   }
   guarded(issues, null, () => checkNames(types, references, moduleOf));
+  checkDefaultViews(types, modules, moduleOf, positions, issues);
   checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, refPos, issues);
   types.sort((a, b) => a.name.localeCompare(b.name));
   references.sort((a, b) => a.name.localeCompare(b.name));
@@ -852,6 +889,89 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
   }
 }
 
+// `@defaultView({ icon, iconRule?, views? })` as the catalog carries it (checked against the build
+// in checkDefaultViews).
+function defaultViewOf(type, args, consts) {
+  const v = args.length === 1 ? literalJson(args[0], consts) : null;
+  const bad = (what) => new CatError("defaultView.bad_definition", `@defaultView takes { icon, iconRule?, views? }: ${what}`, { class: type });
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw bad("one object literal");
+  const extra = Object.keys(v).filter((k) => !["icon", "iconRule", "views"].includes(k));
+  if (extra.length) throw bad(`unknown field ${extra[0]}`);
+  if (typeof v.icon !== "string" || !v.icon) throw new CatError("icon.missing", "@defaultView needs an icon: an SVG file of the module under ui/icons/", { class: type });
+  const out = { icon: v.icon };
+  if (v.iconRule !== undefined) {
+    const r = v.iconRule;
+    if (!r || typeof r !== "object" || typeof r.attr !== "string" || !r.map || typeof r.map !== "object" || Array.isArray(r.map) || Object.values(r.map).some((f) => typeof f !== "string") || Object.keys(r).some((k) => !["attr", "map"].includes(k)))
+      throw bad("iconRule is { attr, map: { value: file } }");
+    out.iconRule = { attr: r.attr, map: r.map };
+  }
+  if (v.views !== undefined && (!Array.isArray(v.views) || v.views.some((x) => typeof x !== "string"))) throw bad("views is a list of aspect names (ns:aspect)");
+  out.views = v.views ?? [];
+  return out;
+}
+
+// Default views against the build: icon files exist in the module's ui/icons/, `iconRule` names an
+// enumeration of the type or a supertype and only its values, every view exists in the module or a
+// module it requires and shows the type or a supertype, no view twice, the description exists in
+// every language that names the type; aspect icons name known types and own files.
+function checkDefaultViews(types, modules, moduleOf, positions, issues) {
+  const byName = new Map(types.map((t) => [t.name, t]));
+  const chain = (t) => { const out = []; for (let c = byName.get(t), d = 0; c && d < 64; c = byName.get(c.extends), d++) out.push(c); return out; };
+  const modOf = (name) => modules.find((m) => m.name === name);
+  const aspects = new Map(modules.flatMap((m) => m.aspects.map((a) => [a.name, { a, module: m.name }])));
+  const has = (src, id) => new RegExp(`^${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=`, "m").test(src ?? "");
+  const fail = (id, description, params, pos) => {
+    if (!issues) throw new CatError(id, description, params);
+    issues.push({ severity: "error", source: "typecat", error_id: id, description, params, ...(pos ?? {}) });
+  };
+  for (const t of types) {
+    const at = positions[`type:${t.name}`] ?? null;
+    const own = t.defaultView;
+    const mname = moduleOf.get(t.name);
+    const m = modOf(mname);
+    if (own) {
+      const files = Object.keys(m?.icons ?? {});
+      for (const f of [own.icon, ...Object.values(own.iconRule?.map ?? {})])
+        if (!files.includes(f)) fail("icon.missing", "the icon is no checked file of the module's ui/icons/", { type: t.name, icon: f }, at);
+      if (own.iconRule) {
+        const a = chain(t.name).flatMap((c) => c.attributes).find((x) => x.name === own.iconRule.attr);
+        if (!a || a.vt.kind !== "enum" || a.list)
+          fail("defaultView.icon_rule", "iconRule.attr names an enumeration of the type or a supertype", { type: t.name, attr: own.iconRule.attr }, at);
+        else for (const k of Object.keys(own.iconRule.map))
+          if (!a.vt.values.includes(k)) fail("defaultView.icon_rule", "a key of iconRule.map is no value of the enumeration", { type: t.name, attr: a.name, value: k }, at);
+      }
+      const seen = new Set();
+      for (const v of own.views) {
+        if (seen.has(v)) { fail("defaultView.view_duplicate", "a view is named twice in views", { type: t.name, view: v }, at); continue; }
+        seen.add(v);
+        const hit = aspects.get(v);
+        if (!hit || (hit.module !== mname && !(m?.requires ?? []).includes(hit.module))) {
+          fail("defaultView.view_unknown", "views names an aspect of the module itself or of a module in its requires", { type: t.name, view: v }, at);
+          continue;
+        }
+        if (!chain(t.name).some((c) => c.name === hit.a.entry.type))
+          fail("defaultView.view_type", "the entry type of the view is neither the type nor a supertype", { type: t.name, view: v, entry: hit.a.entry.type }, at);
+      }
+    }
+    // the description in every language that names the type, from the type or the nearest supertype
+    if (chain(t.name).some((c) => c.defaultView) && m) {
+      const id = (n) => n.replace(":", "-");
+      for (const [lang, src] of Object.entries(m.i18n ?? {})) {
+        if (!has(src, `${id(t.name)}-name`)) continue;
+        const found = chain(t.name).some((c) => has(modOf(moduleOf.get(c.name))?.i18n?.[lang], `${id(c.name)}--view-description`));
+        if (!found) fail("defaultView.text_missing", `${id(t.name)}--view-description is missing in ${lang}, which names the type`, { type: t.name, lang }, at);
+      }
+    }
+  }
+  for (const m of modules)
+    for (const a of m.aspects)
+      for (const [t, f] of Object.entries(a.icons ?? {})) {
+        const pos = positions[`aspect:${a.name.slice(a.name.indexOf(":") + 1)}`] ?? null;
+        if (!byName.has(t)) fail("typecat.unknown_type", "icons names a type that is not part of the build", { aspect: a.name, type: t }, pos);
+        if (!Object.keys(m.icons ?? {}).includes(f)) fail("icon.missing", "the icon is no checked file of the module's ui/icons/", { aspect: a.name, type: t, icon: f }, pos);
+      }
+}
+
 // Names at a type: attributes, own reference ends and opposite ends of references pointing to it,
 // including those of its supertypes. Two equal names conflict when they come from the same module
 // or one of them from the base; names from unrelated modules are told apart by qualification.
@@ -926,7 +1046,10 @@ function aspectOf(name, def) {
       return { label, columns: pairs(v?.columns).map(([l, p]) => ({ label: l, path: p })) };
     });
   });
-  return { name, entry: { type: def.entry.type, groupBy, ...(def.entry.where ? { where: def.entry.where } : {}), ...(groupTabs.some((l) => l.length) ? { groupTabs } : {}) }, nodes };
+  if (def.icons !== undefined && (!isRecord(def.icons) || Object.values(def.icons).some((f) => typeof f !== "string")))
+    throw new CatError("aspect.bad_icons", "icons maps type names (ns:Type) to icon files of the module (ui/icons/)", { aspect: name });
+  const icons = def.icons && Object.keys(def.icons).length ? { icons: def.icons } : {};
+  return { name, entry: { type: def.entry.type, groupBy, ...(def.entry.where ? { where: def.entry.where } : {}), ...(groupTabs.some((l) => l.length) ? { groupTabs } : {}) }, nodes, ...icons };
 }
 
 function valueType(tn, type, attr) {

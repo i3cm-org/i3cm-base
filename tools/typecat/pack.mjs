@@ -3,8 +3,10 @@
 //
 // Usage: pack <typesDir> <moduleRepo> --wasm <component.wasm> --version <x.y.z> --out <dir>
 //             [--module <repo | package | registry entry>]... [--key <ed25519 private key PEM file> | I3CM_SIGNING_KEY]
-//   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog), module.wasm,
+//   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog; it names the
+//                                   version module.ts declares, else <version>), module.wasm,
 //                                   i18n/*.ftl, ui/*.html, ui/<name>/*.js (browser code, translated),
+//                                   ui/<name>/icons/*.svg (the checked icons of i3cm/ui/icons/),
 //                                   src/ (the sources under i3cm/), SHA256SUMS
 //   <out>/<name>-<version>.tar.gz.sig   ed25519 signature over the SHA-256 of the package (hex)
 //   <out>/<name>-<version>.json     registry entry: name, version, requires, sha256, file
@@ -27,6 +29,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { buildCatalog, moduleRoot } from "./typecat.mjs";
 import { compileUi } from "./ui.mjs";
+import { readIcons } from "./icons.mjs";
 
 const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
 
@@ -74,6 +77,11 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
   const cat = buildCatalog(typesDir, { modules: [...modules, repo] });
   const name = /name\s*:\s*["']([\w-]+)["']/.exec(fs.readFileSync(path.join(root, "module.ts"), "utf8"))[1];
   const part = modulePart(cat, name);
+  // module.json names a version: the one module.ts declares, else the package's (the kernel
+  // compares bundled and installed versions by it)
+  const declared = part.modules[0].version;
+  version ??= declared ?? "0.0.0";
+  if (declared == null) part.modules[0] = { ...part.modules[0], version };
   const entries = [["module.json", Buffer.from(JSON.stringify(part, null, 1))]];
   if (wasm) entries.push(["module.wasm", fs.readFileSync(wasm)]);
   const i18n = path.join(root, "i18n");
@@ -88,6 +96,11 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
     const { files, issues } = compileUi(name, ui);
     if (issues.length) throw new Error(`pack: ${issues.map((i) => `${i.file}:${i.line}: ${i.error_id}: ${i.description}`).join("; ")}`);
     for (const [rel, data] of files) entries.push([`ui/${name}/${rel}`, data]);
+    // icons: ui/icons/*.svg as checked, served under /v1/ui/modules/<name>/icons/; nothing else there
+    const icons = readIcons(ui);
+    const bad = icons.issues.filter((i) => i.severity === "error");
+    if (bad.length) throw new Error(`pack: ${bad.map((i) => `${i.file}:${i.line}: ${i.error_id}: ${i.description}`).join("; ")}`);
+    for (const [f, text] of Object.entries(icons.icons)) entries.push([`ui/${name}/icons/${f}`, Buffer.from(text, "utf8")]);
   }
   // the module's sources (i3cm/), so that tools can check modules that depend on it (studio)
   const walk = (d, rel) => {
@@ -224,7 +237,7 @@ if (process.argv[1]?.endsWith("pack.mjs")) {
     const keyPem = keyFile ? fs.readFileSync(keyFile, "utf8") : process.env.I3CM_SIGNING_KEY;
     const known = new Set(["--wasm", "--version", "--out", "--module", "--key"]);
     for (let i = 2; i < a.length; i += 2) if (!known.has(a[i])) { console.error(`pack: unknown option ${a[i]}`); process.exit(2); }
-    const e = pack({ typesDir: a[0], repo: a[1], wasm: opt("--wasm"), version: opt("--version") ?? "0.0.0", out: opt("--out") ?? ".", modules, keyPem });
+    const e = pack({ typesDir: a[0], repo: a[1], wasm: opt("--wasm"), version: opt("--version") ?? undefined, out: opt("--out") ?? ".", modules, keyPem });
     console.log(JSON.stringify(e));
   }
 }
