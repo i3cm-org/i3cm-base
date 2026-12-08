@@ -47,6 +47,8 @@ export const operations: OperationDef[] = [
   { name: "noteData", dataSource: true },
   { name: "sourceCallsWriter", dataSource: true },
   { name: "callNoteData" },
+  /** The view provider of `example:Note` (a data source, see types/note.ts). */
+  { name: "describeNote", dataSource: true },
   { name: "checkNote" },
   { name: "tick" },
   { name: "crash" },

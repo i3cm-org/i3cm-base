@@ -586,6 +586,7 @@ impl Store {
             hide_limit: None,
             order: Default::default(),
             requested: false,
+            pane_op: None,
         })
     }
 }

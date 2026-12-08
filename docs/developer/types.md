@@ -95,7 +95,8 @@ export class JournalLine {
 `i18n/<lang>.ftl` holds `<ns>-<Type>-name` and `<ns>-<Type>-description`; variables are the
 attributes of the type and its supertypes. The API picks the language from `Accept-Language`.
 `<ns>-<Type>--view-description` is the description of the default view (Markdown, see
-[Default views](#default-views)).
+[Default views](#default-views)). `<ns>-<Type>--field-<key>` labels a field of a
+[view provider](#view-providers).
 
 ## Default views
 
@@ -109,6 +110,7 @@ Markdown and the views it can be opened in. It only shows; what is found is deci
   icon: "mail.svg",                                                    // i3cm/ui/icons/mail.svg
   iconRule: { attr: "status", map: { open: "mail-open.svg", done: "mail-done.svg" } },  // optional
   views: ["mail:threads", "mail:mailbox"],                             // optional
+  provider: "describeMail",                                            // optional, see below
 })
 @iconWeight(500)
 export class Mail { … }
@@ -120,7 +122,7 @@ mail-Mail--view-description = From **{ $sender }**, received { $receivedAt }
 ```
 
 * `icon` (required; `icon.missing` without it) names an SVG file of the module's `i3cm/ui/icons/`.
-  Any other field than `icon`, `iconRule` and `views`, or one of the wrong shape, is
+  Any other field than `icon`, `iconRule`, `views` and `provider`, or one of the wrong shape, is
   `defaultView.bad_definition`. `iconRule` picks another file by the value of a single-valued
   enumeration of the type or a supertype (not of a part, a reference target or a list); every key
   of `map` is a value of that enumeration (`defaultView.icon_rule` otherwise); a value without an
@@ -180,6 +182,57 @@ mail-Mail--view-description = From **{ $sender }**, received { $receivedAt }
 
 The API: `GET /v1/objects/{id}/default-views` and `POST /v1/objects/default-views` (see the API
 reference).
+
+### View providers
+
+The declaration fills a default view from the object's own attributes. To show values of other
+objects (the sender's name instead of its id) or computed ones (a count, a sum), a default view
+names a **view provider**: an operation of the module's code that assembles display values and
+fields for a page of objects (see [0031](../decisions/0031-view-providers-assemble-default-views-with-the-callers-rights.md)).
+
+```ts
+@defaultView({ icon: "mail.svg", provider: "describeMail" })
+export class Mail { … }
+// module.ts
+export const operations: OperationDef[] = [ { name: "describeMail", dataSource: true } ];
+```
+
+```ftl
+mail-Mail--view-description = { $hasSender ->
+        [yes] From **{ $senderName }**
+       *[other] An e-mail
+    }{ $attachments ->
+        [0] {""}
+        [one] , one attachment
+       *[other] , { $attachments } attachments
+    }
+mail-Mail--field-sender = Sender
+```
+
+* `provider` names an operation of the module that declares the type (`op` or `ns:op`; the catalog
+  keeps `ns:op`), marked `dataSource: true` and not `hookOnly`: `defaultView.provider_unknown` for
+  any other name, `defaultView.provider_not_data_source` for an operation without `dataSource: true` or with
+  `hookOnly`. The server
+  checks the same when it loads the catalog. A subtype without its own `@defaultView` inherits the
+  provider with the rest; it is then called with the subtype's name as `type`.
+* The kernel calls it once per provider and type with the objects of a request whose answer is
+  not cached (of a page of the search, of up to 200 ids of `POST /v1/objects/default-views`;
+  possibly fewer than the page), in the **caller's identity**, read only, and rolls its
+  transaction back. What it reads goes through the host functions and their rights: a linked
+  object the caller may not read does not exist for it, nor does a hidden one in a list (see
+  [modules.md](modules.md#view-providers), also for how to write one).
+* Its `values` become variables of the name and description messages (next to the attributes,
+  overriding one of the same name) and are masked in the Markdown like any placeable. Its `fields`
+  are display fields `{key, label, value}` in plain text; the label is the message
+  `<ns>-<Type>--field-<key>` of the type or its nearest supertype (an aspect overrides it as
+  `<ns>-<aspect>--<ns>-<Type>--field-<key>`), in the language asked, else in English, else the key.
+* Without an answer (the provider fails, writes, answers what it was not asked, or runs out of
+  time) the entry is the declared default view, and its `provider` says why. Write the messages so
+  that they read well without the provider's values: a variable the provider did not set shows as
+  `{$name}` in a placeable, while a selector on it falls back to its default variant
+  (`{ $hasSender -> [yes] … *[other] … }`, as above).
+* The example module's `example:Note` names `describeNote`: the title of the note above it and
+  the number of notes below it.
 
 ## Profiles
 
@@ -347,7 +400,7 @@ is read; writing the file always writes the first source, never a fallback (a mi
 created; content takes its media type from the file name).
 
 Display texts within an aspect: `<ns>-<aspect>--<ns>-<Type>-name`/`-description`/
-`--view-description` override the global texts; `<ns>-<aspect>--label-<key>` names attributes, folders, tabs, columns and functions.
+`--view-description`/`--field-<key>` override the global texts; `<ns>-<aspect>--label-<key>` names attributes, folders, tabs, columns and functions.
 Folders keep their key as their name in paths (FUSE, tools, links in Markdown), whatever the
 language; the translated label is only their display name.
 A name rule may carry a fallback as the Fluent attribute `.fallback`; it applies when names in one

@@ -195,6 +195,8 @@ pub struct SearchQuery {
     pub all: bool,
     /// The hits carry `defaultViews` (the API); module code searches without them.
     pub views: bool,
+    /// The default views as declared: their view providers do not run (`views=declared`).
+    pub declared: bool,
 }
 
 impl SearchQuery {
@@ -218,7 +220,7 @@ impl SearchQuery {
         if !(1..=100).contains(&limit) {
             return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 100").with("limit", limit));
         }
-        Ok(SearchQuery { q: s("q").unwrap_or_default(), types, room, where_: s("where"), cfg: s("cfg"), limit, after: s("after"), prefix: v.get("prefix").and_then(Value::as_bool).unwrap_or(false), all: v.get("all").and_then(Value::as_bool).unwrap_or(true), views: false })
+        Ok(SearchQuery { q: s("q").unwrap_or_default(), types, room, where_: s("where"), cfg: s("cfg"), limit, after: s("after"), prefix: v.get("prefix").and_then(Value::as_bool).unwrap_or(false), all: v.get("all").and_then(Value::as_bool).unwrap_or(true), views: false, declared: false })
     }
 }
 
@@ -990,7 +992,7 @@ impl Store {
         // the default views of the page's hits, in one batch
         let page_ids: Vec<Uuid> = page.iter().map(|r| r.get(0)).collect();
         let mut views: HashMap<Uuid, Vec<crate::defaultview::Entry>> = if q.views {
-            self.default_views_on(c, ctx, &page_ids, q.all, None, lang).await?.objects.into_iter().map(|o| (o.id, o.entries)).collect()
+            self.default_views_on(c, ctx, &page_ids, q.all, None, lang, q.declared).await?.objects.into_iter().map(|o| (o.id, o.entries)).collect()
         } else {
             HashMap::new()
         };

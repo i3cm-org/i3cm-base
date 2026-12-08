@@ -43,6 +43,10 @@ pub struct Ctx {
     /// device), not module code acting on its own (schedules, generators, carriers): only then
     /// may module code read the person's settings.
     pub requested: bool,
+    /// Set only by the pane routes (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`): the module and
+    /// operation they resolved. The operations a module names in its `pane` declaration run only
+    /// with it (`operation.pane_only` otherwise).
+    pub pane_op: Option<(String, String)>,
 }
 
 /// Per-order settings carried in the context (empty outside an order).
@@ -282,7 +286,7 @@ impl Store {
             .unwrap_or((false, None, None, false, false));
         let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
-        Ok(Ctx { tenant, subject, root, inactive, development, operator, time_zone, search_configs, hides, show_hidden: false, hide_limit: None, order: Default::default(), requested: false })
+        Ok(Ctx { tenant, subject, root, inactive, development, operator, time_zone, search_configs, hides, show_hidden: false, hide_limit: None, order: Default::default(), requested: false, pane_op: None })
     }
 
     /// Modules of the catalog that are neither default (in this tenant) nor activated in the tenant.

@@ -185,6 +185,15 @@ A module may bring its own web components and further code for the browser:
   `span` of 1em by 1em with `background-color: currentColor` and `mask` (and `-webkit-mask`) set to
   `url(<icon>) center / contain no-repeat`. The frame's lists will show icons the same way; they do
   not use the default views yet.
+* **Fields of default views:** every entry carries `fields`, a list of `{key, label, value}` in
+  plain text (the sender's name, a count; `[]` without a view provider), and `provider` with its
+  `state` (`null` without one). Show the fields as text below the description, in the order
+  given and never as HTML or Markdown:
+  `el("dl", {}, ...entry.fields.flatMap((f) => [el("dt", {}, f.label), el("dd", {}, f.value)]))`.
+  With `state` `failed`, `timeout` or `skipped` the entry is the declared view without fields; a
+  frame may mark it quietly, but it must not hide the entry. `cached: true` needs no display;
+  `provider.error` and `provider.moduleError` are for logs and tooltips, not for the user. A long
+  list may be asked first with `views=declared` and then again in full.
 * **Long lists:** `fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {})` resolves to
   `{ items, truncated }`. It is for list routes paged with `offset` and `limit`: the lists of a
   type (`GET /v1/types/{type}/objects`) and of a reference end
@@ -1104,6 +1113,17 @@ content is shown there is not decided yet.
 * **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
   rights or read only, and shows the finished prompt with the invitation once. Specified, not
   built: it waits for the kernel part. Where the prompt text comes from is open.
+* **Panes of agents:** the kernel routes `GET /v1/agents/{a}/pane` and
+  `POST /v1/agents/{a}/pane/keys` to the module that runs the agent
+  ([API](api.md#panes-of-agents)). Unlike the operator routes, the snapshot takes the device
+  cookie, so a page of that module can show a pane with `api`; the server checks `read` on the
+  agent's pane object and records who looked. Typing does not take the cookie nor a token made in
+  a browser session (`pane.token_required`): page code of any active module runs in the same
+  origin and could otherwise type into every pane the person may write. Input goes through the
+  command line (`i3cm sendkeys`) or another client with a token of the person's own. A way to type
+  from the browser, with a confirmation page code cannot give, is open. The frame has no pane
+  component of its own: the module brings it
+  ([0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
 * **Not decided yet:** the place of own settings and of "Invite an agent" is to be confirmed; the
   answer formats of the user administration, the installations and the catalog are assumptions
   until the kernel fixes them; the operator page's session and pages wait for the kernel.
@@ -1120,8 +1140,8 @@ content is shown there is not decided yet.
 The kernel's full-text search (`GET /v1/search`, see [api.md](api.md#full-text-search)) and the
 default views of its hits (`defaultViews`, [api.md](api.md#default-views)) are available; the frame
 does not offer them yet. Planned: one search field on the main view, hits shown with icon, display
-name and description (`renderDescription`) and their views as links; the reference picker of the
-object form searching through the same route.
+name, description (`renderDescription`) and the fields of a view provider, and their views as
+links; the reference picker of the object form searching through the same route.
 
 ## Running it
 

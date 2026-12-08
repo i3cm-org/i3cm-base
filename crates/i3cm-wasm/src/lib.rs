@@ -96,6 +96,8 @@ pub const ORDER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DEPTH: u32 = 16;
 /// Targets per reference end reported by `get`; more are read with `ends`.
 const REFS_PER_END: i64 = 100;
+/// Most linear memory of a view provider's frame.
+pub const PROVIDER_MEMORY: usize = 64 << 20;
 /// Uploads module code may create with `put-upload` in one order.
 pub const MAX_ORDER_PUT_UPLOADS: u32 = 200;
 
@@ -129,6 +131,8 @@ struct Shared {
     commit: std::sync::Mutex<Vec<CommitHook>>,
     /// State of objects before the order deleted them (for `leave` hooks fired by the delete).
     old: std::sync::Mutex<BTreeMap<Uuid, Value>>,
+    /// Most linear memory per frame (view providers); `None`: as wasmtime allows.
+    memory: Option<usize>,
     /// The first `order` or `call` of module code that failed. What it did before failing stays
     /// in the open transaction, so the whole order is aborted with this error even if the module
     /// goes on and returns a result (an order is never committed half done).
@@ -174,6 +178,8 @@ impl Shared {
 }
 
 struct HostState {
+    /// Memory limits of the frame (only a view provider's frames have any).
+    limits: wasmtime::StoreLimits,
     table: ResourceTable,
     wasi: WasiCtx,
     rt: Arc<Inner>,
@@ -362,6 +368,14 @@ impl Runtime {
 
     /// Run an operation of a module as one order in the caller's identity.
     pub async fn run_op(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>) -> IResult<Value> {
+        self.run_op_lined(ctx, module, op, params, tool, None, None).await
+    }
+
+    /// As [`Self::run_op`], with a line of the audit trail written in the operation's own order
+    /// (gone with it when the operation fails), and, for the pane routes, the pane of the agent
+    /// looked up again inside that order: the same object, and `write` on it for input.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_op_lined(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>, line: Option<AuditLine<'_>>, pane: Option<PaneCheck>) -> IResult<Value> {
         if self.inner.changed.contains(module) {
             return Err(code_changed(module));
         }
@@ -369,7 +383,31 @@ impl Runtime {
             return Err(BaseError::not_found("module.unknown_operation", "no such operation").with("module", module).with("op", op));
         }
         let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: tool.map(Into::into) };
-        let session = self.store.begin(ctx, &audit).await?;
+        let mut session = self.store.begin(ctx, &audit).await?;
+        if let Some(p) = pane {
+            let checked = async {
+                let t = self.store.pane_target_on(session.client(), ctx, p.agent).await?;
+                if t.object != p.object || t.module != module {
+                    return Err(i3cm_store::pane::no_provider(p.agent));
+                }
+                if p.write && !self.store.may_on(session.client(), ctx, p.object, i3cm_core::Art::Write, None).await? {
+                    return Err(i3cm_store::pane::no_write(p.object));
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(e) = checked {
+                session.abort().await;
+                return Err(e);
+            }
+        }
+        if let Some(l) = line {
+            session.mark_wrote();
+            if let Err(e) = session.audit(ctx, 0, Some(module), Some(op), l.action, Some(l.target)).await {
+                session.abort().await;
+                return Err(e);
+            }
+        }
         let (mut v, written) = self.run_in_reporting(session, ctx, module, op, params).await?;
         // over REST the answer also says what the operation wrote (the kernel's account, not the
         // module's); an object answer gets `_written`, other answers stay as they are
@@ -399,6 +437,32 @@ impl Runtime {
         if hook_only(&self.inner.model, module, op) {
             session.abort().await;
             return Err(hook_only_error(module, op));
+        }
+        // an operation only a request starts: not a schedule or generator; for `humanOnly` the
+        // account is a person's
+        if let Some(d) = op_def(&self.inner.model, module, op).filter(|d| d.direct()) {
+            if !ctx.requested {
+                session.abort().await;
+                return Err(direct_only_error(module, op));
+            }
+            if d.human_only {
+                match self.store.is_person_on(session.client(), ctx.tenant, ctx.me()).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        session.abort().await;
+                        return Err(human_only_error(module, op));
+                    }
+                    Err(e) => {
+                        session.abort().await;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        // the operations behind a module's pane: only from the pane routes, which resolved them
+        if is_pane_op(&self.inner.model, module, op) && ctx.pane_op.as_ref().is_none_or(|(m, o)| m != module || o != op) {
+            session.abort().await;
+            return Err(pane_only_error(module, op));
         }
         // a module whose lifecycle hooks have not run for the installed version (a failed
         // upgrade) answers nothing until they have
@@ -566,16 +630,23 @@ async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx
 }
 
 fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
+    shared_within(inner, store, session, ORDER_TIMEOUT, None)
+}
+
+/// The shared state of an order whose module code has `budget` (the order deadline, or the
+/// shorter time of a view provider).
+fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duration, memory: Option<usize>) -> Arc<Shared> {
     let now = inner.ticks.load(Ordering::SeqCst);
     Arc::new(Shared {
         store: store.clone(),
         session: Mutex::new(Some(session)),
-        deadline_tick: now + ORDER_TIMEOUT.as_millis() as u64 / TICK_MS,
+        deadline_tick: now + (budget.as_millis() as u64 / TICK_MS).max(1),
         trans: std::sync::Mutex::new(BTreeMap::new()),
         puts: std::sync::atomic::AtomicU32::new(0),
         worker_running: std::sync::atomic::AtomicBool::new(false),
         commit: std::sync::Mutex::new(vec![]),
         old: std::sync::Mutex::new(BTreeMap::new()),
+        memory,
         failed: std::sync::Mutex::new(None),
     })
 }
@@ -638,7 +709,58 @@ struct HookRunner {
     inner: Arc<Inner>,
 }
 
+/// Run the view provider `op` (`ns:op`) of a default view: a data source of its module, in the
+/// caller's identity, on a transaction of its own that is rolled back (it only reads, and nothing
+/// of it is audited or committed), with `budget` as its deadline.
+async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, params: Value, budget: Duration) -> IResult<Value> {
+    let (module, name) = op.split_once(':').ok_or_else(|| BaseError::invalid("defaultView.provider_unknown", "the view provider is no ns:op").with("provider", op))?;
+    if inner.changed.contains(module) {
+        return Err(code_changed(module));
+    }
+    let source = inner.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == name && o.data_source && !o.hook_only));
+    if !source {
+        return Err(BaseError::invalid("defaultView.provider_not_data_source", "a view provider is an operation marked dataSource").with("provider", op));
+    }
+    if ctx.inactive.contains(module) {
+        return Err(BaseError::not_found("module.inactive", "the module of the view provider is not active in this tenant").with("module", module));
+    }
+    if !inner.pres.contains_key(module) {
+        return Err(BaseError::conflict("module.no_runtime", "the module's code is not loaded on this server").with("module", module));
+    }
+    let audit = Audit { module: Some(module.into()), function: Some(name.into()), tool: Some("defaultView".into()) };
+    let session = store.begin(ctx, &audit).await?;
+    if let Err(e) = module_gate(inner, store, session.client(), ctx.tenant, module).await {
+        session.abort().await;
+        return Err(e.with("op", name));
+    }
+    let order = shared_within(inner, store, session, budget, Some(PROVIDER_MEMORY));
+    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), name.to_string(), 0, false, "data source", params.to_string(), false).await;
+    if let Some(session) = order.session.lock().await.take() {
+        session.discard_staged(store);
+        session.abort().await;
+    }
+    // a failed call the module caught still fails the provider (a trap, the time above all, says
+    // more)
+    if let (Some(e), Ok(_)) = (order.failure(), &res) {
+        return Err(e.with("module", module).with("op", name));
+    }
+    match res {
+        Ok(Ok(out)) if out.len() > i3cm_store::defaultview::MAX_PROVIDER_ANSWER => Err(BaseError::invalid("defaultView.provider_bad_answer", "the view provider's answer is too large").with("module", module).with("op", name).with("limit", i3cm_store::defaultview::MAX_PROVIDER_ANSWER as u64)),
+        Ok(Ok(out)) => serde_json::from_str(&out).map_err(|_| BaseError::invalid("defaultView.provider_bad_answer", "the view provider answered no JSON").with("module", module).with("op", name)),
+        // the module's own error: under a kernel id, its id apart (it must not pose as a kernel error)
+        Ok(Err(e)) => Err(BaseError::invalid("defaultView.provider_failed", "the view provider returned an error").with("module", module).with("op", name).with("moduleError", i3cm_store::defaultview::module_error_id(&module_error(&e).error_id))),
+        Err(trap) => {
+            let timeout = is_timeout(&trap);
+            Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "the view provider failed").with("module", module).with("op", name).with("detail", format!("{trap:#}")))
+        }
+    }
+}
+
 impl i3cm_store::OrderRunner for HookRunner {
+    fn provide_view<'a>(&'a self, store: &'a Store, ctx: &'a Ctx, op: &'a str, params: Value, budget: Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Value>> + Send + 'a>> {
+        Box::pin(provide_view(&self.inner, store, ctx, op, params, budget))
+    }
+
     fn run<'a>(&'a self, store: &'a Store, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>> {
         Box::pin(execute_with(&self.inner, store, ctx, order))
     }
@@ -1272,6 +1394,52 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     Ok(created)
 }
 
+/// A line of the audit trail an operation's order writes for the kernel route that started it:
+/// `action` and `target`; the caller is the identity of the line.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditLine<'a> {
+    pub action: &'a str,
+    pub target: &'a str,
+}
+
+/// For the pane routes: the agent and the pane object they resolved, looked up again inside the
+/// operation's order; `write`: input, which needs `write` on the object.
+#[derive(Debug, Clone, Copy)]
+pub struct PaneCheck {
+    pub agent: Uuid,
+    pub object: Uuid,
+    pub write: bool,
+}
+
+/// Is the operation one its module names in its `pane` declaration (`show` or `keys`)?
+fn is_pane_op(model: &Model, module: &str, op: &str) -> bool {
+    model.catalog.modules.iter().any(|m| m.name == module && m.pane.as_ref().is_some_and(|p| p.show == op || p.keys == op))
+}
+
+fn pane_only_error(module: &str, op: &str) -> BaseError {
+    BaseError::conflict("operation.pane_only", "the operation runs only from the pane routes of the kernel").with("op", format!("{module}:{op}"))
+}
+
+/// The declaration of an operation.
+fn op_def<'a>(model: &'a Model, module: &str, op: &str) -> Option<&'a i3cm_core::catalog::OperationDef> {
+    model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.operations.iter().find(|o| o.name == op))
+}
+
+/// Is the operation one only a request starts (`directOnly` or `humanOnly`)?
+fn direct_only(model: &Model, module: &str, op: &str) -> bool {
+    op_def(model, module, op).is_some_and(|d| d.direct())
+}
+
+fn direct_only_error(module: &str, op: &str) -> BaseError {
+    BaseError::conflict("operation.direct_only", "the operation runs only when an account starts it with a request of its own")
+        .with("op", format!("{module}:{op}"))
+}
+
+fn human_only_error(module: &str, op: &str) -> BaseError {
+    BaseError::conflict("operation.human_only", "the operation runs only for a person who starts it with a request of their own")
+        .with("op", format!("{module}:{op}"))
+}
+
 /// Is the operation declared `hookOnly`?
 fn hook_only(model: &Model, module: &str, op: &str) -> bool {
     model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.hook_only))
@@ -1299,6 +1467,10 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
     if depth + 1 >= MAX_DEPTH {
         return Err(BaseError::invalid("module.depth", "call depth limit").with("hook", format!("{module}:{op}")));
     }
+    // the catalog check keeps operations only a request starts out of hooks; refused all the same
+    if direct_only(&rt.model, module, op) {
+        return Err(direct_only_error(module, op).with("hook", format!("{module}:{op}")));
+    }
     // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
     module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
     match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string(), false)).await {
@@ -1312,10 +1484,19 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
 #[allow(clippy::too_many_arguments)]
 async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String, grant: bool) -> wasmtime::Result<std::result::Result<String, String>> {
     let pre = rt.pres.get(&module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
-    let mut store = wasmtime::Store::new(&rt.engine, HostState { table: ResourceTable::new(), wasi: WasiCtx::builder().build(), rt: rt.clone(), order: order.clone() });
-    let now = rt.ticks.load(Ordering::SeqCst);
-    store.set_epoch_deadline(order.deadline_tick.saturating_sub(now).max(1));
-    store.epoch_deadline_trap();
+    let limits = match order.memory {
+        Some(m) => wasmtime::StoreLimitsBuilder::new().memory_size(m).build(),
+        None => wasmtime::StoreLimits::default(),
+    };
+    let mut store = wasmtime::Store::new(&rt.engine, HostState { limits, table: ResourceTable::new(), wasi: WasiCtx::builder().build(), rt: rt.clone(), order: order.clone() });
+    if order.memory.is_some() {
+        store.limiter(|s| &mut s.limits);
+    }
+    // every tick the code gives the thread back to the other requests, until the order's deadline
+    // ends it (a loop without host calls must not hold a thread that serves requests)
+    let (ticks, end) = (rt.ticks.clone(), order.deadline_tick);
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| Ok(if ticks.load(Ordering::SeqCst) >= end { wasmtime::UpdateDeadline::Interrupt } else { wasmtime::UpdateDeadline::Yield(1) }));
     let inst = pre.instantiate_async(&mut store).await?;
     {
         let mut g = order.session.lock().await;
@@ -1544,6 +1725,10 @@ impl HostState {
         }
         if hook_only(&self.rt.model, module, name) {
             return Ok(Err(err(hook_only_error(module, name))));
+        }
+        // an operation only a request starts: no module code calls it, not even its own module's
+        if direct_only(&self.rt.model, module, name) {
+            return Ok(Err(err(direct_only_error(module, name))));
         }
         if let Err(e) = module_gate_in(&self.rt, &self.order, c.ctx.tenant, module).await {
             return Ok(Err(err(e.with("op", op.clone()))));
