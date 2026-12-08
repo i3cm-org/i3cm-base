@@ -317,6 +317,9 @@ pub(crate) struct Exec<'a> {
     pub(crate) local: HashMap<String, Uuid>,
     pub(crate) new_objects: BTreeSet<Uuid>,
     pub(crate) touched: BTreeSet<Uuid>,
+    /// Groups whose granting limits this run of operations already checked for the actor: a
+    /// change of membership checks each group once, however many members it adds or takes.
+    pub(crate) limits_checked: BTreeSet<Uuid>,
     /// Objects at a lookup end of a link made or ended in this order: they get no version, only
     /// their cardinalities are checked on the end state.
     pub(crate) ends: BTreeSet<Uuid>,
@@ -1647,9 +1650,12 @@ impl Exec<'_> {
                         // taking a member out of a group: the limits of granting for what the
                         // group gives
                         if t == GROUP_MEMBERSHIP {
-                            if let Some(g) = self.group_of_membership(id).await? {
+                            if let Some(g) = self.group_of_membership(id).await?
+                                && !self.limits_checked.contains(&g)
+                            {
                                 let r = self.check_membership_limits(g).await;
                                 self.hidden(id, r).await?;
+                                self.limits_checked.insert(g);
                             }
                         }
                     }
@@ -1863,8 +1869,9 @@ impl Exec<'_> {
                 let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
                 r?;
                 // adding a member to a group: the limits of granting for what the group gives
-                if def.name == MEMBERSHIP_GROUP {
+                if def.name == MEMBERSHIP_GROUP && !self.limits_checked.contains(&b) {
                     self.check_membership_limits(b).await?;
+                    self.limits_checked.insert(b);
                 }
                 self.not_frozen(a, None).await?;
                 if def.is_datum(Side::Target) {
