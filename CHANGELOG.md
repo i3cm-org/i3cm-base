@@ -4,6 +4,17 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.1 (unreleased)
+
+- **`i3cm studio load`** creates new source files in the module's room instead of the root room, so
+  a developer with rights only in the room `studio` can load new files.
+- **Pages per level:** a module declares its browser pages in `module.ts` (`pages`: name, level,
+  title, optional `titleKey` and `requires`), checked by `typecat` and the server.
+  `GET /v1/ui/pages` lists the pages a caller may see (with `ETag`), `GET /v1/operator/ui/pages`
+  the modules' operator pages. The frame does not use the list yet. A page names profiles and
+  types only of its own module, of `base` or of a module it requires; a module whose pages fail the
+  server's check is left out at the start, the others load.
+
 ## 0.12.0 (2026-12-07)
 
 Breaking. Details in the documentation and in decisions 0014 to 0021.

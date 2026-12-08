@@ -1282,15 +1282,17 @@ table styled with the theme tokens. A few texts of the frame are English in ever
 tree's "Loading…", "Load more (n shown)…" and "(empty)", the tab title "Preview" of a file, the row
 count of the grid, the lock line and the notes of "Sign out".
 
-## Planned: pages by level (0.12)
+## Pages by level
 
-**Status:** what [Pages](#pages) describes is built: levels, the declaration, the list
-`GET /v1/ui/pages`, the places in the header, the person menu and the node Administration, the
-page beside the tree, addresses, the re-checks of the list and the frame's own pages. That section
-is what holds; this one keeps only what is still planned or proposed. The reasons are recorded in
+**Status:** what [Pages](#pages) describes is built: levels, the declaration
+([modules.md](modules.md#pages)), the list `GET /v1/ui/pages` and the operator list
+`GET /v1/operator/ui/pages` ([api.md](api.md#pages-of-the-user-interface)), the places in the
+header, the person menu and the node Administration, the page beside the tree, addresses, the
+re-checks of the list and the frame's own pages. That section is what holds; this one keeps only
+what is still planned or proposed. The reasons are recorded in
 [decision 0022](../decisions/0022-pages-by-level.md).
 
-* **Generic pages per module:** the frame brings, and the server lists for every active module,
+* **Generic pages per module:** the frame brings, and the server will list (not yet) for every active module,
   a user administration page ("Profiles of <module>": who holds the module's profiles, assign
   and remove within the rooms where the caller may grant them; the last tenant administrator
   cannot be removed) and a read-only tenant administration page ("<module> in this tenant":

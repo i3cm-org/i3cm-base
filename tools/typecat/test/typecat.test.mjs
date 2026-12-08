@@ -647,3 +647,57 @@ test("hooks on freeze run before or at commit", () => {
   for (const phase of ["before", "commit"]) buildCatalog(tmpTypes({ "modules/x/module.ts": m(phase), "modules/x/types.ts": types }));
   assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("after"), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
 });
+
+test("pages: declared in module.ts, checked, with their templates", () => {
+  const head = `export const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = ["xroom"];\n` +
+    `export const profiles = [{ name: "reader", rights: [{ sign: "+", art: ["read"], types: ["x:Doc"], room: "root" }] }];\n`;
+  const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t!: string; }\n`;
+  const html = `<template data-page="x">main</template>\n<template data-page="x" data-name="setup">setup</template>\n<template data-page="x" data-name="prefs">prefs</template>\n`;
+  const build = (pages, files = {}) => buildCatalog(tmpTypes({
+    "modules/x/module.ts": head + `export const pages = ${JSON.stringify(pages)};\n`, "modules/x/types.ts": types,
+    "modules/x/ui/x.html": html, "modules/x/i18n/en.ftl": "x-page-setup = Setup\n", ...files,
+  }));
+  const ok = [
+    { name: "main", level: "work", title: "Work" },
+    { name: "prefs", level: "self", title: "Preferences" },
+    { name: "setup", level: "moduleadmin", title: "Setup", titleKey: "x-page-setup", requires: { profiles: ["reader"], may: { art: "write", type: "x:Doc", room: "xroom" } } },
+    { name: "health", level: "operator", title: "Health" },
+  ];
+  const m = build(ok).modules.find((x) => x.name === "x");
+  assert.deepEqual(m.pages[2], { name: "setup", level: "moduleadmin", title: "Setup", titleKey: "x-page-setup", requires: { profiles: ["x:reader"], may: { art: "write", type: "x:Doc", room: "xroom" } } });
+  assert.deepEqual(m.pages[3], { name: "health", level: "operator", title: "Health" }, "an operator page needs no template");
+  assert.equal(buildCatalog(typesDir).modules.find((x) => x.name === "base").pages, undefined, "a module without pages carries no key");
+  const fails = (pages, id, files) => assert.throws(() => build(pages, files), (e) => e.id === id, `${id}: ${JSON.stringify(pages)}`);
+  for (const name of ["Main", "1x", "a_b", "devices", "admin", "invite-agent"]) fails([{ name, level: "work", title: "T" }], "page.name");
+  fails([{ name: "main", level: "work", title: "A" }, { name: "main", level: "self", title: "B" }], "page.name");
+  fails([{ name: "main", level: "boss", title: "T" }], "page.unknown_level");
+  fails([{ name: "main", level: "work", title: "" }], "page.title_missing");
+  fails([{ name: "main", level: "work", title: "T", titleKey: "x-page-none" }], "page.title_missing");
+  fails([{ name: "health", level: "operator", title: "T", requires: { tenantAdmin: true } }], "page.operator_requires");
+  fails([{ name: "main", level: "work", title: "T", requires: { profiles: ["nobody"] } }], "page.requires_unknown");
+  fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "x:None", room: "root" } } }], "page.requires_unknown");
+  fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "look", type: "x:Doc", room: "root" } } }], "page.requires_unknown");
+  fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "x:Doc", room: "elsewhere" } } }], "page.foreign_room");
+  // one art, not `*` (rights are loaded art by art); no field beyond art, type and room
+  fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "*", type: "x:Doc", room: "root" } } }], "page.bad_art");
+  fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "x:Doc", room: "root", rooms: ["xroom"] } } }], "page.requires_unknown");
+  fails([{ name: "main", level: "work", title: "T", requires: { profiles: ["reader"], tenantadmin: true } }], "page.requires_unknown");
+  // profiles and types of the module, of base or of a module the page's module requires
+  const other = { "modules/y/module.ts": `export const module = { name: "y", requires: [] as string[] };\nexport const rooms: string[] = [];\n` +
+    `export const profiles = [{ name: "clerk", rights: [{ sign: "+", art: ["read"], types: ["y:Card"], room: "root" }] }];\n`,
+    "modules/y/types.ts": `import { ns } from "../../lib";\n@ns("y") export class Card { t!: string; }\n` };
+  fails([{ name: "main", level: "work", title: "T", requires: { profiles: ["y:clerk"] } }], "page.not_required", other);
+  fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "y:Card", room: "root" } } }], "page.not_required", other);
+  for (const requires of [{}, { profiles: [] }, { tenantAdmin: false }])
+    fails([{ name: "main", level: "work", title: "T", requires }], "page.requires_empty");
+  fails([{ name: "main", level: "work", title: "T", icon: "x" }], "page.unknown_field");
+  fails([{ name: "other", level: "work", title: "T" }], "page.no_template");
+  fails([{ name: "main", level: "work", title: "T" }], "page.no_template", { "modules/x/ui/x.html": `<template data-page="y">other module</template>\n` });
+  // a template the pages do not declare is a warning
+  const issues = checkUi(build([{ name: "main", level: "work", title: "Work" }, { name: "setup", level: "moduleadmin", title: "Setup" }]));
+  assert.deepEqual(issues.map((i) => [i.error_id, i.severity, i.params.page, i.line]), [["page.undeclared_template", "warning", "prefs", 3]]);
+  // work pages without main: a warning; declared pages keep their order
+  const noMain = build([{ name: "setup", level: "work", title: "Setup" }, { name: "prefs", level: "work", title: "Prefs" }]);
+  assert.deepEqual(noMain.modules.find((x) => x.name === "x").pages.map((p) => p.name), ["setup", "prefs"]);
+  assert.deepEqual(checkUi(noMain).map((i) => [i.error_id, i.severity]), [["page.no_main", "warning"]]);
+});

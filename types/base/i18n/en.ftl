@@ -19,3 +19,8 @@ base-Room-description = Room
 base--label-_id = By id
 base--label-_type = By type
 
+
+## Pages of the frame
+base-page-devices = Devices
+base-page-modules = Modules
+base-page-drones = Drones
