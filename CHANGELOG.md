@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.1 (2026-12-08)
+## 0.12.2 (unreleased)
 
 - **Default views:** a type declares how its objects show in mixed lists: `@defaultView({ icon,
   iconRule?, views? })` and `@iconWeight(n)` in the type, the description as the Markdown message
@@ -27,6 +27,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   content should be found a default view. Hits now carry `defaultViews`.
 - **SVG files of the modules' UI** are served with `Content-Security-Policy: default-src 'none';
   sandbox`; icons only from the catalog, checked by the server too, with an `ETag`.
+
+## 0.12.1 (2026-12-08)
+
 - **Published image:** a release tag builds the server image and publishes it as
   `ghcr.io/i3cm-org/i3cm-base:<version>`, signed with cosign (`cosign.pub` in the repository),
   with a GitHub release.
