@@ -6,6 +6,37 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.2 (unreleased)
 
+- **Modules mandatory in development tenants:** `mandatory: "development"` in `module.ts` makes a
+  module active in every development tenant (from its creation, or after the next module sync for
+  an existing one) and in no other tenant; it needs `developmentOnly: true` as well
+  (`typecat.mandatory`). `typecat` writes the word into the catalog, and `GET /v1/modules` gives
+  `mandatory` as `true`, `false` or `"development"`. Kernels before 0.12.2 refuse to install such a
+  package.
+- **Smallest kernel version:** `minKernel: "0.12.2"` in `module.ts` names the oldest kernel a module
+  runs on (`typecat.min_kernel` unless `MAJOR.MINOR.PATCH`). An older kernel refuses to install the
+  package (`module.kernel_too_old`) and leaves the module out at start, with the modules that
+  require it, instead of stopping. A module part the kernel can parse but not read
+  (`module.bad_part`, for instance one made for a later kernel) is left out the same way; a damaged
+  file still stops the start. Before going back to an earlier kernel, remove modules with
+  `mandatory: "development"` from the modules directory.
+- **Bundled modules from published packages:** `deploy/modules.lock.json` names published packages
+  with version, SHA-256 and URL; the image build fetches them, checks them and unpacks them next to
+  the modules still kept in `deploy/modules` (`tasks`, `dms` and `office` until they have published
+  packages; the lock is empty for now). A wrong checksum stops the build. `pack` writes the
+  package's version into `module.json` when `module.ts` declares none.
+- **A bundled module replaces a lower version the operator installed:** at start, a module the
+  operator installed is replaced by the image's when the image brings a higher version (semantic
+  versioning, `0.3.1` < `0.4.0-pre.2` < `0.4.0`); the log warns with both versions. The same or a
+  higher version stays; a lower one cannot be kept against the image. Bundling and installing take
+  a lock on the modules directory (`.lock`). `GET /v1/modules` gives a module loaded from the image the version it
+  declares, not that of a package installed earlier.
+- **Source checks at the same time:** at most 2 checks (`POST /v1/catalog/check`) run at once per
+  tenant and 4 per instance; one more is answered with `429 check.busy`.
+- **`@i3cm/ui` for tool pages:** module code imports `packages`, `fromCheckApi`, `positionOf`,
+  `modeOf`, `languageOf` and `referenceSnippet` from `@i3cm/ui`, and the declarations type the
+  frame's `<base-code-editor>`, `<base-diagram>` and `<base-issue-list>`. The editor's background is
+  the CSS variable `--ce-bg`, part of its contract.
+
 - **Default views:** a type declares how its objects show in mixed lists: `@defaultView({ icon,
   iconRule?, views? })` and `@iconWeight(n)` in the type, the description as the Markdown message
   `<ns>-<Type>--view-description`, icons as SVG files in `i3cm/ui/icons/` (checked by `typecat`

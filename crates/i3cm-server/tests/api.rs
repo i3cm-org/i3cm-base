@@ -252,7 +252,7 @@ fn test_cat() -> Catalog {
     }
     // all modules active from the start, as before activation existed (0.6)
     for m in &mut c.modules {
-        m.mandatory = true;
+        m.mandatory = i3cm_core::catalog::Mandatory::Yes;
     }
     c
 }
