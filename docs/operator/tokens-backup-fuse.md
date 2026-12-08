@@ -81,19 +81,28 @@ blobs/<aa>/<bb>/<sha256>             contents, by the first two pairs of hex dig
 ```
 
 It holds every transaction with its audit lines, every object, every version of attributes, types,
-placements, references, contents and texts, assignments of profiles and the tenant's module
-records. It does not hold tokens, invitations, profiles (the module sync writes them again),
-generators, leases, uploads in flight and the instance's own secrets. After a restore, people sign
-in again and drones get new tokens.
+placements, references, contents and texts, assignments of profiles, the tenant's module records,
+and its tokens, devices and invitations (as hashes of their secrets, as the instance stores them).
+It does not hold profiles (the module sync writes them again), generators, leases, uploads in
+flight and the instance's own secrets. Keep the directory as protected as the server: with it, a
+restore under the same id brings back working tokens.
 
 ### Restoring
 
 ```sh
 i3cm-server restore --from <dir> [--tenant <id or name>]... [--as <old>=<new name>]...
                     [--until <seq>] [--phase rows|contents|all] [--complete] [--report <file>]
+                    [--export-id <uuid>]
 ```
 
 A directory without `export.json` is refused (`restore.export_missing`).
+
+The report (JSON) names every tenant with its result, the `exportId` it came from and, per tenant,
+`lost`: the contents that became `content.lost`. On standard output a missing content is named by
+object id and version; `--report <file>` writes the full report, with the hash of each missing
+content, to a file: keep it like the directory. Exit codes: 0 when every tenant was restored and
+no content was lost; 1 when a tenant failed (a tenant whose module sync failed after its rows were
+written counts as failed); 3 when every tenant was restored but contents were lost.
 
 - `--tenant` picks tenants of `tenants.json` by id or name (repeatable; none: every tenant). A
   name that matches more than one entry is refused (`restore.tenant_ambiguous`); give the id.
@@ -101,14 +110,15 @@ A directory without `export.json` is refused (`restore.export_missing`).
   object ids. Without `--as` the tenant keeps its id and name.
 - A tenant whose id (without `--as`) or name already exists in the instance is refused with
   `restore.tenant_exists`; nothing is written for it, the others go on. The report (JSON) names
-  every tenant with its result; `--report <file>` writes it to a file as well. The exit code is 1
-  when one failed; a tenant whose module sync failed after its rows were written counts as failed.
+  every tenant with its result.
 - `--until <seq>` restores up to that transaction, for one tenant: with more than one selected it is
   refused. Objects removed for good up to it stay removed;
   removals after it are listed in the report (`purges.later`), not applied. Remove them again with
   `i3cm-server purge-object` if they must stay removed.
-- Tokens are not restored. With `--as` or `--until`, any token the tenant has in the instance is
-  revoked as well.
+- Tokens, devices and invitations are restored with the rows. Under the same id they work as
+  before. With `--as` (the copy's get new ids and unusable secrets, so the original's keep
+  working) or `--until`, every token and open invitation of the restored tenant is revoked, in a
+  transaction of its own; the report counts them (`tokens.revoked`, `tokens.invitationsRevoked`).
 
 The restore runs in two phases:
 
@@ -121,14 +131,20 @@ The restore runs in two phases:
 - **contents** puts the files in place, current versions first, then older ones, each checked
   against its hash. It writes no rows, starts no module code and may run while the tenant is in
   use. It needs no `--tenant` or `--as`: phase rows recorded the `exportId` of the directory with
-  each tenant, and contents serves the tenants restored from this export that still wait (given
-  anyway, they narrow the choice). A file missing in the directory or not matching its hash is
+  each tenant, and contents serves the tenants restored from this export that still wait. Given,
+  `--tenant` and `--as` narrow the choice; when nothing matches, the run is refused
+  (`restore.not_pending`). A directory that replaces a lost one (its `export.json` names another
+  id) is accepted with `--export-id <the id phase rows reported>`; every file is still checked
+  against its hash. A tenant whose contents are all gone meanwhile (its objects removed for good)
+  stops waiting at any run. A file missing in the directory or not matching its hash is
   reported (count and hashes), never a reason to stop. Without `--complete` the tenants keep
   waiting, so the run can be repeated while the reader is still downloading; it skips files
   already there. With `--complete` the run is the last: the missing files are written to the
-  tenant's audit (`restore.contents_missing`), the tenant no longer waits, and a content still
-  missing answers `404 content.lost`.
-- **all** (the default) does both, the contents run as a complete one.
+  tenant's audit (`restore.contents_missing`, with count, object ids and versions, no hashes),
+  the tenant no longer waits, and a content still missing answers `404 content.lost`.
+- **all** (the default) does both, the contents run as a complete one. If it stops between the two
+  (a crash, an interrupted run), the tenant's rows are in: continue with
+  `--phase contents --complete`.
 
 The modules the tenant used must be installed in the same or a newer version
 (`restore.module_missing`, `restore.module_older`). Redactions up to `--until` are applied: their

@@ -49,8 +49,10 @@ hash; a tenant should not stay closed while gigabytes of them are copied back.
 
 - A backup reader reads every row of its tenants, also what no person may read: its token is as
   sensitive as a dump. The short token life and the scope bound the damage of a leak.
-- Tokens, invitations, profiles and generators are not in the backup. After a restore people sign
-  in again and drones get new tokens; profiles come back through the module sync.
+- Tokens, devices and invitations are in the backup, so issuing and revoking them are numbered
+  transactions too. A restore under the same id brings them back working; under a new name or to
+  an earlier transaction they are revoked. Profiles and generators are not in the backup; profiles
+  come back through the module sync.
 - Every writer of the kernel must leave rows that name their transaction; a table without one has
   to be listed as left out, which a test checks against the schema.
 - Redactions are part of the row format and a restore applies them, but this version of the kernel

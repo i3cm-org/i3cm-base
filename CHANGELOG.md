@@ -32,7 +32,8 @@ Breaking. Details in the documentation and in decisions 0014 to 0021 and 0025.
   (`GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes`) and its contents;
   `i3cm-server restore` restores tenants from such a directory, also under a new name (`--as`), up
   to a transaction (`--until`) and in two phases (`--phase rows|contents|all`). Removing an object
-  for good is now a numbered transaction. New errors `content.not_restored` (503), `content.lost` (404, before an internal error), `backup.*`,
+  for good, issuing and revoking tokens and devices, inviting and revoking invitations are now
+  numbered transactions; tokens, devices and invitations are part of the backup. New errors `content.not_restored` (503), `content.lost` (404, before an internal error), `backup.*`,
   `restore.*`, `grant.reserved`, `token.ttl_required`; new setting `I3CM_BACKUP_DOWNLOADS`.
   Decision 0025.
 

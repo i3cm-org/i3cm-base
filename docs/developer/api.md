@@ -1083,6 +1083,10 @@ within 90 days (`token.ttl_required`); a token issued later for it must do the s
 | `GET /v1/backup/tenants/{id}/changes?after=&maxRows=` | the rows of the transactions after `after` (default 0), as NDJSON (`application/x-ndjson`), followed by an end line |
 | `GET /v1/objects/{id}/content?tenant={tenant}&at={version}` | a content the rows name, also of a deleted object not yet removed for good |
 
+The overview `GET /v1/backup/tenants` is checked by its own function, which today asks for the
+right `backup` and is meant to admit operators as well later; rows and contents always require
+`backup`.
+
 Errors: `403 backup.right_required` without the right, `404 backup.tenant_unknown` for a tenant
 outside the scope, `400 backup.after_invalid` for an `after` that is no number or lies beyond the
 tenant's highest `seq`, `400 backup.max_rows_invalid`, `429 backup.too_many` for a download beyond the
@@ -1126,7 +1130,7 @@ later (`--phase contents`). Until the last contents run, a content not yet in pl
 `GET /v1/objects/{id}/content` (and every other way to read a content) with
 `503 content.not_restored` and `Retry-After` (seconds; also `params.retryAfter`): the contents
 are loaded after the rows have been restored; repeat later. After the last run, a content that was
-not in the backup answers `404 content.lost`. Both only to callers who may read the object; others
+not in the backup answers `404 content.lost` (with `params.sha256`). Both only to callers who may read the object; others
 get `object.not_found` as for any object they cannot read.
 
 ## Operator surface
