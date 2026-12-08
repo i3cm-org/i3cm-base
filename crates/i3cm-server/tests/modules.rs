@@ -848,6 +848,17 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         // tasks and dms are active without activation; the optional fibu example and the bundled
         // but optional office module are not
         assert_eq!(ctx.inactive.iter().cloned().collect::<Vec<_>>(), vec!["fibu".to_string(), "office".to_string()]);
+        // a development tenant has the same modules active, and those mandatory in development
+        // tenants besides (the image brings none yet)
+        let dev = store.init_tenant_with(&format!("mand-dev-{}", uuid::Uuid::new_v4()), "admin", true).await.unwrap();
+        let dctx = store.ctx(dev.tenant, dev.admin_account).await.unwrap();
+        let for_development: Vec<String> =
+            store.model.catalog.modules.iter().filter(|m| m.mandatory == i3cm_core::catalog::Mandatory::Development).map(|m| m.name.clone()).collect();
+        assert!(for_development.iter().all(|m| ctx.inactive.contains(m) && !dctx.inactive.contains(m)), "{for_development:?}");
+        let mut expected: Vec<String> = ctx.inactive.iter().filter(|m| !for_development.contains(m)).cloned().collect();
+        expected.sort();
+        assert_eq!(dctx.inactive.iter().cloned().collect::<Vec<_>>(), expected);
+        assert_eq!(expected, vec!["fibu".to_string(), "office".to_string()]);
         // the code of tasks comes with the image (deploy/modules/tasks.wasm)
         let rt = i3cm_server::runtime(&store, &root().join("deploy/modules")).unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -883,6 +894,87 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         for m in ["tasks", "dms"] {
             let e = mods.as_array().unwrap().iter().find(|x| x["name"] == m).unwrap();
             assert_eq!((e["mandatory"].as_bool(), e["active"].as_bool()), (Some(true), Some(true)), "{m}");
+        }
+    });
+}
+
+/// A module with `mandatory: "development"` (`tests/modules/devmand`) is active in every development
+/// tenant: in a new one from its creation, in one created before the module came after the module
+/// sync. In other tenants it is never active, not after the sync either, and cannot be activated.
+#[test]
+fn a_module_mandatory_in_development_tenants_is_active_there_and_nowhere_else() {
+    rt().block_on(async {
+        let url = db_named("devmand_test");
+        let build = |tag: &str, with: bool| -> PathBuf {
+            let out = root().join(format!("target/devmand-{tag}.json"));
+            let mut cmd = Command::new("node");
+            cmd.arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types"));
+            if with {
+                cmd.arg("--module").arg(root().join("tests/modules/devmand"));
+            }
+            assert!(cmd.arg("--out").arg(&out).stdout(std::process::Stdio::null()).status().unwrap().success());
+            out
+        };
+        let (without, with) = (build("without", false), build("with", true));
+        let name = |p: &str| format!("{p}-{}", uuid::Uuid::new_v4());
+        // tenants created before the module came
+        let before = Store::connect(&url, i3cm_server::load_catalog(&without).unwrap(), 4).await.unwrap();
+        let old_dev = before.init_tenant_with(&name("olddev"), "admin", true).await.unwrap();
+        let old_plain = before.init_tenant(&name("oldplain"), "admin").await.unwrap();
+        let store = Store::connect(&url, i3cm_server::load_catalog(&with).unwrap(), 4).await.unwrap();
+        let m = store.model.catalog.modules.iter().find(|m| m.name == "devmand").unwrap();
+        assert_eq!((m.mandatory, m.development_only, m.min_kernel.as_deref()), (i3cm_core::catalog::Mandatory::Development, true, Some("0.12.0")));
+        let c = store.client().await.unwrap();
+        let has_profile = |t: uuid::Uuid| {
+            let c = &c;
+            async move { c.query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name='devmand:reader'", &[&t]).await.unwrap().is_some() }
+        };
+        let has_room = |t: uuid::Uuid| {
+            let c = &c;
+            async move { c.query_opt("SELECT 1 FROM module_room WHERE tenant_id=$1 AND name='devmand'", &[&t]).await.unwrap().is_some() }
+        };
+        // new tenants: active with room and profile in the development tenant only
+        let dev = store.init_tenant_with(&name("dev"), "admin", true).await.unwrap();
+        let plain = store.init_tenant(&name("plain"), "admin").await.unwrap();
+        assert!(store.module_active(dev.tenant, "devmand").await.unwrap());
+        assert!(has_profile(dev.tenant).await && has_room(dev.tenant).await);
+        assert!(!store.module_active(plain.tenant, "devmand").await.unwrap());
+        assert!(!has_profile(plain.tenant).await && !has_room(plain.tenant).await);
+        // tenants from before: the module sync brings it to the development tenant only
+        assert!(!has_profile(old_dev.tenant).await);
+        let s = store.sync_modules(old_dev.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(store.module_active(old_dev.tenant, "devmand").await.unwrap());
+        assert!(has_profile(old_dev.tenant).await && has_room(old_dev.tenant).await, "{s:?}");
+        let s = store.sync_modules(old_plain.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(!store.module_active(old_plain.tenant, "devmand").await.unwrap());
+        assert!(!has_profile(old_plain.tenant).await && !has_room(old_plain.tenant).await);
+        // an activation of an earlier version, when the module was not yet only for development
+        // tenants, does not keep it active in another tenant, and the sync leaves it alone there
+        c.execute("INSERT INTO module_active (tenant_id, name) VALUES ($1, 'devmand')", &[&old_plain.tenant]).await.unwrap();
+        assert!(!store.module_active(old_plain.tenant, "devmand").await.unwrap());
+        let ctx = store.ctx(old_plain.tenant, old_plain.admin_account).await.unwrap();
+        assert!(ctx.inactive.contains("devmand"), "{:?}", ctx.inactive);
+        let s = store.sync_modules(old_plain.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(!has_profile(old_plain.tenant).await && !has_room(old_plain.tenant).await, "{s:?}");
+        // over the API: refused outside development tenants, active already inside
+        let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let http = reqwest::Client::new();
+        let activate = |token: String| http.post(format!("http://{addr}/v1/modules/devmand/activate")).bearer_auth(token).send();
+        let r = activate(plain.token.clone()).await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.development_only")), "{v}");
+        let r = activate(dev.token.clone()).await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.active")), "{v}");
+        for (token, active) in [(&dev.token, true), (&plain.token, false)] {
+            let mods: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(token).send().await.unwrap().json().await.unwrap();
+            let e = mods.as_array().unwrap().iter().find(|x| x["name"] == "devmand").unwrap();
+            assert_eq!((e["mandatory"].as_str(), e["developmentOnly"].as_bool(), e["active"].as_bool()), (Some("development"), Some(true), Some(active)), "{e}");
         }
     });
 }

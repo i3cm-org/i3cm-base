@@ -252,7 +252,7 @@ fn test_cat() -> Catalog {
     }
     // all modules active from the start, as before activation existed (0.6)
     for m in &mut c.modules {
-        m.mandatory = true;
+        m.mandatory = i3cm_core::catalog::Mandatory::Yes;
     }
     c
 }
@@ -4865,7 +4865,7 @@ async fn park_rooms_are_the_modules_own() {
 fn records_model(version: &str, more: bool) -> Model {
     let mut c = test_cat();
     let t = c.modules.iter_mut().find(|m| m.name == "t").unwrap();
-    t.mandatory = false;
+    t.mandatory = i3cm_core::catalog::Mandatory::No;
     t.version = Some(version.into());
     if more {
         let p = t.profiles.iter_mut().find(|p| p.name == "t:read-leave").unwrap();

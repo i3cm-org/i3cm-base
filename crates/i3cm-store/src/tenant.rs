@@ -132,10 +132,10 @@ impl Store {
                 sess.client().execute("SELECT seq FROM tenant_clock WHERE tenant_id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
                 let mut have: HashMap<String, Uuid> =
                     sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
+                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
                     self.ensure_module_rooms(&mut sess, &mut ctx, m, root, &mut have).await?;
                 }
-                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
+                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
                     for profile in &m.profiles {
                         let exists = sess.client().query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &profile.name]).await.map_err(db)?.is_some();
                         if exists {
@@ -477,7 +477,7 @@ impl Store {
         if !ctx.inactive.contains(name) {
             return Err(BaseError::conflict("module.active", "module is already active").with("module", name));
         }
-        if m.development_only && !ctx.development {
+        if (m.development_only || m.mandatory == i3cm_core::catalog::Mandatory::Development) && !ctx.development {
             return Err(BaseError::invalid("module.development_only", "this module can only be activated in a development tenant").with("module", name));
         }
         for r in &m.requires {
@@ -658,7 +658,7 @@ impl Store {
             // nothing recorded: pending only for a module active in the tenant (a module not
             // active waits for nothing; its activation runs the hooks)
             None => {
-                self.model.is_default_module(module)
+                self.default_module_on(c, tenant, module).await?
                     || c.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.is_some()
             }
             Some(v) if v == m.version => false,
@@ -910,8 +910,8 @@ impl Store {
         }
         // what the sync works from, read with the tenant held
         let root: Uuid = lock.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
-        let inactive = self.inactive_modules(&*lock, tenant).await?;
         let development: bool = lock.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
+        let inactive = self.inactive_modules_in(&*lock, tenant, development).await?;
         let mut todo: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
         // a module whose lifecycle hooks reach a module still waiting for its own (its hooks on
         // the types written, a call) fails with `module.upgrade_pending`; it is tried again once
