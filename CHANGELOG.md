@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.1 (unreleased)
+## 0.12.1 (2026-12-08)
 
 - **QR codes:** `POST /v1/qr` answers a QR code as SVG for a text (`{"text", "ecLevel"?}`) or a
   SEPA credit transfer (`{"girocode": {...}}`, the payload of the EPC guidelines EPC069-12
