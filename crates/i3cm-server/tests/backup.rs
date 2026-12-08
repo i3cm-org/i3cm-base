@@ -202,6 +202,8 @@ async fn dump(store: &Store, tenant: Uuid, last: i64) -> BTreeMap<String, Vec<St
             "purge_log" => (" - 'id'", String::new()),
             "token" => (" - 'last_used'", format!("AND txn <= {max_txn}")),
             "invitation" => ("", format!("AND txn <= {max_txn}")),
+            // a restore ends the scopes: compared as they stood at `last`
+            "backup_scope" => (" - 'valid_to'", format!("AND valid_from <= {max_txn}")),
             _ => ("", String::new()),
         };
         let mut rows: Vec<String> =
@@ -403,9 +405,10 @@ async fn restore_round_trip() {
     let t = tenant(&src, &base).await;
     let u = tenant(&src, &base).await;
     let v = tenant(&src, &base).await;
+    let w = tenant(&src, &base).await;
     let f = history(&t).await;
     history(&u).await;
-    let (_d, token) = reader(&src, &t, &[t.id, u.id, v.id]).await;
+    let (_d, token) = reader(&src, &t, &[t.id, u.id, v.id, w.id]).await;
     let dir = tmp("dir");
     fetch(&base, &token, &dir, 7).await;
     let last = seq_of(&src, t.id).await;
@@ -427,10 +430,20 @@ async fn restore_round_trip() {
     let (a, b) = (life(src.backup_tenants().await.unwrap(), t.id), life(dst.backup_tenants().await.unwrap(), t.id));
     assert_ne!(a["lifeId"], b["lifeId"]);
     assert!(a["lastSeqAt"].is_string());
-    // tokens come back: the administrator's token of the source works here
-    assert!(r["tenants"][0]["tokens"]["restored"].as_i64().unwrap() >= 1, "{r:#}");
-    assert_eq!(r["tenants"][0]["tokens"]["revoked"], 0);
+    // tokens come back: the administrator's token of the source works here; the backup
+    // reader's token is revoked and its scope ended
+    let rt = r["tenants"].as_array().unwrap().iter().find(|x| x["id"] == t.id.to_string()).unwrap().clone();
+    assert!(rt["tokens"]["restored"].as_i64().unwrap() >= 2, "{rt:#}");
+    assert_eq!(rt["tokens"]["revoked"], 1, "{rt:#}");
+    assert_eq!(rt["tokens"]["invitationsRevoked"], 0);
+    assert_eq!(rt["scopesEnded"], 1);
+    assert_eq!(audits(&dst, t.id, "restore.tokens_revoked").await.len(), 1);
+    assert_eq!(audits(&dst, t.id, "restore.scopes_ended").await.len(), 1);
     assert_eq!(Client::new(&dbase, t.admin.token()).get_content(f).await.unwrap(), b"version two, longer");
+    let http = reqwest::Client::new();
+    assert_eq!(get(&http, &format!("{dbase}/v1/backup/tenants"), &token).send().await.unwrap().status(), 401);
+    let open: i64 = dst.client().await.unwrap().query_one("SELECT count(*) FROM backup_scope WHERE tenant_id=$1 AND valid_to IS NULL", &[&t.id]).await.unwrap().get(0);
+    assert_eq!(open, 0);
     // usable: a new token, the content, a new order
     let tok = dst.create_token_unchecked(t.id, t.admin_account, None).await.unwrap().token;
     let c = Client::new(&dbase, &tok);
@@ -457,6 +470,27 @@ async fn restore_round_trip() {
     // --as onto a name that exists: refused
     let r = dst.restore(&opts(&dir, &[&v.name], &[(&v.name, &new_name)], None, Phase::All)).await.unwrap();
     assert_eq!(r["tenants"][0]["error"]["error_id"], "restore.tenant_exists");
+
+    // a directory that ends before the backup did (its `seq` in tenants.json is higher than its
+    // last transaction, or missing): every token and open invitation is revoked
+    let mut list: Value = serde_json::from_slice(&std::fs::read(dir.join("tenants.json")).unwrap()).unwrap();
+    for x in list["tenants"].as_array_mut().unwrap() {
+        if x["id"] == v.id.to_string() {
+            x.as_object_mut().unwrap().remove("seq");
+        } else if x["id"] == w.id.to_string() {
+            x["seq"] = json!(x["seq"].as_i64().unwrap() + 5);
+        }
+    }
+    std::fs::write(dir.join("tenants.json"), serde_json::to_vec(&list).unwrap()).unwrap();
+    let r = dst.restore(&opts(&dir, &[&v.name, &w.name], &[], None, Phase::All)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    for x in r["tenants"].as_array().unwrap() {
+        assert!(x["tokens"]["revoked"].as_i64().unwrap() >= 1, "{x:#}");
+        assert_eq!(x["tokens"]["reason"], "the directory ends before the backup");
+    }
+    for admin in [&v, &w] {
+        assert_eq!(get(&http, &format!("{dbase}/v1/modules"), admin.admin.token()).send().await.unwrap().status(), 401);
+    }
 }
 
 #[tokio::test]

@@ -376,28 +376,61 @@ impl Store {
         if rows.get("content").copied().unwrap_or(0) > 0 {
             tx.execute("INSERT INTO restore_pending (tenant_id, until, origin_tenant, origin) VALUES ($1,$2,$3,$4)", &[&tenant, &until, &src, &origin]).await.map_err(db)?;
         }
-        // tokens, devices and invitations come back with the rows; under a new name or cut at
-        // --until they are revoked, in a transaction of their own after the restored ones
-        let (mut revoked, mut withdrawn) = (0, 0);
-        if renamed || opt.until.is_some() {
-            let tokens: Vec<Uuid> =
-                tx.query("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND revoked_at IS NULL RETURNING id", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
-            let invitations: Vec<Uuid> = tx
-                .query("UPDATE invitation SET revoked_at=now() WHERE tenant_id=$1 AND used_at IS NULL AND revoked_at IS NULL RETURNING id", &[&tenant])
-                .await
-                .map_err(db)?
-                .iter()
-                .map(|r| r.get(0))
-                .collect();
-            (revoked, withdrawn) = (tokens.len(), invitations.len());
+        // tokens, devices and invitations come back with the rows. Revoked by this restore, in a
+        // transaction of its own after the restored ones: every token and open invitation under a
+        // new name, when cut at --until, or when the directory ends before the backup did (its
+        // last transaction is below the tenant's `seq` in tenants.json, or that `seq` is missing);
+        // otherwise the tokens of backup readers. Backup scopes come back ended either way.
+        let behind = t.get("seq").and_then(Value::as_i64).is_none_or(|s| last < s);
+        let all_credentials = renamed || opt.until.is_some() || behind;
+        let reason = if renamed {
+            "restored under a new name"
+        } else if opt.until.is_some() {
+            "restored to an earlier transaction"
+        } else if behind {
+            "the directory ends before the backup"
+        } else {
+            "backup readers set up anew"
+        };
+        let tokens: Vec<Uuid> = tx
+            .query(
+                "SELECT id FROM token k WHERE tenant_id=$1 AND revoked_at IS NULL AND ($2 OR EXISTS (SELECT 1 FROM assignment a WHERE a.tenant_id=k.tenant_id AND a.carrier=k.account AND a.profile=$3 AND a.valid_to IS NULL))",
+                &[&tenant, &all_credentials, &crate::backup::BACKUP_PROFILE],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let invitations: Vec<Uuid> = if all_credentials {
+            tx.query("SELECT id FROM invitation WHERE tenant_id=$1 AND used_at IS NULL AND revoked_at IS NULL", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+        } else {
+            vec![]
+        };
+        let scopes: i64 = tx.query_one("SELECT count(*) FROM backup_scope WHERE tenant_id=$1 AND valid_to IS NULL", &[&tenant]).await.map_err(db)?.get(0);
+        let (revoked, withdrawn) = (tokens.len(), invitations.len());
+        if revoked + withdrawn > 0 || scopes > 0 {
+            let txn = crate::backup::kernel_txn(&*tx, tenant, None, "restore").await?;
+            tx.execute("UPDATE token SET revoked_at=now(), txn=$2 WHERE id = ANY($1)", &[&tokens, &txn]).await.map_err(db)?;
+            tx.execute("UPDATE invitation SET revoked_at=now(), txn=$2 WHERE id = ANY($1)", &[&invitations, &txn]).await.map_err(db)?;
+            tx.execute("UPDATE backup_scope SET valid_to=$2 WHERE tenant_id=$1 AND valid_to IS NULL", &[&tenant, &txn]).await.map_err(db)?;
+            let mut seq: i32 = 0;
             if revoked + withdrawn > 0 {
-                let txn = crate::backup::kernel_txn(&*tx, tenant, None, "restore").await?;
-                tx.execute("UPDATE token SET txn=$2 WHERE id = ANY($1)", &[&tokens, &txn]).await.map_err(db)?;
-                tx.execute("UPDATE invitation SET txn=$2 WHERE id = ANY($1)", &[&invitations, &txn]).await.map_err(db)?;
-                let target = json!({"tokens": revoked, "invitations": withdrawn, "reason": if renamed { "restored under a new name" } else { "restored to an earlier transaction" }}).to_string();
+                seq += 1;
+                let target = json!({"tokens": revoked, "invitations": withdrawn, "reason": reason}).to_string();
                 tx.execute(
-                    "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target) VALUES ($1,$2,1,0,'base','restore',$3,'restore.tokens_revoked',$4)",
-                    &[&tenant, &txn, &Uuid::nil(), &target],
+                    "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target) VALUES ($1,$2,$3,0,'base','restore',$4,'restore.tokens_revoked',$5)",
+                    &[&tenant, &txn, &seq, &Uuid::nil(), &target],
+                )
+                .await
+                .map_err(db)?;
+            }
+            if scopes > 0 {
+                seq += 1;
+                let target = json!({"scopes": scopes}).to_string();
+                tx.execute(
+                    "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target) VALUES ($1,$2,$3,0,'base','restore',$4,'restore.scopes_ended',$5)",
+                    &[&tenant, &txn, &seq, &Uuid::nil(), &target],
                 )
                 .await
                 .map_err(db)?;
@@ -417,7 +450,7 @@ impl Store {
             json!({
                 "until": until, "last": last, "rows": rows, "derived": derived,
                 "purges": {"applied": purges, "later": later}, "redactions": redactions,
-                "tokens": {"restored": restored, "revoked": revoked, "invitationsRevoked": withdrawn}, "exportId": origin,
+                "tokens": {"restored": restored, "revoked": revoked, "invitationsRevoked": withdrawn, "reason": reason}, "scopesEnded": scopes, "exportId": origin,
                 "sync": sync,
             }),
         ))
