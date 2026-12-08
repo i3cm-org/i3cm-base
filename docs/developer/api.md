@@ -596,7 +596,8 @@ fresh key with every order.
 | `GET /v1/locks` | the caller's locks (see [Locks](#locks)) |
 | `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), combinable with `attr` together with `eq` or `from`/`to` (the intersection of both, one query; the values follow the attribute's type: an integer or decimal only as digits, a boolean as `true` or `false`, else `value.invalid`), not with `attr` alone, `desc` or `offset` (`list.where_combined`); an invalid `where` gives the error of the filter language |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
-| `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles |
+| `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles; each profile carries `assign` (`person`, `account` or `data`: who it is meant for, see [types](types.md#profiles)) |
+| `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` | the caller's own settings per module, see [Settings of a person](#settings-of-a-person) |
 | `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>", "room"?: "<room>"}`: a shorthand for an order creating a `base:Assignment` (see [Assignments](#assignments)) |
 | `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room` and `profileRooms` (`?carrier=` filters), end one (an order deleting it) |
 | `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token; see Tokens |
@@ -1326,6 +1327,8 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
 | `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)) |
+| `GET /v1/modules` (settings, colors) | Each module also carries `color` (`{"start": n}`, the number it starts at in the color scheme, 0 when it names none), `settingsType` and `configType` (its subtypes of `base:PersonSettings` and `base:ModuleConfig`, or null) |
+| `GET /v1/modules/{name}/config` | The module's configuration in the tenant ([below](#configuration-of-a-module)) |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
 
 With module code loaded (`--modules-dir`), every write runs the hooks of the modules around each
@@ -1336,6 +1339,68 @@ through views) run the hooks `on: "content"` and `on: "text"`; filter hooks run 
 order (see [modules](modules.md)). Errors from module code come back with the module's error id and
 the status it set (400, 404, 409 or 422; 400 otherwise); kernel errors module code passes on keep
 their status.
+
+### Settings of a person
+
+A module may declare settings each person makes for themselves: one subtype of
+`base:PersonSettings` ([types](types.md#settings-and-configuration)). A person's settings are an
+ordinary object of that type, one per module, in the person's personal room: a room outside the
+tree under the root, made by the person's first `PUT /v1/settings/{module}`, where the kernel
+assigns the person `base:self` (`read`, `write`, `create`, `history` on the settings of every
+module). The person reads and writes the object like any other (`GET /v1/objects/{id}`, orders,
+`GET /v1/types/{type}/objects`, views, `grep`, the mount); the routes below are shorthands. An
+order creates settings only in a personal room that exists already (its id is `room` in
+`GET /v1/settings`).
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/settings` | the caller's settings of every active module that declares some: `[{"module", "type", "id", "version", "values", "room"?}]`; before the first write `id` is null, `version` 0 and `values` the defaults of the type (types declare none: `{}`); `room` once the caller's personal room exists |
+| `GET /v1/settings/{module}` | one of them |
+| `PUT /v1/settings/{module}` | `{"values": {…}, "expectVersion"?: n}`: one order of the caller, with the module's hooks, in one transaction. It makes the personal room and the object when they are missing, or updates the object; answers like `GET`. `values` are checked like an `update` against the type: attributes not named keep their values, `null` clears one. There is no delete: the object lasts as long as the account. `expectVersion` is the `version` read (0 before the first write) |
+
+A refused `PUT` leaves nothing behind, a personal room it would have made included. The writes of
+one person's settings take turns: of two first writes at once, the second updates the object the
+first made, or answers `version.changed` when it gave `expectVersion: 0`.
+
+Errors: `settings.no_type` (404: the module is unknown, not active or declares no settings),
+`settings.not_person` (409: the caller is an agent or a drone; they have no settings),
+`version.changed` (409: `expectVersion` does not match), and those of an `update` (values that do
+not fit the type, a hook refusing). In orders of the person: a second object of the same type in
+the room is `settings.exists` (409), any other type there `personal.type_not_allowed` (409), an
+assignment there `grant.reserved`, and `place`, `move`, a room `move` or a part-of link across the
+room's boundary `room.park_boundary`. Anyone else writing there gets `rights.denied` and learns
+nothing about the room.
+
+Nobody else reaches the settings through the kernel: not another person, not the tenant
+administrator or the guardian role, not a right at the root, not the look into park rooms
+(`GET /v1/park/{module}/objects`), not module code acting as its carrier. Nor does a block at the
+root take them from the person: unlike park rooms, the personal room is not covered by it. Module
+code sees a person's settings only of its own module: a handle of module code reads the settings
+of the person whose order it runs in for its own module only, and hooks of a module do not run on
+the settings of other modules (neither type hooks nor filter hooks).
+
+Values follow the limits of any attribute of the type; there is one settings object per person
+and module. The settings end with the account: deleting it (also as a part of another object)
+deletes the personal room and the settings; purging the account removes them for good (see the
+[operator](../operator/tokens-backup-fuse.md#backups)). When a module is deactivated or drops its
+type, the objects stay. The operator reads them in the database; secrets do not belong in
+settings.
+
+### Configuration of a module
+
+A module may declare its configuration in the tenant: one subtype of `base:ModuleConfig`. The
+tenant holds at most one live object of it: a second one is `config.exists` (409), also when two
+orders create one at the same time (one of them gets through). The module decides where the object
+lies (a room it declares under the root, not its park room); it is created by the module (an
+`activate` hook) or at the first write, never by the kernel. As it lies in the tree, tenant
+administrators (the guardian role) and rights at the root reach it as well; the module's profiles
+add who else reads or writes it. `colorScheme` links the color scheme chosen for the module; the
+kernel does not check what it points to (a module checks it in a hook), and deleting the target
+ends the link.
+
+`GET /v1/modules/{module}/config` answers the object (as `GET /v1/objects/{id}`) for a caller who
+may read it, `404 object.not_found` for everyone else and when there is none, and
+`404 config.no_type` for a module that is unknown, not active or declares no configuration.
 
 ### Pages of the user interface
 

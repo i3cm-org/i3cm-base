@@ -31,6 +31,9 @@ pub struct Access {
     /// Objects of the type may lie in a park room, which neither the guardian role nor a right at
     /// the root reaches: "everything" then means "everything under the root" (not for the kernel).
     pub parks: bool,
+    /// The caller's own room when objects of the type may lie there (nil otherwise): a block at
+    /// the root does not reach it.
+    pub personal: Uuid,
     /// Parts take the rights on their wholes: per group of placement origins
     /// (`whole:<reference>:<level>`), the rooms where a right on a whole type up the chain acts.
     pub wholes: Vec<WholeAccess>,
@@ -113,6 +116,9 @@ impl Store {
         }
         a.sets = ctx.subject.room_sets(art, t);
         a.parks = !ctx.subject.root.is_nil() && !ctx.subject.account.is_nil() && self.model.parkable(t);
+        if a.parks && (t == i3cm_core::catalog::ANY || self.model.is_settings(t) || t == ROOM) {
+            a.personal = ctx.subject.personal;
+        }
         if art == Art::Read && t == ROOM {
             a.own_rooms = ctx.subject.assigned_rooms.clone();
         }
@@ -160,9 +166,20 @@ impl Store {
         if a.sets.block.is_empty() {
             return String::new();
         }
-        // a block at the root covers everything, the park rooms outside it included
+        // a block at the root covers everything, the park rooms outside it included, but not the
+        // caller's own room
         if a.sets.block.contains(&a.root) {
-            return " AND false".to_string();
+            if a.personal.is_nil() {
+                return " AND false".to_string();
+            }
+            params.push(Box::new(vec![a.personal]));
+            let mut s = format!(" AND {}", placed_below(params.len()));
+            let rest: Vec<Uuid> = a.sets.block.iter().copied().filter(|r| *r != a.root).collect();
+            if !rest.is_empty() {
+                params.push(Box::new(rest));
+                s.push_str(&format!(" AND NOT {}", placed_below(params.len())));
+            }
+            return s;
         }
         params.push(Box::new(a.sets.block.clone()));
         format!(" AND NOT {}", placed_below(params.len()))
@@ -201,7 +218,8 @@ impl Store {
             // room, may be taken as if)
             out.push("true".to_string());
         } else if a.sets.all {
-            // under the root, and at the rooms outside it where a right of the guardian acts
+            // under the root, and at the rooms outside it where a right of the guardian acts (a park
+            // room, the person's own room)
             let mut rooms = vec![a.root];
             rooms.extend(a.sets.grant.iter().copied());
             params.push(Box::new(rooms));

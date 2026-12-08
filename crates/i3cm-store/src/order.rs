@@ -480,12 +480,30 @@ impl Store {
         }
     }
 
+    /// Execute an order inside an already open session (committed or aborted here), with the
+    /// hooks of module code where they are loaded. `ctx.order` is the caller's to fill.
+    pub async fn execute_in_session(&self, sess: crate::session::Session, ctx: &mut Ctx, order: &Order) -> Result<OrderResult> {
+        match self.order_runner() {
+            Some(r) => r.run_in(self, sess, ctx, order).await,
+            None => self.execute_plain_in(sess, ctx, order).await,
+        }
+    }
+
     /// Execute an order without hooks of module code.
     pub async fn execute_plain(&self, ctx: &mut Ctx, order: &Order) -> Result<OrderResult> {
         if order.ops.is_empty() {
             return Err(BaseError::invalid("order.empty", "order without operations"));
         }
-        let mut sess = self.begin(ctx, &crate::session::Audit::default()).await?;
+        let sess = self.begin(ctx, &crate::session::Audit::default()).await?;
+        self.execute_plain_in(sess, ctx, order).await
+    }
+
+    /// Execute an order without hooks of module code inside an open session.
+    pub async fn execute_plain_in(&self, mut sess: crate::session::Session, ctx: &mut Ctx, order: &Order) -> Result<OrderResult> {
+        if order.ops.is_empty() {
+            sess.abort().await;
+            return Err(BaseError::invalid("order.empty", "order without operations"));
+        }
         for (i, op) in order.ops.iter().enumerate() {
             if let Err(e) = sess.apply(self, ctx, op).await {
                 sess.discard_staged(self);
@@ -1666,6 +1684,24 @@ impl Exec<'_> {
         // order needs `place` in each room of the whole it does not lie in yet; checked
         // before anything is written
         let follow = def.part_of && rooms_b.iter().any(|r| !rooms_a.contains(r));
+        if def.part_of {
+            // a part lies where its whole lies: it does not cross between the tree, a park room
+            // and a person's personal room (an object without a room of its own yet takes the
+            // whole's), and into a personal room only settings follow
+            if !rooms_a.is_empty() {
+                let (from, to) = (self.zones_of_objects(&[a]).await?, self.zones_of_objects(&[b]).await?);
+                self.check_park_boundary(from, to, a).await?;
+            }
+            let own = self.personal_of_objects(&[b]).await?;
+            if !own.is_empty() {
+                for x in self.with_parts(a).await? {
+                    let explicit: Vec<String> = types_of(self.tx, tenant, x, None).await?.into_iter().filter(|(_, imp)| !*imp).map(|(t, _)| t).collect();
+                    for room in &own {
+                        self.check_personal(*room, &explicit, x).await?;
+                    }
+                }
+            }
+        }
         if follow {
             if !self.new_objects.contains(&a) {
                 for r in rooms_b.iter().filter(|r| !rooms_a.contains(r)) {
@@ -1729,6 +1765,10 @@ impl Exec<'_> {
             for module in self.parks_of_rooms(rooms).await? {
                 self.check_park_types(&module, &explicit)?;
             }
+        }
+        // a person's personal room: the person's settings only, one per module
+        for own in self.personal_of_rooms(rooms).await? {
+            self.check_personal(own, &explicit, id).await?;
         }
         for t in &explicit {
             if self.m.require_type(t)?.is_abstract {
@@ -1868,6 +1908,9 @@ impl Exec<'_> {
                         self.check_park_types(&module, [type_name])?;
                     }
                 }
+                for own in self.personal_of_objects(&[id]).await? {
+                    self.check_personal(own, [type_name], id).await?;
+                }
                 let (_, path) = self.live(id).await?;
                 let def = self.m.require_type(type_name)?;
                 if def.is_abstract {
@@ -2002,9 +2045,21 @@ impl Exec<'_> {
                 // it in one batch in id order (two deletes of overlapping cascades never wait on
                 // each other crosswise), then everything a reference of them ends at
                 let mut first = self.with_parts(id).await?;
-                first.extend(self.cascade_of(id).await?);
+                for x in first.clone() {
+                    first.extend(self.cascade_of(x).await?);
+                }
+                // the own rooms of the accounts among them (the object and its parts) end with
+                // them, unchecked, with what lies there
+                first.extend(self.personal_rooms_of(&first.clone()).await?);
                 self.lock(&first).await?;
                 self.lock_parts(&[id], true).await?;
+                // what lies in those rooms, read under the lock of the rooms: settings created in
+                // the meantime (an order holds the room while it creates there) are seen
+                let owners = self.with_parts(id).await?;
+                let own_rooms = self.personal_rooms_of(&owners).await?;
+                self.lock(&own_rooms).await?;
+                let own = self.personal_cascade(&own_rooms).await?;
+                self.lock(&own).await?;
                 let parts = self.with_parts(id).await?;
                 self.check_content_lease(&parts).await?;
                 let (_, path) = self.live(id).await?;
@@ -2088,7 +2143,15 @@ impl Exec<'_> {
                 // go with the delete
                 self.check_delete_locks(&all).await?;
                 // groups, memberships and assignments that end with it (room, group, account)
-                let cascade = self.cascade_of(id).await?;
+                // of the object and of each part (an account that is a part takes its assignments)
+                let mut cascade: Vec<Uuid> = vec![];
+                for x in &all {
+                    for y in self.cascade_of(*x).await? {
+                        if !own.contains(&y) && !cascade.contains(&y) {
+                            cascade.push(y);
+                        }
+                    }
+                }
                 if !cascade.is_empty() {
                     self.lock(&cascade).await?;
                     self.check_cascade(&cascade).await?;
@@ -2103,7 +2166,9 @@ impl Exec<'_> {
                     todo.extend(self.parts_of(x).await?);
                     self.end_references(x).await?;
                 }
-                for x in cascade {
+                // the row of the room stays: purging the account finds the room and its settings
+                // through it
+                for x in cascade.into_iter().chain(own) {
                     if state_of(self.tx, tenant, x, None).await?.is_none_or(|s| s.deleted.is_some()) {
                         continue;
                     }
@@ -2529,11 +2594,12 @@ impl Exec<'_> {
         let parts = self.with_parts(id).await?;
         self.lock_placing(&parts).await?;
         self.hold_target_room(target).await?;
-        let (from, to) = (self.parks_of_objects(&[id]).await?, self.parks_of_rooms(&[target]).await?);
-        self.check_park_boundary(from, to.clone(), id).await?;
+        // neither between the tree and a park room or a person's own room, nor between those
+        let (from, to) = (self.zones_of_objects(&[id]).await?, self.zones_of_rooms(&[target]).await?);
+        self.check_park_boundary(from, to, id).await?;
         if !self.ctx.subject.kernel() {
-            for module in &to {
-                self.check_park_types(module, types.keys())?;
+            for module in self.parks_of_rooms(&[target]).await? {
+                self.check_park_types(&module, types.keys())?;
             }
         }
         self.check_content_lease(&parts).await?;
@@ -2606,7 +2672,7 @@ impl Exec<'_> {
         self.hold_target_room(parent).await?;
         // a room of this order is created in its parent: only a later move is a crossing
         if !self.new_objects.contains(&child) {
-            let (from, to) = (self.parks_of_rooms(&[child]).await?, self.parks_of_rooms(&[parent]).await?);
+            let (from, to) = (self.zones_of_rooms(&[child]).await?, self.zones_of_rooms(&[parent]).await?);
             self.check_park_boundary(from, to, child).await?;
         }
         if !self.new_objects.contains(&child) && !self.store.readable_on(self.tx, self.ctx, child).await? {

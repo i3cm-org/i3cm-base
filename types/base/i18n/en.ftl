@@ -14,6 +14,10 @@ base-GroupMembership-name = Group membership
 base-GroupMembership-description = Membership in a group
 base-Room-name = Room { $name }
 base-Room-description = Room
+base-PersonSettings-name = Settings
+base-PersonSettings-description = Settings of a person for a module
+base-ModuleConfig-name = Configuration
+base-ModuleConfig-description = Configuration of a module in the tenant
 
 ## Default views (descriptions in Markdown; values are inserted as text)
 base-Person--view-description = Person { $firstName } **{ $lastName }**

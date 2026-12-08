@@ -212,6 +212,9 @@ CREATE TABLE IF NOT EXISTS generator_run (tenant_id uuid NOT NULL, generator_id 
 CREATE INDEX IF NOT EXISTS generator_run_open ON generator_run (due) WHERE done_at IS NULL;
 CREATE TABLE IF NOT EXISTS generator_notice (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, error jsonb NOT NULL, count int NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, generator_id));
 CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, name));
+-- the own room of a person account (outside the tree under the root), created at its first use
+CREATE TABLE IF NOT EXISTS person_room (tenant_id uuid NOT NULL, account uuid NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, account));
+CREATE UNIQUE INDEX IF NOT EXISTS person_room_room ON person_room (tenant_id, room_id);
 -- blobs per tenant by hash and size, counted: content rows (every version), autosave buffers and valid pickup tickets
 CREATE TABLE IF NOT EXISTS tenant_blob (tenant_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, refs bigint NOT NULL DEFAULT 0, stored_at timestamptz NOT NULL DEFAULT now(), unref_at timestamptz, PRIMARY KEY (tenant_id, sha256, size));
 CREATE INDEX IF NOT EXISTS tenant_blob_orphans ON tenant_blob (tenant_id, unref_at) WHERE refs = 0;
@@ -363,6 +366,45 @@ pub fn expected_columns(m: &Model) -> Vec<(String, String, &'static str)> {
     }).collect()
 }
 
+/// Prefix of the unique indexes that keep one live configuration per tenant: a violation of one of
+/// them is `config.exists`.
+pub const CONFIG_INDEX_PREFIX: &str = "config_one_";
+
+/// Name of the configuration index of a type table: the prefix and a hash of the table, so the
+/// name stays whole within the 63 bytes of a PostgreSQL identifier for any type name.
+pub fn config_index_name(table: &str) -> String {
+    let h = <sha2::Sha256 as sha2::Digest>::digest(table.as_bytes());
+    format!("{CONFIG_INDEX_PREFIX}{}", &hex::encode(h)[..24])
+}
+
+/// The configuration types (strict subtypes of `base:ModuleConfig`) with their table and index.
+pub fn config_indexes(m: &Model) -> Vec<(String, String, String)> {
+    m.catalog
+        .types
+        .iter()
+        .filter(|t| t.name != i3cm_core::catalog::MODULE_CONFIG && m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG))
+        .map(|t| {
+            let tb = type_table(t);
+            let ix = config_index_name(&tb);
+            (t.name.clone(), tb, ix)
+        })
+        .collect()
+}
+
+/// The statement making the configuration index of `t` (none for other types). It does not fail
+/// where a tenant holds two live configurations: that would stop the start of every tenant.
+fn config_index_ddl(m: &Model, t: &TypeDef) -> Option<String> {
+    if t.name == i3cm_core::catalog::MODULE_CONFIG || !m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG) {
+        return None;
+    }
+    let tb = type_table(t);
+    Some(format!(
+        "DO $$ BEGIN CREATE UNIQUE INDEX IF NOT EXISTS {} ON {tb} (tenant_id) WHERE valid_to IS NULL AND deleted_at IS NULL; \
+         EXCEPTION WHEN unique_violation THEN NULL; END $$",
+        config_index_name(&tb)
+    ))
+}
+
 pub fn catalog_ddl(m: &Model) -> Vec<String> {
     let mut out: Vec<String> = STATE_FUNCTIONS.iter().map(|f| f.to_string()).collect();
     for t in &m.catalog.types {
@@ -373,6 +415,13 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         out.push(format!("CREATE UNIQUE INDEX IF NOT EXISTS {tb}_cur ON {tb} (tenant_id, object_id) WHERE valid_to IS NULL"));
         // default order of lists (and keyset paging over it)
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_order ON {tb} (tenant_id, valid_from, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL"));
+        // one live configuration of a module per tenant (`config.exists`): of two orders creating
+        // one at the same time, one gets through. Where a tenant already holds two, the index
+        // cannot be made: the statement leaves it out, and every start tries again and names the
+        // tenants (`Store::check_config_indexes`)
+        if let Some(stmt) = config_index_ddl(m, t) {
+            out.push(stmt);
+        }
         for a in &t.attributes {
             let sql = Col::of(&a.vt).sql(a.list);
             out.push(add_column(&tb, &a.name, sql));
@@ -519,4 +568,19 @@ pub fn statements(script: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_index_names_stay_whole() {
+        let long = format!("t_{}_{}", "n".repeat(60), "Config".repeat(20));
+        for table in ["t_x_Config", long.as_str()] {
+            let name = config_index_name(table);
+            assert!(name.starts_with(CONFIG_INDEX_PREFIX) && name.len() <= 63, "{name}");
+        }
+        assert_ne!(config_index_name("t_a_Config"), config_index_name("t_b_Config"));
+    }
 }

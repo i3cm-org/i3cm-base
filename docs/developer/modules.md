@@ -60,7 +60,7 @@ module name given twice stops with `typecat.duplicate_module`.
 rooms, parents first.
 
 Every module also gets a park room, a room outside the tree under the root, for what the module
-keeps for itself (templates, settings). Rooms below it are declared with the prefix `park/`
+keeps for itself (templates, data of its own). Rooms below it are declared with the prefix `park/`
 (`"park/templates"`). `park` names the types that may lie there besides rooms, groups,
 memberships and assignments; they belong to the module itself or to a module in `requires`
 (`park.bad_type`):
@@ -81,7 +81,47 @@ assigns each carrier's profiles at the park room as well, so a carrier's rights 
 
 A right in a profile names its room as `"root"`, a declared path, `"park"` (or a path under it), or
 a room of a module in `requires`. A right without `room` has no fixed room: it acts only at the
-room where its profile is assigned.
+room where its profile is assigned. `assign` says who a profile is meant for: `"person"` (the
+default), `"account"` (drones, workers, carriers) or `"data"` (assigned by module code from data,
+not by hand); any other value is `profile.bad_assign`. It is a hint for user interfaces (the
+generic user administration is to offer only `person` profiles); the kernel does not check it
+when a profile is assigned. A module's profile does not include `base:self`, the person's own
+profile, and its carriers do not hold it (`profile.reserved`).
+
+### Settings, configuration and color
+
+A module declares at most one subtype of `base:PersonSettings` (what each person sets for the
+module, `settings.multiple` for a second) and at most one of `base:ModuleConfig` (the module's
+configuration in the tenant, `config.multiple`); see [types](types.md#settings-and-configuration)
+and the [API](api.md#settings-of-a-person).
+
+Module code reads the settings of the person who made the request with `person-settings()`
+(0.10.0, [module code](#module-code-webassembly)): those of its own module only. Its handles also
+read them like any object, and only those of its own module: in an order of the person (an
+operation the person runs, a hook in the person's order) a handle reads the person's settings of
+its module, never those of other modules, and hooks of a module do not run on other modules'
+settings. A carrier's handle (after `impersonate`, in schedules) does not reach the personal room. A hook on the settings type sees the values of the order it runs in
+(`PUT /v1/settings/{module}` runs the module's hooks).
+
+The configuration lies in a room the module declares under the root (not in its park room, where
+only the module's carrier writes); an `activate` hook may create it. It is an ordinary object:
+tenant administrators and rights at the root reach it, and the module's profiles say who else
+reads or writes it. Name both types in such a profile, the module's subtype and
+`base:ModuleConfig` (`types: ["demo:Config", "base:ModuleConfig"]`): a right covers only the part
+of the type it names, and `colorScheme` belongs to the `base:ModuleConfig` part. Module code reads
+the configuration like any other object, with the rights of its handle. The kernel does not check
+what `colorScheme` points to. A module that wants a particular kind of target checks it in a
+`before` hook on linking `colorScheme` of its configuration type, as the example module does
+(`{ type: "example:Config", on: "link", end: "colorScheme", phase: "before", op: "checkScheme" }`).
+
+```ts
+export const color = { start: 7 };
+```
+
+`color.start` is the number in the color scheme the module starts at, an integer from 0
+(`color.bad_start` otherwise); without it 0. The kernel does not check it against the length of a
+scheme: after the scheme's last number the colors go on at 0. The catalog carries `color` when the
+module names it, `GET /v1/modules` always (`{"start": 0}` by default).
 
 ### Placement rules
 
@@ -415,6 +455,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `upload(ticket)` | the bytes of a pickup ticket (`tk_…`) without using it up, e.g. one a client handed to an operation |
 | `content-ticket(id)` | a fresh pickup ticket for the content of an object the identity may read (0.8.0) |
 | `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore", "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor` (a page can be shorter and still carry `next`); child rooms only under `rooms`, with the first page, at most 500 (`roomsMore` when there are more) (0.6.6) |
+| `person-settings()` | the settings of the person who made the request, for the calling module only (0.10.0): JSON `{"module", "type", "id", "version", "values"}` as `GET /v1/settings/{module}` answers (`id` null, `version` 0 and `values` `{}` before the person first wrote them), read on the order's connection with the handle's rights. Errors: `settings.not_person` (409) when the handle's account is no person (an agent, a drone, a carrier after `impersonate`), `settings.not_requested` (409) when the code does not run in a request of the person (schedules, generators), `settings.no_type` (404) when the module declares no settings |
 | `qr(request)` | a QR code as SVG (0.10.0), as `POST /v1/qr`: `request` is JSON with exactly one of `{"text", "ecLevel"?}` and `{"girocode": {"name", "iban", "bic"?, "amount"?, "purpose"?, "reference"?, "remittance"?, "info"?}}` (a SEPA credit transfer, EPC069-12), the answer the SVG. Reads and writes nothing, needs no right; errors as the route (`qr.bad_iban`, `qr.bad_amount`, `qr.too_large`, …; a request over 16 KiB is `qr.too_large`); fields, limits and errors in [QR codes](api.md#qr-codes) |
 | `search(request)` | full-text search (0.9.0) with the rights of the handle, as `GET /v1/search`: `request` is JSON `{"q", "types": [...], "room", "where", "cfg", "limit", "after", "prefix", "all"}` (only `q` is needed), the answer the JSON of the route with the marker of the next page in `next` (pass it as `after`). Unlike the route, module code finds the types without a default view too (`all` is `true` unless it sends `false`), and its hits carry no `defaultViews`. The index holds committed writes: what the open order wrote is found only after its commit. Errors as the route (`search.missing_query`, `value.out_of_range`, …; `search.bad_request` for a request that is not JSON) |
 | `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
@@ -436,7 +477,7 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.10.0` (kernel 0.12.2): it adds `qr`, and `may` takes a third
+The WIT package is `i3cm:module@0.10.0` (kernel 0.12.2): it adds `qr` and `person-settings`, and `may` takes a third
 parameter, the fallback room of `create@ns:Type` asked on a model object (`option<string>`: a room
 id or the path of a room of the module; an unknown path is `room.unknown`; other arts ignore it);
 `create@ns:Type` on an object that is not a room has a **changed meaning** (below). 0.9.0 (kernel
@@ -447,8 +488,8 @@ the meaning of `may` they were built for (the kernel offers `wit/compat/module-0
 `wit/compat/module-0.8.0.wit`, `wit/compat/module-0.7.0.wit` and `wit/compat/module-0.6.6.wit`
 beside 0.10.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
 and a 0.7.0 worker input `upload` is a ticket. Move a module to 0.8.0 when it uses
-`content-ticket`, to 0.9.0 when it uses `search`, to 0.10.0 when it uses `qr` or the fallback room
-of `may`.
+`content-ticket`, to 0.9.0 when it uses `search`, to 0.10.0 when it uses `qr`, `person-settings`
+or the fallback room of `may`.
 Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`

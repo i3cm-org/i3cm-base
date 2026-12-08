@@ -1576,7 +1576,12 @@ impl Store {
         .await
         .map_err(db)?
         .iter()
-        .map(|r| serde_json::json!({"name": r.get::<_, String>(0), "guardian": r.get::<_, bool>(1), "includes": r.get::<_, Vec<String>>(2)}))
+        .map(|r| {
+            let name: String = r.get(0);
+            // who the profile is meant for, as its module declares it (`person` when not given)
+            let assign = self.model.profiles().find(|p| p.name == name).map(|p| p.assign().to_string()).unwrap_or_else(|| "person".into());
+            serde_json::json!({"name": name, "guardian": r.get::<_, bool>(1), "includes": r.get::<_, Vec<String>>(2), "assign": assign})
+        })
         .collect())
     }
 }

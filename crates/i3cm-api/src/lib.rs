@@ -91,7 +91,9 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
         None => session::cookie_token(h).ok_or_else(|| BaseError::new(ErrorKind::Unauthenticated, "auth.missing_token", "bearer token or device cookie required"))?,
     };
     let auth = s.authenticate(&token).await?;
-    let ctx = s.ctx(auth.tenant, auth.account).await?;
+    let mut ctx = s.ctx(auth.tenant, auth.account).await?;
+    // the account asks itself (not module code in its name)
+    ctx.requested = true;
     let lang = s.i18n.pick(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
     Ok(Req { ctx, lang, auth })
 }
@@ -212,6 +214,9 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .route("/v1/aspects/{a}/function", post(aspect_function))
         .route("/v1/modules/{m}/schedules/{op}/run", post(schedule_run))
         .route("/v1/modules/{m}/sources", get(module_sources))
+        .route("/v1/modules/{m}/config", get(module_config))
+        .route("/v1/settings", get(settings_all))
+        .route("/v1/settings/{m}", get(settings_one).put(put_settings))
         .route("/v1/catalog/check", post(catalog_check))
         .route("/v1/workers/{name}/preview", post(worker_preview))
         .route("/v1/workers/{name}/package", get(worker_package))
@@ -792,6 +797,11 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
             };
             json!({
                 "name": x.name, "requires": x.requires, "mandatory": if x.name == "base" { i3cm_core::catalog::Mandatory::Yes } else { x.mandatory }, "developmentOnly": x.development_only,
+                // the module's start number in the color scheme (0 when it names none)
+                "color": { "start": x.color.unwrap_or_default().start },
+                // the types of its settings per person and of its configuration in the tenant
+                "settingsType": m.store.model.settings_type(&x.name),
+                "configType": m.store.model.config_type(&x.name),
                 "active": !r.ctx.inactive.contains(&x.name),
                 // operations a caller may start (those for hooks only are not)
                 "operations": x.operations.iter().filter(|o| !o.hook_only).map(|o| o.name.clone()).collect::<Vec<_>>(),
@@ -828,6 +838,48 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
         json!({ "name": n.name, "loaded": false, "active": false, "loadError": err })
     }));
     Ok(Json(json!(list)))
+}
+
+/// `GET /v1/settings`: the caller's settings of every active module that declares some.
+async fn settings_all(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&m.store, &h).await?;
+    Ok(Json(Value::Array(m.store.settings_all(&r.ctx, &r.lang).await?)))
+}
+
+/// `GET /v1/settings/{module}`: the caller's settings of one module (`version: 0` before the
+/// first write).
+async fn settings_one(State(m): State<Mods>, h: HeaderMap, Path(module): Path<String>) -> R<Json<Value>> {
+    let r = auth(&m.store, &h).await?;
+    Ok(Json(m.store.settings_one(&r.ctx, &module, &r.lang).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsBody {
+    #[serde(default)]
+    values: Map<String, Value>,
+    #[serde(rename = "expectVersion", default)]
+    expect_version: Option<i64>,
+}
+
+/// `PUT /v1/settings/{module}`: write the caller's settings of one module, as an order of the
+/// caller (hooks run; the values are checked like an update). Makes the caller's own room and
+/// the settings object at the first write.
+async fn put_settings(State(m): State<Mods>, h: HeaderMap, Path(module): Path<String>, Json(b): Json<SettingsBody>) -> R<Json<Value>> {
+    let r = auth(&m.store, &h).await?;
+    // an unknown module answers before a room is made
+    m.store.settings_one(&r.ctx, &module, &r.lang).await?;
+    m.store.put_settings(&r.ctx, &module, b.values, b.expect_version).await?;
+    // the rights at a room made just now come with a fresh context
+    let ctx = m.store.ctx(r.ctx.tenant, r.ctx.me()).await?;
+    Ok(Json(m.store.settings_one(&ctx, &module, &r.lang).await?))
+}
+
+/// `GET /v1/modules/{module}/config`: the module's configuration in the tenant, for those who
+/// may read it (404 for everyone else).
+async fn module_config(State(m): State<Mods>, h: HeaderMap, Path(module): Path<String>) -> R<Json<Value>> {
+    let r = auth(&m.store, &h).await?;
+    Ok(Json(serde_json::to_value(m.store.module_config(&r.ctx, &module, &r.lang).await?).unwrap_or_default()))
 }
 
 /// Studio: check uploaded module sources; development tenants only, for guardians
