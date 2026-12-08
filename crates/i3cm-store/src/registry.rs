@@ -31,12 +31,6 @@ const MODULE_PARK: &str = "base:Module.park";
 const PROFILE_MODULE: &str = "base:Profile.module";
 const REGISTERED_MODULE: &str = "base:Registered.module";
 
-/// The hash over a module's placement rules and assurances (`rulesHash`). Modules declare none
-/// yet, so it is the hash of an empty rule set for every module.
-pub fn rules_hash(_m: &Module) -> String {
-    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(br#"{"assurances":[],"placements":[]}"#))
-}
-
 /// The values of `base:Profile` for a profile as the package declares it.
 fn profile_values(p: &ProfileDef) -> Map<String, Value> {
     let mut includes = p.includes.clone();
@@ -147,7 +141,8 @@ impl Store {
         want.insert("version".into(), json!(version));
         want.insert("packageSha256".into(), json!(sha));
         want.insert("mandatory".into(), json!(self.model.is_default_module(name)));
-        want.insert("rulesHash".into(), json!(rules_hash(m)));
+        // `rulesHash` is the rules run's: it records what the tenant applied, not what the
+        // package declares (see `rules_run`)
         let have = self.live_by(sess.client(), tenant, MODULE, "name", name, false).await?;
         let module = match have.get(name) {
             Some((id, row)) => {

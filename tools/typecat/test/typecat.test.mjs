@@ -784,6 +784,47 @@ test("pages: declared in module.ts, checked, with their templates", () => {
   assert.deepEqual(checkUi(noMain).map((i) => [i.error_id, i.severity]), [["page.no_main", "warning"]]);
 });
 
+test("placement rules and assurances: data ends on rooms, one step, a fallback", async () => {
+  const { checkPlacementWarnings } = await import("../typecat.mjs");
+  const mkRepo = (rules) => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-rules-"));
+    fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "i3cm/module.ts"),
+      `export const module = { name: "pr", requires: ["base"] };\nexport const rooms = ["pr", "pr/archive"];\n` +
+      `export const profiles = [{ name: "guest", rights: [{ sign: "+", art: ["read"], types: ["pr:Doc", "pr:Project"] }] }, { name: "worker", rights: [{ sign: "+", art: ["place"], types: ["pr:Project"], room: "pr" }] }];\n` +
+      `export const carriers = [{ name: "pr-carrier", profiles: ["worker"] }];\n` + rules);
+    fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"),
+      `import { ns, Ref } from "@i3cm/lib";\nimport { Room } from "@i3cm/base";\n` +
+      `@ns("pr") export class Project { status?: string; room?: Ref<Room, "prProjects">; contracts?: Ref<Room, "prContracts">; parent?: Ref<Project, "children">; }\n` +
+      `@ns("pr") export class Doc { project?: Ref<Project, "docs">; }\n`);
+    return repo;
+  };
+  const build = (p, a = []) => buildCatalog(typesDir, { modules: [mkRepo(`export const placements = ${JSON.stringify(p)};\nexport const assurances = ${JSON.stringify(a)};\n`)] });
+  const fails = (p, a, id, field) => assert.throws(() => build(p, a), (e) => e.id === id && (field === undefined || e.params.field === field), `${id} ${JSON.stringify(p)} ${JSON.stringify(a)}`);
+  const cat = build(
+    [{ name: "archive", type: "pr:Project", on: "status", is: ["archived"], action: "reparent", room: "room", target: "@pr/archive", fallback: "@pr" },
+     { name: "docs", type: "pr:Doc", on: "project", action: "place", target: "project.room", fallback: "@pr" }],
+    [{ name: "inside", per: "pr:Project", room: "room", requires: "contracts" }]);
+  const m = cat.modules.find((x) => x.name === "pr");
+  assert.equal(m.placements.length, 2);
+  assert.equal(m.assurances.length, 1);
+  assert.equal(buildCatalog(typesDir).modules.find((x) => x.name === "base").placements, undefined, "a module without rules carries no key");
+  // a lookup end (the room's side, the project's children) in target, room and leave
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "children", fallback: "@pr" }], [], "placement.bad_target", "target");
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "reparent", room: "children", target: "@pr/archive", fallback: "@pr" }], [], "placement.bad_target", "room");
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "room", leave: "children", fallback: "@pr" }], [], "placement.bad_target", "leave");
+  fails([{ name: "x", type: "pr:Doc", on: "project", action: "place", target: "project.parent.room", fallback: "@pr" }], [], "placement.bad_target", "target");
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "@park", fallback: "@pr" }], [], "placement.bad_target");
+  fails([{ name: "x", type: "pr:Project", on: "children", action: "place", target: "room", fallback: "@pr" }], [], "placement.trigger_not_datum");
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "room" }], [], "placement.no_fallback");
+  fails([], [{ name: "a", per: "pr:Project", room: "children", requires: "contracts" }], "assurance.bad_reference");
+  fails([], [{ name: "a", per: "pr:Project", room: "room", profile: "worker", excludes: "contracts" }], "assurance.broken_by_profile");
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "contracts", fallback: "@pr" }], [{ name: "a", per: "pr:Project", room: "room", profile: "guest", excludes: "contracts" }], "assurance.broken_by_rule");
+  // warnings: no carrier may place documents
+  const w = checkPlacementWarnings(cat);
+  assert.ok(w.some((i) => i.error_id === "placement.no_carrier_right" && i.params.rule === "pr:docs"), JSON.stringify(w));
+});
+
 // ---- bundling published packages into the image (deploy/modules.lock.json) ----
 import { bundle, readLock } from "../bundle.mjs";
 

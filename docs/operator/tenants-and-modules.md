@@ -234,6 +234,62 @@ its held modules) that fails as a whole leaves the tenant open.
 
 The next start repeats an incomplete sync; the operator repeats it at once (below).
 
+**Lifecycle hooks in sections.** A lifecycle hook with much to do runs in sections, each an order
+of its own; while a hook has sections left, the module waits (`module.upgrade_pending`). After a
+restart the next sync continues the hook where it stopped. If the module's new code no longer
+declares that hook, the sync fails with `module.section_hook_gone`; if a newer version arrives
+meanwhile, the unfinished sections are dropped and the newer version's hooks run from the start.
+
+### Placement rules of a module
+
+When a module version changes its placement rules, assurances or rooms (also when it drops all
+its rules), the sync applies them to the stock of each tenant after the modules are synced; an
+activation of such a module applies them at its end. The run goes in batches of 1,000 objects,
+each its own order in the history (`function` `rules`, the module's carrier as identity; batches
+that change nothing leave no order), each taking the tenant's sync lock on its own, so a waiting
+sync gets its turn between two batches; the assurance pass at the end only reads. The sync's
+result names the run (`<module>: placement rules applied (N objects)`; N counts the objects each
+pass went over, so an object can count more than once).
+
+Until the run of a tenant is done, the module's operations, its schedules, its hooks in others'
+orders and writers of its types (and of the types its rules look at) there answer
+`module.upgrade_pending`; reads go on. The tenant's sync record stays incomplete until the run is
+done, so a run cut short (a deploy stops the container, a batch fails) starts over at the next
+start or with the scheduler's retry; it finds what it already wrote. An activation whose rules run
+fails answers the error, but the module is active and waits until a sync applies its rules.
+
+When a tenant's stock breaks an assurance, the module stays held there and the other tenants go
+on. The failure (`module.assurance_failed` in the job's `tenants[].failed` of
+`GET /v1/operator/modules/sync/{job}`, and in the log) carries the broken check under `cause`:
+`assurance`, `id` (the object), `room`, and `reason`. For `excludes`, have the tenant
+administrator end the assignment or group membership that breaks it; that is still possible while
+the module is held. For `requires`, set the object's room end with `repair room-end` (below). Held
+modules are retried by the scheduler at most every five minutes, and each retry runs the module's
+rules over the whole stock again; to retry at once, use the forced sync (below).
+
+A reference a placement rule or assurance reads rooms from (a room end) is set only by its module.
+When one is wrong and the module offers no operation to fix it (a `requires` assurance holds the
+module, a rule keeps answering `placement.no_target`, an end points at a wrong room), repair it:
+
+```sh
+i3cm-server repair room-end --tenant T --object ID --end room --room ROOM --who "J. Doe" --reason "wrong project room"
+i3cm-server repair room-end --tenant T --object ID --end room --clear --who "J. Doe" --reason "room deleted"
+```
+
+`--tenant` is the tenant's name. `--end` names the end as seen from `--object`; for a rule reading
+`end.end2`, repair `end2` on the object reached. Either `--room` or `--clear` is required. The
+repair runs as the kernel, so the rights and a waiting or held module do not stop it. It needs the
+same database and catalog settings as `purge-object`, and it prints the result as JSON (`txn`,
+`object`, `end`, `before`, `room`, `movements`). It is one order of its own (`function` `repair`
+in the history, an audit line `repair.room_end` with who, why and the rooms before), and the rules
+are evaluated again at its end. It refuses an empty `--who` or `--reason`
+(`repair.reason_required`), an end that no rule or assurance reads (`repair.not_a_room_end`), an
+unknown object (`object.not_found`), a room that is not a live room or is the root
+(`repair.bad_room`), a room on the other side of the park boundary than the object
+(`room.park_boundary`), a room at or above where a `reparent` rule hangs the object's room
+(`room.cycle`), and, like any order, a broken assurance or a rule that cannot follow; then nothing
+changes. There is no HTTP route for it yet.
+
 ### Status and a forced sync
 
 These calls belong to the operator surface (next section) and answer for **the container that

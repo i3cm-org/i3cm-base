@@ -58,7 +58,7 @@ pub(crate) struct State {
     /// Per room in `rooms`, that room and its ancestors, root first.
     pub places: Vec<Vec<Uuid>>,
     /// Per room in `rooms`, the origins of the placements there (`''` its own,
-    /// `whole:<reference>:<level>` through a whole).
+    /// `whole:<reference>:<level>` through a whole, `rule:<module>:<rule>` by a placement rule).
     pub origins: Vec<Vec<String>>,
 }
 
@@ -208,9 +208,15 @@ pub struct Placement {
     pub origin: String,
 }
 
-/// The origin of a placement as the view names it: `own` or `whole`.
+/// The origin of a placement as the view names it: `own`, `whole` or `rule`.
 pub fn placement_origin(origin: &str) -> &'static str {
-    if origin.starts_with("whole") { "whole" } else { "own" }
+    if origin.starts_with("whole") {
+        "whole"
+    } else if origin.starts_with("rule:") {
+        "rule"
+    } else {
+        "own"
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -56,6 +56,20 @@ struct State {
     answer: Option<serde_json::Value>,
     /// Objects whose full-text index rows are rewritten at the end of the order.
     searched: BTreeSet<Uuid>,
+    /// Operations ran since the placement rules were last evaluated.
+    rules_dirty: bool,
+    /// Placements the kernel wrote for the order (rules, parts following their wholes).
+    movements: u64,
+}
+
+/// Work on the order's state outside a single operation.
+enum ExecTask<'a> {
+    /// The placement rules and assurances for what the order wrote (lifecycle order or not).
+    Settle(bool),
+    /// A rules run over objects for a module's rules.
+    Batch(&'a str, &'a [Uuid], crate::order::RulesMode),
+    /// The assurances of a module for objects.
+    Assure(&'a str, &'a [Uuid]),
 }
 
 /// A filter event recorded while an order runs (written in `before_commit`).
@@ -259,6 +273,7 @@ impl Session {
         let client = self.client.as_ref().expect("session is open");
         let admin_before = st.admin_before;
         let (marked, staged, freed_before, events, answer) = (st.marked, st.staged, st.freed, st.events, st.answer);
+        let movements = st.movements;
         let mut ex = Exec {
             store,
             tx: client,
@@ -280,6 +295,7 @@ impl Session {
             bumped: st.bumped,
             to_freeze: st.to_freeze,
             searched: st.searched,
+            moved: std::sync::atomic::AtomicU64::new(0),
             unnamed: st.unnamed,
         };
         let mut res = ex.apply(op).await;
@@ -296,7 +312,8 @@ impl Session {
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, searched: ex.searched, limits_checked: ex.limits_checked, unnamed: ex.unnamed };
+        let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, searched: ex.searched, limits_checked: ex.limits_checked, unnamed: ex.unnamed, rules_dirty: true, movements };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -337,8 +354,132 @@ impl Session {
         Ok(store.model.set_is_a(set.keys(), "base:Carrier") || store.model.set_is_a(set.keys(), crate::order::GROUP_MEMBERSHIP))
     }
 
+    /// Evaluate the placement rules for what the order wrote since they last ran, then check the
+    /// assurances (after the operations and their hooks, before commit hooks and the end-state
+    /// checks). Writers of a module whose rules wait for their run are turned away
+    /// (`module.upgrade_pending`), except in orders of lifecycle hooks and rules runs.
+    pub async fn settle_rules(&mut self, store: &Store, ctx: &mut Ctx) -> Result<()> {
+        if !self.state.rules_dirty {
+            return Ok(());
+        }
+        let lifecycle = self.lifecycle;
+        self.run_exec(store, ctx, ExecTask::Settle(lifecycle))
+            .await?;
+        self.state.rules_dirty = false;
+        Ok(())
+    }
+
+    /// A rules run over `ids` for the rules of `module`, with the module's carrier as `ctx`.
+    pub(crate) async fn rules_batch(
+        &mut self,
+        store: &Store,
+        ctx: &mut Ctx,
+        module: &str,
+        ids: &[Uuid],
+        mode: crate::order::RulesMode,
+    ) -> Result<()> {
+        self.run_exec(store, ctx, ExecTask::Batch(module, ids, mode))
+            .await?;
+        self.state.rules_dirty = false;
+        Ok(())
+    }
+
+    /// Check the assurances of `module` for the objects `ids` (a rules run).
+    pub(crate) async fn assure_batch(
+        &mut self,
+        store: &Store,
+        ctx: &mut Ctx,
+        module: &str,
+        ids: &[Uuid],
+    ) -> Result<()> {
+        self.run_exec(store, ctx, ExecTask::Assure(module, ids))
+            .await?;
+        self.state.rules_dirty = false;
+        Ok(())
+    }
+
+    /// Run `f` on an executor of this session's state (outside a single operation).
+    async fn run_exec(&mut self, store: &Store, ctx: &mut Ctx, task: ExecTask<'_>) -> Result<()> {
+        let st = std::mem::take(&mut self.state);
+        let client = self.client.as_ref().expect("session is open");
+        let (marked, staged, freed, events, answer, admin_before, movements) = (
+            st.marked,
+            st.staged,
+            st.freed,
+            st.events,
+            st.answer,
+            st.admin_before,
+            st.movements,
+        );
+        let mut ex = Exec {
+            store,
+            tx: client,
+            m: &store.model,
+            ctx,
+            txn: self.txn,
+            local: st.local,
+            new_objects: st.new_objects,
+            touched: st.touched,
+            limits_checked: st.limits_checked,
+            ends: st.ends,
+            detached: st.detached,
+            links: st.links,
+            unlinked: st.unlinked,
+            inline_limit: self.inline_limit,
+            warnings: st.warnings,
+            promote: st.promote,
+            locked: st.locked,
+            bumped: st.bumped,
+            to_freeze: st.to_freeze,
+            searched: st.searched,
+            moved: std::sync::atomic::AtomicU64::new(0),
+            unnamed: st.unnamed,
+        };
+        let res = match task {
+            ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
+            ExecTask::Batch(module, ids, mode) => ex.rules_batch(module, ids, mode).await,
+            ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
+        };
+        self.txn = ex.txn;
+        let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);
+        self.state = State {
+            marked,
+            staged,
+            freed,
+            events,
+            answer,
+            local: ex.local,
+            new_objects: ex.new_objects,
+            touched: ex.touched,
+            ends: ex.ends,
+            detached: ex.detached,
+            links: ex.links,
+            unlinked: ex.unlinked,
+            admin_before,
+            warnings: ex.warnings,
+            promote: ex.promote,
+            locked: ex.locked,
+            bumped: ex.bumped,
+            to_freeze: ex.to_freeze,
+            searched: ex.searched,
+            limits_checked: ex.limits_checked,
+            unnamed: ex.unnamed,
+            rules_dirty: true,
+            movements,
+        };
+        res
+    }
+
     /// Check the end state, then commit (or roll back for a dry run).
     pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
+        if self.state.rules_dirty {
+            if let Err(e) = self.settle_rules(store, ctx).await {
+                self.discard_staged(store);
+                self.abort().await;
+                return Err(e);
+            }
+        }
+        let movements = self.state.movements;
         let st = std::mem::take(&mut self.state);
         let client = self.client.take().expect("session is open");
         let admin_before = st.admin_before;
@@ -380,6 +521,7 @@ impl Session {
                 bumped: st.bumped,
                 to_freeze: st.to_freeze,
                 searched: BTreeSet::new(),
+                moved: std::sync::atomic::AtomicU64::new(0),
                 unnamed: st.unnamed,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
@@ -419,7 +561,7 @@ impl Session {
         };
         match res {
             Ok(()) if commit => {
-                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report };
+                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report, movements };
                 // the full-text index of what the order changed, from its end state, in the same
                 // transaction (after the last hook and the end-state checks, before the commit
                 // number)
@@ -438,13 +580,14 @@ impl Session {
                 }
                 discard(store, &promote);
                 store.note_commit();
+                crate::order::count_movements(movements);
                 Ok(result)
             }
             Ok(()) => {
                 client.batch_execute("ROLLBACK").await.map_err(db)?;
                 discard(store, &promote);
                 drop_staged(store);
-                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report })
+                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report, movements })
             }
             Err(e) => {
                 let _ = client.batch_execute("ROLLBACK").await;

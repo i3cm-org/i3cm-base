@@ -215,8 +215,9 @@ belongs together goes into one order.
 **Like another object.** Instead of `room`, `create` takes `"sameRoomsAs": "<id>"` or
 `"sameRoomsAs": {"of": "<id>", "fallback": "<room id>"}` (other keys are refused); `<id>` is an
 object id or the `ref` of an object created earlier in the order. The new object lies in every room
-the model object lies in of its own (not those it has through a whole), and needs `create` in each
-of them. A model object with no room of its own gives the `fallback` room, without one 409
+the model object lies in of its own (not those it has through a whole or by a placement rule), and
+needs `create` in each of them; the copies are ordinary placements of the new object (a placement
+rule that holds for it places it again on its own). A model object with no room of its own gives the `fallback` room, without one 409
 `create.no_rooms`. `"sameWholeAs": "<id>"` makes the new object a part of the whole (or each whole)
 of the model object (`@partOf`), over the same reference, or over the one part reference that fits
 the new object and the whole (else 400 `create.no_part_reference`), with the rights of an ordinary
@@ -462,8 +463,10 @@ object, read by a caller who may hide it, carries `hidden` (see [Hiding](#hiding
 `rooms` names the rooms the object lies in that the caller may read (a version read with `?at=`
 names all of them). `room` is kept for now as the first of them; read `rooms`. When the caller may read none of the
 rooms, `rooms` is empty and `room` is `null`. `placements` names, for the same readable rooms, why
-the object lies there: `origin` `own` (a placement of its own: created, placed or moved there) or
-`whole` (it lies there because its whole does, see [Parts](#parts)).
+the object lies there: `origin` `own` (a placement of its own: created, placed or moved there, also
+a fallback room a placement rule chose), `whole` (it lies there because its whole does, see
+[Parts](#parts)) or `rule` (a module's placement rule put it there, see
+[Placement rules and assurances](#placement-rules-and-assurances); it ends with the rule).
 A room with both appears twice (in no particular order); `rooms` stays as it is.
 `content` is `{"sha256", "size", "mediaType", "filename"}` when the object has content; `texts`
 names the text types it has. Lists (`GET /v1/types/{type}/objects`, `…/ends/{end}`,
@@ -600,7 +603,7 @@ fresh key with every order.
 | `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room` and `profileRooms` (`?carrier=` filters), end one (an order deleting it) |
 | `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token; see Tokens |
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
-| `GET /v1/metrics` | requests served by this server process |
+| `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token |
 | `GET /v1/version` | version and source revision, no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
@@ -983,7 +986,8 @@ room. Rooms lie in their parent and form a tree under the root room.
   is placed with `create` in the target room as well.
 * `{"op": "remove", "id": "<id>", "room": "<room id>"}` ends a placement. It needs `remove` in
   that room for each explicit type. The last placement is never removed (`object.last_room`), and
-  neither is one the object has through its whole (`placement.owned`). A room the object does not
+  neither is one the object has through its whole or through a placement rule of a module
+  (`placement.owned`, with `rule` for a rule's). A room the object does not
   lie in answers `object.not_in_room`. An unknown or deleted target room answers `room.unknown`.
 * `{"op": "move", "id": "<id>", "room": "<room id>", "from": "<room id>"}` is `place`, then
   `remove` from `from`. `from` may be left out when the object has exactly one placement of its
@@ -998,6 +1002,32 @@ room. Rooms lie in their parent and form a tree under the root room.
   is refused the same way (a membership lies in the room of its group). `base:Room` (or a subtype)
   is neither attached to an existing object nor detached from one (`object.fixed_room`): an object
   is a room from its creation to its deletion.
+
+### Placement rules and assurances
+
+Modules may declare placement rules and assurances
+([modules](modules.md#placement-rules)). At the end of an order the kernel evaluates the rules for
+what the order wrote and checks the assurances; both are part of the order:
+
+* The answer counts in `movements` the placements the kernel wrote or ended for the order: by
+  placement rules, and parts following their wholes (left out when none). `GET /v1/metrics`
+  counts them since the start as `placementMovements`.
+* A rule that cannot do its work fails the order (409): `placement.denied` (the module's carrier
+  lacks a right: `rule`, `art`, `room`), `placement.no_target` (the rule holds but names no room:
+  `rule`, `id`), `placement.last_room` (the rule's placement would be the object's last one,
+  without a fallback: `rule`, `id`). A `room` or `id` the caller may not read is left out.
+* `assurance.violated` (409; `assurance`, `room`, `id`, `reason` `requires` or `excludes`): the
+  order breaks an assurance of a module, also when it only changes an assignment, a membership or
+  a room's parent. A `room` or `id` the caller may not read is left out.
+* `placement.end_reserved` (409; `rule` or `assurance`, `end`): the order links or unlinks a room
+  end of a rule or assurance, or deletes the room one points at. Only the declaring module sets
+  these ends, through its own operations; nobody else does, an administrator included, also not
+  with a token of the module's carrier account (`POST /v1/tokens` issues none for a carrier:
+  `token.carrier_account`, 400).
+* `module.upgrade_pending` (409; `module`): the module does not take part in this tenant yet: its
+  changed rules are being applied, its stock breaks an assurance, its last sync failed, or its
+  lifecycle hooks have not run (or still have sections left). Its operations, and writes of
+  objects of its types and of the types its rules look at, are refused until then; reads go on.
 
 ### Moving a room
 
@@ -1229,7 +1259,8 @@ the server as one order over all files.
 
 A token belongs to an account; the server stores only its hash. Without `account`, a caller
 issues a token for itself; it needs no right and never expires later than the token of the
-request. A token for another account needs the right to grant rights. `ttl` is in days
+request. A token for another account needs the right to grant rights; a module's carrier account
+gets none (`token.carrier_account`, 400), it acts only through the module's code. `ttl` is in days
 (default 90, at most 365). Tokens created on the command line expire as well:
 `i3cm-server create-token <tenant> <login> [--ttl <days>]` (default 90, at most 365); the first
 token printed by `init-tenant` is a start key valid for one day. `GET /v1/tokens` lists the caller's tokens, or all tokens of the

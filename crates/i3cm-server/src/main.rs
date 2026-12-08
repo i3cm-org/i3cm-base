@@ -192,6 +192,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: WorkerCmd,
     },
+    /// Repairs outside the modules (operator)
+    Repair {
+        #[command(subcommand)]
+        cmd: RepairCmd,
+    },
     /// Health check for containers: exit 0 when the local server answers `GET /health`
     Health {
         #[arg(long, env = "I3CM_LISTEN", default_value = "0.0.0.0:8480")]
@@ -203,6 +208,35 @@ enum Cmd {
         data: PathBuf,
         #[arg(long, default_value = "127.0.0.1:8480")]
         listen: SocketAddr,
+    },
+}
+
+#[derive(Subcommand)]
+enum RepairCmd {
+    /// Set or clear a room end of a module's placement rule or assurance (only the module's
+    /// carrier sets it otherwise); one order with who and why in the history, the rules evaluated
+    /// again at its end
+    RoomEnd {
+        #[arg(long)]
+        tenant: String,
+        /// The object holding the end
+        #[arg(long)]
+        object: uuid::Uuid,
+        /// The end, seen from the object (e.g. `room`)
+        #[arg(long)]
+        end: String,
+        /// The room the end points at afterwards
+        #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
+        room: Option<uuid::Uuid>,
+        /// End the links of the end without a new one
+        #[arg(long)]
+        clear: bool,
+        /// Who repairs (recorded)
+        #[arg(long)]
+        who: String,
+        /// Why (recorded)
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -508,6 +542,11 @@ async fn main() -> Result<()> {
             }
             let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
             let r = store.purge_object(&tenant, id, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::Repair { cmd: RepairCmd::RoomEnd { tenant, object, end, room, clear: _, who, reason } } => {
+            let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
+            let r = store.repair_room_end(&tenant, object, &end, room, &who, &reason).await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::ReindexSearch { tenant, types, restart } => {

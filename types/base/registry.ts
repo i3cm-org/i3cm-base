@@ -5,7 +5,8 @@ import { Room } from "./rooms";
  * writes it from the installed package (`base.managed` for everyone else); it lies in the park room
  * of `base`. `version` is the version whose lifecycle hooks ran in the tenant, `packageSha256` the
  * SHA-256 of the installed package file (none for a module of the server's own catalog),
- * `rulesHash` the hash over the module's placement rules and assurances. `park` is the module's
+ * `rulesHash` the hash of the placement rules, assurances and rooms the tenant applied (written when
+ * a rules run is done; none for a module without rules). `park` is the module's
  * park room. */
 @ns("base") @noFreeze
 export class Module {

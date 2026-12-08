@@ -62,6 +62,12 @@ pub struct Module {
     /// Browser pages of the module, each for one level (see [`crate::pages`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<PageDef>,
+    /// Placement rules (see [`crate::placement`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<crate::placement::PlacementDef>,
+    /// Assurances (see [`crate::placement`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assurances: Vec<crate::placement::AssuranceDef>,
     /// The module's icons (`ui/icons/*.svg`) as typecat checked them, by file name; served under
     /// `/v1/ui/modules/<module>/icons/<file>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -638,6 +644,8 @@ pub struct Model {
     /// The module parts were checked for production (no unsigned packages): browser files are
     /// then served only for modules in [`Model::code`], never unchecked ones.
     pub checking: bool,
+    /// The placement rules and assurances of the modules, resolved.
+    rules: crate::placement::RuleIndex,
 }
 
 /// How many levels of wholes a part takes its rights from (part of a part of …): a part deeper
@@ -769,8 +777,9 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false };
+        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false, rules: Default::default() };
         crate::checker::check(&m)?;
+        m.rules = crate::placement::RuleIndex::build(&m)?;
         let mut relevant: HashSet<String> = HashSet::new();
         for p in m.profiles() {
             for r in &p.rights {
@@ -794,6 +803,11 @@ impl Model {
             return Err(BaseError::invalid("catalog.format", "unsupported catalog format").with("format", c.format));
         }
         Model::new(c)
+    }
+
+    /// The placement rules and assurances of the catalog.
+    pub fn rules(&self) -> &crate::placement::RuleIndex {
+        &self.rules
     }
 
     pub fn type_def(&self, name: &str) -> Option<&TypeDef> {
