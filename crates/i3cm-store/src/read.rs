@@ -1528,6 +1528,11 @@ impl Store {
     /// the root, each right at the fixed room the profile names). A shorthand for an order that
     /// creates a `base:Assignment` there: the same rights and limits apply.
     pub async fn assign_in(&self, ctx: &Ctx, profile: &str, carrier: Uuid, room: Option<Uuid>) -> Result<Uuid> {
+        self.assign_masked(ctx, profile, carrier, room, None).await
+    }
+
+    /// Like [`Self::assign_in`], with a mask (`read`: of the profile's rights only `read` acts).
+    pub async fn assign_masked(&self, ctx: &Ctx, profile: &str, carrier: Uuid, room: Option<Uuid>, mask: Option<&str>) -> Result<Uuid> {
         let at = room.unwrap_or(ctx.root);
         {
             let c = self.client().await?;
@@ -1549,7 +1554,12 @@ impl Store {
         }
         // the root given by its id is the root
         let room = room.filter(|r| *r != ctx.root);
-        let ops = crate::order::assignment_ops("assignment", profile, carrier, room);
+        let mut ops = crate::order::assignment_ops("assignment", profile, carrier, room);
+        if let (Some(m), Some(crate::order::Op::Create { types, .. })) = (mask, ops.first_mut()) {
+            for v in types.values_mut() {
+                v.insert("mask".into(), serde_json::json!(m));
+            }
+        }
         let mut c = ctx.clone();
         let res = self.execute(&mut c, &Order { dry_run: false, ops, ..Default::default() }).await?;
         res.created.get("assignment").copied().ok_or_else(|| BaseError::internal("assignment not created"))
@@ -1563,14 +1573,24 @@ impl Store {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let c = self.client().await?;
+        // with `mask` (`read`, or null) and `origin` (`""` for an ordinary assignment)
+        let at = crate::schema::type_table(self.model.require_type(crate::order::ASSIGNMENT)?);
         Ok(c.query(
-            "SELECT assignment_id, profile, holder, room_id, profile_rooms FROM room_grant WHERE tenant_id=$1 AND ($2::uuid IS NULL OR holder=$2) ORDER BY profile, holder, assignment_id",
+            &format!(
+                "SELECT g.assignment_id, g.profile, g.holder, g.room_id, g.profile_rooms, coalesce(a.\"mask\", ''), coalesce(a.\"origin\", '') FROM room_grant g \
+                 LEFT JOIN {at} a ON a.tenant_id=g.tenant_id AND a.object_id=g.assignment_id AND a.valid_to IS NULL \
+                 WHERE g.tenant_id=$1 AND ($2::uuid IS NULL OR g.holder=$2) ORDER BY g.profile, g.holder, g.assignment_id"
+            ),
             &[&ctx.tenant, &carrier],
         )
         .await
         .map_err(db)?
         .iter()
-        .map(|r| serde_json::json!({"id": r.get::<_, Uuid>(0), "profile": r.get::<_, String>(1), "carrier": r.get::<_, Uuid>(2), "room": r.get::<_, Uuid>(3), "profileRooms": r.get::<_, bool>(4)}))
+        .map(|r| {
+            let mask: String = r.get(5);
+            serde_json::json!({"id": r.get::<_, Uuid>(0), "profile": r.get::<_, String>(1), "carrier": r.get::<_, Uuid>(2), "room": r.get::<_, Uuid>(3), "profileRooms": r.get::<_, bool>(4),
+                "mask": if mask.is_empty() { serde_json::Value::Null } else { serde_json::json!(mask) }, "origin": r.get::<_, String>(6)})
+        })
         .collect())
     }
 

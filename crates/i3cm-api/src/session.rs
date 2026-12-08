@@ -363,6 +363,12 @@ pub async fn redeem(State(s): State<Store>, ext: axum::http::Extensions, h: Head
             return Err(BaseError::conflict("invitation.session_active", "this browser is signed in already; confirm to replace the session").into());
         }
         let d = s.redeem_invitation(&b.secret, b.device_name.as_deref()).await?;
+        // an agent: its token in the body, never a cookie
+        if d.agent {
+            let mut resp = Json(json!({"account": d.account, "token": d.token, "expires": d.expires_at})).into_response();
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(resp);
+        }
         let secure = secure_cookie(d.development);
         let max_age = (d.expires_at.timestamp() - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)).max(0);
         let mut resp = Json(json!({"account": d.account, "device": d.device, "expiresAt": d.expires_at})).into_response();

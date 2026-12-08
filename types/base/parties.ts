@@ -37,6 +37,25 @@ export class PersonAccount extends Account {}
 @ns("base") @defaultView({ icon: "agent.svg" }) @iconWeight(300)
 export class AgentAccount extends Account {
   purpose?: string;
+  /** The person who invited the agent through the invitation dialog (`POST /v1/agent-invitations`).
+   * Set by the kernel when it creates the account and never changed (`base.managed`); an agent
+   * account with a sponsor is a delegated account. Accounts made otherwise have none. */
+  sponsor?: Ref<PersonAccount, "sponsored">;
+}
+
+/** The record of an agent invited by a person: who invited whom, and in which mode (`own`: a copy
+ * of the person's rights without granting and administration; `read`: the same copy, read only).
+ * It is proof of the invitation, not a way for rights: the agent's rights are its own
+ * assignments, copied when it was invited. An agent account with a record, in any state, is a
+ * delegated account. `state`: `active`, `revoked` (the person revoked it) or `personDeleted`.
+ * Written only by the kernel (`base.managed`); it lies in the park room of `base`. */
+@ns("base") @noFreeze
+export class Delegation {
+  mode!: string;
+  state!: string;
+  label?: string;
+  person?: Ref<PersonAccount, "delegations">;
+  agent?: Ref<AgentAccount, "delegation", "0..1">;
 }
 
 /** Account of a drone: a worker outside the kernel that finds its work through named filters.

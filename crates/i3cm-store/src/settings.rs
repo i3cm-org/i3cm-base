@@ -191,6 +191,7 @@ impl Store {
                         hide_limit: None,
                         order: Default::default(),
                         requested: false,
+                        delegated: None,
                         pane_op: None,
                     };
                     let room = self.create_outside_room(&mut sess, tenant, "self").await?;

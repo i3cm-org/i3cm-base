@@ -72,6 +72,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   file is never overwritten, and a failed command leaves nothing behind. `module install` and
   `worker install` of the same package (same bytes, signature and version name) with all files in
   place end with 0 and say `unchanged` (`"unchanged": true`).
+
 - **Hosts and deployments:** the operator tenant holds `base:Host` (a machine running drones, with
   its controller's agent account) and `base:Deployment` (one drone of one tenant on one host), in the
   park room of `base`, written only through `/v1/operator/hosts…` and `/v1/operator/deployments…`
@@ -101,8 +102,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Drone forms of modules:** a package may carry `drones.json` (drone manifest schema, format 2),
   the same section in `module.json` under `drones`; `pack.mjs` takes it from `i3cm/drones.json`. The
   kernel checks it at install and load (`module.drones_invalid`).
-- **Features:** `GET /v1/version` names `features` (`agent-panes`, `cli-out`, `host-objects`,
-  `install-objects`, `operator-tenant`, `solo-http`, `ui-pages`).
+- **Features:** `GET /v1/version` names `features` (`agent-invitations`, `agent-panes`, `cli-out`,
+  `host-objects`, `install-objects`, `operator-tenant`, `solo-http`, `ui-pages`).
 - **View providers for default views:** `@defaultView({ …, provider: "op" })` names a data-source
   operation of the type's module that assembles display values and fields from other attributes
   and linked objects. The kernel calls it once per type with the objects of a request that are not
@@ -154,6 +155,44 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `pane.no_provider` (404), with several `pane.ambiguous` (409). Command line:
   `i3cm showpane <agent-account-id>`, `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`
   (`-` reads standard input).
+- **Agents a person invites:** a person holding the new profile `base:agentInviter` invites agents
+  of their own with `POST /v1/agent-invitations` (`label`, `mode` `own` or `read`, `ttlMinutes`
+  1–60, `tokenDays` 1–365, `invitation.ttl` otherwise) and redeems the secret once with
+  `POST /v1/invitations/redeem` for a bearer token. The agent gets a copy of the person's rights at
+  that moment (`base:Assignment` with `origin` `agentCopy`), never `grant`, a guardian role,
+  `base:admin`, `base:operator`, `base:installer`, `base:agentInviter`, `base:backupReader` or a
+  profile that carries `grant`; blocks on the person act on it. Read mode puts `mask: "read"` on
+  the assignments and allows only data sources. The person lists, shortens, adds to, renews,
+  revokes and reactivates (`GET /v1/agent-invitations`, `/{id}/assignments`, `/{id}/renew`,
+  `DELETE /{id}`, `/{id}/reactivate`); a tenant administrator lists a person's agents with
+  `GET /v1/agent-invitations?person=<id>`; `copyWider` says when the agent holds more than the
+  person does now. At most 20 agents per person that are not revoked (`agent.limit`). Delegated
+  accounts are refused at every route under tokens, devices, invitations, assignments, drones,
+  workers, installations, generators, settings, operator, hosts, deployments and backup, at
+  registry writes, module activation and typing into a pane; they never join a group, never break
+  someone else's lock, take a lock only with the right it protects, and module code acting for
+  them creates no assignment, membership or token. Deactivating or deleting the person deactivates their
+  agents (deleting also ends their copied assignments; the record says `personDeleted`).
+  New: `base:AgentAccount.sponsor`, the kernel-written `base:Delegation`, `base:Assignment.mask`
+  and `.origin`, `read_only` in `room_grant`; the module sync warns about agents whose copied profile gained `grant`; the frame lists the page
+  `invite-agent` for holders of the profile. typecat warns with `operation.grants_without_human`
+  about an operation that impersonates a granting carrier without `humanOnly`. New errors:
+  `agent.bad_label`, `agent.bad_mode`, `assignment.bad_mask`, `agent.read_only`,
+  `agent.token_expired`, `agent.inactive`, `agent.sponsor_inactive`, `agent.limit`,
+  `invitation.inactive` for agents
+  ([0032](docs/decisions/0032-agents-a-person-invites-get-a-copy-of-their-rights.md)).
+- **Changed:** an assignment created in an order of module code (also a hook inside a plain
+  request's order) carries `origin` `module:<m>`; `origin` is set only by the kernel
+  (`base.managed`).
+- **Changed:** `POST /v1/assignments` takes `"mask": "read"`, and `GET /v1/assignments` names
+  `mask` and `origin`. An assignment of an agent a person invited is made or ended only by that
+  person, a tenant administrator or the kernel; anyone else gets `rights.denied`.
+- **Changed:** `txn` and `txn_audit` get the column `on_behalf_of` (the person an invited agent
+  acts for); a backup that copies `txn` rows should carry it, and a restore must accept rows
+  without it.
+- **Changed:** an administrator's `GET /v1/invitations` also lists agent invitations.
+- **Changed:** deleting a person keeps `base:AgentAccount.sponsor` and `base:Delegation.person`
+  pointing at the deleted account.
 
 ## 0.12.2 (2026-12-08)
 
