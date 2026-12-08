@@ -57,6 +57,9 @@ pub(crate) struct State {
     pub rooms: Vec<Uuid>,
     /// Per room in `rooms`, that room and its ancestors, root first.
     pub places: Vec<Vec<Uuid>>,
+    /// Per room in `rooms`, the origins of the placements there (`''` its own,
+    /// `whole:<reference>:<level>` through a whole, `rule:<module>:<rule>` by a placement rule).
+    pub origins: Vec<Vec<String>>,
 }
 
 impl State {
@@ -74,8 +77,8 @@ impl State {
 pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at: Option<i64>) -> Result<Option<State>> {
     trip();
     let rows = match at {
-        None => c.query("SELECT * FROM i3cm_state($1, $2)", &[&tenant, &id]).await,
-        Some(v) => c.query("SELECT * FROM i3cm_state_at($1, $2, $3)", &[&tenant, &id, &v]).await,
+        None => c.query("SELECT * FROM i3cm_placements($1, $2)", &[&tenant, &id]).await,
+        Some(v) => c.query("SELECT * FROM i3cm_placements_at($1, $2, $3)", &[&tenant, &id, &v]).await,
     }
     .map_err(db)?;
     let Some(first) = rows.first() else { return Ok(None) };
@@ -85,6 +88,7 @@ pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at
         if st.rooms.last() != Some(&room) {
             st.rooms.push(room);
             st.places.push(vec![]);
+            st.origins.push(r.get::<_, Option<Vec<String>>>(3).unwrap_or_default());
         }
         let p = st.places.last_mut().expect("pushed");
         if !p.contains(&anc) {
@@ -92,6 +96,17 @@ pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at
         }
     }
     Ok(Some(st))
+}
+
+/// How a filter expression of a caller is checked: one named filter of the catalog alone
+/// (`@name`) as the catalog declares it (it may follow references), anything else as a free query.
+pub(crate) fn query_origin_of(expr: &str) -> i3cm_core::paths::Origin {
+    let w = expr.trim();
+    if w.len() > 1 && w.starts_with('@') && w[1..].chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '-')) {
+        i3cm_core::paths::Origin::Catalog
+    } else {
+        i3cm_core::paths::Origin::Query
+    }
 }
 
 /// A room and its ancestors, root first (where something is created or placed in `room`).
@@ -157,6 +172,10 @@ pub struct ObjectView {
     /// an earlier version or by a guardian).
     #[serde(default)]
     pub rooms: Vec<Uuid>,
+    /// Per room of `rooms`, why the object lies there: `own` (a placement of its own) or `whole`
+    /// (through the whole it is a part of); a room with both appears twice.
+    #[serde(default)]
+    pub placements: Vec<Placement>,
     pub deleted: bool,
     pub created_by: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -176,6 +195,24 @@ pub struct ObjectView {
     /// The version in which the object was frozen.
     #[serde(rename = "frozenVersion", default)]
     pub frozen_version: Option<i64>,
+}
+
+/// A room an object lies in and the origin of that placement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    pub room: Uuid,
+    pub origin: String,
+}
+
+/// The origin of a placement as the view names it: `own`, `whole` or `rule`.
+pub fn placement_origin(origin: &str) -> &'static str {
+    if origin.starts_with("whole") {
+        "whole"
+    } else if origin.starts_with("rule:") {
+        "rule"
+    } else {
+        "own"
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,14 +479,23 @@ impl Store {
             }
         };
         // the rooms the caller may read (an earlier state shows all of them)
-        let rooms: Vec<Uuid> = (0..st.rooms.len())
+        let visible: Vec<usize> = (0..st.rooms.len())
             // only rooms the caller can see (at a version too: the room tree is the current one)
             .filter(|i| ctx.subject.assigned_rooms.contains(&st.rooms[*i]) || ctx.subject.may(Art::Read, "base:Room", &st.room_places(*i)))
-            .map(|i| st.rooms[i])
             .collect();
+        let rooms: Vec<Uuid> = visible.iter().map(|i| st.rooms[*i]).collect();
+        let mut placements: Vec<Placement> = vec![];
+        for i in &visible {
+            for o in st.origins.get(*i).map(|v| v.as_slice()).unwrap_or_default() {
+                let p = Placement { room: st.rooms[*i], origin: placement_origin(o).to_string() };
+                if !placements.contains(&p) {
+                    placements.push(p);
+                }
+            }
+        }
         // the first visible room; none visible: no room (a room the caller may not read is not named)
         let room = rooms.first().copied();
-        Ok(ObjectView { id, room, rooms, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version, frozen: frozen_version.is_some(), frozen_version })
+        Ok(ObjectView { id, room, rooms, placements, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version, frozen: frozen_version.is_some(), frozen_version })
     }
 
     /// The type that names an object: an attached (not implied) type that is not a facet of
@@ -556,9 +602,12 @@ impl Store {
     /// Objects of a type matching a filter expression (the language of an aspect's `where`),
     /// inside an open order; only readable objects, ordered by id, paged by key (`after`).
     /// Returns the objects and the id to continue after, if there may be more.
+    ///
+    /// An expression that is one named filter of the catalog alone is checked as the catalog
+    /// declares it (it may follow references); any other expression is a free query.
     #[allow(clippy::too_many_arguments)]
     pub async fn query_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, expr: &str, after: Option<Uuid>, limit: i64, lang: &str) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
-        self.query_origin(c, ctx, t, expr, i3cm_core::paths::Origin::Query, after, limit, lang).await
+        self.query_origin(c, ctx, t, expr, query_origin_of(expr), after, limit, lang).await
     }
 
     /// As `query_in`, for an expression from the signed catalog (a named filter of a lock):
@@ -1059,8 +1108,7 @@ impl Store {
                 combined = parts.join(" and ");
             }
             let w = if combined.is_empty() { w } else { combined.as_str() };
-            let origin = if w.len() > 1 && w.starts_with('@') && w[1..].chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '.' | '-')) { i3cm_core::paths::Origin::Catalog } else { i3cm_core::paths::Origin::Query };
-            let (views, _) = self.query_origin(&c, ctx, t, w, origin, q.after, q.limit.unwrap_or(100), lang).await?;
+            let (views, _) = self.query_origin(&c, ctx, t, w, query_origin_of(w), q.after, q.limit.unwrap_or(100), lang).await?;
             return Ok(views
                 .into_iter()
                 .filter(|v| !v.deleted)
@@ -1281,7 +1329,16 @@ impl Store {
     }
 
     pub async fn room_objects(&self, ctx: &Ctx, room: Uuid, limit: i64, offset: i64, lang: &str) -> Result<Vec<Summary>> {
+        Ok(self.room_objects_page(ctx, room, limit, offset, lang).await?.0)
+    }
+
+    /// One page of the objects in a room and the offset of the next page (`None` at the real
+    /// end). Unreadable objects are left out after paging, so a short or empty page is not the
+    /// end; the offset counts the objects read, readable or not.
+    pub async fn room_objects_page(&self, ctx: &Ctx, room: Uuid, limit: i64, offset: i64, lang: &str) -> Result<(Vec<Summary>, Option<i64>)> {
         let c = self.client().await?;
+        // one more row than asked tells whether there is a next page
+        let ask = limit + 1;
         let rows = c
             .query(
                 // each object once: its earliest placement in the room (in the order of the index)
@@ -1289,17 +1346,18 @@ impl Store {
                  WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL \
                  AND NOT EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id AND q.valid_to IS NULL AND (q.valid_from, q.origin) < (p.valid_from, p.origin)) \
                  ORDER BY p.valid_from, p.object_id LIMIT $3 OFFSET $4",
-                &[&ctx.tenant, &room, &limit, &offset],
+                &[&ctx.tenant, &room, &ask, &offset],
             )
             .await
             .map_err(db)?;
+        let next = if rows.len() as i64 > limit { Some(offset + limit) } else { None };
         let mut out = vec![];
-        for r in rows {
+        for r in rows.into_iter().take(limit as usize) {
             if let Some(s) = self.summary(&**c, ctx, r.get(0), lang).await? {
                 out.push(s);
             }
         }
-        Ok(out)
+        Ok((out, next))
     }
 
     pub async fn room_path(&self, ctx: &Ctx, room: Uuid, lang: &str) -> Result<Vec<Summary>> {

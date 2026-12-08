@@ -214,6 +214,20 @@ fn too_large(what: &str, size: usize) -> BaseError {
         .hint("hand larger files to a drone that uploads them in parts and passes handles")
 }
 
+
+/// What `create@ns:Type` (and `create@A+B`) in `may` asks on an object that is not a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CreateOn {
+    /// Whether the object may be created in the rooms that object lies in (all its placements);
+    /// on a room only when the room is readable. The meaning for WIT 0.9.0 and older.
+    #[default]
+    Places,
+    /// Whether a `create` with `sameRoomsAs` (with this fallback room) and `sameWholeAs` of that
+    /// object would succeed; on a room as an order creating there decides, also when the room is
+    /// not readable. The meaning for WIT 0.10.0.
+    Like(Option<Uuid>),
+}
+
 impl Store {
     pub(crate) fn may_grant_root(ctx: &Ctx) -> bool {
         ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]])
@@ -382,12 +396,140 @@ impl Store {
         Ok(true)
     }
 
+    /// The rooms an object created like model `m` (`sameRoomsAs`) would lie in, each as its
+    /// path: the rooms `m` lies in of its own, else `fallback`, which must be a live room. `None`
+    /// when an order would refuse: no room, a room or an assignment in several rooms.
+    async fn like_rooms<C: GenericClient>(&self, c: &C, ctx: &Ctx, m: Uuid, fallback: Option<Uuid>, closure: &BTreeSet<String>) -> Result<Option<Vec<Vec<Vec<Uuid>>>>> {
+        let mut rooms: Vec<Uuid> = c
+            .query("SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND origin='' AND valid_to IS NULL ORDER BY valid_from, room_id", &[&ctx.tenant, &m])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        if rooms.is_empty() {
+            let Some(f) = fallback else { return Ok(None) };
+            // as the order's `room.unknown`: a live room (a deleted one keeps its ancestry rows)
+            let alive = c
+                .query_opt(
+                    "SELECT 1 FROM object_state s JOIN object_type t ON t.tenant_id=s.tenant_id AND t.object_id=s.object_id AND t.type_name='base:Room' AND t.valid_to IS NULL AND t.deleted_at IS NULL \
+                     WHERE s.tenant_id=$1 AND s.object_id=$2 AND s.valid_to IS NULL AND s.deleted_at IS NULL",
+                    &[&ctx.tenant, &f],
+                )
+                .await
+                .map_err(db)?
+                .is_some();
+            if !alive {
+                return Ok(None);
+            }
+            rooms.push(f);
+        }
+        // a room lies in one parent: more rooms than one refuse its create
+        if rooms.len() > 1 && (closure.contains("base:Room") || self.model.set_is_a(closure, crate::order::ASSIGNMENT)) {
+            return Ok(None);
+        }
+        let mut out = vec![];
+        for r in &rooms {
+            match anc_path(c, ctx.tenant, *r).await {
+                Ok(p) => out.push(one(&p)),
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// May an object with types `closure`, lying at `places`, become a part of each whole of
+    /// model `m` (`sameWholeAs`), as an order links it: the reference the order takes, create or
+    /// write on the holder end where the object lies by then (the rooms of the wholes linked
+    /// before count), write on the whole, which is not frozen, and parts of the same type
+    /// within four levels.
+    async fn may_join_wholes<C: GenericClient>(&self, c: &C, ctx: &Ctx, m: Uuid, closure: &BTreeSet<String>, mut places: Vec<Vec<Uuid>>) -> Result<bool> {
+        let candidates = |need: &str, set: &BTreeSet<String>| -> Vec<String> { if need == ANY { self.model.table_types(set).into_iter().collect() } else { vec![need.to_string()] } };
+        for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
+            let sql = format!(
+                "SELECT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.a_id=$2 AND x.valid_to IS NULL ORDER BY x.seq",
+                crate::schema::ref_table(r)
+            );
+            for row in c.query(&sql, &[&ctx.tenant, &m]).await.map_err(db)? {
+                let w: Uuid = row.get(0);
+                let theirs: BTreeSet<String> = types_of(c, ctx.tenant, w, None).await?.into_keys().collect();
+                // the reference an order takes: the model's own, else the one part reference
+                // that fits both
+                let def = if self.model.set_is_a(closure.iter(), &r.holder.type_name) {
+                    r
+                } else {
+                    let cands: Vec<&i3cm_core::catalog::RefDef> = self
+                        .model
+                        .catalog
+                        .references
+                        .iter()
+                        .filter(|x| x.part_of && x.target.type_name != ANY && self.model.set_is_a(closure.iter(), &x.holder.type_name) && self.model.set_is_a(theirs.iter(), &x.target.type_name))
+                        .collect();
+                    match cands.as_slice() {
+                        [one] => *one,
+                        _ => return Ok(false),
+                    }
+                };
+                // the new object's end: create or write on the holder type where it lies
+                if !candidates(&def.holder.type_name, closure).iter().any(|x| ctx.subject.may(Art::Create, x, &places) || ctx.subject.may(Art::Write, x, &places)) {
+                    return Ok(false);
+                }
+                // the whole's end is a datum of a part reference: write on it, not frozen
+                let Some(wp) = Self::live_places(c, ctx.tenant, w).await? else { return Ok(false) };
+                let mut ok = false;
+                for x in candidates(&def.target.type_name, &theirs) {
+                    if self.may_obj(c, ctx, Art::Write, &x, &wp, w).await? {
+                        ok = true;
+                        break;
+                    }
+                }
+                if !ok {
+                    return Ok(false);
+                }
+                let frozen = c
+                    .query_opt("SELECT frozen FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &w])
+                    .await
+                    .map_err(db)?
+                    .is_some_and(|r| r.get::<_, bool>(0));
+                if frozen || !self.part_depth_ok(c, ctx.tenant, def, None, w).await? {
+                    return Ok(false);
+                }
+                // linked, the new object lies in the whole's rooms as well
+                places.extend(wp.iter().cloned());
+            }
+        }
+        Ok(true)
+    }
+
+    /// May an object of type `t` be created with `sameRoomsAs` of model `m` (falling back to
+    /// `fallback` when `m` lies in no room of its own) and `sameWholeAs` of `m`, as an order checks
+    /// it: create in each room, and linking it to each whole of `m`. The model must be readable.
+    async fn may_create_like<C: GenericClient>(&self, c: &C, ctx: &Ctx, m: Uuid, t: &str, fallback: Option<Uuid>) -> Result<bool> {
+        if !self.readable_on(c, ctx, m).await? {
+            return Ok(false);
+        }
+        let art_of = |x: &str| if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
+        let closure = self.model.implied_closure_in(&[t.to_string()].into(), &ctx.inactive);
+        let fresh = self.model.table_types(&closure);
+        let Some(rooms) = self.like_rooms(c, ctx, m, fallback, &closure).await? else { return Ok(false) };
+        let mut places: Vec<Vec<Uuid>> = vec![];
+        for at in rooms {
+            if !self.creates_at(c, ctx, t, &fresh, &at, art_of).await? {
+                return Ok(false);
+            }
+            places.extend(at);
+        }
+        self.may_join_wholes(c, ctx, m, &closure, places).await
+    }
+
     /// `create@A+B`: may one object carrying all these types be created at once (in the room
-    /// asked for, or beside the object asked for), as an order creating it checks it: create on
-    /// each type named, and on every further table the new rows need values for; a type that
-    /// needs a host must find it among the others or what they bring along. A create right under
-    /// a `_room` condition counts for the room; under any other condition it is not counted
-    /// (conservative, as for one type): the order decides at its end state.
+    /// asked for, or beside the object asked for as `on` says, as for one type), as an order
+    /// creating it checks it: create on each type named, and on every further table the new rows
+    /// need values for; a type that needs a host must find it among the others or what they bring
+    /// along. A create right under a `_room` condition counts for the room; under any other
+    /// condition it is not counted (conservative, as for one type): the order decides at its end
+    /// state.
     async fn may_create_together<C: GenericClient>(
         &self,
         c: &C,
@@ -396,6 +538,7 @@ impl Store {
         path: &Places,
         types: &std::collections::BTreeMap<String, bool>,
         spec: &str,
+        on: CreateOn,
     ) -> Result<bool> {
         let named: Vec<String> = spec.split('+').map(|x| x.trim().to_string()).collect();
         if named.iter().any(|t| t.is_empty()) {
@@ -407,6 +550,8 @@ impl Store {
                 return Ok(false);
             }
         }
+        // on a room, as an order creating there decides (also when the room is not readable)
+        let in_room = matches!(on, CreateOn::Like(_)) && types.contains_key("base:Room");
         // what the identity can read of the object asked for: an object it cannot see gives false
         let mut readable: BTreeSet<String> = BTreeSet::new();
         for x in self.model.table_types(&types.keys().cloned().collect()) {
@@ -414,7 +559,7 @@ impl Store {
                 readable.insert(x);
             }
         }
-        if readable.is_empty() {
+        if readable.is_empty() && !in_room {
             return Ok(false);
         }
         let explicit: BTreeSet<String> = named.iter().cloned().collect();
@@ -436,13 +581,17 @@ impl Store {
                 return Ok(false);
             }
         }
-        let at = if readable.contains("base:Room") {
-            match anc_path(c, ctx.tenant, id).await {
-                Ok(p) => one(&p),
+        let closure = self.model.implied_closure_in(&explicit, &ctx.inactive);
+        let rooms: Vec<Vec<Vec<Uuid>>> = match on {
+            CreateOn::Like(fallback) if !in_room => match self.like_rooms(c, ctx, id, fallback, &closure).await? {
+                Some(r) => r,
+                None => return Ok(false),
+            },
+            _ if in_room || readable.contains("base:Room") => match anc_path(c, ctx.tenant, id).await {
+                Ok(p) => vec![one(&p)],
                 Err(_) => return Ok(false),
-            }
-        } else {
-            path.to_vec()
+            },
+            _ => vec![path.to_vec()],
         };
         let art_of = |x: &str| {
             if x == crate::order::GROUP_MEMBERSHIP {
@@ -451,22 +600,28 @@ impl Store {
                 Art::Create
             }
         };
-        for t in &named {
-            if !self.may_place(c, ctx, art_of(t), t, &at).await? {
-                return Ok(false);
+        let fresh = self.model.table_types(&closure);
+        let mut places: Vec<Vec<Uuid>> = vec![];
+        for at in rooms {
+            for t in &named {
+                if !self.may_place(c, ctx, art_of(t), t, &at).await? {
+                    return Ok(false);
+                }
             }
+            for x in fresh.iter().filter(|x| !explicit.contains(*x)) {
+                let required = self
+                    .model
+                    .type_def(x)
+                    .is_some_and(|d| d.attributes.iter().any(|a| a.required));
+                if required && !self.may_place(c, ctx, art_of(x), x, &at).await? {
+                    return Ok(false);
+                }
+            }
+            places.extend(at);
         }
-        let fresh = self
-            .model
-            .table_types(&self.model.implied_closure_in(&explicit, &ctx.inactive));
-        for x in fresh.iter().filter(|x| !explicit.contains(*x)) {
-            let required = self
-                .model
-                .type_def(x)
-                .is_some_and(|d| d.attributes.iter().any(|a| a.required));
-            if required && !self.may_place(c, ctx, art_of(x), x, &at).await? {
-                return Ok(false);
-            }
+        // beside an object: the whole as well (`sameWholeAs`)
+        if matches!(on, CreateOn::Like(_)) && !in_room {
+            return self.may_join_wholes(c, ctx, id, &closure, places).await;
         }
         Ok(true)
     }
@@ -478,6 +633,12 @@ impl Store {
     /// object or its parts may stop it; `derive` and `history`: on at least one type. With
     /// `only`, the right on that one type of the object. Unknown or unreadable objects give false.
     pub async fn may_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art, only: Option<&str>) -> Result<bool> {
+        self.may_on_with(c, ctx, id, art, only, CreateOn::Places).await
+    }
+
+    /// As [`Self::may_on`]; `on` says what `create@ns:Type` asks on an object that is not a
+    /// room (see [`CreateOn`]).
+    pub async fn may_on_with<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art, only: Option<&str>, on: CreateOn) -> Result<bool> {
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         if types.is_empty() {
@@ -485,18 +646,37 @@ impl Store {
         }
         // create@ns:Type: on a room, whether an object of the type may be created in it; on an
         // object the type can be attached to (it requires one of the object's types), whether it
-        // may be attached (as an order's attach checks it); on any other object, whether an object
-        // of the type may be created in that object's room. A create right under a `_room`
-        // condition is followed from that room; one under any other condition depends on the
-        // object an order would write, so it is not counted here (conservative): the order decides.
+        // may be attached (as an order's attach checks it); on any other object, as `on` says:
+        // whether a create with `sameRoomsAs` and `sameWholeAs` of that object would succeed, or
+        // (WIT 0.9.0 and older) whether an object of the type may be created in the rooms that
+        // object lies in. A create right under a `_room` condition is followed from that room;
+        // one under any other condition depends on the object an order would write, so it is not
+        // counted here (conservative): the order decides.
         if art == Art::Create && only.is_some_and(|t| t.contains('+')) {
-            return self.may_create_together(c, ctx, id, &path, &types, only.unwrap_or_default()).await;
+            return self.may_create_together(c, ctx, id, &path, &types, only.unwrap_or_default(), on).await;
         }
         if art == Art::Create {
             let Some(t) = only else { return Ok(false) };
             let Some(def) = self.model.type_def(t) else { return Ok(false) };
             if def.is_abstract || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
                 return Ok(false);
+            }
+            let art_of = |x: &str| {
+                if x == crate::order::GROUP_MEMBERSHIP {
+                    Art::Grant
+                } else {
+                    Art::Create
+                }
+            };
+            // a type of its own on a room: as an order creating it there decides, also when the
+            // room is not readable (the order does not read it either)
+            if matches!(on, CreateOn::Like(_)) && def.requires.types.is_empty() && types.contains_key("base:Room") {
+                let at = match anc_path(c, ctx.tenant, id).await {
+                    Ok(p) => one(&p),
+                    Err(_) => return Ok(false),
+                };
+                let fresh = self.model.table_types(&self.model.implied_closure_in(&[t.to_string()].into(), &ctx.inactive));
+                return self.creates_at(c, ctx, t, &fresh, &at, art_of).await;
             }
             // only what the identity can read of the object counts: an unreadable type neither
             // makes the object a host nor tells anything else (an object it cannot see at all
@@ -512,13 +692,6 @@ impl Store {
             }
             // as an order checks it: create on the type, and on every further table the new rows
             // need values for (a supertype or brought type with a required attribute)
-            let art_of = |x: &str| {
-                if x == crate::order::GROUP_MEMBERSHIP {
-                    Art::Grant
-                } else {
-                    Art::Create
-                }
-            };
             if !def.requires.types.is_empty() {
                 // a type that needs a host is only ever attached, to an object that meets its
                 // requirement (one of the types, or all of them), in that object's room
@@ -542,7 +715,14 @@ impl Store {
                     .collect();
                 return self.creates_at(c, ctx, t, &fresh, &path, art_of).await;
             }
-            // a type of its own: created in the room (asked on a room) or beside the object
+            // a type of its own beside an object: as a create with `sameRoomsAs` and
+            // `sameWholeAs` of it
+            if let CreateOn::Like(fallback) = on
+                && !readable.contains("base:Room")
+            {
+                return self.may_create_like(c, ctx, id, t, fallback).await;
+            }
+            // created in the room (asked on a room) or in the rooms the object lies in
             let at = if readable.contains("base:Room") {
                 match anc_path(c, ctx.tenant, id).await {
                     Ok(p) => one(&p),
@@ -551,11 +731,7 @@ impl Store {
             } else {
                 path.clone()
             };
-            let fresh = self.model.table_types(
-                &self
-                    .model
-                    .implied_closure_in(&[t.to_string()].into(), &ctx.inactive),
-            );
+            let fresh = self.model.table_types(&self.model.implied_closure_in(&[t.to_string()].into(), &ctx.inactive));
             return self.creates_at(c, ctx, t, &fresh, &at, art_of).await;
         }
         // derive, history and freeze do not cover reading: an unreadable object gives false
@@ -1057,7 +1233,7 @@ impl Store {
         let mut attrs = serde_json::Map::new();
         attrs.insert("login".into(), json!(format!("drone:{name}")));
         attrs.insert("purpose".into(), json!("drone"));
-        let op = crate::order::Op::Create { local: Some("d".into()), room: None, types: [("base:DroneAccount".to_string(), attrs)].into() };
+        let op = crate::order::Op::Create { local: Some("d".into()), room: None, types: [("base:DroneAccount".to_string(), attrs)].into(), same_rooms_as: None, same_whole_as: None };
         let mut c2 = ctx.clone();
         let res = self.execute(&mut c2, &crate::order::Order { dry_run: false, ops: vec![op], ..Default::default() }).await?;
         let id = *res.created.get("d").ok_or_else(|| BaseError::internal("drone account not created"))?;

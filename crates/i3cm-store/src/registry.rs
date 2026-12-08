@@ -155,7 +155,7 @@ impl Store {
             }
             None => {
                 changed = true;
-                sess.apply(self, kctx, &Op::Create { local: None, room: Some(base_park.to_string()), types: [(MODULE.to_string(), want)].into() })
+                sess.apply(self, kctx, &Op::Create { local: None, room: Some(base_park.to_string()), types: [(MODULE.to_string(), want)].into(), same_rooms_as: None, same_whole_as: None })
                     .await?
                     .ok_or_else(|| BaseError::internal("module record not created"))?
             }
@@ -180,7 +180,7 @@ impl Store {
                 }
                 None => {
                     let id = sess
-                        .apply(self, kctx, &Op::Create { local: None, room: Some(base_park.to_string()), types: [(PROFILE.to_string(), want)].into() })
+                        .apply(self, kctx, &Op::Create { local: None, room: Some(base_park.to_string()), types: [(PROFILE.to_string(), want)].into(), same_rooms_as: None, same_whole_as: None })
                         .await?
                         .ok_or_else(|| BaseError::internal("profile record not created"))?;
                     profiles.push(id);

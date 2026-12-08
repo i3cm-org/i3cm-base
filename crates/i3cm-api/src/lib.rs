@@ -131,6 +131,10 @@ struct GroupQuery {
 struct CreateBody {
     room: Option<String>,
     types: BTreeMap<String, Map<String, Value>>,
+    #[serde(rename = "sameRoomsAs", default)]
+    same_rooms_as: Option<i3cm_store::order::SameRooms>,
+    #[serde(rename = "sameWholeAs", default)]
+    same_whole_as: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -422,6 +426,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/aspects/{a}/index", get(aspect_index).put(put_aspect_index))
         .route("/v1/aspects/{a}/drop", post(aspect_drop))
         .route("/v1/aspects/{a}/files", post(aspect_files))
+        // a QR request is small: a larger body is refused (413) before it is read
+        .route("/v1/qr", post(qr).layer(axum::extract::DefaultBodyLimit::max(i3cm_core::qr::MAX_QR_REQUEST_BYTES)))
         .route("/v1/tools/exec", post(tool_exec))
         .route("/v1/tools/{tool}", post(tool_call))
         .route("/v1/aspects", get(aspects))
@@ -895,7 +901,7 @@ async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(
 }
 
 async fn create(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Json(b): Json<CreateBody>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Create { local: Some("new".into()), room: b.room, types: b.types }], ..Default::default() }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Create { local: Some("new".into()), room: b.room, types: b.types, same_rooms_as: b.same_rooms_as, same_whole_as: b.same_whole_as }], ..Default::default() }).await
 }
 
 async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>) -> R<Response> {
@@ -1654,6 +1660,18 @@ async fn search(State(s): State<Store>, h: HeaderMap, Query(p): Query<SearchPara
     Ok(resp)
 }
 
+/// A QR code as SVG for a text or a SEPA credit transfer (`{"girocode": {...}}`, EPC069-12).
+/// Any signed-in caller; nothing of the tenant is read or written, so it answers while the
+/// tenant still syncs. The SVG holds only paths drawn by the encoder, never text of the caller.
+async fn qr(State(s): State<Store>, h: HeaderMap, body: Bytes) -> R<Response> {
+    auth_describe(&s, &h).await?;
+    let body = std::str::from_utf8(&body).map_err(|_| BaseError::invalid("qr.bad_request", "the body is not UTF-8"))?;
+    let q = i3cm_core::qr::render(&i3cm_core::qr::parse_request(body)?)?;
+    let mut resp = ([(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")], q.svg).into_response();
+    files::untrusted(resp.headers_mut());
+    Ok(resp)
+}
+
 async fn my_groups(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(serde_json::to_value(s.my_groups(&r.ctx, &r.lang).await?).unwrap_or_default()))
@@ -1674,10 +1692,16 @@ async fn room_children(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid
     Ok(Json(serde_json::to_value(s.room_children(&r.ctx, id, &r.lang).await?).unwrap_or_default()))
 }
 
-async fn room_objects(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(p): Query<Page>) -> R<Json<Value>> {
+async fn room_objects(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(p): Query<Page>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let v = s.room_objects(&r.ctx, id, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
-    Ok(Json(serde_json::to_value(v).unwrap_or_default()))
+    let (v, next) = s.room_objects_page(&r.ctx, id, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
+    // real end), as for the ends of an object
+    let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
+    if let Some(n) = next {
+        resp.headers_mut().insert("i3cm-next", axum::http::HeaderValue::from(n));
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]

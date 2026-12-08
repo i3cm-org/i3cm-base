@@ -17,6 +17,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   assurances of what the order touched, under the tenant's room tree lock. Errors
   `placement.denied`, `placement.no_target`, `placement.last_room`, `placement.owned` (`remove` on
   a rule's placement), `assurance.violated`; they leave out ids the caller may not read. The
+  object view names a rule's placement with `origin` `rule`; `sameRoomsAs` does not copy it. The
   order's result counts placements of rules and parts in `movements`; `GET /v1/metrics` in
   `placementMovements`.
 - **Room ends belong to the module:** the ends a rule or assurance reads rooms from are linked,
@@ -47,6 +48,49 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Operators:** a module version that adds or changes rules runs them over each tenant's stock at
   its first sync; until then the module answers `module.upgrade_pending` in that tenant. Schema:
   a new column `sections` on `module_version`, migrated at start.
+- **QR codes:** `POST /v1/qr` answers a QR code as SVG for a text (`{"text", "ecLevel"?}`) or a
+  SEPA credit transfer (`{"girocode": {...}}`, the payload of the EPC guidelines EPC069-12
+  version 002, known as EPC QR code or GiroCode): IBAN and RF creditor reference with checked check digits, amount
+  in euros with at most two decimals, at most 331 bytes, level M; bad fields answer `qr.bad_iban`,
+  `qr.bad_amount`, `qr.bad_reference`, … Any signed-in account, no side effects. Module code calls
+  `qr(request)` in WIT `i3cm:module@0.10.0`; components built against 0.9.0 and older keep running
+  (`wit/compat/module-0.9.0.wit`). The QR symbol is drawn by the crate `qrcode`
+  ([0027](docs/decisions/0027-qr-codes-from-a-library-with-our-own-epc-payload.md)).
+- **Create like another object:** `create` (in orders, module code and `POST /v1/objects`) takes
+  `sameRoomsAs` (`"<id>"` or `{"of", "fallback"}`) and `sameWholeAs`: the new object lies in the
+  rooms the model object lies in of its own (`create` checked in each, else the fallback room,
+  else 409 `create.no_rooms`) and becomes a part of its whole (or each whole), with the caller's
+  rights; `sameWholeAs` alone creates where a create without `room` does. Errors never name those
+  rooms or the whole: end-state violations at them are left out and counted in `params.unnamed`.
+  New errors (400) `create.room_and_same_rooms`, `create.no_part_reference`, `create.one_room`.
+- **WIT `i3cm:module@0.10.0`:** `may` takes a third parameter, a fallback room (an id or a room
+  path of the module). Components built against 0.9.0 and older keep running, with the meaning of
+  `may` they were built for.
+- **Changed meaning of `may(id, "create@ns:Type")` in WIT 0.10.0** (also `create@A+B`): on an object
+  that is not a room it answers whether a `create` with `sameRoomsAs` and `sameWholeAs` of that
+  object would succeed: create in each room the object lies in of its own (else the fallback room;
+  without one, `false`), and write on each whole, which is not frozen and stays within the depth
+  limit. Before, it asked whether the type may be created in all rooms the object lies in, those
+  through a whole included. On a room it now also answers when the identity cannot read the room,
+  as an order does. Components built against 0.9.0 and older keep the old meaning; rebuild against
+  0.10.0 for the new one.
+- **Parts of the same type** (a task in a task) nest at most four levels below the topmost whole
+  of that type (the depth to which rights are inherited); a deeper link is refused with 409
+  `partOf.too_deep`. Existing deeper chains stay; only new links are checked.
+- **Named filters with paths from module code:** a `query` whose `where` is one named filter of
+  the catalog alone may follow references as the catalog declares it; other expressions keep the
+  restriction (`query.path_not_allowed`).
+- **Placements in the view:** `GET /v1/objects/{id}` (and `get` in module code) names per readable
+  room the origin of the placement in `placements: [{room, origin}]` (`own` or `whole`); `rooms`
+  stays.
+- **`pathName` in the aspect API:** `children`, `entry` and the index (`_pathName` in the front
+  matter) name the entry as the file system shows it, collisions resolved (`Plan ~2`); an index
+  read without `name` links from that name.
+- **`GET /v1/rooms/{id}/objects`** pages with `I3cm-Next` like the other lists.
+- **Operators:** the server creates the database functions `i3cm_placements` and
+  `i3cm_placements_at` at the start; the older `i3cm_state` functions stay for servers of the
+  previous version.
+
 - **Modules as objects:** every active module (`base` and the mandatory ones included) is an object
   `base:Module` (`name`, `version`, `packageSha256`, `mandatory`, `rulesHash`, link `park` to its
   park room), every profile a `base:Profile` (`name`, `guardian`, `includes`, `rights`, link

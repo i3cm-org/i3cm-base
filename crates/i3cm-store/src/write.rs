@@ -218,7 +218,7 @@ impl Store {
         types.insert(dt, values);
         let (from, to) = if step.from_holder { (parent.to_string(), local.clone()) } else { (local.clone(), parent.to_string()) };
         Ok(vec![
-            Op::Create { local: Some(local.clone()), room: room.map(|r| r.to_string()), types },
+            Op::Create { local: Some(local.clone()), room: room.map(|r| r.to_string()), types, same_rooms_as: None, same_whole_as: None },
             Op::SetContent { id: local, sha256: sha, media_type: media_type_of(&name).into(), size: w.data.len() as i64, filename: Some(name), staged },
             Op::Link { reference: step.reference, from, to, rank: None },
         ])

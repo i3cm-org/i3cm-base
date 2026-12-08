@@ -1,6 +1,12 @@
-package i3cm:module@0.9.0;
+package i3cm:module@0.10.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
+///
+/// 0.10.0 (kernel 0.12.2) adds `qr`, a QR code as SVG for a text or a SEPA credit transfer.
+/// `may` takes a third parameter, the fallback room of `create@ns:Type` asked on a model object,
+/// and that question has a changed meaning: would a create like that object succeed (see `may`).
+/// Components built against 0.9 and older keep the meaning they were built for. The kernel still
+/// runs components built against 0.9 (`wit/compat/module-0.9.0.wit`), 0.8, 0.7 and 0.6.
 ///
 /// 0.9.0 (kernel 0.12) adds `search`, the full-text search with the rights of the handle. The
 /// kernel still runs components built against 0.8 (`wit/compat/module-0.8.0.wit`), 0.7 and 0.6.
@@ -94,16 +100,24 @@ interface host {
     /// `delete`: as a delete needs it; `freeze`: as a freeze needs it (false if the object or a
     /// part cannot be frozen); `derive` (write derived texts, also on a frozen object) and
     /// `history` (read earlier versions): on at least one type. `create@ns:Type`, as an order's create and attach check
-    /// it: on a room, may an object of the type be created in it; a type that needs a host
+    /// it: on a room, may an object of the type be created in it (also when the room is not
+    /// readable, as the order decides); a type that needs a host
     /// (`@requires`, `@requiresAll`): may it be attached to this object (false if the object
-    /// does not meet the requirement or already carries the type); any other type: may an object
-    /// of it be created in this object's room. Rights for supertypes and brought types with
+    /// does not meet the requirement or already carries the type); any other type: would a
+    /// `create` with `sameRoomsAs` and `sameWholeAs` of this object succeed (create in each room
+    /// the object lies in of its own, else in `fallback`; linking to each of the object's wholes);
+    /// `create@ns:A+ns:B` likewise for one object carrying all the types.
+    /// Rights for supertypes and brought types with
     /// required attributes count too. Only types the identity can read count; a create right
     /// that holds only under a condition counts as `false` (the order decides). Unknown objects
-    /// and objects the identity cannot see give `false` (nothing is revealed).
+    /// and objects the identity cannot see give `false`; `may` reveals no more than the order
+    /// would. `fallback` (a room id or the path of a room of this module, else `room.unknown`)
+    /// counts only for `create@…` on an object that is not a room; without it, such an object
+    /// that lies in no room of its own gives `false`. An order checks more than rights (park
+    /// rooms, its end state, hooks) and can still refuse.
     /// A failed `order` or `call` aborts the whole order at its end, even when the module goes
     /// on and returns success.
-    may: func(id: string, art: string) -> result<bool, string>;
+    may: func(id: string, art: string, fallback: option<string>) -> result<bool, string>;
     /// What lies directly in room `room` (0.6.6): `{"objects": [{"id", "types"}], "rooms":
     /// [{"id"}], "roomsMore", "next"}`, only what the identity may read (`types`: the types it may read,
     /// supertype parts included). Objects come in id order, at most `limit` (1 to 500, else
@@ -139,6 +153,12 @@ interface host {
     /// marker of the next page in `next` (pass it as `after`). The index holds what was
     /// committed: what the open order wrote is found only after its commit.
     search: func(request: string) -> result<string, string>;
+    /// A QR code as SVG (0.10.0), as `POST /v1/qr`: `request` is JSON with exactly one of
+    /// `{"text": "...", "ecLevel"?: "L" | "M" | "Q" | "H"}` (default M, at most 2048 bytes) and
+    /// `{"girocode": {"name", "iban", "bic"?, "amount"?, "purpose"?, "reference"?, "remittance"?,
+    /// "info"?}}`, a SEPA credit transfer as EPC069-12 version 002 describes it (level M, at most
+    /// 331 bytes of payload). Reads and writes nothing; errors `qr.bad_iban`, `qr.bad_amount`, …
+    qr: func(request: string) -> result<string, string>;
   }
 }
 

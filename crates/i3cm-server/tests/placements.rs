@@ -359,6 +359,15 @@ fn place_rules_follow_their_trigger_and_fall_back() {
         assert_eq!(v["movements"], json!(1), "{v}");
         let c = id(&v["created"]["c"]);
         assert_eq!(e.rooms(c).await, sorted(vec![(root, String::new()), (active, "rule:rules:openCard".into())]));
+        // the view names the rule's placement `rule`
+        let view: Value = e.http.get(format!("{}/v1/objects/{c}", e.base)).bearer_auth(&e.token).send().await.unwrap().json().await.unwrap();
+        let mut origins: Vec<(String, String)> = view["placements"].as_array().unwrap().iter().map(|p| (p["room"].as_str().unwrap().to_string(), p["origin"].as_str().unwrap().to_string())).collect();
+        origins.sort();
+        assert_eq!(origins, sorted(vec![(root, "own".into()), (active, "rule".into())]).into_iter().map(|(r, o)| (r.to_string(), o)).collect::<Vec<_>>(), "{view}");
+        // a new object like it takes only its own placements, as ordinary ones
+        let (code, v) = e.order(json!([{"op": "create", "ref": "d", "sameRoomsAs": c, "types": {"rules:Doc": {"title": "like c"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(id(&v["created"]["d"])).await, vec![(root, String::new())]);
         // a second rule into the same room
         let (code, v) = e.order(json!([{"op": "update", "id": c, "types": {"rules:Card": {"hot": "yes"}}}])).await;
         assert_eq!(code, 200, "{v}");

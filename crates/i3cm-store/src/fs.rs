@@ -142,7 +142,7 @@ impl<'a> FsTree<'a> {
             }
             // keyset where the listing supports it (group levels), offset otherwise
             let after = all.last().map(|c: &crate::aspect::NodeOut| c.node.clone());
-            let page = self.store.aspect_children_paged(self.ctx, aspect, node, &self.lang, Page { offset, limit: Some(PAGE), after }).await.map_err(|e| e.description)?;
+            let page = self.store.children_page(self.ctx, aspect, node, &self.lang, Page { offset, limit: Some(PAGE), after }, false).await.map_err(|e| e.description)?;
             let n = page.len() as i64;
             all.extend(page);
             if n < PAGE {
