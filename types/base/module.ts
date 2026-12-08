@@ -17,4 +17,8 @@ export const profiles: ProfileDef[] = [
   { name: "person-clerk", rights: [
     { sign: "+", art: ["write", "create", "delete"], types: ["base:Person", "base:Company"], room: "root" },
     { sign: "+", art: ["place", "remove"], types: ["*"], room: "root" } ] },
+  // the kernel assigns it to each person at the person's own room, and only there: the person's
+  // settings (every subtype of base:PersonSettings, which the kernel adds to the right)
+  { name: "self", assign: "data", rights: [
+    { sign: "+", art: ["read", "write", "create", "history"], types: ["base:PersonSettings"] } ] },
 ];

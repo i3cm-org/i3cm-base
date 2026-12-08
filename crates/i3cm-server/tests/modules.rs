@@ -190,7 +190,7 @@ fn activation_makes_the_module_visible_per_tenant() {
         let (code, a) = e.post("/v1/modules/example/activate", json!({})).await;
         assert_eq!(code, 200, "{a}");
         assert_eq!(a["carriers"], json!(["example:system", "example:routine"]));
-        assert_eq!(a["profiles"], json!(["example:writer", "example:roomReader"]));
+        assert_eq!(a["profiles"], json!(["example:writer", "example:roomReader", "example:configurator"]));
         // the writer profile reaches the root room: shown red
         assert_eq!(a["rights"][0]["color"], "red");
         let (code, v) = e.post("/v1/modules/example/activate", json!({})).await;
@@ -394,6 +394,83 @@ fn written_hides_what_the_carrier_wrote_for_the_caller() {
 
 /// `_written` judges at most 1000 links one by one; beyond that the lists are cut and the report
 /// says `truncated`.
+/// Hiding as the module's carrier records the carrier and, on whose behalf, the caller; hooks
+/// on `hide` and `unhide` run after the operation; events of a hidden object reach only a
+/// subscriber who asks for hidden objects.
+#[test]
+fn hide_as_carrier_runs_hooks_and_silences_events() {
+    rt().block_on(async {
+        let (model, _) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        for p in ex["profiles"].as_array_mut().unwrap() {
+            if p["name"] == "example:writer" || p["name"] == "writer" {
+                p["rights"][0]["art"].as_array_mut().unwrap().push(json!("hide"));
+            }
+        }
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "hide", "phase": "after", "op": "onEnter"}));
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "unhide", "phase": "after", "op": "onLeave"}));
+        let p = model.with_file_name("catalog-hide.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        let e = Env::with_catalog(&p, &db_named("hide_hooks")).await;
+        e.activate().await;
+        let admin = e.store.account_by_login(e.tenant, "admin").await.unwrap().to_string();
+        let system = e.store.module_carrier(e.tenant, "example", "example:system").await.unwrap().to_string();
+        let (_, v) = e.get("/v1/filters/example:open/events").await;
+        let head = v["next"].as_i64().unwrap();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "spam", "status": "open"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "o", "types": {"example:Note": {"title": "ham", "status": "done"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+
+        // the carrier hides on behalf of the caller of the operation
+        let (code, v) = e.op("orderAsSystem", json!({"order": {"ops": [{"op": "hide", "id": n, "reason": "spam"}]}})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, o) = e.get(&format!("/v1/objects/{n}")).await;
+        assert_eq!(code, 200, "the administrator holds hide: {o}");
+        assert_eq!((o["hidden"]["by"].as_str(), o["hidden"]["onBehalfOf"].as_str(), o["hidden"]["reason"].as_str()), (Some(system.as_str()), Some(admin.as_str()), Some("spam")), "{o}");
+        assert!(o["hidden"]["at"].is_string(), "{o}");
+        assert!(e.notes().await.contains(&format!("enter {n}")), "the hook on hide ran");
+
+        // the enter event of the hidden note: only with hidden=true
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={head}&wait=1")).await;
+        assert!(!v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n)), "{v}");
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={head}&wait=1&hidden=true")).await;
+        assert!(v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n) && x["kind"] == "enter"), "{v}");
+
+        // the carrier lists the hidden note only when the caller holds hide and asks for it
+        let found = |v: &Value| v["ids"].as_array().unwrap().iter().any(|x| x == &json!(n));
+        let (code, v) = e.post("/v1/modules/example/ops/queryAsSystem?hidden=true", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(found(&v), "the administrator holds hide: {v}");
+        let (_, v) = e.op("queryAsSystem", json!({})).await;
+        assert!(!found(&v), "without hidden=true: {v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "p", "types": {"base:Person": {"firstName": "N", "lastName": "H"}, "base:PersonAccount": {"login": "nohide"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let pid = v["created"]["p"].as_str().unwrap().to_string();
+        let (_, t) = e.post("/v1/tokens", json!({"account": pid})).await;
+        let ptoken = t["token"].as_str().unwrap().to_string();
+        let r = e.http.post(format!("{}/v1/modules/example/ops/queryAsSystem?hidden=true", e.base)).bearer_auth(&ptoken).json(&json!({})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        assert_eq!(code, 200, "{v}");
+        assert!(!v["ids"].as_array().unwrap().is_empty(), "the carrier finds the other notes: {v}");
+        assert!(!found(&v), "a caller without hide gets nothing hidden through the carrier: {v}");
+
+        // showing it again runs the hook on unhide and the note enters `open` again
+        let (_, v) = e.get("/v1/filters/example:open/events").await;
+        let before_unhide = v["next"].as_i64().unwrap();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unhide", "id": n}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={before_unhide}&wait=2")).await;
+        assert!(v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n) && x["kind"] == "enter"), "an enter on unhide: {v}");
+        let (_, o) = e.get(&format!("/v1/objects/{n}")).await;
+        assert!(o.get("hidden").is_none_or(Value::is_null), "{o}");
+        assert!(e.notes().await.contains(&format!("leave {n}")), "the hook on unhide ran");
+    });
+}
+
 #[test]
 fn written_cuts_more_than_1000_links() {
     rt().block_on(async {
@@ -1048,7 +1125,7 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
             .iter()
             .map(|r| r.get(0))
             .collect();
-        assert_eq!(profiles, vec!["example:roomReader".to_string(), "example:writer".to_string()]);
+        assert_eq!(profiles, vec!["example:configurator".to_string(), "example:roomReader".to_string(), "example:writer".to_string()]);
         let sys = store.module_carrier(init.tenant, "example", "example:system").await.expect("carrier of the mandatory module");
         assert!(store.module_active(init.tenant, "example").await.unwrap());
         assert!(init.warnings.iter().any(|w| w == "example: activate hooks wait for a server with module code"), "{:?}", init.warnings);
@@ -5570,11 +5647,10 @@ fn modules_built_against_wit_0_6_keep_running() {
     });
 }
 
-/// Components built against WIT `i3cm:module@0.9.0` search with the rights of their handle; the
-/// index holds committed writes, so an order does not find what it wrote itself.
-#[test]
-fn modules_built_against_wit_0_9_search_committed_objects() {
-    rt().block_on(async {
+/// The example component built against WIT `i3cm:module@0.9.0` (once per test run).
+fn v09_component() -> &'static PathBuf {
+    static WASM: OnceLock<PathBuf> = OnceLock::new();
+    WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
         let target = std::env::temp_dir().join(format!("i3cm-v09-target-{}", std::process::id()));
         let st = Command::new("cargo")
@@ -5588,11 +5664,25 @@ fn modules_built_against_wit_0_9_search_committed_objects() {
         let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
         let bytes = std::fs::read(&wasm).unwrap();
         assert!(bytes.windows(b"i3cm:module/host@0.9.0".len()).any(|w| w == b"i3cm:module/host@0.9.0"), "built against 0.9.0");
-        let (cat, _) = example().clone();
-        let dir = std::env::temp_dir().join(format!("i3cm-v09-mods-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(&wasm, dir.join("example.wasm")).unwrap();
-        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        wasm
+    })
+}
+
+/// An environment running the example component built against 0.9.0.
+async fn v09_env() -> Env {
+    let (cat, _) = example().clone();
+    let dir = std::env::temp_dir().join(format!("i3cm-v09-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v09_component(), dir.join("example.wasm")).unwrap();
+    Env::with_dir(&cat, &db_url(), &dir).await
+}
+
+/// Components built against WIT `i3cm:module@0.9.0` search with the rights of their handle; the
+/// index holds committed writes, so an order does not find what it wrote itself.
+#[test]
+fn modules_built_against_wit_0_9_search_committed_objects() {
+    rt().block_on(async {
+        let e = v09_env().await;
         e.activate().await;
         let (code, v) = e.op("searchAfterWrite", json!({"title": "zebrafinch"})).await;
         assert_eq!(code, 200, "{v}");
@@ -5607,12 +5697,392 @@ fn modules_built_against_wit_0_9_search_committed_objects() {
     });
 }
 
-/// Components built against WIT `i3cm:module@0.10.0` render QR codes (the same SVG as
-/// `POST /v1/qr`, the same errors) and pass a fallback room to `may`: an id, or the path of a
-/// room of the module.
+/// Settings per person and module are objects in the person's own room: the person reads and
+/// writes them through the shorthand routes, the object API, lists and the mount; nobody else
+/// reaches them, not the tenant administrator either. The room holds only settings, one object
+/// per module; assignments there are the kernel's, and nothing crosses its boundary.
 #[test]
-fn modules_built_against_wit_0_10_render_qr_codes_and_pass_a_fallback_to_may() {
+fn settings_are_the_persons_own_objects() {
+    use reqwest::Method;
     rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let n = rand_u128();
+        let (p1, t1) = person(&e, &format!("set-a-{n}"), &[]).await;
+        let (_p2, t2) = person(&e, &format!("set-b-{n}"), &[]).await;
+        // before the first write: version 0 and the type's defaults
+        let (code, all) = call(&e, Method::GET, &t1, "/v1/settings", None).await;
+        assert_eq!(code, 200, "{all}");
+        let entry = all.as_array().unwrap().iter().find(|x| x["module"] == "example").cloned().unwrap();
+        assert_eq!((entry["type"].as_str(), entry["version"].as_i64(), entry["id"].is_null()), (Some("example:Settings"), Some(0), true), "{entry}");
+        assert_eq!(entry["values"], json!({}));
+        let (code, v) = call(&e, Method::GET, &t1, "/v1/settings/nothing", None).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("settings.no_type")), "{v}");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/nothing", Some(json!({"values": {}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("settings.no_type")), "{v}");
+        // the first write makes the room and the object, the second is a second version
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let room = v["room"].as_str().unwrap().to_string();
+        let first = v["version"].as_i64().unwrap();
+        assert!(first > 0, "{v}");
+        assert_eq!(v["values"]["notify"], true, "{v}");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"signature": "Kind regards"}, "expectVersion": first}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["id"].as_str(), Some(id.as_str()), "the same object: {v}");
+        assert!(v["version"].as_i64().unwrap() > first, "{v}");
+        assert_eq!((v["values"]["notify"].as_bool(), v["values"]["signature"]["content"].as_str()), (Some(true), Some("Kind regards")), "{v}");
+        let (code, h) = call(&e, Method::GET, &t1, &format!("/v1/objects/{id}/versions"), None).await;
+        assert_eq!(code, 200, "the person reads the history: {h}");
+        // a value that does not fit the type, an old version
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": "yes"}}))).await;
+        assert!((400..500).contains(&code), "{code} {v}");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": false}, "expectVersion": first}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+        // the same object through the object API, an order, the list of its type and the mount
+        let (code, v) = call(&e, Method::GET, &t1, &format!("/v1/objects/{id}"), None).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "update", "id": id, "types": {"example:Settings": {"notify": false}}}]}))).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = call(&e, Method::GET, &t1, "/v1/settings/example", None).await;
+        assert_eq!((code, v["values"]["notify"].as_bool()), (200, Some(false)), "{v}");
+        let (code, v) = call(&e, Method::GET, &t1, "/v1/types/example:Settings/objects", None).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains(&id), "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", format!("/_id/{id}")]}))).await;
+        assert_eq!((code, v["status"].as_i64()), (200, Some(0)), "{v}");
+        // one object per module, only settings in the room
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "create", "room": room, "types": {"example:Settings": {}}}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.exists")), "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "create", "room": room, "types": {"example:Note": {"title": "mine"}}}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("personal.type_not_allowed")), "{v}");
+        // nobody else: another person, the tenant administrator (a guardian)
+        for (who, token) in [("another person", t2.as_str()), ("the administrator", e.token.as_str())] {
+            let (code, v) = call(&e, Method::GET, token, &format!("/v1/objects/{id}"), None).await;
+            assert_eq!(code, 404, "{who}: {v}");
+            let (code, v) = call(&e, Method::POST, token, "/v1/orders", Some(json!({"ops": [{"op": "update", "id": id, "types": {"example:Settings": {"notify": true}}}]}))).await;
+            assert!((400..500).contains(&code), "{who}: {code} {v}");
+            let (code, v) = call(&e, Method::GET, token, "/v1/types/example:Settings/objects", None).await;
+            assert!(code != 200 || !v.to_string().contains(&id), "{who}: {v}");
+            let (code, v) = call(&e, Method::POST, token, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", format!("/_id/{id}")]}))).await;
+            assert!(code != 200 || v["status"] != 0, "{who}: {v}");
+            let (code, v) = call(&e, Method::GET, token, "/v1/settings/example", None).await;
+            assert_eq!(code, 200, "{v}");
+            assert_ne!(v["id"].as_str(), Some(id.as_str()), "{who} has settings of their own: {v}");
+        }
+        let (code, v) = e.get("/v1/park/base/objects").await;
+        assert!(code != 200 || !v.to_string().contains(&id), "{v}");
+        // the administrator (a guardian) finds their own settings like anyone else: by id, in
+        // lists of the type, with a filter and in the mount
+        let ls = |token: String| {
+            let e = &e;
+            async move { call(e, Method::POST, &token, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", "/_type/example:Settings"]}))).await }
+        };
+        let (code, v) = ls(e.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["stdout"].as_str().map(str::trim), Some(""), "none yet: {v}");
+        let (code, v) = call(&e, Method::PUT, &e.token, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let own = v["id"].as_str().unwrap().to_string();
+        let (code, v) = e.get("/v1/types/example:Settings/objects").await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains(&own) && !v.to_string().contains(&id), "{v}");
+        let (code, v) = e.get("/v1/types/example:Settings/objects?where=notify%20%3D%20true").await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains(&own), "{v}");
+        let (code, v) = ls(e.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(!v["stdout"].as_str().unwrap_or_default().trim().is_empty(), "{v}");
+        // assignments there are the kernel's; nothing crosses the boundary
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "example:writer", "carrier": p1, "room": room})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "someone else learns nothing of the room: {v}");
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "base:self", "carrier": p1})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "outside"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let note = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "place", "id": note, "room": room}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("room.park_boundary")), "{v}");
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let ex_room = rooms["example"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "place", "id": id, "room": ex_room}]}))).await;
+        assert!(code >= 400, "{v}");
+        let c = e.store.client().await.unwrap();
+        let placed: i64 = c
+            .query_one("SELECT count(*) FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(&id).unwrap()])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(placed, 1, "the settings lie only in the person's room");
+        // agents and drones have no settings
+        let (code, d) = e.post("/v1/drones", json!({"name": format!("set-drone-{n}"), "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let dtoken = d["token"]["token"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::GET, &dtoken, "/v1/settings", None).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.not_person")), "{v}");
+        let (code, v) = call(&e, Method::PUT, &dtoken, "/v1/settings/example", Some(json!({"values": {}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.not_person")), "{v}");
+        // the room and the settings end with the account
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p1}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let rooms: i64 = c.query_one("SELECT count(*) FROM person_room WHERE tenant_id=$1 AND account=$2", &[&e.tenant, &uuid::Uuid::parse_str(&p1).unwrap()]).await.unwrap().get(0);
+        assert_eq!(rooms, 1, "kept until the account is purged");
+        for gone in [&id, &room] {
+            let live: i64 = c
+                .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(live, 0, "{gone} ended with the account");
+        }
+        let grants: i64 = c.query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND room_id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&room).unwrap()]).await.unwrap().get(0);
+        assert_eq!(grants, 0, "the assignment of base:self ended too");
+        assert!(e.store.room_grant_mismatches(e.tenant).await.unwrap().is_empty());
+        // purging the account takes the room and everything that lay there along
+        let tname: String = c.query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let r = e.store.purge_object(&tname, uuid::Uuid::parse_str(&p1).unwrap(), Some(&tname), "test").await.unwrap();
+        let ids = r["purged"]["ids"].to_string();
+        assert!(ids.contains(&id) && ids.contains(&room), "{r}");
+        for gone in [&p1, &id, &room] {
+            let n: i64 = c.query_one("SELECT count(*) FROM object WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()]).await.unwrap().get(0);
+            assert_eq!(n, 0, "{gone} purged");
+        }
+        let rooms: i64 = c.query_one("SELECT count(*) FROM person_room WHERE tenant_id=$1 AND account=$2", &[&e.tenant, &uuid::Uuid::parse_str(&p1).unwrap()]).await.unwrap().get(0);
+        assert_eq!(rooms, 0);
+    });
+}
+
+/// `PUT /v1/settings/{module}` is one transaction: a refused write leaves no room behind. Two
+/// first writes at once make one object (the second updates it, or answers `version.changed`
+/// when it expected version 0). Named values change, the others stay; `null` clears one.
+#[test]
+fn writing_settings_is_one_transaction_and_takes_turns() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let n = rand_u128();
+        let (_, t1) = person(&e, &format!("put-a-{n}"), &[]).await;
+        let room = |token: String| {
+            let e = &e;
+            async move { call(e, Method::GET, &token, "/v1/settings/example", None).await.1["room"].clone() }
+        };
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": "yes"}}))).await;
+        assert!((400..500).contains(&code), "{code} {v}");
+        assert!(room(t1.clone()).await.is_null(), "a refused first write leaves no room");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}, "expectVersion": 5}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+        assert!(room(t1.clone()).await.is_null());
+        // two first writes at once
+        let put = |token: String, body: Value| {
+            let e = &e;
+            async move { call(e, Method::PUT, &token, "/v1/settings/example", Some(body)).await }
+        };
+        let (a, b) = tokio::join!(put(t1.clone(), json!({"values": {"notify": true}})), put(t1.clone(), json!({"values": {"signature": "s"}})));
+        assert_eq!((a.0, b.0), (200, 200), "{a:?} {b:?}");
+        assert_eq!(a.1["id"], b.1["id"], "one object");
+        let (_, v) = call(&e, Method::GET, &t1, "/v1/settings/example", None).await;
+        assert_eq!((v["values"]["notify"].as_bool(), v["values"]["signature"]["content"].as_str()), (Some(true), Some("s")), "both writes kept: {v}");
+        // null clears a value, the others stay
+        let (code, v) = put(t1.clone(), json!({"values": {"signature": null}})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((v["values"]["notify"].as_bool(), v["values"].get("signature").is_none_or(Value::is_null)), (Some(true), true), "{v}");
+        let (_, t2) = person(&e, &format!("put-b-{n}"), &[]).await;
+        let (a, b) = tokio::join!(put(t2.clone(), json!({"values": {"notify": true}, "expectVersion": 0})), put(t2.clone(), json!({"values": {"notify": false}, "expectVersion": 0})));
+        let mut codes = [(a.0, a.1["error_id"].as_str().map(str::to_string)), (b.0, b.1["error_id"].as_str().map(str::to_string))];
+        codes.sort();
+        assert_eq!(codes, [(200, None), (409, Some("version.changed".to_string()))], "{a:?} {b:?}");
+    });
+}
+
+/// Catalog with a second module that has settings and no code, hooks of the example module on
+/// settings (a filter on the second module's type, a type hook on every module's settings), an
+/// account that can be a part of a label, and settings and notes that can be parts of each other.
+fn settings_catalog() -> PathBuf {
+    catalog_variant("settings", |cat| {
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "second:Settings", "ns": "second", "local": "Settings", "abstract": false, "extends": "base:PersonSettings",
+            "attributes": [{"name": "flag", "vt": {"kind": "boolean"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}));
+        cat["modules"].as_array_mut().unwrap().push(json!({"name": "second", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "aspects": [], "operations": [],
+            "hooks": [], "schedules": [], "carriers": [], "filters": [], "mandatory": true, "developmentOnly": false}));
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        ex["filters"].as_array_mut().unwrap().push(json!({"name": "example:secondOn", "type": "second:Settings", "where": "flag = true"}));
+        ex["hooks"].as_array_mut().unwrap().push(json!({"filter": "@secondOn", "on": "enter", "op": "peekSettings", "phase": "after"}));
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "base:PersonSettings", "on": "update", "op": "peekSettings", "phase": "after"}));
+        let refs = cat["references"].as_array_mut().unwrap();
+        refs.push(json!({"name": "example:PersonAccount.unit", "holder": {"type": "base:PersonAccount", "end": "unit", "min": 0, "max": 1},
+            "target": {"type": "example:Label", "end": "unitMembers", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Settings.whole", "holder": {"type": "example:Settings", "end": "whole", "min": 0, "max": 1},
+            "target": {"type": "example:Note", "end": "settingsParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Note.ofSettings", "holder": {"type": "example:Note", "end": "ofSettings", "min": 0, "max": 1},
+            "target": {"type": "example:Settings", "end": "noteParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+    })
+}
+
+fn settings_db() -> String {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| db_named("settings_test")).clone()
+}
+
+/// Module code sees a person's settings only of its own module: hooks of other modules do not run
+/// on them, and a handle of another module cannot read them, not even in the person's own request.
+/// Parts do not carry settings out of the person's room nor objects into it. Deleting an account
+/// that is a part of something ends its room and settings as well.
+#[test]
+fn settings_stay_with_their_module_their_room_and_their_account() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::with_catalog(&settings_catalog(), &settings_db()).await;
+        e.activate().await;
+        let n = rand_u128();
+        let (p1, t1) = person(&e, &format!("iso-a-{n}"), &["example:writer"]).await;
+        // the second module's settings: the example module's hooks do not run on them
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/second", Some(json!({"values": {"flag": true}}))).await;
+        assert_eq!(code, 200, "the filter hook of another module did not run: {v}");
+        let second = v["id"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/second", Some(json!({"values": {"flag": false}}))).await;
+        assert_eq!(code, 200, "the type hook of another module did not run: {v}");
+        // the example module's own: its hook runs and reads them
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let own = v["id"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": false}}))).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["read"].as_bool()), (400, Some("example.hook_ran"), Some(true)), "{v}");
+        // an operation of the example module, in the person's own request
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/peekSettings", Some(json!({"id": own}))).await;
+        assert_eq!(code, 200, "its own module's settings: {v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/peekSettings", Some(json!({"id": second}))).await;
+        assert!((400..500).contains(&code), "another module's settings: {code} {v}");
+        // parts cross no boundary: settings into the tree, a note into the person's room
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "a whole"}}}]}))).await;
+        assert_eq!(code, 200, "{v}");
+        let note = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "link", "reference": "example:Settings.whole", "from": own, "to": note}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("room.park_boundary")), "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "link", "reference": "example:Note.ofSettings", "from": note, "to": own}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("room.park_boundary")), "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [
+            {"op": "create", "ref": "m", "types": {"example:Note": {"title": "new part"}}},
+            {"op": "link", "reference": "example:Note.ofSettings", "from": "m", "to": own}]}))).await;
+        assert!((400..500).contains(&code), "{code} {v}");
+        // an account that is a part of a label ends with it, its room and settings too
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": format!("unit-{n}")}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let label = v["created"]["l"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:PersonAccount.unit", "from": p1, "to": label}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let room = call(&e, Method::GET, &t1, "/v1/settings/example", None).await.1["room"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": label}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        for gone in [&p1, &own, &second, &room] {
+            let live: i64 = c
+                .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(live, 0, "{gone} ended with the label");
+        }
+        let grants: i64 = c.query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND room_id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&room).unwrap()]).await.unwrap().get(0);
+        assert_eq!(grants, 0);
+    });
+}
+
+/// The configuration of a module: one live object per tenant, also when two orders create it at
+/// once; read by whoever may read it; its color scheme is a link the module's hook checks, and it
+/// ends with the scheme object. The module list and the catalog name the start color.
+#[test]
+fn the_module_configuration_is_one_object_per_tenant() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let room = rooms["example"].as_str().unwrap().to_string();
+        let create = json!({"ops": [{"op": "create", "ref": "c", "room": room, "types": {"example:Config": {"greeting": "hello"}}}]});
+        let (code, v) = e.get("/v1/modules/example/config").await;
+        assert_eq!(code, 404, "none yet: {v}");
+        // two at once: exactly one gets through
+        let (a, b) = tokio::join!(e.post("/v1/orders", create.clone()), e.post("/v1/orders", create.clone()));
+        let ok: Vec<&(u16, Value)> = [&a, &b].into_iter().filter(|r| r.0 == 200).collect();
+        assert_eq!(ok.len(), 1, "{a:?} {b:?}");
+        let refused = if a.0 == 200 { &b } else { &a };
+        assert_eq!((refused.0, refused.1["error_id"].as_str()), (409, Some("config.exists")), "{refused:?}");
+        let cid = ok[0].1["created"]["c"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", create.clone()).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("config.exists")), "{v}");
+        // read by who may read it, 404 for everyone else
+        let (code, v) = e.get("/v1/modules/example/config").await;
+        assert_eq!((code, v["id"].as_str()), (200, Some(cid.as_str())), "{v}");
+        let n = rand_u128();
+        let (_, nobody) = person(&e, &format!("cfg-none-{n}"), &[]).await;
+        let (code, v) = call(&e, Method::GET, &nobody, "/v1/modules/example/config", None).await;
+        assert_eq!(code, 404, "{v}");
+        let (code, v) = e.get("/v1/modules/nothing/config").await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("config.no_type")), "{v}");
+        // the color scheme: a label will do, a note is refused by the module's hook
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "l", "types": {"example:Label": {"code": format!("scheme-{n}")}}},
+            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "not a scheme"}}}
+        ]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (label, note) = (v["created"]["l"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
+        let link = |to: &str| json!({"ops": [{"op": "link", "reference": "base:ModuleConfig.colorScheme", "from": cid, "to": to}]});
+        let (code, v) = e.post("/v1/orders", link(&note)).await;
+        assert_eq!(v["error_id"].as_str(), Some("example.bad_scheme"), "{code} {v}");
+        let (code, v) = e.post("/v1/orders", link(&label)).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get(&format!("/v1/objects/{cid}/ends/colorScheme")).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains(&label), "{v}");
+        // the scheme object goes, the link ends; the configuration stays
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": label}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get(&format!("/v1/objects/{cid}/ends/colorScheme")).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(!v.to_string().contains(&label), "{v}");
+        let (code, _) = e.get("/v1/modules/example/config").await;
+        assert_eq!(code, 200);
+        // the start color, the types of settings and configuration
+        let (code, list) = e.get("/v1/modules").await;
+        assert_eq!(code, 200, "{list}");
+        let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").unwrap();
+        assert_eq!(ex["color"], json!({"start": 7}), "{ex}");
+        assert_eq!((ex["settingsType"].as_str(), ex["configType"].as_str()), (Some("example:Settings"), Some("example:Config")), "{ex}");
+        let base = list.as_array().unwrap().iter().find(|m| m["name"] == "base").unwrap();
+        assert_eq!(base["color"], json!({"start": 0}), "no start given: 0");
+        let (_, cat) = e.get("/v1/catalog").await;
+        let ex = cat["modules"].as_array().unwrap().iter().find(|m| m["name"] == "example").unwrap();
+        assert_eq!(ex["color"], json!({"start": 7}));
+        let (_, profiles) = e.get("/v1/profiles").await;
+        let own = profiles.as_array().unwrap().iter().find(|p| p["name"] == "base:self").unwrap();
+        assert_eq!(own["assign"], "data", "{own}");
+    });
+}
+
+/// The server's checker refuses a module with two subtypes of the settings or the configuration.
+#[test]
+fn two_settings_or_configuration_types_in_one_module_are_refused_at_load() {
+    for (base, id) in [("base:PersonSettings", "settings.multiple"), ("base:ModuleConfig", "config.multiple")] {
+        let p = catalog_variant(&format!("two-{id}"), |cat| {
+            let types = cat["types"].as_array_mut().unwrap();
+            let mut t = types.iter().find(|t| t["name"] == "example:Note").unwrap().clone();
+            t["name"] = json!("example:Second");
+            t["local"] = json!("Second");
+            t["extends"] = json!(base);
+            t["attributes"] = json!([]);
+            types.push(t);
+        });
+        let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(id), "{base}: {e}");
+    }
+}
+
+/// The example component built against WIT `i3cm:module@0.10.0` (once per test run).
+fn v10_component() -> &'static PathBuf {
+    static WASM: OnceLock<PathBuf> = OnceLock::new();
+    WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
         let target = std::env::temp_dir().join(format!("i3cm-v10-target-{}", std::process::id()));
         let st = Command::new("cargo")
@@ -5626,11 +6096,58 @@ fn modules_built_against_wit_0_10_render_qr_codes_and_pass_a_fallback_to_may() {
         let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
         let bytes = std::fs::read(&wasm).unwrap();
         assert!(bytes.windows(b"i3cm:module/host@0.10.0".len()).any(|w| w == b"i3cm:module/host@0.10.0"), "built against 0.10.0");
-        let (cat, _) = example().clone();
-        let dir = std::env::temp_dir().join(format!("i3cm-v10-mods-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(&wasm, dir.join("example.wasm")).unwrap();
-        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        wasm
+    })
+}
+
+/// An environment running the example component built against 0.10.0.
+async fn v10_env() -> Env {
+    let (cat, _) = example().clone();
+    let dir = std::env::temp_dir().join(format!("i3cm-v10-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v10_component(), dir.join("example.wasm")).unwrap();
+    Env::with_dir(&cat, &db_url(), &dir).await
+}
+
+/// Module code reads the settings of the person who asks with `person-settings` (0.10.0), for its
+/// own module: version 0 and `{}` before the first write, what the person wrote after it. A
+/// carrier after `impersonate` and a drone get `settings.not_person`.
+#[test]
+fn module_code_reads_the_settings_of_the_person_who_asks() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = v10_env().await;
+        e.activate().await;
+        let n = rand_u128();
+        let (_, t1) = person(&e, &format!("code-a-{n}"), &["example:writer"]).await;
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        let s = &v["settings"];
+        assert_eq!((s["module"].as_str(), s["type"].as_str(), s["version"].as_i64(), s["id"].is_null()), (Some("example"), Some("example:Settings"), Some(0), true), "{v}");
+        assert_eq!(s["values"], json!({}), "{v}");
+        assert!(s.get("room").is_none(), "{v}");
+        assert_eq!(v["asSystem"], "settings.not_person", "the module's carrier: {v}");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let (id, version) = (v["id"].clone(), v["version"].clone());
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["settings"]["id"], &v["settings"]["version"], &v["settings"]["values"]["notify"]), (&id, &version, &json!(true)), "{v}");
+        let (code, d) = e.post("/v1/drones", json!({"name": format!("code-drone-{n}"), "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let (code, v) = call(&e, Method::POST, d["token"]["token"].as_str().unwrap(), "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((v["settings"].is_null(), v["error"].as_str()), (true, Some("settings.not_person")), "a drone: {v}");
+    });
+}
+
+/// Components built against WIT `i3cm:module@0.10.0` render QR codes (the same SVG as
+/// `POST /v1/qr`, the same errors) and pass a fallback room to `may`: an id, or the path of a
+/// room of the module.
+#[test]
+fn modules_built_against_wit_0_10_render_qr_codes_and_pass_a_fallback_to_may() {
+    rt().block_on(async {
+        let e = v10_env().await;
         e.activate().await;
         let giro = json!({"girocode": {"name": "Red Cross of Belgium", "iban": "BE72000000001616", "bic": "BPOTBEB1", "amount": "1.00", "purpose": "CHAR", "remittance": "Urgency fund"}});
         let (code, v) = e.op("qr", giro.clone()).await;

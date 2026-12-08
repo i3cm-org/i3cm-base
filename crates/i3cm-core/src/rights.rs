@@ -94,6 +94,9 @@ pub struct Subject {
     /// The tenant's root room. Park rooms lie outside it: neither the guardian role nor rights at
     /// the root reach them, a block at the root does. Nil: no such distinction (the kernel).
     pub root: Uuid,
+    /// The person's own room (outside the tree, like a park room), where the kernel assigned
+    /// `base:self`; nil when there is none. Unlike park rooms, a block at the root does not reach it.
+    pub personal: Uuid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +117,8 @@ impl Decision {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoomSets {
     /// Everything under the root (guardian): `block` is empty then, and `grant` holds only the
-    /// rooms outside the root where a right of the guardian acts (a park room).
+    /// rooms outside the root where a right of the guardian acts (a park room, the person's own
+    /// room).
     pub all: bool,
     pub grant: Vec<Uuid>,
     pub block: Vec<Uuid>,
@@ -135,8 +139,10 @@ impl Subject {
             return Decision::Allowed { carrier: self.account, profile: "guardian".into(), room };
         }
         let lies_below = |room: &Uuid| places.iter().any(|p| p.contains(room));
-        // a block at the root also covers the park rooms, which lie outside it
-        let blocked_at = |room: &Uuid| lies_below(room) || (!self.root.is_nil() && *room == self.root);
+        // a block at the root also covers the park rooms, which lie outside it, but not the
+        // person's own room
+        let personal = !self.personal.is_nil() && !places.is_empty() && places.iter().all(|p| p.contains(&self.personal));
+        let blocked_at = |room: &Uuid| lies_below(room) || (!self.root.is_nil() && *room == self.root && !personal);
         for c in &self.carriers {
             for r in self.rights.get(c).into_iter().flatten() {
                 if r.sign == Sign::Block && blocked_at(&r.room) && r.covers(art, type_name) {
@@ -160,9 +166,45 @@ impl Subject {
         self.account.is_nil() || self.root.is_nil() || places.is_empty() || places.iter().any(|p| p.contains(&self.root))
     }
 
+    /// The subject as module code of `module` acts with it: the person's own profile covers
+    /// only that module's settings, never those of other modules.
+    pub fn for_module(&self, module: &str) -> Subject {
+        let mut s = self.clone();
+        for rights in s.rights.values_mut() {
+            for r in rights.iter_mut().filter(|r| r.profile == crate::catalog::SELF_PROFILE) {
+                r.types.retain(|t| crate::catalog::Model::module_of(t) == module);
+            }
+            rights.retain(|r| r.profile != crate::catalog::SELF_PROFILE || !r.types.is_empty());
+        }
+        s
+    }
+
     /// The kernel itself (module sync, tenant setup): a guardian without an account.
     pub fn kernel(&self) -> bool {
         self.guardian && self.account.is_nil()
+    }
+
+    /// Whether `me` holds `art` anywhere at all, on any type (the guardian role holds every art).
+    pub fn holds_anywhere(&self, art: Art) -> bool {
+        self.guardian || self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()).any(|r| r.sign == Sign::Plus && (r.arts.contains(&art) || r.arts.contains(&Art::All)))
+    }
+
+    /// The types named by plus rights of `me` that cover `art` (`*` among them for a right on
+    /// every type), each once.
+    pub fn types_with(&self, art: Art) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for r in self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()) {
+            if r.sign != Sign::Plus || !(r.arts.contains(&art) || r.arts.contains(&Art::All)) {
+                continue;
+            }
+            for t in &r.types {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     pub fn may(&self, art: Art, type_name: &str, places: &Places) -> bool {
@@ -295,6 +337,17 @@ mod tests {
         s.root = f.root;
         s.rights.insert(f.b, vec![r(Sign::Plus, &[Art::Read], &["x:T"], f.root)]);
         assert_eq!(s.room_sets(Art::Read, "x:T"), RoomSets { all: true, grant: want, ..Default::default() });
+    }
+
+    #[test]
+    fn a_block_at_the_root_does_not_reach_the_own_room() {
+        let f = fx();
+        let mut s = Subject { account: f.me, carriers: vec![f.me], root: f.root, personal: f.sub, ..Default::default() };
+        s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::Read], &["x:S"], f.sub), r(Sign::Block, &[Art::Read], &["*"], f.root)]);
+        assert!(s.may(Art::Read, "x:S", &one(&[f.sub])), "the own room lies outside the root");
+        // a park room (any other room outside the tree) is covered by the block
+        s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::Read], &["x:S"], f.other), r(Sign::Block, &[Art::Read], &["*"], f.root)]);
+        assert!(!s.may(Art::Read, "x:S", &one(&[f.other])));
     }
 
     #[test]

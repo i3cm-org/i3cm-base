@@ -7,7 +7,12 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc", "example:Template"], room: "root" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Label"], room: "root" } ] },
   { name: "roomReader", rights: [ { sign: "+", art: ["read"], types: ["example:Note"], room: "example" } ] },
+  /** Writes the module's configuration, which lies in the room `example`. */
+  { name: "configurator", rights: [
+    { sign: "+", art: ["read", "write", "create"], types: ["example:Config", "base:ModuleConfig"], room: "example" } ] },
 ];
+/** Where the module starts in the color scheme. */
+export const color = { start: 7 };
 /** The module's own identity (`system`) and a carrier tenant administrators may let tenant
  * generators run as (`routine`); both are agent accounts created on activation. */
 export const carriers: CarrierDef[] = [
@@ -69,6 +74,8 @@ export const operations: OperationDef[] = [
   { name: "orderRaw" },
   /** Runs the order it is given as the module's carrier. */
   { name: "orderAsSystem", impersonates: ["system"] },
+  /** Queries notes as the module's carrier (one page of ids). */
+  { name: "queryAsSystem", impersonates: ["system"] },
   { name: "orderIgnore" },
   { name: "onAttached" },
   { name: "onNoteDelete" },
@@ -79,6 +86,12 @@ export const operations: OperationDef[] = [
   { name: "stampMe" },
   /** Two orders in one operation, answering what each returned (`conflicts`). */
   { name: "uniqueProbe" },
+  /** 0.10: the settings of the person who asks (`person-settings`), and what the carrier gets. */
+  { name: "mySettings", impersonates: ["system"] },
+  /** Reads an object by id; run by a hook, it refuses the order and says whether it could read. */
+  { name: "peekSettings" },
+  /** Before-hook on linking the configuration's color scheme: only a label will do. */
+  { name: "checkScheme", hookOnly: true },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {
@@ -111,6 +124,8 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "delete", phase: "before", op: "onDocDelete" },
   /** A hook handler may impersonate a carrier its operation lists. */
   { filter: "@stampMe", on: "enter", op: "stampHook" },
+  /** The color scheme of the configuration must be a label. */
+  { type: "example:Config", on: "link", end: "colorScheme", phase: "before", op: "checkScheme" },
   /** Tries an upload handle that reached the hook in its parameters (refused: hooks get no grant). */
   { type: "example:Label", on: "create", phase: "after", op: "grabUpload" },
 ];

@@ -8,6 +8,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const FORMAT: u32 = 1;
 /// Pseudo type name for "any object" (reference targets) and "all types" (rights).
 pub const ANY: &str = "*";
+/// The settings of a person for one module (see [`Model::settings_type`]).
+pub const PERSON_SETTINGS: &str = "base:PersonSettings";
+/// The configuration of a module in a tenant (see [`Model::config_type`]).
+pub const MODULE_CONFIG: &str = "base:ModuleConfig";
+/// The profile the kernel assigns to each person at the person's own room.
+pub const SELF_PROFILE: &str = "base:self";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
@@ -62,6 +68,9 @@ pub struct Module {
     /// Browser pages of the module, each for one level (see [`crate::pages`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<PageDef>,
+    /// Where the module starts in the color scheme (`color` in `module.ts`); none: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorDef>,
     /// Placement rules (see [`crate::placement`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<crate::placement::PlacementDef>,
@@ -72,6 +81,13 @@ pub struct Module {
     /// `/v1/ui/modules/<module>/icons/<file>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub icons: BTreeMap<String, String>,
+}
+
+/// The module's place in the color scheme: the number it starts at. The kernel does not check it
+/// against the length of a scheme; after the scheme's last number it goes on at 0.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ColorDef {
+    pub start: u32,
 }
 
 /// When the kernel activates a module by itself (`mandatory` in the catalog): `false` never (the
@@ -332,7 +348,21 @@ pub struct ProfileDef {
     /// `rights.self_service` warning of `typecat check`).
     #[serde(rename = "selfService", default, skip_serializing_if = "Option::is_none")]
     pub self_service: Option<String>,
+    /// Who the profile is meant for: `person` (none given), `account` (drones, workers,
+    /// carriers) or `data` (assigned by module code from data, not by hand).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign: Option<String>,
 }
+
+impl ProfileDef {
+    /// Who the profile is meant for (see `assign`).
+    pub fn assign(&self) -> &str {
+        self.assign.as_deref().unwrap_or("person")
+    }
+}
+
+/// The values of `assign` in a profile.
+pub const PROFILE_ASSIGN: [&str; 3] = ["person", "account", "data"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RightDef {
@@ -376,6 +406,8 @@ pub enum Art {
     Derive,
     /// Read earlier versions of an object.
     History,
+    /// Hide an object and show it again, and see hidden objects.
+    Hide,
     /// Every art (`*` in a profile): expanded into [`Art::EVERY`] when rights are loaded.
     #[serde(rename = "*")]
     All,
@@ -383,11 +415,11 @@ pub enum Art {
 
 impl Art {
     /// Every art a right can name, without the joker.
-    pub const EVERY: [Art; 10] = [Art::Read, Art::Write, Art::Create, Art::Place, Art::Remove, Art::Delete, Art::Grant, Art::Freeze, Art::Derive, Art::History];
+    pub const EVERY: [Art; 11] = [Art::Read, Art::Write, Art::Create, Art::Place, Art::Remove, Art::Delete, Art::Grant, Art::Freeze, Art::Derive, Art::History, Art::Hide];
 
     /// Arts checked on an object (not on a room or a type): a part takes them from its whole.
     pub fn on_object(&self) -> bool {
-        matches!(self, Art::Read | Art::Write | Art::Delete | Art::Freeze | Art::Derive | Art::History)
+        matches!(self, Art::Read | Art::Write | Art::Delete | Art::Freeze | Art::Derive | Art::History | Art::Hide)
     }
 
     /// The arts of a right with the joker `*` expanded, each once.
@@ -410,6 +442,7 @@ impl Art {
             Art::Freeze => "freeze",
             Art::Derive => "derive",
             Art::History => "history",
+            Art::Hide => "hide",
             Art::All => "*",
         }
     }
@@ -634,6 +667,8 @@ pub struct Model {
     pub bundled: Vec<String>,
     /// Per type part, the placements a part has through its wholes (see [`Model::whole_plan`]).
     whole_plans: std::sync::Mutex<HashMap<String, std::sync::Arc<Vec<WholeOrigin>>>>,
+    /// Per module, its subtypes of `base:PersonSettings` and `base:ModuleConfig` (filled once).
+    module_subtypes: HashMap<(String, &'static str), String>,
     /// The checked code of the modules loaded from a trusted package or from the image's bundle:
     /// what the code and browser files must be when they are read for use (a file changed after
     /// the check is refused). Modules without an entry were loaded unchecked.
@@ -648,6 +683,12 @@ pub struct Model {
 /// How many levels of wholes a part takes its rights from (part of a part of …): a part deeper
 /// down still lies where its wholes lie, but needs rights of its own.
 pub const INHERIT_DEPTH: usize = 4;
+
+/// How far down parts take the hidden state of their whole: four times as far as rights reach,
+/// so a part is hidden with its whole however its chain mixes part types (each nesting up to
+/// [`INHERIT_DEPTH`] levels); the bound also ends a cycle of part references. A part further
+/// down is not hidden through that whole.
+pub const HIDDEN_DEPTH: usize = 4 * INHERIT_DEPTH;
 
 /// One origin of the placements a part has through its wholes: `whole:<reference>:<level>`, and
 /// the whole types up the chain whose rights reach a placement of that origin.
@@ -768,9 +809,16 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false, rules: Default::default() };
+        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), module_subtypes: HashMap::new(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false, rules: Default::default() };
         crate::checker::check(&m)?;
         m.rules = crate::placement::RuleIndex::build(&m)?;
+        let mut subtypes = HashMap::new();
+        for base in [PERSON_SETTINGS, MODULE_CONFIG] {
+            for t in m.catalog.types.iter().filter(|t| t.name != base && m.is_a(&t.name, base)) {
+                subtypes.entry((t.ns.clone(), base)).or_insert_with(|| t.name.clone());
+            }
+        }
+        m.module_subtypes = subtypes;
         let mut relevant: HashSet<String> = HashSet::new();
         for p in m.profiles() {
             for r in &p.rights {
@@ -915,7 +963,8 @@ impl Model {
     /// Can objects carrying type part `t` lie in some park room? Queries over such types keep
     /// to the root where they would otherwise take everything.
     pub fn parkable(&self, t: &str) -> bool {
-        if t == ANY || Self::PARK_STRUCTURE.contains(&t) {
+        // settings lie in the person's own room, outside the tree as well
+        if t == ANY || Self::PARK_STRUCTURE.contains(&t) || self.is_settings(t) {
             return true;
         }
         let ancestors_t: Vec<&str> = self.ancestors(t).iter().map(|a| a.name.as_str()).collect();
@@ -925,6 +974,32 @@ impl Model {
             // a subtype of a park type, a supertype of one, or a type imprinted on one
             ancestors_t.contains(&p.as_str()) || up.contains(&t) || p == t || imprints.iter().any(|h| up.contains(&h.as_str()))
         })
+    }
+
+    /// Is `t` the settings of a person (`base:PersonSettings` or a subtype)?
+    pub fn is_settings(&self, t: &str) -> bool {
+        t != ANY && self.is_a(t, PERSON_SETTINGS)
+    }
+
+    /// The subtype of `base` (`base:PersonSettings`, `base:ModuleConfig`) that `module` declares,
+    /// if any (typecat and the checker allow at most one).
+    pub fn module_subtype(&self, module: &str, base: &str) -> Option<&str> {
+        let base: &'static str = match base {
+            PERSON_SETTINGS => PERSON_SETTINGS,
+            MODULE_CONFIG => MODULE_CONFIG,
+            _ => return self.catalog.types.iter().find(|t| t.ns == module && t.name != base && self.is_a(&t.name, base)).map(|t| t.name.as_str()),
+        };
+        self.module_subtypes.get(&(module.to_string(), base)).map(String::as_str)
+    }
+
+    /// The type of the person settings `module` declares, if any.
+    pub fn settings_type(&self, module: &str) -> Option<&str> {
+        self.module_subtype(module, PERSON_SETTINGS)
+    }
+
+    /// The type of the configuration `module` declares, if any.
+    pub fn config_type(&self, module: &str) -> Option<&str> {
+        self.module_subtype(module, MODULE_CONFIG)
     }
 
     /// Whether a module is active in every tenant by itself: `base` and the modules mandatory

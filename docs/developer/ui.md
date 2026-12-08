@@ -1087,10 +1087,14 @@ content is shown there is not decided yet.
   activation state, required modules, rooms, installation). No module has to build these. The
   user administration page waits for the kernel's answer formats.
 * **Settings per person and module:** one settings object per person and module, in the person's
-  own room, created at the first write. A module's `self` page can be one line,
-  `<base-settings-form module="<ns>">`, a form built from the module's settings type, or its own
-  component. Secrets do not belong in settings. A similar form, `<base-config-form>`, edits the
-  module's configuration object in the tenant on a `moduleadmin` page.
+  personal room, created at the first write. The kernel's part is there: the types
+  `base:PersonSettings` and `base:ModuleConfig`, `GET`/`PUT /v1/settings/{module}` and
+  `GET /v1/modules/{module}/config` ([API](api.md#settings-of-a-person)); `GET /v1/modules` names
+  each module's `settingsType`, `configType` and `color.start`. Planned, not built: a form
+  `<base-settings-form module="<ns>">` built from the module's settings type for a module's
+  `self` page, and a similar `<base-config-form>` for the configuration on a `moduleadmin` page.
+  Until they exist, a module's page uses its own component on these routes. Secrets do not belong
+  in settings.
 * **Module console:** the Modules page shows, in three parts that load and fail on their own, the
   installed modules with activation (as today, the only place of activation), the installations
   of the tenant as objects with their state and next step (requested, fetching, waiting for a

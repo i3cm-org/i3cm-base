@@ -684,6 +684,34 @@ test("hooks on freeze run before or at commit", () => {
   assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("after"), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
 });
 
+test("hooks on hide and unhide name a type, in any phase", () => {
+  const m = (on, phase, extra = "") => `export const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n` +
+    `export const operations = [{ name: "check" }];\nexport const hooks = [{ type: "x:Doc", on: "${on}", phase: "${phase}", op: "check"${extra} }];\n`;
+  const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t?: string; }\n`;
+  for (const on of ["hide", "unhide"])
+    for (const phase of ["before", "after", "commit"]) {
+      const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": m(on, phase), "modules/x/types.ts": types }));
+      const h = cat.modules.find((x) => x.name === "x").hooks[0];
+      assert.equal(h.on, on);
+      assert.equal(h.phase, phase);
+    }
+  assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("hide", "after", ', textType: "x:note"'), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
+});
+
+test("the right kind hide: in profiles, and pages may require it", () => {
+  const head = `import type { ProfileDef } from "../../lib";\nexport const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = ["xroom"];\n` +
+    `export const profiles: ProfileDef[] = [{ name: "spamReviewer", rights: [{ sign: "+", art: ["read", "hide"], types: ["x:Doc"], room: "root" }] }];\n`;
+  const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t!: string; }\n`;
+  const html = `<template data-page="x">main</template>\n`;
+  const cat = buildCatalog(tmpTypes({
+    "modules/x/module.ts": head + `export const pages = [{ name: "main", level: "work", title: "Review", requires: { may: { art: "hide", type: "x:Doc", room: "xroom" } } }];\n`,
+    "modules/x/types.ts": types, "modules/x/ui/x.html": html,
+  }));
+  const m = cat.modules.find((x) => x.name === "x");
+  assert.deepEqual(m.profiles[0].rights[0].art, ["read", "hide"]);
+  assert.equal(m.pages[0].requires.may.art, "hide");
+});
+
 test("room paths need a declared parent; park.types names own or required types", () => {
   const mkRepo = (moduleTs) => {
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-park-"));
@@ -754,6 +782,51 @@ test("pages: declared in module.ts, checked, with their templates", () => {
   const noMain = build([{ name: "setup", level: "work", title: "Setup" }, { name: "prefs", level: "work", title: "Prefs" }]);
   assert.deepEqual(noMain.modules.find((x) => x.name === "x").pages.map((p) => p.name), ["setup", "prefs"]);
   assert.deepEqual(checkUi(noMain).map((i) => [i.error_id, i.severity]), [["page.no_main", "warning"]]);
+});
+
+test("settings, configuration, color start and profile assign", () => {
+  const head = (extra = "") => `export const module = { name: "x", requires: ["base"] as string[] };\nexport const rooms: string[] = ["xroom"];\n` +
+    `export const profiles = [{ name: "clerk", assign: "person", rights: [] }, { name: "bot", assign: "account", rights: [] }];\n` + extra;
+  const types = `import { ns, Ref } from "../../lib";\nimport { PersonSettings, ModuleConfig } from "../../base";\n` +
+    `@ns("x") export class Settings extends PersonSettings { notify?: boolean; }\n@ns("x") export class Config extends ModuleConfig { greeting?: string; }\n`;
+  const build = (moduleTs, typesTs = types) => buildCatalog(tmpTypes({
+    "base/module.ts": fs.readFileSync(path.join(typesDir, "base/module.ts"), "utf8"),
+    "base/index.ts": fs.readFileSync(path.join(typesDir, "base/index.ts"), "utf8"),
+    "base/parties.ts": fs.readFileSync(path.join(typesDir, "base/parties.ts"), "utf8"),
+    "base/rooms.ts": fs.readFileSync(path.join(typesDir, "base/rooms.ts"), "utf8"),
+    "base/rights.ts": fs.readFileSync(path.join(typesDir, "base/rights.ts"), "utf8"),
+    "base/settings.ts": fs.readFileSync(path.join(typesDir, "base/settings.ts"), "utf8"),
+    "base/registry.ts": fs.readFileSync(path.join(typesDir, "base/registry.ts"), "utf8"),
+    "modules/x/module.ts": moduleTs, "modules/x/types.ts": typesTs,
+    // the base's types name its icons
+    ...Object.fromEntries(fs.readdirSync(path.join(typesDir, "base/ui/icons")).map((f) => [`base/ui/icons/${f}`, fs.readFileSync(path.join(typesDir, "base/ui/icons", f), "utf8")])),
+  }));
+  const cat = build(head(`export const color = { start: 7 };\n`));
+  const x = cat.modules.find((m) => m.name === "x");
+  assert.deepEqual(x.color, { start: 7 });
+  assert.deepEqual(x.profiles.map((p) => [p.name, p.assign]), [["x:clerk", "person"], ["x:bot", "account"]]);
+  const base = cat.modules.find((m) => m.name === "base");
+  assert.equal(base.color, undefined, "no color: no key (the start is 0)");
+  assert.equal(base.profiles.find((p) => p.name === "base:self").assign, "data");
+  for (const n of ["base:PersonSettings", "base:ModuleConfig"]) {
+    const t = cat.types.find((t) => t.name === n);
+    assert.equal(t.abstract, true, n);
+    assert.equal(t.noFreeze, true, n);
+  }
+  const scheme = cat.references.find((r) => r.name === "base:ModuleConfig.colorScheme");
+  assert.deepEqual([scheme.target.type, scheme.holder.max], ["*", 1]);
+  assert.equal(cat.references.find((r) => r.name === "base:PersonSettings.person").target.type, "base:PersonAccount");
+  const fails = (moduleTs, id, typesTs) => assert.throws(() => build(moduleTs, typesTs), (e) => e.id === id, id);
+  for (const c of [`{ start: 1.5 }`, `{ start: "7" }`, `{ begin: 7 }`, `{ start: 7, end: 9 }`, `[7]`])
+    fails(head(`export const color = ${c};\n`), "color.bad_start");
+  // a negative number is no literal to typecat
+  fails(head(`export const color = { start: -1 };\n`), "typecat.literal_expected");
+  fails(head().replace(`assign: "account"`, `assign: "robot"`), "profile.bad_assign");
+  fails(head().replace(`assign: "account", rights: []`, `assign: "account", rights: [], includes: ["base:self"]`), "profile.reserved");
+  fails(head(`export const carriers = [{ name: "system", profiles: ["base:self"] }];\n`), "profile.reserved");
+  fails(head(), "settings.multiple", types + `@ns("x") export class More extends Settings { more?: string; }\n`);
+  fails(head(), "settings.multiple", types + `@ns("x") export class Other extends PersonSettings { other?: string; }\n`);
+  fails(head(), "config.multiple", types + `@ns("x") export class Config2 extends ModuleConfig { other?: string; }\n`);
 });
 
 test("placement rules and assurances: data ends on rooms, one step, a fallback", async () => {

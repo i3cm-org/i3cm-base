@@ -66,7 +66,7 @@ export class JournalLine {
   the referenced whole: parts lie in every room the whole lies in (they may have
   rooms of their own in addition) and are deleted with it. A part always takes the rights the
   caller has on the whole (catalog `"inheritRights": true` on every `@partOf`): `read`, `write`,
-  `delete`, `freeze`, `derive` and `history`, never `create`, `place`, `remove` or `grant`; over a
+  `delete`, `freeze`, `hide`, `derive` and `history`, never `create`, `place`, `remove` or `grant`; over a
   chain of parts up to four levels; a block on the part's type still stops it. Freezing a whole
   freezes its parts. `typecat check` warns `partOf.rights_widened` for a `@partOf` without
   `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
@@ -191,14 +191,53 @@ export const profiles: ProfileDef[] = [
 ```
 
 `sign`: `+` or `block`. `art`: read, write (includes read), create, place, remove, delete, grant,
-freeze, derive, history (see [profiles and rights](../tenant-admin/profiles-and-rights.md)).
+freeze, derive, history, hide (see [profiles and rights](../tenant-admin/profiles-and-rights.md));
+`*` names every art, `hide` among them.
 `types`: type names or `*`. `room`: `root`, a room path of the module, `park` (or a path under it),
 or a room of a module in `requires`; without `room` the right acts only where the profile is
 assigned (see [modules](modules.md#rooms-the-park-room-and-profiles)). `includes` lists profiles that
 a profile contains. A right acts at its room and on everything that lies below it. Rights carry no
 conditions: a right with `when` or with the sign `-` refuses the module at load
 (`module.conditions_unsupported`). Write on rooms does not include `place` and `remove`; a profile
-that moves rooms names them on `base:Room`.
+that moves rooms names them on `base:Room`. `assign` (`"person"` by default, `"account"` or
+`"data"`) says who the profile is meant for, a hint for user interfaces the kernel does not check
+when the profile is assigned; `GET /v1/profiles` reports it.
+
+## Settings and configuration
+
+The base brings two abstract types (`@noFreeze`) for modules to derive from, each at most once per
+module (`settings.multiple`, `config.multiple`):
+
+```ts
+import { ns, Text } from "@i3cm/lib";
+import { PersonSettings, ModuleConfig } from "@i3cm/base";
+
+/** What each person sets for the module: one object per person, in the person's personal room. */
+@ns("demo")
+export class Settings extends PersonSettings {
+  signature?: Text<"MD">;
+  notify?: boolean;
+}
+
+/** The module's configuration: one live object per tenant. */
+@ns("demo")
+export class Config extends ModuleConfig {
+  greeting?: string;
+}
+```
+
+* `base:PersonSettings` has no attributes of its own and the reference `person`
+  (`Ref<PersonAccount, "settings">`), which `PUT /v1/settings/{module}` links. Its objects lie in
+  the person's personal room; only the person reaches them, and module code only those of its own
+  module ([API](api.md#settings-of-a-person)).
+* `base:ModuleConfig` has the reference `colorScheme` (`Ref<AnyObject, "colorSchemeOf">`, at most
+  one target): the color scheme chosen for the module. The kernel does not check what it points
+  to; a module checks it in a hook ([modules](modules.md#settings-configuration-and-color)). The
+  tenant holds at most one live object of each subtype (`config.exists`). A profile that writes
+  the configuration names the subtype and `base:ModuleConfig`.
+* A person's choice of a color scheme is a reference in the settings of the color scheme module;
+  the kernel knows it as nothing more.
+* Types declare no default values: settings before the first write are `{}`.
 
 Placement rules (`placements`) and assurances (`assurances`) in `module.ts` let the kernel place
 objects and check rooms and rights at the end of every order; see

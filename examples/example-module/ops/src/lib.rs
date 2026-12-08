@@ -124,6 +124,34 @@ impl Guest for Example {
             // 0.9: a search with the rights of the handle
             #[cfg(any(feature = "v09", feature = "v10"))]
             "search" => conn.search(&args.to_string()),
+            // an object by id; as a hook: refuse, saying whether the object could be read
+            "peekSettings" => {
+                let id = args["id"].as_str().unwrap_or_default().to_string();
+                let read = conn.get(&id);
+                if args["phase"].is_string() {
+                    return Err(json!({ "error_id": "example.hook_ran", "description": "a hook ran", "params": { "id": id, "read": read.is_ok() } }).to_string());
+                }
+                read
+            }
+            // before linking the configuration's color scheme: only a label will do
+            "checkScheme" => {
+                let other = args["other"].as_str().unwrap_or_default();
+                let ok = conn.get(other).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).is_some_and(|v| {
+                    v["types"].as_array().is_some_and(|ts| ts.iter().any(|t| t["type"] == "example:Label"))
+                });
+                if !ok {
+                    return Err(json!({ "error_id": "example.bad_scheme", "description": "the color scheme must be a label", "params": { "other": other } }).to_string());
+                }
+                Ok("{}".into())
+            }
+            // 0.10: the settings of the person who asks, and what the module's carrier gets
+            #[cfg(feature = "v10")]
+            "mySettings" => {
+                let settings = conn.person_settings().map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null));
+                let carrier = conn.impersonate("system")?.person_settings();
+                let error = |e: String| serde_json::from_str::<Value>(&e).map(|v| v["error_id"].clone()).unwrap_or(Value::Null);
+                Ok(json!({ "settings": settings.clone().unwrap_or(Value::Null), "error": settings.err().map(error), "asSystem": carrier.err().map(error) }).to_string())
+            }
             // 0.10: a QR code as SVG (the request passed on as it came)
             #[cfg(feature = "v10")]
             "qr" => Ok(json!({ "svg": conn.qr(&args.to_string())? }).to_string()),
@@ -289,6 +317,14 @@ impl Guest for Example {
             }
             // runs "order" as the module's carrier
             "orderAsSystem" => conn.impersonate("system")?.order(&args["order"].to_string()),
+            // the ids of the notes the carrier finds (one page)
+            "queryAsSystem" => {
+                let sys = conn.impersonate("system")?;
+                let f = json!({ "where": args["where"].as_str().unwrap_or("title != ''"), "limit": 500 });
+                let page: Value = serde_json::from_str(&sys.query("example:Note", &f.to_string())?).map_err(|e| e.to_string())?;
+                let ids: Vec<Value> = page["items"].as_array().cloned().unwrap_or_default().iter().map(|o| o["id"].clone()).collect();
+                Ok(json!({ "ids": ids }).to_string())
+            }
             // runs "order" and goes on when it fails: the kernel still aborts the whole order
             "orderIgnore" => {
                 if args["first"].is_array() {

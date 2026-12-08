@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.2 (unreleased)
+## 0.12.3 (unreleased)
 
 - **Operator tenant and `base:operator`:** `i3cm-server init-tenant <name> --operator` creates the
   one operator tenant of an instance (a second one: `operator.exists`); its first person holds
@@ -50,6 +50,61 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   place end with 0 and say `unchanged` (`"unchanged": true`).
 - **Features:** `GET /v1/version` names `features` (`cli-out`, `operator-tenant`, `solo-http`,
   `ui-pages`).
+
+## 0.12.2 (unreleased)
+
+- **Hidden objects:** the right kind `hide` (on types and rooms like `freeze`) lets a caller hide
+  an object with the order operation `{"op": "hide", "id", "reason"?}` and show it again with
+  `{"op": "unhide", "id"}`, also in the order that creates it, also on frozen objects and as a
+  carrier with `impersonate`. Hiding makes no version: `_version` and the `ETag` stay as they
+  are. The object carries `hidden: {at, by, onBehalfOf, reason}` and each change writes an audit
+  line. Parts take the hidden state of their whole (computed, so also parts added later, up to
+  sixteen levels down); showing such a part alone is 409 `hide.inherited`. A caller who may not
+  hide the object meets it as if it could not read it, on the read and write paths of the API
+  and module code (objects, content, texts, versions, lists, queries, named filters, counts,
+  ends, rooms, search, default views, views and FUSE, `grep`, locks, writes in orders, events,
+  `may`). A caller who may hide it reads it by id (also by its path in a view) and in lists only
+  with `?hidden=true`; `_hidden` is a query attribute for callers with `hide`. Showing an object
+  again writes `enter` events; hiding writes no `leave`. Hooks `on: "hide"` and `on: "unhide"`.
+  New errors `hide.structural`, `hide.inherited`, `query.hidden_needs_right`,
+  `path.hidden_in_catalog`. Tenants without hidden objects pay no extra query; the schema gets
+  the table `object_hidden`.
+- **Behaviour change: `*` includes `hide`.** Existing profiles with `*` (and `base:admin`) gain
+  `hide`, so their holders may hide objects and see hidden ones by id and with `?hidden=true`.
+
+- **Settings per person and module:** a module declares one subtype of `base:PersonSettings`; each
+  person's settings are an object of it in the person's personal room, a room outside the tree
+  made by the first `PUT /v1/settings/{module}`, where the kernel assigns `base:self`.
+  `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` are shorthands (`PUT` updates the named
+  values, `null` clears one, in one transaction that leaves nothing behind when refused; writes of
+  one person take turns); the object API, lists, views and the mount work as for any object, for
+  tenant administrators too. Nobody else reaches the room: not the tenant administrator, the
+  guardian role, rights at the root or the park routes; a block at the root does not cover it.
+  Module code sees a person's settings only of its own module, and hooks of a module do not run
+  on other modules' settings. Only settings lie there, one per module
+  (`personal.type_not_allowed`, `settings.exists`); assignments there are reserved; nothing is
+  placed or linked as a part across its boundary (`room.park_boundary`); others writing there get
+  `rights.denied`. A module profile or carrier does not hold `base:self` (`profile.reserved`).
+  Agents and drones have none (`settings.not_person`). The room and the settings end with the
+  account, also when it goes as a part of another object; `purge-object` on the account removes
+  them for good.
+- **Deleting an object whose part is an account** ends that account's assignments as well (they
+  were left without their holder).
+- **Configuration of a module:** a module declares one subtype of `base:ModuleConfig`; the tenant
+  holds at most one live object of it (`config.exists`, also for two orders at once), read with
+  `GET /v1/modules/{module}/config`. `colorScheme` links the chosen color scheme; deleting the
+  target ends the link. typecat and the server refuse a second subtype in one module
+  (`settings.multiple`, `config.multiple`). Where a tenant already holds two configurations of a
+  type, the server starts, does not enforce one per tenant for that type, and warns at every start
+  with the tenant and the type until all but one are deleted.
+- **Start color:** `export const color = { start: 7 }` in `module.ts` (an integer from 0,
+  `color.bad_start`); the catalog carries it, `GET /v1/modules` reports `color.start` (0 when not
+  given) with `settingsType` and `configType`.
+- **Profiles say who they are for:** `assign` (`person` by default, `account`, `data`) in
+  `module.ts`, checked (`profile.bad_assign`), reported by `GET /v1/profiles`.
+- **Example module:** a settings type, a configuration type with a hook on its color scheme, the
+  profile `configurator`, `color.start` 7 and the operations `peekSettings` and `mySettings` (0.10
+  build).
 - **Placement rules and assurances:** a module declares `placements` (put objects into rooms, or
   hang a room under another one, while an attribute has given values or a data end is linked) and
   `assurances` (`requires`: a room end lies inside the object's room; `profile` with `excludes`:
@@ -110,6 +165,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **WIT `i3cm:module@0.10.0`:** `may` takes a third parameter, a fallback room (an id or a room
   path of the module). Components built against 0.9.0 and older keep running, with the meaning of
   `may` they were built for.
+- **`person-settings` in WIT `i3cm:module@0.10.0`:** module code reads the settings of the person
+  who made the request, for its own module only (version 0 and `{}` before the first write);
+  `settings.not_person` for agents, drones and carriers after `impersonate`,
+  `settings.not_requested` in schedules and generators.
 - **Changed meaning of `may(id, "create@ns:Type")` in WIT 0.10.0** (also `create@A+B`): on an object
   that is not a room it answers whether a `create` with `sameRoomsAs` and `sameWholeAs` of that
   object would succeed: create in each room the object lies in of its own (else the fallback room;

@@ -118,6 +118,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/modules/{m}/ops/{op}", "Run an operation of a module as one order"),
     ("post", "/v1/modules/{m}/schedules/{op}/run", "Run a schedule of a module once now (development tenants, tenant administrators)"),
     ("get", "/v1/modules/{m}/sources", "Sources of an installed module (i3cm/ files), if its package carries them"),
+    ("get", "/v1/modules/{m}/config", "The module's configuration in the tenant (its subtype of base:ModuleConfig), if the caller may read it"),
+    ("get", "/v1/settings", "The caller's own settings of every active module that declares some (people only)"),
+    ("get", "/v1/settings/{m}", "The caller's own settings of one module: id, version (0 before the first write), values"),
+    ("put", "/v1/settings/{m}", "Write the caller's own settings of one module: values, expectVersion"),
     ("get", "/v1/ui/modules/{*path}", "Files of the installed modules' UI without a token: templates <ns>.html, browser code <ns>/*.js, icons <ns>/icons/<file>.svg"),
     ("post", "/v1/catalog/check", "Development tenant: check module sources with typecat and the catalog checker; all issues with positions"),
     ("get", "/v1/metrics", "Request counter"),
@@ -233,7 +237,7 @@ list of ids with `POST /v1/objects/default-views {"ids": [...]}`.
 Every write is one order: rights, required attributes and checks apply, all or nothing.
 
 * Orders: `POST /v1/orders` with operations create, update, attach, detach, delete, move,
-  link, unlink, content and text; objects created in the same order are referenced by their
+  link, unlink, content, text, hide and unhide; objects created in the same order are referenced by their
   `ref`. Send a header `Idempotency-Key` (e.g. a UUID) and reuse it when you retry after a
   network error: the order is then written once.
 * Files: upload first, attach afterwards. `POST /v1/upload-tokens` gives `url` and `token`;

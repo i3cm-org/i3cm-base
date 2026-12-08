@@ -34,13 +34,24 @@ The operations in full: [Rooms and placements](../developer/api.md#rooms-and-pla
 A profile is a collection of rights; the word "role" is kept for business roles in a context (a team
 leader of one team). Profiles come with the modules (`profiles` in `module.ts`) and are listed by
 `GET /v1/profiles`. A right names a sign (`+` or `block`), kinds (`read`, `write`, `create`,
-`place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, or `*` for all of them), types
+`place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, `hide`, or `*` for all of them), types
 (or `*`) and, usually, a room. A right without a room acts only where its profile is assigned.
 
 - `freeze`: freeze an object with its parts; from then on its data stay as they are.
 - `derive`: write derived texts (renderings, OCR), also on a frozen object. It allows nothing
   else. Workers that write such texts for objects that get frozen need it from the start: `write`
   writes derived texts only until the object is frozen.
+- `hide`: hide an object with its parts and show it again, and see the hidden objects one may
+  hide (by id always, in lists and search with `?hidden=true`). For everyone else, a hidden object
+  behaves as if they could not read it: they neither see nor change it. Hiding keeps the object,
+  its versions and its placements; a frozen object can be hidden too. `*` includes `hide`:
+  `base:admin` and every profile with `*` on a type may hide objects of that type and see hidden
+  ones. A module can give this right to a profile, for example one for reviewing spam; the kernel
+  only provides the mechanism. Profiles come from the modules, so a tenant administrator cannot
+  add `hide` to one. To let someone review hidden objects, assign a profile that holds `hide` on
+  the types concerned (a module profile that holds `hide`, or one with `*`) at the room where the
+  objects lie, as with any assignment (see below). The right acts like the others: only on those
+  types and only downwards from that room.
 - `history`: read earlier versions. `base:admin` holds it; it is not yet enforced on reads of
   versions.
 
@@ -137,7 +148,7 @@ headers); that needs a right on mails.
 - Attaching an existing object as a part needs read on it and `place` in each room of the whole
   where the object does not lie yet. A part created in the same order needs only `create`.
 - **Parts take the rights of their whole.** Whoever may `read`, `write`, `delete`, `freeze`,
-  `derive` or `history` a whole may do so with its parts (`@partOf`), over up to four levels of
+  `hide`, `derive` or `history` a whole may do so with its parts (`@partOf`), over up to four levels of
   parts, without a right on the parts' types. A block on a part's type still stops it. `create`,
   `place`, `remove` and `grant` do not pass to parts. This holds for every part reference to a whole
   of a named type (not for a whole of any type, `*`), also
@@ -191,7 +202,7 @@ Objects a caller may not read do not exist for them: the API answers `not found`
 ## Park rooms
 
 Every active module has a park room: a room outside the tree under the root, for what the module
-keeps for itself (templates, settings). Neither rights at the root nor a tenant administrator reach
+keeps for itself (templates, data of its own). Neither rights at the root nor a tenant administrator reach
 it through the object API (one exception: `base:admin` reads the module records in the park room of
 `base`, below); a block at the root does. Only the module writes there: its carrier
 (with `impersonate`) and the module sync. Every other write, also by a tenant administrator, is
@@ -230,3 +241,27 @@ deleting them in an order is `base.managed` (409), and so is deleting, placing, 
 room or carrier the module registered. The room or the carrier account itself can still be renamed
 or changed. Tenants created before 0.12.2 get these objects at the first module sync after the
 upgrade; their module rooms and carrier accounts show one new version then.
+
+## Settings of people
+
+Each person has a personal room, made the first time the person saves settings: a room outside the
+tree under the root, like a park room, where the kernel assigns the person the profile `base:self`
+(read, write, create and history on the settings of every module). It holds the person's settings
+only, one object per module. Settings are a person's own choices (a signature, notifications, a
+favourite color scheme), not data of the tenant: the kernel keeps them out of administration, so a
+person can trust that what they set for themselves stays theirs.
+
+A tenant administrator does not reach the personal room: not as a guardian, not with rights at the
+root, not through the look into park rooms. Nor can they take it away from the person: unlike park
+rooms, the room is not covered by a block at the root. Assigning a profile there gives
+`rights.denied` (the room is not yours), `base:self` anywhere else `grant.reserved`; nothing is
+placed or linked as a part into or out of the room (`room.park_boundary`). Deleting a person's
+account deletes the room and the settings with it, also when the account goes as a part of another
+object; deactivating the account keeps them. Agents and drones have no settings.
+
+Settings are not secret from the operator: they are in the database and its backups until the
+account is purged. Credentials do not belong in them.
+
+A module's configuration in the tenant (its subtype of `base:ModuleConfig`, at most one object) is
+an ordinary object in a room of the module: you read and change it like any other object, and the
+module's profiles say who else may.

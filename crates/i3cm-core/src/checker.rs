@@ -195,9 +195,26 @@ pub fn check(m: &Model) -> Result<()> {
         }
     }
     for module in &c.modules {
+        // at most one subtype of the person settings and one of the module configuration
+        for (base, id) in [(crate::catalog::PERSON_SETTINGS, "settings.multiple"), (crate::catalog::MODULE_CONFIG, "config.multiple")] {
+            let own: Vec<&str> = c.types.iter().filter(|t| t.ns == module.name && t.name != base && m.is_a(&t.name, base)).map(|t| t.name.as_str()).collect();
+            if own.len() > 1 {
+                return Err(err(id, "a module declares at most one subtype of this type").with("module", module.name.clone()).with("type", base).with("types", own.join(", ")));
+            }
+        }
+        if module.name != "base" && module.carriers.iter().any(|c| c.profiles.iter().any(|p| p == crate::catalog::SELF_PROFILE)) {
+            return Err(err("profile.reserved", "a module's carrier may not hold the person's own profile").with("module", module.name.clone()).with("profile", crate::catalog::SELF_PROFILE));
+        }
         for r in &module.profiles {
             if !profile_names.insert(r.name.clone()) {
                 return Err(err("profile.duplicate", "profile defined twice").with("profile", r.name.clone()));
+            }
+            // the person's own profile is the kernel's, at the person's own room only
+            if module.name != "base" && r.includes.iter().any(|i| i == crate::catalog::SELF_PROFILE) {
+                return Err(err("profile.reserved", "a module's profile may not include the person's own profile").with("profile", r.name.clone()).with("include", crate::catalog::SELF_PROFILE));
+            }
+            if r.assign.as_deref().is_some_and(|a| !crate::catalog::PROFILE_ASSIGN.contains(&a)) {
+                return Err(err("profile.bad_assign", "assign is person, account or data").with("profile", r.name.clone()).with("assign", r.assign.clone().unwrap_or_default()));
             }
             for right in &r.rights {
                 for t in &right.types {
@@ -373,6 +390,15 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 return Err(bad("hooks on freeze run in phase before or commit"));
             }
         }
+        // hiding and showing again: like an update, in any phase, with a type only
+        ("hide" | "unhide", None) => {
+            if m.type_def(&h.type_name).is_none() {
+                return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
+            }
+            if h.text_type.is_some() || h.end.is_some() {
+                return Err(bad("a hook on hide or unhide names a type only"));
+            }
+        }
         ("create" | "update" | "delete" | "content" | "text", None) => {
             if m.type_def(&h.type_name).is_none() {
                 return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
@@ -394,7 +420,7 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 _ => {}
             }
         }
-        _ => return Err(bad("a hook has on: create, update, delete, content, text, freeze or link/unlink (with `end`) with a type, or on: enter or leave with a filter")),
+        _ => return Err(bad("a hook has on: create, update, delete, content, text, freeze, hide, unhide or link/unlink (with `end`) with a type, or on: enter or leave with a filter")),
     }
     Ok(())
 }

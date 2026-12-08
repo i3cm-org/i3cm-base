@@ -171,14 +171,18 @@ pub struct TenantCreated {
 fn kernel_ctx(tenant: Uuid, root: Uuid, operator: bool) -> Ctx {
     Ctx {
         tenant,
-        subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil() },
+        subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil(), personal: Uuid::nil() },
         root,
         inactive: Default::default(),
         development: false,
         operator,
         time_zone: None,
         search_configs: None,
+        hides: false,
+        show_hidden: false,
+        hide_limit: None,
         order: Default::default(),
+        requested: false,
     }
 }
 

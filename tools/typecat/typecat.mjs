@@ -240,6 +240,7 @@ export function buildCatalog(typesDir, opts = {}) {
             if (d.name.getText() === "filters") mod.filters = v;
             if (d.name.getText() === "park") mod.park = v;
             if (d.name.getText() === "pages") mod.pages = v;
+            if (d.name.getText() === "color") mod.color = v;
             if (d.name.getText() === "placements") mod.placements = v;
             if (d.name.getText() === "assurances") mod.assurances = v;
           }
@@ -431,6 +432,18 @@ export function buildCatalog(typesDir, opts = {}) {
     }
     { const e = fs.existsSync(path.join(dir, "ui")) ? uiEntry(mod.name, path.join(dir, "ui")) : null; if (e) mod.ui = e; else delete mod.ui; }
     mod.profiles = mod.profiles.map((r) => ({ ...r, name: `${mod.name}:${r.name}`, includes: r.includes ?? [], guardian: !!r.guardian }));
+    // who a profile is meant for (`person` when not given), for the generic user administration
+    for (const r of mod.profiles)
+      if (r.assign !== undefined && !PROFILE_ASSIGN.includes(r.assign))
+        guarded(issues, null, () => { throw new CatError("profile.bad_assign", "assign is one of " + PROFILE_ASSIGN.join(", "), { module: mod.name, profile: r.name, assign: r.assign }); }, path.join(dir, "module.ts"));
+    // the module's start number in the color scheme: an integer from 0
+    if (mod.color !== undefined)
+      guarded(issues, null, () => {
+        const c = mod.color;
+        if (c === null || typeof c !== "object" || Array.isArray(c) || Object.keys(c).some((k) => k !== "start") || !Number.isInteger(c.start) || c.start < 0)
+          throw new CatError("color.bad_start", "color is { start: n } with an integer n from 0", { module: mod.name });
+        mod.color = { start: c.start };
+      }, path.join(dir, "module.ts"));
     // guardian profiles come only from the module base (the server refuses others as well)
     for (const r of mod.profiles)
       if (r.guardian && mod.name !== "base")
@@ -469,9 +482,10 @@ export function buildCatalog(typesDir, opts = {}) {
         const onFilter = ["enter", "leave"].includes(h.on) && h.filter && !h.type && h.phase === "after";
         const onLife = ["activate", "upgrade"].includes(h.on) && !h.type && !h.filter && !h.end && !h.textType && h.phase === "after" && mod.carriers.length > 0;
         const onFreeze = h.on === "freeze" && h.type && !h.filter && !h.end && !h.textType && ["before", "commit"].includes(h.phase);
-        if (!(onType || onLink || onFilter || onLife || onFreeze) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
+        const onHide = ["hide", "unhide"].includes(h.on) && h.type && !h.filter && !h.end && !h.textType;
+        if (!(onType || onLink || onFilter || onLife || onFreeze || onHide) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
           throw new CatError("typecat.bad_hook",
-            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or type with on: freeze in phase before|commit, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier)",
+            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or type with on: freeze in phase before|commit, or type with on: hide|unhide, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier)",
             { module: mod.name, op: h.op });
       }
       // lifecycle hooks run when the version changes: the kernel orders versions by semantic
@@ -537,6 +551,17 @@ export function buildCatalog(typesDir, opts = {}) {
       });
     }
   }
+  // a module declares at most one subtype of base:PersonSettings and one of base:ModuleConfig
+  {
+    const byName = new Map(types.map((t) => [t.name, t]));
+    const below = (t, base) => { for (let c = byName.get(t.extends), d = 0; c && d < 64; c = byName.get(c.extends), d++) if (c.name === base) return true; return false; };
+    for (const m of modules)
+      for (const [base, id, what] of [["base:PersonSettings", "settings.multiple", "settings"], ["base:ModuleConfig", "config.multiple", "configuration"]])
+        guarded(issues, null, () => {
+          const own = types.filter((t) => moduleOf.get(t.name) === m.name && below(t, base)).map((t) => t.name);
+          if (own.length > 1) throw new CatError(id, `a module declares at most one subtype of ${base} (its ${what})`, { module: m.name, types: own.join(", ") });
+        });
+  }
   // guardian profiles stay out of reach of other modules: no profile including one (directly or
   // through other includes), no carrier holding one, no module named base beside the kernel's
   {
@@ -553,13 +578,19 @@ export function buildCatalog(typesDir, opts = {}) {
     for (const m of modules) {
       if (m.name === "base") continue;
       for (const p of m.profiles)
-        for (const i of p.includes)
+        for (const i of p.includes) {
+          if (i === "base:self")
+            throw new CatError("profile.reserved", "a module's profile may not include the person's own profile", { module: m.name, profile: p.name, includes: i });
           if (reaches(i))
             throw new CatError("profile.guardian_not_allowed", "a module's profile may not include a guardian profile (only the module base brings them)", { module: m.name, profile: p.name, includes: i });
+        }
       for (const c of m.carriers)
-        for (const p of c.profiles)
+        for (const p of c.profiles) {
+          if (p === "base:self")
+            throw new CatError("profile.reserved", "a module's carrier may not hold the person's own profile", { module: m.name, carrier: c.name, profile: p });
           if (reaches(p))
             throw new CatError("profile.guardian_not_allowed", "a module's carrier may not hold a guardian profile (only the module base brings them)", { module: m.name, carrier: c.name, profile: p });
+        }
     }
   }
   // profiles and types a page requires exist somewhere in the build, in the page's module, in
@@ -597,12 +628,13 @@ export function buildCatalog(typesDir, opts = {}) {
   return catalog;
 }
 
+const PROFILE_ASSIGN = ["person", "account", "data"];
 const PAGE_LEVELS = ["work", "self", "useradmin", "moduleadmin", "tenantadmin", "operator"];
 // names the frame keeps for its own pages
 const PAGE_RESERVED = ["admin", "devices", "modules", "drones", "profiles", "module", "invite-agent"];
 const PAGE_KEYS = ["name", "level", "title", "titleKey", "requires"];
 // a page requires one art: rights are loaded art by art, `*` would never hold
-const ARTS = ["read", "write", "create", "place", "remove", "delete", "grant", "freeze", "derive", "history"];
+const ARTS = ["read", "write", "create", "place", "remove", "delete", "grant", "freeze", "derive", "history", "hide"];
 
 /** The page templates of module `ns` in its template file (ui/<ns>.html): `{ name, line }`, the
  *  name null for a template without `data-name` (the page `main`). */

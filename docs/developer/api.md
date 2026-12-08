@@ -275,7 +275,8 @@ event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers gro
 order in which orders committed; they are not contiguous and need not start small. A filter whose type the caller cannot read anywhere, or
 whose module is not active, is `404 filter.unknown`; a subscriber gets only events of
 objects it may read (a leave of a deleted object: if it may read objects of the type where the
-object lay). Two ways to receive them:
+object lay). A hidden object's events are left out unless the subscriber may hide it and asks
+with `?hidden=true` (see [Hiding](#hiding)). Two ways to receive them:
 
 * Long poll: `?after=<seq>&wait=<s>` answers `{"events": [...], "next": <seq>}` as soon as there is
   something, at the latest after `wait` seconds (at most 60). Without `after` the answer starts at
@@ -458,7 +459,8 @@ The single-operation shortcuts take the same fields as the operations of an orde
 ```
 
 `frozen` tells whether the object is frozen and `frozenVersion` the version that froze it (see
-[Freezing](#freezing)); read with `?at=`, both describe the object at that version.
+[Freezing](#freezing)); read with `?at=`, both describe the object at that version. A hidden
+object, read by a caller who may hide it, carries `hidden` (see [Hiding](#hiding)).
 
 `rooms` names the rooms the object lies in that the caller may read (a version read with `?at=`
 names all of them). `room` is kept for now as the first of them; read `rooms`. When the caller may read none of the
@@ -598,7 +600,8 @@ fresh key with every order.
 | `GET /v1/locks` | the caller's locks (see [Locks](#locks)) |
 | `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), combinable with `attr` together with `eq` or `from`/`to` (the intersection of both, one query; the values follow the attribute's type: an integer or decimal only as digits, a boolean as `true` or `false`, else `value.invalid`), not with `attr` alone, `desc` or `offset` (`list.where_combined`); an invalid `where` gives the error of the filter language |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
-| `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles |
+| `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles; each profile carries `assign` (`person`, `account` or `data`: who it is meant for, see [types](types.md#profiles)) |
+| `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` | the caller's own settings per module, see [Settings of a person](#settings-of-a-person) |
 | `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>", "room"?: "<room>"}`: a shorthand for an order creating a `base:Assignment` (see [Assignments](#assignments)) |
 | `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room` and `profileRooms` (`?carrier=` filters), end one (an order deleting it) |
 | `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token; see Tokens |
@@ -745,6 +748,10 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so
   compare with that form;
 * `_frozen = true` / `_frozen = false` (also `!=`): the object is frozen or not;
+* `_hidden = true` / `_hidden = false` (also `!=`): the object is hidden or not (itself or through a whole);
+  only in queries of a caller who holds `hide` somewhere (others get 400
+  `query.hidden_needs_right`), not in named filters of the catalog (`path.hidden_in_catalog`), and
+  useful only together with `?hidden=true` (see [Hiding](#hiding));
 * the object itself: `_id = %me` (the object is the caller's account or one of its groups),
   `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
   (`_createdAt > today() - 30 days`);
@@ -1063,7 +1070,7 @@ They keep their own placements in addition.
 * A part that would then lie in no room refuses the order (`object.last_room`), also when it is
   detached or its link to the whole is ended: place it in a room of its own first.
 * A part takes every right the caller has on its whole for the arts checked at an object: `read`,
-  `write`, `delete`, `freeze`, `derive`, `history`. It does so through the placements it has from
+  `write`, `delete`, `freeze`, `hide`, `derive`, `history`. It does so through the placements it has from
   the whole: a right on the whole's type in such a room acts on the part as well, over up to four
   levels of parts (a part of a part of …); deeper parts need rights of their own. `create`,
   `place`, `remove` and `grant` do not pass to parts. A block on the part's type still stops the
@@ -1160,6 +1167,68 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   attached in the same order, a part created or linked before or after the `freeze`, a block on
   `freeze` at a part.
 
+### Hiding
+
+`{"op": "hide", "id": "<id>", "reason"?: "<text>"}` hides an object, `{"op": "unhide", "id":
+"<id>"}` shows it again. Both also work in the order that creates the object (by its local name).
+Hiding is meant for objects that should be out of sight without being deleted, such as spam.
+Hiding is an order operation only; there is no single-object shortcut yet. Not to be confused
+with `hidden` in `_written` and in the kinds of versions, which count what the caller cannot
+read.
+
+* Hiding and showing again need read on the object (otherwise `object.not_found`) and `hide` on
+  one of its types (or a supertype) in one of its rooms, or on `*`; for parts the right on the
+  whole suffices, as for `freeze`. Without it: `rights.denied`, also for a structural object.
+  With it, structural objects (rooms, groups, memberships, assignments, accounts and carriers,
+  module records) are refused with 409 `hide.structural`. A write lock someone else holds on the
+  object stops hiding with `lock.held` until it ends.
+* Hiding makes no version and changes no attribute, so a frozen object can be hidden and shown
+  again. `_version` and the `ETag` stay as they are, so `expectVersions` and `If-Match` do not
+  notice a hide, and the versions list shows nothing of it; the audit trail records it: each
+  change writes an audit line (`hide` or `unhide`) with the identity that acted. Placements stay
+  as they are. Hiding a hidden object again changes nothing, its reason included (to change the
+  reason, show it and hide it again); showing a visible object changes nothing either.
+* The object then carries `"hidden": {"at", "by", "onBehalfOf", "reason"}`: when, `by` the
+  account that hid it (the carrier when module code hid it with `impersonate`), `onBehalfOf` the
+  caller of that module operation (otherwise `null`), and why.
+* **Parts take the hidden state of their whole**, over every `@partOf` reference and up to
+  sixteen levels down (four times as far as rights pass to parts; a part further down is not
+  hidden through that whole). This is computed, so it also covers parts added later. Such a part
+  carries `hidden` with `inheritedFrom`, the whole, named only to a caller who may read the whole.
+  A caller sees such a part when it may hide the part, which a right on the whole gives over four
+  levels. Showing a part again while its whole is hidden answers 409 `hide.inherited`
+  (`params.whole` when the caller may read the whole); the part's own state is kept and counts
+  once the whole is shown.
+* **A caller who may not hide the object** (no `hide` on one of its types in one of its rooms,
+  nor through its whole) **meets a hidden object as if it could not read it**: `GET
+  /v1/objects/{id}` (404), content, texts, versions, the batch read (`missing`), type lists,
+  queries and named filters, counts (`groups`), ends of other objects, the objects of a room and
+  of a park room, search and default views, views and their files (FUSE and wiki), `grep`, locks,
+  WOPI, every write in an order (update, content, texts, delete, freeze, a link to it or a part
+  under it: `object.not_found`), events of named filters, and `may` (`false` for every art). A
+  caller who holds `hide` on other types or in other rooms only is such a caller too.
+* **A caller who may hide the object** reads it by id always: object, content, texts, versions,
+  default views, the batch read, and an object reached in a view by its path. Lists, queries,
+  counts, ends, room listings, search and events leave it out unless the request carries
+  `?hidden=true` (or `hidden=1`); then they take in the hidden objects the caller may hide. List
+  entries do not say which of them are hidden: query with `_hidden = true` (together with
+  `?hidden=true`), or read the object by id, where it carries `hidden`.
+* `?hidden=true` acts on any request, module operations included. A module's carrier reached
+  with `impersonate` lists hidden objects only when the caller holds `hide` and asked for them,
+  and then only of the types the caller may hide; to read a hidden object at all, the carrier
+  needs `hide` itself.
+* Module hooks `{ type, on: "hide" | "unhide", phase?, op }` run for the operation, for the object
+  it names (not for its parts), also when the object was hidden already (see
+  [modules](modules.md)).
+* Events: hiding writes no `leave`, since a subscriber who may not see the hidden object would
+  not get it; its events are left out from then on. Showing an object again writes an `enter`
+  for it and for each part that becomes visible with it, in every event-carrying filter it
+  belongs to, so event-driven workers see it again.
+* A tenant without hidden objects pays nothing: neither lists nor reads by id ask, until an object
+  is hidden. While it has hidden objects, a read by id asks once more, and a list builds the set
+  of hidden objects (parts of hidden wholes included) once per query and probes it as a hash per
+  row.
+
 ### Derived texts
 
 A text type is content unless its type declares it derived (`@derivedTexts`, `"derived": true` per
@@ -1202,7 +1271,7 @@ tenant with the right to grant rights (`?account=` filters). The list holds the 
 signed-in people too: `kind` is `bearer` for a token and `device` for a browser's cookie (label: the
 device name), and `operator` for an operator session ([operator tenant](#operator-tenant-and-operator-sessions)). A token issued by a request
 signed in through the device cookie, or by a token that was, never opens an operator route; otherwise
-it is an ordinary token. Tokens issued before 0.12.2 carry no such mark and count as the person's
+it is an ordinary token. Tokens issued before 0.12.3 carry no such mark and count as the person's
 own. `DELETE /v1/tokens/{id}` revokes a token at once; revoking it again answers the same
 (idempotent). A token unused for 90 days lapses (`auth.unused_token`). The tokens of a deactivated
 (`deactivated: true` on the account) or deleted account are refused (`auth.account_inactive`); after
@@ -1340,6 +1409,8 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
 | `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)) |
+| `GET /v1/modules` (settings, colors) | Each module also carries `color` (`{"start": n}`, the number it starts at in the color scheme, 0 when it names none), `settingsType` and `configType` (its subtypes of `base:PersonSettings` and `base:ModuleConfig`, or null) |
+| `GET /v1/modules/{name}/config` | The module's configuration in the tenant ([below](#configuration-of-a-module)) |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
 
 With module code loaded (`--modules-dir`), every write runs the hooks of the modules around each
@@ -1350,6 +1421,68 @@ through views) run the hooks `on: "content"` and `on: "text"`; filter hooks run 
 order (see [modules](modules.md)). Errors from module code come back with the module's error id and
 the status it set (400, 404, 409 or 422; 400 otherwise); kernel errors module code passes on keep
 their status.
+
+### Settings of a person
+
+A module may declare settings each person makes for themselves: one subtype of
+`base:PersonSettings` ([types](types.md#settings-and-configuration)). A person's settings are an
+ordinary object of that type, one per module, in the person's personal room: a room outside the
+tree under the root, made by the person's first `PUT /v1/settings/{module}`, where the kernel
+assigns the person `base:self` (`read`, `write`, `create`, `history` on the settings of every
+module). The person reads and writes the object like any other (`GET /v1/objects/{id}`, orders,
+`GET /v1/types/{type}/objects`, views, `grep`, the mount); the routes below are shorthands. An
+order creates settings only in a personal room that exists already (its id is `room` in
+`GET /v1/settings`).
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/settings` | the caller's settings of every active module that declares some: `[{"module", "type", "id", "version", "values", "room"?}]`; before the first write `id` is null, `version` 0 and `values` the defaults of the type (types declare none: `{}`); `room` once the caller's personal room exists |
+| `GET /v1/settings/{module}` | one of them |
+| `PUT /v1/settings/{module}` | `{"values": {…}, "expectVersion"?: n}`: one order of the caller, with the module's hooks, in one transaction. It makes the personal room and the object when they are missing, or updates the object; answers like `GET`. `values` are checked like an `update` against the type: attributes not named keep their values, `null` clears one. There is no delete: the object lasts as long as the account. `expectVersion` is the `version` read (0 before the first write) |
+
+A refused `PUT` leaves nothing behind, a personal room it would have made included. The writes of
+one person's settings take turns: of two first writes at once, the second updates the object the
+first made, or answers `version.changed` when it gave `expectVersion: 0`.
+
+Errors: `settings.no_type` (404: the module is unknown, not active or declares no settings),
+`settings.not_person` (409: the caller is an agent or a drone; they have no settings),
+`version.changed` (409: `expectVersion` does not match), and those of an `update` (values that do
+not fit the type, a hook refusing). In orders of the person: a second object of the same type in
+the room is `settings.exists` (409), any other type there `personal.type_not_allowed` (409), an
+assignment there `grant.reserved`, and `place`, `move`, a room `move` or a part-of link across the
+room's boundary `room.park_boundary`. Anyone else writing there gets `rights.denied` and learns
+nothing about the room.
+
+Nobody else reaches the settings through the kernel: not another person, not the tenant
+administrator or the guardian role, not a right at the root, not the look into park rooms
+(`GET /v1/park/{module}/objects`), not module code acting as its carrier. Nor does a block at the
+root take them from the person: unlike park rooms, the personal room is not covered by it. Module
+code sees a person's settings only of its own module: a handle of module code reads the settings
+of the person whose order it runs in for its own module only, and hooks of a module do not run on
+the settings of other modules (neither type hooks nor filter hooks).
+
+Values follow the limits of any attribute of the type; there is one settings object per person
+and module. The settings end with the account: deleting it (also as a part of another object)
+deletes the personal room and the settings; purging the account removes them for good (see the
+[operator](../operator/tokens-backup-fuse.md#backups)). When a module is deactivated or drops its
+type, the objects stay. The operator reads them in the database; secrets do not belong in
+settings.
+
+### Configuration of a module
+
+A module may declare its configuration in the tenant: one subtype of `base:ModuleConfig`. The
+tenant holds at most one live object of it: a second one is `config.exists` (409), also when two
+orders create one at the same time (one of them gets through). The module decides where the object
+lies (a room it declares under the root, not its park room); it is created by the module (an
+`activate` hook) or at the first write, never by the kernel. As it lies in the tree, tenant
+administrators (the guardian role) and rights at the root reach it as well; the module's profiles
+add who else reads or writes it. `colorScheme` links the color scheme chosen for the module; the
+kernel does not check what it points to (a module checks it in a hook), and deleting the target
+ends the link.
+
+`GET /v1/modules/{module}/config` answers the object (as `GET /v1/objects/{id}`) for a caller who
+may read it, `404 object.not_found` for everyone else and when there is none, and
+`404 config.no_type` for a module that is unknown, not active or declares no configuration.
 
 ### Pages of the user interface
 

@@ -643,6 +643,16 @@ impl i3cm_store::OrderRunner for HookRunner {
         Box::pin(execute_with(&self.inner, store, ctx, order))
     }
 
+    fn run_in<'a>(&'a self, store: &'a Store, session: Session, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>> {
+        Box::pin(async move {
+            if order.ops.is_empty() {
+                session.abort().await;
+                return Err(BaseError::invalid("order.empty", "order without operations"));
+            }
+            execute_session(&self.inner, store, session, ctx, order).await
+        })
+    }
+
     fn lifecycle<'a>(&'a self, store: &'a Store, session: Session, tenant: Uuid, module: &'a str, on: &'a str, params: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Session>> + Send + 'a>> {
         Box::pin(async move {
             let Some(m) = self.inner.model.catalog.modules.iter().find(|m| m.name == module) else { return Ok(session) };
@@ -844,6 +854,11 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
             Some(("text", types_of(uid).await?, Some(uid), Some(text_type.clone())))
         }
+        // hiding and showing again: hooks of the object's types (before hooks only read)
+        Op::Hide { id, .. } | Op::Unhide { id } => {
+            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            Some((if matches!(op, Op::Hide { .. }) { "hide" } else { "unhide" }, types_of(uid).await?, Some(uid), None))
+        }
         // attaching a type is creating that type on an existing object: its create hooks run
         Op::Attach { id, type_name, .. } => {
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
@@ -903,7 +918,7 @@ fn hooks_for_link<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, p
             if h.filter.is_some() || h.on != on || h.phase != phase || h.end.as_deref() != Some(end) {
                 continue;
             }
-            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) {
+            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) && !foreign_settings(model, types, &m.name) {
                 out.push((m.name.as_str(), h));
             }
         }
@@ -941,12 +956,18 @@ fn hooks_for<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, phase:
             {
                 continue;
             }
-            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) {
+            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) && !foreign_settings(model, types, &m.name) {
                 out.push((m.name.as_str(), h));
             }
         }
     }
     out
+}
+
+/// Whether an object of `types` is the settings of a module other than `module`: its hooks do not
+/// run on them (a person's settings reach module code only of their own module).
+fn foreign_settings(model: &Model, types: &[String], module: &str) -> bool {
+    types.iter().any(|t| model.is_settings(t) && t != i3cm_core::catalog::PERSON_SETTINGS && Model::module_of(t) != module)
 }
 
 /// The object an operation changes, if it already exists (for filter transitions).
@@ -984,6 +1005,44 @@ async fn membership(rt: &Inner, shared: &Shared, ctx: &Ctx, id: Uuid) -> IResult
         }
     }
     Ok(out)
+}
+
+/// Before `unhide`: the object and its parts that are hidden now (only when a bound filter
+/// carries events).
+async fn hidden_before(rt: &Inner, shared: &Shared, ctx: &Ctx, id: &str) -> IResult<Vec<Uuid>> {
+    if !ctx.hides || !rt.bound.iter().any(|b| b.events && bound_active(b, &ctx.inactive)) {
+        return Ok(vec![]);
+    }
+    let g = shared.session.lock().await;
+    let Some(s) = g.as_ref() else { return Ok(vec![]) };
+    let Some(uid) = s.resolve_id(id) else { return Ok(vec![]) };
+    let mut out = vec![];
+    for o in std::iter::once(uid).chain(shared.store.parts_deep(s.client(), ctx.tenant, uid).await?) {
+        if shared.store.hidden_of(s.client(), ctx, o).await?.is_some() {
+            out.push(o);
+        }
+    }
+    Ok(out)
+}
+
+/// After `unhide`: an object (or part) visible again enters the event-carrying filters it
+/// belongs to, so that event-driven workers see it (its earlier events were left out while it
+/// was hidden). Hiding writes no `leave`: who may not see hidden objects would not get it.
+async fn shown_again(rt: &Inner, shared: &Shared, ctx: &Ctx, ids: &[Uuid]) -> IResult<()> {
+    let mut g = shared.session.lock().await;
+    let Some(sess) = g.as_mut() else { return Ok(()) };
+    for id in ids {
+        if shared.store.hidden_of(sess.client(), ctx, *id).await?.is_some() {
+            continue;
+        }
+        for b in rt.bound.iter().filter(|b| b.events && bound_active(b, &ctx.inactive)) {
+            if shared.store.object_matches(sess.client(), ctx, &b.type_name, &b.filter, *id).await? {
+                let e = shared.store.pending_filter_event(sess.client(), ctx.tenant, &b.name, *id, "enter", &b.type_name).await?;
+                sess.push_event(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Before an operation changes an existing object for the first time in the order: remember
@@ -1080,7 +1139,14 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                         sess.push_event(e);
                     }
                 }
-                let run: Vec<&(String, HookDef)> = b.hooks.iter().filter(|(m, h)| h.on == on && !ctx.inactive.contains(m)).collect();
+                let types: Vec<String> = {
+                    let g = shared.session.lock().await;
+                    match g.as_ref() {
+                        Some(sess) => shared.store.types_in(sess.client(), ctx.tenant, id).await?,
+                        None => vec![],
+                    }
+                };
+                let run: Vec<&(String, HookDef)> = b.hooks.iter().filter(|(m, h)| h.on == on && !ctx.inactive.contains(m) && !foreign_settings(&rt.model, &types, m)).collect();
                 for (module, h) in run {
                     fired = true;
                     ran = true;
@@ -1136,6 +1202,11 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
         }
     }
     note_before(rt, shared, ctx, op).await?;
+    // showing an object again: which objects were hidden before (for the events afterwards)
+    let was_hidden = match op {
+        Op::Unhide { id } => hidden_before(rt, shared, ctx, id).await?,
+        _ => vec![],
+    };
     let created = {
         let mut g = shared.session.lock().await;
         let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
@@ -1145,6 +1216,9 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     };
     if let Some(c) = created {
         shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(c).or_default();
+    }
+    if !was_hidden.is_empty() {
+        shown_again(rt, shared, ctx, &was_hidden).await?;
     }
     if let Some((on, types, id, tt)) = &ev {
         let id = id.or(created);
@@ -1255,6 +1329,9 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
     let writable = writable && !source;
     // tickets need no grant: whoever holds one may attach it, the rights on the object decide
     let _ = grant;
+    // the person's settings reach module code only for its own module
+    let mut ctx = ctx;
+    ctx.subject = ctx.subject.for_module(&module);
     let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only })?;
     inst.call_run(&mut store, conn, &op, &params).await
 }
@@ -1272,8 +1349,8 @@ impl HostState {
             None => (art, None),
         };
         use i3cm_core::catalog::Art;
-        let Some(art) = Art::parse(&art).filter(|a| matches!(a, Art::Read | Art::Write | Art::Remove | Art::Delete | Art::Create | Art::Freeze | Art::Derive | Art::History)) else {
-            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove, delete, freeze, derive, history or create@ns:Type").with("art", art))));
+        let Some(art) = Art::parse(&art).filter(|a| matches!(a, Art::Read | Art::Write | Art::Remove | Art::Delete | Art::Create | Art::Freeze | Art::Derive | Art::History | Art::Hide)) else {
+            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove, delete, freeze, derive, history, hide or create@ns:Type").with("art", art))));
         };
         // create names the type: create@ns:Type
         if art == Art::Create && only.is_none() {
@@ -1744,6 +1821,16 @@ impl HostConnection for HostState {
         ctx.order.holder = Some(from.order.holder.unwrap_or(from.me()));
         ctx.order.as_module = true;
         ctx.order.expect = from.order.expect.clone();
+        // lists of the carrier take in hidden objects as the caller's request asked, but only
+        // when the caller holds `hide` and only of the types it may hide; whether the tenant
+        // hides anything may have changed in this order
+        ctx.show_hidden = from.show_hidden && from.subject.holds_anywhere(i3cm_core::catalog::Art::Hide);
+        ctx.hide_limit = match &from.hide_limit {
+            Some(l) => Some(l.clone()),
+            None if from.subject.guardian => None,
+            None => Some(from.subject.types_with(i3cm_core::catalog::Art::Hide)),
+        };
+        ctx.hides |= from.hides;
         if let Some(sess) = g.as_mut() {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }
@@ -1896,6 +1983,15 @@ impl HostConnection for HostState {
         self.conn(&s)?;
         // no order, no rights: the code is computed from the request alone
         Ok(i3cm_core::qr::parse_request(&request).and_then(|r| i3cm_core::qr::render(&r)).map(|q| q.svg).map_err(err))
+    }
+
+    async fn person_settings(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.conn(&s)?;
+        let order = self.order.clone();
+        // on the order's connection: what the open order wrote is seen
+        let g = order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        Ok(order.store.settings_for_code(sess.client(), &c.ctx, &c.module).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {

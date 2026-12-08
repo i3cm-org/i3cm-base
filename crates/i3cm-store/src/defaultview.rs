@@ -92,6 +92,14 @@ impl Store {
             Some(a) if self.model.aspect(a).is_some() && !ctx.inactive.contains(Model::module_of(a)) => Some(a),
             Some(a) => return Err(BaseError::not_found("aspect.unknown", "unknown aspect").with("aspect", a)),
         };
+        // objects asked for by id: a hidden one counts for a caller who may see it hidden
+        let by_id;
+        let ctx = if ctx.hides && !ctx.show_hidden {
+            by_id = Ctx { show_hidden: true, ..ctx.clone() };
+            &by_id
+        } else {
+            ctx
+        };
         let mut order: Vec<Uuid> = vec![];
         let mut seen = HashSet::new();
         for id in ids {
@@ -283,7 +291,15 @@ impl Store {
             let f = i3cm_core::paths::filter_in(&self.model, t, w, i3cm_core::paths::Origin::Catalog, Model::module_of(a), &ctx.inactive)?;
             cond = format!(" AND {}", self.filter_sql(&f, t, ctx, &mut params)?);
         }
-        let rights = self.rights_clause(&access, ctx, &mut params)?;
+        // objects asked for by id: a hidden one counts for a caller who may see it hidden
+        let by_id;
+        let rctx = if ctx.hides && !ctx.show_hidden {
+            by_id = Ctx { show_hidden: true, ..ctx.clone() };
+            &by_id
+        } else {
+            ctx
+        };
+        let rights = self.rights_clause(&access, rctx, &mut params)?;
         let sql = format!(
             "SELECT x.object_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
              WHERE x.tenant_id=$1 AND x.object_id = ANY($2) AND x.valid_to IS NULL AND x.deleted_at IS NULL{cond} AND {rights}",

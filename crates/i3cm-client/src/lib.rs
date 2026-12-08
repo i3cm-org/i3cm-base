@@ -179,6 +179,20 @@ impl Order {
         self.ops.push(json!({"op": "freeze", "id": id.id_ref()}));
         self
     }
+    /// Hide the object (with its parts): only a caller with the right `hide` reads it then.
+    pub fn hide(&mut self, id: impl IdRef, reason: Option<&str>) -> &mut Self {
+        let mut op = json!({"op": "hide", "id": id.id_ref()});
+        if let Some(r) = reason {
+            op["reason"] = json!(r);
+        }
+        self.ops.push(op);
+        self
+    }
+    /// Show a hidden object again.
+    pub fn unhide(&mut self, id: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "unhide", "id": id.id_ref()}));
+        self
+    }
     /// Put the object into one more room.
     pub fn place(&mut self, id: impl IdRef, room: impl IdRef) -> &mut Self {
         self.ops.push(json!({"op": "place", "id": id.id_ref(), "room": room.id_ref()}));
@@ -247,6 +261,10 @@ pub struct ObjectView {
     pub frozen: bool,
     #[serde(rename = "frozenVersion", default)]
     pub frozen_version: Option<i64>,
+    /// Hidden: `{at, by, onBehalfOf, reason}`, `inheritedFrom` for a part hidden through its
+    /// whole (0.12.2; only a reader with the right `hide` sees a hidden object).
+    #[serde(default)]
+    pub hidden: Option<Value>,
 }
 
 impl ObjectView {

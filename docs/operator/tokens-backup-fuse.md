@@ -28,6 +28,14 @@ unfinished upload sessions and need not be saved; tickets not yet attached may p
 later collector run removes after a restore, so clients upload again. Restore the modules directory and `blobs/` first, then the
 database, then start the server with the same catalog and modules.
 
+People's settings per module are ordinary objects in the database (in rooms recorded in
+`person_room`), with their history and their entries in the full-text index: the kernel shows
+them to nobody but the person, but every dump and anyone with access to the database reads them,
+as everything else. A restore brings them back with their versions. Deleting a person's account
+ends the room and the settings at the API but keeps their versions in the database until you
+purge the account (`purge-object` on the account removes its personal room and everything that
+ever lay there), and in every backup taken before.
+
 The full-text index (table `search_doc`) is derived from the objects. A dump may leave it out
 (`pg_dump --exclude-table-data=search_doc`); after a restore without it run
 `i3cm-server reindex-search` once (or let the server rebuild it in the background: start it after

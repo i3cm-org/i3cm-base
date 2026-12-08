@@ -138,14 +138,18 @@ impl Store {
         let res: Result<TenantInit> = async {
             let mut ctx = Ctx {
                 tenant,
-                subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil() },
+                subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil(), personal: Uuid::nil() },
                 root,
                 inactive: Default::default(),
                 development,
                 operator,
                 time_zone: time_zone.map(String::from),
                 search_configs: None,
+                hides: false,
+                show_hidden: false,
+                hide_limit: None,
                 order: Default::default(),
+                requested: false,
             };
             let mut ops = vec![];
             ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into(), same_rooms_as: None, same_whole_as: None });
@@ -1088,14 +1092,18 @@ impl Store {
         let name = m.name.clone();
         let mut gctx = Ctx {
             tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil() },
+            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil(), personal: Uuid::nil() },
             root,
             inactive: inactive.clone(),
             development,
             operator: false,
             time_zone: None,
             search_configs: None,
+            hides: false,
+            show_hidden: false,
+            hide_limit: None,
             order: Default::default(),
+            requested: false,
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
         // the tenant's sync lock is held by the caller for the whole sync; a module held after an
@@ -1359,7 +1367,7 @@ mod guardian_tests {
 
     #[test]
     fn only_profiles_of_base_are_stored_as_guardian() {
-        let p = |name: &str| ProfileDef { name: name.into(), guardian: true, includes: vec![], rights: vec![], self_service: None };
+        let p = |name: &str| ProfileDef { name: name.into(), guardian: true, includes: vec![], rights: vec![], self_service: None, assign: None };
         assert!(guardian_of(&p("base:admin")));
         assert!(!guardian_of(&p("crm:boss")), "a module's guardian profile is stored without guardian");
         assert!(!guardian_of(&ProfileDef { guardian: false, ..p("base:admin") }));

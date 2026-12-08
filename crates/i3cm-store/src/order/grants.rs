@@ -12,7 +12,7 @@ use crate::context::db;
 use crate::read::{anc_path, types_of};
 use crate::schema::{ref_table, type_table};
 use crate::Store;
-use i3cm_core::catalog::{Art, Model, Sign};
+use i3cm_core::catalog::{Art, Model, Sign, PERSON_SETTINGS, SELF_PROFILE};
 use i3cm_core::{BaseError, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -24,6 +24,8 @@ pub(crate) const ASSIGNMENT_HOLDER: &str = "base:Assignment.holder";
 pub(crate) const GROUP: &str = "base:Group";
 pub(crate) const MEMBERSHIP_GROUP: &str = "base:GroupMembership.group";
 pub(crate) const MEMBERSHIP_MEMBER: &str = "base:GroupMembership.member";
+/// Marks a person's own room among the zones outside the tree (module names never start so).
+const PERSONAL_ZONE: &str = "~self:";
 
 /// Types written only with `grant` (never with `create`, `write` or `delete`): they decide who
 /// holds which rights.
@@ -164,6 +166,10 @@ impl Exec<'_> {
         if self.kernel() {
             return Ok(());
         }
+        // the person's own profile: the kernel assigns it at the person's own room, nobody else
+        if g.profile == SELF_PROFILE {
+            return Err(BaseError::not_found("grant.reserved", "the assignment is reserved").with("profile", g.profile.clone()).with("reason", "personal"));
+        }
         let path = anc_path(self.tx, tenant, g.room).await?;
         let places = [path.clone()];
         if !self.ctx.subject.may(Art::Grant, ASSIGNMENT, &places) {
@@ -257,12 +263,144 @@ impl Exec<'_> {
         Ok(row.map(|r| Grant { profile: r.get(0), profile_rooms: r.get(1), room: Uuid::nil() }))
     }
 
-    /// Assignments at a park room are made only by the module sync (the kernel).
+    /// Assignments at a park room are made only by the module sync (the kernel), those at a
+    /// person's own room only by the kernel when it creates the room.
     pub(super) async fn check_park_grant(&self, room: Uuid) -> Result<()> {
-        if self.kernel() || self.parks_of_rooms(&[room]).await?.is_empty() {
+        if self.kernel() {
             return Ok(());
         }
-        Err(BaseError::not_found("grant.reserved", "the assignment is reserved").with("room", room.to_string()).with("reason", "park"))
+        let reason = if !self.parks_of_rooms(&[room]).await?.is_empty() {
+            "park"
+        } else if !self.personal_of_rooms(&[room]).await?.is_empty() {
+            // someone else learns nothing about the room
+            if self.ctx.subject.personal != room {
+                return Err(denied(Art::Grant, ASSIGNMENT));
+            }
+            "personal"
+        } else {
+            return Ok(());
+        };
+        Err(BaseError::not_found("grant.reserved", "the assignment is reserved").with("room", room.to_string()).with("reason", reason))
+    }
+
+    /// The live own rooms of the accounts among `ids` (sorted).
+    pub(super) async fn personal_rooms_of(&self, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let rows = self
+            .tx
+            .query(
+                "SELECT r.room_id FROM person_room r JOIN object_state s ON s.tenant_id=r.tenant_id AND s.object_id=r.room_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE r.tenant_id=$1 AND r.account = ANY($2) ORDER BY 1",
+                &[&self.tenant(), &ids],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    /// What ends with the own rooms `rooms`: every live object lying there (the settings, the
+    /// assignment of `base:self`), then the rooms.
+    pub(super) async fn personal_cascade(&self, rooms: &[Uuid]) -> Result<Vec<Uuid>> {
+        if rooms.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut out: Vec<Uuid> = self
+            .tx
+            .query(
+                "SELECT DISTINCT p.object_id FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE p.tenant_id=$1 AND p.room_id = ANY($2) AND p.valid_to IS NULL AND NOT (p.object_id = ANY($2)) ORDER BY 1",
+                &[&self.tenant(), &rooms],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        out.extend(rooms.iter().copied());
+        Ok(out)
+    }
+
+    /// The persons' own rooms the rooms `rooms` lie in (at or below them).
+    pub(super) async fn personal_of_rooms(&self, rooms: &[Uuid]) -> Result<Vec<Uuid>> {
+        let rows = self
+            .tx
+            .query(
+                "SELECT DISTINCT r.room_id FROM room_anc a JOIN person_room r ON r.tenant_id=a.tenant_id AND r.room_id=a.anc_id WHERE a.tenant_id=$1 AND a.room_id = ANY($2)",
+                &[&self.tenant(), &rooms],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    /// The persons' own rooms the objects `ids` lie in.
+    pub(super) async fn personal_of_objects(&self, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let rows = self
+            .tx
+            .query(
+                "SELECT DISTINCT r.room_id FROM room_anc a JOIN person_room r ON r.tenant_id=a.tenant_id AND r.room_id=a.anc_id \
+                 WHERE a.tenant_id=$1 AND a.room_id IN (SELECT p.room_id FROM object_room p WHERE p.tenant_id=$1 AND p.object_id = ANY($2) AND p.valid_to IS NULL \
+                                                        UNION SELECT unnest($2::uuid[]))",
+                &[&self.tenant(), &ids],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    /// Where rooms `rooms` lie outside the tree under the root: the modules of their park rooms
+    /// and the persons' own rooms (`~self:<room>`), sorted; empty under the root.
+    pub(super) async fn zones_of_rooms(&self, rooms: &[Uuid]) -> Result<Vec<String>> {
+        let mut out = self.parks_of_rooms(rooms).await?;
+        out.extend(self.personal_of_rooms(rooms).await?.iter().map(|r| format!("{PERSONAL_ZONE}{r}")));
+        out.sort();
+        Ok(out)
+    }
+
+    /// Like [`Self::zones_of_rooms`], for where objects `ids` lie.
+    pub(super) async fn zones_of_objects(&self, ids: &[Uuid]) -> Result<Vec<String>> {
+        let mut out = self.parks_of_objects(ids).await?;
+        out.extend(self.personal_of_objects(ids).await?.iter().map(|r| format!("{PERSONAL_ZONE}{r}")));
+        out.sort();
+        Ok(out)
+    }
+
+    /// Types `types` of object `id` in the person's own room `room`: only settings (subtypes of
+    /// `base:PersonSettings`, `personal.type_not_allowed`), and of each module one object
+    /// (`settings.exists`). Checks of the same room and type wait for each other.
+    pub(super) async fn check_personal<'a>(&self, room: Uuid, types: impl IntoIterator<Item = &'a String>, id: Uuid) -> Result<()> {
+        for t in types {
+            // someone else learns nothing about the room (as for any room without rights there)
+            if !self.kernel() && self.ctx.subject.personal != room {
+                return Err(denied(Art::Create, t));
+            }
+            // the kernel puts the assignment of `base:self` there
+            if self.kernel() && !self.m.is_settings(t) {
+                continue;
+            }
+            if !self.m.is_settings(t) {
+                return Err(BaseError::conflict("personal.type_not_allowed", "a person's own room holds only the person's settings").with("type", t.clone()));
+            }
+            if t == PERSON_SETTINGS {
+                continue;
+            }
+            self.tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("settings|{}|{room}|{t}", self.tenant())]).await.map_err(db)?;
+            let other = self
+                .tx
+                .query_opt(
+                    "SELECT p.object_id FROM object_room p JOIN object_type y ON y.tenant_id=p.tenant_id AND y.object_id=p.object_id AND y.type_name=$3 AND y.valid_to IS NULL AND y.deleted_at IS NULL \
+                     JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL AND p.object_id <> $4 LIMIT 1",
+                    &[&self.tenant(), &room, t, &id],
+                )
+                .await
+                .map_err(db)?;
+            if let Some(r) = other {
+                return Err(BaseError::conflict("settings.exists", "the person has settings of this module already")
+                    .with("type", t.clone())
+                    .with("existing", r.get::<_, Uuid>(0).to_string()));
+            }
+        }
+        Ok(())
     }
 
     /// The modules whose park rooms the rooms `rooms` lie in (at or below them).

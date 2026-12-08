@@ -120,10 +120,23 @@ impl Store {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         }
         // the object and every part it ever had, locked in id order (the order every writer
-        // locks in); parts attached meanwhile are found by the next round
+        // locks in); parts attached meanwhile are found by the next round. An account takes its
+        // own room along, with everything that ever lay there (its settings, the assignment of
+        // `base:self`)
         let mut all = BTreeSet::from([id]);
         let mut locked: BTreeSet<Uuid> = BTreeSet::new();
         loop {
+            let rooms: Vec<Uuid> = tx
+                .query("SELECT room_id FROM person_room WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &all.iter().copied().collect::<Vec<Uuid>>()])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            for row in tx.query("SELECT DISTINCT object_id FROM object_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &rooms]).await.map_err(db)? {
+                all.insert(row.get(0));
+            }
+            all.extend(rooms);
             let mut todo: Vec<Uuid> = all.iter().copied().collect();
             while let Some(x) = todo.pop() {
                 for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
@@ -143,10 +156,10 @@ impl Store {
             locked.extend(new);
         }
         let ids: Vec<Uuid> = all.iter().copied().collect();
-        let rooms: i64 = tx.query_one("SELECT count(*) FROM module_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?.get(0);
+        let rooms: i64 = tx.query_one("SELECT (SELECT count(*) FROM module_room WHERE tenant_id=$1 AND room_id = ANY($2)) + (SELECT count(*) FROM person_room WHERE tenant_id=$1 AND room_id = ANY($2) AND NOT (account = ANY($2)))", &[&tenant, &ids]).await.map_err(db)?.get(0);
         let root: Option<Uuid> = tx.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         if rooms > 0 || root.is_some_and(|r| all.contains(&r)) {
-            return Err(BaseError::invalid("purge.room_in_use", "the root room and rooms of modules cannot be purged")
+            return Err(BaseError::invalid("purge.room_in_use", "the root room, rooms of modules and the own rooms of people cannot be purged (a person's room goes with the account)")
                 .hint("purge the objects inside instead"));
         }
         // a room that still holds objects or rooms (other than the purged ones) stays
@@ -224,6 +237,10 @@ impl Store {
             counts.insert("room_grant".into(), n);
         }
         tx.execute("DELETE FROM token WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+        let n = tx.execute("DELETE FROM person_room WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+        if n > 0 {
+            counts.insert("person_room".into(), n);
+        }
         tx.execute("DELETE FROM invitation WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         // what a purged account still held or left: locks, uploads (files after the commit),
         // drone errors, idempotent answers

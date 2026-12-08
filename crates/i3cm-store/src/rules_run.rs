@@ -573,6 +573,7 @@ impl Store {
                 guardian: true,
                 drone: false,
                 root: Uuid::nil(),
+                personal: Uuid::nil(),
             },
             root,
             inactive,
@@ -580,7 +581,11 @@ impl Store {
             operator,
             time_zone: None,
             search_configs: None,
+            hides: false,
+            show_hidden: false,
+            hide_limit: None,
             order: Default::default(),
+            requested: false,
         })
     }
 }

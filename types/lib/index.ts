@@ -114,7 +114,9 @@ export function uniqueIn(_scope: "room", _attr?: string): any { return _attr ===
 /* ---------- rooms and profiles ---------- */
 export type Sign = "+" | "-" | "block";
 /** `*` names every art. */
-export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant" | "freeze" | "derive" | "history" | "*";
+/** `hide`: hide objects, show them again and see hidden ones (a hidden object is unreadable for
+ *  everyone else; its parts are hidden with it). */
+export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant" | "freeze" | "derive" | "history" | "hide" | "*";
 /** `when`: condition in the filter language, e.g. `"status = 'submitted' and applicant.team.leader = %me"`
  *  or a named filter `"@submitted"` (plus rights on named types only). */
 /** `room`: "root", a room the module declares (its path, such as "tpl/active"), "park" or a path
@@ -127,7 +129,13 @@ export interface RightDef { sign: Sign; art: Art[]; types: string[]; room?: stri
 export interface ParkDef { types: string[] }
 /** `selfService`: why this profile may write data its own conditions depend on (silences the
  *  `rights.self_service` warning of `typecat check`). */
-export interface ProfileDef { name: string; guardian?: boolean; includes?: string[]; rights: RightDef[]; selfService?: string }
+/** `assign`: who the profile is meant for, for the generic user administration: `person`
+ *  (default; assigned to people), `account` (drones, workers, carriers) or `data` (assigned by
+ *  module code from data, never by hand). */
+export interface ProfileDef { name: string; guardian?: boolean; includes?: string[]; rights: RightDef[]; selfService?: string; assign?: "person" | "account" | "data" }
+/** `export const color: ColorDef` in module.ts: the number in the color scheme the module starts
+ *  at (an integer from 0, default 0); after the scheme's last number it goes on at 0. */
+export interface ColorDef { start: number }
 
 /* ---------- module code (WebAssembly component) ---------- */
 /** An operation exported by the module's component. `impersonates`: carriers of this module the
@@ -151,6 +159,8 @@ export type HookDef =
   /** Freezing an object of `type`: `before` at the operation (the hook may still write the object
    *  and its parts), `commit` on the frozen end state. Also for `@autoFreeze` types at creation. */
   | { type: string; on: "freeze"; phase: "before" | "commit"; op: string }
+  /** Hiding an object of `type` or showing it again (`before` reads only and may refuse). */
+  | { type: string; on: "hide" | "unhide"; phase?: "before" | "after" | "commit"; op: string }
   /** Lifecycle: once per tenant, as the module's (first) carrier, in the order that activates the
    *  module (`activate`, params `{ on, module, version }`) or brings a new module version into the
    *  tenant (`upgrade`, params `{ on, module, from, to }`). A failing hook refuses the activation or
