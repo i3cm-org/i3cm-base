@@ -623,15 +623,17 @@ impl Store {
                 let mut sess = self.begin(ctx, &Audit { module: None, function: Some(function.into()), tool: None }).await?;
                 let mut kctx = kernel_of(ctx);
                 let applied: Result<()> = async {
+                    // the invitation and the tokens first, then the objects: the same order as
+                    // redeeming (invitation row, then the agent), so the two never deadlock
+                    if let Some((what, ids)) = &extra {
+                        revoke_rows(&sess, ctx.tenant, what, ids).await?;
+                        sess.mark_wrote();
+                    }
                     for op in &ops {
                         sess.apply(self, &mut kctx, op).await?;
                     }
                     if !ctx.me().is_nil() {
                         sess.client().execute("UPDATE object SET created_by=$3 WHERE tenant_id=$1 AND created_txn=$2 AND created_by IS NULL", &[&ctx.tenant, &sess.txn, &ctx.me()]).await.map_err(db)?;
-                    }
-                    if let Some((what, ids)) = &extra {
-                        revoke_rows(&sess, ctx.tenant, what, ids).await?;
-                        sess.mark_wrote();
                     }
                     Ok(())
                 }

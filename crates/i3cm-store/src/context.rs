@@ -367,8 +367,8 @@ impl Store {
     }
 
     /// Whether `account` is a delegated account (an agent a person invited: a `base:Delegation`
-    /// names it, in any state): its sponsor and mode. A record without the mode `own` counts as
-    /// read only.
+    /// names it, in any state): its sponsor and mode. A record without the mode `own`, or whose
+    /// rows are incomplete, counts as read only (fail closed); without a person the sponsor is nil.
     pub(crate) async fn delegation_of<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<Option<Delegated>> {
         let m = &self.model;
         let (Some(agent_ref), Some(person_ref), Some(dt)) = (m.ref_def(crate::agents::DELEGATION_AGENT), m.ref_def(crate::agents::DELEGATION_PERSON), m.type_def(crate::agents::DELEGATION)) else {
@@ -378,15 +378,15 @@ impl Store {
         let row = c
             .query_opt(
                 &format!(
-                    "SELECT p.b_id, d.\"mode\" FROM {agent_ref} a JOIN {dt} d ON d.tenant_id=a.tenant_id AND d.object_id=a.a_id AND d.valid_to IS NULL \
-                     JOIN {person_ref} p ON p.tenant_id=a.tenant_id AND p.a_id=a.a_id \
+                    "SELECT p.b_id, d.\"mode\" FROM {agent_ref} a LEFT JOIN {dt} d ON d.tenant_id=a.tenant_id AND d.object_id=a.a_id AND d.valid_to IS NULL \
+                     LEFT JOIN {person_ref} p ON p.tenant_id=a.tenant_id AND p.a_id=a.a_id \
                      WHERE a.tenant_id=$1 AND a.b_id=$2 ORDER BY a.valid_to DESC NULLS FIRST, p.valid_to DESC NULLS FIRST, a.valid_from DESC LIMIT 1"
                 ),
                 &[&tenant, &account],
             )
             .await
             .map_err(db)?;
-        Ok(row.map(|r| Delegated { agent: account, person: r.get(0), read_only: r.get::<_, Option<String>>(1).as_deref() != Some(crate::agents::MODE_OWN) }))
+        Ok(row.map(|r| Delegated { agent: account, person: r.get::<_, Option<Uuid>>(0).unwrap_or_default(), read_only: r.get::<_, Option<String>>(1).as_deref() != Some(crate::agents::MODE_OWN) }))
     }
 
     /// Modules of the catalog that are neither default (in this tenant) nor activated in the tenant.

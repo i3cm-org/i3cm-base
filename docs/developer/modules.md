@@ -627,9 +627,10 @@ export const filters: Record<string, FilterDef> = {
   [0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md).
   `typecat check` warns with `operation.grants_without_human` about an operation that impersonates
   a carrier whose profiles (with what they include) carry `grant` and that is not `humanOnly`:
-  an agent a person invited could start it. The kernel refuses such an operation to create
-  assignments, memberships or tokens for an invited agent anyway (`grant.reserved`); the warning
-  asks to make the intent explicit. An invited agent in mode `read` runs only data sources
+  an agent a person invited could start it. Operations that create assignments, memberships, tokens
+  or accounts, or set blocks, through a carrier must be marked `humanOnly` (none in `base` or the
+  bundled modules do so today). The kernel refuses such an operation to create assignments,
+  memberships or tokens for an invited agent anyway (`grant.reserved`). An invited agent in mode `read` runs only data sources
   (`dataSource: true`), see [agents a person invites](api.md#agents-a-person-invites).
 * Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
   parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a

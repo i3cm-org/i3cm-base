@@ -1422,7 +1422,7 @@ idempotency store, a URL or a log.
 | `assignment.bad_mask` | 400 | a mask other than `read` |
 | `agent.read_only` | 409 | an assignment without the mask for an agent invited read only |
 | `agent.token_expired` | 409 | renewing an agent without a valid token |
-| `agent.inactive` | 409 | reactivating a revoked agent |
+| `agent.inactive` | 409 | reactivating an agent whose record was revoked (invite a new one) |
 | `agent.sponsor_inactive` | 409 | reactivating while the person is deactivated or deleted |
 | `invitation.inactive` | 401 | redeeming while the person or the agent is deactivated |
 | `invitation.used` | 401 | redeeming again (counted in `attemptsAfterUse`) |
@@ -1601,7 +1601,8 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
   frame's pages first, then by module, a module's pages in the order it declares them.
 * `title` and `moduleTitle` are in the caller's language (`Accept-Language`, English where a text
   is missing); `titleKey` is only a hint. A page of the frame carries `"frame": true` and no module.
-* The frame's pages: `devices` (`self`, every account but drones), `modules` and `drones`
+* The frame's pages: `devices` (`self`, every account but drones and agents a person invited),
+  `invite-agent` (`self`, people holding `base:agentInviter`), `modules` and `drones`
   (`tenantadmin`, for tenant administrators: those `GET /v1/workers` answers).
 * Not listed: pages of modules inactive in the tenant, pages whose `requires` do not hold,
   `tenantadmin` pages for anyone but tenant administrators, and `operator` pages, in no tenant. A

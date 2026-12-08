@@ -115,7 +115,7 @@ taken when the person invites: what acts for the person through their own assign
 groups, each pair of profile and room once. It does not follow the person later: a right the person
 gains does not reach the agent, and a right the person loses stays with the agent until someone
 ends that assignment (the person's list then says `copyWider`). Not copied are memberships, park
-rooms, the person's own room, profiles meant for people (`assign: "person"`), assignments a module
+rooms, the person's own room, profiles meant for people or data (`assign: "person"` or `"data"`), assignments a module
 or a rule made, and the exclusions.
 
 The exclusions apply to every assignment of such an agent, however it came about: it never acts

@@ -180,7 +180,7 @@ orders name the person (`onBehalfOf`). You can end any of its assignments
 (`DELETE /v1/assignments/{id}`), add one (`POST /v1/assignments`, with `"mask": "read"` for an
 agent invited read only), revoke it (`DELETE /v1/agent-invitations/{id}`) and reactivate it
 (`POST /v1/agent-invitations/{id}/reactivate`). Deactivating or deleting the person deactivates
-their agents. After a module update the module sync names each agent whose copied profile now
+their agents; deleting also ends their copied assignments and marks the record `personDeleted`. After a module update the module sync names each agent whose copied profile now
 carries `grant` and so gives it nothing. Details: [API](../developer/api.md#agents-a-person-invites)
 and [profiles and rights](profiles-and-rights.md#agents-people-invite).
 

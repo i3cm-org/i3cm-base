@@ -459,7 +459,8 @@ fn a_delegated_account_never_reaches_administration() {
             ("GET", "/v1/agent-invitations"), ("POST", "/v1/agent-invitations"), ("GET", "/v1/assignments"), ("POST", "/v1/assignments"),
             ("GET", "/v1/drones"), ("POST", "/v1/drones"), ("GET", "/v1/workers"), ("POST", "/v1/modules/agents/activate"),
             ("GET", "/v1/installs"), ("GET", "/v1/generators"), ("POST", "/v1/generators"), ("GET", "/v1/settings"),
-            ("GET", "/v1/operator/tenants"), ("GET", "/v1/backup/tenants"),
+            ("GET", "/v1/operator/tenants"), ("GET", "/v1/backup/tenants"), ("POST", "/v1/installs"),
+            ("DELETE", "/v1/devices/00000000-0000-0000-0000-000000000001"), ("POST", "/v1/drones/00000000-0000-0000-0000-000000000001/rotate-token"),
         ] {
             let body = (m == "POST").then(|| json!({}));
             let (code, v) = e.call(m, &at, p, body).await;
@@ -480,6 +481,16 @@ fn a_delegated_account_never_reaches_administration() {
         assert!(code == 200 && names(&v).contains("\"invite-agent\""), "{v}");
         let (code, v) = e.call("GET", &at, "/v1/ui/pages", None).await;
         assert!(code == 200 && !names(&v).contains("\"invite-agent\"") && !names(&v).contains("\"devices\""), "{v}");
+
+        // a tenant administrator's agent: no administration, no guardian role, no grant
+        let (_, adm_t) = e.person("adm", &["base:admin", "base:agentInviter", "agents:writer"]).await;
+        let (adm_inv, _, adm_agent_t) = e.invited(&adm_t, "own").await;
+        let profiles: Vec<String> = e.copy(&adm_t, adm_inv).await.into_iter().map(|c| c.0).collect();
+        assert_eq!(profiles, vec!["agents:writer".to_string()], "{profiles:?}");
+        let (code, v) = e.order(&adm_agent_t, json!([{"op": "create", "ref": "g", "types": {"base:Group": {"name": "by an agent"}}}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+        let (code, v) = e.order(&adm_agent_t, json!([{"op": "create", "ref": "r", "types": {"base:Room": {"name": "by an agent"}}}, {"op": "link", "reference": "base:Room.parent", "from": "r", "to": e.root}])).await;
+        assert_eq!(code, 404, "the guardian role is not copied: {v}");
 
         // humanOnly
         let (code, v) = e.call("POST", &at, "/v1/modules/agents/ops/greet", Some(json!({}))).await;

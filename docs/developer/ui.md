@@ -1073,8 +1073,9 @@ content is shown there is not decided yet.
   with an overview page that lists the same groups. The node exists only when the list has such a
   page.
 * **The frame's own pages are listed the same way:** Devices (`self`, every person), Modules and
-  Drones (`tenantadmin`), and "Invite an agent" (`self`, below; not listed by the server yet).
-  The server lists Devices for every account but drones (persons and agents). The fixed header buttons of today
+  Drones (`tenantadmin`), and "Invite an agent" (`self`, below; listed as `invite-agent` for people
+  holding `base:agentInviter`). The server lists Devices for every account but drones and agents a
+  person invited. The fixed header buttons of today
   go; one rule, the server's, decides who sees a page.
 * **Addresses:** a page has an address in the fragment, `#p=<module>/<name>`, `#p=_/<name>` for
   a page of the frame and `#p=_/<name>/<module>` for a frame page about one module; a page can be
@@ -1102,8 +1103,11 @@ content is shown there is not decided yet.
   objects; "Install…" is offered once it is decided who may install (see below). The link to
   the operator page stays until the installation path is settled.
 * **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
-  rights or read only, and shows the finished prompt with the invitation once. Specified, not
-  built: it waits for the kernel part. Where the prompt text comes from is open.
+  rights or read only, and shows the invitation once. Built as a simple page (the **Agents** button,
+  for people holding `base:agentInviter`): the person's agents with renew and revoke, and a form
+  for a new one that shows the secret and the instance address once. Still open: showing the copy
+  before inviting (with `delete`, `freeze`, `place` and `remove` flagged) and the finished prompt
+  text.
 * **Panes of agents:** the kernel routes `GET /v1/agents/{a}/pane` and
   `POST /v1/agents/{a}/pane/keys` to the module that runs the agent
   ([API](api.md#panes-of-agents)). Unlike the operator routes, the snapshot takes the device

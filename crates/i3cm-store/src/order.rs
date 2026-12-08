@@ -1079,6 +1079,13 @@ impl Exec<'_> {
                 }
             }
             Op::Attach { type_name, .. } if self.ctx.delegated.is_some() && grant_type(type_name) => return Err(refused(type_name)),
+            // the sponsor of an agent is the kernel's to end as well (named by the reference or by
+            // one of its ends: `sponsor` on the agent, `sponsored` on the person)
+            Op::Unlink { reference, end, .. }
+                if !kernel && (reference.as_deref() == Some(crate::agents::SPONSOR) || matches!(end.as_deref(), Some("sponsor") | Some("sponsored"))) =>
+            {
+                return Err(managed("base:AgentAccount").with("reference", crate::agents::SPONSOR));
+            }
             Op::Link { reference, from, to, .. } => {
                 let grants = [ASSIGNMENT_HOLDER, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER];
                 if self.ctx.delegated.is_some() && grants.contains(&reference.as_str()) {
