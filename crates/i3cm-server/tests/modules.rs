@@ -4360,8 +4360,9 @@ fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
     });
 }
 
-/// A generator of a module that is not active in the tenant is skipped, not failed: no failure
-/// counted, no resting; once the module is active again, the run happens.
+/// A generator of a module that is not active in the tenant is skipped, not failed: its
+/// occurrences are closed as `skipped`, no failure counted, no resting; once the module is
+/// active again, the next occurrence runs.
 #[test]
 fn scheduler_skips_an_inactive_module_without_failing() {
     rt().block_on(async {
@@ -4384,8 +4385,14 @@ fn scheduler_skips_an_inactive_module_without_failing() {
         let declared = e.store.model.catalog.modules.iter().find(|m| m.name == "example").unwrap().schedules.len() as i64;
         assert_eq!(kept, declared);
         assert!(!e.notes().await.iter().any(|n| n == "inactive-run"));
-        // active again (the row as it was): the run happens
+        // the skipped occurrences are closed as such: none stays open to pile up
+        let open: i64 = c.query_one("SELECT count(*) FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND done_at IS NULL", &[&e.tenant, &gid]).await.unwrap().get(0);
+        assert_eq!(open, 0);
+        let skipped: i64 = c.query_one("SELECT count(*) FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND result='skipped'", &[&e.tenant, &gid]).await.unwrap().get(0);
+        assert!(skipped >= 1, "{skipped}");
+        // active again: the next occurrence runs
         c.execute("INSERT INTO module_active (tenant_id, name) VALUES ($1, 'example')", &[&e.tenant]).await.unwrap();
+        c.execute("INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - interval '1 minute') ON CONFLICT DO NOTHING", &[&e.tenant, &gid]).await.unwrap();
         e.rt.tick("one").await.unwrap();
         assert_eq!(e.notes().await.iter().filter(|n| *n == "inactive-run").count(), 1);
     });

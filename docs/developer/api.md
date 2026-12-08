@@ -392,9 +392,10 @@ templates, in the identity it was made for, with that identity's rights at the t
   deactivated or deleted rests at its next run: user generators without a notice, the others with
   one for the tenant administrators. A run that meets a passing conflict (`lock.held`,
   `lock.expired`, `version.changed`, `order.retry`, `tenant.busy`) is logged with the result
-  `conflict` and does not count toward rest; the next occurrence tries again. Runs of a module
-  that is not installed or not active in the tenant are skipped (neither run nor counted) until it
-  is back.
+  `conflict` and does not count toward rest; the next occurrence tries again. Occurrences of a
+  module that is not installed or not active in the tenant are logged as `skipped` (not run, not
+  counted, no notice) until it is back; a user generator whose module went missing therefore
+  stays silent: its log shows it.
 * The `schedules` of a module are module generators (name `schedule:<op>`, running as the module's
   first carrier); they follow the module's catalog on every scheduler pass (new ones created,
   removed ones deleted, changed rules taken over, a resting state kept); while the module is
