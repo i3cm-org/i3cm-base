@@ -237,23 +237,40 @@ impl Store {
                 }
             }
         }
-        let inactive = self.inactive_modules(c, tenant).await?;
         let (development, time_zone, configs): (bool, Option<String>, Option<Vec<String>>) = c
             .query_opt("SELECT development, time_zone, search_configs FROM tenant WHERE id=$1", &[&tenant])
             .await
             .map_err(db)?
             .map(|r| (r.get(0), r.get(1), r.get(2)))
             .unwrap_or((false, None, None));
+        let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
         Ok(Ctx { tenant, subject, root, inactive, development, time_zone, search_configs, order: Default::default() })
     }
 
     /// Modules of the catalog that are neither default (in this tenant) nor activated in the tenant.
     pub(crate) async fn inactive_modules<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<std::collections::BTreeSet<String>> {
+        let development = self.development_on(c, tenant).await?;
+        self.inactive_modules_in(c, tenant, development).await
+    }
+
+    /// Like [`Self::inactive_modules`], for a tenant whose kind (`development`) is known. A module
+    /// only for development tenants (`developmentOnly`, or mandatory there only) is inactive in any
+    /// other tenant, also when an earlier version of it was activated there.
+    pub(crate) async fn inactive_modules_in<C: GenericClient>(&self, c: &C, tenant: Uuid, development: bool) -> Result<std::collections::BTreeSet<String>> {
         let active: std::collections::BTreeSet<String> =
             c.query("SELECT name FROM module_active WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
-        let development = self.development_on(c, tenant).await?;
-        Ok(self.model.catalog.modules.iter().filter(|m| !self.model.is_default_module_in(&m.name, development) && !active.contains(&m.name)).map(|m| m.name.clone()).collect())
+        Ok(self
+            .model
+            .catalog
+            .modules
+            .iter()
+            .filter(|m| {
+                let only_development = m.development_only || m.mandatory == i3cm_core::catalog::Mandatory::Development;
+                !self.model.is_default_module_in(&m.name, development) && (!active.contains(&m.name) || (only_development && !development))
+            })
+            .map(|m| m.name.clone())
+            .collect())
     }
 
     /// Whether the kernel keeps a module active in the tenant by itself: `base`, a module
@@ -265,8 +282,8 @@ impl Store {
         })
     }
 
-    /// Whether the tenant is a development tenant; asked only when the catalog has a module
-    /// mandatory in development tenants (otherwise the answer changes nothing).
+    /// Whether the tenant is a development tenant; asked only when the catalog has a module only
+    /// for development tenants (otherwise the answer changes nothing).
     async fn development_on<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<bool> {
         if !self.model.has_development_modules() {
             return Ok(false);

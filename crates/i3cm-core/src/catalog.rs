@@ -885,9 +885,11 @@ impl Model {
         self.catalog.modules.iter().find(|m| m.name == name).map(|m| m.mandatory).unwrap_or_default()
     }
 
-    /// Whether some module of the catalog is mandatory in development tenants only.
+    /// Whether some module of the catalog is only for development tenants (`developmentOnly`, or
+    /// mandatory in development tenants only): only then does the kind of a tenant change which
+    /// modules are active there.
     pub fn has_development_modules(&self) -> bool {
-        self.catalog.modules.iter().any(|m| m.mandatory == Mandatory::Development)
+        self.catalog.modules.iter().any(|m| m.development_only || m.mandatory == Mandatory::Development)
     }
 
     /// Closure under implications, leaving out types of modules not active in the tenant.

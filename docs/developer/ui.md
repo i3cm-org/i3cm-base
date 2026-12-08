@@ -266,8 +266,8 @@ frame: the console links to the operator page (below), where the same component 
   only decides whether the button is shown. The activation itself needs the `grant` right at the
   root room, and the server decides that.
 * **Module list:** from `GET /v1/modules`, with the columns Module, Version, State, Kind
-  (mandatory, mandatory in development tenants, development only, with code), Requires and Action ("Activate…" for a module that
-  is loaded and not active).
+  (mandatory, mandatory in development tenants, development only, with code), Requires and Action
+  ("Activate…" for a module that is loaded and not active).
   * **Version:** the version this server loaded ("—" if the module names none), "(bundled)" when
     `bundled` is set, and the `sha256` of the package as tooltip. When `latest` names another
     version, or the same version with another `sha256` (only when both packages carry one), a

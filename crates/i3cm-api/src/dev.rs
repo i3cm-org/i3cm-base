@@ -179,10 +179,15 @@ pub async fn check(body: CheckBody, installed: &[(String, Vec<String>)]) -> Resu
         return Err(BaseError::invalid("check.too_large", "too many modules, files or bytes for one check")
             .with("maxModules", MAX_MODULES as i64).with("maxFiles", MAX_FILES as i64).with("maxBytes", MAX_BYTES as i64));
     }
-    let work = std::env::temp_dir().join(format!("i3cm-check-{}", uuid::Uuid::new_v4()));
-    let res = check_in(&work, body, installed).await;
-    let _ = std::fs::remove_dir_all(&work);
-    res
+    // removed when the check ends, also when the request is dropped halfway (client gone)
+    struct Work(PathBuf);
+    impl Drop for Work {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let work = Work(std::env::temp_dir().join(format!("i3cm-check-{}", uuid::Uuid::new_v4())));
+    check_in(&work.0, body, installed).await
 }
 
 async fn check_in(work: &Path, body: CheckBody, installed: &[(String, Vec<String>)]) -> Result<Value, BaseError> {

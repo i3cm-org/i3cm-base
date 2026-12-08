@@ -775,12 +775,13 @@ test("bundle: the locked package is checked and unpacked into the layout the ser
   assert.ok(!got.some((f) => f.startsWith("i18n/") || f === "SHA256SUMS"), `${got}`);
   const part = JSON.parse(fs.readFileSync(path.join(out, "test.json"), "utf8"));
   assert.deepEqual(part.modules.map((m) => m.name), ["test"]);
+  assert.equal(part.modules[0].version, "0.1.0", "pack names the package's version in module.json");
   // the same lock gives the same files
   const again = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
   await bundle(lockFile, again, cache);
   for (const f of got) assert.deepEqual(fs.readFileSync(path.join(again, f)), fs.readFileSync(path.join(out, f)), f);
   // a module of the same name already in the output directory (kept in the repository) stops it
-  await assert.rejects(bundle(lockFile, out, cache), /already holds a module of this name/);
+  await assert.rejects(bundle(lockFile, out, cache), /already in the output directory/);
   // a wrong checksum stops it, and nothing is written
   write([{ name: "test", version: "0.1.0", sha256: "0".repeat(64), url: "https://example.invalid/test-0.1.0.tar.gz" }]);
   const none = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
@@ -847,4 +848,14 @@ customElements.define("test-bench", TestBench);
   // a wrong use is reported
   fs.writeFileSync(path.join(dir, "test.ts"), `import { modeOf } from "@i3cm/ui";\nconst m: "view" = modeOf("ui/x.ts");\ndocument.createElement("base-code-editor").markers = [{ line: "1" }];\nexport { m };\n`);
   assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3]]);
+});
+
+test("pack: module.json names the version module.ts declares, else the package's", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pver-"));
+  fs.cpSync(uiRepo, repo, { recursive: true });
+  const ts = path.join(repo, "i3cm/module.ts");
+  fs.writeFileSync(ts, fs.readFileSync(ts, "utf8").replace('name: "test",', 'name: "test", version: "0.2.0",'));
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pverout-"));
+  pack({ typesDir, repo, out });
+  assert.ok(fs.existsSync(path.join(out, "test-0.2.0.tar.gz")), "without --version the declared one");
 });

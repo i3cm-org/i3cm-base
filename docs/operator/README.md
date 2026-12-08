@@ -171,26 +171,32 @@ can share a database within one major version; not 0.11.0 together with 0.11.1, 
 above). The schema migrates itself on start; migrations run only when the
 schema version changes. Installed modules are in force after the next start.
 
-The mandatory modules come with the image. At start the server copies them into the modules directory
-when they are missing there, or when the copy there came from an older image (all files of the module
-are compared); a version the operator installed over them, or a copy that did not come from an image,
-is kept (the log says so: `bundled modules: …`), unless the image brings a higher version of the
-module (from 0.12.2 on): then the image's version replaces it, and the log names both versions
-(`bundled modules: studio: replaced version 0.3.1 installed by the operator with the image's version
-0.4.0`). Versions are compared by semantic versioning, a pre-release below its release
-(`0.3.1` < `0.4.0-pre.2` < `0.4.0`); a module without a version on either side is kept. A new
-image therefore updates the bundled modules without touching modules you installed in the same or a
-higher version.
+The bundled modules come with the image. At start the server copies them into the modules
+directory when they are missing there, or when the copy there came from an older image (all files
+of the module are compared). A version the operator installed over them, or a copy that did not
+come from an image, is kept (the log says so: `bundled modules: …`), unless the image brings a
+higher version of the module (from 0.12.2 on): then the image's copy replaces all files of the
+module, and the log warns with both versions (for instance `bundled modules: dms: replaced version
+0.4.3 installed by the operator with the image's version 0.5.0`). Versions are compared by semantic
+versioning, a pre-release below its release (`0.3.1` < `0.4.0-pre.2` < `0.4.0`); when the
+installed module or the image's names no version, the installed one is kept. A lower version
+cannot be kept against the image: to stay on an older version of a bundled module, stay on the
+older image. Copies that came from an image always follow the image, also an older one.
 
 A module can name the smallest kernel version it runs on (`minKernel`, from 0.12.2 on). An older
 kernel refuses to install it (`module.kernel_too_old`) and, if its files are in the modules
-directory anyway, leaves it out at the start (with every module that requires it) and starts with the
-others; the log names it, and `GET /v1/modules` lists it with `"loaded": false` and the error. The same holds for a module part this
-kernel cannot read at all (`module.bad_part`), for instance one written for a later kernel.
-Kernels before 0.12.2 do not know `minKernel` and would load such a module. A module that is
-mandatory in development tenants only (`"mandatory": "development"`) is refused by them on install,
-because they read `mandatory` as true or false only; do not copy its files into their modules
-directory by hand, they stop at the start on a part they cannot read.
+directory anyway, leaves it out at the start (with every module that requires it) and starts with
+the others; the log names it, and `GET /v1/modules` lists it with `"loaded": false` and the error.
+The same holds for a module part this kernel can parse but not read (`module.bad_part`), for
+instance one written for a later kernel; a damaged file (cut short, not JSON) still stops the
+start with its name. Kernels before 0.12.2 do not know `minKernel` and would load such a module. A
+module that is mandatory in development tenants only (`"mandatory": "development"`) is refused by
+them on install with a parse error of `module.json` ("expected a boolean"), because they read
+`mandatory` as true or false only, and they do not start with its files in the modules directory.
+**Before going back to a kernel before 0.12.2**, remove every module with
+`"mandatory": "development"` from the modules directory, also one the image copied there
+(`<name>.json`, `<name>.wasm`, `ui/<name>.html`, `ui/<name>/`, `src/<name>/` and
+`.bundled/<name>.sha256`).
 
 Checks that became stricter (a module that passed before may be refused on install or at start):
 

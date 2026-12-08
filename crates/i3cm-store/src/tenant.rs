@@ -901,8 +901,8 @@ impl Store {
         }
         // what the sync works from, read with the tenant held
         let root: Uuid = lock.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
-        let inactive = self.inactive_modules(&*lock, tenant).await?;
         let development: bool = lock.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
+        let inactive = self.inactive_modules_in(&*lock, tenant, development).await?;
         let mut todo: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
         // a module whose lifecycle hooks reach a module still waiting for its own (its hooks on
         // the types written, a call) fails with `module.upgrade_pending`; it is tried again once

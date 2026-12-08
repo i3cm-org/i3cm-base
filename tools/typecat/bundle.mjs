@@ -8,8 +8,9 @@
 //   ui/<name>.html, ui/<name>/…   its templates and translated browser code
 //   src/<name>/i3cm/…    its sources (src/ of the package), for checks of modules built on it
 // Any mismatch stops the build: a wrong checksum, a package holding another module or another
-// version, browser files outside the module's own places, a name already present in the output
-// directory (a module kept in the repository under the same name).
+// version (or naming none), browser files outside the module's own places, a file already present
+// in the output directory (a module kept in the repository under the same name). Packages are
+// fetched over https only (redirects too), with a time limit and a size limit.
 //
 // Usage: node tools/typecat/bundle.mjs <lock.json> --out <dir> [--cache <dir>]
 //   --cache <dir>   packages are looked up there as <name>-<version>.tar.gz before they are
@@ -57,15 +58,46 @@ export function readLock(text) {
   return lock;
 }
 
+const FETCH_TIMEOUT_MS = 120_000;
+
+/** The body of an https URL, following at most 5 redirects, each to https only; refused past
+ *  MAX_PACKAGE bytes while it is read, and after FETCH_TIMEOUT_MS in all. */
+async function fetchPackage(name, url) {
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  for (let hop = 0; hop <= 5; hop++) {
+    if (!url.startsWith("https://")) throw new BundleError(`${name}: ${url} is not an https URL`);
+    let res;
+    try { res = await fetch(url, { redirect: "manual", signal }); } catch (e) { throw new BundleError(`${name}: cannot fetch ${url}: ${e.cause?.message ?? e.message}`); }
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      const next = res.headers.get("location");
+      if (!next) throw new BundleError(`${name}: ${url} redirects without a location`);
+      url = new URL(next, url).href;
+      continue;
+    }
+    if (!res.ok) throw new BundleError(`${name}: fetching ${url} answered ${res.status}`);
+    const length = Number(res.headers.get("content-length") ?? 0);
+    if (length > MAX_PACKAGE) throw new BundleError(`${name}: the package is larger than ${MAX_PACKAGE} bytes`);
+    const parts = [];
+    let size = 0;
+    try {
+      for await (const chunk of res.body) {
+        size += chunk.length;
+        if (size > MAX_PACKAGE) throw new BundleError(`${name}: the package is larger than ${MAX_PACKAGE} bytes`);
+        parts.push(chunk);
+      }
+    } catch (e) {
+      throw e instanceof BundleError ? e : new BundleError(`${name}: reading ${url} failed: ${e.cause?.message ?? e.message}`);
+    }
+    return Buffer.concat(parts.map((c) => Buffer.from(c)));
+  }
+  throw new BundleError(`${name}: too many redirects`);
+}
+
 /** The package of an entry: from the cache, else fetched (and kept in the cache). */
 async function packageOf(entry, cache) {
   const file = cache ? path.join(cache, `${entry.name}-${entry.version}.tar.gz`) : null;
   if (file && fs.existsSync(file)) return fs.readFileSync(file);
-  let res;
-  try { res = await fetch(entry.url, { redirect: "follow" }); } catch (e) { throw new BundleError(`${entry.name}: cannot fetch ${entry.url}: ${e.cause?.message ?? e.message}`); }
-  if (!res.ok) throw new BundleError(`${entry.name}: fetching ${entry.url} answered ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length > MAX_PACKAGE) throw new BundleError(`${entry.name}: the package is larger than ${MAX_PACKAGE} bytes`);
+  const buf = await fetchPackage(entry.name, entry.url);
   if (file) { fs.mkdirSync(cache, { recursive: true }); fs.writeFileSync(file, buf); }
   return buf;
 }
@@ -92,7 +124,8 @@ export function unpack(entry, gz) {
   try { part = JSON.parse(json.toString("utf8")); } catch (e) { throw new BundleError(`${entry.name}: module.json is not JSON: ${e.message}`); }
   const mods = part.modules ?? [];
   if (mods.length !== 1 || mods[0].name !== entry.name) throw new BundleError(`${entry.name}: the package holds the module ${mods.map((m) => m.name).join(", ") || "(none)"}, not ${entry.name}`);
-  if (mods[0].version != null && mods[0].version !== entry.version) throw new BundleError(`${entry.name}: the package is version ${mods[0].version}, the lock file names ${entry.version}`);
+  // the pinned checksum and this version are what the image trusts the module by
+  if (mods[0].version !== entry.version) throw new BundleError(`${entry.name}: the package is version ${mods[0].version ?? "(none)"}, the lock file names ${entry.version}`);
   const out = [[`${entry.name}.json`, json]];
   const wasm = get("module.wasm");
   if (wasm) out.push([`${entry.name}.wasm`, wasm]);
@@ -109,25 +142,36 @@ export function unpack(entry, gz) {
   return out;
 }
 
-/** Bundle every entry of the lock file into `out`; returns one line per module. */
+/** Bundle every entry of the lock file into `out`; returns one line per module. Every package is
+ *  checked and written to a staging directory first; only then are the files moved into `out`,
+ *  none of which may exist there yet (a module kept in the repository under the same name). */
 export async function bundle(lockFile, out, cache = null) {
   const lock = readLock(fs.readFileSync(lockFile, "utf8"));
   fs.mkdirSync(out, { recursive: true });
   const unpacked = [];
-  // everything is checked before anything is written
-  for (const entry of lock) {
-    if (fs.existsSync(path.join(out, `${entry.name}.json`))) throw new BundleError(`${entry.name}: the output directory already holds a module of this name; keep it in one place only`);
-    unpacked.push([entry, unpack(entry, await packageOf(entry, cache))]);
-  }
-  const lines = [];
-  for (const [entry, files] of unpacked) {
-    for (const [rel, data] of files) {
+  for (const entry of lock) unpacked.push([entry, unpack(entry, await packageOf(entry, cache))]);
+  const all = unpacked.flatMap(([, files]) => files.map(([rel]) => rel));
+  // a path that is a file for one entry and a directory for another
+  const dirs = new Set(all.flatMap((rel) => rel.split("/").slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join("/"))));
+  const clash = all.find((rel) => dirs.has(rel));
+  if (clash) throw new BundleError(`${clash} is a file and a directory at once`);
+  const taken = all.find((rel) => fs.existsSync(path.join(out, rel)));
+  if (taken) throw new BundleError(`${taken} is already in the output directory: a module is bundled from one place only`);
+  const stage = fs.mkdtempSync(path.join(out, ".bundle-"));
+  try {
+    for (const [, files] of unpacked)
+      for (const [rel, data] of files) {
+        fs.mkdirSync(path.dirname(path.join(stage, rel)), { recursive: true });
+        fs.writeFileSync(path.join(stage, rel), data);
+      }
+    for (const rel of all) {
       fs.mkdirSync(path.dirname(path.join(out, rel)), { recursive: true });
-      fs.writeFileSync(path.join(out, rel), data);
+      fs.renameSync(path.join(stage, rel), path.join(out, rel));
     }
-    lines.push(`${entry.name} ${entry.version}${files.some(([f]) => f.endsWith(".wasm")) ? " (with code)" : ""}`);
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
   }
-  return lines;
+  return unpacked.map(([entry, files]) => `${entry.name} ${entry.version}${files.some(([f]) => f.endsWith(".wasm")) ? " (with code)" : ""}`);
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {

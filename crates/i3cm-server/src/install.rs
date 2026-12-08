@@ -156,8 +156,12 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
             let bytes = std::fs::read(&p).with_context(|| format!("cannot read {}", p.display()))?;
             match serde_json::from_slice::<Catalog>(&bytes) {
                 Ok(part) => parts.push((p, bytes, part)),
-                // a part this kernel cannot read (made for a later kernel, or damaged) is left
-                // out with the modules that require it; the start goes on
+                // well-formed JSON this kernel cannot map (made for a later kernel) is left out
+                // with the modules that require it, and the start goes on; a damaged file (syntax,
+                // cut short) stops the start as before
+                Err(e) if e.classify() != serde_json::error::Category::Data => {
+                    return Err(anyhow::Error::new(e).context(format!("module part {}", p.display())));
+                }
                 Err(e) => out.push(NotLoaded {
                     name: stem(&p),
                     error_id: "module.bad_part".into(),
@@ -299,10 +303,11 @@ pub fn kernel_refused(part: &Catalog) -> Option<(String, &'static str)> {
 
 fn kernel_refused_by(part: &Catalog, kernel: &str) -> Option<(String, &'static str)> {
     let min = part.modules.iter().find_map(|m| m.min_kernel.clone())?;
-    // MAJOR.MINOR.PATCH only: a pre-release kernel counts as its release
+    // MAJOR.MINOR.PATCH only, without leading zeros (as typecat writes it); a pre-release kernel
+    // counts as its release
     let plain = |v: &str| {
         let n: Vec<&str> = v.split('.').collect();
-        n.len() == 3 && n.iter().all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+        n.len() == 3 && n.iter().all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()) && (x.len() == 1 || !x.starts_with('0')))
     };
     if !plain(&min) {
         return Some((min, "module.bad_part"));
@@ -310,7 +315,9 @@ fn kernel_refused_by(part: &Catalog, kernel: &str) -> Option<(String, &'static s
     let kernel = kernel.split(['-', '+']).next().unwrap_or(kernel);
     match i3cm_store::tenant::version_order(Some(kernel), Some(&min)) {
         Some(std::cmp::Ordering::Less) => Some((min, KERNEL_TOO_OLD)),
-        _ => None,
+        Some(_) => None,
+        // a number too large to compare: refused, never loaded unchecked
+        None => Some((min, "module.bad_part")),
     }
 }
 
@@ -715,6 +722,8 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
         Err(e) => return Err(anyhow::anyhow!("signature {} missing: {e}", sig_path.display())),
     };
     let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
+    // the modules directory is written by one install or bundle copy at a time
+    let _lock = lock_modules_dir(dir)?;
     let part: Catalog = serde_json::from_slice(files.get("module.json").context("package without module.json")?)?;
     let module = part.modules.first().context("module.json without module")?.name.clone();
     // guardian profiles come only from base: refused before anything is written
@@ -1039,6 +1048,8 @@ fn current_uid() -> String {
 /// release: `0.3.1` < `0.4.0-pre.2` < `0.4.0`): then the bundled one replaces it. Returns one
 /// line per change.
 pub fn sync_bundled(bundled: &Path, dir: &Path) -> Result<Vec<String>> {
+    // not while an install writes the same directory (another container on a shared volume)
+    let _lock = lock_modules_dir(dir)?;
     let mut out = vec![];
     let mut names: Vec<String> = vec![];
     for e in std::fs::read_dir(bundled).with_context(|| format!("cannot read the bundled modules in {}", bundled.display()))? {
@@ -1076,7 +1087,7 @@ pub fn sync_bundled(bundled: &Path, dir: &Path) -> Result<Vec<String>> {
             out.push(format!("{name}: copied from the image"));
         } else if let Some((have, image)) = upgrade {
             copy_module(bundled, dir, &name)?;
-            out.push(format!("{name}: replaced version {have} installed by the operator with the image's version {image}"));
+            out.push(format!("{name}: {REPLACED} {have} installed by the operator with the image's version {image}"));
         } else if current.as_deref() != Some(bsha.as_str()) {
             if current.is_some() && last.is_none() {
                 out.push(format!("{name}: kept the copy in the modules directory (not from this image)"));
@@ -1088,6 +1099,21 @@ pub fn sync_bundled(bundled: &Path, dir: &Path) -> Result<Vec<String>> {
         std::fs::write(&marker, &bsha)?;
     }
     Ok(out)
+}
+
+/// Words of a line of [`sync_bundled`] for a module the operator installed that the image's
+/// higher version replaced (logged as a warning).
+pub const REPLACED: &str = "replaced version";
+
+/// An exclusive lock on the modules directory (`<dir>/.lock`), held while bundled modules are
+/// copied or a package is installed, so that containers sharing the directory never interleave
+/// their writes. Released when dropped.
+pub fn lock_modules_dir(dir: &Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create the modules directory {}", dir.display()))?;
+    let path = dir.join(".lock");
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    f.lock().with_context(|| format!("cannot lock {}", path.display()))?;
+    Ok(f)
 }
 
 /// The version the module part `<dir>/<name>.json` declares, if it can be read and names one.
@@ -1141,7 +1167,8 @@ fn module_hash(dir: &Path, name: &str) -> Result<Option<String>> {
 /// are staged under temporary names first and renamed into place only when every copy succeeded,
 /// the catalog part last, so that a failure leaves the previous version intact.
 fn copy_module(from: &Path, to: &Path, name: &str) -> Result<()> {
-    let tag = format!(".sync-{}", std::process::id());
+    // unique per run, not only per process (containers often all run as process 1)
+    let tag = format!(".sync-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
     let stage = || -> Result<(Vec<(PathBuf, PathBuf)>, Vec<PathBuf>)> {
         let mut staged = vec![];
         let mut removed = vec![];
@@ -1352,6 +1379,8 @@ mod bundle_tests {
         assert_eq!(kernel_refused_by(&with(Some("0.12.1")), "0.12.1-rc.1"), None);
         assert_eq!(kernel_refused_by(&with(Some(">=0.12.1")), "0.12.1"), Some((">=0.12.1".into(), "module.bad_part")));
         assert_eq!(kernel_refused_by(&with(Some("0.12")), "0.12.1"), Some(("0.12".into(), "module.bad_part")));
+        assert_eq!(kernel_refused_by(&with(Some("01.2.3")), "0.12.1"), Some(("01.2.3".into(), "module.bad_part")));
+        assert_eq!(kernel_refused_by(&with(Some("99999999999999999999.0.0")), "0.12.1"), Some(("99999999999999999999.0.0".into(), "module.bad_part")));
     }
 
     #[test]
@@ -1378,6 +1407,12 @@ mod bundle_tests {
         needs["modules"][0]["requires"] = serde_json::json!(["later"]);
         std::fs::write(mods.join("needs.json"), needs.to_string()).unwrap();
         let m = merged_catalog_checked(&base, Some(&mods), &|_, _, _| Verdict::Load).unwrap();
+        // a damaged part (cut short) still stops the start, with its name
+        let damaged = d.join("damaged");
+        std::fs::create_dir_all(&damaged).unwrap();
+        std::fs::write(damaged.join("cut.json"), &part("cut", "1.0.0")[..40]).unwrap();
+        let e = merged_catalog_checked(&base, Some(&damaged), &|_, _, _| Verdict::Load).err().expect("a damaged part stops the start");
+        assert!(format!("{e:#}").contains("cut.json"), "{e:#}");
         let out: Vec<(String, String)> = m.not_loaded.iter().map(|n| (n.name.clone(), n.error_id.clone())).collect();
         assert_eq!(
             out,

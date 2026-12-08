@@ -950,6 +950,15 @@ fn a_module_mandatory_in_development_tenants_is_active_there_and_nowhere_else() 
         assert!(s.failed.is_empty(), "{s:?}");
         assert!(!store.module_active(old_plain.tenant, "devmand").await.unwrap());
         assert!(!has_profile(old_plain.tenant).await && !has_room(old_plain.tenant).await);
+        // an activation of an earlier version, when the module was not yet only for development
+        // tenants, does not keep it active in another tenant, and the sync leaves it alone there
+        c.execute("INSERT INTO module_active (tenant_id, name) VALUES ($1, 'devmand')", &[&old_plain.tenant]).await.unwrap();
+        assert!(!store.module_active(old_plain.tenant, "devmand").await.unwrap());
+        let ctx = store.ctx(old_plain.tenant, old_plain.admin_account).await.unwrap();
+        assert!(ctx.inactive.contains("devmand"), "{:?}", ctx.inactive);
+        let s = store.sync_modules(old_plain.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(!has_profile(old_plain.tenant).await && !has_room(old_plain.tenant).await, "{s:?}");
         // over the API: refused outside development tenants, active already inside
         let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let http = reqwest::Client::new();

@@ -28,12 +28,12 @@ I3CM_ALLOW_DEVELOPMENT=true i3cm-server init-tenant acme-dev --development
 A module that declares `developmentOnly: true` can only be activated in such a tenant. A module that
 declares `mandatory: "development"` is active in every development tenant without activation: in a
 new one from its creation, in an existing one after the module sync at the next start; in other
-tenants it is never active and cannot be activated (`module.development_only`). The flag is a
-convenience, not a security boundary: run development tenants on an instance of their own when the
+tenants it is never active and cannot be activated (`module.development_only`). `developmentOnly`
+is a convenience, not a security boundary: run development tenants on an instance of their own when the
 business data matters.
 
 Source checks (`POST /v1/catalog/check`) run a Node process each; at most 2 run at the same time per
-tenant and 4 per instance, one more is answered with `429 check.busy`.
+tenant and 4 per instance, one more is answered with 429 `check.busy`.
 
 ## Installing modules
 

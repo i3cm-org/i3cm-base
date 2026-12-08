@@ -565,23 +565,33 @@ differs from the entry or whose signature matches none of the trusted keys (see 
 
 A tenant has the base and the mandatory modules from its creation. In `module.ts`, `mandatory` is
 `true` (active in every tenant), `false` (the default) or `"development"`: active in every
-development tenant (in a new one from its creation, in an existing one after the next module sync)
-and in no other tenant; such a module also declares `developmentOnly: true` (`typecat` refuses it
-otherwise, `typecat.mandatory`), so that it cannot be activated elsewhere (`module.development_only`).
-`typecat` writes the word `"development"` into the catalog; kernels before 0.12.2 read `mandatory`
-as true or false only and refuse to install such a package.
+development tenant (in a new one from its creation, in an existing one after the module sync at
+the next start) and in no other tenant, also not where an earlier version of it was activated;
+such a module also declares `developmentOnly: true` (`typecat` refuses it otherwise,
+`typecat.mandatory`), so that it cannot be activated elsewhere (`module.development_only`):
+
+```ts
+export const module = { name: "studio", requires: ["base"], mandatory: "development",
+  developmentOnly: true, minKernel: "0.12.2" };
+```
+
+`typecat` writes the word `"development"` into the catalog. Kernels before 0.12.2 read `mandatory`
+as true or false only: they refuse to install such a package with a parse error of `module.json`
+("expected a boolean") and do not start with its files in the modules directory.
 
 `minKernel` names the smallest kernel version the module runs on, as `MAJOR.MINOR.PATCH`
-(`typecat.min_kernel` otherwise); `typecat` copies it into the catalog. A kernel older than that
-refuses to install the package (`module.kernel_too_old`) and leaves the module out at start if its
-files are there anyway (with the modules that require it); the start goes on. A pre-release kernel
-counts as its release. Kernels before 0.12.2 do not know the field and ignore it.
+(`typecat.min_kernel` otherwise; a catalog not built by `typecat` with another form is refused as
+`module.bad_part`); `typecat` copies it into the catalog. A kernel older than that refuses to
+install the package (`module.kernel_too_old`) and leaves the module out at start if its files are
+there anyway (with the modules that require it); the start goes on. A pre-release kernel counts as
+its release (kernel `0.12.2-rc.1` counts as `0.12.2`). Kernels before 0.12.2 do not know the field
+and ignore it.
 
-Other installed modules are
-activated by the tenant administrator: `POST /v1/modules/{name}/activate` checks that required
-modules are active, creates the module's rooms, profiles and carriers, applies imprinting rules to
-existing objects, runs its `activate` hooks, all or nothing, and reports the new rights (`red` where they reach the root room
-or types of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
+Other installed modules are activated by the tenant administrator:
+`POST /v1/modules/{name}/activate` checks that required modules are active, creates the module's
+rooms, profiles and carriers, applies imprinting rules to existing objects, runs its `activate`
+hooks, all or nothing, and reports the new rights (`red` where they reach the root room or types
+of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
 modules not active in a tenant do not exist for it.
 
 ## Installing (operator)
@@ -624,17 +634,18 @@ modules from two places ([deploy/modules/README.md](../../deploy/modules/README.
 * Published packages named in `deploy/modules.lock.json`, a JSON array with one entry per module:
   `{ "name": "dms", "version": "0.4.3", "sha256": "<SHA-256 of the package>", "url":
   "https://…/dms-0.4.3.tar.gz" }`. The image build (`tools/typecat/bundle.mjs`) fetches each
-  package, checks it against `sha256` and its `SHA256SUMS`, checks that it holds the module of the
-  entry in that version, and unpacks catalog part, `module.wasm`, UI templates, browser code and
-  sources into the bundle. A mismatch stops the build. The same lock gives the same image.
+  package over https, checks it against `sha256` and its `SHA256SUMS`, checks that it holds the
+  module of the entry and names that version in `module.json` (`pack` writes the package's
+  version there when `module.ts` declares none), and unpacks catalog part, `module.wasm`, UI templates, browser code and sources
+  into the bundle. A mismatch stops the build. The same lock gives the same bundled packages.
 * Modules kept in `deploy/modules` until they have a published package, written there with
   `tools/bundle-modules.sh` (sources and refs in `deploy/modules/SOURCES`): catalog part, UI
   templates, sources and, for modules with code, `<module>.wasm`, taken from the module's release
   package when a fourth column names it (checked against its `SHA256SUMS`), else built from `ops/`
   at the ref.
 
-A bundled module with a higher version replaces one the operator installed by hand at the next
-start (see the operator documentation, "Upgrades").
+A bundled module with a higher version replaces one the operator installed at the next start
+(see the operator documentation, "Upgrades").
 The kernel itself carries no business types; its own tests use the test module
 `tests/modules/sample`.
 
