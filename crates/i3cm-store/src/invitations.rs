@@ -148,7 +148,7 @@ impl Store {
         let c = self.client().await?;
         self.invitable(&**c, ctx.tenant, target).await?;
         let cap = if target == ctx.me() { caller_expires } else { None };
-        self.insert_invitation(&**c, ctx.tenant, target, ctx.me(), hours, cap).await
+        self.insert_invitation(ctx.tenant, target, ctx.me(), hours, cap).await
     }
 
     /// Invite an account without rights check (command line: the first link for the first
@@ -157,16 +157,18 @@ impl Store {
         let hours = check_invite_ttl(ttl_hours)?;
         let c = self.client().await?;
         self.invitable(&**c, tenant, account).await?;
-        self.insert_invitation(&**c, tenant, account, account, hours, None).await
+        self.insert_invitation(tenant, account, account, hours, None).await
     }
 
-    async fn insert_invitation<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid, by: Uuid, hours: i64, cap: Option<DateTime<Utc>>) -> Result<InvitationIssued> {
+    async fn insert_invitation(&self, tenant: Uuid, account: Uuid, by: Uuid, hours: i64, cap: Option<DateTime<Utc>>) -> Result<InvitationIssued> {
         let secret = new_secret()?;
         let mut expires_at = Utc::now() + Duration::hours(hours);
         if let Some(cap) = cap {
             expires_at = expires_at.min(cap);
         }
-        let id: Uuid = c
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let id: Uuid = tx
             .query_one(
                 "INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at, device_expires_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
                 &[&tenant, &account, &hash_token(&secret), &by, &expires_at, &cap],
@@ -174,6 +176,9 @@ impl Store {
             .await
             .map_err(db)?
             .get(0);
+        let txn = crate::backup::kernel_txn(&*tx, tenant, Some(by), "invitation").await?;
+        tx.execute("UPDATE invitation SET txn=$2 WHERE id=$1", &[&id, &txn]).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
         Ok(InvitationIssued { id, account, secret, expires_at })
     }
 
@@ -210,11 +215,16 @@ impl Store {
 
     /// Revoke an open invitation: one for the caller's account, or any with the right to grant rights.
     pub async fn revoke_invitation(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
-        let c = self.client().await?;
+        let mut c = self.client().await?;
         let owner: Option<Uuid> = c.query_opt("SELECT account FROM invitation WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.map(|r| r.get(0));
         match owner {
             Some(a) if a == ctx.me() || Self::may_grant_root(ctx) => {
-                c.execute("UPDATE invitation SET revoked_at=now() WHERE id=$1 AND used_at IS NULL AND revoked_at IS NULL", &[&id]).await.map_err(db)?;
+                let tx = c.transaction().await.map_err(db)?;
+                if tx.execute("UPDATE invitation SET revoked_at=now() WHERE id=$1 AND used_at IS NULL AND revoked_at IS NULL", &[&id]).await.map_err(db)? > 0 {
+                    let txn = crate::backup::kernel_txn(&*tx, ctx.tenant, Some(ctx.me()), "invitation").await?;
+                    tx.execute("UPDATE invitation SET txn=$2 WHERE id=$1", &[&id, &txn]).await.map_err(db)?;
+                }
+                tx.commit().await.map_err(db)?;
                 Ok(())
             }
             _ => Err(BaseError::not_found("invitation.not_found", "not allowed or not found").with("id", id.to_string())),
@@ -287,6 +297,9 @@ impl Store {
             .map_err(db)?
             .get(0);
         tx.execute("UPDATE invitation SET device=$2 WHERE id=$1", &[&invitation, &device]).await.map_err(db)?;
+        let txn = crate::backup::kernel_txn(&*tx, tenant, Some(account), "device").await?;
+        tx.execute("UPDATE invitation SET txn=$2 WHERE id=$1", &[&invitation, &txn]).await.map_err(db)?;
+        tx.execute("UPDATE token SET txn=$2 WHERE id=$1", &[&device, &txn]).await.map_err(db)?;
         let development: bool = tx.query_one("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         tx.commit().await.map_err(db)?;
         Ok(Redeemed { tenant, account, device, token, expires_at, development })
@@ -340,7 +353,10 @@ impl Store {
         if !self.keeps_admin_access(&*tx, ctx.tenant, id).await? {
             return Err(crate::admin::last_admin_error());
         }
-        tx.execute("UPDATE token SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL", &[&id]).await.map_err(db)?;
+        if tx.execute("UPDATE token SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL", &[&id]).await.map_err(db)? > 0 {
+            let txn = crate::backup::kernel_txn(&*tx, ctx.tenant, Some(ctx.me()), "token").await?;
+            tx.execute("UPDATE token SET txn=$2 WHERE id=$1", &[&id, &txn]).await.map_err(db)?;
+        }
         tx.commit().await.map_err(db)?;
         Ok(())
     }

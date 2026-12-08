@@ -24,6 +24,15 @@ pub const DEFAULT_ROWS: i64 = 10_000;
 /// Longest lifetime of a token of an account that holds the right `backup`.
 pub const TOKEN_DAYS: i64 = 90;
 
+/// A numbered transaction of the kernel for writes outside orders (tokens, devices,
+/// invitations): taken right before the commit, as orders take theirs; returns its id. `c` must
+/// be inside a database transaction that also stamps the rows it wrote with the id.
+pub(crate) async fn kernel_txn<C: GenericClient>(c: &C, tenant: Uuid, account: Option<Uuid>, function: &str) -> Result<i64> {
+    let (txn, seq) = crate::session::clock(c, tenant).await?;
+    c.execute("INSERT INTO txn (tenant_id, id, seq, account, module, function) VALUES ($1,$2,$3,$4,'base',$5)", &[&tenant, &txn, &seq, &account, &function]).await.map_err(db)?;
+    Ok(txn)
+}
+
 /// How the backup finds the rows of a table for a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -73,6 +82,8 @@ pub static TABLES: &[TableSpec] = &[
     TableSpec { name: "module_room", part: Part::State, key: &["name"] },
     TableSpec { name: "module_carrier", part: Part::State, key: &["name"] },
     TableSpec { name: "module_version", part: Part::State, key: &["name"] },
+    TableSpec { name: "token", part: Part::State, key: &["id"] },
+    TableSpec { name: "invitation", part: Part::State, key: &["id"] },
     TableSpec { name: "purge_log", part: Part::Purge, key: &["id"] },
 ];
 
@@ -88,8 +99,6 @@ pub const NOT_IN_BACKUP: &[(&str, &str)] = &[
     ("tenant_blob", "derived: counted by the content rows the restore writes"),
     ("tenant_sync", "derived: the module sync after the restore records it"),
     ("module_held", "volatile: state of a module sync"),
-    ("token", "not an object yet: tokens are issued anew after a restore"),
-    ("invitation", "not an object yet: invitations are issued anew after a restore"),
     ("generator", "not an object yet (planned)"),
     ("generator_template", "not an object yet (planned)"),
     ("generator_run", "volatile: runs of generators"),
@@ -269,6 +278,13 @@ pub(crate) async fn check_backup_tokens<C: GenericClient>(c: &C, tenant: Uuid, a
 }
 
 impl Store {
+    /// Whether the caller may read the backup overview (`GET /v1/backup/tenants`), and the
+    /// tenants it shows: the right `backup` or, later, the operator right. Today only `backup`
+    /// counts. Rows and contents keep requiring `backup` (`backup_right`).
+    pub async fn backup_overview_right(&self, ctx: &Ctx) -> Result<BackupScope> {
+        self.backup_right(ctx).await
+    }
+
     /// Whether the caller holds the right `backup`, and the tenants it reaches. The one place
     /// this right is checked: today a plus right `backup` at the root room of the caller's own
     /// tenant (a guardian has it only through such a right, never through being a guardian).

@@ -208,6 +208,10 @@ CREATE INDEX IF NOT EXISTS backup_scope_to ON backup_scope (tenant_id, valid_to)
 CREATE INDEX IF NOT EXISTS backup_scope_all ON backup_scope (all_tenants) WHERE valid_to IS NULL AND all_tenants;
 -- a tenant restored without its contents yet (phase rows done, phase contents to come)
 CREATE TABLE IF NOT EXISTS restore_pending (tenant_id uuid PRIMARY KEY, until bigint NOT NULL, started_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE token ADD COLUMN IF NOT EXISTS txn bigint;
+CREATE INDEX IF NOT EXISTS token_txn ON token (tenant_id, txn);
+ALTER TABLE invitation ADD COLUMN IF NOT EXISTS txn bigint;
+CREATE INDEX IF NOT EXISTS invitation_txn ON invitation (tenant_id, txn);
 ALTER TABLE restore_pending ADD COLUMN IF NOT EXISTS origin_tenant uuid;
 ALTER TABLE restore_pending ADD COLUMN IF NOT EXISTS origin text;
 CREATE INDEX IF NOT EXISTS restore_pending_origin ON restore_pending (origin);
@@ -268,6 +272,15 @@ IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='backup-txn-0.12') THEN
   UPDATE module_version m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
   UPDATE module_active m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
   INSERT INTO kern_migration (name) VALUES ('backup-txn-0.12');
+END IF;
+END $$;
+-- once: tokens and invitations written before they named their transaction belong to the
+-- tenant's first one
+DO $$ BEGIN
+IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='backup-tokens-0.12') THEN
+  UPDATE token m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
+  UPDATE invitation m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
+  INSERT INTO kern_migration (name) VALUES ('backup-tokens-0.12');
 END IF;
 END $$;
 -- once: count the rows written before blobs were counted per tenant; the writers wait meanwhile,

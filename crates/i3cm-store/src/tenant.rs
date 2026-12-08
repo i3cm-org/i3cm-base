@@ -261,9 +261,10 @@ impl Store {
     /// Issue a token without rights check.
     pub async fn issue_token(&self, tenant: Uuid, account: Uuid, label: Option<&str>, expires_at: Option<DateTime<Utc>>) -> Result<Issued> {
         let token = new_token();
-        let c = self.client().await?;
-        crate::backup::check_backup_ttl(&**c, tenant, account, expires_at).await?;
-        let id: Uuid = c
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        crate::backup::check_backup_ttl(&*tx, tenant, account, expires_at).await?;
+        let id: Uuid = tx
             .query_one(
                 "INSERT INTO token (hash, tenant_id, account, label, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING id",
                 &[&hash_token(&token), &tenant, &account, &label, &expires_at],
@@ -271,6 +272,9 @@ impl Store {
             .await
             .map_err(db)?
             .get(0);
+        let txn = crate::backup::kernel_txn(&*tx, tenant, Some(account), "token").await?;
+        tx.execute("UPDATE token SET txn=$2 WHERE id=$1", &[&id, &txn]).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
         Ok(Issued { id, token, expires_at })
     }
 

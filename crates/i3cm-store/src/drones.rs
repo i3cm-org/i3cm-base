@@ -1321,10 +1321,17 @@ impl Store {
             .await
             .map_err(db)?
             .get(0);
-        let revoked = tx
-            .execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND id<>$3 AND revoked_at IS NULL", &[&ctx.tenant, &id, &new_id])
+        let mut stamped: Vec<Uuid> = tx
+            .query("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND id<>$3 AND revoked_at IS NULL RETURNING id", &[&ctx.tenant, &id, &new_id])
             .await
-            .map_err(db)?;
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let revoked = stamped.len() as u64;
+        stamped.push(new_id);
+        let txn = crate::backup::kernel_txn(&*tx, ctx.tenant, Some(ctx.me()), "token").await?;
+        tx.execute("UPDATE token SET txn=$2 WHERE id = ANY($1)", &[&stamped, &txn]).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         let issued = crate::tenant::Issued { id: new_id, token, expires_at: Some(expires) };
         Ok(json!({"token": serde_json::to_value(issued).unwrap_or_default(), "revoked": revoked}))
