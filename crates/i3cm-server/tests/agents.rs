@@ -840,8 +840,9 @@ fn the_life_of_an_agent_invitation() {
 }
 
 /// What an agent may stage and lock, and the limits of the person's management: a pair held only
-/// with `profileRooms` is not given plainly; uploads need a right to write or create (none for a
-/// read agent); a lock needs the right it protects (none for a read agent); typing into a pane and
+/// with `profileRooms` is not given plainly; an agent's uploads need a right to write or create
+/// (none for a read agent, nor for an own agent that may only read); a lock needs the right it
+/// protects (none for a read agent); typing into a pane and
 /// every route under the operator, hosts, deployments, backup and registry writes are refused; a
 /// tenant administrator lists a person's agents with `copyWider`; `GET /v1/assignments` names
 /// `mask` and `origin`; at most 20 agents per person.
@@ -872,7 +873,12 @@ fn the_edges_of_what_an_agent_and_its_person_may_do() {
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
         let (_, readonly_t) = e.person("ron", &["agents:reader"]).await;
         let (code, v) = e.call("POST", &readonly_t, "/v1/upload-tokens", Some(json!({}))).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "the same rule for everyone: {v}");
+        assert_eq!(code, 200, "a person needs no right to stage bytes: {v}");
+        let (rp0, rp0t) = e.person("rex", &["base:agentInviter", "agents:reader"]).await;
+        let _ = rp0;
+        let (_, _, reader_own) = e.invited(&rp0t, "own").await;
+        let (code, v) = e.call("POST", &reader_own, "/v1/upload-tokens", Some(json!({}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "an own agent that may only read: {v}");
 
         // locks
         let (code, v) = e.doc(&pt, None, "lockable").await;

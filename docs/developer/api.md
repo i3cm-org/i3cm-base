@@ -492,9 +492,9 @@ in full (value types, enum values, content, texts, the references that end at it
 
 ## Uploads
 
-Bytes go to the server first and are attached afterwards. An account that may write or create
-somewhere asks for an upload token (`rights.denied` otherwise, also for an agent invited read only)
-(`POST /v1/upload-tokens`, answer `token`, `url`, `expires`, `maxPartSize`, `maxSize`) and sends
+Bytes go to the server first and are attached afterwards. An account asks for an upload token
+(an agent a person invited only when it may write or create somewhere, never in read mode:
+`rights.denied`) (`POST /v1/upload-tokens`, answer `token`, `url`, `expires`, `maxPartSize`, `maxSize`) and sends
 files to `url` (`/upload/{tenant}`) with `Authorization: Upload <token>`. Each finished file is
 answered with `sha256`, `size` and a pickup ticket `tk_…`; an order attaches it with the `content`
 operation (`"ticket": "tk_…"`). Nothing else comes into being with an upload: no object, no
@@ -1431,7 +1431,7 @@ orders and their audit lines record the person (the column `on_behalf_of` of `tx
 `txn_audit`; no route shows it yet). It never breaks a lock of someone else, takes a lock only
 with the right the lock protects (`delete` for a delete lock, `write` otherwise; an agent invited
 read only takes none), and gets an upload token only with a right to write or create somewhere
-(the same rule as for every account; never in read mode). Module code acting for it as a carrier
+(never in read mode). Module code acting for it as a carrier
 (`impersonate`) creates no assignment, membership or token (`grant.reserved`), and an operation
 marked `humanOnly` refuses it (`operation.human_only`). A delegated account is refused with 404
 `rights.denied` (`reason: delegated`), whatever its rights, at every route under these paths:

@@ -136,8 +136,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   acts for); a backup that copies `txn` rows should carry it, and a restore must accept rows
   without it.
 - **Changed:** an administrator's `GET /v1/invitations` also lists agent invitations.
-- **Changed:** `POST /v1/upload-tokens` needs a right to write or create somewhere; an account that
-  only reads gets `rights.denied`.
 - **Changed:** deleting a person keeps `base:AgentAccount.sponsor` and `base:Delegation.person`
   pointing at the deleted account.
 

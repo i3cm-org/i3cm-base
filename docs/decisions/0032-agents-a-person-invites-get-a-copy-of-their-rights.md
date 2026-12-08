@@ -112,5 +112,6 @@ of the person's rights.
 - `room_grant` gains `read_only`, `txn`/`txn_audit` gain `on_behalf_of`; a backup that writes the
   rows of `txn` should carry `onBehalfOf`, and a restore must accept rows without it.
 - Room locks for agents and creating tokens from module code are not offered; both stay refused.
-- Upload tokens now need a right to write or create somewhere, for every account; an account that
-  only reads gets `rights.denied`.
+- An invited agent gets an upload token only with a right to write or create somewhere, never in
+  read mode. Other accounts keep getting one without a right: a caller may hand the ticket to
+  module code that attaches it as a carrier.
