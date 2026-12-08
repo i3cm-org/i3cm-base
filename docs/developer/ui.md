@@ -1113,6 +1113,17 @@ content is shown there is not decided yet.
 * **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
   rights or read only, and shows the finished prompt with the invitation once. Specified, not
   built: it waits for the kernel part. Where the prompt text comes from is open.
+* **Panes of agents:** the kernel routes `GET /v1/agents/{a}/pane` and
+  `POST /v1/agents/{a}/pane/keys` to the module that runs the agent
+  ([API](api.md#panes-of-agents)). Unlike the operator routes, the snapshot takes the device
+  cookie, so a page of that module can show a pane with `api`; the server checks `read` on the
+  agent's pane object and records who looked. Typing does not take the cookie nor a token made in
+  a browser session (`pane.token_required`): page code of any active module runs in the same
+  origin and could otherwise type into every pane the person may write. Input goes through the
+  command line (`i3cm sendkeys`) or another client with a token of the person's own. A way to type
+  from the browser, with a confirmation page code cannot give, is open. The frame has no pane
+  component of its own: the module brings it
+  ([0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
 * **Not decided yet:** the place of own settings and of "Invite an agent" is to be confirmed; the
   answer formats of the user administration, the installations and the catalog are assumptions
   until the kernel fixes them; the operator page's session and pages wait for the kernel.

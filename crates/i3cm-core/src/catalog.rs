@@ -81,6 +81,21 @@ pub struct Module {
     /// `/v1/ui/modules/<module>/icons/<file>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub icons: BTreeMap<String, String>,
+    /// The module offers the panes of agents (`pane` in `module.ts`): `GET /v1/agents/{a}/pane`
+    /// and `POST /v1/agents/{a}/pane/keys` run its operations `show` and `keys`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<PaneDef>,
+}
+
+/// A module as provider of agent panes: the type of its objects that point to an agent account
+/// (over exactly one reference to `base:AgentAccount` or a subtype), and the two operations the
+/// kernel runs in the caller's identity. Both operations are `directOnly` (`pane.not_direct`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaneDef {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub show: String,
+    pub keys: String,
 }
 
 /// The module's place in the color scheme: the number it starts at. The kernel does not check it
@@ -177,6 +192,23 @@ pub struct OperationDef {
     /// pass it hook parameters (`phase`, `on`, …) of their own.
     #[serde(rename = "hookOnly", default, skip_serializing_if = "std::ops::Not::not")]
     pub hook_only: bool,
+    /// Runs only when an account started it with a request of its own (`POST
+    /// /v1/modules/{m}/ops/{op}`, a function at a node, a pane route): a call from module code
+    /// (`call`, `call-data`, also of its own module), a hook, a schedule or a generator is refused
+    /// with `operation.direct_only`.
+    #[serde(rename = "directOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_only: bool,
+    /// As `directOnly`, and the account is a person's: an agent account (a drone, a module
+    /// carrier, an invited agent) is refused with `operation.human_only`.
+    #[serde(rename = "humanOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    pub human_only: bool,
+}
+
+impl OperationDef {
+    /// Started only by a request of an account (`directOnly`, or `humanOnly`, which implies it).
+    pub fn direct(&self) -> bool {
+        self.direct_only || self.human_only
+    }
 }
 
 /// A named filter: a condition in the filter language on objects of a type (and its subtypes).

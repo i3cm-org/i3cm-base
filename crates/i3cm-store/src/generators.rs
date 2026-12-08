@@ -497,6 +497,10 @@ async fn check_target(store: &Store, ctx: &Ctx, target: &Value) -> Result<Value>
         if def.is_some_and(|d| d.hook_only) {
             return Err(BaseError::invalid("module.hook_only", "the operation runs only as a hook of its module").with("op", op).hint("the operation runs only as a hook of its module; call the operation the module offers for this instead"));
         }
+        // an operation only a request starts: no generator runs it
+        if def.is_some_and(|d| d.direct()) {
+            return Err(BaseError::conflict("operation.direct_only", "the operation runs only when an account starts it with a request of its own").with("op", op));
+        }
         let params = o.get("params").cloned().unwrap_or(json!({}));
         if !params.is_object() {
             return Err(BaseError::invalid("generator.bad_target", "params is an object"));

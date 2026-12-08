@@ -150,6 +150,7 @@ impl Store {
                 hide_limit: None,
                 order: Default::default(),
                 requested: false,
+                pane_op: None,
             };
             let mut ops = vec![];
             ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into(), same_rooms_as: None, same_whole_as: None });
@@ -1104,6 +1105,7 @@ impl Store {
             hide_limit: None,
             order: Default::default(),
             requested: false,
+            pane_op: None,
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
         // the tenant's sync lock is held by the caller for the whole sync; a module held after an

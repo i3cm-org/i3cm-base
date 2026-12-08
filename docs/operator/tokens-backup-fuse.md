@@ -36,6 +36,12 @@ ends the room and the settings at the API but keeps their versions in the databa
 purge the account (`purge-object` on the account removes its personal room and everything that
 ever lay there), and in every backup taken before.
 
+Every input typed into an agent's pane (`i3cm sendkeys`, `POST /v1/agents/{a}/pane/keys`) stands
+word for word in the audit trail (action `pane.keys`) and so in every dump and every backup taken
+after it. Anyone who can read backups or the database reads those inputs. A password or token
+typed into a pane lies there: treat it as disclosed and rotate it; it leaves the backups only by
+restoring without it. A snapshot (`pane.show`) records who looked, not what they saw.
+
 The full-text index (table `search_doc`) is derived from the objects. A dump may leave it out
 (`pg_dump --exclude-table-data=search_doc`); after a restore without it run
 `i3cm-server reindex-search` once (or let the server rebuild it in the background: start it after

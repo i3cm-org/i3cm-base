@@ -183,6 +183,7 @@ fn kernel_ctx(tenant: Uuid, root: Uuid, operator: bool) -> Ctx {
         hide_limit: None,
         order: Default::default(),
         requested: false,
+        pane_op: None,
     }
 }
 

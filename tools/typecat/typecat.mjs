@@ -241,6 +241,7 @@ export function buildCatalog(typesDir, opts = {}) {
             if (d.name.getText() === "park") mod.park = v;
             if (d.name.getText() === "pages") mod.pages = v;
             if (d.name.getText() === "color") mod.color = v;
+            if (d.name.getText() === "pane") mod.pane = v;
             if (d.name.getText() === "placements") mod.placements = v;
             if (d.name.getText() === "assurances") mod.assurances = v;
           }
@@ -469,9 +470,13 @@ export function buildCatalog(typesDir, opts = {}) {
             throw new CatError("typecat.foreign_carrier", "an operation may only impersonate carriers of its own module", { module: mod.name, operation: o.name, carrier: c });
         if (o.hookOnly === true && o.dataSource === true)
           throw new CatError("typecat.hook_only_data_source", "an operation for hooks only is no data source", { module: mod.name, operation: o.name });
+        if ((o.directOnly === true || o.humanOnly === true) && o.hookOnly === true)
+          throw new CatError("typecat.direct_only_hook", "an operation only a request starts is not for hooks only", { module: mod.name, operation: o.name });
         const out = { name: o.name, impersonates: imp };
         if (o.dataSource === true) out.dataSource = true;
         if (o.hookOnly === true) out.hookOnly = true;
+        if (o.directOnly === true) out.directOnly = true;
+        if (o.humanOnly === true) out.humanOnly = true;
         return out;
       });
       mod.hooks = mod.hooks.map((h) => ({ ...h, phase: h.phase ?? "after" }));
@@ -500,6 +505,28 @@ export function buildCatalog(typesDir, opts = {}) {
       for (const o of mod.operations.filter((o) => o.hookOnly))
         if (!mod.hooks.some((h) => h.op === o.name))
           throw new CatError("typecat.hook_only_unused", "an operation for hooks only needs a hook that runs it", { module: mod.name, operation: o.name });
+      // an operation only a request starts: no hook and no schedule runs it
+      const direct = (name) => mod.operations.some((o) => o.name === name && (o.directOnly || o.humanOnly));
+      for (const h of mod.hooks)
+        if (direct(h.op))
+          throw new CatError("typecat.direct_only_hook", "a hook cannot run an operation only a request starts", { module: mod.name, op: h.op });
+      for (const sc of mod.schedules)
+        if (direct(sc.op))
+          throw new CatError("typecat.direct_only_schedule", "a schedule cannot run an operation only a request starts", { module: mod.name, op: sc.op });
+      // a pane provider: { type, show, keys }, a type of the module and two operations only a request starts
+      if (mod.pane !== undefined) {
+        const p = mod.pane;
+        if (p === null || typeof p !== "object" || Array.isArray(p) || Object.keys(p).some((k) => !["type", "show", "keys"].includes(k)) || typeof p.type !== "string" || typeof p.show !== "string" || typeof p.keys !== "string")
+          throw new CatError("pane.bad_type", "pane is { type: \"<ns>:<Type>\", show: \"<operation>\", keys: \"<operation>\" }", { module: mod.name });
+        const type = q(p.type);
+        if (type.split(":")[0] !== mod.name || !ownTypes.some((t) => t.name === type))
+          throw new CatError("pane.bad_type", "a pane provider names a type of its own module", { module: mod.name, type });
+        for (const op of [p.show, p.keys]) {
+          if (!opNames.has(op)) throw new CatError("pane.unknown_operation", "show and keys of a pane provider name operations of its module", { module: mod.name, op });
+          if (!direct(op)) throw new CatError("pane.not_direct", "the operations behind a pane are directOnly (or humanOnly)", { module: mod.name, op });
+        }
+        mod.pane = { type, show: p.show, keys: p.keys };
+      }
       for (const sc of mod.schedules) {
         if (!opNames.has(sc.op)) throw new CatError("typecat.unknown_operation", "schedule names an operation the module does not declare", { module: mod.name, op: sc.op });
         if (mod.operations.some((o) => o.name === sc.op && o.hookOnly))
@@ -613,6 +640,19 @@ export function buildCatalog(typesDir, opts = {}) {
             if (!reachable(r.may.type))
               throw new CatError("page.not_required", "a page requires a right on a type of a module its module does not require", { module: m.name, page: p.name, type: r.may.type });
           }
+        });
+  }
+  // the type of a pane provider has exactly one reference to base:AgentAccount or a subtype: it
+  // says which agent an object stands for
+  {
+    const byName = new Map(types.map((t) => [t.name, t]));
+    const isA = (t, of) => { for (let c = byName.get(t), d = 0; c && d < 64; c = byName.get(c.extends), d++) if (c.name === of) return true; return false; };
+    for (const m of modules)
+      if (m.pane)
+        guarded(issues, null, () => {
+          const refs = references.filter((r) => isA(m.pane.type, r.holder.type) && isA(r.target.type, "base:AgentAccount"));
+          if (refs.length !== 1)
+            throw new CatError("pane.agent_ref", "the type of a pane provider has exactly one reference to base:AgentAccount or a subtype", { module: m.name, type: m.pane.type, references: refs.map((r) => r.name).join(", ") });
         });
   }
   for (const m of modules) checkPlacements(m, types, references, issues);
