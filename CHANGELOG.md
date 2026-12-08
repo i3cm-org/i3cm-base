@@ -17,7 +17,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.0 (2026-12-07)
 
-Breaking. Details in the documentation and in decisions 0014 to 0021 and 0025.
+Breaking. Details in the documentation and in decisions 0014 to 0021 and 0026.
 
 - **Rooms and placements:** rights act at rooms; an object lies in one or more equal rooms
   (`place`, `remove`, `move`). Rights with conditions or minus signs are refused when a catalog is
@@ -46,7 +46,7 @@ Breaking. Details in the documentation and in decisions 0014 to 0021 and 0025.
   for good, issuing and revoking tokens and devices, inviting and revoking invitations are now
   numbered transactions; tokens, devices and invitations are part of the backup. New errors `content.not_restored` (503), `content.lost` (404, before an internal error), `backup.*`,
   `restore.*`, `grant.reserved`, `token.ttl_required`; new setting `I3CM_BACKUP_DOWNLOADS`.
-  Decision 0025.
+  Decision 0026.
 - **Drones' client (`i3cm-core-client`):** a token swapped in from the token file is held as
   pending until `confirm_token` (new, returns `TokenCheck`: `Confirmed`, `RolledBack`,
   `Superseded`) had a good answer; a token the core refuses sends the client back to the previous

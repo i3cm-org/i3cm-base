@@ -1,4 +1,4 @@
-# 0025 — Backup reads the tenant's numbered transactions; restore writes rows, then contents
+# 0026 — Backup reads the tenant's numbered transactions; restore writes rows, then contents
 
 - Status: proposed
 - Date: 2026-12-07
