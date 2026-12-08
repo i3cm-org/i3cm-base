@@ -287,13 +287,13 @@ impl Store {
             }).collect();
         // an entry keeps its check values for good: another artefact needs another version
         for (i, e) in entries.iter().enumerate() {
-            if let Some((_, old, _)) = by_key.get(&e.key()) {
-                if old.checks() != e.checks() {
+            if let Some((_, old, _)) = by_key.get(&e.key())
+                && old.checks() != e.checks()
+            {
                     return Err(bad("registry.bad_entry", "an entry of this kind, name and version is known with other check values")
                         .with("entry", i as i64)
                         .with("field", if e.kind == "image" { "digest" } else { "sha256" })
                         .hint("a changed package or image carries a new version"));
-                }
             }
         }
         let (mut created, mut changed, mut withdrawn) = (0, 0, 0);
@@ -503,10 +503,10 @@ impl Store {
                 return Err(not_offered().hint("only pre-releases are offered; name the version to install one"));
             }
             // the version on the instance, when it is offered, is active at once
-            if let Some(h) = &here {
-                if live.iter().any(|(_, v)| &text(v, "version") == h) {
-                    live.retain(|(_, v)| &text(v, "version") == h);
-                }
+            if let Some(h) = &here
+                && live.iter().any(|(_, v)| &text(v, "version") == h)
+            {
+                live.retain(|(_, v)| &text(v, "version") == h);
             }
         }
         live.sort_by(|a, b| version_cmp(&text(&b.1, "version"), &text(&a.1, "version")));
