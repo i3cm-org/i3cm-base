@@ -38,6 +38,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | distinct items refused for rights in a row after which a drone stops (`MAX_DENIED_IN_A_ROW`) | 20 | a token that reads the filter but none of its items does not churn | — (the drone stops) |
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
+| objects per request for default views (`MAX_DEFAULT_VIEWS`) | 200 | one answer stays small; the queries do not grow with the objects | `objects.too_many` |
+| size of an icon of a default view (`MAX_ICON_BYTES`, typecat and server) | 32 KiB | icons are small vector drawings, carried in the catalog | `icon.too_large` (typecat) |
 | matching index rows ranked per configuration (`RANK_CAP`) | 10 000 | a word in every object still answers fast | — (`totalAtLeast`, `"ranked": "partial"`) |
 | hits per page of the search | 1 to 100, default 20 | | `value.out_of_range` |
 | text of a QR code (`MAX_QR_TEXT_BYTES`) | 2048 bytes (UTF-8); at level Q at most 1663, at H at most 1273 bytes of arbitrary text (texts of digits or upper case letters only fit more) | readable symbols | `qr.too_large` (with `ecLevel`, `maxBytes`) |
@@ -536,6 +538,8 @@ fresh key with every order.
 | `POST /v1/objects/{id}/move` | `{"room", "from"?}`: move to a room (see [Rooms and placements](#rooms-and-placements)) |
 | `POST /v1/objects/{id}/freeze` | freeze the object with its parts (see [Freezing](#freezing)) |
 | `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for history |
+| `POST /v1/objects/default-views` | `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` (at most 200): the [default views](#default-views) of the objects, `{"objects": [{"id", "entries"}], "missing": [...]}`; reads only |
+| `GET /v1/objects/{id}/default-views?all=&aspect=` | the [default views](#default-views) of one object, `{"id", "entries"}` |
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
 | `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are) |
@@ -740,6 +744,7 @@ in the transaction of their order: what is committed is found, what an open orde
 | `where` | a filter in the [filter language](#filters) over the attributes of the one type in `types` (`types=wiki:Page&where=status = 'open'`); without exactly one type `search.where_needs_type`; at most 4 KiB (`search.where_too_long`). It holds only for objects whose part of that type the caller may read (as in a list of the type): a hit through a subtype part the caller may read, while the part of the type named is not readable, does not pass the filter |
 | `cfg` | search with one configuration of the tenant instead of all (`search.unknown_config` for another) |
 | `prefix` | `true`: the last word also matches as the start of a word (search while typing) |
+| `all` | `true`: the index rows of types without a [default view](#default-views) count too. Without it a row counts only where the object carries a type with a default view that is the row's type part or a subtype of it: a word only in a type without one is not found, even if the object has another type with a default view. With `types`, only the named types (and subtypes) that have a default view are searched; naming only types without one gives no hits, with the warning `search.no_default_view`, unless `all=true`. `total` counts the same way. Module code searches with `all=true` unless it says otherwise |
 | `limit` | 1 to 100, default 20 (`value.out_of_range`) |
 | `after` | the marker of the next page, from the header `I3cm-Next` of the previous answer |
 
@@ -747,10 +752,13 @@ The answer:
 
 ```json
 {"hits": [{"id": "…", "types": ["wiki:Page"], "rank": 0.42, "displayName": "Garden",
-           "snippet": "The **zucchini** grows fast.", "truncated": false}],
+           "snippet": "The **zucchini** grows fast.", "truncated": false,
+           "defaultViews": [{"type": "wiki:Page", "icon": "/v1/ui/modules/wiki/icons/page.svg", "…": "…"}]}],
  "total": 1, "ranked": "full", "complete": true}
 ```
 
+* `defaultViews`: the entries of the hit as `POST /v1/objects/default-views` gives them (with
+  `all=true` also those in the general view), for the whole page at once.
 * `snippet` shows up to two passages of a text or searchable attribute of the type part that
   matched best, matches between `**`; only from type parts the caller may read.
 * `total` counts the objects the caller may read that match. Ranking looks at the first 10,000
@@ -766,7 +774,8 @@ The answer:
 * `warnings`: `config.fallback` when a configuration of the tenant cannot be used and another
   stands in (`german_compound` without its dictionary: `german`); `config.unknown` when PostgreSQL
   does not know a configuration of the list: it is left out (`simple` stands in when none is
-  left).
+  left); `search.no_default_view` (with `types`) when `types` names only types without a default
+  view and `all` is not set: their rows do not count, so there are no hits.
 * The marker in `I3cm-Next` belongs to its query: with other parameters it is
   `search.bad_cursor`. Paging has no snapshot: objects written between pages may move.
 
@@ -834,6 +843,62 @@ them, is at least 200 × 200 px (`width`, `height`), scales freely (`viewBox`) a
 `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`. Module code asks the
 same with `qr(request)` ([modules](modules.md)). See
 [0027](../decisions/0027-qr-codes-from-a-library-with-our-own-epc-payload.md).
+
+## Default views
+
+How objects show in a mixed list (search hits, the header of a viewer, any list of ids): per
+readable type with a [default view](types.md#default-views) one entry with icon, display name,
+description and the views to open the object in.
+
+`GET /v1/objects/{id}/default-views?all=&aspect=` for one object; `404 object.not_found` when the
+caller may read none of its types (or it is deleted or unknown).
+
+```json
+{"id": "…", "entries": [
+  {"type": "mail:Mail", "implied": false, "general": false,
+   "icon": "/v1/ui/modules/mail/icons/mail-open.svg", "iconWeight": 500,
+   "displayName": "Invoice March", "description": "From **billing\\@example\\.org**, received …",
+   "views": [{"aspect": "mail:threads", "label": "Threads", "node": "o:<id>", "href": "#a=mail:threads&n=o:<id>"}]}
+]}
+```
+
+`POST /v1/objects/default-views` with `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` for at
+most 200 objects (`objects.too_many`): `{"objects": [{"id", "entries"}], "missing": [ids]}` in the
+order asked, each id once. The route only reads: no `Idempotency-Key` (it is marked `x-read-only` in
+`openapi.json`).
+
+* One entry per **carried** type (not per supertype; types brought by `@brings` or `@imprintsOn`
+  have `implied: true`), only for types whose own part the caller may read, highest `iconWeight`
+  first, then by type name. A type the caller may not read has no entry, also with `all`: the
+  answer does not tell that the object carries it. Where the caller may read only a supertype's
+  part, the entry is the supertype's (its default view, `implied: false`), once per supertype.
+* `missing` lists ids of objects the caller may read no type of, deleted and unknown ones alike. A
+  readable object without a type with a default view has `entries: []`.
+* `all=true` adds the other readable types in the **general view** (`general: true`): `icon: null`
+  (the frame shows its own), the display name (else `<ns:Type> <first 8 hex digits of the id>`),
+  empty description, no views, no attributes.
+* `icon`: the address of the icon (no token needed). `description`: Markdown, values masked (see
+  [types](types.md#default-views)); render it in the frame's mode "description" ([ui.md](ui.md)).
+* `views`: only views that would show the object to the caller (module active, entry type carried,
+  `entry.where` holds, readable, not deleted), with the view's display name as `label`; `href` is the
+  frame's link, `aspect` and `node` the same for agents. The stable link `#a=_id&n=o:<id>` is not
+  listed: any object has it.
+* `aspect` gives a view as context: its texts (`<ns>-<aspect>--<ns>-<Type>-name`,
+  `<ns>-<aspect>--<ns>-<Type>--view-description`) and its icon for a type apply; an unknown aspect or one of
+  an inactive module is `404 aspect.unknown`.
+* The language follows `Accept-Language` (as `displayName`); a message missing in it comes in
+  English. `Content-Language` names the language picked.
+* Types and views of modules that are not active in the tenant do not exist here, not even with
+  `all`. Frozen objects show as others.
+* The number of queries does not depend on the number of objects: one for the types, one per type
+  part and one per view named, so it grows with the kinds of objects in the list; no module code
+  runs and nothing is written.
+* The icons answer with a strong `ETag` (`If-None-Match` gives 304) and a
+  `Content-Security-Policy` of `default-src 'none'; sandbox`, as does every SVG file of the
+  modules' UI.
+
+The command line: `i3cm default-views <id>… [--all] [--aspect ASPECT]` prints the answer,
+`i3cm search <words>… [--all] [--limit N]` the hits with their entries.
 
 ## Assignments
 
@@ -1173,7 +1238,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 | Method and path | Purpose |
 |---|---|
 | `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `template` (true when the module brings a template file `modules/<name>.html`; the web interface asks for the file only then); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
-| `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
+| `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), icons `<ns>/icons/<file>.svg` (from the catalog, the base's too, with a `Content-Security-Policy` that lets nothing run), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
 | `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module without one carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |

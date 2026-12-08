@@ -15,6 +15,28 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`wit/compat/module-0.9.0.wit`). The QR symbol is drawn by the crate `qrcode`
   ([0027](docs/decisions/0027-qr-codes-from-a-library-with-our-own-epc-payload.md)).
 
+- **Default views:** a type declares how its objects show in mixed lists: `@defaultView({ icon,
+  iconRule?, views? })` and `@iconWeight(n)` in the type, the description as the Markdown message
+  `<ns>-<Type>--view-description`, icons as SVG files in `i3cm/ui/icons/` (checked by `typecat`
+  against an allowlist: `icon.*`; carried in the catalog and the package; served without a token
+  under `/v1/ui/modules/<ns>/icons/`). An aspect may give its own icon per type (`icons`) and its
+  own description. `GET /v1/objects/{id}/default-views` and `POST /v1/objects/default-views` (at
+  most 200 ids) return per readable type an entry with icon, display name, description (attribute
+  values masked, so only the message carries mark-up) and the views that would show the object;
+  `all=true` adds the other readable types in the general view. The number of queries does not grow
+  with the number of objects. The base brings default views for rooms, persons, companies, groups,
+  accounts and memberships. `i3cm default-views` and `i3cm search` on the command line;
+  `renderDescription` in the UI library.
+- **Behaviour change of `GET /v1/search`:** without `all=true` the search counts only the index
+  rows of types with a default view (or of their supertype parts carried by such a type). A word
+  found only in a type without a default view is no longer found, `total` drops accordingly, and
+  `types=` naming only types without one finds nothing, with the warning
+  `search.no_default_view`. Pass `all=true` for the earlier behaviour. Module code (`search` in the
+  host interface) keeps it: there `all` defaults to `true`. Module authors: give every type whose
+  content should be found a default view. Hits now carry `defaultViews`.
+- **SVG files of the modules' UI** are served with `Content-Security-Policy: default-src 'none';
+  sandbox`; icons only from the catalog, checked by the server too, with an `ETag`.
+
 ## 0.12.1 (2026-12-08)
 
 - **Published image:** a release tag builds the server image and publishes it as
