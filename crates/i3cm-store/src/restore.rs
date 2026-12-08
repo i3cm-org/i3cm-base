@@ -671,6 +671,12 @@ impl Store {
                 t = q(&tbl)
             );
             let n = tx.execute(&sql, &[&tenant, &tbl, &cols]).await.map_err(db)?;
+            // a row that meets one already there (ids and secrets unique in the instance) is
+            // never dropped in silence: the tenant is refused, nothing written
+            let staged: i64 = tx.query_one("SELECT count(*) FROM restore_row WHERE tbl=$1 AND cols=$2", &[&tbl, &cols]).await.map_err(db)?.get(0);
+            if (n as i64) < staged {
+                return Err(BaseError::conflict("restore.rows_conflict", "rows of the backup meet rows already in this instance").with("table", tbl.clone()).with("skipped", staged - n as i64));
+            }
             *counts.entry(tbl).or_default() += n;
         }
         Ok(counts)
@@ -678,7 +684,7 @@ impl Store {
 
     /// What follows from the rows: ancestors of rooms, versions of objects, the tenant's clock,
     /// the numbers of the instance.
-    async fn derive(&self, tx: &tokio_postgres::Transaction<'_>, tenant: Uuid, until: i64) -> Result<Value> {
+    async fn derive(&self, tx: &tokio_postgres::Transaction<'_>, tenant: Uuid, until: i64, cols: &HashMap<String, Vec<String>>) -> Result<Value> {
         let rooms = tx
             .execute(
                 "INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) \
@@ -698,15 +704,35 @@ impl Store {
         .await
         .map_err(db)?;
         tx.execute("INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1,$2) ON CONFLICT (tenant_id) DO UPDATE SET seq=EXCLUDED.seq", &[&tenant, &until]).await.map_err(db)?;
-        tx.execute("SELECT setval('txn_seq', greatest((SELECT last_value FROM txn_seq), (SELECT coalesce(max(id), 1) FROM txn WHERE tenant_id=$1)))", &[&tenant]).await.map_err(db)?;
-        for r in &self.model.catalog.references {
-            let tb = crate::schema::ref_table(r);
-            tx.batch_execute(&format!("SELECT setval(s, greatest((SELECT coalesce(max(seq), 1) FROM {tb}), nextval(s))) FROM pg_get_serial_sequence('{tb}', 'seq') AS s WHERE s IS NOT NULL"))
-                .await
-                .map_err(db)?;
+        let top: i64 = tx.query_one("SELECT coalesce(max(id), 0) FROM txn WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.get(0);
+        advance_seq(tx, "txn_seq", top).await?;
+        // reference tables as the schema has them (the serial `seq` of their rows)
+        let mut refs: Vec<&String> = cols.iter().filter(|(t, c)| t.starts_with("r_") && c.iter().any(|c| c == "seq")).map(|(t, _)| t).collect();
+        refs.sort();
+        for tb in refs {
+            let q = format!("\"{}\"", tb.replace('"', "\"\""));
+            let r = tx.query_one(&format!("SELECT pg_get_serial_sequence($1, 'seq'), (SELECT coalesce(max(seq), 0) FROM {q})"), &[&q]).await.map_err(db)?;
+            if let Some(name) = r.get::<_, Option<String>>(0) {
+                advance_seq(tx, &name, r.get(1)).await?;
+            }
         }
         Ok(json!({"roomAncestors": rooms}))
     }
+}
+
+/// Move a sequence forward so that it hands out numbers above `target`; never backwards, also
+/// while other sessions draw from it. A short way is walked with `nextval`; a long one is set,
+/// past the value just drawn, so only more draws than the distance in that instant could meet
+/// it.
+async fn advance_seq(tx: &tokio_postgres::Transaction<'_>, seq: &str, target: i64) -> Result<()> {
+    tx.query_one(
+        "SELECT CASE WHEN a.t <= b.c THEN b.c WHEN a.t - b.c <= 10000 THEN (SELECT max(nextval(a.s)) FROM generate_series(1, a.t - b.c)) ELSE setval(a.s, a.t) END \
+         FROM (SELECT $1::text::regclass AS s, $2::bigint AS t) a, LATERAL (SELECT nextval(a.s) AS c) b",
+        &[&seq, &target],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
 }
 
 /// A row with its column names of this instance, its key and its set of columns; unknown
