@@ -26,6 +26,17 @@ docker compose -f deploy/compose.yaml up -d --build
 docker compose -f deploy/compose.yaml exec server i3cm-server init-tenant acme
 ```
 
+Each release from 0.12.1 on also publishes the image as `ghcr.io/i3cm-org/i3cm-base:<version>`
+(linux/amd64), signed with cosign; check it against `cosign.pub` of the repository before
+running it:
+
+```sh
+cosign verify --key cosign.pub --insecure-ignore-tlog ghcr.io/i3cm-org/i3cm-base:0.12.1
+```
+
+To run the published image instead of building, replace `build:` of the service `server` in
+`deploy/compose.yaml` by `image: ghcr.io/i3cm-org/i3cm-base:<version>`.
+
 The server runs as user `i3cm` (uid 10001). Installed modules and contents are state: the compose files
 keep the modules directory on the volume `modules` (`/var/lib/i3cm/modules`) and the file store on the
 volume `data` (`/var/lib/i3cm/data`), so both survive a new container. When you run the image

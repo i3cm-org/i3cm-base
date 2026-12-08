@@ -1,10 +1,13 @@
-# Checks every push and pull request with the shared workflow of i3cm-org.
-# Release (tags) is wired in once the signing key and the signed list exist.
+# Checks every push and pull request with the shared workflow of i3cm-org. On a tag v<x.y.z>
+# it also builds the server image; the release job pushes it to ghcr.io by digest, signs it with
+# cosign (cosign.pub) and attaches the release, only after the checks passed. The entry in the
+# signed list follows once that list exists.
 name: ci
 
 on:
   push:
     branches: ["**"]
+    tags: ["v[0-9]*"]
   pull_request:
 
 permissions:
@@ -29,3 +32,26 @@ jobs:
       # module code runs under a 10 s order deadline; unoptimised wasm hosts on the hosted runners miss it
       build-command: cargo build --locked --workspace --release
       test-command: cargo test --locked --workspace --release
+      image-name: ghcr.io/i3cm-org/i3cm-base
+      image-build-args: |
+        I3CM_REV=${{ github.sha }}
+
+  release:
+    needs: ci
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    uses: i3cm-org/.github/.github/workflows/release.yml@main
+    permissions:
+      contents: write
+      packages: write
+    with:
+      kind: rust-workspace
+      image-name: ghcr.io/i3cm-org/i3cm-base
+      image-sha256: ${{ needs.ci.outputs.image-sha256 }}
+      image-digest: ${{ needs.ci.outputs.image-digest }}
+      image-artifact: ${{ needs.ci.outputs.image-artifact }}
+      cosign-public-key: cosign.pub
+      image-roles: '["kernel"]'
+      tuf-entry: false                   # until the signed list exists
+    secrets:
+      I3CM_COSIGN_KEY: ${{ secrets.I3CM_COSIGN_KEY }}
+      I3CM_COSIGN_PASSWORD: ${{ secrets.I3CM_COSIGN_PASSWORD }}
