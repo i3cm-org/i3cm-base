@@ -12,7 +12,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   redeeming and acknowledging write versions with a commit number; an order that writes one
   answers `base.managed`; `base:admin` reads them through the object API. The hash of each secret
   lives outside the objects (`token_hash`), so they and their backups carry no secret; the last use
-  is not a version (`token_use`). Routes, answers and checks are unchanged. Existing rows move at
+  and the attempts after an agent invitation was used are not versions (`token_use`,
+  `invitation_attempt`). Routes, answers and checks are unchanged. Existing rows move at
   the first start and the former tables are dropped
   ([0035](docs/decisions/0035-tokens-and-invitations-are-objects-with-the-hash-outside.md)).
 - **Catalog and installs through objects:** the controller of a host writes the catalog of each

@@ -31,7 +31,9 @@ and of a controller's renewal, and in the second table device invitations and cl
    hash exists nowhere else. The key on the hash keeps a claim's hash unique across the instance,
    as the unique hash of the former table did.
 3. When a token was last used is fleeting: `token_use (tenant_id, object_id, last_used)`, not a
-   version.
+   version. Likewise the redemption attempts after an agent invitation was used:
+   `invitation_attempt (tenant_id, object_id, attempts)`, so that repeating a used secret, which
+   needs no sign-in, writes no history.
 4. Only the kernel writes the two types. Every order that creates or changes one is
    `base.managed`; the routes keep their checks (who may issue, invite, revoke, the delegated-
    account denials, the last administrator). `base:admin` reads both types in the park room
