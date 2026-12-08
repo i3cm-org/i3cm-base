@@ -242,7 +242,7 @@ const SHOW_HIDDEN: &str = "x-i3cm-internal-show-hidden";
 /// objects for a caller with the right `hide`.
 async fn hidden_param(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     req.headers_mut().remove(SHOW_HIDDEN);
-    let asked = req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == "hidden=true" || kv == "hidden=1"));
+    let asked = axum::http::Uri::query(req.uri()).is_some_and(|q| q.split('&').any(|kv| kv == "hidden=true" || kv == "hidden=1"));
     if asked {
         req.headers_mut().insert(SHOW_HIDDEN, header::HeaderValue::from_static("1"));
     }
