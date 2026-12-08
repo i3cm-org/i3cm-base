@@ -385,6 +385,9 @@ pub struct SearchQuery {
     /// Also types without a default view (they do not count otherwise).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub all: bool,
+    /// `declared`: the hits' default views without view providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub views: Option<String>,
 }
 
 /// The answer of a search: the JSON body (`hits`, `total` or `totalAtLeast`, `ranked`,

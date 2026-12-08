@@ -48,6 +48,34 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   file is never overwritten, and a failed command leaves nothing behind. `module install` and
   `worker install` of the same package (same bytes, signature and version name) with all files in
   place end with 0 and say `unchanged` (`"unchanged": true`).
+- **Features:** `GET /v1/version` names `features` (`cli-out`, `operator-tenant`, `solo-http`,
+  `ui-pages`).
+- **View providers for default views:** `@defaultView({ …, provider: "op" })` names a data-source
+  operation of the type's module that assembles display values and fields from other attributes
+  and linked objects. The kernel calls it once per type with the objects of a request that are not
+  cached (`POST /v1/objects/default-views`, `GET /v1/objects/{id}/default-views`, the search hits),
+  in the caller's identity and read only, within 2 s for the whole request, at most a quarter of
+  the database pool at once, with 64 MiB of memory. Its values fill the name and description
+  messages (masked like attributes); its fields come as `fields: [{"key", "label", "value"}]`,
+  labelled by `<ns>-<Type>--field-<key>`. When it fails, writes, answers badly or runs out of
+  time, the entry is the declared view and `provider.state` says `failed` or `timeout`, with the
+  kernel's `error` and, for the module's own error, `moduleError`. Answers are reused per caller
+  and rights for at most 60 s (failures 30 s) while nothing is committed in the tenant.
+  `views=declared` skips the providers (`skipped`). typecat and the server refuse a provider that
+  is no data source of the module (`defaultView.provider_unknown`,
+  `defaultView.provider_not_data_source`). No new WIT function; the example module's
+  `example:Note` shows the title of the note above it and the number of notes below it
+  ([0031](docs/decisions/0031-view-providers-assemble-default-views-with-the-callers-rights.md)).
+- **Changed:** every entry of the default views carries `fields` (`[]` without a provider) and
+  `provider` (`null` without one).
+- **Changed:** every order with `hide` or `unhide` now takes a number of its tenant's sequence,
+  also when it changes nothing (hiding a hidden object, showing a visible one). The number is the
+  order's `txn`; it is no version of the object (`_version` and `ETag` stay), so versions written
+  afterwards may skip it. Answers kept while the tenant is unchanged (view providers) start
+  afresh.
+- **Changed:** module code that computes without calling the host gives its thread back at every
+  10 ms tick until its deadline, instead of holding it until the deadline traps.
+
 - **Features:** `GET /v1/version` names `features` (`agent-panes`, `cli-out`, `operator-tenant`,
   `solo-http`, `ui-pages`).
 - **Operations only a request starts:** an operation declared `directOnly: true` runs only when an
