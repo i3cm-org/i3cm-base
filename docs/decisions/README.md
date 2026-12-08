@@ -39,6 +39,6 @@ New records start from [the template](0000-template.md).
 | [0028](0028-one-operator-tenant-and-operator-sessions.md) | The operator works in one operator tenant, with sessions the browser cookie cannot open | proposed |
 | [0030](0030-direct-operations-and-agent-panes-through-their-module.md) | Some operations run only on an account's own request; agent panes go through their module | proposed |
 
-Records 0014 to 0022, 0024 to 0028 and 0030 belong to milestone 0.12, which is in progress: what they decide is built on the
+Records 0014 to 0022, 0024 to 0028 and 0030 (0029 is reserved) belong to milestone 0.12, which is in progress: what they decide is built on the
 development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
 that the frame has followed since before 0.12.

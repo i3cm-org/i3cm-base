@@ -117,7 +117,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/modules/{m}/activate", "Activate an installed module in the tenant (tenant administrator)"),
     ("post", "/v1/modules/{m}/ops/{op}", "Run an operation of a module as one order"),
     ("get", "/v1/agents/{a}/pane", "A snapshot of an agent's pane from the module that offers it (read on its pane object; audited)"),
-    ("post", "/v1/agents/{a}/pane/keys", "Type into an agent's pane: {keys, enter?}, at most 1,024 characters (write on its pane object; audited word for word)"),
+    ("post", "/v1/agents/{a}/pane/keys", "Type into an agent's pane: {keys, enter?}, at most 1,024 characters (write on its pane object; a token not made in a browser session; audited word for word)"),
     ("post", "/v1/modules/{m}/schedules/{op}/run", "Run a schedule of a module once now (development tenants, tenant administrators)"),
     ("get", "/v1/modules/{m}/sources", "Sources of an installed module (i3cm/ files), if its package carries them"),
     ("get", "/v1/modules/{m}/config", "The module's configuration in the tenant (its subtype of base:ModuleConfig), if the caller may read it"),
