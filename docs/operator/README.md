@@ -17,7 +17,11 @@ What changed between releases is in [CHANGELOG.md](../../CHANGELOG.md).
 
 The image contains the server (`i3cm-server`), the agent program (`i3cm`), the catalog of the
 kernel, Node and `typecat` (for source checks), the mandatory modules `tasks` and `dms` and the
-module `office` (not mandatory: tenants activate it when an online office is set up). Both
+module `office` (not mandatory: tenants activate it when an online office is set up). The build
+takes the bundled modules from two places: published packages named with version and SHA-256 in
+`deploy/modules.lock.json` (fetched and checked by the build; a wrong checksum stops it) and the
+modules kept in `deploy/modules` until they have a published package (today `tasks`, `dms` and
+`office`); see [deploy/modules/README.md](../../deploy/modules/README.md). Both
 programs are in `/usr/local/bin`, on the `PATH` of the container, so `exec server i3cm-server …`
 works; a setup that mounts the binaries elsewhere calls them by their full path.
 
@@ -167,11 +171,32 @@ can share a database within one major version; not 0.11.0 together with 0.11.1, 
 above). The schema migrates itself on start; migrations run only when the
 schema version changes. Installed modules are in force after the next start.
 
-The mandatory modules come with the image. At start the server copies them into the modules directory
-when they are missing there, or when the copy there came from an older image (all files of the module
-are compared); a version the operator installed over them, or a copy that did not come from an image,
-is kept (the log says so: `bundled modules: …`). A new image therefore updates the
-mandatory modules without touching modules you installed.
+The bundled modules come with the image. At start the server copies them into the modules
+directory when they are missing there, or when the copy there came from an older image (all files
+of the module are compared). A version the operator installed over them, or a copy that did not
+come from an image, is kept (the log says so: `bundled modules: …`), unless the image brings a
+higher version of the module (from 0.12.2 on): then the image's copy replaces all files of the
+module, and the log warns with both versions (for instance `bundled modules: dms: replaced version
+0.4.3 installed by the operator with the image's version 0.5.0`). Versions are compared by semantic
+versioning, a pre-release below its release (`0.3.1` < `0.4.0-pre.2` < `0.4.0`); when the
+installed module or the image's names no version, the installed one is kept. A lower version
+cannot be kept against the image: to stay on an older version of a bundled module, stay on the
+older image. Copies that came from an image always follow the image, also an older one.
+
+A module can name the smallest kernel version it runs on (`minKernel`, from 0.12.2 on). An older
+kernel refuses to install it (`module.kernel_too_old`) and, if its files are in the modules
+directory anyway, leaves it out at the start (with every module that requires it) and starts with
+the others; the log names it, and `GET /v1/modules` lists it with `"loaded": false` and the error.
+The same holds for a module part this kernel can parse but not read (`module.bad_part`), for
+instance one written for a later kernel; a damaged file (cut short, not JSON) still stops the
+start with its name. Kernels before 0.12.2 do not know `minKernel` and would load such a module. A
+module that is mandatory in development tenants only (`"mandatory": "development"`) is refused by
+them on install with a parse error of `module.json` ("expected a boolean"), because they read
+`mandatory` as true or false only, and they do not start with its files in the modules directory.
+**Before going back to a kernel before 0.12.2**, remove every module with
+`"mandatory": "development"` from the modules directory, also one the image copied there
+(`<name>.json`, `<name>.wasm`, `ui/<name>.html`, `ui/<name>/`, `src/<name>/` and
+`.bundled/<name>.sha256`).
 
 Checks that became stricter (a module that passed before may be refused on install or at start):
 
@@ -241,6 +266,16 @@ Checks that became stricter (a module that passed before may be refused on insta
   carrier and does not name them answers `rights.denied` until it is updated.
 - **0.12:** ending the parent link of a room no longer takes it out of the tree: the room stays
   where it is. `room.has_parent` is gone: linking a new parent, or `move` on the room, moves it.
+- **0.12.2:** the module sync records the modules, profiles and the rooms and carriers modules
+  brought as objects (`base:Module`, `base:Profile`, `base:Registered`). The first sync of each
+  tenant after the upgrade writes them (the catalog changed, so every tenant is synced at the
+  start); later syncs write nothing unless a package changed. This adds a version to every module
+  room and carrier account (the attached `base:Registered`) and creates the records in the park
+  room of `base`; the sync result lists `<module>: module records written` per module. A key
+  already used by another object is skipped with the warning
+  `<module>: <key> is registered on another object`. A
+  [forced sync](tenants-and-modules.md#status-and-a-forced-sync) of one tenant writes what is
+  missing there.
 - **0.12.1:** assignments become objects (`base:Assignment`). The first start converts the
   assignments of every tenant once and records that it did. Take a backup first, and keep it.
   - **No rolling update.** Stop every server of the database before the first 0.12.1 server

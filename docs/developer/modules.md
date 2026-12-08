@@ -74,7 +74,9 @@ Only the module writes in its park room: its carrier (module code with `imperson
 module sync. Everyone else gets `park.write_reserved`, a tenant administrator included; another
 type is `park.type_not_allowed`; nothing is placed or moved across the boundary between the park
 room and the tree (`room.park_boundary`). Neither the guardian role nor rights at the root reach
-the park room; tenant administrators look in through `GET /v1/park/{module}/objects`. The sync
+the park room; tenant administrators look in through `GET /v1/park/{module}/objects`. `base:admin`
+has one explicit right there: read on the module records in the park room of `base`
+([types](types.md#module-records)). The sync
 assigns each carrier's profiles at the park room as well, so a carrier's rights act there.
 
 A right in a profile names its room as `"root"`, a declared path, `"park"` (or a path under it), or
@@ -198,7 +200,8 @@ room end with `i3cm-server repair room-end` (docs/operator/tenants-and-modules.m
 
 ### Changed rules
 
-A tenant records a hash of the rules, assurances and rooms of the module it applied. Every change
+A tenant records a hash of the rules, assurances and rooms of the module it applied
+(`rulesHash` on the module's `base:Module`, written only when a rules run is done). Every change
 of `placements`, `assurances` or `rooms`, also a rename or a new order of the entries, makes the
 next sync run the module's rules over the whole stock of each tenant, in batches of 1,000
 objects, each its own order as the carrier: first it takes back placements of rules that no
@@ -470,7 +473,8 @@ object the identity cannot read.
 
 ```ts
 export const module = { name: "example", requires: ["base"], version: "1.1.0" };  // mandatory: true for kernel-delivered
-                                                                    // modules, developmentOnly: true for tools such as the studio
+                                                                    // modules, developmentOnly: true for tools such as the studio,
+                                                                    // minKernel: "0.12.2" for the smallest kernel it runs on
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["writer"] } ];
 export const operations: OperationDef[] = [ { name: "greet" }, { name: "stamp", impersonates: ["system"] } ];
 export const hooks: HookDef[] = [
@@ -725,12 +729,52 @@ differs from the entry or whose signature matches none of the trusted keys (see 
 
 ## Activation
 
-A tenant has the base and the mandatory modules from its creation. Other installed modules are
-activated by the tenant administrator: `POST /v1/modules/{name}/activate` checks that required
-modules are active, creates the module's rooms, profiles and carriers, applies imprinting rules to
-existing objects, runs its `activate` hooks, all or nothing, and reports the new rights (`red` where they reach the root room
-or types of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
-modules not active in a tenant do not exist for it.
+A tenant has the base and the mandatory modules from its creation. In `module.ts`, `mandatory` is
+`true` (active in every tenant), `false` (the default) or `"development"`: active in every
+development tenant (in a new one from its creation, in an existing one after the module sync at
+the next start) and in no other tenant, also not where an earlier version of it was activated;
+such a module also declares `developmentOnly: true` (`typecat` refuses it otherwise,
+`typecat.mandatory`), so that it cannot be activated elsewhere (`module.development_only`):
+
+```ts
+export const module = { name: "studio", requires: ["base"], mandatory: "development",
+  developmentOnly: true, minKernel: "0.12.2" };
+```
+
+`typecat` writes the word `"development"` into the catalog. Kernels before 0.12.2 read `mandatory`
+as true or false only: they refuse to install such a package with a parse error of `module.json`
+("expected a boolean") and do not start with its files in the modules directory.
+
+`minKernel` names the smallest kernel version the module runs on, as `MAJOR.MINOR.PATCH`
+(`typecat.min_kernel` otherwise; a catalog not built by `typecat` with another form is refused as
+`module.bad_part`); `typecat` copies it into the catalog. A kernel older than that refuses to
+install the package (`module.kernel_too_old`) and leaves the module out at start if its files are
+there anyway (with the modules that require it); the start goes on. A pre-release kernel counts as
+its release (kernel `0.12.2-rc.1` counts as `0.12.2`). Kernels before 0.12.2 do not know the field
+and ignore it.
+
+Other installed modules are activated by the tenant administrator:
+`POST /v1/modules/{name}/activate` checks that required modules are active, creates the module's
+rooms, profiles and carriers, applies imprinting rules to existing objects, runs its `activate`
+hooks, all or nothing, and reports the new rights (`red` where they reach the root room or types
+of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
+modules not active in a tenant do not exist for it. The carriers' profiles are assigned by the
+kernel, as in the module sync.
+
+In the same order the kernel records the module as objects (see
+[module records](types.md#module-records)): a `base:Module`, a `base:Profile` per profile, and
+`base:Registered` on each declared room (key `<module>:<path>`) and on each carrier (key: the
+carrier's name, `<module>:<name>`); the park room carries none, `base:Module.park` names it.
+Carriers and room paths share these keys: a carrier named like a declared room path is refused when
+the package is loaded (`carrier.name_taken`). A room path two modules declare is one room,
+registered by the module that created it. Every module sync brings the objects to the installed
+package: an upgrade updates the same objects, found by name and by `base:Registered.key`; a tenant
+that has none yet gets them at its next sync. The kernel still works from its own tables; the
+objects show the same state. Module code never writes them (`base.managed`), and never places,
+moves or deletes a registered room or carrier. It sees `base:Registered` on the rooms and carrier
+accounts it can read; `base:Module` and `base:Profile` lie in the park room of `base`, which no
+module profile reaches. A module type may require `base:Registered` (`@requires`) but not bring it
+(`type.brings_managed`).
 
 ## Installing (operator)
 
@@ -766,11 +810,24 @@ Packages carry the module's sources (`src/`, the files under `i3cm/`); the insta
 `<modules-dir>/src/<module>/i3cm/`. They serve `GET /v1/modules/{name}/sources` and source checks
 of modules that depend on it (`POST /v1/catalog/check`, see api.md).
 
-Installed modules are in force after the next start of the main container. Mandatory modules of
-the image are bundled with `tools/bundle-modules.sh` (sources and refs in `deploy/modules/SOURCES`):
-catalog part, UI templates, sources and, for modules with code, `<module>.wasm`, taken from the
-module's release package when a fourth column names it (checked against its `SHA256SUMS`), else
-built from `ops/` at the ref.
+Installed modules are in force after the next start of the main container. The image bundles
+modules from two places ([deploy/modules/README.md](../../deploy/modules/README.md)):
+
+* Published packages named in `deploy/modules.lock.json`, a JSON array with one entry per module:
+  `{ "name": "dms", "version": "0.4.3", "sha256": "<SHA-256 of the package>", "url":
+  "https://…/dms-0.4.3.tar.gz" }`. The image build (`tools/typecat/bundle.mjs`) fetches each
+  package over https, checks it against `sha256` and its `SHA256SUMS`, checks that it holds the
+  module of the entry and names that version in `module.json` (`pack` writes the package's
+  version there when `module.ts` declares none), and unpacks catalog part, `module.wasm`, UI templates, browser code and sources
+  into the bundle. A mismatch stops the build. The same lock gives the same bundled packages.
+* Modules kept in `deploy/modules` until they have a published package, written there with
+  `tools/bundle-modules.sh` (sources and refs in `deploy/modules/SOURCES`): catalog part, UI
+  templates, sources and, for modules with code, `<module>.wasm`, taken from the module's release
+  package when a fourth column names it (checked against its `SHA256SUMS`), else built from `ops/`
+  at the ref.
+
+A bundled module with a higher version replaces one the operator installed at the next start
+(see the operator documentation, "Upgrades").
 The kernel itself carries no business types; its own tests use the test module
 `tests/modules/sample`.
 

@@ -9,8 +9,8 @@
 //! types answer `module.upgrade_pending`. A failed batch or a broken assurance holds the module
 //! (`module.assurance_failed` for an assurance); the next sync runs the rules again.
 //!
-//! The rules hash a tenant follows is recorded in `module_version.rules_hash` for now; it moves to
-//! the module's object (`base:Module.rulesHash`) once modules are objects (see [`record_hash`]).
+//! The rules hash a tenant follows is recorded on the module's object (`base:Module.rulesHash`),
+//! only once a run is done (see [`Store::record_hash`]).
 
 use crate::Store;
 use crate::context::{Ctx, db};
@@ -24,37 +24,111 @@ use uuid::Uuid;
 /// Objects per order of a rules run.
 pub const BATCH: i64 = 1000;
 
-/// Record the rules hash a tenant follows for a module. The single place that writes it: when
-/// modules become objects, this moves to `base:Module.rulesHash`.
-pub(crate) async fn record_hash<C: GenericClient>(
+/// The `rulesHash` a tenant recorded per module (`base:Module`): name and hash (`None`: none, the
+/// same as no rules), for the modules `names` or every one. A module without its record was never
+/// synced into the tenant. Written only by [`Store::record_hash`].
+pub(crate) async fn recorded_hashes<C: GenericClient>(
     c: &C,
+    m: &i3cm_core::catalog::Model,
     tenant: Uuid,
-    module: &str,
-    hash: &str,
-) -> Result<()> {
-    c.execute(
-        "UPDATE module_version SET rules_hash=$3 WHERE tenant_id=$1 AND name=$2",
-        &[&tenant, &module, &hash],
-    )
-    .await
-    .map_err(db)?;
-    Ok(())
+    names: Option<&[String]>,
+) -> Result<Vec<(String, Option<String>)>> {
+    let tb = crate::schema::type_table(m.require_type(crate::registry::MODULE)?);
+    let sql = format!(
+        "SELECT x.name, x.{} FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+         WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND ($2::text[] IS NULL OR x.name = ANY($2))",
+        crate::schema::col("rulesHash")
+    );
+    Ok(c.query(&sql, &[&tenant, &names])
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| (r.get(0), r.get::<_, Option<String>>(1).filter(|h| !h.is_empty())))
+        .collect())
 }
 
-/// The rules hash a tenant recorded for a module (`None`: none recorded). Read with
-/// [`record_hash`].
+/// The rules hash a tenant recorded for a module (`None`: the module has no record there).
 pub(crate) async fn recorded_hash<C: GenericClient>(
     c: &C,
+    m: &i3cm_core::catalog::Model,
     tenant: Uuid,
     module: &str,
 ) -> Result<Option<Option<String>>> {
-    Ok(c.query_opt(
-        "SELECT rules_hash FROM module_version WHERE tenant_id=$1 AND name=$2",
-        &[&tenant, &module],
-    )
-    .await
-    .map_err(db)?
-    .map(|r| r.get(0)))
+    let names = [module.to_string()];
+    Ok(recorded_hashes(c, m, tenant, Some(&names))
+        .await?
+        .into_iter()
+        .next()
+        .map(|(_, h)| h))
+}
+
+impl Store {
+    /// Record the rules hash a tenant follows for a module on its `base:Module`: the one place
+    /// that writes `rulesHash`, once a rules run is done (the module sync leaves it alone). An
+    /// order of the kernel of its own (`function` `rules`).
+    pub(crate) async fn record_hash(&self, tenant: Uuid, module: &str, hash: &str) -> Result<()> {
+        let mut ctx = self.kernel_ctx(tenant).await?;
+        let mut sess = self
+            .begin(
+                &ctx,
+                &Audit {
+                    module: Some(module.to_string()),
+                    function: Some("rules".into()),
+                    tool: None,
+                },
+            )
+            .await?;
+        let res = async {
+            let tb = crate::schema::type_table(self.model.require_type(crate::registry::MODULE)?);
+            let row = sess
+                .client()
+                .query_opt(
+                    &format!(
+                        "SELECT x.object_id, x.{} FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                         WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.name=$2",
+                        crate::schema::col("rulesHash")
+                    ),
+                    &[&tenant, &module],
+                )
+                .await
+                .map_err(db)?;
+            let Some(row) = row else {
+                return Err(BaseError::internal("the module has no record in the tenant").with("module", module));
+            };
+            let (id, now): (Uuid, Option<String>) = (row.get(0), row.get(1));
+            if now.as_deref().unwrap_or_default() == hash {
+                return Ok(false);
+            }
+            let value = if hash.is_empty() { serde_json::Value::Null } else { serde_json::json!(hash) };
+            let mut attrs = serde_json::Map::new();
+            attrs.insert("rulesHash".into(), value);
+            sess.apply(
+                self,
+                &mut ctx,
+                &crate::order::Op::Update {
+                    id: id.to_string(),
+                    types: [(crate::registry::MODULE.to_string(), attrs)].into(),
+                },
+            )
+            .await?;
+            Ok(true)
+        }
+        .await;
+        match res {
+            Ok(true) => {
+                sess.finish(self, &mut ctx, true).await?;
+                Ok(())
+            }
+            Ok(false) => {
+                sess.abort().await;
+                Ok(())
+            }
+            Err(e) => {
+                sess.abort().await;
+                Err(e)
+            }
+        }
+    }
 }
 
 impl Store {
@@ -71,7 +145,7 @@ impl Store {
         let Some(m) = self.model.catalog.modules.iter().find(|m| m.name == module) else {
             return Ok(false);
         };
-        match recorded_hash(c, tenant, module).await? {
+        match recorded_hash(c, &self.model, tenant, module).await? {
             Some(h) => Ok(!crate::order::recorded_is_current(m, h.as_deref())),
             // the module was never synced into the tenant
             None => Ok(false),
@@ -91,16 +165,8 @@ impl Store {
         tenant: Uuid,
     ) -> Result<Vec<String>> {
         let inactive = self.inactive_modules(c, tenant).await?;
-        let rows = c
-            .query(
-                "SELECT name, rules_hash FROM module_version WHERE tenant_id=$1",
-                &[&tenant],
-            )
-            .await
-            .map_err(db)?;
         let mut out = vec![];
-        for r in rows {
-            let (name, hash): (String, Option<String>) = (r.get(0), r.get(1));
+        for (name, hash) in recorded_hashes(c, &self.model, tenant, None).await? {
             let Some(m) = self.model.catalog.modules.iter().find(|m| m.name == name) else {
                 continue;
             };
@@ -220,8 +286,7 @@ impl Store {
                 return Err(e);
             }
         }
-        let c = self.client().await?;
-        record_hash(&**c, tenant, module, &hash).await?;
+        self.record_hash(tenant, module, &hash).await?;
         Ok(seen)
     }
 

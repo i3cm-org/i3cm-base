@@ -3,7 +3,8 @@
 //
 // Usage: pack <typesDir> <moduleRepo> --wasm <component.wasm> --version <x.y.z> --out <dir>
 //             [--module <repo | package | registry entry>]... [--key <ed25519 private key PEM file> | I3CM_SIGNING_KEY]
-//   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog), module.wasm,
+//   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog; it names the
+//                                   version module.ts declares, else <version>), module.wasm,
 //                                   i18n/*.ftl, ui/*.html, ui/<name>/*.js (browser code, translated),
 //                                   ui/<name>/icons/*.svg (the checked icons of i3cm/ui/icons/),
 //                                   src/ (the sources under i3cm/), SHA256SUMS
@@ -76,6 +77,11 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
   const cat = buildCatalog(typesDir, { modules: [...modules, repo] });
   const name = /name\s*:\s*["']([\w-]+)["']/.exec(fs.readFileSync(path.join(root, "module.ts"), "utf8"))[1];
   const part = modulePart(cat, name);
+  // module.json names a version: the one module.ts declares, else the package's (the kernel
+  // compares bundled and installed versions by it)
+  const declared = part.modules[0].version;
+  version ??= declared ?? "0.0.0";
+  if (declared == null) part.modules[0] = { ...part.modules[0], version };
   const entries = [["module.json", Buffer.from(JSON.stringify(part, null, 1))]];
   if (wasm) entries.push(["module.wasm", fs.readFileSync(wasm)]);
   const i18n = path.join(root, "i18n");
@@ -231,7 +237,7 @@ if (process.argv[1]?.endsWith("pack.mjs")) {
     const keyPem = keyFile ? fs.readFileSync(keyFile, "utf8") : process.env.I3CM_SIGNING_KEY;
     const known = new Set(["--wasm", "--version", "--out", "--module", "--key"]);
     for (let i = 2; i < a.length; i += 2) if (!known.has(a[i])) { console.error(`pack: unknown option ${a[i]}`); process.exit(2); }
-    const e = pack({ typesDir: a[0], repo: a[1], wasm: opt("--wasm"), version: opt("--version") ?? "0.0.0", out: opt("--out") ?? ".", modules, keyPem });
+    const e = pack({ typesDir: a[0], repo: a[1], wasm: opt("--wasm"), version: opt("--version") ?? undefined, out: opt("--out") ?? ".", modules, keyPem });
     console.log(JSON.stringify(e));
   }
 }

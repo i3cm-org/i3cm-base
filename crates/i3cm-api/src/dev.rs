@@ -1,5 +1,5 @@
-//! Development support for the studio: checking module sources with typecat and the
-//! catalog checker, and reading the sources of installed modules.
+//! Development support: checking module sources with typecat and the catalog checker, and
+//! reading the sources of installed modules.
 //!
 //! Configuration (environment, read per request): `I3CM_NODE` (default `node`), `I3CM_TYPECAT`
 //! (path of typecat.mjs), `I3CM_TYPES_DIR` (the kernel's type sources), `I3CM_MODULES_DIR`
@@ -15,6 +15,62 @@ use std::path::{Component, Path, PathBuf};
 pub const MAX_MODULES: usize = 16;
 pub const MAX_FILES: usize = 400;
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Checks running at the same time, per tenant and per instance; one more is refused with
+/// `check.busy` (429). Each check runs a `node` process.
+pub const MAX_CHECKS_PER_TENANT: usize = 2;
+pub const MAX_CHECKS_PER_INSTANCE: usize = 4;
+
+/// The checks running now, per tenant.
+pub struct CheckLimit {
+    per_tenant: usize,
+    total: usize,
+    running: std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, usize>>,
+}
+
+/// A place among the running checks, given back when dropped.
+pub struct CheckSlot<'a> {
+    limit: &'a CheckLimit,
+    tenant: uuid::Uuid,
+}
+
+impl CheckLimit {
+    pub const fn new(per_tenant: usize, total: usize) -> CheckLimit {
+        CheckLimit { per_tenant, total, running: std::sync::Mutex::new(std::collections::BTreeMap::new()) }
+    }
+
+    /// A place for one more check of `tenant`, or `check.busy` when the tenant or the instance
+    /// runs as many as allowed.
+    pub fn enter(&self, tenant: uuid::Uuid) -> Result<CheckSlot<'_>, BaseError> {
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let total: usize = running.values().sum();
+        let mine = running.get(&tenant).copied().unwrap_or(0);
+        if mine >= self.per_tenant || total >= self.total {
+            let scope = if mine >= self.per_tenant { "tenant" } else { "instance" };
+            return Err(BaseError::new(i3cm_core::ErrorKind::TooMany, "check.busy", "too many checks are running; repeat the check in a moment")
+                .with("scope", scope)
+                .with("maxPerTenant", self.per_tenant as i64)
+                .with("maxPerInstance", self.total as i64));
+        }
+        *running.entry(tenant).or_insert(0) += 1;
+        Ok(CheckSlot { limit: self, tenant })
+    }
+}
+
+impl Drop for CheckSlot<'_> {
+    fn drop(&mut self) {
+        let mut running = self.limit.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = running.get_mut(&self.tenant) {
+            *n -= 1;
+            if *n == 0 {
+                running.remove(&self.tenant);
+            }
+        }
+    }
+}
+
+/// The limit of the checks of this server.
+pub static CHECKS: CheckLimit = CheckLimit::new(MAX_CHECKS_PER_TENANT, MAX_CHECKS_PER_INSTANCE);
 
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
@@ -123,10 +179,15 @@ pub async fn check(body: CheckBody, installed: &[(String, Vec<String>)]) -> Resu
         return Err(BaseError::invalid("check.too_large", "too many modules, files or bytes for one check")
             .with("maxModules", MAX_MODULES as i64).with("maxFiles", MAX_FILES as i64).with("maxBytes", MAX_BYTES as i64));
     }
-    let work = std::env::temp_dir().join(format!("i3cm-check-{}", uuid::Uuid::new_v4()));
-    let res = check_in(&work, body, installed).await;
-    let _ = std::fs::remove_dir_all(&work);
-    res
+    // removed when the check ends, also when the request is dropped halfway (client gone)
+    struct Work(PathBuf);
+    impl Drop for Work {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let work = Work(std::env::temp_dir().join(format!("i3cm-check-{}", uuid::Uuid::new_v4())));
+    check_in(&work.0, body, installed).await
 }
 
 async fn check_in(work: &Path, body: CheckBody, installed: &[(String, Vec<String>)]) -> Result<Value, BaseError> {
@@ -252,6 +313,26 @@ mod tests {
         assert!(safe_rel("../x").is_err());
         assert!(safe_rel("/etc/passwd").is_err());
         assert!(safe_rel("types/../../x").is_err());
+    }
+
+    #[test]
+    fn checks_run_at_most_two_per_tenant_and_four_per_instance() {
+        let limit = CheckLimit::new(2, 4);
+        let (a, b, c) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let a1 = limit.enter(a).unwrap();
+        let _a2 = limit.enter(a).unwrap();
+        let e = limit.enter(a).err().unwrap();
+        assert_eq!((e.error_id.as_str(), e.kind, e.params["scope"].as_str()), ("check.busy", i3cm_core::ErrorKind::TooMany, Some("tenant")));
+        // the end of a check lets the next one in
+        drop(a1);
+        let _a3 = limit.enter(a).unwrap();
+        let _b1 = limit.enter(b).unwrap();
+        let b2 = limit.enter(b).unwrap();
+        // four run: another tenant waits as well
+        let e = limit.enter(c).err().unwrap();
+        assert_eq!((e.error_id.as_str(), e.params["scope"].as_str()), ("check.busy", Some("instance")));
+        drop(b2);
+        let _c1 = limit.enter(c).unwrap();
     }
 
     #[test]

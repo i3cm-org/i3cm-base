@@ -1,0 +1,28 @@
+# Bundled modules
+
+The kernel image brings modules with it. At start the server copies them into the modules
+directory (`I3CM_BUNDLED_MODULES` to `I3CM_MODULES_DIR`); see
+[docs/operator/README.md](../../docs/operator/README.md#upgrades).
+
+They come from two places, both read by the image build (`deploy/Dockerfile`, stage `modules`):
+
+- **Published packages**, named in [`deploy/modules.lock.json`](../modules.lock.json): one entry
+  per module, `{ "name", "version", "sha256", "url" }`, for example
+  `{ "name": "dms", "version": "0.5.0", "sha256": "<64 hex digits>", "url":
+  "https://github.com/i3cm-org/i3cm-dms/releases/download/v0.5.0/dms-0.5.0.tar.gz" }`. `url` is
+  the package's release asset (`<name>-<version>.tar.gz`, https only); `sha256` is the SHA-256 of
+  that `.tar.gz` file itself (`sha256sum dms-0.5.0.tar.gz`), not a line of the package's
+  `SHA256SUMS`, which lists the files inside it. The build fetches each package (it needs https
+  access to every `url`) and refuses it when the checksum differs from the entry, a file differs
+  from the package's `SHA256SUMS`, it holds another module or names another version in
+  `module.json`, or it has files outside the module's own places (`ui/<name>.html`,
+  `ui/<name>/`). It is unpacked with `tools/typecat/bundle.mjs`; nothing of these modules is kept
+  in the repository. To bundle a new version, change its entry; to add a module, add one. A change
+  takes effect with the next image build (`docker compose -f deploy/compose.yaml up -d --build`)
+  and the start after it. A bundled module is active in tenants only when it is mandatory;
+  otherwise tenant administrators activate it.
+- **Modules kept in this directory** until they have a published package: `tasks`, `dms` and
+  `office`. `SOURCES` names where each comes from; `tools/bundle-modules.sh` exports them from
+  their repositories and writes the files here (`<name>.json`, `<name>.wasm`, `ui/`, `src/`). Once
+  a module has a published package, its files here are removed and it gets an entry in the lock
+  file instead. A module is in one place only: the build stops when both name it.

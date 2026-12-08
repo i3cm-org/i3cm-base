@@ -20,12 +20,12 @@ pub fn check(m: &Model) -> Result<()> {
                 return Err(err("type.unknown_supertype", "unknown supertype").with("type", t.name.clone()).with("supertype", p.clone()));
             }
         }
-        // rooms, groups, memberships, assignments and accounts shape rights: only the base defines their kinds,
-        // so `rights::STRUCTURAL` names them all
+        // rooms, groups, memberships, assignments and accounts shape rights, and the module records
+        // are the kernel's: only the base defines their kinds, so `rights::STRUCTURAL` names them all
         if Model::module_of(&t.name) != "base" {
             if let Some(p) = &t.extends {
                 if crate::rights::STRUCTURAL.contains(&p.as_str()) || m.ancestors(p).iter().any(|a| crate::rights::STRUCTURAL.contains(&a.name.as_str())) {
-                    return Err(err("type.structural_subtype", "a module cannot derive a type from a room, group, membership, assignment or account type")
+                    return Err(err("type.structural_subtype", "a module cannot derive a type from a room, group, membership, assignment, account or module record type")
                         .with("type", t.name.clone())
                         .with("supertype", p.clone())
                         .hint("attach an own type with @requires to the base type instead of deriving from it"));
@@ -36,6 +36,11 @@ pub fn check(m: &Model) -> Result<()> {
             if !known(x) {
                 return Err(err("type.unknown_rule_type", "query rule names an unknown type").with("type", t.name.clone()).with("other", x.clone()));
             }
+        }
+        // a type that brings a module record along could never be created outside the module sync
+        // (`base.managed`); requiring one (`@requires(Registered)`) is fine
+        if let Some(x) = t.brings.iter().find(|x| crate::rights::MANAGED.contains(&x.as_str())) {
+            return Err(err("type.brings_managed", "a type cannot bring a type only the module sync writes").with("type", t.name.clone()).with("other", x.clone()));
         }
         let mut seen = BTreeSet::new();
         for a in &t.attributes {
@@ -170,6 +175,14 @@ pub fn check(m: &Model) -> Result<()> {
                 || p.rsplit_once('/').is_some_and(|(up, _)| up != "park" && !module.rooms.iter().any(|x| x == up));
             if bad {
                 return Err(err("rooms.bad_path", "a room path whose parent the module does not declare").with("module", module.name.clone()).with("room", p.clone()));
+            }
+        }
+        // a carrier's name is its key among what the module registers, as `<module>:<path>` is a
+        // room's: the two must not meet
+        for cr in &module.carriers {
+            let short = cr.name.split_once(':').map(|(_, n)| n).unwrap_or(&cr.name);
+            if module.rooms.iter().any(|p| p == short) {
+                return Err(err("carrier.name_taken", "a carrier is named like a room the module declares").with("module", module.name.clone()).with("carrier", cr.name.clone()));
             }
         }
         rooms.extend(module.rooms.iter().filter(|p| !crate::catalog::is_park_path(p)).cloned());

@@ -39,7 +39,7 @@ pub(crate) fn count_movements(n: u64) {
 }
 
 /// The hash of a module's placement rules and assurances: empty without any. A tenant's
-/// placements follow the rules whose hash it recorded (`module_version.rules_hash`).
+/// placements follow the rules whose hash it recorded (`base:Module.rulesHash`).
 pub fn rules_hash(m: &Module) -> String {
     if m.placements.is_empty() && m.assurances.is_empty() {
         return String::new();
@@ -121,21 +121,16 @@ impl Exec<'_> {
         if names.is_empty() {
             return Ok(out);
         }
-        let rows = self
-            .tx
-            .query(
-                "SELECT name, rules_hash FROM module_version WHERE tenant_id=$1 AND name = ANY($2)",
-                &[&self.tenant(), &names],
-            )
-            .await
-            .map_err(db)?;
         let recorded: HashMap<String, Option<String>> =
-            rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+            crate::rules_run::recorded_hashes(self.tx, self.m, self.tenant(), Some(&names))
+                .await?
+                .into_iter()
+                .collect();
         for n in names {
             let Some(m) = self.m.catalog.modules.iter().find(|m| m.name == n) else {
                 continue;
             };
-            // no row: the module was never synced into the tenant (its types are not in use)
+            // no record: the module was never synced into the tenant (its types are not in use)
             match recorded.get(&n) {
                 Some(h) if recorded_is_current(m, h.as_deref()) => {
                     out.ready.insert(n);

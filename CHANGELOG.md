@@ -27,7 +27,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `i3cm-server repair room-end` (an order with `function` `repair` and an audit line; it checks
   the room, the park boundary and the room tree itself).
 - **Changed rules are applied to the stock:** each tenant records a hash of the rules, assurances
-  and rooms it applied. On activation, and in the module sync after an update (also one that drops
+  and rooms it applied (`base:Module.rulesHash`, written only by a completed rules run). On activation, and in the module sync after an update (also one that drops
   all rules), the kernel runs a module's rules over the tenant's objects in batches of 1,000 (each
   its own order, each under the sync lock): placements of old rules first, then the new ones, then
   the assurances. Until then the module's operations and writers of its types and of the types its
@@ -46,7 +46,56 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   about `placement.into_block`, `placement.no_carrier_right` and `profile.user_moves`.
 - **Operators:** a module version that adds or changes rules runs them over each tenant's stock at
   its first sync; until then the module answers `module.upgrade_pending` in that tenant. Schema:
-  new columns on `module_version`, migrated at start.
+  a new column `sections` on `module_version`, migrated at start.
+- **Modules as objects:** every active module (`base` and the mandatory ones included) is an object
+  `base:Module` (`name`, `version`, `packageSha256`, `mandatory`, `rulesHash`, link `park` to its
+  park room), every profile a `base:Profile` (`name`, `guardian`, `includes`, `rights`, link
+  `module`), both in the park room of `base`; the declared rooms and the carriers of a module carry
+  `base:Registered` (`key` `<module>:<path>` or the carrier's name `<module>:<name>`, link
+  `module`; the park room carries none). Activation,
+  tenant setup and the module sync write them in the same transaction as the kernel's own records,
+  which stay what the kernel works from; an upgrade updates the same objects. Only the module sync
+  writes these types (`base.managed`, 409), and only it deletes, places, removes or moves a
+  registered room or carrier. A carrier named like a declared room path (`carrier.name_taken`) and
+  a module type that brings one of these types (`type.brings_managed`) are refused at load.
+  `base:admin` reads them through the object API (a right on the three types in the park room of
+  `base`). Existing tenants get them at the first sync after the upgrade. Modules cannot derive
+  from them.
+- **Activation** assigns the carriers' profiles as the kernel, like the module sync: a carrier
+  profile with rights in the module's park room no longer refuses the activation with
+  `grant.beyond_own`.
+
+- **Modules mandatory in development tenants:** `mandatory: "development"` in `module.ts` makes a
+  module active in every development tenant (from its creation, or after the next module sync for
+  an existing one) and in no other tenant; it needs `developmentOnly: true` as well
+  (`typecat.mandatory`). `typecat` writes the word into the catalog, and `GET /v1/modules` gives
+  `mandatory` as `true`, `false` or `"development"`. Kernels before 0.12.2 refuse to install such a
+  package.
+- **Smallest kernel version:** `minKernel: "0.12.2"` in `module.ts` names the oldest kernel a module
+  runs on (`typecat.min_kernel` unless `MAJOR.MINOR.PATCH`). An older kernel refuses to install the
+  package (`module.kernel_too_old`) and leaves the module out at start, with the modules that
+  require it, instead of stopping. A module part the kernel can parse but not read
+  (`module.bad_part`, for instance one made for a later kernel) is left out the same way; a damaged
+  file still stops the start. Before going back to an earlier kernel, remove modules with
+  `mandatory: "development"` from the modules directory.
+- **Bundled modules from published packages:** `deploy/modules.lock.json` names published packages
+  with version, SHA-256 and URL; the image build fetches them, checks them and unpacks them next to
+  the modules still kept in `deploy/modules` (`tasks`, `dms` and `office` until they have published
+  packages; the lock is empty for now). A wrong checksum stops the build. `pack` writes the
+  package's version into `module.json` when `module.ts` declares none.
+- **A bundled module replaces a lower version the operator installed:** at start, a module the
+  operator installed is replaced by the image's when the image brings a higher version (semantic
+  versioning, `0.3.1` < `0.4.0-pre.2` < `0.4.0`); the log warns with both versions. The same or a
+  higher version stays; a lower one cannot be kept against the image. Bundling and installing take
+  a lock on the modules directory (`.lock`). `GET /v1/modules` gives a module loaded from the image the version it
+  declares, not that of a package installed earlier.
+- **Source checks at the same time:** at most 2 checks (`POST /v1/catalog/check`) run at once per
+  tenant and 4 per instance; one more is answered with `429 check.busy`.
+- **`@i3cm/ui` for tool pages:** module code imports `packages`, `fromCheckApi`, `positionOf`,
+  `modeOf`, `languageOf` and `referenceSnippet` from `@i3cm/ui`, and the declarations type the
+  frame's `<base-code-editor>`, `<base-diagram>` and `<base-issue-list>`. The editor's background is
+  the CSS variable `--ce-bg`, part of its contract.
+
 - **Default views:** a type declares how its objects show in mixed lists: `@defaultView({ icon,
   iconRule?, views? })` and `@iconWeight(n)` in the type, the description as the Markdown message
   `<ns>-<Type>--view-description`, icons as SVG files in `i3cm/ui/icons/` (checked by `typecat`

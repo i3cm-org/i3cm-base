@@ -132,10 +132,10 @@ impl Store {
                 sess.client().execute("SELECT seq FROM tenant_clock WHERE tenant_id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
                 let mut have: HashMap<String, Uuid> =
                     sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
+                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
                     self.ensure_module_rooms(&mut sess, &mut ctx, m, root, &mut have).await?;
                 }
-                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
+                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
                     for profile in &m.profiles {
                         let exists = sess.client().query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &profile.name]).await.map_err(db)?.is_some();
                         if exists {
@@ -144,6 +144,10 @@ impl Store {
                         let rights = profile_rows(m, profile, root, &have)?;
                         write_profile(sess.client(), tenant, profile, &rights).await?;
                     }
+                }
+                // their records as objects (the module sync that follows adds versions and carriers)
+                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
+                    self.mirror_module(&mut sess, &mut ctx, m).await?;
                 }
                 sess.mark_wrote();
                 Ok::<_, BaseError>(())
@@ -478,7 +482,7 @@ impl Store {
         if !ctx.inactive.contains(name) {
             return Err(BaseError::conflict("module.active", "module is already active").with("module", name));
         }
-        if m.development_only && !ctx.development {
+        if (m.development_only || m.mandatory == i3cm_core::catalog::Mandatory::Development) && !ctx.development {
             return Err(BaseError::invalid("module.development_only", "this module can only be activated in a development tenant").with("module", name));
         }
         for r in &m.requires {
@@ -540,9 +544,12 @@ impl Store {
                     .execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1,$2,$3,$4)", &[&tenant, &name, &cr.name, &id])
                     .await
                     .map_err(db)?;
+                // the carrier's profiles come from the package: assigned by the kernel, as the
+                // module sync does (a profile may hold rights in the module's park room, which the
+                // administrator does not reach)
                 for p in &cr.profiles {
                     for op in crate::order::assignment_ops(&format!("assign:{}:{p}", cr.name), p, id, None) {
-                        sess.apply(self, &mut gctx, &op).await?;
+                        sess.apply(self, &mut kctx, &op).await?;
                     }
                 }
                 self.ensure_park_assignments(&mut sess, &mut kctx, &m.name, cr, id, &have).await?;
@@ -597,6 +604,8 @@ impl Store {
                 .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
                 .await
                 .map_err(db)?;
+            // the module, its profiles and what it registered, as objects
+            self.mirror_module(&mut sess, &mut kctx, &m).await?;
             Ok::<_, BaseError>((m.rooms.clone(), m.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), carriers, rights, imprinted))
         }
         .await;
@@ -669,7 +678,7 @@ impl Store {
             // nothing recorded: pending only for a module active in the tenant (a module not
             // active waits for nothing; its activation runs the hooks)
             None => {
-                self.model.is_default_module(module)
+                self.default_module_on(c, tenant, module).await?
                     || c.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.is_some()
             }
             Some(v) if v == m.version => false,
@@ -709,7 +718,7 @@ const WAIT_FOR_CODE: &str = " hooks wait for a server with module code";
 /// assignment), condition.
 type RightRow = (i32, String, Vec<String>, Vec<String>, Option<Uuid>, Option<String>);
 
-fn sign_str(s: Sign) -> &'static str {
+pub(crate) fn sign_str(s: Sign) -> &'static str {
     match s {
         Sign::Plus => "+",
         Sign::Minus => "-",
@@ -929,8 +938,8 @@ impl Store {
         }
         // what the sync works from, read with the tenant held
         let root: Uuid = lock.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
-        let inactive = self.inactive_modules(&*lock, tenant).await?;
         let development: bool = lock.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
+        let inactive = self.inactive_modules_in(&*lock, tenant, development).await?;
         let mut todo: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
         // a module whose lifecycle hooks reach a module still waiting for its own (its hooks on
         // the types written, a call) fails with `module.upgrade_pending`; it is tried again once
@@ -1209,6 +1218,13 @@ impl Store {
                 }
                 None => None,
             };
+            // the module, its profiles and what it registered, as objects: written where missing
+            // (a tenant of an earlier version), brought to the package where they differ
+            let (wrote, mut notes) = self.mirror_module(&mut sess, &mut gctx, m).await?;
+            if wrote {
+                changes.push(format!("{name}: module records written"));
+            }
+            warnings.append(&mut notes);
             Ok::<_, BaseError>((changes, life))
         }
         .await;
@@ -1262,7 +1278,7 @@ impl Store {
 
 /// Whether a profile is stored as guardian: only profiles of the module base are (the catalog
 /// check and the loader refuse others before; this is the last safeguard).
-fn guardian_of(p: &i3cm_core::catalog::ProfileDef) -> bool {
+pub(crate) fn guardian_of(p: &i3cm_core::catalog::ProfileDef) -> bool {
     p.guardian && i3cm_core::Model::module_of(&p.name) == "base"
 }
 

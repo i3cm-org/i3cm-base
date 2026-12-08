@@ -39,12 +39,17 @@ pub struct Module {
     /// Named filters (qualified names), referenced as `@name` from profiles and aspects.
     #[serde(default)]
     pub filters: Vec<FilterDef>,
-    /// Delivered with the kernel and activated in every tenant at creation.
+    /// Activated by the kernel itself: in every tenant (`true`), or in every development tenant
+    /// and nowhere else (`"development"`); see [`Mandatory`].
     #[serde(default)]
-    pub mandatory: bool,
-    /// Only for development tenants: activation elsewhere is refused (studio).
+    pub mandatory: Mandatory,
+    /// Only for development tenants: activation elsewhere is refused.
     #[serde(rename = "developmentOnly", default)]
     pub development_only: bool,
+    /// The smallest kernel version the module runs on (`MAJOR.MINOR.PATCH`); an older kernel
+    /// leaves the module out at start and refuses to install it.
+    #[serde(rename = "minKernel", default, skip_serializing_if = "Option::is_none")]
+    pub min_kernel: Option<String>,
     /// Entry file of the module's browser code (`<name>.js` under `ui/<name>/`), if it has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<String>,
@@ -67,6 +72,55 @@ pub struct Module {
     /// `/v1/ui/modules/<module>/icons/<file>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub icons: BTreeMap<String, String>,
+}
+
+/// When the kernel activates a module by itself (`mandatory` in the catalog): `false` never (the
+/// tenant administrator activates it), `true` in every tenant from its creation, `"development"`
+/// in every development tenant (at creation and in the module sync) and never elsewhere.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mandatory {
+    #[default]
+    No,
+    Yes,
+    Development,
+}
+
+impl Mandatory {
+    /// Whether the module is active by itself in a tenant of this kind.
+    pub fn in_tenant(self, development: bool) -> bool {
+        match self {
+            Mandatory::No => false,
+            Mandatory::Yes => true,
+            Mandatory::Development => development,
+        }
+    }
+}
+
+impl Serialize for Mandatory {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Mandatory::No => s.serialize_bool(false),
+            Mandatory::Yes => s.serialize_bool(true),
+            Mandatory::Development => s.serialize_str("development"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Mandatory {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Flag(bool),
+            Word(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Flag(false) => Ok(Mandatory::No),
+            Raw::Flag(true) => Ok(Mandatory::Yes),
+            Raw::Word(w) if w == "development" => Ok(Mandatory::Development),
+            Raw::Word(w) => Err(serde::de::Error::custom(format!("mandatory is true, false or \"development\", not {w:?}"))),
+        }
+    }
 }
 
 /// The park room of a module: a room outside the tree under `root` that only the module writes
@@ -873,8 +927,28 @@ impl Model {
         })
     }
 
+    /// Whether a module is active in every tenant by itself: `base` and the modules mandatory
+    /// everywhere (not those mandatory in development tenants only; see [`Self::is_default_module_in`]).
     pub fn is_default_module(&self, name: &str) -> bool {
-        name == "base" || self.catalog.modules.iter().any(|m| m.name == name && m.mandatory)
+        name == "base" || self.mandatory_of(name) == Mandatory::Yes
+    }
+
+    /// Whether a module is active by itself in a tenant that is (`development`) or is not a
+    /// development tenant.
+    pub fn is_default_module_in(&self, name: &str, development: bool) -> bool {
+        name == "base" || self.mandatory_of(name).in_tenant(development)
+    }
+
+    /// How a module of the catalog is mandatory (`No` for one the catalog lacks).
+    pub fn mandatory_of(&self, name: &str) -> Mandatory {
+        self.catalog.modules.iter().find(|m| m.name == name).map(|m| m.mandatory).unwrap_or_default()
+    }
+
+    /// Whether some module of the catalog is only for development tenants (`developmentOnly`, or
+    /// mandatory in development tenants only): only then does the kind of a tenant change which
+    /// modules are active there.
+    pub fn has_development_modules(&self) -> bool {
+        self.catalog.modules.iter().any(|m| m.development_only || m.mandatory == Mandatory::Development)
     }
 
     /// Closure under implications, leaving out types of modules not active in the tenant.
@@ -1111,5 +1185,37 @@ impl Model {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod mandatory_tests {
+    use super::*;
+
+    #[test]
+    fn mandatory_reads_true_false_and_development_and_nothing_else() {
+        let m = |v: &str| serde_json::from_str::<Mandatory>(v);
+        assert_eq!(m("false").unwrap(), Mandatory::No);
+        assert_eq!(m("true").unwrap(), Mandatory::Yes);
+        assert_eq!(m("\"development\"").unwrap(), Mandatory::Development);
+        assert!(m("\"always\"").is_err());
+        assert!(m("1").is_err());
+        for v in [Mandatory::No, Mandatory::Yes, Mandatory::Development] {
+            assert_eq!(m(&serde_json::to_string(&v).unwrap()).unwrap(), v);
+        }
+        assert_eq!(serde_json::to_string(&Mandatory::Development).unwrap(), "\"development\"");
+        assert!(Mandatory::Development.in_tenant(true) && !Mandatory::Development.in_tenant(false));
+        assert!(Mandatory::Yes.in_tenant(false) && !Mandatory::No.in_tenant(true));
+    }
+
+    #[test]
+    fn a_module_without_mandatory_or_min_kernel_reads_as_before() {
+        let m: Module = serde_json::from_str(r#"{"name": "x", "requires": [], "rooms": [], "profiles": [], "i18n": {}}"#).unwrap();
+        assert_eq!((m.mandatory, m.min_kernel.as_deref()), (Mandatory::No, None));
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["mandatory"], serde_json::json!(false));
+        assert!(v.get("minKernel").is_none());
+        let m: Module = serde_json::from_str(r#"{"name": "x", "requires": [], "rooms": [], "profiles": [], "i18n": {}, "mandatory": "development", "developmentOnly": true, "minKernel": "0.12.1"}"#).unwrap();
+        assert_eq!((m.mandatory, m.min_kernel.as_deref()), (Mandatory::Development, Some("0.12.1")));
     }
 }

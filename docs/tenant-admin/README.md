@@ -23,7 +23,9 @@ carriers (agent accounts of the module), applies the module's imprinting rules t
 or nothing, then its placement rules (if any) over the existing objects; if those fail (for example
 `module.assurance_failed`), activation answers the error, the module stays active but waits
 (`module.upgrade_pending`), and the operator's next sync applies them. It reports the rights it brings: `red` where they reach the root room or types of other
-modules, `green` otherwise. Activated modules stay active; there is no deactivation (**open question:**
+modules, `green` otherwise. It also records the module, its profiles and the rooms and carriers
+it brought as objects (`base:Module`, `base:Profile`, `base:Registered`, see
+[profiles and rights](profiles-and-rights.md#park-rooms)). Activated modules stay active; there is no deactivation (**open question:**
 whether there ever will be one is not settled yet). Types and views of
 modules that are not active do not exist for the tenant.
 

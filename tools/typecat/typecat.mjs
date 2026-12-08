@@ -18,6 +18,25 @@ import { spawnSync } from "node:child_process";
 
 export const FORMAT = 1;
 
+// `mandatory` of a module: true (every tenant), false, or "development" (every development
+// tenant, nowhere else; needs developmentOnly: true so that other tenants cannot activate it)
+function mandatoryOf(v) {
+  if (v.mandatory === undefined || v.mandatory === null || v.mandatory === false) return false;
+  if (v.mandatory === true) return true;
+  if (v.mandatory !== "development")
+    throw new CatError("typecat.mandatory", 'module.mandatory is true, false or "development"', { module: v.name, mandatory: JSON.stringify(v.mandatory) });
+  if (v.developmentOnly !== true)
+    throw new CatError("typecat.mandatory", 'a module with mandatory: "development" declares developmentOnly: true as well', { module: v.name });
+  return "development";
+}
+
+// `minKernel` of a module: the smallest kernel version it runs on, MAJOR.MINOR.PATCH
+function minKernelOf(v) {
+  if (typeof v.minKernel !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(v.minKernel))
+    throw new CatError("typecat.min_kernel", 'module.minKernel is a kernel version as MAJOR.MINOR.PATCH, like "0.12.1"', { module: v.name, minKernel: JSON.stringify(v.minKernel) });
+  return v.minKernel;
+}
+
 class CatError extends Error {
   constructor(id, description, params = {}) { super(description); this.id = id; this.params = params; }
 }
@@ -211,7 +230,7 @@ export function buildCatalog(typesDir, opts = {}) {
           if (!ts.isVariableStatement(st)) continue;
           for (const d of st.declarationList.declarations) {
             const v = d.initializer ? literalJson(d.initializer) : null;
-            if (d.name.getText() === "module") { mod.name = v.name; mod.requires = v.requires ?? []; mod.mandatory = !!v.mandatory; mod.developmentOnly = !!v.developmentOnly; if (v.version != null) { if (typeof v.version !== "string" || !/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(v.version)) throw new Error(`module.version must be a version like "1.2.0": ${JSON.stringify(v.version)}`); mod.version = v.version; } }
+            if (d.name.getText() === "module") { mod.name = v.name; mod.requires = v.requires ?? []; mod.mandatory = mandatoryOf(v); mod.developmentOnly = !!v.developmentOnly; if (v.minKernel != null) mod.minKernel = minKernelOf(v); if (v.version != null) { if (typeof v.version !== "string" || !/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(v.version)) throw new Error(`module.version must be a version like "1.2.0": ${JSON.stringify(v.version)}`); mod.version = v.version; } }
             if (d.name.getText() === "rooms") mod.rooms = v;
             if (d.name.getText() === "profiles") mod.profiles = v;
             if (d.name.getText() === "operations") mod.operations = v;

@@ -45,6 +45,13 @@ export function registerFileAction(action) {
 
 export { apiPath } from "./api-path.js";
 
+// helpers for tool pages built from the frame's <base-code-editor>, <base-diagram> and
+// <base-issue-list> (registered by the frame for every page)
+export { packages } from "./catalog.js";
+export { fromCheckApi, positionOf, modeOf } from "./issues.js";
+export { languageOf } from "./highlight.js";
+export { referenceSnippet } from "./diagram.js";
+
 /**
  * The invitation secret in a location hash (`#invite=<secret>`), or null. The frame redeems it
  * and removes the fragment at once, so it stays neither in the address bar nor in the history.
