@@ -76,7 +76,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | objects per batch read (`MAX_BATCH_READ`) | 200 | size of the answer | `objects.too_many` |
 | objects per batch read with `references` (`MAX_BATCH_READ_REFS`) | 50 | references are read per end of each object | `objects.too_many` |
 | versions per page of the version list (`MAX_VERSIONS_PAGE`) | 1000 | details are judged per version of the page | next page with `?after=` (`I3cm-Next`) |
-| entries of a directory up to which `pathName` is given (`MAX_PATH_NAMED`) | 10,000 | collisions are resolved over the complete listing | — (`pathName` absent) |
+| entries of a directory up to which `pathName` is given (`MAX_PATH_NAMED`) | 10 000 | collisions are resolved over the complete listing | — (`pathName` absent) |
 | hooks in phase `commit` | like other hooks: depth 16, within the time of the order | stops loops | `module.depth`, `module.timeout` |
 | errors kept per drone account (`DRONE_ERRORS_KEPT`) | the last 20, at most 7 days | control panel | — |
 | wait for a database connection (`POOL_WAIT_SECS`) | 30 s | a request fails instead of waiting forever | 500 `pool` error |
@@ -207,17 +207,23 @@ belongs together goes into one order.
 ```
 
 **Like another object.** Instead of `room`, `create` takes `"sameRoomsAs": "<id>"` or
-`"sameRoomsAs": {"of": "<id>", "fallback": "<room id>"}`: the new object lies in every room the model
-object lies in of its own (not those it has through a whole), and needs `create` in each of them.
-A model object with no room of its own gives the `fallback` room, without one 409
-`create.no_rooms`. `"sameWholeAs": "<id>"` makes the new object a part of the whole of the model
-object (`@partOf`), over the same reference, or over the one part reference that fits the new
-object and the whole (else `create.no_part_reference`), with the rights of an ordinary `link`; a
-model object without a whole gives a new object without one. Both need read on the model object
-(otherwise `object.not_found`); `room` and `sameRoomsAs` together are `create.room_and_same_rooms`,
-and a room or an assignment takes only one room (`create.one_room`). Errors never name the rooms or
-the whole taken from the model object; `_written` names what the caller can read, as for any
-write. `POST /v1/objects` takes `sameRoomsAs` and `sameWholeAs` as well.
+`"sameRoomsAs": {"of": "<id>", "fallback": "<room id>"}` (other keys are refused); `<id>` is an
+object id or the `ref` of an object created earlier in the order. The new object lies in every room
+the model object lies in of its own (not those it has through a whole), and needs `create` in each
+of them. A model object with no room of its own gives the `fallback` room, without one 409
+`create.no_rooms`. `"sameWholeAs": "<id>"` makes the new object a part of the whole (or each whole)
+of the model object (`@partOf`), over the same reference, or over the one part reference that fits
+the new object and the whole (else 400 `create.no_part_reference`), with the rights of an ordinary
+`link`; a model object without a whole gives a new object without one. `sameWholeAs` goes with
+`sameRoomsAs`, with `room`, or alone: then the object is created where a `create` without `room` is
+(the root room), and lies in its whole's rooms as every part does. Both need read on the model
+object (otherwise `object.not_found`). `room` and `sameRoomsAs` together are 400
+`create.room_and_same_rooms`; a room or an assignment lies in one room, so a model object with
+several rooms of its own gives 400 `create.one_room`. Errors never name the rooms or the whole taken
+from the model object: a violation of the end state at one of them (say, the whole already holds
+the most parts its end allows) is left out of `params.violations` and counted in `params.unnamed`.
+A whole the caller cannot read answers `object.not_found` without an id. `_written` names what the
+caller can read, as for any write. `POST /v1/objects` takes `sameRoomsAs` and `sameWholeAs` as well.
 
 ```json
 {"op": "create", "ref": "next", "sameRoomsAs": {"of": "<task id>", "fallback": "<room id>"}, "sameWholeAs": "<task id>", "types": {"tasks:Task": {"subject": "Next step"}}}
@@ -436,7 +442,7 @@ The single-operation shortcuts take the same fields as the operations of an orde
 `GET /v1/objects/{id}` answers the current state with the readable parts only:
 
 ```json
-{"id": "<id>", "room": "<room id>", "rooms": ["<room id>"], "placements": [{"room": "<room id>", "origin": "own"}], "deleted": false, "created_by": "<account>", "created_at": "2026-11-29T09:00:00Z",
+{"id": "<id>", "room": "<room id>", "rooms": ["<room id>"], "placements": [{"room": "<room id>", "origin": "own"}, {"room": "<room id>", "origin": "whole"}], "deleted": false, "created_by": "<account>", "created_at": "2026-11-29T09:00:00Z",
  "types": [{"type": "tasks:Task", "implied": false, "displayName": "First task", "displayDescription": ""}],
  "parts": [{"type": "tasks:Task", "attributes": {"subject": "First task", "status": "open"}}],
  "content": null, "texts": [], "_version": 17, "frozen": false, "frozenVersion": null}
@@ -450,7 +456,7 @@ names all of them). `room` is kept for now as the first of them; read `rooms`. W
 rooms, `rooms` is empty and `room` is `null`. `placements` names, for the same readable rooms, why
 the object lies there: `origin` `own` (a placement of its own: created, placed or moved there) or
 `whole` (it lies there because its whole does, see [Parts](#parts)).
-A room with both appears twice; `rooms` stays as it is.
+A room with both appears twice (in no particular order); `rooms` stays as it is.
 `content` is `{"sha256", "size", "mediaType", "filename"}` when the object has content; `texts`
 names the text types it has. Lists (`GET /v1/types/{type}/objects`, `…/ends/{end}`,
 `GET /v1/rooms/{id}/objects`) answer an array of summaries
@@ -656,7 +662,9 @@ An object of an aspect whose name rule has a fallback (below) also carries `fall
 `pathName` is the entry's name in paths with collisions resolved as below, exactly as the file
 system and the tools show it (`Plan ~2`): in `children` (also page by page) and in `entry` (the name
 in the listing of the node's parent; for the top of a view it is absent). It needs the complete
-listing of the directory, so it is absent there when the directory holds more than 10,000 entries.
+listing of the directory, so it is absent there when the directory holds more than 10,000 entries;
+the index then links from `name`, as before. A page other than a complete first one reads the
+directory's listing (up to that limit) once more for the names.
 
 **Equal names.** `name` need not be unique within a listing; clients that need unique names
 (FUSE, tools) resolve collisions over the complete listing: an entry whose `name` occurs more
@@ -739,7 +747,9 @@ hooks. It translates into SQL; what does not translate is refused when the catal
 assigned at rooms (see [Rooms and placements](#rooms-and-placements)), and a filter never grants or
 takes a right. A **query** over the API or from module code (`where` of `query`) may follow one
 reference to `%me` but no longer paths (`query.path_not_allowed`), also not inside a named filter it
-refers to: paths in queries could reveal objects the caller cannot read. For the same reason values of
+combines with other terms: paths in queries could reveal objects the caller cannot read. A `where`
+that is one named filter alone (`@ns:name`, or `@name` of the type's module) is checked as the
+catalog declares it and may follow references: the catalog is signed and reviewed. For the same reason values of
 other type parts of the object (supertype, host and attached types, their texts) count in a query, and
 in the attribute filter of `find`, only where the caller may read that part; elsewhere they are
 absent. Module code can ask `query` for the references of each result with `"references": true`.
@@ -901,9 +911,11 @@ They keep their own placements in addition.
   action, and a placement of the part's own counts only with rights on the part's type there.
   Lists, batches, ends and views decide exactly as a single read does.
 * Parts of the same type as their whole (a task in a task, over a reference from a type to
-  itself) nest at most four levels below the topmost whole of that type, as far as rights reach:
-  a link that would put a part (or the parts below it) deeper is refused with 409
-  `partOf.too_deep` (`params.reference`, `max`). Parts of other types below them do not count.
+  itself) nest at most four levels below the topmost whole of that type (the depth to which
+  rights are inherited): a link that would put a part (or the parts below it) deeper is refused
+  with 409 `partOf.too_deep` (`params.reference`, `max`). Parts of other types below them do not
+  count. The check counts links, whoever may read them. Existing chains that are already deeper
+  stay; only new links are checked.
 
 ### Rights
 

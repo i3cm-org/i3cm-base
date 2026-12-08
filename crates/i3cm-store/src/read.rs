@@ -102,7 +102,7 @@ pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at
 /// (`@name`) as the catalog declares it (it may follow references), anything else as a free query.
 pub(crate) fn query_origin_of(expr: &str) -> i3cm_core::paths::Origin {
     let w = expr.trim();
-    if w.len() > 1 && w.starts_with('@') && w[1..].chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '.' | '-')) {
+    if w.len() > 1 && w.starts_with('@') && w[1..].chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '-')) {
         i3cm_core::paths::Origin::Catalog
     } else {
         i3cm_core::paths::Origin::Query
@@ -596,9 +596,10 @@ impl Store {
     /// Objects of a type matching a filter expression (the language of an aspect's `where`),
     /// inside an open order; only readable objects, ordered by id, paged by key (`after`).
     /// Returns the objects and the id to continue after, if there may be more.
-    #[allow(clippy::too_many_arguments)]
+    ///
     /// An expression that is one named filter of the catalog alone is checked as the catalog
     /// declares it (it may follow references); any other expression is a free query.
+    #[allow(clippy::too_many_arguments)]
     pub async fn query_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, expr: &str, after: Option<Uuid>, limit: i64, lang: &str) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
         self.query_origin(c, ctx, t, expr, query_origin_of(expr), after, limit, lang).await
     }

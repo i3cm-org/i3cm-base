@@ -41,6 +41,8 @@ struct State {
     to_freeze: crate::order::Freezing,
     /// Groups whose membership limits this order has already checked.
     limits_checked: BTreeSet<Uuid>,
+    /// Rooms and wholes taken from model objects: errors never name them.
+    unnamed: BTreeSet<Uuid>,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.
@@ -265,6 +267,7 @@ impl Session {
             bumped: st.bumped,
             to_freeze: st.to_freeze,
             searched: st.searched,
+            unnamed: st.unnamed,
         };
         let mut res = ex.apply(op).await;
         // rights an assignment gives or ends act at once within the order (module code that runs
@@ -280,7 +283,7 @@ impl Session {
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, searched: ex.searched, limits_checked: ex.limits_checked };
+        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, searched: ex.searched, limits_checked: ex.limits_checked, unnamed: ex.unnamed };
         res?;
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -373,6 +376,7 @@ impl Session {
                 bumped: st.bumped,
                 to_freeze: st.to_freeze,
                 searched: BTreeSet::new(),
+                unnamed: st.unnamed,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause

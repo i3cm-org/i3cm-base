@@ -81,6 +81,9 @@ fn test_cat() -> Catalog {
     c.types.push(serde_json::from_value(receipt).unwrap());
     c.types.push(ty("t:Stamp", json!([at("ink", "string")]), &["t:Scan"]));
     c.types.push(ty("t:Page", json!([at("n", "int")]), &[]));
+    // a binder holds at most one sheet as its part
+    c.types.push(ty("t:Binder", json!([at("label", "string")]), &[]));
+    c.types.push(ty("t:Sheet", json!([at("n", "int")]), &[]));
     // a type that brings an assignment along: attaching it must not make an object one
     let mut granting: serde_json::Value = serde_json::to_value(ty("t:Granting", json!([at("note", "string")]), &[]) as i3cm_core::catalog::TypeDef).unwrap();
     granting["brings"] = json!(["base:Assignment"]);
@@ -112,6 +115,8 @@ fn test_cat() -> Catalog {
     });
     // pages are parts of a scan (deleted and moved with it)
     c.references.push(serde_json::from_value(json!({"name": "t:Page.scan", "holder": {"type": "t:Page", "end": "scan", "min": 0, "max": 1}, "target": {"type": "t:Scan", "end": "pages", "min": 0, "max": null},
+        "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
+    c.references.push(serde_json::from_value(json!({"name": "t:Sheet.binder", "holder": {"type": "t:Sheet", "end": "binder", "min": 0, "max": 1}, "target": {"type": "t:Binder", "end": "sheets", "min": 0, "max": 1},
         "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
     // a scan attached to another scan as its part (both with content: the part is guarded by an
     // office lock of the whole, but holds no lock of its own)
@@ -4771,7 +4776,7 @@ async fn create_like_a_model_object() {
         let (store, cl, ctx) = (&env.store, &cl, ctx.clone());
         let x: Uuid = x.parse().unwrap();
         let fallback: Option<Uuid> = fallback.map(|f| f.parse().unwrap());
-        async move { store.may_on_with(&***cl, &ctx, x, Art::Create, Some("t:Page"), fallback).await.unwrap() }
+        async move { store.may_on_with(&***cl, &ctx, x, Art::Create, Some("t:Page"), i3cm_store::CreateOn::Like(fallback)).await.unwrap() }
     };
     assert!(!may(&uctx, &m2, None).await, "no create in the model's other room");
     assert!(may(&actx, &m, None).await, "the admin");
@@ -4794,6 +4799,83 @@ async fn create_like_a_model_object() {
     assert!(may(&uctx, &q, None).await, "rooms and whole of its own");
     let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": q, "sameWholeAs": q, "types": {"t:Page": {"n": 31}}}])).await;
     assert_eq!(code, 200, "the order agrees: {r}");
+    // a deleted fallback room: the order says room.unknown, so may says false
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "g", "room": root, "types": {"base:Room": {"name": "gone"}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    let gone = r["created"]["g"].as_str().unwrap().to_string();
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "delete", "id": gone}])).await;
+    assert_eq!(code, 200, "{r}");
+    assert!(!may(&actx, &lone, Some(&gone)).await, "a deleted fallback room");
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": {"of": lone, "fallback": gone}, "types": {"t:Page": {"n": 32}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (404, Some("room.unknown")), "the order agrees: {r}");
+    // other keys beside `of` and `fallback` are refused
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": {"of": m, "fallbak": c}, "types": {"t:Page": {"n": 33}}}])).await;
+    assert_eq!(code, 400, "{r}");
+    // create@A+B beside an object means the same as for one type
+    let both = |ctx: &i3cm_store::Ctx, x: &str, on: i3cm_store::CreateOn| {
+        let (store, cl, ctx) = (&env.store, &cl, ctx.clone());
+        let x: Uuid = x.parse().unwrap();
+        async move { store.may_on_with(&***cl, &ctx, x, Art::Create, Some("t:Scan+t:Stamp"), on).await.unwrap() }
+    };
+    assert!(both(&actx, &m, i3cm_store::CreateOn::Like(None)).await, "rooms and whole of the model");
+    assert!(!both(&actx, &lone, i3cm_store::CreateOn::Like(None)).await, "no room of its own");
+    assert!(both(&actx, &lone, i3cm_store::CreateOn::Like(Some(c.parse().unwrap()))).await, "the fallback");
+    // components built against WIT 0.9.0 and older keep the old meaning: the rooms the object
+    // lies in, those through its whole included; a room only when it is readable
+    let old = |ctx: &i3cm_store::Ctx, x: &str| {
+        let (store, cl, ctx) = (&env.store, &cl, ctx.clone());
+        let x: Uuid = x.parse().unwrap();
+        async move { store.may_on(&***cl, &ctx, x, Art::Create, Some("t:Page")).await.unwrap() }
+    };
+    assert!(old(&actx, &lone).await, "in the whole's room, as before");
+    assert!(!old(&uctx, &d).await, "an unreadable room, as before");
+    assert!(old(&uctx, &m).await, "beside the model in work, no whole asked for");
+    assert!(both(&actx, &lone, i3cm_store::CreateOn::Places).await, "create@A+B as before");
+}
+
+/// `sameWholeAs` alone creates where a create without `room` does; a violation the whole takes
+/// at the end of the order is reported without naming it.
+#[tokio::test]
+async fn create_like_a_model_object_keeps_the_whole_unnamed() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let post = |ops: Value| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let (code, v) = post(json!([
+        {"op": "create", "ref": "r", "room": root, "types": {"base:Room": {"name": "binders"}}},
+        {"op": "create", "ref": "b", "room": "r", "types": {"t:Binder": {"label": "one"}}},
+        {"op": "create", "ref": "s", "room": "r", "types": {"t:Sheet": {"n": 1}}},
+        {"op": "link", "reference": "t:Sheet.binder", "from": "s", "to": "b"},
+        {"op": "create", "ref": "w", "room": "r", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "m", "room": "r", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "m", "to": "w"}
+    ]))
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (r, b, s, m) = (id("r"), id("b"), id("s"), id("m"));
+    // the binder holds one sheet: a second one through sameWholeAs breaks its end
+    let (code, e) = post(json!([{"op": "create", "ref": "n", "sameRoomsAs": s, "sameWholeAs": s, "types": {"t:Sheet": {"n": 2}}}])).await;
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("integrity.violated")), "{e}");
+    let text = e.to_string();
+    assert!(!text.contains(&b) && !text.contains(&r), "neither the whole nor the room is named: {e}");
+    assert_eq!(e["params"]["unnamed"], json!("1"), "{e}");
+    // sameWholeAs alone: created where a create without `room` is (the root room), in the
+    // whole's rooms through it
+    let (code, c) = post(json!([{"op": "create", "ref": "n", "sameWholeAs": m, "types": {"t:Page": {"n": 2}}}])).await;
+    assert_eq!(code, 200, "{c}");
+    let n = c["created"]["n"].as_str().unwrap();
+    let view: Value = http.get(format!("{base}/v1/objects/{n}")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    let pl = view["placements"].as_array().unwrap();
+    assert!(pl.contains(&json!({"room": root.to_string(), "origin": "own"})) && pl.contains(&json!({"room": r, "origin": "whole"})), "{view}");
 }
 
 /// `room_grant` agrees with a recomputation from the assignment objects.

@@ -1161,6 +1161,48 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
 impl Host for HostState {}
 
 impl HostState {
+    /// `may` of every WIT version: `on` says what `create@ns:Type` on an object that is not a
+    /// room asks (0.10.0: as a create like that object, with `fallback`; older: in its rooms).
+    async fn may_as(&mut self, s: Resource<ConnRep>, id: String, art: String, on: i3cm_store::CreateOn, fallback: Option<String>) -> wasmtime::Result<std::result::Result<bool, String>> {
+        let c = self.conn(&s)?;
+        // "write" or "write@ns:Type": the right on the whole object or on one of its types
+        let (art, only): (String, Option<String>) = match art.split_once('@') {
+            Some((a, t)) => (a.to_string(), Some(t.to_string())),
+            None => (art, None),
+        };
+        use i3cm_core::catalog::Art;
+        let Some(art) = Art::parse(&art).filter(|a| matches!(a, Art::Read | Art::Write | Art::Remove | Art::Delete | Art::Create | Art::Freeze | Art::Derive | Art::History)) else {
+            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove, delete, freeze, derive, history or create@ns:Type").with("art", art))));
+        };
+        // create names the type: create@ns:Type
+        if art == Art::Create && only.is_none() {
+            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for create with a type: create@ns:Type").with("art", "create"))));
+        }
+        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Ok(false)) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        // the fallback room: an id, or the path of a room of this module (as in `order`); it
+        // counts for create only
+        let fallback = match fallback.as_deref().map(str::trim).filter(|f| !f.is_empty() && art == Art::Create) {
+            None => None,
+            Some(f) => match Uuid::parse_str(f) {
+                Ok(u) => Some(u),
+                Err(_) => match self.order.store.module_rooms_on(sess.client(), c.ctx.tenant, &c.module).await {
+                    Ok(rooms) => match rooms.get(f) {
+                        Some(u) => Some(*u),
+                        None => return Ok(Err(err(BaseError::invalid("room.unknown", "the fallback room is neither a room id nor a room of this module").with("room", f)))),
+                    },
+                    Err(e) => return Ok(Err(err(e))),
+                },
+            },
+        };
+        let on = match on {
+            i3cm_store::CreateOn::Like(_) => i3cm_store::CreateOn::Like(fallback),
+            places => places,
+        };
+        Ok(self.order.store.may_on_with(sess.client(), &c.ctx, uid, art, only.as_deref(), on).await.map_err(err))
+    }
+
     async fn order_inner(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if !c.writable {
@@ -1228,7 +1270,7 @@ impl HostState {
         }
         let mut created = Map::new();
         // `room` may name a room of this module
-        let named = ops.iter().any(|o| matches!(o, Op::Create { room: Some(r), .. } | Op::Create { same_rooms_as: Some(SameRooms::WithFallback { fallback: Some(r), .. }), .. } | Op::Move { room: r, .. } | Op::Place { room: r, .. } | Op::Remove { room: r, .. } if Uuid::parse_str(r).is_err()));
+        let named = ops.iter().any(|o| matches!(o, Op::Create { room: Some(r), .. } | Op::Create { same_rooms_as: Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { fallback: Some(r), .. })), .. } | Op::Move { room: r, .. } | Op::Place { room: r, .. } | Op::Remove { room: r, .. } if Uuid::parse_str(r).is_err()));
         let ops: Vec<Op> = if named {
             let rooms = {
                 let g = self.order.session.lock().await;
@@ -1242,8 +1284,8 @@ impl HostState {
                 .map(|o| match o {
                     Op::Create { local, room: Some(r), types, same_rooms_as, same_whole_as } if rooms.contains_key(&r) => Op::Create { local, room: Some(rooms[&r].to_string()), types, same_rooms_as, same_whole_as },
                     // the fallback room of `sameRoomsAs` may be named like `room`
-                    Op::Create { local, room, types, same_rooms_as: Some(SameRooms::WithFallback { of, fallback: Some(f) }), same_whole_as } if rooms.contains_key(&f) => {
-                        Op::Create { local, room, types, same_rooms_as: Some(SameRooms::WithFallback { of, fallback: Some(rooms[&f].to_string()) }), same_whole_as }
+                    Op::Create { local, room, types, same_rooms_as: Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of, fallback: Some(f) })), same_whole_as } if rooms.contains_key(&f) => {
+                        Op::Create { local, room, types, same_rooms_as: Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of, fallback: Some(rooms[&f].to_string()) })), same_whole_as }
                     }
                     Op::Move { id, room, from } if rooms.contains_key(&room) || from.as_ref().is_some_and(|f| rooms.contains_key(f)) => {
                         let named = |r: String| rooms.get(&r).map(|u| u.to_string()).unwrap_or(r);
@@ -1689,38 +1731,7 @@ impl HostConnection for HostState {
     }
 
     async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String, fallback: Option<String>) -> wasmtime::Result<std::result::Result<bool, String>> {
-        let c = self.conn(&s)?;
-        // "write" or "write@ns:Type": the right on the whole object or on one of its types
-        let (art, only): (String, Option<String>) = match art.split_once('@') {
-            Some((a, t)) => (a.to_string(), Some(t.to_string())),
-            None => (art, None),
-        };
-        use i3cm_core::catalog::Art;
-        let Some(art) = Art::parse(&art).filter(|a| matches!(a, Art::Read | Art::Write | Art::Remove | Art::Delete | Art::Create | Art::Freeze | Art::Derive | Art::History)) else {
-            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove, delete, freeze, derive, history or create@ns:Type").with("art", art))));
-        };
-        // create names the type: create@ns:Type
-        if art == Art::Create && only.is_none() {
-            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for create with a type: create@ns:Type").with("art", "create"))));
-        }
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Ok(false)) };
-        let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        // the fallback room: an id, or the path of a room of this module (as in `order`)
-        let fallback = match fallback.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
-            None => None,
-            Some(f) => match Uuid::parse_str(f) {
-                Ok(u) => Some(u),
-                Err(_) => match self.order.store.module_rooms_on(sess.client(), c.ctx.tenant, &c.module).await {
-                    Ok(rooms) => match rooms.get(f) {
-                        Some(u) => Some(*u),
-                        None => return Ok(Err(err(BaseError::invalid("room.unknown", "the fallback room is neither a room id nor a room of this module").with("room", f)))),
-                    },
-                    Err(e) => return Ok(Err(err(e))),
-                },
-            },
-        };
-        Ok(self.order.store.may_on_with(sess.client(), &c.ctx, uid, art, only.as_deref(), fallback).await.map_err(err))
+        self.may_as(s, id, art, i3cm_store::CreateOn::Like(None), fallback).await
     }
 
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -1829,7 +1840,7 @@ impl v06::i3cm::module::host::HostConnection for HostState {
         HostConnection::generator(self, s, request).await
     }
     async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        HostConnection::may(self, s, id, art, None).await
+        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None).await
     }
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
@@ -1883,7 +1894,7 @@ impl v07::i3cm::module::host::HostConnection for HostState {
         HostConnection::generator(self, s, request).await
     }
     async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        HostConnection::may(self, s, id, art, None).await
+        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None).await
     }
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
@@ -1950,7 +1961,7 @@ impl v08::i3cm::module::host::HostConnection for HostState {
         HostConnection::generator(self, s, request).await
     }
     async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        HostConnection::may(self, s, id, art, None).await
+        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None).await
     }
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
@@ -2017,7 +2028,7 @@ impl v09::i3cm::module::host::HostConnection for HostState {
         HostConnection::generator(self, s, request).await
     }
     async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        HostConnection::may(self, s, id, art, None).await
+        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None).await
     }
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await

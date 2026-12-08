@@ -230,7 +230,7 @@ pub struct ObjectView {
     /// Every room the object lies in that the reader may read (0.12).
     #[serde(default)]
     pub rooms: Vec<Uuid>,
-    /// Per readable room, why the object lies there: `own` or `whole` (0.12.1).
+    /// Per readable room, why the object lies there: `own` or `whole` (0.12.2).
     #[serde(default)]
     pub placements: Vec<Placement>,
     pub deleted: bool,
@@ -330,7 +330,7 @@ pub struct AspectNode {
     /// Name in paths by the aspect's fallback rule, used when names collide.
     #[serde(rename = "fallbackName", default)]
     pub fallback_name: Option<String>,
-    /// Name in paths with collisions resolved as FUSE shows the entry (`Plan ~2`; 0.12.1).
+    /// Name in paths with collisions resolved as FUSE shows the entry (`Plan ~2`; 0.12.2).
     #[serde(rename = "pathName", default)]
     pub path_name: Option<String>,
     /// Bytes of the file; for a node: of its index.

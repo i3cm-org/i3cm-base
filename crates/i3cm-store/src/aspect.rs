@@ -808,11 +808,11 @@ impl Store {
         let (offset, limit, after) = (page.offset, page.limit, page.after.clone());
         let (mut out, paged) = if is_builtin(aspect) { self.builtin_children(ctx, &nav, aspect, node, lang, page).await? } else { self.children_raw(ctx, &nav, aspect, node, lang, page).await? };
         // a short listing is complete before it is cut to the page: its names come from it
-        let mut names = None;
+        let mut names: Option<Option<HashMap<String, String>>> = None;
         if !paged {
             if path_names {
                 Self::set_names(&mut out);
-                names = Some(Self::path_names_of(&out));
+                names = Some((out.len() <= MAX_PATH_NAMED).then(|| Self::path_names_of(&out)));
             }
             // short listings: keyset by position of the given node, else offset
             let skip = match after.as_deref().and_then(|a| out.iter().position(|n| n.node == a)) {
@@ -820,11 +820,15 @@ impl Store {
                 None => offset.max(0) as usize,
             };
             out = out.into_iter().skip(skip).take(limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) as usize).collect();
+        } else if path_names && offset <= 0 && after.is_none() && (out.len() as i64) < limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) {
+            // the first page holds the whole listing: no second read for the names
+            Self::set_names(&mut out);
+            names = Some(Some(Self::path_names_of(&out)));
         }
         Self::set_names(&mut out);
         if path_names {
             let names = match names {
-                Some(n) => Some(n),
+                Some(n) => n,
                 None => self.path_names_below(ctx, &nav, aspect, node, lang, MAX_PATH_NAMED).await?,
             };
             if let Some(names) = names {

@@ -284,9 +284,10 @@ carrier writes with the locks and expected versions of the order that called it.
 
 The WIT package is `i3cm:module@0.10.0` (kernel 0.12.2): `may` takes a third parameter, the
 fallback room of `create@ns:Type` asked on a model object (`option<string>`: a room id or the path of
-a room of the module; an unknown path is `room.unknown`). Components built against `0.9.0` keep
-running (`wit/compat/module-0.9.0.wit`); their `may` asks without a fallback. 0.9.0 (kernel 0.12)
-adds `search`. In 0.8.0 (also kernel 0.12)
+a room of the module; an unknown path is `room.unknown`; other arts ignore it), and
+`create@ns:Type` on an object that is not a room has a **changed meaning** (below). Components built
+against `0.9.0` and older keep running (`wit/compat/module-0.9.0.wit`) with the meaning of `may` they
+were built for. 0.9.0 (kernel 0.12) adds `search`. In 0.8.0 (also kernel 0.12)
 files travel as pickup tickets, `content-ticket` is new, and worker inputs and outputs name
 `ticket`. Components built against `i3cm:module@0.8.0`, `0.7.0` (`call-data`, `run-worker`,
 `aspect-data`) and `0.6.x` keep running unchanged (the kernel offers `wit/compat/module-0.8.0.wit`,
@@ -302,18 +303,29 @@ checks what a move checks, the object's parts included.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
 schedule) with its code in Rust (`wit-bindgen`). `may(id, "create@ns:A+ns:B")` asks whether one object
 carrying all the types named may be created at once, in the room asked for or beside the object asked
-for: create on each type, a type needing a host finds it among the others, as for one type below.
+for: create on each type, a type needing a host finds it among the others, as for one type below
+(also beside an object, with the fallback room and the whole).
 `may(id, "create@ns:Type")` answers what an order would: a type that needs a host (`@requires`,
 `@requiresAll`) is only ever attached, so on an object that meets the requirement it asks whether
 the type may be attached there (`false` if it is attached already), and on any other object or
-room `false`; a type of its own asks, on a room, whether it may be created in it (also when the
-identity cannot read the room: the order does not read it either), and on another object whether
-a `create` with `sameRoomsAs` and `sameWholeAs` of that object would succeed (e.g. the next task
-beside a completed one): create in each room the object lies in of its own, else in the fallback
-room (third parameter, 0.10.0; without one such an object gives `false`), and write on the
-object's whole, which must not be frozen nor take the new part deeper than four levels. The
-object must be readable. Since kernel 0.12.2 this holds for components of every WIT version; before,
-`may` asked for the object's room only. Both need create on the type and on each further type whose rows get a required attribute
+room `false`. A type of its own asks, on a room, whether it may be created in it. On another
+object (e.g. the next task beside a completed one) the meaning depends on the WIT version the
+component was built against:
+
+* **0.10.0 (changed meaning):** whether a `create` with `sameRoomsAs` and `sameWholeAs` of that
+  object would succeed: create in each room the object lies in of its own, else in the fallback room
+  (without one, such an object gives `false`), and write on each of its wholes, which must not be
+  frozen nor take the new part deeper than four levels. The object must be readable. On a room it
+  answers also when the identity cannot read the room, as an order creating there does: `may`
+  reveals no more than the order would.
+* **0.9.0 and older:** whether the type may be created in the rooms that object lies in (its own and
+  those through a whole); a room must be readable. This is the meaning these components were built
+  for, and it stays.
+
+`may` checks rights; an order checks more, so it can still refuse where `may` said `true`: the rules
+of a module's park rooms (writing there is the carrier's), the end state of the order (cardinalities,
+required references, preconditions: for `sameWholeAs` the whole may already hold the most parts its
+end allows), content leases and the `before` hooks of modules. Both need create on the type and on each further type whose rows get a required attribute
 (a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
 an object it cannot read at all gives `false`. With `+`, a type needing a host also finds it
@@ -494,7 +506,7 @@ Both write `dist/i3cm-wit-<version>.tar.gz` and `dist/i3cm-wit-<version>.tar.gz.
 | `wit/module.wit` | the current world `i3cm:module` |
 | `wit/worker/worker.wit` | the world `i3cm:worker` (see [workers.md](workers.md)) |
 | `wit/compat/` | older versions of `i3cm:module` the kernel still offers |
-| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.9.0  wit/module.wit` |
+| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.10.0  wit/module.wit` |
 | `SHA256SUMS` | the checksum of every file above |
 
 The `wit/` tree is the one of the kernel repo, unchanged. The archive is reproducible (files

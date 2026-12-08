@@ -46,23 +46,28 @@ pub struct Order {
 #[serde(untagged)]
 pub enum SameRooms {
     Of(String),
-    WithFallback {
-        of: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fallback: Option<String>,
-    },
+    WithFallback(SameRoomsOf),
+}
+
+/// `{"of": id, "fallback": room}` of `sameRoomsAs`; other keys are refused.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SameRoomsOf {
+    pub of: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
 
 impl SameRooms {
     pub fn of(&self) -> &str {
         match self {
-            SameRooms::Of(x) | SameRooms::WithFallback { of: x, .. } => x,
+            SameRooms::Of(x) | SameRooms::WithFallback(SameRoomsOf { of: x, .. }) => x,
         }
     }
     pub fn fallback(&self) -> Option<&str> {
         match self {
             SameRooms::Of(_) => None,
-            SameRooms::WithFallback { fallback, .. } => fallback.as_deref(),
+            SameRooms::WithFallback(w) => w.fallback.as_deref(),
         }
     }
 }
@@ -357,6 +362,9 @@ pub(crate) struct Exec<'a> {
     /// their cardinalities are checked on the end state.
     pub(crate) ends: BTreeSet<Uuid>,
     pub(crate) detached: BTreeSet<Uuid>,
+    /// Rooms and wholes taken from model objects (`sameRoomsAs`, `sameWholeAs`): errors,
+    /// also those of the end state, never name them.
+    pub(crate) unnamed: BTreeSet<Uuid>,
     pub(crate) links: Vec<Uuid>,
     /// Links ended in this order.
     pub(crate) unlinked: Vec<Uuid>,
@@ -429,7 +437,6 @@ pub(crate) fn part_too_deep(def: &RefDef) -> BaseError {
     BaseError::conflict("partOf.too_deep", "parts of the same type nest at most four levels below the topmost whole")
         .with("reference", def.name.clone())
         .with("max", i3cm_core::catalog::INHERIT_DEPTH)
-        .hint("attach the part to a whole higher up, or keep it on its own")
 }
 
 fn denied(art: Art, t: &str) -> BaseError {
@@ -1466,8 +1473,7 @@ impl Exec<'_> {
         }
         match sr.fallback() {
             Some(f) => Ok((vec![self.resolve(f)?], vec![])),
-            None => Err(BaseError::conflict("create.no_rooms", "the model object lies in no room of its own")
-                .hint("give a fallback room: \"sameRoomsAs\": {\"of\": \"<id>\", \"fallback\": \"<room>\"}")),
+            None => Err(BaseError::conflict("create.no_rooms", "the model object lies in no room of its own")),
         }
     }
 
@@ -1509,10 +1515,11 @@ impl Exec<'_> {
                 match cands.as_slice() {
                     [one] => one.clone(),
                     _ => {
-                        return Err(BaseError::invalid("create.no_part_reference", "the new object cannot be a part of the model object's whole over one reference").with("reference", name).hint("create the object without `sameWholeAs` and link it yourself"));
+                        return Err(BaseError::invalid("create.no_part_reference", "the new object cannot be a part of the model object's whole over one reference").with("reference", name));
                     }
                 }
             };
+            self.unnamed.insert(w);
             let r = self.link(&reference, &id.to_string(), &w.to_string(), &None).await;
             hide_ids(r, &[w])?;
         }
@@ -1611,7 +1618,9 @@ impl Exec<'_> {
             self.check_content_lease(&all).await?;
         }
         // parts of the same type (a task in a task) nest at most as deep as rights reach
-        if def.part_of && !self.store.part_depth_ok(self.tx, tenant, &def, Some(a), b).await? {
+        // an object new in this order has no parts of its own yet
+        let part = (!self.new_objects.contains(&a)).then_some(a);
+        if def.part_of && !self.store.part_depth_ok(self.tx, tenant, &def, part, b).await? {
             return Err(part_too_deep(&def));
         }
         let rid = Uuid::new_v4();
@@ -1642,7 +1651,7 @@ impl Exec<'_> {
         let brought = self.m.implied_closure_in(&bringing, &self.ctx.inactive);
         // a room lies in one parent, an assignment in one room
         if rooms.len() > 1 && (self.m.set_is_a(&brought, ASSIGNMENT) || brought.contains(ROOM)) {
-            return Err(BaseError::invalid("create.one_room", "a room or an assignment lies in exactly one room").hint("create it with `room`"));
+            return Err(BaseError::invalid("create.one_room", "a room or an assignment lies in exactly one room"));
         }
         if self.m.set_is_a(&brought, ASSIGNMENT) {
             self.check_park_grant(room).await?;
@@ -1739,12 +1748,13 @@ impl Exec<'_> {
                 // the rooms: given, those of a model object (never named in an answer), or the root
                 let (rooms, hidden) = match (room, same_rooms_as) {
                     (Some(_), Some(_)) => {
-                        return Err(BaseError::invalid("create.room_and_same_rooms", "give either `room` or `sameRoomsAs`, not both").hint("drop `room` to take the rooms of the model object"));
+                        return Err(BaseError::invalid("create.room_and_same_rooms", "give either `room` or `sameRoomsAs`, not both"));
                     }
                     (_, Some(sr)) => self.same_rooms(sr).await?,
                     (Some(r), None) => (vec![self.resolve(r)?], vec![]),
                     (None, None) => (vec![self.ctx.root], vec![]),
                 };
+                self.unnamed.extend(hidden.iter().copied());
                 let r = self.create_in(id, &rooms, types).await;
                 hide_ids(r, &hidden)?;
                 if let Some(m) = same_whole_as {
@@ -2753,7 +2763,14 @@ impl Exec<'_> {
         if violations.is_empty() {
             Ok(())
         } else {
-            Err(BaseError::conflict("integrity.violated", "the end state violates integrity rules").with("violations", Value::Array(violations)))
+            // a violation at a room or whole taken from a model object is reported without it
+            let mut e = BaseError::conflict("integrity.violated", "the end state violates integrity rules");
+            let n = violations.len();
+            violations.retain(|v| v.get("object").and_then(|o| o.as_str()).and_then(|o| Uuid::parse_str(o).ok()).is_none_or(|o| !self.unnamed.contains(&o)));
+            if violations.len() < n {
+                e = e.with("unnamed", (n - violations.len()).to_string());
+            }
+            Err(e.with("violations", Value::Array(violations)))
         }
     }
 }

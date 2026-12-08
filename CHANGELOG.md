@@ -9,15 +9,24 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Create like another object:** `create` (in orders, module code and `POST /v1/objects`) takes
   `sameRoomsAs` (`"<id>"` or `{"of", "fallback"}`) and `sameWholeAs`: the new object lies in the
   rooms the model object lies in of its own (`create` checked in each, else the fallback room,
-  else 409 `create.no_rooms`) and becomes a part of its whole, with the caller's rights; errors
-  never name those rooms or the whole. New errors `create.room_and_same_rooms`,
-  `create.no_part_reference`, `create.one_room`.
-- **WIT `i3cm:module@0.10.0`:** `may` takes a fallback room. `may(id, "create@ns:Type")` on an
-  object that is no room now answers whether a create with `sameRoomsAs` and `sameWholeAs` of it
-  would succeed (for components of every WIT version), and on a room as the order would, also when
-  the room is not readable. Components built against 0.9.0 and older keep running.
+  else 409 `create.no_rooms`) and becomes a part of its whole (or each whole), with the caller's
+  rights; `sameWholeAs` alone creates where a create without `room` does. Errors never name those
+  rooms or the whole: end-state violations at them are left out and counted in `params.unnamed`.
+  New errors (400) `create.room_and_same_rooms`, `create.no_part_reference`, `create.one_room`.
+- **WIT `i3cm:module@0.10.0`:** `may` takes a third parameter, a fallback room (an id or a room
+  path of the module). Components built against 0.9.0 and older keep running, with the meaning of
+  `may` they were built for.
+- **Changed meaning of `may(id, "create@ns:Type")` in WIT 0.10.0** (also `create@A+B`): on an object
+  that is not a room it answers whether a `create` with `sameRoomsAs` and `sameWholeAs` of that
+  object would succeed: create in each room the object lies in of its own (else the fallback room;
+  without one, `false`), and write on each whole, which is not frozen and stays within the depth
+  limit. Before, it asked whether the type may be created in all rooms the object lies in, those
+  through a whole included. On a room it now also answers when the identity cannot read the room,
+  as an order does. Components built against 0.9.0 and older keep the old meaning; rebuild against
+  0.10.0 for the new one.
 - **Parts of the same type** (a task in a task) nest at most four levels below the topmost whole
-  of that type, as far as rights reach; a deeper link is refused with 409 `partOf.too_deep`.
+  of that type (the depth to which rights are inherited); a deeper link is refused with 409
+  `partOf.too_deep`. Existing deeper chains stay; only new links are checked.
 - **Named filters with paths from module code:** a `query` whose `where` is one named filter of
   the catalog alone may follow references as the catalog declares it; other expressions keep the
   restriction (`query.path_not_allowed`).
