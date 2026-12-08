@@ -86,6 +86,9 @@ pub struct Subject {
     /// The tenant's root room. Park rooms lie outside it: neither the guardian role nor rights at
     /// the root reach them, a block at the root does. Nil: no such distinction (the kernel).
     pub root: Uuid,
+    /// The person's own room (outside the tree, like a park room), where the kernel assigned
+    /// `base:self`; nil when there is none. Unlike park rooms, a block at the root does not reach it.
+    pub personal: Uuid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,8 +129,10 @@ impl Subject {
             return Decision::Allowed { carrier: self.account, profile: "guardian".into(), room };
         }
         let lies_below = |room: &Uuid| places.iter().any(|p| p.contains(room));
-        // a block at the root also covers the park rooms, which lie outside it
-        let blocked_at = |room: &Uuid| lies_below(room) || (!self.root.is_nil() && *room == self.root);
+        // a block at the root also covers the park rooms, which lie outside it, but not the
+        // person's own room
+        let personal = !self.personal.is_nil() && !places.is_empty() && places.iter().all(|p| p.contains(&self.personal));
+        let blocked_at = |room: &Uuid| lies_below(room) || (!self.root.is_nil() && *room == self.root && !personal);
         for c in &self.carriers {
             for r in self.rights.get(c).into_iter().flatten() {
                 if r.sign == Sign::Block && blocked_at(&r.room) && r.covers(art, type_name) {
@@ -270,6 +275,17 @@ mod tests {
         assert!(!rs.all);
         s.guardian = true;
         assert_eq!(s.room_sets(Art::Read, "x:T"), RoomSets { all: true, ..Default::default() });
+    }
+
+    #[test]
+    fn a_block_at_the_root_does_not_reach_the_own_room() {
+        let f = fx();
+        let mut s = Subject { account: f.me, carriers: vec![f.me], root: f.root, personal: f.sub, ..Default::default() };
+        s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::Read], &["x:S"], f.sub), r(Sign::Block, &[Art::Read], &["*"], f.root)]);
+        assert!(s.may(Art::Read, "x:S", &one(&[f.sub])), "the own room lies outside the root");
+        // a park room (any other room outside the tree) is covered by the block
+        s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::Read], &["x:S"], f.other), r(Sign::Block, &[Art::Read], &["*"], f.root)]);
+        assert!(!s.may(Art::Read, "x:S", &one(&[f.other])));
     }
 
     #[test]

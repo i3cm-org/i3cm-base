@@ -14,6 +14,10 @@ base-GroupMembership-name = Gruppenzugehörigkeit
 base-GroupMembership-description = Zugehörigkeit zu einer Gruppe
 base-Room-name = Raum { $name }
 base-Room-description = Raum
+base-PersonSettings-name = Einstellungen
+base-PersonSettings-description = Einstellungen einer Person für ein Modul
+base-ModuleConfig-name = Konfiguration
+base-ModuleConfig-description = Konfiguration eines Moduls im Mandanten
 
 ## Built-in views
 base--label-_id = Nach Kennung

@@ -176,3 +176,20 @@ Each look is recorded in the audit (`park.read`); the further pages of a list (`
 the previous page) within ten minutes count as one look. More than sixty looks of one account in a
 minute are refused with `park.rate` (429). Each server process counts on its own: where an instance
 runs several containers, an account gets up to sixty looks a minute from each of them.
+
+## Settings of people
+
+Each person has an own room, made at the first time the person saves settings: a room outside the
+tree under the root, like a park room, where the kernel assigns the person the profile `base:self`
+(read, write, create and history on the settings of every module). It holds the person's settings
+only, one object per module. A tenant administrator does not reach it: not as a guardian, not
+with rights or a block at the root, not through the look into park rooms. Assigning a profile there, or
+`base:self` anywhere, is `grant.reserved`; nothing is placed into or out of the room
+(`room.park_boundary`). Deleting a person's account deletes the room and the settings with it;
+deactivating the account keeps them. Agents and drones have no settings.
+
+Settings are not secret from the operator: they are in the database and its backups. Credentials do
+not belong in them.
+
+A module's configuration in the tenant (its subtype of `base:ModuleConfig`, at most one object) is
+an ordinary object in a room of the module; the module's profiles say who changes it.

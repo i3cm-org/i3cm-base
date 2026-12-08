@@ -109,6 +109,25 @@ impl Guest for Example {
             // 0.9: a search with the rights of the handle
             #[cfg(feature = "v09")]
             "search" => conn.search(&args.to_string()),
+            // 0.9: the settings of the person who asks (none in schedules, after impersonate,
+            // for agents); with `asSystem` read through the module's carrier
+            #[cfg(feature = "v09")]
+            "mySettings" => {
+                let read = |c: &Connection| c.person_settings().map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)).unwrap_or(Value::Null);
+                let carrier = if args["asSystem"] == true { read(&conn.impersonate("system")?) } else { Value::Null };
+                Ok(json!({ "settings": read(conn), "asSystem": carrier }).to_string())
+            }
+            // before linking the configuration's color scheme: only a label will do
+            "checkScheme" => {
+                let other = args["other"].as_str().unwrap_or_default();
+                let ok = conn.get(other).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).is_some_and(|v| {
+                    v["types"].as_array().is_some_and(|ts| ts.iter().any(|t| t["type"] == "example:Label"))
+                });
+                if !ok {
+                    return Err(json!({ "error_id": "example.bad_scheme", "description": "the color scheme must be a label", "params": { "other": other } }).to_string());
+                }
+                Ok("{}".into())
+            }
             // 0.7: the data of an aspect node
             #[cfg(not(feature = "v06"))]
             "aspectData" => conn.aspect_data(args["aspect"].as_str().unwrap_or_default(), args["node"].as_str().unwrap_or_default()),

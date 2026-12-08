@@ -143,10 +143,10 @@ impl Store {
             locked.extend(new);
         }
         let ids: Vec<Uuid> = all.iter().copied().collect();
-        let rooms: i64 = tx.query_one("SELECT count(*) FROM module_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?.get(0);
+        let rooms: i64 = tx.query_one("SELECT (SELECT count(*) FROM module_room WHERE tenant_id=$1 AND room_id = ANY($2)) + (SELECT count(*) FROM person_room WHERE tenant_id=$1 AND room_id = ANY($2))", &[&tenant, &ids]).await.map_err(db)?.get(0);
         let root: Option<Uuid> = tx.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         if rooms > 0 || root.is_some_and(|r| all.contains(&r)) {
-            return Err(BaseError::invalid("purge.room_in_use", "the root room and rooms of modules cannot be purged")
+            return Err(BaseError::invalid("purge.room_in_use", "the root room, rooms of modules and the own rooms of people cannot be purged")
                 .hint("purge the objects inside instead"));
         }
         // a room that still holds objects or rooms (other than the purged ones) stays

@@ -28,6 +28,10 @@ pub struct Ctx {
     /// What the current order brings beyond its operations: locks it holds, expected versions,
     /// its idempotency key.
     pub order: OrderCtx,
+    /// The account made this request itself (a request over the API with its own token or
+    /// device), not module code acting on its own (schedules, generators, carriers): only then
+    /// does module code read the person's settings (`person-settings`).
+    pub requested: bool,
 }
 
 /// Per-order settings carried in the context (empty outside an order).
@@ -90,6 +94,10 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
         // other (deadlock): nothing was written, the order can simply be repeated
         if dbe.code().code() == "40P01" || dbe.code().code() == "55P03" {
             return BaseError::conflict("order.retry", "another order is changing the same objects").hint("repeat the order (with the same Idempotency-Key)");
+        }
+        // a second live configuration of a module in the tenant (the index of `catalog_ddl`)
+        if dbe.code().code() == "23505" && dbe.constraint().is_some_and(|c| c.ends_with("_config_one")) {
+            return BaseError::conflict("config.exists", "the module's configuration exists already in this tenant").hint("update the existing configuration object (GET /v1/modules/{module}/config)");
         }
         if dbe.code().code() == "23505" {
             return BaseError::conflict("value.not_unique", "value must be unique").with("constraint", dbe.constraint().unwrap_or("").to_string());
@@ -160,7 +168,12 @@ impl Store {
             let arts: Vec<Art> = Art::expand(&r.get::<_, Vec<String>>(2).iter().filter_map(|a| Art::parse(a)).collect::<Vec<_>>());
             // a right on a type applies to that type's part of every object carrying it, also
             // of objects of a subtype (their supertype part); never to the subtype's own part
-            let types: Vec<String> = r.get(3);
+            let mut types: Vec<String> = r.get(3);
+            // the person's own profile covers the settings of every module: base:PersonSettings
+            // and each subtype the catalog holds
+            if profile == i3cm_core::catalog::SELF_PROFILE {
+                types = types.iter().flat_map(|t| m.subtypes_closure(t)).collect::<BTreeSet<_>>().into_iter().collect();
+            }
             profile_rights.entry(profile.clone()).or_default().push(EffRight { sign, arts, types, room: fixed.unwrap_or_default(), profile });
         }
         // profiles of modules installed but not loaded give nothing, not even what they include
@@ -197,6 +210,10 @@ impl Store {
             let at: Option<Uuid> = if r.get::<_, bool>(3) { None } else { Some(lies) };
             if !off(&profile) && !subject.assigned_rooms.contains(&lies) {
                 subject.assigned_rooms.push(lies);
+            }
+            // the kernel assigns the person's own profile at the person's own room only
+            if profile == i3cm_core::catalog::SELF_PROFILE && carrier == account {
+                subject.personal = lies;
             }
             for x in expand(&profile) {
                 if off(&x) {
@@ -245,7 +262,7 @@ impl Store {
             .map(|r| (r.get(0), r.get(1), r.get(2)))
             .unwrap_or((false, None, None));
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
-        Ok(Ctx { tenant, subject, root, inactive, development, time_zone, search_configs, order: Default::default() })
+        Ok(Ctx { tenant, subject, root, inactive, development, time_zone, search_configs, order: Default::default(), requested: false })
     }
 
     /// Modules of the catalog that are neither default nor activated in the tenant.

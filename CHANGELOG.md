@@ -6,6 +6,29 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.1 (unreleased)
 
+- **Settings per person and module:** a module declares one subtype of `base:PersonSettings`; each
+  person's settings are an object of it in the person's own room, a room outside the tree made at
+  the first write, where the kernel assigns `base:self`. `GET /v1/settings`,
+  `GET`/`PUT /v1/settings/{module}` are shorthands; the object API, lists, views and the mount work
+  as for any object. Nobody else reaches the room: not the tenant administrator, the guardian role,
+  rights or blocks at the root or the park routes. Only settings lie there, one per module
+  (`personal.type_not_allowed`, `settings.exists`); assignments there are reserved
+  (`grant.reserved`); nothing crosses its boundary (`room.park_boundary`). Agents and drones have
+  none (`settings.not_person`). The room and the settings end with the account.
+- **Configuration of a module:** a module declares one subtype of `base:ModuleConfig`; the tenant
+  holds at most one live object of it (`config.exists`, also for two orders at once), read with
+  `GET /v1/modules/{module}/config`. `colorScheme` links the chosen color scheme; deleting the
+  target ends the link. typecat and the server refuse a second subtype in one module
+  (`settings.multiple`, `config.multiple`).
+- **Start color:** `export const color = { start: 7 }` in `module.ts` (an integer from 0,
+  `color.bad_start`); the catalog carries it, `GET /v1/modules` reports `color.start` (0 when not
+  given) with `settingsType` and `configType`.
+- **Profiles say who they are for:** `assign` (`person` by default, `account`, `data`) in
+  `module.ts`, checked (`profile.bad_assign`), reported by `GET /v1/profiles`.
+- **WIT `i3cm:module@0.9.0`:** `person-settings` gives module code the settings of the person who
+  made the request; none for agents, after `impersonate`, in schedules and generators.
+- **Example module:** a settings type, a configuration type with a hook on its color scheme, the
+  profile `configurator`, `color.start` 7 and the operation `mySettings` (0.9 build).
 - **Generators no longer rest over passing conflicts:** a run that meets `lock.held`,
   `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is logged as `conflict` and
   does not count toward the three failures that put a generator to rest. Occurrences of a module that

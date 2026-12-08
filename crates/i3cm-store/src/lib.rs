@@ -24,6 +24,7 @@ pub mod purge;
 pub mod schema;
 pub mod search;
 pub mod session;
+pub mod settings;
 pub mod sql;
 pub mod sync_gate;
 pub mod tenant;

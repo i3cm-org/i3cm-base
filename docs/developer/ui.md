@@ -1063,7 +1063,10 @@ content is shown there is not decided yet.
   own room, created at the first write. A module's `self` page can be one line,
   `<base-settings-form module="<ns>">`, a form built from the module's settings type, or its own
   component. Secrets do not belong in settings. A similar form, `<base-config-form>`, edits the
-  module's configuration object in the tenant on a `moduleadmin` page.
+  module's configuration object in the tenant on a `moduleadmin` page. The kernel's part is
+  there: the types `base:PersonSettings` and `base:ModuleConfig`, `GET`/`PUT /v1/settings/{module}`
+  and `GET /v1/modules/{module}/config` ([API](api.md#settings-of-a-person)); `GET /v1/modules`
+  names each module's `settingsType`, `configType` and `color.start`.
 * **Module console:** the Modules page shows, in three parts that load and fail on their own, the
   installed modules with activation (as today, the only place of activation), the installations
   of the tenant as objects with their state and next step (requested, fetching, waiting for a

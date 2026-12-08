@@ -736,3 +736,43 @@ test("pages: declared in module.ts, checked, with their templates", () => {
   assert.deepEqual(noMain.modules.find((x) => x.name === "x").pages.map((p) => p.name), ["setup", "prefs"]);
   assert.deepEqual(checkUi(noMain).map((i) => [i.error_id, i.severity]), [["page.no_main", "warning"]]);
 });
+
+test("settings, configuration, color start and profile assign", () => {
+  const head = (extra = "") => `export const module = { name: "x", requires: ["base"] as string[] };\nexport const rooms: string[] = ["xroom"];\n` +
+    `export const profiles = [{ name: "clerk", assign: "person", rights: [] }, { name: "bot", assign: "account", rights: [] }];\n` + extra;
+  const types = `import { ns, Ref } from "../../lib";\nimport { PersonSettings, ModuleConfig } from "../../base";\n` +
+    `@ns("x") export class Settings extends PersonSettings { notify?: boolean; }\n@ns("x") export class Config extends ModuleConfig { greeting?: string; }\n`;
+  const build = (moduleTs, typesTs = types) => buildCatalog(tmpTypes({
+    "base/module.ts": fs.readFileSync(path.join(typesDir, "base/module.ts"), "utf8"),
+    "base/index.ts": fs.readFileSync(path.join(typesDir, "base/index.ts"), "utf8"),
+    "base/parties.ts": fs.readFileSync(path.join(typesDir, "base/parties.ts"), "utf8"),
+    "base/rooms.ts": fs.readFileSync(path.join(typesDir, "base/rooms.ts"), "utf8"),
+    "base/rights.ts": fs.readFileSync(path.join(typesDir, "base/rights.ts"), "utf8"),
+    "base/settings.ts": fs.readFileSync(path.join(typesDir, "base/settings.ts"), "utf8"),
+    "modules/x/module.ts": moduleTs, "modules/x/types.ts": typesTs,
+  }));
+  const cat = build(head(`export const color = { start: 7 };\n`));
+  const x = cat.modules.find((m) => m.name === "x");
+  assert.deepEqual(x.color, { start: 7 });
+  assert.deepEqual(x.profiles.map((p) => [p.name, p.assign]), [["x:clerk", "person"], ["x:bot", "account"]]);
+  const base = cat.modules.find((m) => m.name === "base");
+  assert.equal(base.color, undefined, "no color: no key (the start is 0)");
+  assert.equal(base.profiles.find((p) => p.name === "base:self").assign, "data");
+  for (const n of ["base:PersonSettings", "base:ModuleConfig"]) {
+    const t = cat.types.find((t) => t.name === n);
+    assert.equal(t.abstract, true, n);
+    assert.equal(t.noFreeze, true, n);
+  }
+  const scheme = cat.references.find((r) => r.name === "base:ModuleConfig.colorScheme");
+  assert.deepEqual([scheme.target.type, scheme.holder.max], ["*", 1]);
+  assert.equal(cat.references.find((r) => r.name === "base:PersonSettings.person").target.type, "base:PersonAccount");
+  const fails = (moduleTs, id, typesTs) => assert.throws(() => build(moduleTs, typesTs), (e) => e.id === id, id);
+  for (const c of [`{ start: 1.5 }`, `{ start: "7" }`, `{ begin: 7 }`, `{ start: 7, end: 9 }`, `[7]`])
+    fails(head(`export const color = ${c};\n`), "color.bad_start");
+  // a negative number is no literal to typecat
+  fails(head(`export const color = { start: -1 };\n`), "typecat.literal_expected");
+  fails(head().replace(`assign: "account"`, `assign: "robot"`), "profile.bad_assign");
+  fails(head(), "settings.multiple", types + `@ns("x") export class More extends Settings { more?: string; }\n`);
+  fails(head(), "settings.multiple", types + `@ns("x") export class Other extends PersonSettings { other?: string; }\n`);
+  fails(head(), "config.multiple", types + `@ns("x") export class Config2 extends ModuleConfig { other?: string; }\n`);
+});

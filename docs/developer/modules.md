@@ -78,7 +78,29 @@ assigns each carrier's profiles at the park room as well, so a carrier's rights 
 
 A right in a profile names its room as `"root"`, a declared path, `"park"` (or a path under it), or
 a room of a module in `requires`. A right without `room` has no fixed room: it acts only at the
-room where its profile is assigned.
+room where its profile is assigned. `assign` says who a profile is meant for: `"person"` (the
+default), `"account"` (drones, workers, carriers) or `"data"` (assigned by module code from data,
+not by hand); the generic user administration offers only `person` profiles
+(`profile.bad_assign` for another value).
+
+### Settings, configuration and color
+
+A module declares at most one subtype of `base:PersonSettings` (what each person sets for the
+module, `settings.multiple` for a second) and at most one of `base:ModuleConfig` (the module's
+configuration in the tenant, `config.multiple`); see [types](types.md#settings-and-configuration)
+and the [API](api.md#settings-of-a-person). The configuration lies in a room the module declares
+under the root (not in its park room, where only the module's carrier writes), and the module's
+profiles say who writes it; an `activate` hook may create it. A color scheme the module brings
+checks the target of `colorScheme` in a hook of its own.
+
+```ts
+export const color = { start: 7 };
+```
+
+`color.start` is the number in the color scheme the module starts at, an integer from 0
+(`color.bad_start` otherwise); without it 0. The kernel does not check it against the length of a
+scheme: after the scheme's last number the colors go on at 0. The catalog carries `color` when the
+module names it, `GET /v1/modules` always (`{"start": 0}` by default).
 
 ## Building against the kernel
 
@@ -238,7 +260,8 @@ Operations and hooks are a WebAssembly component (`wasm32-wasip2`) built from th
 directory against the kernel's WIT world `i3cm:module` (`wit/module.wit`): the module exports
 `run(conn, op, params) -> result<string, string>`; the kernel hands it a `connection` with `me`,
 `get`, `query`, `ends`, `order`, `call`, `impersonate`, `rooms`, `content`, `text`, `upload`,
-`put-upload` and, since 0.7.0, `call-data`, `run-worker` and `aspect-data`. One order is one database transaction;
+`put-upload` and, since 0.7.0, `call-data`, `run-worker` and `aspect-data` (0.9.0 adds `search` and
+`person-settings`). One order is one database transaction;
 writes go in immediately, any error or trap aborts the whole order; every order has a deadline of
 10 s. Everything a handle reads or writes is checked against the rights of its identity.
 
@@ -263,6 +286,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `content-ticket(id)` | a fresh pickup ticket for the content of an object the identity may read (0.8.0) |
 | `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore", "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor` (a page can be shorter and still carry `next`); child rooms only under `rooms`, with the first page, at most 500 (`roomsMore` when there are more) (0.6.6) |
 | `search(request)` | full-text search (0.9.0) with the rights of the handle, as `GET /v1/search`: `request` is JSON `{"q", "types": [...], "room", "where", "cfg", "limit", "after", "prefix"}` (only `q` is needed), the answer the JSON of the route with the marker of the next page in `next` (pass it as `after`). The index holds committed writes: what the open order wrote is found only after its commit. Errors as the route (`search.missing_query`, `value.out_of_range`, …; `search.bad_request` for a request that is not JSON) |
+| `person-settings()` | the settings of the person who made the request, for this module (0.9.0): JSON `{"module", "type", "id", "version", "values"}` as `GET /v1/settings/{module}` answers (`id` null and `version` 0 before the first write), read on the order's connection. None when the module declares no settings, when the handle's account is no person (an agent, a drone, a carrier after `impersonate`) and when the module's code runs on its own (schedules, generators). A hook in a person's order reads that person's settings |
 | `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`) may

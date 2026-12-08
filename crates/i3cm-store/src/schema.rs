@@ -195,6 +195,9 @@ CREATE TABLE IF NOT EXISTS generator_run (tenant_id uuid NOT NULL, generator_id 
 CREATE INDEX IF NOT EXISTS generator_run_open ON generator_run (due) WHERE done_at IS NULL;
 CREATE TABLE IF NOT EXISTS generator_notice (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, error jsonb NOT NULL, count int NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, generator_id));
 CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, name));
+-- the own room of a person account (outside the tree under the root), created at its first use
+CREATE TABLE IF NOT EXISTS person_room (tenant_id uuid NOT NULL, account uuid NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, account));
+CREATE UNIQUE INDEX IF NOT EXISTS person_room_room ON person_room (tenant_id, room_id);
 -- blobs per tenant by hash and size, counted: content rows (every version), autosave buffers and valid pickup tickets
 CREATE TABLE IF NOT EXISTS tenant_blob (tenant_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, refs bigint NOT NULL DEFAULT 0, stored_at timestamptz NOT NULL DEFAULT now(), unref_at timestamptz, PRIMARY KEY (tenant_id, sha256, size));
 CREATE INDEX IF NOT EXISTS tenant_blob_orphans ON tenant_blob (tenant_id, unref_at) WHERE refs = 0;
@@ -356,6 +359,17 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         out.push(format!("CREATE UNIQUE INDEX IF NOT EXISTS {tb}_cur ON {tb} (tenant_id, object_id) WHERE valid_to IS NULL"));
         // default order of lists (and keyset paging over it)
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_order ON {tb} (tenant_id, valid_from, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL"));
+        // one live configuration of a module per tenant (`config.exists`): of two orders creating
+        // one at the same time, one gets through. A database that already holds two keeps them
+        // and warns; the index is made at a later start, once one of them is gone
+        if t.name != i3cm_core::catalog::MODULE_CONFIG && m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG) {
+            out.push(format!(
+                "DO $$ BEGIN CREATE UNIQUE INDEX IF NOT EXISTS {}_config_one ON {tb} (tenant_id) WHERE valid_to IS NULL AND deleted_at IS NULL; \
+                 EXCEPTION WHEN unique_violation THEN RAISE WARNING 'two live configurations of %', '{}'; END $$",
+                tb.trim_matches('"'),
+                t.name.replace('\'', "")
+            ));
+        }
         for a in &t.attributes {
             let sql = Col::of(&a.vt).sql(a.list);
             out.push(add_column(&tb, &a.name, sql));

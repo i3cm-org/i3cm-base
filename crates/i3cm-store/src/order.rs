@@ -1414,6 +1414,10 @@ impl Exec<'_> {
                         self.check_park_types(&module, &explicit)?;
                     }
                 }
+                // a person's own room: the person's settings only, one per module
+                for own in self.personal_of_rooms(&[room]).await? {
+                    self.check_personal(own, &explicit, id).await?;
+                }
                 for t in &explicit {
                     if self.m.require_type(t)?.is_abstract {
                         return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", t.clone()));
@@ -1517,6 +1521,9 @@ impl Exec<'_> {
                     for module in self.parks_of_objects(&[id]).await? {
                         self.check_park_types(&module, [type_name])?;
                     }
+                }
+                for own in self.personal_of_objects(&[id]).await? {
+                    self.check_personal(own, [type_name], id).await?;
                 }
                 let (_, path) = self.live(id).await?;
                 let def = self.m.require_type(type_name)?;
@@ -1641,6 +1648,9 @@ impl Exec<'_> {
                 // each other crosswise), then everything a reference of them ends at
                 let mut first = self.with_parts(id).await?;
                 first.extend(self.cascade_of(id).await?);
+                // a person's own room and what lies there end with the account, unchecked
+                let own = self.personal_cascade(id).await?;
+                first.extend(own.iter().copied());
                 self.lock(&first).await?;
                 self.lock_parts(&[id], true).await?;
                 let parts = self.with_parts(id).await?;
@@ -1724,7 +1734,7 @@ impl Exec<'_> {
                 // go with the delete
                 self.check_delete_locks(&all).await?;
                 // groups, memberships and assignments that end with it (room, group, account)
-                let cascade = self.cascade_of(id).await?;
+                let cascade: Vec<Uuid> = self.cascade_of(id).await?.into_iter().filter(|x| !own.contains(x)).collect();
                 if !cascade.is_empty() {
                     self.lock(&cascade).await?;
                     self.check_cascade(&cascade).await?;
@@ -1739,7 +1749,10 @@ impl Exec<'_> {
                     todo.extend(self.parts_of(x).await?);
                     self.end_references(x).await?;
                 }
-                for x in cascade {
+                if !own.is_empty() {
+                    self.tx.execute("DELETE FROM person_room WHERE tenant_id=$1 AND account=$2", &[&tenant, &id]).await.map_err(db)?;
+                }
+                for x in cascade.into_iter().chain(own) {
                     if state_of(self.tx, tenant, x, None).await?.is_none_or(|s| s.deleted.is_some()) {
                         continue;
                     }
@@ -2259,11 +2272,12 @@ impl Exec<'_> {
         let parts = self.with_parts(id).await?;
         self.lock_placing(&parts).await?;
         self.hold_target_room(target).await?;
-        let (from, to) = (self.parks_of_objects(&[id]).await?, self.parks_of_rooms(&[target]).await?);
-        self.check_park_boundary(from, to.clone(), id).await?;
+        // neither between the tree and a park room or a person's own room, nor between those
+        let (from, to) = (self.zones_of_objects(&[id]).await?, self.zones_of_rooms(&[target]).await?);
+        self.check_park_boundary(from, to, id).await?;
         if !self.ctx.subject.kernel() {
-            for module in &to {
-                self.check_park_types(module, types.keys())?;
+            for module in self.parks_of_rooms(&[target]).await? {
+                self.check_park_types(&module, types.keys())?;
             }
         }
         self.check_content_lease(&parts).await?;
@@ -2329,7 +2343,7 @@ impl Exec<'_> {
         self.hold_target_room(parent).await?;
         // a room of this order is created in its parent: only a later move is a crossing
         if !self.new_objects.contains(&child) {
-            let (from, to) = (self.parks_of_rooms(&[child]).await?, self.parks_of_rooms(&[parent]).await?);
+            let (from, to) = (self.zones_of_rooms(&[child]).await?, self.zones_of_rooms(&[parent]).await?);
             self.check_park_boundary(from, to, child).await?;
         }
         if !self.new_objects.contains(&child) && !self.store.readable_on(self.tx, self.ctx, child).await? {
