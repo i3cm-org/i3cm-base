@@ -200,6 +200,8 @@ async fn dump(store: &Store, tenant: Uuid, last: i64) -> BTreeMap<String, Vec<St
             "txn" => ("", format!("AND seq <= {last}")),
             "txn_audit" => ("", format!("AND txn <= {max_txn}")),
             "purge_log" => (" - 'id'", String::new()),
+            "token" => (" - 'last_used'", format!("AND txn <= {max_txn}")),
+            "invitation" => ("", format!("AND txn <= {max_txn}")),
             _ => ("", String::new()),
         };
         let mut rows: Vec<String> =
@@ -216,6 +218,19 @@ fn assert_same(a: &BTreeMap<String, Vec<String>>, b: &BTreeMap<String, Vec<Strin
     }
 }
 
+/// As `assert_same`, without tokens and invitations (a copy under a new name has its own).
+fn assert_same_but_credentials(a: &BTreeMap<String, Vec<String>>, b: &BTreeMap<String, Vec<String>>) {
+    for (t, rows) in a.iter().filter(|(t, _)| !["token", "invitation"].contains(&t.as_str())) {
+        assert_eq!(Some(rows), b.get(t), "table {t} differs");
+    }
+}
+
+/// The audit lines of a tenant with an action.
+async fn audits(store: &Store, tenant: Uuid, action: &str) -> Vec<String> {
+    let c = store.client().await.unwrap();
+    c.query("SELECT target FROM txn_audit WHERE tenant_id=$1 AND action=$2", &[&tenant, &action]).await.unwrap().iter().map(|r| r.get(0)).collect()
+}
+
 async fn seq_of(store: &Store, tenant: Uuid) -> i64 {
     store.client().await.unwrap().query_one("SELECT seq FROM tenant_clock WHERE tenant_id=$1", &[&tenant]).await.unwrap().get(0)
 }
@@ -228,6 +243,7 @@ fn opts(dir: &Path, tenants: &[&str], renames: &[(&str, &str)], until: Option<i6
         until,
         phase,
         complete: false,
+        export_id: None,
     }
 }
 
@@ -411,6 +427,10 @@ async fn restore_round_trip() {
     let (a, b) = (life(src.backup_tenants().await.unwrap(), t.id), life(dst.backup_tenants().await.unwrap(), t.id));
     assert_ne!(a["lifeId"], b["lifeId"]);
     assert!(a["lastSeqAt"].is_string());
+    // tokens come back: the administrator's token of the source works here
+    assert!(r["tenants"][0]["tokens"]["restored"].as_i64().unwrap() >= 1, "{r:#}");
+    assert_eq!(r["tenants"][0]["tokens"]["revoked"], 0);
+    assert_eq!(Client::new(&dbase, t.admin.token()).get_content(f).await.unwrap(), b"version two, longer");
     // usable: a new token, the content, a new order
     let tok = dst.create_token_unchecked(t.id, t.admin_account, None).await.unwrap().token;
     let c = Client::new(&dbase, &tok);
@@ -429,7 +449,11 @@ async fn restore_round_trip() {
     assert_eq!(r["failed"], 0, "{r:#}");
     let copy: Uuid = serde_json::from_value(r["tenants"][0]["as"]["id"].clone()).unwrap();
     assert_ne!(copy, t.id);
-    assert_same(&want, &dump(&dst, copy, last).await);
+    assert_same_but_credentials(&want, &dump(&dst, copy, last).await);
+    assert!(r["tenants"][0]["tokens"]["revoked"].as_i64().unwrap() >= 1, "{r:#}");
+    assert_eq!(audits(&dst, copy, "restore.tokens_revoked").await.len(), 1);
+    // the original's token still works
+    assert_eq!(Client::new(&dbase, t.admin.token()).get_content(f).await.unwrap(), b"version two, longer");
     // --as onto a name that exists: refused
     let r = dst.restore(&opts(&dir, &[&v.name], &[(&v.name, &new_name)], None, Phase::All)).await.unwrap();
     assert_eq!(r["tenants"][0]["error"]["error_id"], "restore.tenant_exists");
@@ -520,14 +544,21 @@ async fn restore_until_purges_and_phases() {
     let r = dst.restore(&opts(&bad, &[&t.name], &[(&t.name, &name3)], None, Phase::All)).await.unwrap();
     assert_eq!(r["failed"], 0, "{r:#}");
     assert_eq!(r["tenants"][0]["contents"]["missing"], 2);
+    assert_eq!(r["tenants"][0]["lost"], 2);
+    assert_eq!(r["lost"], 2);
     assert_eq!(r["tenants"][0]["contents"]["problems"][0]["problem"], "size");
     let id3 = dst.tenant_by_name(&name3).await.unwrap();
     let audit: i64 = c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='restore.contents_missing'", &[&id3]).await.unwrap().get(0);
     assert_eq!(audit, 1);
+    for a in audits(&dst, id3, "restore.contents_missing").await {
+        assert!(!a.contains(&sha(b"version one")) && a.contains(&f.to_string()), "no hashes in the audit: {a}");
+    }
     let tok3 = dst.create_token_unchecked(id3, t.admin_account, None).await.unwrap().token;
     let r = get(&http, &format!("{dbase}/v1/objects/{f}/content"), &tok3).send().await.unwrap();
     assert_eq!(r.status(), 404);
-    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "content.lost");
+    let body = r.json::<Value>().await.unwrap();
+    assert_eq!(body["error_id"], "content.lost");
+    assert!(body["params"]["sha256"].is_string());
     // without export.json: refused
     std::fs::remove_file(bad.join("export.json")).unwrap();
     let e = dst.restore(&opts(&bad, &[&t.name], &[(&t.name, "other")], None, Phase::All)).await.unwrap_err();
@@ -568,14 +599,37 @@ async fn contents_follow_the_export() {
     let http = reqwest::Client::new();
     let r = get(&http, &format!("{dbase}/v1/objects/{f}/content?at={at}"), &tok).send().await.unwrap();
     assert_eq!(r.status(), 503, "still waiting");
+    // naming a tenant that does not wait: refused
+    let e = dst.restore(&opts(&dir, &[], &[(&t.name, "somebody-else")], None, Phase::Contents)).await.unwrap_err();
+    assert_eq!(e.error_id, "restore.not_pending");
+    // the directory lost and fetched again: another export id, accepted with --export-id
+    let export: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("export.json")).unwrap()).unwrap();
+    let export_id: Uuid = serde_json::from_value(export["exportId"].clone()).unwrap();
+    let again = tmp("again");
+    fetch(&base, &token, &again, 1000).await;
+    std::fs::remove_file(again.join("blobs").join(&first[0..2]).join(&first[2..4]).join(&first)).unwrap();
+    let r = dst.restore(&opts(&again, &[], &[], None, Phase::Contents)).await.unwrap();
+    assert_eq!(r["tenants"].as_array().unwrap().len(), 0, "another export: {r:#}");
     // complete: the missing content is lost, written to the audit
-    let r = dst.restore(&RestoreOptions { complete: true, ..opts(&dir, &[], &[], None, Phase::Contents) }).await.unwrap();
+    let r = dst.restore(&RestoreOptions { complete: true, export_id: Some(export_id), ..opts(&again, &[], &[], None, Phase::Contents) }).await.unwrap();
     assert_eq!(r["tenants"][0]["contents"]["missing"], 1, "{r:#}");
+    assert_eq!(r["tenants"][0]["lost"], 1);
+    assert_eq!(r["lost"], 1);
     let audit: i64 = c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='restore.contents_missing'", &[&copy]).await.unwrap().get(0);
     assert_eq!(audit, 1);
     let r = get(&http, &format!("{dbase}/v1/objects/{f}/content?at={at}"), &tok).send().await.unwrap();
     assert_eq!(r.status(), 404);
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "content.lost");
+
+    // a copy whose contents were all removed for good between the phases waits for nothing
+    let gone = format!("gone-{}", Uuid::new_v4());
+    let r = dst.restore(&opts(&dir, &[], &[(&t.name, &gone)], None, Phase::Rows)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    let gid = dst.tenant_by_name(&gone).await.unwrap();
+    dst.purge_object(&gone, f, Some(&gone), "test").await.unwrap();
+    let r = dst.restore(&opts(&dir, &[], &[], None, Phase::Contents)).await.unwrap();
+    assert_eq!(r["tenants"][0]["contents"]["complete"], true, "{r:#}");
+    assert!(!dst.backup_tenants().await.unwrap().iter().any(|x| x["id"] == gid.to_string() && x.get("contentsPending").is_some()));
 }
 
 #[tokio::test]
