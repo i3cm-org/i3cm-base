@@ -4371,6 +4371,8 @@ fn scheduler_skips_an_inactive_module_without_failing() {
         let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "inactive-run"}}})).await;
         assert_eq!(code, 200, "{g}");
         let gid = uuid::Uuid::parse_str(g["id"].as_str().unwrap()).unwrap();
+        // one pass while active: the module's schedules become generators
+        e.rt.tick("one").await.unwrap();
         let c = e.store.client().await.unwrap();
         c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.unwrap();
         let active = c.query("DELETE FROM module_active WHERE tenant_id=$1 AND name='example' RETURNING *", &[&e.tenant]).await.unwrap();
