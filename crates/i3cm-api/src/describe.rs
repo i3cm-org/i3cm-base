@@ -134,6 +134,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/aspects/{a}/drop", "New file in a folder with dropType: creates an object"),
     ("post", "/v1/aspects/{a}/files", "Several files at once"),
     ("get", "/v1/aspects/{a}/tab", "A tab of a node (json, csv, xlsx)"),
+    ("post", "/v1/qr", "A QR code as SVG: {text, ecLevel?} or {girocode: {name, iban, bic?, amount?, purpose?, reference?, remittance?, info?}} (SEPA credit transfer, EPC069-12); no side effects"),
     ("post", "/v1/tools/exec", "A tool in shell form (argv)"),
     ("post", "/v1/tools/{tool}", "A tool, typed form"),
 ];

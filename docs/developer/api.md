@@ -40,6 +40,9 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | matching index rows ranked per configuration (`RANK_CAP`) | 10 000 | a word in every object still answers fast | — (`totalAtLeast`, `"ranked": "partial"`) |
 | hits per page of the search | 1 to 100, default 20 | | `value.out_of_range` |
+| text of a QR code (`MAX_QR_TEXT_BYTES`) | 2048 bytes (UTF-8); at level Q or H less fits | readable symbols | `qr.too_large` |
+| request for a QR code (`MAX_QR_REQUEST_BYTES`) | 16 KiB | | `qr.too_large` |
+| payload of a transfer (GiroCode) (`MAX_EPC_PAYLOAD_BYTES`) | 331 bytes (UTF-8), as EPC069-12 sets | readers of banking apps | `qr.too_large` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server) |
 | wait for tenant-wide setup (module sync, tenant creation, profile assignment) held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
@@ -545,6 +548,7 @@ fresh key with every order.
 | `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
 | `GET /v1/search?q=` | full-text search over the objects the caller may read, see [Full-text search](#full-text-search) |
 | `PUT /v1/tenant/search-configs` | `{"configs": ["simple", "german_compound"] \| null}`: the text search configurations of the tenant (tenant administrators; others get `rights.denied`); the index of the tenant is rebuilt with them, see [Full-text search](#full-text-search) |
+| `POST /v1/qr` | a QR code as SVG for a text or a SEPA credit transfer (GiroCode), see [QR codes](#qr-codes) |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by key (the declared path; `<module>:park…` for park rooms) and `root` |
 | `GET /v1/park/{module}/objects`, `/objects/{id}` | tenant administrators only: the objects in a module's park room, paged with `after` (the `next` of the previous page) and `limit`; each look is recorded (`park.read`), more than 60 looks a minute are `park.rate` (429), counted per server process (with several containers each counts on its own); see [profiles and rights](../tenant-admin/profiles-and-rights.md#park-rooms) |
@@ -780,6 +784,48 @@ default); the index of the tenant is rebuilt in the background, `complete` stays
 `rebuilding` is `true` meanwhile.
 
 Without the PostgreSQL extension `btree_gin` the route answers `503 search.unavailable`.
+## QR codes
+
+`POST /v1/qr` answers a QR code as SVG (`image/svg+xml`). Any signed-in caller may ask; nothing is
+read or written, and no right is needed. The body names exactly one of `text` and `girocode`:
+
+```json
+{"text": "https://example.org/invoice/4711", "ecLevel": "Q"}
+```
+
+`text` is encoded as it is (at most 2048 bytes), at the error correction level `ecLevel` (`L`,
+`M`, `Q` or `H`, default `M`).
+
+```json
+{"girocode": {"name": "Franz Mustermänn", "iban": "DE71 1102 2033 0123 4567 89", "bic": "BHBLDEHHXXX",
+              "amount": "12.30", "purpose": "GDDS", "reference": "RF18 5390 0754 7034"}}
+```
+
+`girocode` is a SEPA credit transfer as the European Payments Council's guidelines EPC069-12
+describe it (known as GiroCode): version 002, character set UTF-8, identification SCT, error
+correction level M; banking apps read it and fill in a transfer. The kernel writes the payload
+and checks every field:
+
+| Field | Meaning | Error |
+|---|---|---|
+| `name` | beneficiary, 1 to 70 characters | `qr.bad_name` |
+| `iban` | IBAN of the beneficiary; spaces are dropped, letters made upper case; shape and check digits are checked | `qr.bad_iban` |
+| `bic` | optional: BIC of the bank, 8 or 11 characters | `qr.bad_bic` |
+| `amount` | optional: euros as a string or number with at most two decimals, 0.01 to 999999999.99; without it the app asks | `qr.bad_amount` |
+| `purpose` | optional: purpose code, four upper case letters or digits (`GDDS`, `CHAR`, …) | `qr.bad_purpose` |
+| `reference` | optional: an RF creditor reference (ISO 11649), check digits checked | `qr.bad_reference` |
+| `remittance` | optional: unstructured remittance information, at most 140 characters; not together with `reference` | `qr.bad_remittance` |
+| `info` | optional: a note to the payer, at most 70 characters | `qr.bad_info` |
+
+Texts are one line each (a line break is refused with the field's error). The whole payload is at
+most 331 bytes (`qr.too_large`): long names and remittance texts with characters beyond ASCII can
+pass this limit although each field keeps its own. `ecLevel` other than `M` with `girocode` is
+`qr.bad_ec_level`; a body that is not such JSON (or carries other fields) is `qr.bad_request`. The
+SVG holds only the squares of the code, scales freely (`viewBox`) and comes with
+`X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`. Module code asks the
+same with `qr(request)` ([modules](modules.md)). See
+[0027](../decisions/0027-qr-codes-from-a-library-with-our-own-epc-payload.md).
+
 ## Assignments
 
 An assignment of a profile is an object of type `base:Assignment` (`profile`, `profileRooms`)
