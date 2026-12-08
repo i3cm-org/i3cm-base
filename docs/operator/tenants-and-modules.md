@@ -86,8 +86,9 @@ The answer is `{"host", "token"}`. The token is valid for 90 days; the controlle
 is not deleted; its account is named `host:<name>:<suffix>`.
 
 `restartWindow` is when a new module package may restart the server on this host: `"always"`,
-`"HH:MM-HH:MM"` in UTC, or `null` (only after you confirm the install). It counts once modules are
-installed through objects. `confirmGeneration` is for a controller that stops and waits for your
+`"HH:MM-HH:MM"` in UTC, or `null` (only after you confirm the install), see
+[installs requested by tenants](#installs-requested-by-tenants); `"22:00-04:00"` runs over midnight,
+the end is not included. `confirmGeneration` is for a controller that stops and waits for your
 confirmation before it acts on a change: set it to the generation of the desired state you
 confirmed, and the controller goes on up to that generation.
 
@@ -259,20 +260,43 @@ With an operator tenant, tenants request modules themselves, and you decide what
 and when the instance restarts for it ([API](../developer/api.md#catalog-and-installs)):
 
 * **The catalog** is written by the controller of a host (`i3cm-start`) from its checked lists, one
-  call per source. It shows up as `base:RegistryEntry` objects in the operator tenant; entries
-  missing from a newer list become `withdrawn`, they are not deleted.
+  call per source. It shows up as `base:RegistryEntry` objects in the operator tenant; look at it
+  before you offer anything, like any objects of that tenant:
+
+  ```sh
+  curl -s -H "Authorization: Bearer $TOKEN" \
+       'https://<instance>/v1/types/base:RegistryEntry/objects?attr=name&eq=crm'
+  ```
+
+  Each entry shows `offered` and `withdrawn`. Entries missing from a newer list become `withdrawn`,
+  they are not deleted. A list never changes the bytes of an entry it named before: a changed
+  package needs a new version.
 * **Offer** an entry with `PATCH /v1/operator/registry/{source}/{name}/{version}`
-  `{"offered": true}` (and take the offer back with `false`). Only offered entries are visible to
-  tenants (`GET /v1/registry`). With `I3CM_REGISTRY_OFFER_DEFAULT=all` every new entry is offered
-  at once; keep the default `none` on a shared instance.
+  `{"offered": true}` (and take the offer back with `false`); this offers every kind of that name
+  and version (package and image) at once, and the answer shows the entries as stored. Only offered
+  entries are visible to tenants (`GET /v1/registry`). With `I3CM_REGISTRY_OFFER_DEFAULT=all` every
+  new entry is offered at once; keep the default `none` on a shared instance.
+* **A source stuck on a wrong list version** (every list answers `registry.stale_list`):
+  `DELETE /v1/operator/registry/{source}` forgets its version and withdraws its entries; the next
+  list of the controller is taken again, and entries it names keep their offer.
 * **An install of a package that is already in the modules directory** (in the requested version)
   becomes active in the tenant at once. Nothing restarts.
-* **An install of a new package** needs a restart, which interrupts every tenant. The controller
-  goes ahead only within the host's `restartWindow`; outside it, or without a window, the install
-  waits (`requested`, `next` "waits for the operator's restart window") until you set a window or
-  confirm this one install: `PATCH /v1/operator/installs/{id}` `{"confirmRestart": true}`. Several
-  tenants asking for the same package share one fetch and one restart. A tenant requests at most
-  3 new packages in 24 hours.
+* **An install of a new package** needs a restart, which interrupts every tenant. The controller may
+  fetch and check the package at any time, but the kernel accepts the step that leads to the restart
+  (`waiting_restart`) only within the host's `restartWindow`, or within 24 hours after you confirmed
+  this one install. Without a window `next` says "waits for the operator's restart window". Find the
+  install with `GET /v1/operator/installs?state=requested` (every tenant's installs, with `id`,
+  `tenantName`, state and the serving `host`), then confirm it:
+
+  ```sh
+  curl -s -X PATCH -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+       -d '{"confirmRestart": true}' https://<instance>/v1/operator/installs/<id>
+  ```
+
+  Several tenants asking for the same package share one fetch and one restart. A tenant requests at
+  most 3 new packages in 24 hours; taken back and failed requests count.
+* **Several hosts:** the first host whose controller moves an install serves it, and its window
+  decides; other hosts no longer see it.
 * **Another version** of a package that is on the instance, or being installed, is refused
   (`install.version_conflict`): changing the version applies to all tenants, so it stays your
   decision (`i3cm-server module install`, see above).
@@ -565,7 +589,12 @@ operator session. The routes for people, marked below, are also open to a person
 | `POST /v1/operator/tenants/{id}/claim` | a new claim for a tenant nobody claimed (above) | yes |
 | `GET`, `POST /v1/operator/hosts`, `GET`, `PATCH /v1/operator/hosts/{id}`, `POST /v1/operator/hosts/{id}/account` | hosts and their controller's account ([above](#hosts-and-deployments)) | yes |
 | `GET`, `POST /v1/operator/deployments`, `GET`, `PATCH /v1/operator/deployments/{id}` | deployments: approve, stop, host, outbound targets, `recoverAllowed` ([above](#hosts-and-deployments)) | yes |
+| `PATCH /v1/operator/registry/{source}/{name}/{version}` | offer an entry of the catalog, or take the offer back ([above](#installs-requested-by-tenants)) | yes |
+| `DELETE /v1/operator/registry/{source}` | reset a source: forget its list version, withdraw its entries ([above](#installs-requested-by-tenants)) | yes |
+| `GET /v1/operator/installs` | every tenant's installs, `?state=` to filter ([above](#installs-requested-by-tenants)) | yes |
+| `PATCH /v1/operator/installs/{id}` | `{"confirmRestart": true}`: allow the restart for one install for 24 hours ([above](#installs-requested-by-tenants)) | yes |
 | `/v1/operator/hosts/me/…` | the controller of a host with its account's token: lock, desired state, report, the bridge ([api.md](../developer/api.md#hosts-deployments-and-the-bridge-for-drone-tokens)) | controller |
+| `PUT /v1/operator/registry/{source}`, `PATCH /v1/operator/installs/{id}` with `state` | the controller writes the catalog and moves installs on ([api.md](../developer/api.md#catalog-and-installs)) | controller |
 | `POST /v1/operator/session` | open an operator session; not with the secret (below) | only |
 | `DELETE /v1/operator/session` | end the operator session sent with it (below) | only |
 

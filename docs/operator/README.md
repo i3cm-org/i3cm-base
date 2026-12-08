@@ -333,7 +333,8 @@ Checks that became stricter (a module that passed before may be refused on insta
   without an operator tenant they request nothing until one exists and the server starts again.
   `I3CM_BRIDGE_TOKENS_PER_DAY` is optional. Tenants see an empty catalog
   (`nothing_offered`) until a controller writes one and you offer entries, or set
-  `I3CM_REGISTRY_OFFER_DEFAULT=all`.
+  `I3CM_REGISTRY_OFFER_DEFAULT=all`. Nothing answers differently for existing tenants; existing
+  installs and `i3cm-server module install` are unchanged.
 
   What answers differently:
   - a tenant token at `GET /v1/operator/ui/pages` answers 404 `rights.denied` instead of 401, and
@@ -556,7 +557,7 @@ log ends with a line `ready` that names address, version and revision.
 
 ## Checking an instance
 
-* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (`cli-out`, `host-objects`, `operator-tenant`, `solo-http`, `ui-pages`).
+* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (`agent-panes`, `cli-out`, `host-objects`, `install-objects`, `operator-tenant`, `solo-http`, `ui-pages`).
 * `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE), and
   the placements written by placement rules and by parts following their wholes since the start
   (`placementMovements`).

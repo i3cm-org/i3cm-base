@@ -89,7 +89,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | replacements of a provisional bridge token (`MAX_REPLACEMENTS`); its life without acknowledgement (`PROVISIONAL_MINUTES`) | 5; 10 minutes | a lost answer is repeated, not collected | 429 `bridge.retry_limit`; 401 `auth.expired_token` |
 | renewals of a controller's own token per host in 24 hours (`RENEWALS_PER_DAY`) | 1 | the old token ends at the first use of the new one | 429 `host.renew_limit` |
 | entries in one list of a catalog source (`MAX_ENTRIES`) | 5000 | the controller writes one list per source | 400 `registry.bad_request` |
-| installs of a new package per tenant in 24 hours (`NEW_PACKAGES_PER_DAY`) | 3 | taken back installs count; a package already on the instance does not | 429 `install.rate` |
+| installs of a new package per tenant in 24 hours (`NEW_PACKAGES_PER_DAY`) | 3 | taken back and failed installs count; a package already on the instance does not | 429 `install.rate` |
+| hours an operator's confirmation of a restart holds (`CONFIRM_HOURS`) | 24 | it also ends when the install fails | 409 `install.window_closed` |
 | acknowledged bridge tokens per deployment in 24 hours (`TOKENS_PER_DAY`, `I3CM_BRIDGE_TOKENS_PER_DAY`); issued ones, acknowledged or not (`ISSUES_PER_CAP` times that) | 6; 12 | bounds what a taken-over controller collects | 429 `bridge.cap` |
 | report of a host (`MAX_REPORT`); lock of a host (`LOCK_SECS`) | 256 KiB; 5 minutes | | 400 `report.too_large`; 409 `host.locked` |
 | uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (each answers a ticket) | | `module.too_many_uploads` |
@@ -1809,12 +1810,15 @@ still the host's: a request that waited while the host's account was replaced is
  "deployments": [{"id": "<uuid>", "tenant": "<tenant name>", "state": "requested" | "approved" | "running" | "stopped",
    "form": "<module>:<form>", "formTrusted": true, "tokenId": "<uuid>", "tokenDue": "<time>", "recoverAllowed": false,
    "hostChange": "<time>", "egress": ["api.example.org:443"], "config": {}}],
- "installs": []}
+ "installs": [{"name": "crm", "version": "1.2.0", "source": "main", "sha256": "…", "length": 123456, "restartAllowed": false,
+   "installs": [{"id": "<uuid>", "tenant": "acme", "state": "requested", "confirmed": false, "restartAllowed": false}]}]}
 ```
 
 `tokenId` (the last acknowledged token), `tokenDue`, `hostChange` and `confirmGeneration` are left
 out when unset. `formTrusted` says whether the module's package is trusted as it is loaded now.
-A deployment whose tenant was purged is left out. `installs` stays empty until installs are objects.
+A deployment whose tenant was purged is left out. `installs` lists the installs of new packages in
+work that no host serves yet or that this host serves, one entry per package
+([Catalog and installs](#catalog-and-installs)).
 
 **The bridge.** The token of a drone lives in the deployment's tenant; the controller holds no right
 there, so the kernel issues it, after these checks:
@@ -1885,77 +1889,109 @@ park room of `base` in the operator tenant are the catalog (`kind` `package` or 
 | Route | Who | What |
 |---|---|---|
 | `PUT /v1/operator/registry/{source}` | the controller of a host | `{"listVersion", "entries"}`: the whole list of a source |
+| `DELETE /v1/operator/registry/{source}` | `base:operator` | reset a source: its list version is forgotten, its entries withdrawn |
 | `PATCH /v1/operator/registry/{source}/{name}/{version}` | `base:operator` | `{"offered": true \| false}` |
 | `GET /v1/registry` | every signed-in caller of every tenant | what is offered |
 | `POST /v1/installs` | the tenant's administrators, holders of `base:installer` | `{"name", "version"?}` |
 | `GET /v1/installs`, `GET /v1/installs/{id}` | the same | the tenant's installs |
 | `DELETE /v1/installs/{id}` | the same | take an install back |
+| `GET /v1/operator/installs[?state=]` | `base:operator` | every tenant's installs, with `tenant`, `tenantName` and `host` |
 | `PATCH /v1/operator/installs/{id}` | the controller of a host | `{"state", "error"?, "next"?}` |
 | `PATCH /v1/operator/installs/{id}` | `base:operator` | `{"confirmRestart": true}` |
+
+The controller sends `state`, an operator `confirmRestart`; the other combination is refused.
 
 **Writing the catalog.** The controller writes each source in one call from the list it checked
 (the signed list's version as the integer `listVersion`, at most 5000 entries). The call replaces
 the source's entries: new ones are created, changed ones updated, missing ones become `withdrawn`
-(never deleted). A `listVersion` lower than the stored one is 409 `registry.stale_list`, and so is
-the same one with other entries; the same one with the same entries changes nothing
-(`"unchanged": true`). The answer counts `created`, `changed` and `withdrawn`. A package entry
-carries `sha256` (64 hex digits) and `length`, an image entry `digest` (`sha256:` and 64 hex
-digits); the other one is 400 `registry.bad_entry`. A source is 1 to 64 letters, digits, `.`, `-`,
-`_`, `+`. No other account writes the catalog (404 `rights.denied`).
+(never deleted); a withdrawn entry that a later list names again comes back, with its offer. A
+`listVersion` lower than the stored one is 409 `registry.stale_list`, and so is the same one with
+other entries; the same one with the same entries changes nothing (`"unchanged": true`; the order of
+`roles` and `requires` does not count). The answer counts `created`, `changed` and `withdrawn`. A
+package entry carries `sha256` (64 lowercase hex digits) and `length`, an image entry `digest`
+(`sha256:` and 64 hex digits); the other one is 400 `registry.bad_entry`. An entry keeps its check
+values for good: the same kind, name and version with another `sha256`, `length` or `digest` is 400
+`registry.bad_entry` (`params.field`); another artefact needs another version. Names, versions and
+sources start with a letter or digit and hold letters, digits, `.`, `-`, `_`, `+`, never `..`. No
+other account writes the catalog (404 `rights.denied`). Like every step of the controller, writing
+takes the host's lock and checks that the token is still valid and the account still the host's
+(401 `auth.revoked_token`).
+
+**Resetting a source.** A list version written by mistake (too high) would refuse every later list.
+`DELETE /v1/operator/registry/{source}` forgets the stored version and withdraws the source's
+entries; the next list of any version is taken, and entries it names again keep their offer.
 
 **Offering.** New entries are offered at once only with `I3CM_REGISTRY_OFFER_DEFAULT=all` (the
 single-user installation sets it); with `none`, the default, a person with `base:operator` offers
-each entry. Writing and offering are audited in the operator tenant (`registry.written`,
-`registry.offered`).
+each entry. The `PATCH` offers every kind of that name and version from the source (package and
+image) and answers the entries as stored. Writing, offering, taking an offer back and resetting are
+audited in the operator tenant (`registry.written`, `registry.offered`, `registry.unoffered`,
+`registry.reset`). An operator sees the whole catalog, offered or not, as objects of type
+`base:RegistryEntry` in the operator tenant (for example `GET /v1/types/base:RegistryEntry/objects?attr=name&eq=crm` with a token of that tenant).
 
 **Reading.** `GET /v1/registry` answers `{"entries": [...]}` with the offered, not withdrawn
-entries (kind, name, version, source, roles, requires, the check value, and `installable`), the
-sorted by name, the newest version of a name first. Nothing else of the operator tenant is reachable this way. When
-nothing is offered it says so: `{"entries": [], "note": "nothing_offered"}`.
+entries (kind, name, version, source, roles, requires, the check value, and `installable`), sorted
+by name, the newest version of a name first (versions compare part by part, numbers as numbers; a
+pre-release comes before its release; build metadata after `+` does not count). Nothing else of the
+operator tenant is reachable this way. When nothing is offered it says so:
+`{"entries": [], "note": "nothing_offered"}`.
 
-**Installing.** `POST /v1/installs` takes the newest offered version, or the one named. In the same
-transaction the kernel checks: the right (the tenant's administrators, and every account that
-holds `base:installer` itself; 404 `rights.denied` otherwise), the offer, that the entry is not
-withdrawn and its source is known (`dev` only on a development instance), that the tenant has no
-install of the module yet, that no other version of the package is on the instance or being
-installed, and the modules the package requires (active in the tenant, or being installed there).
-The answer is the install:
+**Installing.** `POST /v1/installs` takes the version named, or else: the version on the instance
+when it is offered, or else the newest offered release. A pre-release (`2.0.0-rc.1`) is never chosen
+unless it is named. In the same transaction the kernel checks: the right (the tenant's
+administrators, and every account to which `base:installer` is assigned itself, not through a group,
+at the root; 404 `rights.denied` otherwise), the offer, the entry's origin (a known source; `dev`
+only on a development instance, `I3CM_ALLOW_DEVELOPMENT`), that the entry is not withdrawn, that the
+tenant has no install of the module yet, the modules the package requires (active in the tenant, or
+being installed there), and that no other version of the package is on the instance or being
+installed for any tenant. The answer is the install:
 
 ```json
-{"id": "…", "name": "dms", "version": "1.2.0", "source": "main", "state": "requested",
+{"id": "…", "name": "crm", "version": "1.2.0", "source": "main", "state": "requested",
  "newPackage": true, "confirmed": false, "requestedBy": "…", "next": "waits for the operator's restart window"}
 ```
 
 States: `requested` (made by the kernel), `fetching`, `waiting_restart` and `syncing` (set by the
 controller), `active` (set by the kernel), `failed` (either, with `error` and `next`). A package that
-is on the instance in the requested version is activated at once: the install is `active` in the
-answer, without a host, a window or a restart. Otherwise the install waits for a controller
-(`next` says for what). Activating a module with drone forms requests its deployments (see above).
+is on the instance in the requested version (the package the operator installed in that version,
+with the catalog's `sha256`, or a loaded module that names that version) is activated at once: the
+install is `active` in the answer, without a host, a window or a restart. A module loaded without a
+version counts as no version. Otherwise `next` says what the install waits for: "no host carries
+it out", "waits for the operator's restart window", or "waits for the controller of a host".
+Activating a module with drone forms requests its deployments (see above).
 
 **A new package stops every tenant.** In 0.12 a new package needs a restart of the kernel, which
-interrupts the whole instance; no tenant decides that alone:
+interrupts the whole instance; no tenant decides that alone. The controller may fetch and check the
+package at any time; only the step that leads to the restart is held:
 
-- the controller may move an install to `waiting_restart` only within the host's `restartWindow`,
-  or when a person with `base:operator` confirmed this install (`confirmRestart`); otherwise 409
-  `install.window_closed`. The kernel enforces this, not only the controller;
+- the kernel accepts `waiting_restart` only within the `restartWindow` of the host that serves the
+  install, or within 24 hours after a person with `base:operator` confirmed this install
+  (`confirmRestart`); otherwise 409 `install.window_closed`. The kernel enforces this, not only the
+  controller. A confirmation also ends when the install fails;
 - a tenant requests at most 3 installs of a new package in 24 hours (429 `install.rate`; taken back
-  ones count, installs of a package already on the instance do not);
+  and failed ones count, installs of a package already on the instance do not);
 - installs of the same package by several tenants are one entry of the host's desired state
   (`installs`: `name`, `version`, `source`, `sha256`, `length`, `restartAllowed`, and the
-  `installs` with tenant name, state and `confirmed`), so the package is fetched once and one
-  restart serves all.
+  `installs` with `id`, tenant name, state, `confirmed` and their own `restartAllowed`), so the
+  package is fetched once and one restart serves all. `restartAllowed` is per install what the
+  kernel checks (the window is open or the install is confirmed); the package's `restartAllowed`
+  says whether that holds for at least one of them;
+- the first host whose controller moves an install serves it: from then on it appears only in that
+  host's desired state, and another host's controller gets 409 `install.other_host`.
 
 After the restart the module sync carries out every install whose package arrived (`active`, or
 `failed` with the activation's error). The kernel checks the package's signature when it arrives in
 the modules directory, as for every package; the controller checks it against its signed list
-before. The controller's state changes: `fetching` from `requested`, `fetching` or `failed`;
-`waiting_restart` from `requested`, `fetching` or `waiting_restart`; `syncing` from
-`waiting_restart` or `syncing`; `failed` from any state in work (an error id as `error`, `next` up to
-500 characters). Anything else is 409 `install.bad_state`.
+before. The controller's state changes: `fetching` from `requested`, `fetching` or `failed` (not
+when the tenant has asked for the module again meanwhile); `waiting_restart` from `requested`,
+`fetching` or `waiting_restart`; `syncing` from `waiting_restart` or `syncing`; `failed` from any
+state in work or from `failed` (an error id as `error`, `next` up to 500 characters). Anything else
+is 409 `install.bad_state`. Every step takes the host's lock and checks the controller's token, as
+above.
 
-**Taking back.** `DELETE /v1/installs/{id}` removes an install that is not active. An active one
-answers 409 `install.active` (modules cannot be deactivated yet), a mandatory module 409
-`install.mandatory`.
+**Taking back.** `DELETE /v1/installs/{id}` removes an install that is not active, a failed one
+included. An active one answers 409 `install.active` (modules cannot be deactivated yet), a
+mandatory module 409 `install.mandatory`.
 
 **Not through objects:** the kernel, the database and the controller. Their entries are in the
 catalog but cannot be installed (409 `install.not_installable`); a person renews them after a
@@ -1969,20 +2005,26 @@ tenant.
 
 | Error | Status | When |
 |---|---|---|
+| `operator.no_tenant` | 409 | the instance has no operator tenant |
+| `rights.denied` | 404 | no right to install, or no controller or operator for the operator routes |
 | `registry.stale_list` | 409 | an older list, or the same version with other entries |
-| `registry.bad_entry`, `registry.bad_request` | 400 | a malformed entry or body |
-| `registry.not_found` | 404 | offering an entry that is not in the catalog |
-| `install.not_offered` | 409 | no such entry, or not offered (the same answer for both) |
+| `registry.bad_entry`, `registry.bad_request` | 400 | a malformed entry or body; other check values for a known entry |
+| `registry.not_found` | 404 | offering an entry, or resetting a source, that is not in the catalog |
+| `install.not_offered` | 409 | no such entry, not offered, or its source unknown (`dev` outside a development instance); without a version also when only pre-releases are offered; the same answer for all |
 | `install.withdrawn` | 409 | the entry was withdrawn |
-| `install.exists` | 409 | the tenant has an install of the module that has not failed |
-| `install.version_conflict` | 409 | another version of the package is on the instance or being installed; the operator changes the version for all tenants |
+| `install.exists` | 409 | the tenant has an install of the module that has not failed (`params.install` names it) |
+| `install.version_conflict` | 409 | another version of the package is on the instance (`params.present`) or being installed; the operator changes the version for all tenants |
 | `install.requires` | 409 | a required module is neither active nor being installed in the tenant |
 | `install.not_installable` | 409 | the kernel, the database, the controller |
 | `install.active`, `install.mandatory` | 409 | taking back an active install, a mandatory module |
 | `install.rate` | 429 | a fourth install of a new package within 24 hours |
-| `install.window_closed` | 409 | `waiting_restart` outside the window, without confirmation |
-| `install.bad_state`, `install.bad_request` | 409, 400 | a change of state that is not possible; a malformed body |
+| `install.window_closed` | 409 | `waiting_restart` outside the window, without a confirmation of the last 24 hours |
+| `install.other_host` | 409 | another host's controller serves the install |
+| `install.bad_state`, `install.bad_request` | 409, 400 | a change of state that is not possible (also confirming an install that is not in work); a malformed body |
 | `install.not_found` | 404 | no such install |
+
+`install.version_conflict` names only the version on the instance, never another tenant's install;
+that some tenant installs another version of a module is all it tells.
 
 Accounts of people invited from another tenant (invited agents) are not built yet; when they come,
 they will not install.

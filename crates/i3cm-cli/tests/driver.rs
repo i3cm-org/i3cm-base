@@ -148,7 +148,7 @@ fn call(env: &Env, method: reqwest::Method, path: &str, body: serde_json::Value,
     r.json().unwrap()
 }
 
-/// 255: `ls /_registry` shows what is offered; `mv _registry/<m> _installed/<m>` creates the same
+/// The mount: `ls /_registry` shows what is offered; `mv _registry/<m> _installed/<m>` creates the same
 /// install as the API; `rm _installed/<m>` takes back a requested install and fails for an active
 /// one with a line in `/.i3cm-errors`.
 #[test]
@@ -175,6 +175,9 @@ fn installs_through_the_mount() {
     let inst = fs.lookup_name(1, "_installed").unwrap().ino.0;
     assert!(fs.entries(inst).unwrap().is_empty());
 
+    // the target is named after the module
+    assert!(fs.rename_entry(reg, "newmod", inst, "other").is_err());
+    assert!(fs.entries(inst).unwrap().is_empty());
     // mv: the same object as through the API
     fs.rename_entry(reg, "newmod", inst, "newmod").unwrap();
     fs.rename_entry(reg, "sample", inst, "sample").unwrap();

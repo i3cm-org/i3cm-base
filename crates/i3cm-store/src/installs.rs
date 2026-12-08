@@ -7,7 +7,7 @@
 //! or after the operator confirmed the install.
 
 use crate::context::{db, Ctx};
-use crate::hosts::{bad, in_window, other_line, Actor, HostCaller, OpWrite};
+use crate::hosts::{bad, check_controller, in_window, lock_host, other_line, Actor, HostCaller, OpWrite};
 use crate::operator::{kernel_ctx, OperatorCaller};
 use crate::order::Op;
 use crate::schema::type_table;
@@ -45,9 +45,23 @@ fn development_instance() -> bool {
     std::env::var("I3CM_ALLOW_DEVELOPMENT").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")).unwrap_or(false)
 }
 
+/// A name, version or source: starts with a letter or digit, then letters, digits, `.`, `-`, `_`,
+/// `+`; no `..` (so never `.` or `..` either, nor a leading `-`).
 fn is_word(s: &str, max: usize) -> bool {
-    !s.is_empty() && s.len() <= max && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+    !s.is_empty()
+        && s.len() <= max
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !s.contains("..")
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
 }
+
+/// Whether a version is a pre-release (`1.2.0-rc.1`): never chosen when no version is named.
+pub fn is_prerelease(v: &str) -> bool {
+    v.split('+').next().unwrap_or("").contains('-')
+}
+
+/// How long an operator's confirmation of a restart holds.
+pub const CONFIRM_HOURS: i64 = 24;
 
 /// Compare two versions part by part, numbers as numbers (`1.10.0` after `1.9.2`).
 pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -122,8 +136,8 @@ impl Entry {
             }
         };
         let kind = s("kind").ok_or_else(|| at("kind is package or image"))?;
-        let name = s("name").filter(|n| is_word(n, 128)).ok_or_else(|| at("name is 1 to 128 letters, digits, '.', '-', '_' or '+'"))?;
-        let version = s("version").filter(|n| is_word(n, 64)).ok_or_else(|| at("version is 1 to 64 letters, digits, '.', '-', '_' or '+'"))?;
+        let name = s("name").filter(|n| is_word(n, 128)).ok_or_else(|| at("name is 1 to 128 letters, digits, '.', '-', '_' or '+', starting with a letter or digit, without '..'"))?;
+        let version = s("version").filter(|n| is_word(n, 64)).ok_or_else(|| at("version is 1 to 64 letters, digits, '.', '-', '_' or '+', starting with a letter or digit, without '..'"))?;
         let digest = s("digest");
         let sha256 = s("sha256");
         let length = o.get("length").and_then(Value::as_i64);
@@ -147,12 +161,19 @@ impl Entry {
             }
             _ => return Err(at("kind is package or image").with("field", "kind")),
         }
-        Ok(Entry { kind, name, version, digest, sha256, length, roles: list("roles")?, requires: list("requires")? })
+        let (mut roles, mut requires) = (list("roles")?, list("requires")?);
+        roles.sort();
+        requires.sort();
+        Ok(Entry { kind, name, version, digest, sha256, length, roles, requires })
     }
 
     fn from_row(v: &Value) -> Entry {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-        let list = |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        let list = |k: &str| {
+            let mut l: Vec<String> = v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            l.sort();
+            l
+        };
         Entry {
             kind: s("kind").unwrap_or_default(),
             name: s("name").unwrap_or_default(),
@@ -182,6 +203,11 @@ impl Entry {
         m
     }
 
+    /// The check values: they never change for the same kind, name and version.
+    fn checks(&self) -> (Option<&String>, Option<&String>, Option<i64>) {
+        (self.digest.as_ref(), self.sha256.as_ref(), self.length)
+    }
+
     fn installable(&self) -> bool {
         self.kind == "package" && !self.roles.iter().any(|r| NOT_INSTALLABLE.contains(&r.as_str()))
     }
@@ -193,6 +219,12 @@ fn flag(v: &Value, k: &str) -> bool {
 
 fn text(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+/// Whether an operator's confirmation of the restart holds: given within the last day.
+fn confirmed_now(v: &Value) -> bool {
+    flag(v, "confirmed")
+        && v.get("confirmedAt").and_then(Value::as_str).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| Utc::now().signed_duration_since(t) < chrono::Duration::hours(CONFIRM_HOURS))
 }
 
 fn install_not_found(id: &str) -> BaseError {
@@ -207,7 +239,7 @@ impl Store {
     /// (`registry.stale_list`), the same list again changes nothing.
     pub async fn registry_put(&self, h: &HostCaller, source: &str, body: &Value) -> Result<Value> {
         if !is_word(source, 64) {
-            return Err(bad("registry.bad_request", "a source is 1 to 64 letters, digits, '.', '-', '_' or '+'").with("source", source.to_string()));
+            return Err(bad("registry.bad_request", "a source is 1 to 64 letters, digits, '.', '-', '_' or '+', starting with a letter or digit, without '..'").with("source", source.to_string()));
         }
         let lv = body.get("listVersion").and_then(Value::as_i64).filter(|v| *v >= 0).ok_or_else(|| bad("registry.bad_request", "listVersion is the version of the signed list, a whole number"))?;
         let list = body.get("entries").and_then(Value::as_array).ok_or_else(|| bad("registry.bad_request", "entries is the list of the source's entries"))?;
@@ -225,6 +257,10 @@ impl Store {
         let (op, root) = self.op_tenant().await?;
         let actor = Actor::Host(h);
         let mut w = self.op_begin(op, root, &actor).await?;
+        // the host's lock first, as for every step of the controller: a token revoked or an
+        // account replaced while this waited ends it here
+        lock_host(w.sess.client(), h.host).await?;
+        check_controller(self, w.sess.client(), h).await?;
         w.sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-registry:' || $1, 0))", &[&source]).await.map_err(db)?;
         let stored: Option<i64> = w.sess.client().query_opt("SELECT list_version FROM registry_source WHERE source=$1", &[&source]).await.map_err(db)?.map(|r| r.get(0));
         let current: Vec<(Uuid, Value)> = self.live_rows(w.sess.client(), op, REGISTRY_ENTRY, "x.\"source\"=$2", &[&source]).await?;
@@ -244,11 +280,27 @@ impl Store {
             }
         }
         let offered = offer_default();
+        let by_key: std::collections::HashMap<(String, String, String), (Uuid, Entry, bool)> =
+            current.iter().map(|(id, v)| {
+                let e = Entry::from_row(v);
+                (e.key(), (*id, e, flag(v, "withdrawn")))
+            }).collect();
+        // an entry keeps its check values for good: another artefact needs another version
+        for (i, e) in entries.iter().enumerate() {
+            if let Some((_, old, _)) = by_key.get(&e.key()) {
+                if old.checks() != e.checks() {
+                    return Err(bad("registry.bad_entry", "an entry of this kind, name and version is known with other check values")
+                        .with("entry", i as i64)
+                        .with("field", if e.kind == "image" { "digest" } else { "sha256" })
+                        .hint("a changed package or image carries a new version"));
+                }
+            }
+        }
         let (mut created, mut changed, mut withdrawn) = (0, 0, 0);
         for e in &entries {
-            match current.iter().find(|(_, v)| Entry::from_row(v).key() == e.key()) {
-                Some((id, v)) => {
-                    if &Entry::from_row(v) != e || flag(v, "withdrawn") {
+            match by_key.get(&e.key()) {
+                Some((id, old, was_withdrawn)) => {
+                    if old != e || *was_withdrawn {
                         let mut a = e.attrs();
                         a.insert("withdrawn".into(), json!(false));
                         w.sess.apply(self, &mut w.ctx, &Op::Update { id: id.to_string(), types: [(REGISTRY_ENTRY.to_string(), a)].into() }).await?;
@@ -268,8 +320,9 @@ impl Store {
                 }
             }
         }
-        for (id, v) in &current {
-            if !flag(v, "withdrawn") && !entries.iter().any(|e| e.key() == Entry::from_row(v).key()) {
+        let wanted: std::collections::HashSet<(String, String, String)> = entries.iter().map(Entry::key).collect();
+        for (key, (id, _, was_withdrawn)) in &by_key {
+            if !was_withdrawn && !wanted.contains(key) {
                 let mut a = Map::new();
                 a.insert("withdrawn".into(), json!(true));
                 w.sess.apply(self, &mut w.ctx, &Op::Update { id: id.to_string(), types: [(REGISTRY_ENTRY.to_string(), a)].into() }).await?;
@@ -310,6 +363,31 @@ impl Store {
         Ok(json!(rows.iter().map(|(id, v)| entry_view(*id, v, true)).collect::<Vec<_>>()))
     }
 
+    /// Reset a source (an operator): its stored list version is forgotten and its entries become
+    /// withdrawn, so that the controller can write the list again from any version.
+    pub async fn registry_reset(&self, caller: &OperatorCaller, source: &str) -> Result<Value> {
+        let (op, root) = self.op_tenant().await?;
+        let actor = Actor::Operator(caller);
+        let mut w = self.op_begin(op, root, &actor).await?;
+        w.sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-registry:' || $1, 0))", &[&source]).await.map_err(db)?;
+        let stored: Option<i64> = w.sess.client().query_opt("DELETE FROM registry_source WHERE source=$1 RETURNING list_version", &[&source]).await.map_err(db)?.map(|r| r.get(0));
+        let rows = self.live_rows(w.sess.client(), op, REGISTRY_ENTRY, "x.\"source\"=$2", &[&source]).await?;
+        if stored.is_none() && rows.is_empty() {
+            return Err(BaseError::not_found("registry.not_found", "no such source").with("source", source.to_string()));
+        }
+        let mut withdrawn = 0;
+        for (id, v) in &rows {
+            if !flag(v, "withdrawn") {
+                let mut a = Map::new();
+                a.insert("withdrawn".into(), json!(true));
+                w.sess.apply(self, &mut w.ctx, &Op::Update { id: id.to_string(), types: [(REGISTRY_ENTRY.to_string(), a)].into() }).await?;
+                withdrawn += 1;
+            }
+        }
+        self.op_end(w, &actor, "registry.reset", &format!("{source} {}", stored.map(|v| v.to_string()).unwrap_or_default())).await?;
+        Ok(json!({"source": source, "listVersion": stored, "withdrawn": withdrawn}))
+    }
+
     /// What is offered, for any signed-in caller of any tenant; nothing else of the operator
     /// tenant. Nothing offered: `"note": "nothing_offered"`.
     pub async fn registry_offered(&self, _ctx: &Ctx) -> Result<Value> {
@@ -327,7 +405,7 @@ impl Store {
     // ------------------------------------------------------------------ installs
 
     /// Whether the caller may install for its tenant: an administrator (grant at the root) or an
-    /// account holding `base:installer` itself.
+    /// account to which `base:installer` is assigned itself, at the root.
     pub(crate) async fn may_install(&self, ctx: &Ctx) -> Result<bool> {
         if Self::may_grant_root(ctx) {
             return Ok(true);
@@ -337,7 +415,11 @@ impl Store {
             return Ok(false);
         }
         let c = self.client().await?;
-        Ok(c.query_opt("SELECT 1 FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile=$3 LIMIT 1", &[&ctx.tenant, &me, &INSTALLER_PROFILE]).await.map_err(db)?.is_some())
+        // assigned to the account itself (not through a group) at the root
+        Ok(c.query_opt("SELECT 1 FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile=$3 AND room_id=$4 LIMIT 1", &[&ctx.tenant, &me, &INSTALLER_PROFILE, &ctx.root])
+            .await
+            .map_err(db)?
+            .is_some())
     }
 
     /// Installs of every tenant matching `cond` (parameters from `$1`): (tenant, id, attributes).
@@ -360,10 +442,18 @@ impl Store {
         Ok(Some(installed.get(name).map(|(v, _)| v.clone()).or_else(|| m.version.clone())))
     }
 
-    /// Whether the package of `name` in `version` is on the instance (loaded in that version, or
-    /// loaded without naming one).
-    async fn present(&self, name: &str, version: &str) -> Result<bool> {
-        Ok(matches!(self.version_here(name).await?, Some(None)) || self.version_here(name).await?.flatten().as_deref() == Some(version))
+    /// Whether the package of `name` in `version` is on the instance: the package the installer
+    /// recorded in that version (with `sha256`, when both are known, the same bytes), else a loaded
+    /// module that names that version. A loaded module that names no version is no version.
+    async fn present(&self, name: &str, version: &str, sha256: Option<&str>) -> Result<bool> {
+        if !self.model.catalog.modules.iter().any(|m| m.name == name) {
+            return Ok(false);
+        }
+        let installed = self.installed_packages().await?;
+        if let Some((v, sha)) = installed.get(name) {
+            return Ok(v == version && sha256.is_none_or(|s| s.eq_ignore_ascii_case(sha)));
+        }
+        Ok(self.version_here(name).await?.flatten().as_deref() == Some(version))
     }
 
     /// A kernel context of `tenant` that sees which modules are inactive (for an activation).
@@ -377,8 +467,9 @@ impl Store {
         Ok(k)
     }
 
-    /// Request an install of module `name` (newest offered version, or `version`) for the
-    /// caller's tenant.
+    /// Request an install of module `name` for the caller's tenant: `version`, or else the version
+    /// on the instance when it is offered, or else the newest offered release (never a
+    /// pre-release unless named).
     pub async fn install_create(&self, ctx: &Ctx, name: &str, version: Option<&str>) -> Result<Value> {
         if !self.may_install(ctx).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("profile", INSTALLER_PROFILE));
@@ -391,19 +482,38 @@ impl Store {
         if rows.is_empty() {
             return Err(not_offered());
         }
+        // where an entry may come from: a known source, `dev` only on a development instance
+        let sources: std::collections::HashSet<String> = c.query("SELECT source FROM registry_source", &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let origin_ok = |v: &Value| {
+            let src = text(v, "source");
+            sources.contains(&src) && (src != "dev" || development_instance())
+        };
+        let rows: Vec<&(Uuid, Value)> = rows.into_iter().filter(|(_, v)| origin_ok(v)).collect();
+        if rows.is_empty() {
+            return Err(not_offered());
+        }
         let mut live: Vec<&(Uuid, Value)> = rows.iter().copied().filter(|(_, v)| !flag(v, "withdrawn")).collect();
         if live.is_empty() {
             return Err(BaseError::conflict("install.withdrawn", "the entry was withdrawn from the catalog").with("name", name.to_string()).with("version", version.map(String::from).unwrap_or_default()));
+        }
+        let here = self.version_here(name).await?.flatten();
+        if version.is_none() {
+            live.retain(|(_, v)| !is_prerelease(&text(v, "version")));
+            if live.is_empty() {
+                return Err(not_offered().hint("only pre-releases are offered; name the version to install one"));
+            }
+            // the version on the instance, when it is offered, is active at once
+            if let Some(h) = &here {
+                if live.iter().any(|(_, v)| &text(v, "version") == h) {
+                    live.retain(|(_, v)| &text(v, "version") == h);
+                }
+            }
         }
         live.sort_by(|a, b| version_cmp(&text(&b.1, "version"), &text(&a.1, "version")));
         // a package entry of the version if there is one
         let chosen = live.iter().find(|(_, v)| text(v, "kind") == "package").unwrap_or(&live[0]);
         let entry = Entry::from_row(&chosen.1);
         let source = text(&chosen.1, "source");
-        let known = c.query_opt("SELECT 1 FROM registry_source WHERE source=$1", &[&source]).await.map_err(db)?.is_some();
-        if !known || (source == "dev" && !development_instance()) {
-            return Err(not_offered());
-        }
         if !entry.installable() {
             return Err(BaseError::conflict("install.not_installable", "the kernel, the database and the controller are not installed through objects")
                 .with("name", name.to_string())
@@ -414,15 +524,6 @@ impl Store {
             return Err(BaseError::conflict("install.exists", "the tenant has an install of this module").with("install", id.to_string()));
         }
         let version = entry.version.clone();
-        let here = self.version_here(name).await?.flatten();
-        let others = self.installs_any(&**c, "x.\"name\"=$1 AND x.\"version\"<>$2 AND x.\"state\" = ANY($3)", &[&name, &version, &OPEN.iter().map(|s| s.to_string()).collect::<Vec<_>>()]).await?;
-        if here.as_ref().is_some_and(|v| v != &version) || !others.is_empty() {
-            return Err(BaseError::conflict("install.version_conflict", "another version of the package is on the instance")
-                .with("name", name.to_string())
-                .with("version", version.clone())
-                .with("present", here.or_else(|| others.first().map(|o| text(&o.2, "version"))).unwrap_or_default())
-                .hint("the operator confirms the change of version for all tenants"));
-        }
         let inactive = self.inactive_modules(&**c, ctx.tenant).await?;
         for r in &entry.requires {
             let loaded = self.model.catalog.modules.iter().any(|m| &m.name == r);
@@ -431,26 +532,30 @@ impl Store {
                 return Err(BaseError::conflict("install.requires", "a module the package requires is neither active nor being installed in the tenant").with("name", name.to_string()).with("requires", r.clone()));
             }
         }
-        let present = self.present(name, &version).await?;
+        let present = self.present(name, &version, entry.sha256.as_deref()).await?;
         let active = present && !inactive.contains(name);
-        if !present {
-            let n: i64 = c
-                .query_one("SELECT count(*) FROM install_request WHERE tenant_id=$1 AND new_package AND created_at > now() - interval '24 hours'", &[&ctx.tenant])
-                .await
-                .map_err(db)?
-                .get(0);
-            if n >= NEW_PACKAGES_PER_DAY {
-                return Err(BaseError::new(ErrorKind::TooMany, "install.rate", "the tenant requested its installs of new packages for 24 hours").with("limit", NEW_PACKAGES_PER_DAY));
-            }
-        }
         drop(c);
         let me = ctx.me();
         let actor = Actor::Account(me);
         let mut w: OpWrite = self.begin_in(ctx.tenant, ctx.root, &actor, ctx.tenant == op).await?;
-        // two requests of the same tenant at once: one wins
+        // two requests of the same tenant at once: one wins; two tenants asking for two versions
+        // of one package at once: the second sees the first
         w.sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-install:' || ($1::uuid)::text, 0))", &[&ctx.tenant]).await.map_err(db)?;
+        w.sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-install-name:' || $1, 0))", &[&name]).await.map_err(db)?;
         if !self.live_rows(w.sess.client(), ctx.tenant, INSTALL, "x.\"name\"=$2 AND x.\"state\"<>'failed'", &[&name]).await?.is_empty() {
             return Err(BaseError::conflict("install.exists", "the tenant has an install of this module"));
+        }
+        let others = self.installs_any(w.sess.client(), "x.\"name\"=$1 AND x.\"version\"<>$2 AND x.\"state\" = ANY($3)", &[&name, &version, &OPEN.iter().map(|s| s.to_string()).collect::<Vec<_>>()]).await?;
+        if here.as_ref().is_some_and(|v| v != &version) || !others.is_empty() {
+            // only what is on the instance is named, never another tenant's install
+            let mut e = BaseError::conflict("install.version_conflict", "another version of the package is on the instance or being installed")
+                .with("name", name.to_string())
+                .with("version", version.clone())
+                .hint("the operator confirms the change of version for all tenants");
+            if let Some(h) = here.as_ref().filter(|v| *v != &version) {
+                e = e.with("present", h.clone());
+            }
+            return Err(e);
         }
         if !present {
             let n: i64 = w
@@ -469,6 +574,7 @@ impl Store {
         a.insert("name".into(), json!(name));
         a.insert("version".into(), json!(version));
         a.insert("source".into(), json!(source));
+        a.insert("sha256".into(), entry.sha256.as_ref().map_or(Value::Null, |s| json!(s)));
         a.insert("state".into(), json!(if active { "active" } else { "requested" }));
         a.insert("newPackage".into(), json!(!present));
         a.insert("confirmed".into(), json!(false));
@@ -519,6 +625,11 @@ impl Store {
         a.insert("next".into(), a.get("next").cloned().unwrap_or(Value::Null));
         let actor = Actor::Kernel;
         let mut w = self.begin_in(tenant, k.root, &actor, k.operator).await?;
+        // taken back meanwhile: nothing to mark
+        if self.live_rows(w.sess.client(), tenant, INSTALL, "x.object_id=$2", &[&id]).await?.is_empty() {
+            return Ok(());
+        }
+        a.insert("confirmed".into(), json!(false));
         w.sess.apply(self, &mut w.ctx, &Op::Update { id: id.to_string(), types: [(INSTALL.to_string(), a)].into() }).await?;
         self.op_end(w, &actor, action, &format!("{id} {name}")).await
     }
@@ -534,7 +645,7 @@ impl Store {
             self.installs_any(&**c, "x.\"state\" = ANY($1)", &[&OPEN.iter().map(|s| s.to_string()).collect::<Vec<_>>()]).await?
         };
         for (tenant, id, v) in open {
-            if self.present(&text(&v, "name"), &text(&v, "version")).await? {
+            if self.present(&text(&v, "name"), &text(&v, "version"), v.get("sha256").and_then(Value::as_str)).await? {
                 self.carry_out(tenant, id).await?;
             }
         }
@@ -575,11 +686,11 @@ impl Store {
         let state = text(v, "state");
         let mut next = v.get("next").cloned().unwrap_or(Value::Null);
         if state == "requested" && flag(v, "newPackage") {
-            next = json!(self.waits_for(flag(v, "confirmed")).await?);
+            next = json!(self.waits_for(confirmed_now(v)).await?);
         }
         let mut o = json!({
             "id": id, "name": text(v, "name"), "version": text(v, "version"), "source": v.get("source"), "state": state,
-            "newPackage": flag(v, "newPackage"), "confirmed": flag(v, "confirmed"), "requestedBy": v.get("requestedBy"),
+            "newPackage": flag(v, "newPackage"), "confirmed": confirmed_now(v), "requestedBy": v.get("requestedBy"),
         });
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
             o["error"] = e.clone();
@@ -634,8 +745,9 @@ impl Store {
     }
 
     /// The controller of a host moves an install on: `fetching`, `waiting_restart` (only within
-    /// its host's window or after an operator confirmed the install), `syncing`, `failed` (with
-    /// `error` and `next`).
+    /// its host's window or within a day after an operator confirmed the install), `syncing`,
+    /// `failed` (with `error` and `next`). The first host that moves an install serves it; no
+    /// other host's controller moves it afterwards (`install.other_host`).
     pub async fn install_progress(&self, h: &HostCaller, id: &str, body: &Map<String, Value>) -> Result<Value> {
         let (tenant, uid) = self.install_tenant(id).await?;
         let st = body.get("state").and_then(Value::as_str).ok_or_else(|| bad("install.bad_request", "the body is {\"state\", \"error\"?, \"next\"?}"))?;
@@ -646,8 +758,14 @@ impl Store {
         let root = self.tenant_root(tenant).await?.ok_or_else(|| install_not_found(id))?;
         let actor = Actor::Named(format!("host:{}", h.name));
         let mut w = self.begin_in(tenant, root, &actor, tenant == op).await?;
+        // the host's lock first, as for every step of the controller
+        lock_host(w.sess.client(), h.host).await?;
+        check_controller(self, w.sess.client(), h).await?;
         w.sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-install:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
         let (_, v) = self.live_rows(w.sess.client(), tenant, INSTALL, "x.object_id=$2", &[&uid]).await?.into_iter().next().ok_or_else(|| install_not_found(id))?;
+        if let Some(other) = v.get("host").and_then(Value::as_str).filter(|x| *x != h.host.to_string()) {
+            return Err(BaseError::conflict("install.other_host", "another host serves this install").with("host", other.to_string()).hint("the host that fetches the package carries the install out"));
+        }
         let from = text(&v, "state");
         let ok = match (from.as_str(), st) {
             ("requested" | "failed" | "fetching", "fetching") => true,
@@ -659,9 +777,17 @@ impl Store {
         if !ok {
             return Err(BaseError::conflict("install.bad_state", "this change of state is not possible").with("from", from).with("to", st.to_string()).hint("active is set by the kernel"));
         }
+        // a failed install comes back only while the tenant has not asked for the module again
+        if from == "failed" && st == "fetching" {
+            let name = text(&v, "name");
+            let again = self.live_rows(w.sess.client(), tenant, INSTALL, "x.\"name\"=$2 AND x.\"state\"<>'failed' AND x.object_id<>$3", &[&name, &uid]).await?;
+            if !again.is_empty() {
+                return Err(BaseError::conflict("install.bad_state", "the tenant asked for the module again; this install stays failed").with("from", from).with("to", st.to_string()));
+            }
+        }
         if st == "waiting_restart" && from != "waiting_restart" {
             let window = self.host_rows(op, Some(h.host)).await?.first().and_then(|(_, r)| r.get("restartWindow").and_then(Value::as_str).map(String::from));
-            if !flag(&v, "confirmed") && !in_window(window.as_deref(), Utc::now()) {
+            if !confirmed_now(&v) && !in_window(window.as_deref(), Utc::now()) {
                 return Err(BaseError::conflict("install.window_closed", "the restart window of the host is closed and the operator has not confirmed this install")
                     .with("window", window.unwrap_or_default())
                     .hint("wait for the window, or ask the operator to confirm the install (confirmRestart)"));
@@ -669,20 +795,23 @@ impl Store {
         }
         let mut a = Map::new();
         a.insert("state".into(), json!(st));
+        a.insert("host".into(), json!(h.host.to_string()));
+        let next = body.get("next").and_then(Value::as_str).map(|n| json!(n.chars().take(500).collect::<String>())).unwrap_or(Value::Null);
         if st == "failed" {
             let e = body.get("error").and_then(Value::as_str).filter(|e| is_word(e, 128)).ok_or_else(|| bad("install.bad_request", "a failed install names its error (an error id)"))?;
             a.insert("error".into(), json!(e));
-            a.insert("next".into(), body.get("next").and_then(Value::as_str).map(|n| json!(n.chars().take(500).collect::<String>())).unwrap_or(Value::Null));
+            // a confirmation does not outlive the attempt it was given for
+            a.insert("confirmed".into(), json!(false));
         } else {
             a.insert("error".into(), Value::Null);
-            a.insert("next".into(), body.get("next").and_then(Value::as_str).map(|n| json!(n.chars().take(500).collect::<String>())).unwrap_or(Value::Null));
         }
+        a.insert("next".into(), next);
         w.sess.apply(self, &mut w.ctx, &Op::Update { id: uid.to_string(), types: [(INSTALL.to_string(), a)].into() }).await?;
         if tenant != op {
             other_line(w.sess.client(), op, h.auth.account, &format!("host:{}", h.name), &format!("install.{st}"), &format!("{uid} {}", text(&v, "name"))).await?;
         }
         self.op_end(w, &actor, &format!("install.{st}"), &format!("{uid} {}@{}", text(&v, "name"), text(&v, "version"))).await?;
-        if st == "syncing" && self.present(&text(&v, "name"), &text(&v, "version")).await? {
+        if st == "syncing" && self.present(&text(&v, "name"), &text(&v, "version"), v.get("sha256").and_then(Value::as_str)).await? {
             self.carry_out(tenant, uid).await?;
         }
         self.install_view(tenant, uid).await
@@ -705,6 +834,7 @@ impl Store {
         }
         let mut a = Map::new();
         a.insert("confirmed".into(), json!(true));
+        a.insert("confirmedAt".into(), json!(Utc::now().to_rfc3339()));
         w.sess.apply(self, &mut w.ctx, &Op::Update { id: uid.to_string(), types: [(INSTALL.to_string(), a)].into() }).await?;
         if tenant != op {
             let ident = match caller {
@@ -717,13 +847,43 @@ impl Store {
         self.install_view(tenant, uid).await
     }
 
+    /// Every tenant's installs, for an operator (`state`: only those in that state), so that the
+    /// install to confirm can be found.
+    pub async fn operator_installs(&self, _caller: &OperatorCaller, state: Option<&str>) -> Result<Value> {
+        self.op_tenant().await?;
+        if self.model.type_def(INSTALL).is_none() {
+            return Ok(json!([]));
+        }
+        let c = self.client().await?;
+        let rows = match state {
+            Some(st) => self.installs_any(&**c, "x.\"state\"=$1", &[&st]).await?,
+            None => self.installs_any(&**c, "true", &[]).await?,
+        };
+        let names = self.tenant_names().await?;
+        let mut out = vec![];
+        for (t, id, v) in &rows {
+            let mut o = self.install_json(*id, v).await?;
+            o["tenant"] = json!(t);
+            o["tenantName"] = json!(names.get(t).cloned().unwrap_or_default());
+            o["host"] = v.get("host").cloned().unwrap_or(Value::Null);
+            out.push(o);
+        }
+        Ok(json!(out))
+    }
+
     /// The installs in work that need a new package, for the desired state of a host: one entry
     /// per package (two tenants asking for the same package share one fetch and one restart).
-    pub(crate) async fn installs_for_hosts<C: GenericClient>(&self, c: &C, window: Option<&str>) -> Result<Vec<Value>> {
+    pub(crate) async fn installs_for_hosts<C: GenericClient>(&self, c: &C, host: Uuid, window: Option<&str>) -> Result<Vec<Value>> {
         if self.model.type_def(INSTALL).is_none() {
             return Ok(vec![]);
         }
-        let open = self.installs_any(c, "x.\"state\" = ANY($1) AND coalesce(x.\"newPackage\", false)", &[&OPEN.iter().map(|s| s.to_string()).collect::<Vec<_>>()]).await?;
+        // the installs no host serves yet, and those this host serves
+        let open = self.installs_any(
+            c,
+            "x.\"state\" = ANY($1) AND coalesce(x.\"newPackage\", false) AND (x.\"host\" IS NULL OR x.\"host\"=$2)",
+            &[&OPEN.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &host.to_string()],
+        )
+        .await?;
         let names = self.tenant_names().await?;
         let mut groups: std::collections::BTreeMap<(String, String), Vec<TenantInstall>> = Default::default();
         for (t, id, v) in open {
@@ -743,13 +903,16 @@ impl Store {
                     .map(|(_, v)| v),
                 None => None,
             };
-            let confirmed = items.iter().any(|(_, _, v)| flag(v, "confirmed"));
+            let allowed = |v: &Value| open_window || confirmed_now(v);
             out.push(json!({
                 "name": name, "version": version, "source": source,
                 "sha256": entry.as_ref().and_then(|e| e.get("sha256").cloned()),
                 "length": entry.as_ref().and_then(|e| e.get("length").cloned()),
-                "restartAllowed": open_window || confirmed,
-                "installs": items.iter().map(|(t, id, v)| json!({"id": id, "tenant": names.get(t).cloned().unwrap_or_default(), "state": text(v, "state"), "confirmed": flag(v, "confirmed")})).collect::<Vec<_>>(),
+                "restartAllowed": items.iter().any(|(_, _, v)| allowed(v)),
+                "installs": items.iter().map(|(t, id, v)| json!({
+                    "id": id, "tenant": names.get(t).cloned().unwrap_or_default(), "state": text(v, "state"),
+                    "confirmed": confirmed_now(v), "restartAllowed": allowed(v),
+                })).collect::<Vec<_>>(),
             }));
         }
         Ok(out)

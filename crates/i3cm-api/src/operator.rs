@@ -47,7 +47,8 @@ pub fn router(store: Store, secret: Option<String>) -> Router {
         .route("/v1/operator/hosts/me/token/renew", post(host_token_renew))
         .route("/v1/operator/hosts/me/deployments/{id}/token", post(bridge_token))
         .route("/v1/operator/hosts/me/deployments/{id}/token/ack", post(bridge_ack))
-        .route("/v1/operator/registry/{source}", put(registry_put))
+        .route("/v1/operator/registry/{source}", put(registry_put).delete(registry_reset))
+        .route("/v1/operator/installs", get(operator_installs))
         .route("/v1/operator/registry/{source}/{name}/{version}", axum::routing::patch(registry_offer))
         .route("/v1/operator/installs/{id}", axum::routing::patch(install_patch))
         .with_state(St { store, secret })
@@ -313,4 +314,22 @@ async fn install_patch(State(st): State<St>, h: HeaderMap, Path(id): Path<String
     }
     let c = host_caller(&st, &h).await?;
     Ok(Json(st.store.install_progress(&c, &id, &b).await?))
+}
+
+/// `DELETE /v1/operator/registry/{source}`: an operator resets a source (its list version is
+/// forgotten, its entries become withdrawn).
+async fn registry_reset(State(st): State<St>, h: HeaderMap, Path(source): Path<String>) -> R<Json<Value>> {
+    let c = caller(&st, &h).await?;
+    Ok(Json(st.store.registry_reset(&c, &source).await?))
+}
+
+#[derive(Deserialize)]
+struct InstallsQuery {
+    state: Option<String>,
+}
+
+/// `GET /v1/operator/installs[?state=]`: every tenant's installs, for an operator.
+async fn operator_installs(State(st): State<St>, h: HeaderMap, q: axum::extract::Query<InstallsQuery>) -> R<Json<Value>> {
+    let c = caller(&st, &h).await?;
+    Ok(Json(st.store.operator_installs(&c, q.state.as_deref()).await?))
 }

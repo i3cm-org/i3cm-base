@@ -493,7 +493,15 @@ impl Fs {
                 let mut st = self.st.lock().unwrap();
                 for v in &items {
                     let name = v["name"].as_str().unwrap_or_default();
-                    let fname = if items.iter().filter(|x| x["name"] == v["name"]).count() > 1 { format!("{name}@{}", v["version"].as_str().unwrap_or_default()) } else { fs_name(name) };
+                    let same = |x: &&Value| x["name"] == v["name"];
+                    let fname = if items.iter().filter(same).count() <= 1 {
+                        fs_name(name)
+                    } else if items.iter().filter(same).filter(|x| x["version"] == v["version"]).count() <= 1 {
+                        format!("{}@{}", fs_name(name), v["version"].as_str().unwrap_or_default())
+                    } else {
+                        // a failed install and a new one of the same version: the id tells them apart
+                        format!("{}@{}~{}", fs_name(name), v["version"].as_str().unwrap_or_default(), v["id"].as_str().unwrap_or_default().chars().take(8).collect::<String>())
+                    };
                     let id = i3cm_tools::ino(&["installed", v["id"].as_str().unwrap_or_default()]);
                     let body = json(v);
                     st.inodes.insert(id, Ino { kind: Kind::Install { id: v["id"].as_str().unwrap_or_default().into(), body: body.clone() }, dir: false, size: body.len() as u64, nlink: 1, mtime: SystemTime::now(), parent: dir, path: String::new() });
@@ -539,7 +547,9 @@ impl Fs {
 
     fn note_error(&self, what: &str, e: &str) {
         let mut st = self.st.lock().unwrap();
-        st.errors.push(format!("{} {what}: {e}", chrono_now()));
+        // one line per error: control characters (a newline in a file name) would forge lines
+        let clean = |x: &str| x.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+        st.errors.push(format!("{} {}: {}", chrono_now(), clean(what), clean(e)));
         if st.errors.len() > 100 {
             st.errors.remove(0);
         }
@@ -560,11 +570,11 @@ impl Fs {
             Some(Kind::Offer { name, version, .. }) => (name, version),
             _ => return Err(Errno::EPERM),
         };
-        if let Some((m, v)) = newname.split_once('@') {
-            if m != fs_name(&module) {
-                return Err(Errno::EINVAL);
-            }
-            version = Some(v.to_string());
+        // the target is named after the module: `<m>` or `<m>@<version>`
+        match newname.split_once('@') {
+            Some((m, v)) if m == fs_name(&module) && !v.is_empty() => version = Some(v.to_string()),
+            None if newname == fs_name(&module) => {}
+            _ => return Err(Errno::EINVAL),
         }
         let mut body = json!({"name": module});
         if let Some(v) = &version {
@@ -778,6 +788,10 @@ impl fuser::Filesystem for Fs {
 
     fn rename(&self, _req: &Request, parent: INodeNo, name: &OsStr, newparent: INodeNo, newname: &OsStr, _flags: fuser::RenameFlags, _owner: Option<fuser::Owner>, reply: fuser::ReplyEmpty) {
         let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else { return reply.error(Errno::ENOENT) };
+        // an exchange of two names is no install (no-replace is fine: the target is new)
+        if !_flags.difference(fuser::RenameFlags::RENAME_NOREPLACE).is_empty() {
+            return reply.error(Errno::EINVAL);
+        }
         match self.rename_entry(parent.0, name, newparent.0, newname) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),

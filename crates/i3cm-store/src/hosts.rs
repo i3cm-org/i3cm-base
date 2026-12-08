@@ -1104,7 +1104,7 @@ impl Store {
             }
             deployments.push(o);
         }
-        let installs = self.installs_for_hosts(&**c, row.get("restartWindow").and_then(Value::as_str)).await?;
+        let installs = self.installs_for_hosts(&**c, h.host, row.get("restartWindow").and_then(Value::as_str)).await?;
         Ok(json!({"format": DESIRED_FORMAT, "generation": generation, "host": host, "deployments": deployments, "installs": installs}))
     }
 
@@ -1422,14 +1422,14 @@ async fn lock_deployment<C: GenericClient>(c: &C, dep: Uuid) -> Result<()> {
 
 /// The lock of a host: every step of its controller and the replacement of its account take it,
 /// before the lock of a deployment.
-async fn lock_host<C: GenericClient>(c: &C, host: Uuid) -> Result<()> {
+pub(crate) async fn lock_host<C: GenericClient>(c: &C, host: Uuid) -> Result<()> {
     c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-host:' || ($1::uuid)::text, 0))", &[&host]).await.map_err(db)?;
     Ok(())
 }
 
 /// Under the host's lock: the controller's token is still valid and its account is still the
 /// host's (a replacement of the account committed while the request waited ends it here).
-async fn check_controller<C: GenericClient>(store: &Store, c: &C, h: &HostCaller) -> Result<()> {
+pub(crate) async fn check_controller<C: GenericClient>(store: &Store, c: &C, h: &HostCaller) -> Result<()> {
     let valid = c
         .query_opt("SELECT 1 FROM token WHERE id=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())", &[&h.auth.token])
         .await

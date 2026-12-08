@@ -66,7 +66,8 @@ export class RegistryEntry {
  * kernel and the controller of a host. `state`: `requested`, `fetching`, `waiting_restart`,
  * `syncing`, `active`, `failed` (with `error` and `next`). `newPackage`: the package was not on the
  * instance when it was requested (it needs a restart); `confirmed`: an operator confirmed the
- * restart for it outside the window. */
+ * restart for it outside the window (`confirmedAt`, valid a day); `sha256`: of the catalog's
+ * package; `host`: the id of the host whose controller serves it, from its first step. */
 @ns("base") @noFreeze
 export class Install {
   @indexed name!: string;
@@ -77,5 +78,8 @@ export class Install {
   next?: string;
   newPackage?: boolean;
   confirmed?: boolean;
+  confirmedAt?: DateTime;
   requestedBy?: string;
+  sha256?: string;
+  host?: string;
 }
