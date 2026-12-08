@@ -165,17 +165,24 @@ impl Env {
         (id, self.store.create_token_unchecked(self.tenant, id, Some(1)).await.unwrap().token)
     }
 
-    /// An agent account with a token.
+    /// An agent account with a token and the profile to register its own pane.
     async fn agent(&self, login: &str) -> (Uuid, String) {
         let (code, v) = self.admin("POST", "/v1/orders", Some(json!({"ops": [{"op": "create", "ref": "a", "types": {"base:AgentAccount": {"login": login}}}]}))).await;
         assert_eq!(code, 200, "{v}");
         let id = Uuid::parse_str(v["created"]["a"].as_str().unwrap()).unwrap();
+        let (code, v) = self.admin("POST", "/v1/assignments", Some(json!({"profile": "panes:agent", "carrier": id}))).await;
+        assert_eq!(code, 200, "{v}");
         (id, self.store.create_token_unchecked(self.tenant, id, Some(1)).await.unwrap().token)
     }
 
-    /// A pane object for the agent.
-    async fn pane(&self, agent: Uuid) -> Uuid {
-        let (code, v) = self.admin("POST", "/v1/orders", Some(json!({"ops": [
+    /// A pane object the agent registers itself (with its own token).
+    async fn pane(&self, agent: Uuid, agent_t: &str) -> Uuid {
+        self.pane_by(agent, agent_t).await
+    }
+
+    /// A pane object linked to the agent by whoever holds `token`.
+    async fn pane_by(&self, agent: Uuid, token: &str) -> Uuid {
+        let (code, v) = self.call("POST", token, "/v1/orders", Some(json!({"ops": [
             {"op": "create", "ref": "p", "types": {"panes:Pane": {"title": "agent pane"}}},
             {"op": "link", "reference": "panes:Pane.agent", "from": "p", "to": agent}
         ]}))).await;
@@ -218,7 +225,7 @@ impl Env {
     }
 }
 
-/// Acceptance 256: with `write` on the agent's pane object `sendkeys` runs the provider's
+/// With `write` on the agent's pane object `sendkeys` runs the provider's
 /// operation and the input stands word for word in the audit trail; more than 1,024 characters
 /// are refused; with `read` alone `showpane` works and leaves a line without content, `sendkeys`
 /// does not; without `read` there is no pane; a call of the operation from another module is
@@ -227,8 +234,8 @@ impl Env {
 fn panes_run_the_provider_with_the_callers_rights_and_audit_every_input() {
     rt().block_on(async {
         let e = Env::new().await;
-        let (agent, _) = e.agent("agent-256").await;
-        let pane = e.pane(agent).await;
+        let (agent, agent_t) = e.agent("agent-p").await;
+        let pane = e.pane(agent, &agent_t).await;
         let (typist, typist_t) = e.person("typist", &["panes:typist"]).await;
         let (viewer, viewer_t) = e.person("viewer", &["panes:viewer"]).await;
         let (_, nobody_t) = e.person("nobody", &[]).await;
@@ -282,8 +289,16 @@ fn panes_run_the_provider_with_the_callers_rights_and_audit_every_input() {
         assert_eq!((code, v["error_id"].as_str()), (409, Some("operation.direct_only")), "{v}");
         assert_eq!(e.audit("pane.keys").await.len(), 2);
 
-        // two pane objects the caller reads for one agent: which one is meant is unclear
-        e.pane(agent).await;
+        // a pane object somebody else linked to the agent does not count: no takeover, no ambiguity
+        let forged = e.pane_by(agent, &e.token.clone()).await;
+        let (code, v) = e.call("GET", &typist_t, &show_path, None).await;
+        assert_eq!((code, v["object"].as_str()), (200, Some(pane.to_string().as_str())), "not {forged}: {v}");
+        let (code, v) = e.call("POST", &typist_t, &keys_path, Some(json!({"keys": "id"}))).await;
+        assert_eq!((code, v["object"].as_str()), (200, Some(pane.to_string().as_str())), "{v}");
+        assert_eq!(e.audit("pane.keys").await.len(), 3);
+
+        // two pane objects the agent registered and the caller reads: which one is meant is unclear
+        e.pane(agent, &agent_t).await;
         let (code, v) = e.call("GET", &typist_t, &show_path, None).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("pane.ambiguous")), "{v}");
     });
@@ -292,7 +307,7 @@ fn panes_run_the_provider_with_the_callers_rights_and_audit_every_input() {
 /// `directOnly`: a request of any account runs the operation; module code (its own module's too,
 /// also as a carrier through `impersonate`) and a generator do not. `humanOnly`: only a person's
 /// request, also with the device cookie or a token made in a browser session; agents, drones and
-/// carriers are refused.
+/// carriers are refused. Input into a pane refuses the cookie and such tokens.
 #[test]
 fn direct_and_human_only_operations_run_only_for_requests_of_the_right_accounts() {
     rt().block_on(async {
@@ -344,11 +359,16 @@ fn direct_and_human_only_operations_run_only_for_requests_of_the_right_accounts(
         let (code, v) = e.call("POST", &session_t, "/v1/modules/panes/ops/greet", Some(json!({}))).await;
         assert_eq!(code, 200, "{v}");
         // ... and the pane routes take them alike
-        let (agent, _) = e.agent("agent-b").await;
-        e.pane(agent).await;
+        // ... the snapshot takes them too; typing into a pane does not (page code could send it)
+        let (agent, agent_t) = e.agent("agent-b").await;
+        e.pane(agent, &agent_t).await;
         let (code, v) = e.with_cookie("GET", &cookie, &format!("/v1/agents/{agent}/pane"), None).await;
         assert_eq!(code, 200, "{v}");
+        let (code, v) = e.with_cookie("POST", &cookie, &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "date"}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (403, Some("pane.token_required")), "{v}");
         let (code, v) = e.call("POST", &session_t, &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "date", "enter": true}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (403, Some("pane.token_required")), "{v}");
+        let (code, v) = e.call("POST", &person_t, &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "date", "enter": true}))).await;
         assert_eq!(code, 200, "{v}");
         // a drone with read and write on the pane object types into it: it is an account's own request
         let (code, d) = e.admin("POST", "/v1/drones", Some(json!({"name": "drone-p", "profiles": ["panes:typist"]}))).await;
@@ -356,6 +376,34 @@ fn direct_and_human_only_operations_run_only_for_requests_of_the_right_accounts(
         let (code, v) = e.call("POST", d["token"]["token"].as_str().unwrap(), &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "uptime"}))).await;
         assert_eq!(code, 200, "{v}");
         assert_eq!(e.audit("pane.keys").await.len(), 2);
+    });
+}
+
+/// The operations behind a pane run only from the pane routes: not through the operation route
+/// (a drone, an agent, a person without write, the administrator), not as a call.
+#[test]
+fn pane_operations_run_only_from_the_pane_routes() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let (agent, agent_t) = e.agent("agent-o").await;
+        let pane = e.pane(agent, &agent_t).await;
+        let (_, viewer_t) = e.person("viewer-o", &["panes:viewer"]).await;
+        let (code, d) = e.admin("POST", "/v1/drones", Some(json!({"name": "drone-o", "profiles": ["panes:typist"]}))).await;
+        assert_eq!(code, 200, "{d}");
+        let drone_t = d["token"]["token"].as_str().unwrap().to_string();
+        let body = json!({"agent": agent, "object": pane, "keys": "x".repeat(5000), "enter": true});
+        for (who, t) in [("drone", &drone_t), ("agent", &agent_t), ("viewer", &viewer_t), ("admin", &e.token)] {
+            for op in ["paneKeys", "paneShow"] {
+                let (code, v) = e.call("POST", t, &format!("/v1/modules/panes/ops/{op}"), Some(body.clone())).await;
+                assert_eq!((code, v["error_id"].as_str()), (409, Some("operation.pane_only")), "{who} {op}: {v}");
+            }
+        }
+        let (code, v) = e.admin("POST", "/v1/modules/example/ops/callAny", Some(json!({"op": "panes:paneShow", "params": body}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("operation.direct_only")), "{v}");
+        assert!(e.audit("pane.keys").await.is_empty());
+        // through the route the drone, which holds write, types
+        let (code, v) = e.call("POST", &drone_t, &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "ok"}))).await;
+        assert_eq!((code, v["sent"].as_str()), (200, Some("ok")), "{v}");
     });
 }
 

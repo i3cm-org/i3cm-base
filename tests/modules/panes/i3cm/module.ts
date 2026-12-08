@@ -8,6 +8,10 @@ export const profiles: ProfileDef[] = [
   { name: "viewer", rights: [ { sign: "+", art: ["read"], types: ["panes:Pane"], room: "root" } ] },
   /** Looks at panes and types into them. */
   { name: "typist", rights: [ { sign: "+", art: ["read", "write", "create"], types: ["panes:Pane"], room: "root" } ] },
+  /** For agents: register their own pane (create it and link it to their account). */
+  { name: "agent", assign: "account", rights: [
+    { sign: "+", art: ["read", "write", "create"], types: ["panes:Pane"], room: "root" },
+    { sign: "+", art: ["read"], types: ["base:AgentAccount"], room: "root" } ] },
 ];
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["typist"] } ];
 export const operations: OperationDef[] = [

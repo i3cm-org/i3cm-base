@@ -362,12 +362,14 @@ impl Runtime {
 
     /// Run an operation of a module as one order in the caller's identity.
     pub async fn run_op(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>) -> IResult<Value> {
-        self.run_op_lined(ctx, module, op, params, tool, None).await
+        self.run_op_lined(ctx, module, op, params, tool, None, None).await
     }
 
     /// As [`Self::run_op`], with a line of the audit trail written in the operation's own order
-    /// (gone with it when the operation fails).
-    pub async fn run_op_lined(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>, line: Option<AuditLine<'_>>) -> IResult<Value> {
+    /// (gone with it when the operation fails), and, for the pane routes, the pane of the agent
+    /// looked up again inside that order: the same object, and `write` on it for input.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_op_lined(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>, line: Option<AuditLine<'_>>, pane: Option<PaneCheck>) -> IResult<Value> {
         if self.inner.changed.contains(module) {
             return Err(code_changed(module));
         }
@@ -376,6 +378,23 @@ impl Runtime {
         }
         let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: tool.map(Into::into) };
         let mut session = self.store.begin(ctx, &audit).await?;
+        if let Some(p) = pane {
+            let checked = async {
+                let t = self.store.pane_target_on(session.client(), ctx, p.agent).await?;
+                if t.object != p.object || t.module != module {
+                    return Err(i3cm_store::pane::no_provider(p.agent));
+                }
+                if p.write && !self.store.may_on(session.client(), ctx, p.object, i3cm_core::Art::Write, None).await? {
+                    return Err(i3cm_store::pane::no_write(p.object));
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(e) = checked {
+                session.abort().await;
+                return Err(e);
+            }
+        }
         if let Some(l) = line {
             session.mark_wrote();
             if let Err(e) = session.audit(ctx, 0, Some(module), Some(op), l.action, Some(l.target)).await {
@@ -433,6 +452,11 @@ impl Runtime {
                     }
                 }
             }
+        }
+        // the operations behind a module's pane: only from the pane routes, which resolved them
+        if is_pane_op(&self.inner.model, module, op) && ctx.pane_op.as_ref().is_none_or(|(m, o)| m != module || o != op) {
+            session.abort().await;
+            return Err(pane_only_error(module, op));
         }
         // a module whose lifecycle hooks have not run for the installed version (a failed
         // upgrade) answers nothing until they have
@@ -1312,6 +1336,24 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
 pub struct AuditLine<'a> {
     pub action: &'a str,
     pub target: &'a str,
+}
+
+/// For the pane routes: the agent and the pane object they resolved, looked up again inside the
+/// operation's order; `write`: input, which needs `write` on the object.
+#[derive(Debug, Clone, Copy)]
+pub struct PaneCheck {
+    pub agent: Uuid,
+    pub object: Uuid,
+    pub write: bool,
+}
+
+/// Is the operation one its module names in its `pane` declaration (`show` or `keys`)?
+fn is_pane_op(model: &Model, module: &str, op: &str) -> bool {
+    model.catalog.modules.iter().any(|m| m.name == module && m.pane.as_ref().is_some_and(|p| p.show == op || p.keys == op))
+}
+
+fn pane_only_error(module: &str, op: &str) -> BaseError {
+    BaseError::conflict("operation.pane_only", "the operation runs only from the pane routes of the kernel").with("op", format!("{module}:{op}"))
 }
 
 /// The declaration of an operation.
