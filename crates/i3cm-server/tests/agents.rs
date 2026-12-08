@@ -342,7 +342,7 @@ fn id_of(v: &Value) -> Uuid {
     Env::created(v, "d")
 }
 
-/// Acceptance 247: a person invites an agent in mode `own`; its token lives 90 days (365 when
+/// a person invites an agent in mode `own`; its token lives 90 days (365 when
 /// asked, 366 is refused); it deletes, freezes, places and removes where the person could and
 /// takes write locks; it has no grant, no administration and no guardian role. Profiles meant for
 /// people, assignments a carrier made and administration are not copied. Its orders record the
@@ -440,7 +440,7 @@ fn an_own_agent_acts_with_a_copy_of_the_persons_rights() {
     });
 }
 
-/// Acceptance 248: a delegated account is refused at the routes of tokens, devices, invitations,
+/// a delegated account is refused at the routes of tokens, devices, invitations,
 /// agent invitations, assignments, drones, workers, module activation, installations, generators,
 /// settings, the operator and backup; its copy shows no administration or grant; a `humanOnly`
 /// operation refuses it; module code acting as a carrier for it creates no assignment or
@@ -536,7 +536,7 @@ fn a_delegated_account_never_reaches_administration() {
     });
 }
 
-/// Acceptance 249: an agent invited read only reads what the person reads; writes and operations
+/// an agent invited read only reads what the person reads; writes and operations
 /// that are no data source are refused, data sources run; an assignment for it needs the mask
 /// `read` (`agent.read_only`, also for the tenant administrator); two agents of one person, each in
 /// its own mode.
@@ -584,7 +584,7 @@ fn a_read_agent_reads_and_runs_only_data_sources() {
     });
 }
 
-/// Acceptance 250: the copy takes what acts for the person through groups and nested groups, with
+/// the copy takes what acts for the person through groups and nested groups, with
 /// `profileRooms`, each pair once, and no membership; `room_grant` matches a recomputation; when the
 /// person loses a right the agent keeps it and the list says `copyWider`; a new right of the person
 /// does not reach the agent; the person shortens the copy (also what the administrator added) and
@@ -705,7 +705,7 @@ async fn entry_wider(e: &Env, token: &str, inv: Uuid) -> Value {
     e.entry(token, inv).await["copyWider"].clone()
 }
 
-/// Acceptance 251: lifetimes, single use, the list, renew, revoke, and what happens to the agents
+/// lifetimes, single use, the list, renew, revoke, and what happens to the agents
 /// when their person is deactivated, deleted or loses `base:agentInviter`; who may invite; the
 /// secret goes nowhere but into the answer.
 #[test]
@@ -836,5 +836,106 @@ fn the_life_of_an_agent_invitation() {
         assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "{v}");
         let (code, v) = e.invite(&plain_t, json!({"label": "x", "mode": "own"})).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    });
+}
+
+/// What an agent may stage and lock, and the limits of the person's management: a pair held only
+/// with `profileRooms` is not given plainly; uploads need a right to write or create (none for a
+/// read agent); a lock needs the right it protects (none for a read agent); typing into a pane and
+/// every route under the operator, hosts, deployments, backup and registry writes are refused; a
+/// tenant administrator lists a person's agents with `copyWider`; `GET /v1/assignments` names
+/// `mask` and `origin`; at most 20 agents per person.
+#[test]
+fn the_edges_of_what_an_agent_and_its_person_may_do() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let (person, pt) = e.person("eve", &["base:agentInviter", "agents:writer"]).await;
+        // agents:noteReader only with profileRooms (its rights act at the module's room)
+        e.assign("agents:noteReader", person, None, true).await;
+        let (inv, agent, at) = e.invited(&pt, "own").await;
+        let (rinv, ragent, rt_) = e.invited(&pt, "read").await;
+        assert!(e.copy(&pt, inv).await.iter().any(|c| c.0 == "agents:noteReader" && c.2), "copied with profileRooms");
+        let path = format!("/v1/agent-invitations/{inv}/assignments");
+        let add = |p: Value| e.call("POST", &pt, &path, Some(p));
+        let (code, v) = add(json!({"profile": "agents:noteReader"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "plainly at the root: {v}");
+        let mroom = e.module_room().await;
+        let (code, v) = add(json!({"profile": "agents:noteReader", "room": mroom})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "plainly at the fixed room: {v}");
+        let (code, v) = add(json!({"profile": "agents:noteReader", "profileRooms": true})).await;
+        assert_eq!(code, 200, "with profileRooms, as held: {v}");
+
+        // uploads
+        let (code, v) = e.call("POST", &at, "/v1/upload-tokens", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.call("POST", &rt_, "/v1/upload-tokens", Some(json!({}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+        let (_, readonly_t) = e.person("ron", &["agents:reader"]).await;
+        let (code, v) = e.call("POST", &readonly_t, "/v1/upload-tokens", Some(json!({}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "the same rule for everyone: {v}");
+
+        // locks
+        let (code, v) = e.doc(&pt, None, "lockable").await;
+        assert_eq!(code, 200, "{v}");
+        let d = id_of(&v);
+        let ee = &e;
+        let lock = |t: String, mode: &'static str| async move { ee.call("POST", &t, "/v1/locks", Some(json!({"objects": [d], "mode": mode, "ttl": 60}))).await };
+        for mode in ["write", "read", "delete"] {
+            let (code, v) = lock(rt_.clone(), mode).await;
+            assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "a read agent, {mode}: {v}");
+        }
+        let (code, v) = lock(at.clone(), "delete").await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.call("DELETE", &at, &format!("/v1/locks/{}", v["lock"].as_str().unwrap()), None).await;
+        assert!(code < 300, "{v}");
+        let (_, rp) = e.person("rea", &["base:agentInviter", "agents:reader"]).await;
+        let (_, _, rat) = e.invited(&rp, "own").await;
+        for mode in ["write", "delete"] {
+            let (code, v) = lock(rat.clone(), mode).await;
+            assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "an own agent that only reads, {mode}: {v}");
+        }
+
+        // routes by prefix, and the pane
+        for (m, p) in [
+            ("POST", format!("/v1/agents/{agent}/pane/keys")), ("GET", "/v1/operator".into()), ("POST", "/v1/operator/anything/new".into()),
+            ("GET", "/v1/hosts".into()), ("POST", "/v1/hosts".into()), ("GET", "/v1/deployments".into()), ("GET", "/v1/backup".into()),
+            ("POST", "/v1/registry/packages".into()), ("POST", "/v1/installs".into()), ("GET", "/v1/installs/x".into()),
+        ] {
+            let body = (m == "POST").then(|| json!({}));
+            let (code, v) = e.call(m, &at, &p, body).await;
+            assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{m} {p}: {v}");
+        }
+
+        // the tenant administrator lists the person's agents; copyWider once the person lost a right
+        let writer = e.sql_one::<Uuid>("SELECT assignment_id FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile='agents:writer'", &[&e.tenant, &person]).await;
+        let (code, v) = e.admin("DELETE", &format!("/v1/assignments/{writer}"), None).await;
+        assert!(code < 300, "{v}");
+        let (code, v) = e.admin("GET", &format!("/v1/agent-invitations?person={person}"), None).await;
+        assert_eq!(code, 200, "{v}");
+        let mine = v.as_array().unwrap();
+        assert_eq!(mine.len(), 2, "{v}");
+        let own = mine.iter().find(|i| i["id"] == json!(inv)).unwrap();
+        assert_eq!((own["person"].clone(), own["account"].clone(), own["copyWider"].clone()), (json!(person), json!(agent), json!(true)), "{own}");
+        let (code, v) = e.call("GET", &readonly_t, &format!("/v1/agent-invitations?person={person}"), None).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+
+        // GET /v1/assignments names mask and origin
+        let (code, v) = e.admin("GET", &format!("/v1/assignments?carrier={ragent}"), None).await;
+        assert_eq!(code, 200, "{v}");
+        let list = v.as_array().unwrap();
+        assert!(!list.is_empty() && list.iter().all(|a| a["mask"] == "read" && a["origin"] == "agentCopy"), "{v}");
+        let _ = rinv;
+
+        // at most 20 agents per person (open invitations count, revoked ones do not)
+        for i in 0..18 {
+            let (code, v) = e.invite(&pt, json!({"label": format!("n{i}"), "mode": "read"})).await;
+            assert_eq!(code, 200, "{i}: {v}");
+        }
+        let (code, v) = e.invite(&pt, json!({"label": "one too many", "mode": "read"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("agent.limit")), "{v}");
+        let (code, v) = e.call("DELETE", &pt, &format!("/v1/agent-invitations/{inv}"), None).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.invite(&pt, json!({"label": "after revoking", "mode": "read"})).await;
+        assert_eq!(code, 200, "{v}");
     });
 }

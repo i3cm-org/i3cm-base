@@ -1577,6 +1577,8 @@ impl HostState {
             return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
         }
         let (mut ctx, depth, module, op_name) = (c.ctx.clone(), c.depth, c.module.clone(), c.op.clone());
+        // what this order creates is made by this module's code (`origin` of assignments)
+        ctx.order.module = Some(module.clone());
         // a list of operations, or {"ops": [...], "expectVersions": {"<id>": n}} (0.6.5)
         let bad = |detail: String| {
             BaseError::invalid("order.bad_ops", "ops must be a JSON array of operations, or an object with ops and expectVersions")

@@ -255,8 +255,15 @@ impl Store {
     }
 
     /// `POST /v1/upload-tokens`: a token for this tenant and account; the caller adds the url.
+    /// Only an account that may write or create somewhere stages bytes: an account with read
+    /// rights only (an agent invited read only among them) gets `rights.denied`.
     pub fn issue_upload_token(&self, ctx: &Ctx) -> Result<Value> {
         self.files()?;
+        let writes = ctx.subject.guardian
+            || ctx.subject.rights.values().flatten().any(|r| r.sign == i3cm_core::catalog::Sign::Plus && r.arts.iter().any(|a| matches!(a, i3cm_core::catalog::Art::Write | i3cm_core::catalog::Art::Create | i3cm_core::catalog::Art::All)));
+        if !writes || ctx.delegated.as_ref().is_some_and(|d| d.read_only) {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").hint("uploads are for accounts that may write or create objects"));
+        }
         let mut r = [0u8; 16];
         getrandom::fill(&mut r).map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
         let now = chrono::Utc::now();

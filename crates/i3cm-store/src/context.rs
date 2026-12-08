@@ -97,6 +97,10 @@ pub struct OrderCtx {
     /// writer, or the kernel, sets the room ends of the module's placement rules and assurances;
     /// a token of the carrier's account alone does not.
     pub as_module: bool,
+    /// The module whose code makes this order (an operation, a hook, a schedule, also inside a
+    /// plain request's order, also as itself without a carrier): an assignment it creates carries
+    /// `origin` `module:<m>`.
+    pub module: Option<String>,
     /// Uploads a module carrier may assign for the caller of the running operation: the
     /// caller's account and the handles that came in the operation's parameters unchanged.
     pub uploads_of: Option<UploadsOf>,

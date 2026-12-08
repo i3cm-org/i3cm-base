@@ -145,6 +145,10 @@ impl Store {
     /// was made with (`caller_expires`): neither the invitation nor the device it yields, as a
     /// token issued for oneself never outlives the token of the request.
     pub async fn create_invitation(&self, ctx: &Ctx, account: Option<Uuid>, ttl_hours: Option<i64>, caller_expires: Option<DateTime<Utc>>) -> Result<InvitationIssued> {
+        if ctx.delegated.is_some() {
+            // a second line behind the route guard: an agent a person invited makes no tokens or invitations
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("reason", "delegated"));
+        }
         let hours = check_invite_ttl(ttl_hours)?;
         let target = account.unwrap_or_else(|| ctx.me());
         if target != ctx.me() && !Self::may_grant_root(ctx) {
@@ -323,6 +327,9 @@ impl Store {
             drop(tx);
             return Err(crate::sync_gate::syncing(tenant));
         }
+        // the invitation row (taken above), then the person, then the agent: the order revoking,
+        // reactivating and deactivating the person take them in
+        tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &sponsor]).await.map_err(db)?;
         tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &account]).await.map_err(db)?;
         let delegated = self.delegation_of(&*tx, tenant, account).await?;
         if !self.is_human(&*tx, tenant, sponsor).await? || !self.account_active(&*tx, tenant, account).await? || delegated.is_none_or(|d| d.person != sponsor) {

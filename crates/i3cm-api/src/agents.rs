@@ -3,7 +3,7 @@
 
 use super::{R, auth};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, header};
 use axum::response::{IntoResponse, Response};
 use i3cm_core::BaseError;
@@ -13,16 +13,17 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Whether a delegated account (an agent a person invited) is refused at this route, whatever its
-/// rights: tokens, devices, invitations (not redeeming), agent invitations, assignments, drones,
-/// workers, module activation, installations, generators, settings, the operator and backup
-/// routes. Breaking a lock is refused where it happens.
+/// rights. By prefix, so that routes added later under them are covered: tokens, devices,
+/// invitations (not redeeming), agent invitations, assignments, drones, workers, installations,
+/// generators, settings, the operator, hosts and backup routes, every write under the registry,
+/// module activation, and typing into a pane. Breaking a lock is refused where it happens.
 pub fn denied_to_delegated(method: &Method, path: &str) -> bool {
     let under = |p: &str| path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'));
     if path == "/v1/invitations/redeem" {
         return false;
     }
-    let _ = method;
-    [
+    let reads = method == Method::GET || method == Method::HEAD;
+    const ALL: [&str; 14] = [
         "/v1/tokens",
         "/v1/devices",
         "/v1/invitations",
@@ -34,13 +35,20 @@ pub fn denied_to_delegated(method: &Method, path: &str) -> bool {
         "/v1/generators",
         "/v1/settings",
         "/v1/operator",
+        "/v1/hosts",
         "/v1/backup",
-    ]
-    .iter()
-    .any(|p| under(p))
-        || path
-            .strip_prefix("/v1/modules/")
-            .is_some_and(|r| r.split('/').nth(1) == Some("activate") && r.split('/').count() == 2)
+        "/v1/deployments",
+    ];
+    if ALL.iter().any(|p| under(p)) || (!reads && under("/v1/registry")) {
+        return true;
+    }
+    let segs: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    // /v1/modules/{m}/activate
+    if segs.len() == 5 && segs[1] == "v1" && segs[2] == "modules" && segs[4] == "activate" {
+        return true;
+    }
+    // /v1/agents/{a}/pane/keys: what is typed runs on someone's host
+    segs.len() == 6 && segs[1] == "v1" && segs[2] == "agents" && segs[4] == "pane" && segs[5] == "keys"
 }
 
 /// Refuse a delegated account at the routes of [`denied_to_delegated`] (`rights.denied`), before
@@ -127,10 +135,16 @@ pub async fn create(
     Ok(no_store(v))
 }
 
-/// `GET /v1/agent-invitations`: the caller's invitations and agents.
-pub async fn list(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    person: Option<Uuid>,
+}
+
+/// `GET /v1/agent-invitations[?person=<id>]`: the caller's invitations and agents; a tenant
+/// administrator names another person.
+pub async fn list(State(s): State<Store>, h: HeaderMap, Query(q): Query<ListQuery>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(Value::Array(s.agent_invitations(&r.ctx).await?)))
+    Ok(Json(Value::Array(s.agent_invitations(&r.ctx, q.person).await?)))
 }
 
 /// `DELETE /v1/agent-invitations/{id}`: revoke the agent in one order.
@@ -246,6 +260,14 @@ mod tests {
             "/v1/settings/m",
             "/v1/operator/tenants",
             "/v1/backup/tenants",
+            "/v1/backup",
+            "/v1/operator",
+            "/v1/operator/anything/new",
+            "/v1/hosts",
+            "/v1/hosts/h1/deployments",
+            "/v1/deployments/x",
+            "/v1/registry/packages",
+            "/v1/agents/a/pane/keys",
         ] {
             assert!(denied_to_delegated(&m, p), "{p}");
         }

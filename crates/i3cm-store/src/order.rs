@@ -1110,7 +1110,7 @@ impl Exec<'_> {
                     }
                     let a = self.resolve(from)?;
                     let Some(g) = self.grant_of_any(a).await? else { return Ok(()) };
-                    if let Some(why) = self.store.agent_excluded(self.tx, self.tenant(), &g.profile, g.room).await? {
+                    if let Some(why) = self.store.agent_excluded(self.tx, self.tenant(), &g.profile, g.room, g.profile_rooms).await? {
                         return Err(reserved(why).with("profile", g.profile.clone()));
                     }
                     if agent.read_only && self.mask_of(a).await?.as_deref() != Some(crate::agents::MASK_READ) {
@@ -1141,7 +1141,11 @@ impl Exec<'_> {
         if !types.iter().any(|(t, v)| self.m.is_a(t, ASSIGNMENT) && v.get("origin").is_none_or(|o| o.is_null() || o.as_str() == Some(""))) {
             return Ok(());
         }
-        let module: Option<String> = self.tx.query_opt("SELECT module FROM txn WHERE tenant_id=$1 AND id=$2", &[&self.tenant(), &self.txn]).await.map_err(db)?.and_then(|r| r.get(0));
+        // the module whose code makes this part of the order, else the module of the whole order
+        let module: Option<String> = match &self.ctx.order.module {
+            Some(m) => Some(m.clone()),
+            None => self.tx.query_opt("SELECT module FROM txn WHERE tenant_id=$1 AND id=$2", &[&self.tenant(), &self.txn]).await.map_err(db)?.and_then(|r| r.get(0)),
+        };
         if let Some(m) = module {
             let at = type_table(self.m.require_type(ASSIGNMENT)?);
             self.tx
