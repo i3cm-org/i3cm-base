@@ -26,7 +26,7 @@ for and nothing more.
    controller compares it with the highest it has seen.
 3. A deployment is `requested` when a module with a drone form is activated in a tenant (mandatory
    modules at a tenant's setup and at the module sync). The kernel creates its drone account in
-   the tenant (`drone:<module>-<form>`, no profiles), takes the only host when there is exactly
+   the tenant (`drone:<module>:<form>`, no profiles), takes the only host when there is exactly
    one, and copies the form's fixed outbound targets. An operator approves it (`approved`, which
    needs a host), may shorten the outbound targets but not extend them, and stops it (`stopped`).
    `running` is the kernel's: it follows the first acknowledged token. An operator may also create
@@ -45,7 +45,11 @@ for and nothing more.
    tokens stay valid until it is acknowledged, by the controller or by the drone's first sign-in
    with it; then it gets its full lifetime (90 days), the others end, and it counts against the cap
    of 6 acknowledged tokens per deployment and 24 hours. A repeat while it is provisional (with any
-   reason that fits) replaces it, at most 5 times, without counting. Issue and acknowledgement
+   reason that fits) replaces it, at most 5 times, without counting against that cap; fresh issues,
+   acknowledged or left to lapse, are limited to twice the cap. Stopping a deployment or moving it
+   to another host ends its open provisional token. Every step on one deployment (bridge,
+   acknowledgement, the operator's changes) takes the same lock and reads the deployment again under
+   it. Issue and acknowledgement
    write a line in both tenants in one database transaction, the drone's tenant first, then the
    operator tenant (the same order for every step that touches both, so two steps never wait on
    each other crosswise). The token is in neither, and the answer is never stored for an
@@ -81,9 +85,8 @@ for and nothing more.
 ## Consequences
 
 - A taken-over controller gets, for approved deployments of its host, only tokens that are due
-  anyway, and only by acknowledging them against the cap. While a reason holds (`start` before the
-  first acknowledgement, `due` until renewed), it can still keep fetching unacknowledged
-  provisional tokens, 10 minutes and 5 replacements each; a daily limit on those is open.
+  anyway: at most twice the cap of fresh tokens a day, each provisional for 10 minutes unless
+  acknowledged against the cap.
 - A module activated before the operator tenant exists requests its deployments at the next start.
 - Deleting a drone account or purging a tenant waits until an operator stops its deployments.
 - The kernel does not yet check budgets of hosts, the images of a deployment or signed forms

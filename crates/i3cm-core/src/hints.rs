@@ -192,6 +192,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("host.bad_value", "send the budgets and confirmGeneration as whole numbers of at least 0"),
     ("host.bad_window", "give restartWindow as \"always\", \"HH:MM-HH:MM\" in UTC, or null"),
     ("host.bad_holder", "name the lock holder with at most 200 characters, or leave it out"),
+    ("host.changed", "a deployment was moved to the host while it was being replaced; repeat the request"),
     ("host.locked", "another controller holds the host's lock; wait until it expires (5 minutes after its last renewal) or stop the other controller"),
     ("report.bad_request", "send the report as a JSON object"),
     ("report.too_large", "keep the report under 256 KiB: leave out logs and long lists"),

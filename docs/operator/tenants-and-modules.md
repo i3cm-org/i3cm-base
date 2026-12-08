@@ -81,7 +81,7 @@ curl -s -X POST -H "Authorization: Bearer $SESSION" -H 'Content-Type: applicatio
 
 **Deployments come from modules.** When a module whose package brings a drone form is activated in a
 tenant, the kernel requests a deployment for each form, with a drone account in that tenant
-(`drone:<module>-<form>`, without profiles: the tenant's administrator gives it what it needs and
+(`drone:<module>:<form>`, without profiles: the tenant's administrator gives it what it needs and
 configures it). It waits as `requested` until you approve it:
 
 ```sh

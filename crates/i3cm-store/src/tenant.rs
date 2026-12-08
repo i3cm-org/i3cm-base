@@ -374,6 +374,10 @@ impl Store {
                     return Err(BaseError::invalid("token.carrier_account", "a module's carrier acts only through the module's code; no token is issued for it")
                         .hint("use the module's operations"));
                 }
+                // a host controller's tokens come only from the operator routes for hosts
+                if crate::hosts::is_host_account(&**c, &self.model, ctx.tenant, a).await? {
+                    return Err(BaseError::not_found("grant.reserved", "a host controller's account gets its tokens only from the operator routes for hosts").with("reason", "host"));
+                }
                 a
             }
             _ => {

@@ -171,7 +171,7 @@ profiles say. Attach `base:DroneConfig` to name the filters it works on and its 
 credentials: they stay in the drone's environment).
 
 A module that brings its own drone creates the account itself when you activate it:
-`drone:<module>-<form>`, without profiles. Give it the profiles the module's documentation names
+`drone:<module>:<form>`, without profiles. Give it the profiles the module's documentation names
 and its `base:DroneConfig`; the operator of the instance approves where it runs, and the drone gets
 its token on the host, never through you. While the operator runs it, the account cannot be
 deleted (`deployment.active`).

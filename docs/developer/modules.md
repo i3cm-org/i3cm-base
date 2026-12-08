@@ -824,7 +824,7 @@ The kernel checks the section when the package is installed and when it loads th
 (`module.drones_invalid`, with `path` and `reason`; a module part that fails is left out, not the
 start); `module.json` and `drones.json` must agree. When the module is activated in a tenant, the
 kernel requests one deployment per form in the operator tenant, with a drone account in the tenant
-(`drone:<module>-<form>`, no profiles); an operator approves it and the host's controller starts the
+(`drone:<module>:<form>`, no profiles); an operator approves it and the host's controller starts the
 drone ([api.md](api.md#hosts-deployments-and-the-bridge-for-drone-tokens)).
 
 ## Registry

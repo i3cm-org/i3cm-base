@@ -79,7 +79,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | tools of a drone form, all counts added up (`MAX_TOOLS`); fixed outbound targets of a form (`drones::MAX_EGRESS`) | 4; 10 | the drone manifest schema | `module.drones_invalid` |
 | approved outbound targets of a deployment (`hosts::MAX_EGRESS`) | 30 | the controller's limit | `deployment.bad_egress` |
 | replacements of a provisional bridge token (`MAX_REPLACEMENTS`); its life without acknowledgement (`PROVISIONAL_MINUTES`) | 5; 10 minutes | a lost answer is repeated, not collected | 429 `bridge.retry_limit`; 401 `auth.expired_token` |
-| acknowledged bridge tokens per deployment in 24 hours (`TOKENS_PER_DAY`, `I3CM_BRIDGE_TOKENS_PER_DAY`) | 6 | bounds what a taken-over controller collects | 429 `bridge.cap` |
+| acknowledged bridge tokens per deployment in 24 hours (`TOKENS_PER_DAY`, `I3CM_BRIDGE_TOKENS_PER_DAY`); issued ones, acknowledged or not (`ISSUES_PER_CAP` times that) | 6; 12 | bounds what a taken-over controller collects | 429 `bridge.cap` |
 | report of a host (`MAX_REPORT`); lock of a host (`LOCK_SECS`) | 256 KiB; 5 minutes | | 400 `report.too_large`; 409 `host.locked` |
 | uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (each answers a ticket) | | `module.too_many_uploads` |
 | outputs of a worker run from module code (`MAX_MODULE_OUTPUT_BYTES`), workers at the same time per process (`WORKER_SLOTS`, `I3CM_WORKER_SLOTS`) | 16 MiB; 4 (previews and module code together), one per order | each file becomes an upload module code assigns | `worker.too_large`, `worker.busy` |
@@ -1632,7 +1632,7 @@ route answers 409 `operator.no_tenant`.
 [modules.md](modules.md#drone-forms)) requests one deployment per form when it is activated in a
 tenant, mandatory modules at the tenant's setup and at the module sync: state `requested`, the
 form's fixed outbound targets as `egress`, the only host if the instance has exactly one, and a
-drone account the kernel creates in the tenant (`drone:<module>-<form>`, no profiles; the tenant's
+drone account the kernel creates in the tenant (`drone:<module>:<form>`, no profiles; the tenant's
 administrator gives it what it needs). Without an operator tenant the activation answers with a
 warning instead. Only a person with `base:operator` approves.
 
@@ -1670,8 +1670,9 @@ else is 404 `rights.denied`, a person included):
 | `POST /v1/operator/hosts/me/deployments/{id}/token` | the bridge: `{"reason": "start" \| "due" \| "replace" \| "recover", "note"?}`; answers once `{"token", "tokenId", "expires", "provisional": true, "provisionalUntil"}` |
 | `POST /v1/operator/hosts/me/deployments/{id}/token/ack` | `{"tokenId"}`: acknowledges a provisional token |
 
-The controller's account can do nothing else: no profile and no group membership can be given to it
-(404 `grant.reserved`, also for the operator tenant's administrators), it revokes no token but its
+The controller's account can do nothing else: no profile, no group membership and no token can be
+given to it (404 `grant.reserved`, also for the operator tenant's administrators; its tokens come
+from creating and replacing the host), it revokes no token but its
 own (`DELETE /v1/tokens/{id}`; every token may revoke itself) and renews its own with
 `POST /v1/tokens`.
 
@@ -1706,14 +1707,17 @@ there, so the kernel issues it, after these checks:
    | `recover` | an operator set `recoverAllowed`; it falls with the acknowledgement |
 
 4. at most 6 acknowledged tokens per deployment in 24 hours (`I3CM_BRIDGE_TOKENS_PER_DAY`; 429
-   `bridge.cap`).
+   `bridge.cap`), and at most twice as many issued, acknowledged or left to lapse (repeats that
+   replace a provisional token not counted; 429 `bridge.cap` as well).
 
 The new token (90 days) is valid at once but provisional: the drone's previous tokens stay valid
 until it is acknowledged, by `…/token/ack` or by the drone's first sign-in with it. Then the
 drone's other tokens are revoked and it counts against the cap. Asked again while it is provisional
 (the answer was lost), the kernel revokes it and issues a new one: no new count, no change of
 state, at most 5 times per provisional token (429 `bridge.retry_limit`). Unacknowledged, a
-provisional token expires after 10 minutes. Issue and acknowledgement write a line in `txn_audit` of
+provisional token expires after 10 minutes; stopping the deployment or moving it to another host
+ends it at once. Acknowledging a token that is acknowledged already (the drone signed in first, or
+the answer was lost) answers success. Issue and acknowledgement write a line in `txn_audit` of
 the operator tenant (the controller's account; deployment and reason) and one in the drone's tenant
 (tool `bridge:<host>`; drone account, reason, token id), in one transaction, each numbered in its
 tenant. The token is in no audit line, no log and no idempotency store; an `Idempotency-Key` makes

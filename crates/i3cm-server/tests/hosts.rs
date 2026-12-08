@@ -195,7 +195,7 @@ async fn hosts_and_deployments() {
     assert_eq!(dep["form"], "worker");
     assert_eq!(dep["egress"], json!(["api.example.org:443", "mail.example.org:465"]));
     let drone = dep["drone"].clone();
-    assert_eq!(e.store.account_by_login(plain.tenant, "drone:dronemod-worker").await.unwrap(), id_of(&drone));
+    assert_eq!(e.store.account_by_login(plain.tenant, "drone:dronemod:worker").await.unwrap(), id_of(&drone));
     // activating again changes nothing; a second sync requests nothing more
     assert!(e.store.ensure_deployments(plain.tenant).await.unwrap().is_empty());
     assert_eq!(e.ok("GET", "/v1/operator/deployments", None, &e.ops.token).await.as_array().unwrap().len(), 1);
@@ -302,6 +302,10 @@ async fn hosts_and_deployments() {
     let er = alice.order(&o).await.unwrap_err();
     assert!(format!("{er:?}").contains("grant.reserved"), "{er:?}");
 
+    // nor a token: those come from the operator routes for hosts
+    let (st, v) = e.req("POST", "/v1/tokens", Some(json!({"account": acc1})), &e.ops.token).await;
+    assert_eq!((st, err(&v)), (404, "grant.reserved"), "{v}");
+
     // hosts and deployments are written only through the operator routes
     let mut o = Order::new();
     o.update(id_of(&dep["id"]), json!({"base:Deployment": {"state": "running"}}));
@@ -317,8 +321,12 @@ async fn hosts_and_deployments() {
     // nor its tenant
     let er = e.store.purge_tenant("plain", Some("plain"), "test").await.unwrap_err();
     assert_eq!(er.error_id, "deployment.active");
-    // once stopped, both may go
+    // stopping ends an open provisional token; once stopped, both may go
+    let (st, v) = e.bridge(&t1, &dep, "start").await;
+    assert_eq!(st, 200, "{v}");
     e.ok("PATCH", &path, Some(json!({"state": "stopped"})), &e.ops.token).await;
+    let (st, x) = e.me(v["token"].as_str().unwrap()).await;
+    assert_eq!((st, err(&x)), (401, "auth.revoked_token"), "{x}");
     pc.order(&o).await.unwrap();
 }
 
@@ -356,6 +364,8 @@ async fn bridge_start_acknowledged_by_sign_in() {
     let d = e.deployment_of(plain.tenant).await;
     assert_eq!(d["state"], "running");
     assert_eq!(d["tokenId"], token_id);
+    // the controller's acknowledgement after the sign-in's is no error
+    e.ack(&t1, &dep, &token_id).await;
     let desired = e.ok("GET", "/v1/operator/hosts/me/desired", None, &t1).await;
     assert_eq!(desired["deployments"][0]["tokenId"], token_id);
     assert_eq!(desired["deployments"][0]["state"], "running");

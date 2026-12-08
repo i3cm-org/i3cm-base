@@ -53,7 +53,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   park room of `base`, written only through `/v1/operator/hosts…` and `/v1/operator/deployments…`
   (409 `base.managed` for orders); every change is audited and raises the generation of the
   desired state. Activating a module with drone forms requests a deployment per form, with a drone
-  account `drone:<module>-<form>` in the tenant; only a person with `base:operator` approves it
+  account `drone:<module>:<form>` in the tenant; only a person with `base:operator` approves it
   (`approved`, `stopped`; `running` after the first acknowledged token). The controller's account
   reads its host's desired state (`GET /v1/operator/hosts/me/desired`, format 1), holds its lock
   (`PUT …/me/lock`, 409 `host.locked`) and reports (`POST …/me/report`); no profile or group can be
