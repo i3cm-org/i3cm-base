@@ -273,6 +273,11 @@ impl Guest for Example {
             "callGreet" => conn.call("example:greet", &json!({ "name": "nested" }).to_string()),
             "echo" => Ok(json!({ "params": args, "me": conn.me() }).to_string()),
             "callAny" => conn.call(args["op"].as_str().unwrap_or_default(), &args["params"].to_string()),
+            // as the module's carrier, calls the operation it is given (`op`, `params`)
+            "callAsSystem" => conn.impersonate("system")?.call(args["op"].as_str().unwrap_or_default(), &args["params"].to_string()),
+            // a pane provider (kernel tests, module `panes`): a snapshot and the input it got
+            "paneShow" => Ok(json!({ "text": format!("pane of {}", args["agent"].as_str().unwrap_or_default()), "object": args["object"], "me": conn.me() }).to_string()),
+            "paneKeys" => Ok(json!({ "sent": args["keys"], "enter": args["enter"], "agent": args["agent"], "object": args["object"], "me": conn.me() }).to_string()),
             // data source: reading works; with `write: true` it tries to write and is refused
             "noteData" => {
                 if args["write"].as_bool() == Some(true) {

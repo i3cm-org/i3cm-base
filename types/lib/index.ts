@@ -142,8 +142,16 @@ export interface ColorDef { start: number }
  *  operation may swap to with `conn.impersonate`. `dataSource`: it only reads, whoever calls it;
  *  every write it (or what it calls) tries is refused with `module.read_only`. `hookOnly`: only
  *  the module's hooks run it; requests, schedules, user functions and calls are refused with
- *  `module.hook_only`. */
-export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean; hookOnly?: boolean }
+ *  `module.hook_only`. `directOnly`: runs only when an account starts it with a request of its own
+ *  (`POST /v1/modules/{m}/ops/{op}`, a function at a node, a pane route); a call from module code,
+ *  a hook, a schedule or a generator is refused with `operation.direct_only`. `humanOnly`: as
+ *  `directOnly`, and the account is a person's (`operation.human_only` for agent accounts). */
+export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean; hookOnly?: boolean; directOnly?: boolean; humanOnly?: boolean }
+/** `export const pane: PaneDef` in module.ts: the module offers the panes of agents. `type`: a type
+ *  of the module with exactly one reference to `base:AgentAccount` (or a subtype); `show` and
+ *  `keys`: operations of the module marked `directOnly` (or `humanOnly`), run in the caller's
+ *  identity by `GET /v1/agents/{a}/pane` and `POST /v1/agents/{a}/pane/keys`. */
+export interface PaneDef { type: string; show: string; keys: string }
 /** A hook: the module's operation `op` runs `before` or `after` (default) `create`, `update`,
  *  `delete` of objects carrying `type`, or a write of their `content` or a `text` (only `textType`
  *  if given). A `before` hook may reject the order. A filter hook runs `op` after an order in which

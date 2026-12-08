@@ -18,6 +18,7 @@ pub mod defaultview;
 pub mod drones;
 pub mod operator;
 pub mod order;
+pub mod pane;
 pub mod park;
 pub mod pages;
 pub mod read;

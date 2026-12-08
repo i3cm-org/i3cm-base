@@ -9,6 +9,7 @@ pub mod dev;
 mod icons;
 mod files;
 pub mod operator;
+mod pane;
 pub mod pages;
 pub mod session;
 pub mod wopi;
@@ -214,8 +215,8 @@ struct Mods {
 /// What this kernel offers, for tools that start or drive it (`GET /v1/version`): `solo-http`
 /// (sign-in over local HTTP on a single-user installation), `cli-out` (`--out` of the command
 /// line), `operator-tenant` (operator tenant, `base:operator`, operator sessions), `ui-pages`
-/// (`GET /v1/ui/pages`).
-pub const FEATURES: &[&str] = &["cli-out", "operator-tenant", "solo-http", "ui-pages"];
+/// (`GET /v1/ui/pages`), `agent-panes` (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`).
+pub const FEATURES: &[&str] = &["agent-panes", "cli-out", "operator-tenant", "solo-http", "ui-pages"];
 
 /// The API with the WebAssembly runtime for module operations and hooks.
 pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
@@ -231,6 +232,8 @@ pub fn router_full(store: Store, rt: Option<i3cm_wasm::Runtime>, operator_secret
         .route("/v1/modules/{m}/activate", post(activate))
         .route("/v1/modules/{m}/ops/{op}", post(module_op))
         .route("/v1/aspects/{a}/function", post(aspect_function))
+        .route("/v1/agents/{a}/pane", get(pane::show))
+        .route("/v1/agents/{a}/pane/keys", post(pane::keys))
         .route("/v1/modules/{m}/schedules/{op}/run", post(schedule_run))
         .route("/v1/modules/{m}/sources", get(module_sources))
         .route("/v1/modules/{m}/config", get(module_config))

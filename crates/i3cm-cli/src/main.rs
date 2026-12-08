@@ -22,6 +22,10 @@
 //! * `i3cm claim new --out FILE`: a secret for the administrator of a tenant the operator creates
 //!   (written to FILE with mode 0600, never overwritten); prints its SHA-256, which goes to the
 //!   operator as `adminClaim`.
+//! * `i3cm showpane <agent-account-id>`: a snapshot of the agent's pane (`GET /v1/agents/{a}/pane`);
+//!   prints the answer's `text`, or the answer as JSON. `i3cm sendkeys <agent-account-id> [--enter]
+//!   [--] <input>|-`: types into the pane (`POST /v1/agents/{a}/pane/keys`), `-` reads the input
+//!   from standard input; every input stands word for word in the audit trail.
 
 use i3cm_cli::{api, config, fuse, scaffold, studio};
 use i3cm_tools::{join, parse, render, Call, Tool, TOOLS};
@@ -61,6 +65,9 @@ fn usage() -> i32 {
          i3cm [-C PATH] studio register --tenant NAME [--server URL] [--token-file FILE]\n       \
          i3cm [-C PATH] scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]\n       \
          i3cm claim new --out FILE          secret for a tenant the operator creates; prints its SHA-256\n       \
+         i3cm showpane <agent-account-id>   snapshot of an agent's pane\n       \
+         i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-   type into an agent's pane (- reads standard input;\n       \
+                                            audited word for word: never type secrets)\n       \
          i3cm <tool> args…                 tool on tree paths (tools: {})",
         TOOLS.join(" ")
     );
@@ -102,6 +109,8 @@ fn base(args: &[String]) -> i32 {
         Some("default-views") => default_views(&args[1..]),
         Some("claim") => claim(&args[1..]),
         Some("search") => search(&args[1..]),
+        Some("showpane") => showpane(&args[1..]),
+        Some("sendkeys") => sendkeys(&args[1..]),
         Some("studio") => studio_cmd(&args[1..], &start),
         Some("scaffold") => scaffold_cmd(&args[1..], &start),
         Some("config") => {
@@ -468,6 +477,76 @@ fn search(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// `i3cm showpane <agent-account-id>`: the snapshot the module offering the agent's pane answers; its `text`
+/// as it is, any other answer as JSON.
+fn showpane(args: &[String]) -> i32 {
+    let [agent] = args else {
+        return fail("i3cm showpane", "usage: i3cm showpane <agent-account-id>");
+    };
+    let cfg = match config::load() {
+        Ok(c) => c,
+        Err(e) => return fail("i3cm showpane", &e),
+    };
+    match api::Api::new(&cfg).get_json(&format!("/agents/{agent}/pane"), &[]) {
+        Ok(v) => {
+            match v["text"].as_str() {
+                Some(t) => print!("{t}{}", if t.ends_with('\n') { "" } else { "\n" }),
+                None => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+            }
+            0
+        }
+        Err(e) => fail("i3cm showpane", &e),
+    }
+}
+
+/// `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`: types the input into the agent's
+/// pane, with `--enter` followed by Enter; after `--` the input may start with dashes. `-` reads
+/// the input from standard input (one final line break dropped), so it stays out of the process
+/// list and the shell history.
+fn sendkeys(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-";
+    let (mut enter, mut words, mut literal) = (false, vec![], false);
+    for a in args {
+        match a.as_str() {
+            "--" if !literal => literal = true,
+            "--enter" if !literal => enter = true,
+            x if !literal && x.starts_with("--") => return fail("i3cm sendkeys", &format!("unknown option {x} ({USAGE})")),
+            _ => words.push(a.clone()),
+        }
+    }
+    let [agent, keys] = words.as_slice() else {
+        return fail("i3cm sendkeys", USAGE);
+    };
+    let keys = if keys == "-" && !literal_dash(args) {
+        let mut s = String::new();
+        if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s) {
+            return fail("i3cm sendkeys", &format!("standard input: {e}"));
+        }
+        if s.ends_with('\n') {
+            s.pop();
+            if s.ends_with('\r') {
+                s.pop();
+            }
+        }
+        s
+    } else {
+        keys.clone()
+    };
+    let cfg = match config::load() {
+        Ok(c) => c,
+        Err(e) => return fail("i3cm sendkeys", &e),
+    };
+    match api::Api::new(&cfg).post_json(&format!("/agents/{agent}/pane/keys"), &serde_json::json!({ "keys": keys, "enter": enter })) {
+        Ok(_) => 0,
+        Err(e) => fail("i3cm sendkeys", &e),
+    }
+}
+
+/// Whether `-` came after `--` (then it is the input itself, not standard input).
+fn literal_dash(args: &[String]) -> bool {
+    args.iter().position(|a| a == "--").is_some_and(|i| args[i + 1..].iter().any(|a| a == "-"))
 }
 
 fn mount(args: &[String]) -> i32 {

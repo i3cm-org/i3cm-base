@@ -302,6 +302,15 @@ pub fn check(m: &Model) -> Result<()> {
                 return Err(err("operation.hook_only", "an operation for hooks only needs a hook that runs it, is no data source and no schedule target").with("module", module.name.clone()).with("op", o.name.clone()));
             }
         }
+        // operations only a request starts: no hook and no schedule runs them (as typecat)
+        for o in module.operations.iter().filter(|o| o.direct()) {
+            if o.hook_only || module.hooks.iter().any(|h| h.op == o.name) || module.schedules.iter().any(|s| s.op == o.name) {
+                return Err(err("operation.direct_only", "an operation only a request starts is not for hooks only, and no hook or schedule runs it").with("module", module.name.clone()).with("op", o.name.clone()));
+            }
+        }
+        if let Some(p) = &module.pane {
+            check_pane(m, module, p)?;
+        }
     }
     for a in m.aspects() {
         check_aspect(m, a)?;
@@ -564,4 +573,30 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A pane provider (`pane` in `module.ts`, as typecat checks it): a type of the module itself with
+/// exactly one reference to `base:AgentAccount` (or a subtype), and two operations of the module
+/// that only a request starts.
+fn check_pane(m: &Model, module: &crate::catalog::Module, p: &crate::catalog::PaneDef) -> Result<()> {
+    let bad = |id: &str, d: &str| err(id, d).with("module", module.name.clone()).with("type", p.type_name.clone());
+    if Model::module_of(&p.type_name) != module.name || m.type_def(&p.type_name).is_none() {
+        return Err(bad("pane.bad_type", "a pane provider names a type of its own module"));
+    }
+    if pane_refs(m, &p.type_name).len() != 1 {
+        return Err(bad("pane.agent_ref", "the type of a pane provider has exactly one reference to base:AgentAccount or a subtype"));
+    }
+    for op in [&p.show, &p.keys] {
+        match module.operations.iter().find(|o| &o.name == op) {
+            None => return Err(bad("pane.unknown_operation", "show and keys of a pane provider name operations of its module").with("op", op.clone())),
+            Some(o) if !o.direct() => return Err(bad("pane.not_direct", "the operations behind a pane are directOnly (or humanOnly)").with("op", op.clone())),
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The references from objects of type `t` (or a supertype) to an agent account.
+pub fn pane_refs<'a>(m: &'a Model, t: &str) -> Vec<&'a crate::catalog::RefDef> {
+    m.catalog.references.iter().filter(|r| m.is_a(t, &r.holder.type_name) && r.holder.type_name != ANY && m.is_a(&r.target.type_name, "base:AgentAccount") && r.target.type_name != ANY).collect()
 }

@@ -45,6 +45,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | text of a QR code (`MAX_QR_TEXT_BYTES`) | 2048 bytes (UTF-8); at level Q at most 1663, at H at most 1273 bytes of arbitrary text (texts of digits or upper case letters only fit more) | readable symbols | `qr.too_large` (with `ecLevel`, `maxBytes`) |
 | request for a QR code (`MAX_QR_REQUEST_BYTES`) | 16 KiB | | 413 `request.too_large` (`POST /v1/qr`), `qr.too_large` (module code) |
 | payload of a transfer (EPC QR code, GiroCode) (`MAX_EPC_PAYLOAD_BYTES`) | 331 bytes (UTF-8), as EPC069-12 sets | readers of banking apps | `qr.too_large` |
+| characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server) |
 | wait for tenant-wide setup (module sync, tenant creation, profile assignment) held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
@@ -558,7 +559,7 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
 
 ## Idempotent requests
 
-`POST /v1/orders` and `POST /v1/modules/{name}/ops/{op}` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, e.g. a
+`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, e.g. a
 UUID). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
 writes nothing. For orders and module operations the answer is stored in the same transaction as
@@ -608,13 +609,14 @@ fresh key with every order.
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `cli-out`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-panes`, `cli-out`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
 | `GET /v1/aspects/{aspect}/path?node=` | the chain of nodes from the top of the view down to `node` (to open a tree at a node) |
 | `GET /v1/aspects/{aspect}/node?node=` | details: name, description, attributes, files, tabs, functions (each `{name, label}` with `op` or `url`) |
 | `POST /v1/aspects/{aspect}/function?node=&name=` | run a function of a node that names an operation, see [Functions of a node](#functions-of-a-node) |
+| `GET /v1/agents/{a}/pane`, `POST /v1/agents/{a}/pane/keys` | a snapshot of an agent's pane, and typing into it, through the module that offers it, see [Panes of agents](#panes-of-agents) |
 | `POST /v1/aspects/{aspect}/locate` | where objects stand in the view: `{"ids": [...]}`, see [Locating objects](#locating-objects) |
 | `GET /v1/aspects/{aspect}/data?node=o:<id>` | the data of an object node as raw values, with the rights of the view: `{"aspect", "node", "id", "types", "attributes": {key: [values]}, "tabs": {key: [{"node", "id", "cells": {key: [values]}}]}}`, keys as the aspect names its attributes, tabs and columns; rows the caller cannot read are absent; a group node is `aspect.bad_node` |
 | `GET /v1/aspects/{aspect}/file?node=&name=` | a file of a node |
@@ -1408,7 +1410,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 | `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module loaded from the image's bundle (also one that replaced a package installed earlier) or without a package carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
-| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)) |
+| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)). An operation declared `directOnly` runs only here, at a function of a node and at the pane routes, never from module code, a hook, a schedule or a generator (`operation.direct_only`, 409); one declared `humanOnly` also only for a person (`operation.human_only`, 409, for agents, drones and module carriers). The module list does not show these flags. The two operations a module names in its `pane` declaration run only from the [pane routes](#panes-of-agents) (`operation.pane_only`, 409, here) |
 | `GET /v1/modules` (settings, colors) | Each module also carries `color` (`{"start": n}`, the number it starts at in the color scheme, 0 when it names none), `settingsType` and `configType` (its subtypes of `base:PersonSettings` and `base:ModuleConfig`, or null) |
 | `GET /v1/modules/{name}/config` | The module's configuration in the tenant ([below](#configuration-of-a-module)) |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
@@ -1522,6 +1524,63 @@ or operator session, [operator surface](#operator-surface)): `module`, `moduleTi
 sorted by module, a module's pages in the order it declares them, of every loaded module (a
 module left out at the start lists none). The pages are declared and listed only; no module code is
 loaded for them.
+
+### Panes of agents
+
+A module that runs agents declares itself the provider of their panes
+([modules](modules.md#panes-of-agents)): a type whose objects point to an agent account, and two
+operations marked `directOnly` (or `humanOnly`). The kernel routes to them:
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/agents/{a}/pane` | a snapshot: the provider's operation `show` with `{"agent", "object"}`; its answer as it is |
+| `POST /v1/agents/{a}/pane/keys` | `{"keys": "...", "enter"?: false}`: typing into the pane: the operation `keys` with `{"agent", "object", "keys", "enter"}`; its answer as it is |
+
+* `{a}` is the id of the agent account, not its login; there is no lookup by login. Tenant
+  administrators find the ids with `GET /v1/types/base:AgentAccount/objects`, drone accounts also
+  in `GET /v1/drones`.
+* **The agent registers its pane.** The kernel looks, in every active module that offers panes,
+  for objects of the provider's type that are linked to the account, and counts a link only when
+  the agent account wrote it itself (its own order, with its own token). A link anybody else made
+  to the agent is ignored: it can neither take the pane over nor make it ambiguous. Of those
+  objects, only the ones the caller reads count.
+* The kernel passes the agent and the object it resolved; nothing the caller sends besides `keys`
+  and `enter` reaches the operation. The operation runs in the caller's identity. Inside its order
+  the kernel looks the object up again and, for input, asks `write` again, so a right withdrawn
+  in the meantime stops the input.
+* Looking needs `read` on that object, typing also `write`. Rights come from the object's rooms as
+  always; the module gives whoever started an agent `write` on its object.
+* **Typing takes a token of the caller's own:** the device cookie, and a token made in a browser
+  session, get 403 `pane.token_required` at `POST …/pane/keys`, because page code of any module
+  runs in the same origin and could send them. The snapshot takes them. Agents and drones type
+  with their tokens like people.
+* The two operations run only from these routes: through `POST /v1/modules/{m}/ops/{op}`, a
+  function at a node or anywhere else they answer 409 `operation.pane_only` (a call from module
+  code: `operation.direct_only`).
+* **Audit.** Every input stands word for word in the audit trail: a line `pane.keys` with the
+  caller as identity and `{"agent", "keys", "enter"}` as target, written in the operation's own
+  order (an input whose operation fails, or that is refused before, leaves no line). Each part of a
+  split input is a line of its own. A snapshot leaves a line `pane.show` with `{"agent"}` and no
+  content, written before the snapshot is taken, at most one a minute per caller and agent,
+  counted per server process. Inputs reach every backup: type no secrets into a pane.
+* `POST …/pane/keys` takes an `Idempotency-Key` like an operation; the answer is stored in the
+  operation's order. The kernel checks the pane object and `write` before it looks at the key, so
+  a repeat after the right was withdrawn answers `rights.denied`, not the stored answer.
+* Errors:
+  * `pane.no_provider` (404): no active module offers a pane for the account, the agent registered
+    none, or the caller reads none of them (the same answer for all three);
+  * `rights.denied` (404): input without `write`;
+  * `pane.token_required` (403): input with the device cookie or a token made in a browser session;
+  * `pane.keys_too_long` (400): above 1,024 characters (not bytes), with `max` and `length`;
+  * `pane.ambiguous` (409, with `objects`, the ids found): the caller reads more than one pane
+    object the agent registered;
+  * `operation.human_only` (409): the provider marked its operation `humanOnly` and the caller is no
+    person;
+  * `module.upgrade_pending` (409) and the operation's own errors come back as from
+    `POST /v1/modules/{m}/ops/{op}`; `module.no_runtime` (404) on a server without module code.
+* Command line: `i3cm showpane <agent-account-id>` prints the answer's `text` (or the answer as
+  JSON); `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`, where `-` reads the input
+  from standard input (it then stays out of the process list and the shell history).
 
 ## Development tenants and source checks (studio)
 
