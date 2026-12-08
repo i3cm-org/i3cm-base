@@ -17,7 +17,11 @@ What changed between releases is in [CHANGELOG.md](../../CHANGELOG.md).
 
 The image contains the server (`i3cm-server`), the agent program (`i3cm`), the catalog of the
 kernel, Node and `typecat` (for source checks), the mandatory modules `tasks` and `dms` and the
-module `office` (not mandatory: tenants activate it when an online office is set up). Both
+module `office` (not mandatory: tenants activate it when an online office is set up). The build
+takes the bundled modules from two places: published packages named with version and SHA-256 in
+`deploy/modules.lock.json` (fetched and checked by the build; a wrong checksum stops it) and the
+modules kept in `deploy/modules` until they have a published package (today `tasks`, `dms` and
+`office`); see [deploy/modules/README.md](../../deploy/modules/README.md). Both
 programs are in `/usr/local/bin`, on the `PATH` of the container, so `exec server i3cm-server …`
 works; a setup that mounts the binaries elsewhere calls them by their full path.
 
@@ -159,8 +163,23 @@ schema version changes. Installed modules are in force after the next start.
 The mandatory modules come with the image. At start the server copies them into the modules directory
 when they are missing there, or when the copy there came from an older image (all files of the module
 are compared); a version the operator installed over them, or a copy that did not come from an image,
-is kept (the log says so: `bundled modules: …`). A new image therefore updates the
-mandatory modules without touching modules you installed.
+is kept (the log says so: `bundled modules: …`), unless the image brings a higher version of the
+module (from 0.12.1 on): then the image's version replaces it, and the log names both versions
+(`bundled modules: studio: replaced version 0.3.1 installed by the operator with the image's version
+0.4.0`). Versions are compared by semantic versioning, a pre-release below its release
+(`0.3.1` < `0.4.0-pre.2` < `0.4.0`); a module without a version on either side is kept. A new
+image therefore updates the bundled modules without touching modules you installed in the same or a
+higher version.
+
+A module can name the smallest kernel version it runs on (`minKernel`, from 0.12.1 on). An older
+kernel refuses to install it (`module.kernel_too_old`) and, if its files are in the modules
+directory anyway, leaves it out at the start (with every module that requires it) and starts with the
+others; the log names it, and `GET /v1/modules` lists it with `"loaded": false` and the error. The same holds for a module part this
+kernel cannot read at all (`module.bad_part`), for instance one written for a later kernel.
+Kernels before 0.12.1 do not know `minKernel` and would load such a module. A module that is
+mandatory in development tenants only (`"mandatory": "development"`) is refused by them on install,
+because they read `mandatory` as true or false only; do not copy its files into their modules
+directory by hand, they stop at the start on a part they cannot read.
 
 Checks that became stricter (a module that passed before may be refused on install or at start):
 

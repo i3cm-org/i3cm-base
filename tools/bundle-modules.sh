@@ -1,4 +1,7 @@
 #!/bin/sh
+# Modules with a published package are bundled by the image build from deploy/modules.lock.json
+# (tools/typecat/bundle.mjs); this script serves the modules kept in deploy/modules until they have
+# one (see deploy/modules/README.md).
 # Bundle the mandatory modules into the kernel image: for each "name repo ref [package]" line of
 # deploy/modules/SOURCES, export the repo at ref (ref "-": a module directory of this repository), take the module's part of the catalog, its UI
 # templates and sources into deploy/modules/, and its code as <name>.wasm when the module has

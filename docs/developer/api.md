@@ -88,6 +88,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | start token of `init-tenant` (`INIT_TOKEN_TTL_DAYS`) | 1 day | only for issuing lasting tokens | `auth.expired_token` |
 | unused token | lapses after 90 days | | `auth.unused_token` |
 | source check of a development tenant (`MAX_MODULES`, `MAX_FILES`, `MAX_BYTES`) | 16 modules, 400 files, 4 MiB | | `check.too_large` |
+| source checks running at the same time (`MAX_CHECKS_PER_TENANT`, `MAX_CHECKS_PER_INSTANCE`) | 2 per tenant, 4 per instance | | `429 check.busy` |
 | operator secret | at least 32 characters | | the server does not start |
 | interval of tenant and user generators (`MIN_INTERVAL_SECS`) | at most one run per hour; module generators exempt | load of the instance | `generator.too_frequent` |
 | generators per user (`MAX_PER_USER`) | 20 | | `generator.too_many` |
@@ -1117,7 +1118,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `template` (true when the module brings a template file `modules/<name>.html`; the web interface asks for the file only then); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
+| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `template` (true when the module brings a template file `modules/<name>.html`; the web interface asks for the file only then); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`, `module.kernel_too_old`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
 | `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
 | `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module without one carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
@@ -1177,7 +1178,9 @@ loaded for them.
 
 The operator allows development tenants per instance with `I3CM_ALLOW_DEVELOPMENT=true`; then
 `i3cm-server init-tenant <name> --development` creates one. A module that declares
-`developmentOnly: true` in `module.ts` can only be activated there (`module.development_only`).
+`developmentOnly: true` in `module.ts` can only be activated there (`module.development_only`); one
+that declares `mandatory: "development"` is active in every development tenant without activation
+and never elsewhere. `GET /v1/modules` gives `mandatory` as `true`, `false` or `"development"`.
 
 `POST /v1/catalog/check` (development tenants only, for any signed-in account there) checks module sources that are not installed yet:
 
@@ -1199,7 +1202,9 @@ checker. The answer lists every issue, not only the first:
 ```
 
 `catalog` is null when there is an error. File names are `<module>:<path>`; kernel types appear as
-`kernel:<path>`. The server needs `node` and typecat: `I3CM_NODE` (default `node`), `I3CM_TYPECAT`
+`kernel:<path>`. Each check runs a Node process: at most 2 checks run at the same time per tenant
+and 4 per instance; one more is answered with `429 check.busy` (`params.scope`: `tenant` or
+`instance`). Repeat it when a running check has ended. The server needs `node` and typecat: `I3CM_NODE` (default `node`), `I3CM_TYPECAT`
 (typecat.mjs), `I3CM_TYPES_DIR` (kernel type sources); the image sets them.
 
 `i3cm-server catalog check [catalog.json]` runs the same checker on a catalog without a database

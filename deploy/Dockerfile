@@ -7,6 +7,15 @@ COPY tools/typecat tools/typecat
 COPY types types
 RUN node tools/typecat/typecat.mjs types --out /catalog.json
 
+# Bundle the modules of the image: those kept in the repository (deploy/modules) and the published
+# packages deploy/modules.lock.json names, each checked against its SHA-256 there
+FROM node:22-bookworm-slim AS modules
+WORKDIR /src
+COPY tools/typecat/bundle.mjs tools/typecat/deps.mjs tools/typecat/
+COPY deploy/modules.lock.json deploy/
+COPY deploy/modules /bundled
+RUN rm -f /bundled/README.md /bundled/SOURCES && node tools/typecat/bundle.mjs deploy/modules.lock.json --out /bundled
+
 # Build the server
 FROM rust:1-bookworm AS build
 # build stamp: docker build --build-arg I3CM_REV=$(git rev-parse --short=12 HEAD)
@@ -33,9 +42,9 @@ COPY --from=build /src/target/release/i3cm-server /usr/local/bin/i3cm-server
 # the agent program (tools, i3cm-init; FUSE needs /dev/fuse on the host)
 COPY --from=build /src/target/release/i3cm /usr/local/bin/i3cm
 COPY --from=catalog /catalog.json /etc/i3cm/catalog.json
-# mandatory modules (tasks, dms), bundled with tools/bundle-modules.sh; copied at start into the
-# modules directory, which is state and belongs on a volume (installed modules go there too)
-COPY deploy/modules /opt/i3cm/bundled-modules
+# the bundled modules (stage modules above); copied at start into the modules directory, which is
+# state and belongs on a volume (installed modules go there too)
+COPY --from=modules /bundled /opt/i3cm/bundled-modules
 ENV I3CM_CATALOG=/etc/i3cm/catalog.json I3CM_MODULES_DIR=/var/lib/i3cm/modules I3CM_BUNDLED_MODULES=/opt/i3cm/bundled-modules \
     I3CM_DATA_DIR=/var/lib/i3cm/data \
     I3CM_LISTEN=0.0.0.0:8480 I3CM_TYPECAT=/opt/i3cm/typecat/typecat.mjs I3CM_TYPES_DIR=/opt/i3cm/types

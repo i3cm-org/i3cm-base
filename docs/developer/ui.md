@@ -117,7 +117,9 @@ A module may bring its own web components and further code for the browser:
 * **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
   `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire`,
   `open`/`objectHref` (below), `toolPageTitle`, `pageHref`, `renderMarkdown`/`splitFrontMatter`,
-  `fetchAll`/`loadBatches` (see below) and
+  `fetchAll`/`loadBatches` (see below), the helpers for tool pages with the frame's editor, diagram
+  and issue list (`packages`, `fromCheckApi`, `positionOf`, `modeOf`, `languageOf`,
+  `referenceSnippet`; see "Components for tool pages") and
   `registerFileAction({ label, applies, run, module?, labelKey? })`: a button next to the files of an
   object where `applies({ id, name, api })` is (or resolves to) true; `run({ id, name, api, show })` may
   put an element into the file's preview area with `show`, which wires it like any module element
@@ -125,7 +127,9 @@ A module may bring its own web components and further code for the browser:
   is active in the tenant; `labelKey` names the button text in the module's texts (`label` is the
   English fallback);
   TypeScript declarations: `tools/typecat/ui-types/i3cm-ui.d.ts`. The frame's components
-  (`<base-action>`, `<base-grid-view>`, Fluent) are used by their tags.
+  (`<base-action>`, `<base-grid-view>`, `<base-code-editor>`, `<base-diagram>`, `<base-issue-list>`,
+  Fluent) are used by their tags; the declarations type the last three for
+  `document.createElement`.
 * **Checks** (`typecat check`, the studio, `POST /v1/catalog/check`; `pack` refuses): `ui.compile_error`
   (does not parse or type-check against the DOM and `@i3cm/ui`), `ui.tag_name` (a tag outside the
   namespace: tags start with `<ns>-` and are literal), `ui.import` (any other import).
@@ -262,7 +266,7 @@ frame: the console links to the operator page (below), where the same component 
   only decides whether the button is shown. The activation itself needs the `grant` right at the
   root room, and the server decides that.
 * **Module list:** from `GET /v1/modules`, with the columns Module, Version, State, Kind
-  (mandatory, development only, with code), Requires and Action ("Activate…" for a module that
+  (mandatory, mandatory in development tenants, development only, with code), Requires and Action ("Activate…" for a module that
   is loaded and not active).
   * **Version:** the version this server loaded ("—" if the module names none), "(bundled)" when
     `bundled` is set, and the `sha256` of the package as tooltip. When `latest` names another
@@ -912,7 +916,9 @@ the text `<ns>-<aspect>--label-<key>`).
 
 * `<base-code-editor>`: plain text editor with highlighting (`language`: `typescript`, `html`,
   `plain`), line numbers, markers per line (`markers = [{line, severity, message}]`), `readonly`,
-  and a `mode` word that the stylesheet maps to a background (`type`, `aspect`, `view`). The text
+  and a `mode` word that the stylesheet maps to a background (`type`, `aspect`, `view`). The
+  background is the CSS variable `--ce-bg` of the element, part of its contract: a page sets it
+  (on the element or a rule for its own modes) to give the editor another background. The text
   is `value`, `dirty` says whether it differs from the value last set; `label` is the accessible
   name. Methods `reveal(line, column)` and `insert(text)`; events `change` (debounced) and `save`
   (Ctrl+S). It
@@ -944,6 +950,16 @@ the text `<ns>-<aspect>--label-<key>`).
   after 500 pages reading stops with an error. "New module" takes a name by the rule of
   `i3cm scaffold` (a letter, then letters, digits, `_` or `-`, at most 64 characters), refuses
   any other, and writes the first `module.ts` with the name as a string literal.
+
+Module code builds its own tool page from the three components and the helpers `@i3cm/ui` exports
+for them: `packages(catalog, editable)` (the modules of a catalog for a left column: names of their
+types, aspects, profiles, rooms, operations, filters, carriers, hooks and schedules, the editable
+module first), `fromCheckApi(issue, ownModule)` (an issue of `POST /v1/catalog/check` as
+`<base-issue-list>` shows it), `positionOf(positions, kind, name, ownModule)` (where the check's
+`positions` place a type or aspect), `modeOf(path)` and `languageOf(path)` (the editor's `mode` and
+`language` for a source file) and `referenceSnippet(target, ownEnd, oppositeEnd)` (the declaration
+"set reference" inserts). Module code does not import the components: the frame registers them
+for every page.
 
 The logic without DOM (catalog index, diagram model, layout, highlighting, issue conversion,
 finding declarations) lives in `ui/lib/` and has unit tests: `node --test ui/test/*.test.mjs` (Node's test runner,
