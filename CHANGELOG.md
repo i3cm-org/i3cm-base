@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.1 (unreleased)
+## 0.12.2 (unreleased)
 
 - **Placement rules and assurances:** a module declares `placements` (put objects into rooms, or
   hang a room under another one, while an attribute has given values or a data end is linked) and
@@ -35,6 +35,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `placement.bad_target`, `placement.no_fallback`, `assurance.bad_reference`,
   `assurance.broken_by_profile`, `assurance.broken_by_rule`) and warns about `placement.into_block`,
   `placement.no_carrier_right` and `profile.user_moves`.
+
+## 0.12.1 (2026-12-08)
+
+- **Published image:** a release tag builds the server image and publishes it as
+  `ghcr.io/i3cm-org/i3cm-base:<version>`, signed with cosign (`cosign.pub` in the repository),
+  with a GitHub release.
 - **Generators no longer rest over passing conflicts:** a run that meets `lock.held`,
   `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is logged as `conflict` and
   does not count toward the three failures that put a generator to rest. Occurrences of a module that
