@@ -395,8 +395,15 @@ async fn a_rebuild_resumes_and_keeps_concurrent_writes() {
     let page = e.admin.search(&q("kestrel")).await.unwrap();
     assert_eq!(page.body["complete"], false, "{}", page.body);
     assert!(page.body["progress"].is_number(), "{}", page.body);
-    // as if the process stopped after a batch that ended with the first page
-    c.execute("UPDATE search_state SET cursor=$2, done=1, total=4 WHERE tenant_id=$1 AND scope=''", &[&e.tenant, &pages[0]]).await.unwrap();
+    // as if the process stopped after a batch that ended with the first page; a rebuild run of
+    // a concurrent test may already have taken batches of this tenant: the row lock waits for
+    // it, and what it built is dropped again
+    let mut c = c;
+    let tx = c.transaction().await.unwrap();
+    tx.execute("SELECT 1 FROM search_state WHERE tenant_id=$1 AND scope='' FOR UPDATE", &[&e.tenant]).await.unwrap();
+    tx.execute("DELETE FROM search_doc WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
+    tx.execute("UPDATE search_state SET cursor=$2, done=1, total=4, finished_at=NULL WHERE tenant_id=$1 AND scope=''", &[&e.tenant, &pages[0]]).await.unwrap();
+    tx.commit().await.unwrap();
     // written while the rebuild is open
     let mut o = Order::new();
     o.update(pages[3], json!({"s:Page": {"status": "fresh"}}));
