@@ -6,7 +6,7 @@
 
 /// Errors raised only by the operator's command line (`i3cm-server …`); their hints speak of
 /// commands, all others of requests and the user interface.
-pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only"];
+pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required"];
 
 /// The table: error id → next step.
 pub const HINTS: &[(&str, &str)] = &[
@@ -206,6 +206,21 @@ pub const HINTS: &[(&str, &str)] = &[
     ("grant.reserved", "this assignment is reserved for a tenant administrator, the module's carrier or the module sync"),
     ("rooms.bad_path", "declare the parent room of a path too (`park` exists without being declared)"),
     ("park.bad_type", "name types of the module itself or of a module in `requires`"),
+    ("assurance.bad_reference", "name a data end of the assurance's type that points at base:Room, and either requires or profile with excludes"),
+    ("assurance.violated", "undo the assignment, membership or room change that breaks the assurance named in params, or ask the module's maintainer"),
+    ("module.assurance_failed", "fix the data that breaks the module's assurance in this tenant, then let the module sync run again"),
+    ("module.not_found", "use the name of a module installed on this server"),
+    ("module.too_many_sections", "let the lifecycle hook do more per section, or fix a hook that never stops answering more"),
+    ("placement.bad_name", "give every placement rule a name of its own in its module, without ':'"),
+    ("placement.bad_target", "name a declared room (@path), a data end on base:Room, or one step end.end2 on the same side of the park boundary"),
+    ("placement.denied", "the module's carrier profiles need this right; tell the module's maintainer"),
+    ("placement.end_reserved", "set this end through the module's own operation; only the module sets the rooms its rules read"),
+    ("placement.last_room", "give the object another room first, or let the rule keep holding"),
+    ("placement.no_fallback", "give the rule a fallback room (@path), or trigger it by a required reference"),
+    ("placement.no_target", "set the room the rule reads (through the module), or let the rule stop holding"),
+    ("placement.trigger_not_datum", "trigger the rule by an attribute or a data end of its type"),
+    ("repair.not_a_room_end", "name an end a placement rule or assurance reads its rooms from (see the module's declarations)"),
+    ("repair.reason_required", "give --who and --reason"),
     ("park.write_reserved", "a park room is written only by its module (its carrier with impersonate, or the module sync)"),
     ("park.type_not_allowed", "keep only the types the module names in `park.types` in its park room"),
     ("park.rate", "wait a minute before looking again"),

@@ -9,6 +9,7 @@ pub mod hints;
 pub mod i18n;
 pub mod pages;
 pub mod paths;
+pub mod placement;
 pub mod rights;
 pub mod values;
 

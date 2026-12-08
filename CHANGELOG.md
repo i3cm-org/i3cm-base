@@ -6,6 +6,35 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.1 (unreleased)
 
+- **Placement rules and assurances:** a module declares `placements` (put objects into rooms, or
+  hang a room under another one, while an attribute has given values or a data end is linked) and
+  `assurances` (`requires`: a room end lies inside the object's room; `profile` with `excludes`:
+  nobody holding the profile in the object's room reaches a room) in `module.ts`. The kernel
+  evaluates the rules at the end of every order, as the module's first carrier, after the hooks and
+  before the `commit` hooks, and re-evaluates objects reaching a changed far end (`end.end2`);
+  then it checks the assurances of what the order touched, under the tenant's room tree lock.
+  Errors `placement.denied`, `placement.no_target`, `placement.last_room`, `placement.owned`
+  (`remove` on a rule's placement), `assurance.violated`. The order's result counts placements of
+  rules and parts in `movements`; `GET /v1/metrics` in `placementMovements`.
+- **Room ends belong to the module:** the ends a rule or assurance reads rooms from are linked,
+  unlinked, or their room deleted, only through a handle that impersonates the declaring module's
+  carrier; everyone else, a tenant administrator included, gets `placement.end_reserved`.
+  Operators repair a wrong end with `i3cm-server repair room-end` (an order with `function`
+  `repair` and an audit line).
+- **Changed rules are applied to the stock:** each tenant records the hash of the rules it applied.
+  On activation, and in the module sync after an update, the kernel runs a module's rules over the
+  tenant's objects in batches of 1,000 (each its own order, each under the sync lock): placements
+  of old rules first, then the new ones, then the assurances. Until then the module's operations and
+  writers of its types answer `module.upgrade_pending`; a tenant whose stock breaks an assurance
+  stays held (`module.assurance_failed`) without holding up others.
+- **Lifecycle hooks in sections:** an `activate` or `upgrade` hook may answer
+  `{"more": true, "state": …}`; the kernel commits and calls it again in an order of its own with
+  `state` and `section`, until it ends (at most 10,000 sections). A restart continues from the last
+  state.
+- **typecat** checks placement rules and assurances (`placement.trigger_not_datum`,
+  `placement.bad_target`, `placement.no_fallback`, `assurance.bad_reference`,
+  `assurance.broken_by_profile`, `assurance.broken_by_rule`) and warns about `placement.into_block`,
+  `placement.no_carrier_right` and `profile.user_moves`.
 - **Generators no longer rest over passing conflicts:** a run that meets `lock.held`,
   `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is logged as `conflict` and
   does not count toward the three failures that put a generator to rest. Occurrences of a module that

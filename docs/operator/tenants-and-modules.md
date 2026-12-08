@@ -228,6 +228,33 @@ its held modules) that fails as a whole leaves the tenant open.
 
 The next start repeats an incomplete sync; the operator repeats it at once (below).
 
+### Placement rules of a module
+
+When a module version changes its placement rules or assurances, the sync applies them to the
+stock of each tenant after the modules are synced: in batches of 1,000 objects, each its own order
+in the history (`function` `rules`, the module's carrier as identity), each taking the tenant's
+sync lock on its own, so a waiting sync gets its turn between two batches. The sync's result names
+the run (`rules: placement rules applied (N objects)`). Until the run of a tenant is done, the
+module's operations and writers of its types there answer `module.upgrade_pending`. A run is
+repeatable: after a restart it starts over and finds what it wrote. When a tenant's stock breaks an
+assurance, the module stays held there (`module.assurance_failed` in the sync's failures and the
+status) and the other tenants go on; fix the data, then repeat the sync.
+
+Lifecycle hooks with much to do run in sections, each an order of its own; while a hook has
+sections left, the module waits. After a restart the next sync continues the hook where it stopped.
+
+A reference a placement rule or assurance reads rooms from (a room end) is set only by its module.
+When one is wrong (a fault of the module, old data), repair it:
+
+```sh
+i3cm-server repair room-end --tenant T --object ID --end room --room ROOM --who "J. Doe" --reason "wrong project room"
+i3cm-server repair room-end --tenant T --object ID --end room --clear --who "J. Doe" --reason "room deleted"
+```
+
+The repair is one order of its own (`function` `repair` in the history, an audit line
+`repair.room_end` with who, why and the rooms before); it checks the room tree, the park boundary
+and the assurances like any order, and the rules are evaluated again at its end.
+
 ### Status and a forced sync
 
 These calls belong to the operator surface (next section) and answer for **the container that

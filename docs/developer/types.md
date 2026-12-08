@@ -109,6 +109,12 @@ conditions: a right with `when` or with the sign `-` refuses the module at load
 (`module.conditions_unsupported`). Write on rooms does not include `place` and `remove`; a profile
 that moves rooms names them on `base:Room`.
 
+Placement rules (`placements`) and assurances (`assurances`) in `module.ts` let the kernel place
+objects and check rooms and rights at the end of every order; see
+[modules](modules.md#placement-rules). The ends they read rooms from are room ends: declare them
+as data ends on `base:Room` (`room?: Ref<Room, "projects">`), and only the module's carrier sets
+them.
+
 ## Aspects (views)
 
 An aspect describes how objects are traversed and shown (a view: objects are stored once,

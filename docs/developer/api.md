@@ -559,7 +559,7 @@ fresh key with every order.
 | `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room` and `profileRooms` (`?carrier=` filters), end one (an order deleting it) |
 | `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token; see Tokens |
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
-| `GET /v1/metrics` | requests served by this server process |
+| `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token |
 | `GET /v1/version` | version and source revision, no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
@@ -811,7 +811,8 @@ room. Rooms lie in their parent and form a tree under the root room.
   is placed with `create` in the target room as well.
 * `{"op": "remove", "id": "<id>", "room": "<room id>"}` ends a placement. It needs `remove` in
   that room for each explicit type. The last placement is never removed (`object.last_room`), and
-  neither is one the object has through its whole (`placement.owned`). A room the object does not
+  neither is one the object has through its whole or through a placement rule of a module
+  (`placement.owned`, with `rule` for a rule's). A room the object does not
   lie in answers `object.not_in_room`. An unknown or deleted target room answers `room.unknown`.
 * `{"op": "move", "id": "<id>", "room": "<room id>", "from": "<room id>"}` is `place`, then
   `remove` from `from`. `from` may be left out when the object has exactly one placement of its
@@ -826,6 +827,27 @@ room. Rooms lie in their parent and form a tree under the root room.
   is refused the same way (a membership lies in the room of its group). `base:Room` (or a subtype)
   is neither attached to an existing object nor detached from one (`object.fixed_room`): an object
   is a room from its creation to its deletion.
+
+### Placement rules and assurances
+
+Modules may declare placement rules and assurances
+([modules](modules.md#placement-rules)). At the end of an order the kernel evaluates the rules for
+what the order wrote and checks the assurances; both are part of the order:
+
+* The answer counts in `movements` the placements the kernel wrote or ended for the order: by
+  placement rules, and parts following their wholes (left out when none). `GET /v1/metrics`
+  counts them since the start as `placementMovements`.
+* A rule that cannot do its work fails the order: `placement.denied` (the module's carrier lacks a
+  right: `rule`, `art`, `room`), `placement.no_target` (the rule holds but names no room),
+  `placement.last_room` (the rule's placement would be the object's last one, without a fallback).
+* `assurance.violated` (409; `assurance`, `room`, `id`, `reason` `requires` or `excludes`): the
+  order breaks an assurance of a module, also when it only changes an assignment, a membership or
+  a room's parent.
+* `placement.end_reserved` (409; `rule` or `assurance`, `end`): the order links or unlinks a room
+  end of a rule or assurance, or deletes the room one points at. Only the declaring module sets
+  these ends, through its own operations; an administrator included, nobody else does.
+* `module.upgrade_pending` (409; `module`): the module's rules changed and are being applied in
+  this tenant, or its stock breaks an assurance; writes of the module's types wait until then.
 
 ### Moving a room
 

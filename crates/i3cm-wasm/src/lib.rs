@@ -445,7 +445,8 @@ async fn module_gate<C: tokio_postgres::GenericClient>(inner: &Inner, store: &St
         return Ok(());
     }
     let (blocked, memo) = store.module_blocked_on(c, tenant, module).await?;
-    if blocked {
+    // placement rules that changed wait for their run in the tenant
+    if blocked || store.rules_pending_on(c, tenant, module).await? {
         return Err(upgrade_pending(module));
     }
     if memo {
@@ -470,6 +471,7 @@ async fn module_gate_in(inner: &Inner, shared: &Shared, tenant: Uuid, module: &s
     };
     let (blocked, memo) = shared.store.module_blocked_on(sess.client(), tenant, module).await?;
     let lifecycle = sess.is_lifecycle();
+    let blocked = blocked || (!lifecycle && shared.store.rules_pending_on(sess.client(), tenant, module).await?);
     drop(g);
     if blocked {
         return Err(upgrade_pending(module));
@@ -497,6 +499,7 @@ async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx
                 let mut c = ctx.clone();
                 let end = async {
                     settle(inner, &order, &mut c).await?;
+                    settle_rules(&order, &mut c).await?;
                     run_commit_hooks(inner, &order, &mut c).await
                 };
                 // the first failed order or call of the module comes first: a later error
@@ -588,6 +591,8 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
         if let Some(e) = shared.failure() {
             return Err(e);
         }
+        // placement rules and assurances: after the hooks, before the commit hooks
+        settle_rules(&shared, ctx).await.map_err(first)?;
         run_commit_hooks(inner, &shared, ctx).await.map_err(first)?;
         // a hook that went on after a failed order or call does not get half of it committed
         match shared.failure() {
@@ -607,6 +612,9 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
     };
     out
 }
+
+/// Sections a lifecycle hook may ask for (`{"more": true, "state": …}`), per hook and run.
+const MAX_SECTIONS: u64 = 10_000;
 
 /// The hooks of module code for orders that reach the base by other ways than `POST /v1/orders`.
 struct HookRunner {
@@ -649,13 +657,67 @@ impl i3cm_store::OrderRunner for HookRunner {
             };
             let mut session = session;
             session.mark_lifecycle();
+            // resumed after a restart: from the hook that answered `more` last
+            let resume = params.get("resume").and_then(Value::as_str).map(str::to_string);
+            let mut skipping = resume.is_some();
             for h in hooks {
-                // the audit names the carrier the hook runs as, beside the order's own identity
-                if let Err(e) = session.audit(&ctx, 0, Some(module), Some(&h.op), "lifecycle", Some(on)).await {
-                    session.abort().await;
-                    return Err(e);
+                if skipping {
+                    if Some(&h.op) != resume.as_ref() {
+                        continue;
+                    }
+                    skipping = false;
                 }
-                session = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, false).await?.0;
+                let mut params = params.clone();
+                let mut section: u64 = params.get("section").and_then(Value::as_u64).unwrap_or(0);
+                loop {
+                    // the audit names the carrier the hook runs as, beside the order's own identity
+                    if let Err(e) = session.audit(&ctx, 0, Some(module), Some(&h.op), "lifecycle", Some(on)).await {
+                        session.abort().await;
+                        return Err(e);
+                    }
+                    let (s, answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, false).await?;
+                    session = s;
+                    if answer.get("more").and_then(Value::as_bool) != Some(true) {
+                        break;
+                    }
+                    // a section: what the hook did so far commits, with the state it hands on;
+                    // the next call continues in an order of its own
+                    section += 1;
+                    if section >= MAX_SECTIONS {
+                        session.abort().await;
+                        return Err(BaseError::invalid("module.too_many_sections", "a lifecycle hook asked for more sections than allowed")
+                            .with("module", module)
+                            .with("op", h.op.clone())
+                            .with("max", MAX_SECTIONS));
+                    }
+                    let state = answer.get("state").cloned().unwrap_or(Value::Null);
+                    let mut base = params.clone();
+                    if let Some(o) = base.as_object_mut() {
+                        o.remove("state");
+                        o.remove("section");
+                        o.remove("resume");
+                    }
+                    let marker = serde_json::json!({ "op": h.op, "on": on, "state": state, "section": section, "params": base });
+                    let next = async {
+                        store.mark_sections(session.client(), tenant, module, Some(&marker)).await?;
+                        session.mark_wrote();
+                        let mut c = ctx.clone();
+                        session.finish(store, &mut c, true).await?;
+                        let mut s = store.begin(&ctx, &i3cm_store::session::Audit { module: Some(module.to_string()), function: Some("lifecycle".into()), tool: None }).await?;
+                        s.mark_lifecycle();
+                        if let Err(e) = store.mark_sections(s.client(), tenant, module, None).await {
+                            s.abort().await;
+                            return Err(e);
+                        }
+                        Ok(s)
+                    };
+                    session = next.await?;
+                    if let Some(o) = params.as_object_mut() {
+                        o.insert("state".into(), state);
+                        o.insert("section".into(), Value::from(section));
+                        o.remove("resume");
+                    }
+                }
             }
             Ok(session)
         })
@@ -802,6 +864,13 @@ fn hooks_for_link<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, p
         }
     }
     out
+}
+
+/// The placement rules and assurances of the order (see `Session::settle_rules`).
+async fn settle_rules(shared: &Shared, ctx: &mut Ctx) -> IResult<()> {
+    let mut g = shared.session.lock().await;
+    let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+    s.settle_rules(&shared.store, ctx).await
 }
 
 /// Run the hooks in phase `commit` the order called for: read-only, on the end state of the

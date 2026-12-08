@@ -154,6 +154,19 @@ at a room covers what lies below it.
 The module's profiles decide who may write which object, and the tenant administrator decides who
 gets a profile and at which room.
 
+### Placement rules and assurances
+
+A module may place objects by rules: a document lies in the room of its project, an archived
+project's room hangs under the archive. Such placements belong to the module; removing one answers
+`placement.owned`, and it ends by itself once the rule no longer holds. The references a rule reads
+rooms from (a project's room) are set only by the module, through its own operations; a tenant
+administrator gets `placement.end_reserved` there as well, also when deleting the room. A module
+may also declare assurances, for example that nobody who is a guest in a project reaches its
+contracts room: an assignment or membership that would break one is refused with
+`assurance.violated`, naming the assurance. Undo the conflicting assignment or membership first.
+If a module's reference points at the wrong room, the operator repairs it
+(`i3cm-server repair room-end`).
+
 Objects a caller may not read do not exist for them: the API answers `not found`, never `forbidden`.
 
 ## Park rooms

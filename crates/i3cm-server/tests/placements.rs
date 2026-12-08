@@ -1,0 +1,716 @@
+//! Placement rules, room ends, assurances, the rules run of a module update and lifecycle hooks in
+//! sections. The module `rules` (tests/fixtures/rules-module) declares the rules; its code is the
+//! example module's component.
+
+use i3cm_server::{EmbeddedDb, serve_with};
+use i3cm_store::Store;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+static DB: OnceLock<&'static EmbeddedDb> = OnceLock::new();
+static PG_STOP: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
+
+unsafe extern "C" {
+    fn atexit(cb: extern "C" fn()) -> i32;
+}
+
+extern "C" fn stop_pg() {
+    if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
+        let _ = Command::new(&pg_ctl)
+            .args(["stop", "-m", "immediate", "-D"])
+            .arg(&data)
+            .output();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}
+
+/// A database of the shared embedded server (one per catalog), created once.
+fn db_named(name: &str) -> String {
+    static URLS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut urls = URLS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, u)) = urls.iter().find(|(n, _)| n == name) {
+        return u.clone();
+    }
+    let url = create_db(name);
+    urls.push((name.to_string(), url.clone()));
+    url
+}
+
+fn create_db(name: &str) -> String {
+    let name = name.to_string();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = *DB.get_or_init(|| {
+                std::thread::spawn(|| {
+                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    rt.block_on(async {
+                        let db = EmbeddedDb::start(None).await.expect("embedded postgres");
+                        let st = db.pg.settings();
+                        *PG_STOP.lock().unwrap() =
+                            Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                        unsafe { atexit(stop_pg) };
+                        &*Box::leak(Box::new(db))
+                    })
+                })
+                .join()
+                .unwrap()
+            });
+            db.database(&name).await.unwrap()
+        })
+    })
+    .join()
+    .unwrap()
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+/// The example component (as the code of both modules) and the catalog with the example module
+/// and the rules module; returns (catalog, code dir).
+fn build() -> &'static (PathBuf, PathBuf) {
+    static EX: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    EX.get_or_init(|| {
+        let root = root();
+        let ex = root.join("examples/example-module");
+        let st = Command::new("cargo")
+            .args([
+                "build",
+                "--release",
+                "--target",
+                "wasm32-wasip2",
+                "--manifest-path",
+            ])
+            .arg(ex.join("ops/Cargo.toml"))
+            .status()
+            .expect("cargo");
+        assert!(
+            st.success(),
+            "building the example component failed (rustup target add wasm32-wasip2)"
+        );
+        let out = std::env::temp_dir().join(format!("i3cm-rules-test-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let cat = out.join("catalog.json");
+        let st = Command::new("node")
+            .arg(root.join("tools/typecat/typecat.mjs"))
+            .arg(root.join("types"))
+            .arg("--module")
+            .arg(&ex)
+            .arg("--module")
+            .arg(root.join("crates/i3cm-server/tests/fixtures/rules-module"))
+            .arg("--out")
+            .arg(&cat)
+            .status()
+            .expect("node");
+        assert!(st.success(), "typecat failed");
+        let wasm = ex.join("ops/target/wasm32-wasip2/release/i3cm_example_module.wasm");
+        std::fs::copy(&wasm, out.join("example.wasm")).unwrap();
+        std::fs::copy(&wasm, out.join("rules.wasm")).unwrap();
+        (cat, out)
+    })
+}
+
+/// The catalog with the rules module changed by `edit`.
+fn variant(tag: &str, edit: impl Fn(&mut Value)) -> PathBuf {
+    let (cat, dir) = build();
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(cat).unwrap()).unwrap();
+    let m = v["modules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|m| m["name"] == "rules")
+        .unwrap();
+    edit(m);
+    let p = dir.join(format!("catalog-{tag}.json"));
+    std::fs::write(&p, v.to_string()).unwrap();
+    p
+}
+
+fn rt() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
+}
+
+struct Env {
+    base: String,
+    token: String,
+    store: Store,
+    tenant: Uuid,
+    name: String,
+    http: reqwest::Client,
+    /// Token of the rules module's carrier (`rules:system`).
+    carrier: String,
+    carrier_id: Uuid,
+    _rt: Option<i3cm_wasm::Runtime>,
+}
+
+impl Env {
+    async fn new(catalog: &Path, url: &str) -> Env {
+        let (_, dir) = build();
+        let data = std::env::temp_dir().join(format!("i3cm-rules-data-{}", Uuid::new_v4()));
+        let store = Store::connect(url, i3cm_server::load_catalog(catalog).unwrap(), 16)
+            .await
+            .unwrap()
+            .with_files(&data)
+            .unwrap();
+        let rt = i3cm_server::runtime_with(
+            &store,
+            dir,
+            &i3cm_server::install::Trust {
+                keys: vec![],
+                allow_unsigned: true,
+            },
+        )
+        .unwrap();
+        let name = format!("r-{}", Uuid::new_v4());
+        let init = store.init_tenant(&name, "admin").await.unwrap();
+        let (addr, _t) = serve_with(
+            store.clone(),
+            Some(rt.clone()),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut e = Env {
+            base: format!("http://{addr}"),
+            token: init.token,
+            store,
+            tenant: init.tenant,
+            name,
+            http: reqwest::Client::new(),
+            carrier: String::new(),
+            carrier_id: Uuid::nil(),
+            _rt: Some(rt),
+        };
+        for m in ["example", "rules"] {
+            let (code, v) = e
+                .post(&format!("/v1/modules/{m}/activate"), json!({}))
+                .await;
+            assert_eq!(code, 200, "{v}");
+        }
+        e.carrier_id = e
+            .store
+            .account_by_login(e.tenant, "rules:system")
+            .await
+            .unwrap();
+        e.carrier = e
+            .store
+            .create_token_unchecked(e.tenant, e.carrier_id, None)
+            .await
+            .unwrap()
+            .token;
+        e
+    }
+
+    /// The same database and tenant, served by a store with another catalog (and no module code).
+    async fn other(&self, catalog: &Path, url: &str) -> Env {
+        let store = Store::connect(url, i3cm_server::load_catalog(catalog).unwrap(), 16)
+            .await
+            .unwrap();
+        let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        Env {
+            base: format!("http://{addr}"),
+            token: self.token.clone(),
+            store,
+            tenant: self.tenant,
+            name: self.name.clone(),
+            http: reqwest::Client::new(),
+            carrier: self.carrier.clone(),
+            carrier_id: self.carrier_id,
+            _rt: None,
+        }
+    }
+
+    async fn post_as(&self, token: &str, path: &str, body: Value) -> (u16, Value) {
+        for attempt in 0.. {
+            let r = self
+                .http
+                .post(format!("{}{path}", self.base))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let code = r.status().as_u16();
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            if code == 409 && v["error_id"] == "order.retry" && attempt < 5 {
+                tokio::time::sleep(std::time::Duration::from_millis(50 << attempt)).await;
+                continue;
+            }
+            return (code, v);
+        }
+        unreachable!()
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        self.post_as(&self.token, path, body).await
+    }
+
+    /// An order as the administrator.
+    async fn order(&self, ops: Value) -> (u16, Value) {
+        self.post("/v1/orders", json!({ "ops": ops })).await
+    }
+
+    /// An order as the module's carrier (a handle that impersonates it).
+    async fn carrier_order(&self, ops: Value) -> (u16, Value) {
+        self.post_as(&self.carrier, "/v1/orders", json!({ "ops": ops }))
+            .await
+    }
+
+    /// The current placements of an object: (room, origin).
+    async fn rooms(&self, id: Uuid) -> Vec<(Uuid, String)> {
+        let c = self.store.client().await.unwrap();
+        let mut v: Vec<(Uuid, String)> = c
+            .query("SELECT room_id, origin FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&self.tenant, &id])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        v.sort();
+        v
+    }
+
+    async fn module_room(&self, key: &str) -> Uuid {
+        let c = self.store.client().await.unwrap();
+        c.query_one(
+            "SELECT room_id FROM module_room WHERE tenant_id=$1 AND name=$2",
+            &[&self.tenant, &key],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    }
+
+    async fn root(&self) -> Uuid {
+        let c = self.store.client().await.unwrap();
+        c.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&self.tenant])
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// The parent of a room.
+    async fn parent(&self, room: Uuid) -> Uuid {
+        let c = self.store.client().await.unwrap();
+        c.query_one(
+            "SELECT anc_id FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND depth=1",
+            &[&self.tenant, &room],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    }
+
+    /// New rooms (as the carrier; `under`: the parent, else root): their ids in order.
+    async fn rooms_new(&self, names: &[(&str, Option<Uuid>)]) -> Vec<Uuid> {
+        let ops: Vec<Value> = names
+            .iter()
+            .enumerate()
+            .map(|(i, (n, under))| match under {
+                Some(u) => json!({"op": "create", "ref": format!("r{i}"), "room": u, "types": {"base:Room": {"name": n}}}),
+                None => json!({"op": "create", "ref": format!("r{i}"), "types": {"base:Room": {"name": n}}}),
+            })
+            .collect();
+        let (code, v) = self.carrier_order(Value::Array(ops)).await;
+        assert_eq!(code, 200, "{v}");
+        (0..names.len())
+            .map(|i| id(&v["created"][format!("r{i}")]))
+            .collect()
+    }
+}
+
+fn id(v: &Value) -> Uuid {
+    Uuid::parse_str(v.as_str().unwrap_or_else(|| panic!("no id: {v}"))).unwrap()
+}
+
+fn refused(code: u16, v: &Value, error: &str) {
+    assert_eq!((code, v["error_id"].as_str()), (409, Some(error)), "{v}");
+}
+
+/// 114, 116: a rule places while its trigger holds and takes back exactly its placement; two rules
+/// into one room keep it while one holds; `remove` on a rule's placement is refused; without the
+/// carrier's right the order fails naming the rule; the last placement falls back, or, without a
+/// fallback, is refused.
+#[test]
+fn place_rules_follow_their_trigger_and_fall_back() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_test")).await;
+        let (root, active, home) = (e.root().await, e.module_room("rules/active").await, e.module_room("rules").await);
+        let (code, v) = e.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["movements"], json!(1), "{v}");
+        let c = id(&v["created"]["c"]);
+        assert_eq!(e.rooms(c).await, sorted(vec![(root, String::new()), (active, "rule:rules:openCard".into())]));
+        // a second rule into the same room
+        let (code, v) = e.order(json!([{"op": "update", "id": c, "types": {"rules:Card": {"hot": "yes"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(json!([{"op": "update", "id": c, "types": {"rules:Card": {"state": "closed"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(c).await, sorted(vec![(root, String::new()), (active, "rule:rules:hotCard".into())]), "the other rule keeps the room");
+        // the rule's placement is the rule's
+        let (code, v) = e.order(json!([{"op": "remove", "id": c, "room": active}])).await;
+        refused(code, &v, "placement.owned");
+        assert_eq!(v["params"]["rule"], json!("rules:hotCard"), "{v}");
+        // the ordinary placement may go: the rule's is the last one now
+        let (code, v) = e.order(json!([{"op": "remove", "id": c, "room": root}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(json!([{"op": "update", "id": c, "types": {"rules:Card": {"hot": "no"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(c).await, vec![(home, String::new())], "into the fallback room");
+        // the carrier lacks the right to place: the order fails, naming the rule
+        let c2 = e.store.client().await.unwrap();
+        c2.execute("DELETE FROM room_grant WHERE tenant_id=$1 AND holder=$2", &[&e.tenant, &e.carrier_id]).await.unwrap();
+        let (code, v) = e.order(json!([{"op": "create", "types": {"rules:Card": {"title": "d", "state": "open"}}}])).await;
+        refused(code, &v, "placement.denied");
+        assert_eq!((v["params"]["rule"].as_str(), v["params"]["art"].as_str()), (Some("rules:openCard"), Some("read")), "{v}");
+        e.store.rebuild_room_grant(e.tenant).await.unwrap();
+        // a rule without fallback: the last placement does not go
+        let rooms = e.rooms_new(&[("p1", None), ("p2", None)]).await;
+        let (code, v) = e.carrier_order(json!([
+            {"op": "create", "ref": "p", "types": {"rules:Pin": {"title": "pin"}}},
+            {"op": "link", "reference": "rules:Pin.at", "from": "p", "to": rooms[0]},
+            {"op": "link", "reference": "rules:Pin.at", "from": "p", "to": rooms[1]}
+        ]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        let (code, v) = e.order(json!([{"op": "remove", "id": p, "room": root}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.carrier_order(json!([{"op": "unlink", "id": p, "end": "at", "target": rooms[0]}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(p).await, vec![(rooms[1], "rule:rules:pinned".to_string())]);
+        let (code, v) = e.carrier_order(json!([{"op": "unlink", "id": p, "end": "at"}])).await;
+        refused(code, &v, "placement.last_room");
+    });
+}
+
+fn sorted(mut v: Vec<(Uuid, String)>) -> Vec<(Uuid, String)> {
+    v.sort();
+    v
+}
+
+/// 115: `reparent` hangs a project's room under the archive and back to the fallback; a changed
+/// far end moves every document reaching it, and `movements` counts them.
+#[test]
+fn reparent_and_reevaluation_move_rooms_and_documents() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_test")).await;
+        let (root, archive, home) = (e.root().await, e.module_room("rules/archive").await, e.module_room("rules").await);
+        let r = e.rooms_new(&[("one", None), ("two", None)]).await;
+        let (code, v) = e.carrier_order(json!([
+            {"op": "create", "ref": "p", "types": {"rules:Project": {"title": "p"}}},
+            {"op": "link", "reference": "rules:Project.room", "from": "p", "to": r[0]}
+        ]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        // documents of the project lie in its room (written by an ordinary user path)
+        let (code, v) = e.order(json!([
+            {"op": "create", "ref": "a", "types": {"rules:Doc": {"title": "a"}}},
+            {"op": "link", "reference": "rules:Doc.project", "from": "a", "to": p},
+            {"op": "create", "ref": "b", "types": {"rules:Doc": {"title": "b"}}},
+            {"op": "link", "reference": "rules:Doc.project", "from": "b", "to": p}
+        ]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let docs = [id(&v["created"]["a"]), id(&v["created"]["b"])];
+        for d in docs {
+            assert_eq!(e.rooms(d).await, sorted(vec![(root, String::new()), (r[0], "rule:rules:docsAtProject".into())]));
+        }
+        // the far end changes: both documents move along
+        let (code, v) = e.carrier_order(json!([
+            {"op": "unlink", "id": p, "end": "room"},
+            {"op": "link", "reference": "rules:Project.room", "from": p, "to": r[1]}
+        ]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["movements"], json!(4), "two placements written, two ended: {v}");
+        for d in docs {
+            assert_eq!(e.rooms(d).await, sorted(vec![(root, String::new()), (r[1], "rule:rules:docsAtProject".into())]));
+        }
+        // archived: the project's room hangs under the archive, and back once it is not
+        let (code, v) = e.order(json!([{"op": "update", "id": p, "types": {"rules:Project": {"status": "archived"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.parent(r[1]).await, archive);
+        let (code, v) = e.order(json!([{"op": "update", "id": p, "types": {"rules:Project": {"status": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.parent(r[1]).await, home, "into the fallback");
+        // the documents stayed where the project's room is
+        for d in docs {
+            assert!(e.rooms(d).await.contains(&(r[1], "rule:rules:docsAtProject".into())));
+        }
+        let m: Value = e.http.get(format!("{}/v1/metrics", e.base)).bearer_auth(&e.token).send().await.unwrap().json().await.unwrap();
+        assert!(m["placementMovements"].as_u64().unwrap_or(0) >= 4, "{m}");
+    });
+}
+
+/// 138, 211: only the carrier of the declaring module sets or ends a room end: not a user, not the
+/// admin, not for a room of the same order, not by deleting the room, not a hook or an operation
+/// of the module without `impersonate`, not the carrier of another module. The operator repairs it
+/// with `repair room-end`.
+#[test]
+fn room_ends_belong_to_the_carrier() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_test")).await;
+        let r = e.rooms_new(&[("mine", None), ("theirs", None), ("third", None)]).await;
+        let (code, v) = e.carrier_order(json!([
+            {"op": "create", "ref": "p", "types": {"rules:Project": {"title": "p"}}},
+            {"op": "link", "reference": "rules:Project.room", "from": "p", "to": r[0]}
+        ]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        let link = |to: Uuid| json!([{"op": "unlink", "id": p, "end": "room"}, {"op": "link", "reference": "rules:Project.room", "from": p, "to": to}]);
+        // the admin, with every right
+        let (code, v) = e.order(link(r[1])).await;
+        refused(code, &v, "placement.end_reserved");
+        assert_eq!(v["params"]["end"], json!("room"), "{v}");
+        assert!(v["params"]["rule"].is_string() || v["params"]["assurance"].is_string(), "{v}");
+        // on creation, and for a room of the same order
+        let (code, v) = e.order(json!([
+            {"op": "create", "ref": "n", "types": {"base:Room": {"name": "new"}}},
+            {"op": "create", "ref": "q", "types": {"rules:Project": {"title": "q"}}},
+            {"op": "link", "reference": "rules:Project.room", "from": "q", "to": "n"}
+        ]))
+        .await;
+        refused(code, &v, "placement.end_reserved");
+        // a user who may write projects and remove rooms
+        let (code, v) = e.order(json!([{"op": "create", "ref": "u", "types": {"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": "u"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let u = id(&v["created"]["u"]);
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "rules:worker", "carrier": u})).await;
+        assert_eq!(code, 200, "{v}");
+        let ut = e.store.create_token_unchecked(e.tenant, u, None).await.unwrap().token;
+        let (code, v) = e.post_as(&ut, "/v1/orders", json!({"ops": link(r[1])})).await;
+        refused(code, &v, "placement.end_reserved");
+        // deleting the room the end points at ends the link
+        let (code, v) = e.order(json!([{"op": "delete", "id": r[0]}])).await;
+        refused(code, &v, "placement.end_reserved");
+        // an operation of the module without impersonate, and the hook in the caller's identity
+        let (code, v) = e.post("/v1/modules/rules/ops/orderRaw", json!({"order": link(r[1])})).await;
+        refused(code, &v, "placement.end_reserved");
+        let (code, v) = e.order(json!([{"op": "update", "id": p, "types": {"rules:Project": {"hookOps": link(r[1]).to_string()}}}])).await;
+        refused(code, &v, "placement.end_reserved");
+        // the carrier of another module (with the rights to write projects)
+        let sys = e.store.account_by_login(e.tenant, "example:system").await.unwrap();
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "rules:worker", "carrier": sys})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/modules/example/ops/orderAsSystem", json!({"order": link(r[1])})).await;
+        refused(code, &v, "placement.end_reserved");
+        // the module with impersonate: an operation and a hook
+        let (code, v) = e.post("/v1/modules/rules/ops/orderAsSystem", json!({"order": link(r[1])})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(json!([{"op": "update", "id": p, "types": {"rules:Project": {"hookOpsSystem": link(r[0]).to_string()}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        // a document follows the end; the operator moves the end, the rule follows
+        let (code, v) = e.order(json!([
+            {"op": "create", "ref": "d", "types": {"rules:Doc": {"title": "d"}}},
+            {"op": "link", "reference": "rules:Doc.project", "from": "d", "to": p}
+        ]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let d = id(&v["created"]["d"]);
+        assert!(e.rooms(d).await.contains(&(r[0], "rule:rules:docsAtProject".into())));
+        let fixed = e.store.repair_room_end(&e.name, p, "room", Some(r[2]), "operator", "wrong room").await.unwrap();
+        assert_eq!(fixed.before, vec![r[0]]);
+        assert_eq!(fixed.movements, 2, "{fixed:?}");
+        assert!(e.rooms(d).await.contains(&(r[2], "rule:rules:docsAtProject".into())), "re-evaluated");
+        let c = e.store.client().await.unwrap();
+        let f: Option<String> = c.query_one("SELECT function FROM txn WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &fixed.txn]).await.unwrap().get(0);
+        assert_eq!(f.as_deref(), Some("repair"));
+        let n: i64 = c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='repair.room_end' AND target LIKE '%wrong room%'", &[&e.tenant]).await.unwrap().get(0);
+        assert_eq!(n, 1);
+        // a repair that would hang a room under itself is refused: an archived project's room
+        // cannot be the archive
+        let (code, v) = e.carrier_order(json!([{"op": "create", "ref": "q", "types": {"rules:Project": {"title": "q"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let q = id(&v["created"]["q"]);
+        let (code, v) = e.order(json!([{"op": "update", "id": q, "types": {"rules:Project": {"status": "archived"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let err = e.store.repair_room_end(&e.name, q, "room", Some(e.module_room("rules/archive").await), "operator", "cycle").await.unwrap_err();
+        assert_eq!(err.error_id, "room.cycle", "{err:?}");
+        // clear: the end is empty afterwards
+        let cleared = e.store.repair_room_end(&e.name, p, "room", None, "operator", "cleanup").await;
+        assert_eq!(cleared.as_ref().map_err(|e| e.error_id.clone()).err().as_deref(), Some("placement.no_target"), "a document of the project needs its room: {cleared:?}");
+        let (code, v) = e.order(json!([{"op": "delete", "id": d}])).await;
+        assert_eq!(code, 200, "{v}");
+        let cleared = e.store.repair_room_end(&e.name, p, "room", None, "operator", "cleanup").await.unwrap();
+        assert_eq!((cleared.before, cleared.room), (vec![r[2]], None));
+        let err = e.store.repair_room_end(&e.name, p, "docs", None, "operator", "x").await.unwrap_err();
+        assert_eq!(err.error_id, "repair.not_a_room_end");
+    });
+}
+
+/// 117: assurances refuse orders that break them, over a second membership and over
+/// `POST /v1/assignments`; of two orders that only together break one, at most one commits.
+#[test]
+fn assurances_refuse_what_breaks_them() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_test")).await;
+        let r = e.rooms_new(&[("project", None), ("elsewhere", None)]).await;
+        // a guest holds the profile in the project's subtree, at a room beside the contracts (an
+        // assignment at the project's room itself would reach everything below it)
+        let c = e.rooms_new(&[("contracts", Some(r[0])), ("other contracts", Some(r[0])), ("public", Some(r[0]))]).await;
+        let (code, v) = e.carrier_order(json!([
+            {"op": "create", "ref": "p", "types": {"rules:Project": {"title": "p"}}},
+            {"op": "link", "reference": "rules:Project.room", "from": "p", "to": r[0]},
+            {"op": "link", "reference": "rules:Project.contracts", "from": "p", "to": c[0]}
+        ]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        // requires: the contracts lie in the project's room
+        let (code, v) = e.carrier_order(json!([{"op": "unlink", "id": p, "end": "contracts"}, {"op": "link", "reference": "rules:Project.contracts", "from": p, "to": r[1]}])).await;
+        refused(code, &v, "assurance.violated");
+        assert_eq!((v["params"]["assurance"].as_str(), v["params"]["reason"].as_str()), (Some("rules:contractsInside"), Some("requires")), "{v}");
+        // excludes, over a second membership: a guest of the project in a group that reaches the contracts
+        let (code, v) = e.order(json!([
+            {"op": "create", "ref": "u", "types": {"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": "u"}}},
+            {"op": "create", "ref": "g1", "types": {"base:Group": {"name": "guests"}}},
+            {"op": "create", "ref": "g2", "types": {"base:Group": {"name": "clerks"}}},
+            {"op": "create", "ref": "m1", "types": {"base:GroupMembership": {}}},
+            {"op": "link", "reference": "base:GroupMembership.group", "from": "m1", "to": "g1"},
+            {"op": "link", "reference": "base:GroupMembership.member", "from": "m1", "to": "u"}
+        ]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let (u, g1, g2) = (id(&v["created"]["u"]), id(&v["created"]["g1"]), id(&v["created"]["g2"]));
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "rules:guest", "carrier": g1, "room": c[2]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "rules:clerk", "carrier": g2, "room": c[0]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(json!([
+            {"op": "create", "ref": "m2", "types": {"base:GroupMembership": {}}},
+            {"op": "link", "reference": "base:GroupMembership.group", "from": "m2", "to": g2},
+            {"op": "link", "reference": "base:GroupMembership.member", "from": "m2", "to": u}
+        ]))
+        .await;
+        refused(code, &v, "assurance.violated");
+        assert_eq!(v["params"]["reason"], json!("excludes"), "{v}");
+        // directly over POST /v1/assignments
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "rules:clerk", "carrier": u, "room": c[0]})).await;
+        refused(code, &v, "assurance.violated");
+        // two orders that only together break it: the second sees the first
+        let (code, v) = e.order(json!([{"op": "create", "ref": "w", "types": {"base:Person": {"lastName": "w"}, "base:PersonAccount": {"login": "w"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let w = id(&v["created"]["w"]);
+        let (a, b) = tokio::join!(
+            e.post("/v1/assignments", json!({"profile": "rules:guest", "carrier": w, "room": c[2]})),
+            e.post("/v1/assignments", json!({"profile": "rules:clerk", "carrier": w, "room": c[0]}))
+        );
+        assert!(!(a.0 == 200 && b.0 == 200), "both committed: {a:?} {b:?}");
+        assert!(a.0 == 200 || b.0 == 200, "one goes through: {a:?} {b:?}");
+        // also when one of them only moves the excluded end: x reaches the other contracts room
+        let (code, v) = e.order(json!([{"op": "create", "ref": "x", "types": {"base:Person": {"lastName": "x"}, "base:PersonAccount": {"login": "x"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let x = id(&v["created"]["x"]);
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "rules:guest", "carrier": x, "room": c[2]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (a, b) = tokio::join!(
+            e.carrier_order(json!([{"op": "unlink", "id": p, "end": "contracts"}, {"op": "link", "reference": "rules:Project.contracts", "from": p, "to": c[1]}])),
+            e.post("/v1/assignments", json!({"profile": "rules:clerk", "carrier": x, "room": c[1]}))
+        );
+        assert!(!(a.0 == 200 && b.0 == 200), "both committed: {a:?} {b:?}");
+    });
+}
+
+/// 118: changed rules are applied to the stock of each tenant: placements of the old rule are taken
+/// back, those of the new one written; a tenant whose stock breaks a changed assurance is held
+/// (`module.assurance_failed`, its writers get `module.upgrade_pending`) and does not hold up the
+/// next one.
+#[test]
+fn a_module_update_applies_its_rules_to_the_stock() {
+    rt().block_on(async {
+        let url = db_named("rules_update");
+        let one = Env::new(&build().0, &url).await;
+        let two = Env::new(&build().0, &url).await;
+        let (active, archive) = (one.module_room("rules/active").await, one.module_room("rules/archive").await);
+        let (code, v) = one.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let card = id(&v["created"]["c"]);
+        assert!(one.rooms(card).await.contains(&(active, "rule:rules:openCard".into())));
+        // in the second tenant a project whose contracts lie inside its room
+        let r = two.rooms_new(&[("project", None)]).await;
+        let c = two.rooms_new(&[("contracts", Some(r[0]))]).await;
+        let (code, v) = two.carrier_order(json!([
+            {"op": "create", "ref": "p", "types": {"rules:Project": {"title": "p"}}},
+            {"op": "link", "reference": "rules:Project.room", "from": "p", "to": r[0]},
+            {"op": "link", "reference": "rules:Project.contracts", "from": "p", "to": c[0]}
+        ]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        // the update: open cards go to the archive; the room must lie inside the contracts
+        let changed = variant("update", |m| {
+            for p in m["placements"].as_array_mut().unwrap() {
+                if p["name"] == "openCard" {
+                    p["target"] = json!("@rules/archive");
+                }
+            }
+            m["assurances"] = json!([{"name": "roomInContracts", "per": "rules:Project", "room": "contracts", "requires": "room"}]);
+        });
+        let one2 = one.other(&changed, &url).await;
+        let two2 = two.other(&changed, &url).await;
+        assert_eq!(one2.store.pending_rules(one.tenant).await.unwrap(), vec!["rules".to_string()]);
+        let s = one2.store.sync_modules(one.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(s.changes.iter().any(|x| x.starts_with("rules: placement rules applied")), "{s:?}");
+        let rooms = one.rooms(card).await;
+        assert!(rooms.contains(&(archive, "rule:rules:openCard".into())) && !rooms.iter().any(|(r, _)| *r == active), "withdrawn, then granted: {rooms:?}");
+        let (code, v) = one2.order(json!([{"op": "update", "id": card, "types": {"rules:Card": {"title": "done"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        // the second tenant breaks the new assurance: held, and the first one is not
+        let s = two2.store.sync_modules(two.tenant).await.unwrap();
+        let err = s.failed.iter().find(|x| x.params.get("module") == Some(&json!("rules"))).unwrap_or_else(|| panic!("{s:?}"));
+        assert_eq!(err.error_id, "module.assurance_failed", "{err:?}");
+        let (code, v) = two2.order(json!([{"op": "create", "types": {"rules:Card": {"title": "x"}}}])).await;
+        refused(code, &v, "module.upgrade_pending");
+        let (code, v) = one2.order(json!([{"op": "create", "types": {"rules:Card": {"title": "y"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(one2.store.pending_rules(one.tenant).await.unwrap().is_empty());
+        assert_eq!(two2.store.pending_rules(two.tenant).await.unwrap(), vec!["rules".to_string()]);
+    });
+}
+
+/// 138: a lifecycle hook that answers `more` runs again in an order of its own, with the `state`
+/// it handed on, until it ends.
+#[test]
+fn upgrade_hooks_run_in_sections() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_test")).await;
+        let (code, v) = e.order(json!([{"op": "create", "types": {"example:Template": {"purpose": "sections", "title": "3"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        let r = e.http.get(format!("{}/v1/types/example:Template/objects?attr=purpose&eq=section-log&limit=50", e.base)).bearer_auth(&e.token).send().await.unwrap();
+        let logs: Value = r.json().await.unwrap();
+        let logs = logs.as_array().cloned().unwrap_or_default();
+        assert_eq!(logs.len(), 3, "{logs:?}");
+        let mut titles = vec![];
+        let mut txns = std::collections::BTreeSet::new();
+        for l in &logs {
+            let row = c.query_one("SELECT created_txn FROM object WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &id(&l["id"])]).await.unwrap();
+            txns.insert(row.get::<_, i64>(0));
+            let o = e.http.get(format!("{}/v1/objects/{}", e.base, l["id"].as_str().unwrap())).bearer_auth(&e.token).send().await.unwrap().json::<Value>().await.unwrap();
+            titles.push(o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Template").unwrap()["attributes"]["title"].as_str().unwrap().to_string());
+        }
+        titles.sort();
+        assert_eq!(titles, vec!["section 0 of 3", "section 1 of 3", "section 2 of 3"]);
+        assert_eq!(txns.len(), 3, "one order per section");
+        let marker: Option<Value> = c.query_one("SELECT sections FROM module_version WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap().get(0);
+        assert_eq!(marker, None, "no section left open");
+        let (code, v) = e.post("/v1/modules/example/ops/greet", json!({"name": "x"})).await;
+        assert_eq!(code, 200, "the module answers again: {v}");
+    });
+}

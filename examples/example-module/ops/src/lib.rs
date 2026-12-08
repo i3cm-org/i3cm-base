@@ -40,6 +40,18 @@ impl Guest for Example {
                 Ok(json!({ "id": id, "as": sys.me(), "caller": conn.me() }).to_string())
             }
             // a hook handler acting as the carrier its operation lists (named without namespace)
+            // a hook handler (tests): runs the order in the written value `hookOps` in the identity
+            // of the order, and the one in `hookOpsSystem` as the module's carrier
+            "scriptHook" => {
+                let values = args["op"]["types"].as_object().and_then(|t| t.values().find(|v| v.get("hookOps").is_some() || v.get("hookOpsSystem").is_some())).cloned().unwrap_or(Value::Null);
+                if let Some(ops) = values["hookOps"].as_str() {
+                    conn.order(ops)?;
+                }
+                if let Some(ops) = values["hookOpsSystem"].as_str() {
+                    conn.impersonate("system")?.order(ops)?;
+                }
+                Ok("{}".into())
+            }
             "stampHook" => {
                 let sys = conn.impersonate("system")?;
                 let id = args["id"].as_str().unwrap_or_default();
@@ -205,6 +217,19 @@ impl Guest for Example {
                     None => ops.push(json!({ "op": "create", "ref": "log", "types": { "example:Template": { "purpose": "setup-log", "title": log } } })),
                 }
                 conn.order(&Value::Array(ops).to_string())?;
+                // in sections: a template with purpose `sections` asks for as many calls as its
+                // title says; each call notes its section and hands the next one on in `state`
+                let sections = find("sections")?.first().and_then(|t| {
+                    t["parts"].as_array()?.iter().find(|p| p["type"] == "example:Template")?["attributes"]["title"].as_str()?.parse::<u64>().ok()
+                });
+                if let Some(n) = sections {
+                    let state = args["state"].as_u64().unwrap_or(0);
+                    let note = json!([{ "op": "create", "types": { "example:Template": { "purpose": "section-log", "title": format!("section {state} of {n}") } } }]);
+                    conn.order(&note.to_string())?;
+                    if state + 1 < n {
+                        return Ok(json!({ "more": true, "state": state + 1 }).to_string());
+                    }
+                }
                 Ok("{}".into())
             }
             "stampDenied" => {
