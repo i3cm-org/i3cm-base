@@ -122,12 +122,21 @@ impl Store {
             let _turn = self.write_turn(tenant).await;
             let mut sess = self.begin(&ctx, &crate::session::Audit { module: None, function: Some("setup".into()), tool: None }).await?;
             let res = async {
-                let mut have: HashMap<String, Uuid> = HashMap::new();
+                // a module sync of another instance may have reached the new tenant first: the
+                // rooms and profiles it wrote stay as it wrote them; the tenant clock row (written by
+                // the order above) is locked first so that such a sync has committed or waits
+                sess.client().execute("SELECT seq FROM tenant_clock WHERE tenant_id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
+                let mut have: HashMap<String, Uuid> =
+                    sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
                 for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
                     self.ensure_module_rooms(&mut sess, &mut ctx, m, root, &mut have).await?;
                 }
                 for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
                     for profile in &m.profiles {
+                        let exists = sess.client().query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &profile.name]).await.map_err(db)?.is_some();
+                        if exists {
+                            continue;
+                        }
                         let rights = profile_rows(m, profile, root, &have)?;
                         write_profile(sess.client(), tenant, profile, &rights).await?;
                     }
