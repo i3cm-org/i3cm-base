@@ -73,6 +73,12 @@ carrier does the same in an ordinary order with `impersonate`:
   `remove`, `grant` or a block only by a tenant administrator, or by the module's carrier in the
   module's own rooms; any assignment at a park room only by the module sync.
 - Groups and memberships shape rights as well: creating, renaming or deleting them needs `grant`.
+- A member holds what its group holds, and what every group above it holds. Adding a member to a
+  group, or taking one out, is therefore held to the same two limits for each assignment of the
+  group and of the groups above it (`grant.beyond_own`, `grant.reserved`): who may not hand on
+  a profile may not let someone into a group that has it, nor out of a group with a block.
+- Group and member of a membership never change (`membership.fixed`): delete the membership and
+  create another.
 - Deleting a room ends the groups, memberships and assignments in it; deleting a group or an
   account ends its memberships and assignments. Each of them is checked like a deletion of its own.
 
@@ -168,4 +174,5 @@ curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/park/<module>/objects/<id>"
 
 Each look is recorded in the audit (`park.read`); the further pages of a list (`after` = `next` of
 the previous page) within ten minutes count as one look. More than sixty looks of one account in a
-minute are refused with `park.rate` (429).
+minute are refused with `park.rate` (429). Each server process counts on its own: where an instance
+runs several containers, an account gets up to sixty looks a minute from each of them.

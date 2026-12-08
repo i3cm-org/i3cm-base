@@ -535,7 +535,7 @@ fresh key with every order.
 | `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by key (the declared path; `<module>:park…` for park rooms) and `root` |
-| `GET /v1/park/{module}/objects`, `/objects/{id}` | tenant administrators only: the objects in a module's park room, paged with `after` (the `next` of the previous page) and `limit`; each look is recorded (`park.read`), more than 60 looks a minute are `park.rate` (429); see [profiles and rights](../tenant-admin/profiles-and-rights.md#park-rooms) |
+| `GET /v1/park/{module}/objects`, `/objects/{id}` | tenant administrators only: the objects in a module's park room, paged with `after` (the `next` of the previous page) and `limit`; each look is recorded (`park.read`), more than 60 looks a minute are `park.rate` (429), counted per server process (with several containers each counts on its own); see [profiles and rights](../tenant-admin/profiles-and-rights.md#park-rooms) |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree |
 | `GET /v1/types` | types of the active modules: `[{"type", "abstract", "extends", "required": [...], "attributes": {"name": "kind"}}]` |
 | `GET /v1/types/{type}` | one type in full and the references that end at it (`type.unknown` for a type of no active module) |
@@ -716,7 +716,10 @@ link); it ends by `delete`, or with its room, its group or its account. Creating
 needs `grant` on `base:Assignment` at its room, rights of the profile the actor holds there
 (`grant.beyond_own`), and for reserved profiles more (`grant.reserved`, see
 [profiles and rights](../tenant-admin/profiles-and-rights.md#assignments-are-objects)). Creating,
-changing and deleting groups and memberships needs `grant` too. Placing or moving an object across
+changing and deleting groups and memberships needs `grant` too; adding or taking out a member
+also needs the two limits above for every assignment of the group and of the groups above it.
+`group` and `member` of a membership never change after it is created (`membership.fixed` for
+linking or unlinking them later). Placing or moving an object across
 the boundary of a park room is `room.park_boundary`; writing in someone else's park room is
 `park.write_reserved`.
 
