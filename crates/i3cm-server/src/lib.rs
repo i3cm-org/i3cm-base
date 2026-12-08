@@ -242,8 +242,10 @@ pub fn operator_router(op: Operator) -> axum::Router {
 /// parts for good; recorded without content. `POST /v1/operator/gc-blobs`: remove unreferenced
 /// blobs. `POST /v1/operator/modules/sync` (`{"tenant"}` or no body for all tenants): repeat
 /// the module sync, lifecycle hooks included, in the background (`202` with a job id);
-/// `GET /v1/operator/modules/sync/{job}` tells its status and, once done, the result.
-/// `GET /v1/operator/ui/pages` lists the operator pages the loaded modules declare.
+/// `GET /v1/operator/modules/sync/{job}` tells its status and, once done, the result. These take
+/// the operator secret only; the routes a person with `base:operator` reaches as well
+/// (`/v1/operator/session`, `/v1/operator/tenants`, `/v1/operator/ui/pages`) are part of the API
+/// ([`i3cm_api::router_full`]).
 pub fn purge_router(token: String, store: Store) -> axum::Router {
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
@@ -368,17 +370,6 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
             }),
         )
         .route(
-            "/v1/operator/ui/pages",
-            get(|State(st): State<St>, h: HeaderMap| async move {
-                if !ok(&st, &h) {
-                    return denied();
-                }
-                // the modules' operator pages, declared and listed only, titles in the caller's language
-                let lang = st.store.i18n.pick(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
-                (StatusCode::OK, Json(json!(i3cm_api::pages::operator_pages(&st.store.model, &st.store.i18n, &lang))))
-            }),
-        )
-        .route(
             "/v1/operator/gc-blobs",
             post(|State(st): State<St>, h: HeaderMap| async move {
                 if !ok(&st, &h) {
@@ -397,7 +388,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
 pub async fn serve_full(store: Store, rt: Option<i3cm_wasm::Runtime>, op: Option<Operator>, addr: SocketAddr) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
-    let mut app = i3cm_api::router_with(store.clone(), rt);
+    let mut app = i3cm_api::router_full(store.clone(), rt, op.as_ref().map(|o| o.token.clone()));
     if let Some(op) = op {
         app = app.merge(purge_router(op.token.clone(), store)).merge(operator_router(op));
     }

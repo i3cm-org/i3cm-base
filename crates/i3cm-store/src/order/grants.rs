@@ -186,6 +186,12 @@ impl Exec<'_> {
                 .with("room", g.room.to_string())
                 .with("reason", why)
         };
+        // `base:operator`: only in the operator tenant, at its root, by a person who holds it
+        if g.profile == crate::operator::OPERATOR_PROFILE {
+            if !self.ctx.operator || g.room != self.ctx.root || !crate::operator::holds_operator(self.tx, self.m, tenant, self.ctx.me()).await? {
+                return Err(crate::operator::reserved_error(&g.profile, g.room));
+            }
+        }
         if g.profile_rooms && (g.room != self.ctx.root || !guardian) {
             return Err(reserved("profileRooms"));
         }
@@ -220,6 +226,37 @@ impl Exec<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The holder of a new assignment of `base:operator` is a person account (no group, agent,
+    /// drone or carrier of a module): `grant.reserved` otherwise, for the kernel too.
+    pub(super) async fn check_operator_holder(&self, reference: &str, assignment: Uuid, holder_types: &std::collections::BTreeMap<String, bool>) -> Result<()> {
+        if reference != ASSIGNMENT_HOLDER {
+            return Ok(());
+        }
+        let Some(g) = self.grant_of_any(assignment).await? else { return Ok(()) };
+        if g.profile != crate::operator::OPERATOR_PROFILE {
+            return Ok(());
+        }
+        if !self.m.set_is_a(holder_types.keys(), "base:PersonAccount") || self.m.set_is_a(holder_types.keys(), "base:AgentAccount") {
+            return Err(crate::operator::reserved_error(&g.profile, g.room).with("reason", "holder"));
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::grant_of`], for an assignment of this order whose placement may not be
+    /// written yet: profile and `profileRooms`, the room nil when it has none yet.
+    async fn grant_of_any(&self, id: Uuid) -> Result<Option<Grant>> {
+        if let Some(g) = self.grant_of(id).await? {
+            return Ok(Some(g));
+        }
+        let at = type_table(self.m.require_type(ASSIGNMENT)?);
+        let row = self
+            .tx
+            .query_opt(&format!("SELECT a.\"profile\", coalesce(a.\"profileRooms\", false) FROM {at} a WHERE a.tenant_id=$1 AND a.object_id=$2 AND a.valid_to IS NULL LIMIT 1"), &[&self.tenant(), &id])
+            .await
+            .map_err(db)?;
+        Ok(row.map(|r| Grant { profile: r.get(0), profile_rooms: r.get(1), room: Uuid::nil() }))
     }
 
     /// Assignments at a park room are made only by the module sync (the kernel).

@@ -65,6 +65,28 @@ impl Store {
         development: bool,
         time_zone: Option<&str>,
     ) -> Result<TenantInit> {
+        let made = self.setup_tenant(name, admin_login, development, time_zone, false).await?;
+        self.with_start_token(made).await
+    }
+
+    /// Create the operator tenant of the instance (`init-tenant --operator`): a tenant like any
+    /// other whose first person holds `base:admin` (through the group "admins") and
+    /// `base:operator`. A second one is `operator.exists`.
+    pub async fn init_operator_tenant(&self, name: &str, admin_login: &str, time_zone: Option<&str>) -> Result<TenantInit> {
+        let made = self.setup_tenant(name, admin_login, false, time_zone, true).await?;
+        self.with_start_token(made).await
+    }
+
+    /// The first token of a new tenant: a start key, valid for one day.
+    async fn with_start_token(&self, mut made: TenantInit) -> Result<TenantInit> {
+        made.token = self.create_token_unchecked(made.tenant, made.admin_account, Some(INIT_TOKEN_TTL_DAYS)).await?.token;
+        Ok(made)
+    }
+
+    /// Create a tenant without any token (`token` stays empty): root room, module rooms and
+    /// profiles, the group "admins" with the guardian profile and the first person in it; in the
+    /// operator tenant that person also holds `base:operator`.
+    pub(crate) async fn setup_tenant(&self, name: &str, admin_login: &str, development: bool, time_zone: Option<&str>, operator: bool) -> Result<TenantInit> {
         let time_zone = time_zone.map(str::trim).filter(|z| !z.is_empty());
         if let Some(z) = time_zone {
             self.check_zone_known(z).await?;
@@ -74,12 +96,16 @@ impl Store {
         {
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
-            tx.execute("INSERT INTO tenant (id, name, root_room, development, time_zone) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &name, &root, &development, &time_zone])
-                .await
-                .map_err(|e| match e.as_db_error().map(|d| d.code().code().to_string()) {
-                    Some(code) if code == "23505" => BaseError::conflict("tenant.exists", "tenant name already used").with("name", name),
-                    _ => db(e),
-                })?;
+            tx.execute(
+                "INSERT INTO tenant (id, name, root_room, development, time_zone, operator) VALUES ($1,$2,$3,$4,$5,$6)",
+                &[&tenant, &name, &root, &development, &time_zone, &operator],
+            )
+            .await
+            .map_err(|e| match e.as_db_error().map(|d| (d.code().code().to_string(), d.constraint().map(str::to_string))) {
+                Some((code, Some(c))) if code == "23505" && c == "tenant_one_operator" => crate::operator::exists_error(),
+                Some((code, _)) if code == "23505" => BaseError::conflict("tenant.exists", "tenant name already used").with("name", name),
+                _ => db(e),
+            })?;
             let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
             tx.execute("INSERT INTO txn (tenant_id, id, seq) VALUES ($1,$2,$3)", &[&tenant, &txn, &seq]).await.map_err(db)?;
             tx.execute("INSERT INTO object (tenant_id, id, created_txn) VALUES ($1,$2,$3)", &[&tenant, &root, &txn]).await.map_err(db)?;
@@ -104,6 +130,7 @@ impl Store {
             root,
             inactive: Default::default(),
             development,
+            operator,
             time_zone: time_zone.map(String::from),
             search_configs: None,
             order: Default::default(),
@@ -169,6 +196,12 @@ impl Store {
         // the group "admins" gets the guardian profile: an assignment in the root
         self.execute(&mut ctx, &Order { dry_run: false, ops: crate::order::assignment_ops("a", "base:admin", admins, None), ..Default::default() }).await?;
         let admin = created["admin"];
+        // the operator tenant: its first person holds `base:operator`, assigned to the person at
+        // the root (never to a group)
+        if operator {
+            let ops = crate::order::assignment_ops("o", crate::operator::OPERATOR_PROFILE, admin, Some(root));
+            self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
+        }
         // the first token is a start key: valid for one day
         // carriers (agent accounts) of the mandatory modules, and anything else their definition needs;
         // a failure here does not undo the tenant: the sync is repeated at every server start
@@ -180,8 +213,7 @@ impl Store {
             }
             Err(e) => warnings.push(format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))),
         }
-        let token = self.create_token_unchecked(tenant, admin, Some(INIT_TOKEN_TTL_DAYS)).await?.token;
-        Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token, warnings })
+        Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token: String::new(), warnings })
     }
 
     /// Name of a tenant (`GET /v1/me` reports it so that tools can check where they write).
@@ -257,12 +289,18 @@ impl Store {
 
     /// Issue a token without rights check.
     pub async fn issue_token(&self, tenant: Uuid, account: Uuid, label: Option<&str>, expires_at: Option<DateTime<Utc>>) -> Result<Issued> {
+        self.issue_token_from(tenant, account, label, expires_at, false).await
+    }
+
+    /// Issue a token without rights check; `from_session`: the request that asks for it was
+    /// signed in through a browser session (or with a token made in one).
+    pub async fn issue_token_from(&self, tenant: Uuid, account: Uuid, label: Option<&str>, expires_at: Option<DateTime<Utc>>, from_session: bool) -> Result<Issued> {
         let token = new_token();
         let c = self.client().await?;
         let id: Uuid = c
             .query_one(
-                "INSERT INTO token (hash, tenant_id, account, label, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING id",
-                &[&hash_token(&token), &tenant, &account, &label, &expires_at],
+                "INSERT INTO token (hash, tenant_id, account, label, expires_at, from_session) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
+                &[&hash_token(&token), &tenant, &account, &label, &expires_at, &from_session],
             )
             .await
             .map_err(db)?
@@ -276,7 +314,7 @@ impl Store {
 
     /// Issue a token for an account (needs the right to grant rights).
     pub async fn create_token(&self, ctx: &Ctx, account: Uuid) -> Result<String> {
-        let auth = Auth { tenant: ctx.tenant, account: ctx.me(), token: Uuid::nil(), expires_at: None };
+        let auth = Auth { tenant: ctx.tenant, account: ctx.me(), token: Uuid::nil(), expires_at: None, kind: "bearer".into(), from_session: false };
         Ok(self.create_token_with(ctx, &auth, Some(account), None, None).await?.token)
     }
 
@@ -305,7 +343,7 @@ impl Store {
                 ctx.me()
             }
         };
-        self.issue_token(ctx.tenant, account, label, Some(expires)).await
+        self.issue_token_from(ctx.tenant, account, label, Some(expires), auth.taints()).await
     }
 
     /// Tokens of the caller; with the right to grant rights all tokens of the tenant (optionally
@@ -976,6 +1014,7 @@ impl Store {
             root,
             inactive: inactive.clone(),
             development,
+            operator: false,
             time_zone: None,
             search_configs: None,
             order: Default::default(),

@@ -1611,6 +1611,7 @@ impl Exec<'_> {
         if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
             return Err(assignment_fixed());
         }
+        self.check_operator_holder(&def.name, a, &tb).await?;
         // one holder: a second link would give the assignment rights twice over
         if def.name == ASSIGNMENT_HOLDER && self.count_end(&def, Side::Holder, a).await? > 0 {
             return Err(BaseError::conflict("integrity.violated", "the end state violates integrity rules").with(
@@ -2369,6 +2370,7 @@ impl Exec<'_> {
                 let (_, pb) = self.live(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb_types = types_of(self.tx, tenant, b, None).await?;
+                self.check_operator_holder(&def.name, a, &tb_types).await?;
                 let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
                 let r = self.hidden(a, r).await;
                 let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };

@@ -108,9 +108,15 @@ enum Cmd {
         /// Development tenant (studio); only if the operator allows it with I3CM_ALLOW_DEVELOPMENT=true
         #[arg(long)]
         development: bool,
+        /// The operator tenant of the instance (one at most): its first person also holds base:operator
+        #[arg(long, conflicts_with = "development")]
+        operator: bool,
         /// Time zone of the tenant (IANA name such as Europe/Berlin); default: I3CM_TIMEZONE
         #[arg(long)]
         time_zone: Option<String>,
+        /// Write the admin token to this file (mode 0600, never overwritten) instead of the output
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Issue a token for an existing login; prints token and expiry
     CreateToken {
@@ -119,6 +125,9 @@ enum Cmd {
         /// Lifetime in days (default 90, at most 365)
         #[arg(long)]
         ttl: Option<i64>,
+        /// Write the token to this file (mode 0600, never overwritten); the output names id and expiry only
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Invite a person account (the first administrator, a person who lost all devices); prints the
     /// one-time sign-in link (base: I3CM_PUBLIC_URL)
@@ -128,6 +137,9 @@ enum Cmd {
         /// Lifetime in hours (default 72, at most 720)
         #[arg(long)]
         ttl: Option<i64>,
+        /// Write the link to this file (mode 0600, never overwritten); the output names id and expiry only
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// What the operator may add (online office, tools for drones): writes Compose overlays and
     /// settings, starts nothing
@@ -243,6 +255,43 @@ enum WorkerCmd {
         #[arg(long, value_delimiter = ',')]
         trusted: Vec<String>,
     },
+}
+
+/// A file for a secret (`--out`): created new with mode 0600 before anything else is done; an
+/// existing file is left as it is and stops the command.
+struct SecretFile {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl SecretFile {
+    fn create(path: &std::path::Path) -> Result<SecretFile> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => anyhow::anyhow!("{} exists: it is not overwritten; name a new file or remove it first", path.display()),
+            _ => anyhow::anyhow!("cannot create {}: {e}", path.display()),
+        })?;
+        Ok(SecretFile { path: path.to_path_buf(), file: Some(file) })
+    }
+
+    /// Write the secret (one line) and keep the file.
+    fn write(mut self, secret: &str) -> Result<PathBuf> {
+        use std::io::Write;
+        let mut f = self.file.take().expect("open");
+        f.write_all(secret.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        Ok(self.path.clone())
+    }
+}
+
+impl Drop for SecretFile {
+    /// A file left unwritten (the command failed) is removed again.
+    fn drop(&mut self) {
+        if self.file.take().is_some() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Use the data directory for content and uploads.
@@ -383,6 +432,11 @@ async fn main() -> Result<()> {
             flag("I3CM_DEV_HTTP")?;
             if i3cm_api::session::dev_http() {
                 tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
+            }
+            if i3cm_api::session::solo().on {
+                tracing::warn!(
+                    "I3CM_PUBLIC_URL is a local http address (solo-http): people sign in over plain HTTP from this machine only; the server does not bind to loopback itself, keep its port unreachable from the network (i3cm-start binds it to loopback)"
+                );
             }
             // online office: with a discovery URL the WOPI host is on; proof keys in `enforce`
             // need the external base URL, so a missing one stops the start
@@ -570,6 +624,9 @@ async fn main() -> Result<()> {
             let trust = i3cm_server::install::Trust::from_env(&trusted)?;
             let server = i3cm_server::install::Trust::from_env(&[])?;
             let r = i3cm_server::install::install_worker_for(&dir, &package, &trust, &server)?;
+            if r.unchanged {
+                eprintln!("{} {}: unchanged (this package is installed already)", r.worker, r.version);
+            }
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::Module { cmd: ModuleCmd::Install { package, registry, trusted } } => {
@@ -589,36 +646,64 @@ async fn main() -> Result<()> {
                 }
                 _ => i3cm_server::install::install_with(&db()?, &catalog, &dir, &package, &trust).await?,
             };
+            if r.unchanged {
+                eprintln!("{}: unchanged (this package is installed already)", r.module);
+            }
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::InitTenant {
             name,
             admin,
             development,
+            operator,
             time_zone,
+            out,
         } => {
             if development && !development_allowed()? {
                 anyhow::bail!("development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)");
             }
+            let file = out.as_deref().map(SecretFile::create).transpose()?;
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let init = store
-                .init_tenant_zoned(&name, &admin, development, time_zone.as_deref())
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string_pretty(&init)?);
+            let init = if operator {
+                store.init_operator_tenant(&name, &admin, time_zone.as_deref()).await
+            } else {
+                store.init_tenant_zoned(&name, &admin, development, time_zone.as_deref()).await
+            }
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut v = serde_json::to_value(&init)?;
+            if let Some(f) = file {
+                let path = f.write(&init.token)?;
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("token");
+                }
+                v["tokenFile"] = serde_json::json!(path);
+            }
+            if operator {
+                v["operator"] = serde_json::json!(true);
+            }
+            println!("{}", serde_json::to_string_pretty(&v)?);
         }
-        Cmd::CreateToken { tenant, login, ttl } => {
+        Cmd::CreateToken { tenant, login, ttl, out } => {
+            let file = out.as_deref().map(SecretFile::create).transpose()?;
             let store = connect(&db()?, &catalog, 4).await?;
             let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let a = store.account_by_login(t, &login).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let issued = store.create_token_unchecked(t, a, ttl).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            if let Some(exp) = issued.expires_at {
-                eprintln!("expires: {}", exp.to_rfc3339());
+            match file {
+                Some(f) => {
+                    let path = f.write(&issued.token)?;
+                    println!("{}", serde_json::json!({"id": issued.id, "expiresAt": issued.expires_at, "tokenFile": path}));
+                }
+                None => {
+                    if let Some(exp) = issued.expires_at {
+                        eprintln!("expires: {}", exp.to_rfc3339());
+                    }
+                    println!("{}", issued.token);
+                }
             }
-            println!("{}", issued.token);
         }
         Cmd::Offers { what } => match what {
             OffersCmd::List => i3cm_server::offers::list(),
@@ -641,17 +726,27 @@ async fn main() -> Result<()> {
             OffersCmd::External { office_url, public_url, dir } => i3cm_server::offers::external(&dir, &office_url, &public_url)?,
             OffersCmd::Tool { name, runner, runner_sha256, dir } => i3cm_server::offers::tool(&dir, &name, &runner, &runner_sha256)?,
         },
-        Cmd::Invite { tenant, login, ttl } => {
+        Cmd::Invite { tenant, login, ttl, out } => {
+            let file = out.as_deref().map(SecretFile::create).transpose()?;
             let store = connect(&db()?, &catalog, 4).await?;
             let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let a = store.account_by_login(t, &login).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let i = store.create_invitation_unchecked(t, a, ttl).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let base = std::env::var("I3CM_PUBLIC_URL").unwrap_or_default();
-            eprintln!("expires: {}", i.expires_at.to_rfc3339());
             if base.is_empty() {
                 eprintln!("I3CM_PUBLIC_URL is not set: put the address of the web interface in front of the link");
             }
-            println!("{}/#invite={}", base.trim_end_matches('/'), i.secret);
+            let link = format!("{}/#invite={}", base.trim_end_matches('/'), i.secret);
+            match file {
+                Some(f) => {
+                    let path = f.write(&link)?;
+                    println!("{}", serde_json::json!({"id": i.id, "expiresAt": i.expires_at, "linkFile": path}));
+                }
+                None => {
+                    eprintln!("expires: {}", i.expires_at.to_rfc3339());
+                    println!("{link}");
+                }
+            }
         }
         Cmd::Health { listen } => {
             let host = match listen.ip() {

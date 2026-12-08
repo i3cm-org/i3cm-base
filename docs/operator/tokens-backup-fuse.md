@@ -3,10 +3,14 @@
 ## Tokens from the command line
 
 ```sh
-i3cm-server create-token <tenant> <login> [--ttl <days>]
+i3cm-server create-token <tenant> <login> [--ttl <days>] [--out <file>]
 ```
 
-prints a token and its expiry (default 90 days, at most 365). Tenant administrators issue and revoke
+prints a token and its expiry (default 90 days, at most 365). With `--out` the token goes into a new
+file with mode 0600 and the output names only its id, expiry and the file; an existing file is never
+overwritten (non-zero exit code). A token from the command line also opens the operator routes for
+a person holding `base:operator` ([tenants-and-modules.md](tenants-and-modules.md#the-operator-surface-over-http));
+one issued through a browser session never does. Tenant administrators issue and revoke
 tokens over the API ([../tenant-admin/](../tenant-admin/README.md)). Only hashes are stored. A token unused
 for 90 days lapses (`auth.unused_token`); expired and revoked tokens answer `auth.expired_token` and
 `auth.revoked_token`.

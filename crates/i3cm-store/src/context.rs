@@ -19,6 +19,8 @@ pub struct Ctx {
     pub inactive: std::collections::BTreeSet<String>,
     /// Development tenant (studio): set at creation, allowed by the operator.
     pub development: bool,
+    /// The operator tenant of the instance (`base:operator` is assigned only here).
+    pub operator: bool,
     /// The tenant's time zone (IANA name such as `Europe/Berlin`), if set; `today()` is the
     /// calendar day there (see [`crate::Store::zone_of`]).
     pub time_zone: Option<String>,
@@ -237,15 +239,15 @@ impl Store {
                 }
             }
         }
-        let (development, time_zone, configs): (bool, Option<String>, Option<Vec<String>>) = c
-            .query_opt("SELECT development, time_zone, search_configs FROM tenant WHERE id=$1", &[&tenant])
+        let (development, time_zone, configs, operator): (bool, Option<String>, Option<Vec<String>>, bool) = c
+            .query_opt("SELECT development, time_zone, search_configs, operator FROM tenant WHERE id=$1", &[&tenant])
             .await
             .map_err(db)?
-            .map(|r| (r.get(0), r.get(1), r.get(2)))
-            .unwrap_or((false, None, None));
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .unwrap_or((false, None, None, false));
         let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
-        Ok(Ctx { tenant, subject, root, inactive, development, time_zone, search_configs, order: Default::default() })
+        Ok(Ctx { tenant, subject, root, inactive, development, operator, time_zone, search_configs, order: Default::default() })
     }
 
     /// Modules of the catalog that are neither default (in this tenant) nor activated in the tenant.

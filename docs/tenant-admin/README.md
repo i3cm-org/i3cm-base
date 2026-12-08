@@ -119,6 +119,21 @@ token cannot be revoked (`tenant.last_admin`). A deactivated or deleted account 
 (`invitation.inactive`: activate it first); agent and drone accounts get tokens instead
 (`invitation.not_human`).
 
+### A tenant the operator created for you
+
+When the operator of the instance creates your tenant through the operator routes, no start token
+or invitation passes through the operator. Make a secret yourself and give the operator only its
+hash:
+
+```sh
+i3cm claim new --out ~/my-tenant.claim    # prints the SHA-256 (64 hexadecimal digits)
+```
+
+Once the operator has created the tenant with that hash, open `https://<instance>/#invite=<secret>`
+(the secret is the content of the file) within 7 days: the browser becomes a device of the tenant's
+first administrator. The secret works once; anything else answers `claim.invalid`, and the
+operator creates the tenant anew with the hash of a new secret.
+
 ## Tokens for agents
 
 An agent gets an account of its own (`base:AgentAccount`) with small profiles cut to its task, and a

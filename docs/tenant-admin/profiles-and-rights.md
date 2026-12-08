@@ -74,7 +74,11 @@ carrier does the same in an ordinary order with `impersonate`:
 - Some assignments are reserved (`grant.reserved`): a guardian profile and `profileRooms` (each
   right at its own fixed room) only by a tenant administrator at the root; a profile with `place`,
   `remove`, `grant` or a block only by a tenant administrator, or by the module's carrier in the
-  module's own rooms; any assignment at a park room only by the module sync.
+  module's own rooms; any assignment at a park room only by the module sync. `base:operator`
+  only in the operator tenant of the instance, at its root, to a person account (no group, agent
+  or drone), by a person who holds it and may grant rights there; its last assignment to an
+  active person does not end (`operator.last`). It gives no rights on objects; it opens the
+  operator routes ([operator documentation](../operator/tenants-and-modules.md#the-operator-tenant)).
 - Groups and memberships shape rights as well: creating, renaming or deleting them needs `grant`.
 - A member holds what its group holds, and what every group above it holds. Adding a member to a
   group, or taking one out, is therefore held to the same two limits for each assignment of the

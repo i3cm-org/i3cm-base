@@ -396,6 +396,11 @@ impl Session {
                     _ => Ok(()),
                 },
             };
+            // the operator tenant keeps a person with `base:operator` (`operator.last`)
+            let admin = match admin {
+                Ok(()) if ex.ctx.operator && !ex.ctx.me().is_nil() && wrote => crate::operator::check_last(&**client, &store.model, ex.ctx.tenant).await,
+                other => other,
+            };
             let res = match admin {
                 Ok(()) => ex.check_end_state().await,
                 Err(e) => Err(e),

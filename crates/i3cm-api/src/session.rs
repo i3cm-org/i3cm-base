@@ -67,6 +67,105 @@ pub fn dev_http() -> bool {
     std::env::var("I3CM_DEV_HTTP").is_ok_and(|v| ["1", "true", "yes"].iter().any(|x| v.trim().eq_ignore_ascii_case(x)))
 }
 
+// ---- single-user installation over local HTTP (solo-http) ----------------------------------
+
+/// How a single-user installation is reached: set from the environment at the first request
+/// (`I3CM_PUBLIC_URL`, `I3CM_SOLO_PEERS`), or by [`set_solo`].
+#[derive(Debug, Clone, Default)]
+pub struct Solo {
+    /// `I3CM_PUBLIC_URL` is `http://localhost` or `http://127.0.0.1` (with or without port): people
+    /// of every tenant sign in over plain HTTP, the device cookie goes without `Secure`.
+    pub on: bool,
+    /// `I3CM_SOLO_PEERS`: the networks a cookie sign-in may come from (addresses or CIDR ranges).
+    pub peers: Option<String>,
+    /// The server runs in a container: without `peers` the peer is not checked (it is the
+    /// container runtime's address, never loopback).
+    pub container: bool,
+}
+
+static SOLO: std::sync::RwLock<Option<Solo>> = std::sync::RwLock::new(None);
+
+/// Whether a public URL is a local plain-HTTP address: `http://localhost` or `http://127.0.0.1`,
+/// with or without port and path.
+pub fn is_solo_url(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    ["http://localhost", "http://127.0.0.1"].iter().any(|p| u.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/')))
+}
+
+impl Solo {
+    /// From the environment of the server.
+    pub fn from_env() -> Solo {
+        Solo {
+            on: std::env::var("I3CM_PUBLIC_URL").is_ok_and(|u| is_solo_url(&u)),
+            peers: std::env::var("I3CM_SOLO_PEERS").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
+            container: std::path::Path::new("/.dockerenv").exists() || std::path::Path::new("/run/.containerenv").exists(),
+        }
+    }
+}
+
+/// Set how the installation is reached (`None`: read the environment again).
+pub fn set_solo(s: Option<Solo>) {
+    *SOLO.write().unwrap_or_else(|e| e.into_inner()) = s;
+}
+
+/// How the installation is reached (the environment, read once, unless set).
+pub fn solo() -> Solo {
+    if let Some(s) = SOLO.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return s;
+    }
+    let s = Solo::from_env();
+    set_solo(Some(s.clone()));
+    s
+}
+
+/// Whether a `Host` header names this machine: `localhost`, `127.0.0.1` or `[::1]`, with or
+/// without port.
+fn local_host(h: &HeaderMap) -> bool {
+    let Some(host) = h.get(header::HOST).and_then(|v| v.to_str().ok()) else { return false };
+    let host = host.trim().to_ascii_lowercase();
+    let name = if host.starts_with('[') {
+        host.split_once(']').map(|(n, _)| format!("{n}]")).unwrap_or(host.clone())
+    } else {
+        host.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+}
+
+fn not_local() -> BaseError {
+    BaseError::new(ErrorKind::Forbidden, "signin.not_local", "on this installation people sign in only from this machine (http://localhost)")
+}
+
+/// On a single-user installation over local HTTP, a sign-in by the device cookie (and redeeming
+/// an invitation, which sets it) counts only from this machine: the `Host` header names it, and
+/// the peer is in `I3CM_SOLO_PEERS` (or, without it and outside a container, loopback);
+/// otherwise `signin.not_local`. Requests with a bearer token are not affected.
+pub async fn solo_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let s = solo();
+    if s.on {
+        let h = req.headers();
+        let cookie_sign_in = !has_bearer(h) && (cookie_token(h).is_some() || req.uri().path() == "/v1/invitations/redeem");
+        if cookie_sign_in {
+            let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
+            let peer_ok = match (&s.peers, peer) {
+                (Some(list), Some(p)) => in_list(list, p),
+                (Some(_), None) => false,
+                (None, Some(p)) => s.container || p.is_loopback(),
+                (None, None) => s.container,
+            };
+            if !local_host(h) || !peer_ok {
+                return ApiError::from(not_local()).into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// Whether the device cookie goes with `Secure`: not on a single-user installation over local
+/// HTTP, not for a development tenant on a plain-HTTP development instance.
+fn secure_cookie(development: bool) -> bool {
+    !(dev_http() && development) && !solo().on
+}
+
 fn cookie(value: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
     let mut c = format!("{COOKIE}={value}; Path=/v1; HttpOnly; SameSite=Strict; Max-Age={max_age_secs}");
     if secure {
@@ -78,7 +177,7 @@ fn cookie(value: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
 /// The header that removes the cookie in the browser, with the flags it was set with (`Secure`
 /// unless a development tenant on a plain-HTTP development instance).
 fn clear_cookie(development: bool) -> HeaderValue {
-    cookie("", 0, !(dev_http() && development))
+    cookie("", 0, secure_cookie(development))
 }
 
 // ---- rate limit ------------------------------------------------------------------------------
@@ -249,7 +348,7 @@ pub async fn redeem(State(s): State<Store>, ext: axum::http::Extensions, h: Head
             return Err(BaseError::conflict("invitation.session_active", "this browser is signed in already; confirm to replace the session").into());
         }
         let d = s.redeem_invitation(&b.secret, b.device_name.as_deref()).await?;
-        let secure = !(dev_http() && d.development);
+        let secure = secure_cookie(d.development);
         let max_age = (d.expires_at.timestamp() - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)).max(0);
         let mut resp = Json(json!({"account": d.account, "device": d.device, "expiresAt": d.expires_at})).into_response();
         resp.headers_mut().insert(header::SET_COOKIE, cookie(&d.token, max_age, secure));

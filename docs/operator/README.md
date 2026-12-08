@@ -51,13 +51,14 @@ local `GET /health`); compose restarts the server unless it was stopped.
 The database is PostgreSQL 14 or later (the compose file ships 17). On an older server the start
 fails while the schema is set up: its triggers are written with `CREATE OR REPLACE TRIGGER`.
 
-`init-tenant` prints a start token for the login `admin` that is valid for one day. A token issued
+`init-tenant` prints a start token for the login `admin` that is valid for one day (with `--out <file>`
+it goes into a new file with mode 0600 instead). A token issued
 with it over the API (`POST /v1/tokens`) never outlives it; a lasting token comes from the command
 line: `i3cm-server create-token <tenant> <login>` (see [tokens-backup-fuse.md](tokens-backup-fuse.md)). The server listens on port 8480.
 TLS belongs to a reverse proxy in front of it.
 
 People sign in through invitations, not tokens. The first administrator gets the first link from the
-command line, `i3cm-server invite <tenant> <login> [--ttl <hours>]`; set `I3CM_PUBLIC_URL` to the
+command line, `i3cm-server invite <tenant> <login> [--ttl <hours>] [--out <file>]`; set `I3CM_PUBLIC_URL` to the
 address of the web interface (for example `https://erp.example.org`) so that links are complete. The
 link is valid once; the browser that opens it keeps a device cookie with the `Secure` flag, so the web
 interface must be reached over HTTPS. Only for a development instance on plain HTTP, set
@@ -77,6 +78,24 @@ from the host through the UI port, e.g.
 
 Without Docker, build with `cargo build --release -p i3cm-server -p i3cm-cli` and the catalog with
 `make catalog`, then run `i3cm-server serve` with the settings from [configuration.md](configuration.md).
+
+## Single-user installation
+
+A single-user installation is an ordinary instance reached only from its own machine; it differs
+from a backend in configuration, not in kind, and checks module signatures like any other. With
+`I3CM_PUBLIC_URL=http://localhost:8480` (or `http://127.0.0.1`, with or without port) people of every
+tenant sign in over plain HTTP: the device cookie goes without `Secure` (feature `solo-http` in
+`GET /v1/version`). `I3CM_ALLOW_DEVELOPMENT` and `I3CM_DEV_HTTP` are not needed for it.
+
+* A sign-in by the cookie (and redeeming an invitation) counts only when the `Host` header is
+  `localhost`, `127.0.0.1` or `[::1]` (with or without port), and, with `I3CM_SOLO_PEERS` set, when
+  the connection comes from those networks; outside a container without the variable, from loopback.
+  Anything else answers `403 signin.not_local`. Requests with a token do not depend on `Host`.
+* The server does not bind to loopback itself: keep its port unreachable from the network (bind it
+  to `127.0.0.1` when publishing it; `i3cm-start` does). The server warns about this at start.
+* The `Host` header is no security boundary. It keeps a browser from being led to the installation
+  under another name; whoever reaches the port from the network sets it as they like, and if the
+  port is open by mistake, sign-in and cookies cross the network unencrypted.
 
 ## Development instance
 
@@ -459,6 +478,6 @@ log ends with a line `ready` that names address, version and revision.
 
 ## Checking an instance
 
-* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version and source revision (also `i3cm-server --version`).
+* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (`cli-out`, `operator-tenant`, `solo-http`, `ui-pages`).
 * `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE).
 * `i3cm-server catalog check [catalog.json]` — checks a catalog with the server's checker, no database.

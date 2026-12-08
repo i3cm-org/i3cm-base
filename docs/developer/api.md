@@ -96,6 +96,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | source check of a development tenant (`MAX_MODULES`, `MAX_FILES`, `MAX_BYTES`) | 16 modules, 400 files, 4 MiB | | `check.too_large` |
 | source checks running at the same time (`MAX_CHECKS_PER_TENANT`, `MAX_CHECKS_PER_INSTANCE`) | 2 per tenant, 4 per instance | | 429 `check.busy` |
 | operator secret | at least 32 characters | | the server does not start |
+| operator session (`SESSION_MINUTES`) | 30 minutes, only at operator routes | a session in a page's memory ends soon | `auth.expired_token` |
+| claim of a tenant created by the operator (`CLAIM_DAYS`) | redeemed once within 7 days | | `claim.invalid` |
 | interval of tenant and user generators (`MIN_INTERVAL_SECS`) | at most one run per hour; module generators exempt | load of the instance | `generator.too_frequent` |
 | generators per user (`MAX_PER_USER`) | 20 | | `generator.too_many` |
 | tenant and user generators per tenant (`DEFAULT_TENANT_LIMIT`, operator: `I3CM_GENERATORS_PER_TENANT`) | 500; module generators not counted | | `generator.tenant_limit` |
@@ -600,7 +602,7 @@ fresh key with every order.
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process |
 | `GET /health` | liveness, no token |
-| `GET /v1/version` | version and source revision, no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `cli-out`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -1167,7 +1169,9 @@ request. A token for another account needs the right to grant rights. `ttl` is i
 token printed by `init-tenant` is a start key valid for one day. `GET /v1/tokens` lists the caller's tokens, or all tokens of the
 tenant with the right to grant rights (`?account=` filters). The list holds the device tokens of
 signed-in people too: `kind` is `bearer` for a token and `device` for a browser's cookie (label: the
-device name). `DELETE /v1/tokens/{id}` revokes a token at once; revoking it again answers the same
+device name), and `operator` for an operator session ([operator tenant](#operator-tenant-and-operator-sessions)). A token issued by a request
+signed in through the device cookie, or by a token that was, never opens an operator route; otherwise
+it is an ordinary token. `DELETE /v1/tokens/{id}` revokes a token at once; revoking it again answers the same
 (idempotent). A token unused for 90 days lapses (`auth.unused_token`). The tokens of a deactivated
 (`deactivated: true` on the account) or deleted account are refused (`auth.account_inactive`); after
 reactivation they work again.
@@ -1195,10 +1199,17 @@ browser gets a token of its own for that device, kept as a cookie the page canno
   revokes an open one.
 - `POST /v1/invitations/redeem {"secret", "deviceName"?, "replace"?}` needs no token but the header
   `X-I3cm-Request: 1`. It succeeds once (`invitation.used`, `invitation.expired`, `invitation.revoked`,
-  `invitation.unknown` otherwise; of two concurrent attempts exactly one wins). A browser that is
+  `invitation.unknown` otherwise; of two concurrent attempts exactly one wins). A claim (a secret
+  of `i3cm claim new` for a tenant the operator created, or any secret that does not begin with
+  `inv_`) fails with 409 `claim.invalid` alike, whatever the reason. A browser that is
   signed in already gets 409 `invitation.session_active` until the request says `"replace": true`
   (no silent switch to another account). The answer sets the cookie `i3cm_device` (`HttpOnly`,
   `SameSite=Strict`, `Path=/v1`, `Secure`) and names account and device; the token is never in the body.
+  On a single-user installation over local HTTP (`I3CM_PUBLIC_URL=http://localhost…`, feature
+  `solo-http`) the cookie goes without `Secure`, and a sign-in by the cookie (and redeeming) counts
+  only from this machine: `Host` must be `localhost`, `127.0.0.1` or `[::1]`, and the connection must
+  come from `I3CM_SOLO_PEERS` when set (403 `signin.not_local` otherwise). Requests with a token do not
+  depend on `Host`.
 - With the cookie, a request that changes something (sign-out included) must carry `X-I3cm-Request: 1`
   (`auth.request_header_missing` otherwise); reading requests and requests with a bearer token need no
   such header. The server sets no CORS headers: the cookie works on the server's own origin only.
@@ -1339,8 +1350,8 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
 * Errors: `401` without a token or device cookie; `503 tenant.syncing` while the tenant's modules
   are synced, as for every request ([a tenant still syncing](#a-tenant-still-syncing)).
 
-The operator lists the modules' operator pages with `GET /v1/operator/ui/pages` (operator secret,
-[operator surface](#operator-surface)): `module`, `moduleTitle`, `name`, `title` (and `titleKey`),
+The operator lists the modules' operator pages with `GET /v1/operator/ui/pages` (operator secret
+or operator session, [operator surface](#operator-surface)): `module`, `moduleTitle`, `name`, `title` (and `titleKey`),
 sorted by module, a module's pages in the order it declares them, of every loaded module (a
 module left out at the start lists none). The pages are declared and listed only; no module code is
 loaded for them.
@@ -1390,9 +1401,41 @@ characters) and a modules directory, the server also offers the operator calls,
 authenticated with that secret: the registry's entries and installing from it
 (`GET /v1/operator/registry`, `POST /v1/operator/modules/install`), the module sync of tenants
 (state, a forced sync and its result), removing one object for good, removing unreferenced
-blobs and the modules' operator pages (`GET /v1/operator/ui/pages`). The table of all nine calls is in
+blobs and the modules' operator pages (`GET /v1/operator/ui/pages`). The table of all calls is in
 [the operator documentation](../operator/tenants-and-modules.md#the-operator-surface-over-http);
 installing is also described in [modules.md](modules.md).
+
+### Operator tenant and operator sessions
+
+An instance has at most one operator tenant (`i3cm-server init-tenant <name> --operator`); its
+people may hold the profile `base:operator`. It is assigned only there, at the root, to person
+accounts, by a person who holds it (404 `grant.reserved` otherwise); its last assignment to an
+active person does not end (409 `operator.last`). It gives no rights on objects of any tenant.
+
+These routes take a person holding `base:operator`, and the operator secret where it is set:
+
+| Route | Meaning |
+|---|---|
+| `POST /v1/operator/session` | with the person's own token: `{"token", "id", "expiresAt"}`, an operator session valid 30 minutes |
+| `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator` |
+| `POST /v1/operator/tenants` | `{"name", "adminLogin", "adminClaim", "timeZone"?}`: a tenant whose administrator redeems the claim; answers `id`, `name`, `rootRoom`, `adminAccount`, `claimExpiresAt`, never a secret |
+| `GET /v1/operator/ui/pages` | the modules' operator pages (above) |
+
+* **Credentials.** `Authorization: Bearer` with an operator session, or with the person's own token
+  issued on the command line or by a request made with such a token. The device cookie is never
+  accepted, nor a token made through it: 401 `operator.session_required`. Code of a module page
+  runs in the person's origin and has the cookie; it reaches no operator route. An operator session
+  counts only at these routes (401 `auth.operator_session` elsewhere) and does not open another
+  session. Anyone else, an agent, a module's carrier or a person without the profile, gets 404
+  `rights.denied`.
+* **Claims.** `adminClaim` is the SHA-256 (64 hexadecimal digits) of a secret the future
+  administrator made with `i3cm claim new`; a malformed hash, or one given before, is 400
+  `claim.bad_hash`. The administrator redeems the secret with `POST /v1/invitations/redeem`, once and
+  within 7 days; every failure is 409 `claim.invalid`.
+* **Audit.** Opening a session and creating a tenant write a line in `txn_audit` of the operator
+  tenant (`function` `operator`, the person as identity); creating a tenant writes one in the new
+  tenant as well, with the target `operator:<login>` (the transaction's `tool` names it too). Reading
+  routes write nothing. With the operator secret the actor is `operator:secret`.
 
 ### A tenant still syncing
 

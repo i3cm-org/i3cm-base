@@ -20,6 +20,9 @@ pub struct Installed {
     /// Set when an unsigned (or not trusted) package was accepted on a development instance.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The same package was installed already, with all its files in place: nothing was done.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
 }
 
 /// The built-in key file of i3cm-org (`deploy/keys/i3cm-org.pub`).
@@ -626,6 +629,9 @@ pub struct InstalledWorker {
     pub tools: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The same package was installed already: nothing was done.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
 }
 
 /// Install a worker package (signature in `<file>.sig`) into `<modules dir>/workers/<name>/`:
@@ -646,6 +652,18 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
     let wasm = files.get("worker.wasm").context("package without worker.wasm")?;
     check_component(wasm).map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params.clone())))?;
     let root = modules_dir.join("workers");
+    // the same package installed already (package, signature and unpacked files alike): nothing to do
+    let installed = root.join(&manifest.name);
+    let same = |name: &str, want: Option<&[u8]>| std::fs::read(installed.join(name)).ok().as_deref() == want;
+    let sig_now = sig.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if same("package.tar.gz", Some(&pkg))
+        && same("package.tar.gz.sig", sig_now.map(str::as_bytes))
+        && same("worker.json", files.get("worker.json").map(Vec::as_slice))
+        && same("worker.wasm", Some(wasm))
+        && std::fs::read(installed.join("installed.json")).ok().and_then(|b| serde_json::from_slice::<InstallRecord>(&b).ok()).is_some_and(|r| r.sha256 == hex_sha(&pkg))
+    {
+        return Ok(InstalledWorker { worker: manifest.name, version: manifest.version, sha256: hex_sha(&pkg), signed: key.is_some(), signature_kept: sig_now.is_some(), tools: manifest.tools, warnings, unchanged: true });
+    }
     std::fs::create_dir_all(&root)?;
     let tmp = root.join(format!(".{}.install-{}", manifest.name, std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -684,7 +702,7 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
         return Err(e.into());
     }
     let _ = std::fs::remove_dir_all(&old);
-    Ok(InstalledWorker { worker: manifest.name, version: manifest.version, sha256: record.sha256, signed: record.signed, signature_kept: sig.is_some(), tools: manifest.tools, warnings })
+    Ok(InstalledWorker { worker: manifest.name, version: manifest.version, sha256: record.sha256, signed: record.signed, signature_kept: sig.is_some(), tools: manifest.tools, warnings, unchanged: false })
 }
 
 /// Install a worker as the command line does: checked with `trust` (the server's keys plus keys
@@ -748,6 +766,11 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     tokio::spawn(conn);
     let tx = client.transaction().await?;
     tx.batch_execute(i3cm_store::schema::SYSTEM).await?;
+    let sha = hex_sha(&pkg);
+    // the same package installed already, with every file in place: nothing to do
+    if same_install(&tx, dir, &module, &sha, &part, &files, sig.as_deref()).await? {
+        return Ok(Installed { module, sha256: sha, tables: 0, files: vec![], warnings, unchanged: true });
+    }
     // an existing column of another type (an attribute dropped by an earlier version and now
     // declared again differently) is refused: the new type would silently get the old column
     for (table, column, sql) in i3cm_store::schema::expected_columns(&model) {
@@ -768,7 +791,6 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     for stmt in &ddl {
         tx.batch_execute(stmt).await?;
     }
-    let sha = hex_sha(&pkg);
     let version = pkg_path.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_prefix(&format!("{module}-"))).and_then(|f| f.strip_suffix(".tar.gz")).unwrap_or("0.0.0").to_string();
     tx.execute(
         "INSERT INTO module_install (name, version, sha256, catalog) VALUES ($1,$2,$3,$4) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version, sha256=EXCLUDED.sha256, catalog=EXCLUDED.catalog, installed_at=now()",
@@ -878,7 +900,43 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     // files of the previous version that the new package no longer carries: browser code would
     // stay publicly served (/v1/ui/modules/), sources would stay in checks
     remove_stale(dir, &module, &placed);
-    Ok(Installed { module, sha256: sha, tables: ddl.len(), files: placed, warnings })
+    Ok(Installed { module, sha256: sha, tables: ddl.len(), files: placed, warnings, unchanged: false })
+}
+
+/// Whether package `sha` of `module` is installed already with every file it would place, byte
+/// for byte (the kept package and its signature included): installing it again changes nothing.
+async fn same_install(tx: &tokio_postgres::Transaction<'_>, dir: &Path, module: &str, sha: &str, part: &Catalog, files: &BTreeMap<String, Vec<u8>>, sig: Option<&str>) -> Result<bool> {
+    let row = tx.query_opt("SELECT sha256 FROM module_install WHERE name=$1", &[&module]).await?;
+    if row.map(|r| r.get::<_, String>(0)).as_deref() != Some(sha) {
+        return Ok(false);
+    }
+    let same = |name: &str, want: &[u8]| std::fs::read(dir.join(name)).ok().as_deref() == Some(want);
+    let (pp, sp) = kept_package(dir, module);
+    let kept_sig = std::fs::read(&sp).ok();
+    if std::fs::read(&pp).ok().map(|b| hex_sha(&b)).as_deref() != Some(sha) || kept_sig.as_deref() != sig.map(str::as_bytes) {
+        return Ok(false);
+    }
+    if !same(&format!("{module}.json"), &serde_json::to_vec_pretty(part)?) {
+        return Ok(false);
+    }
+    if let Some(w) = files.get("module.wasm") {
+        if !same(&format!("{module}.wasm"), w) {
+            return Ok(false);
+        }
+    }
+    for (name, data) in files {
+        let placed = if name.starts_with("ui/") {
+            name.clone()
+        } else if let Some(rest) = name.strip_prefix("src/") {
+            format!("src/{module}/i3cm/{rest}")
+        } else {
+            continue;
+        };
+        if !same(&placed, data) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Remove the files of `module` under `ui/` and `src/<module>/` that are not in `kept` (paths

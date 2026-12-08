@@ -6,7 +6,7 @@ Many tenants share one database and one main container; every record carries its
 separation is done by the base alone (modules know nothing of tenants).
 
 ```sh
-i3cm-server init-tenant <name> [--admin <login>] [--time-zone <IANA name>]
+i3cm-server init-tenant <name> [--admin <login>] [--time-zone <IANA name>] [--operator] [--out <file>]
 ```
 
 creates the root room, the rooms, profiles and carriers (agent accounts) of the base and the mandatory
@@ -15,6 +15,53 @@ day. `--time-zone` sets the tenant's zone for `today()` at once (an unknown name
 without it the server's `I3CM_TIMEZONE` applies. The mandatory modules `tasks` and `dms` are active in every tenant from its creation. Run it with
 the same `I3CM_MODULES_DIR` as the server (inside the main container it is set), so that it knows the
 installed modules.
+
+With `--out <file>` the start token goes into a new file with mode 0600 and the output names the
+file (`tokenFile`) instead of the token; an existing file is never overwritten (the command stops
+with a non-zero exit code and creates nothing). `create-token` and `invite` take `--out` the same
+way.
+
+### The operator tenant
+
+Every instance, a single-user installation as well as a backend, has at most one operator tenant.
+It is a tenant like any other (mandatory modules, backup, sign-in) whose people hold the profile
+`base:operator`; it is where the operator of the instance works.
+
+```sh
+i3cm-server init-tenant ops --operator --admin alice --out /root/ops.token
+```
+
+creates it; its first person holds `base:admin` (through the group `admins`) and `base:operator`.
+A second one is refused with `operator.exists`. An instance upgraded from an earlier version has no
+operator tenant until the operator creates it this way; nothing else changes for its tenants.
+
+`base:operator` is assigned only in the operator tenant, only at its root, only to person accounts
+and only by a person who holds it (`grant.reserved` otherwise); the last assignment to an active
+person does not end (`operator.last`). It gives no rights on objects, in the operator tenant or
+anywhere else: an operator reads no tenant's data through the object API. It opens the operator
+routes (below).
+
+**What this does not mean.** `base:operator` is a position of trust close to the operator of the
+host. Whoever holds it will be able to give a drone the right to read backups of all tenants and so
+read their data indirectly, and approves what runs on the hosts. Each such step is recorded in the
+audit of both sides; it is not prevented. Whoever has access to the host or the database can do
+everything anyway.
+
+### Creating a tenant without handing out its secret
+
+Through the operator routes a tenant is created without any start token or invitation passing
+through the operator. The future administrator makes a secret and gives the operator only its hash:
+
+```sh
+i3cm claim new --out ~/acme.claim     # prints the SHA-256 of the secret
+```
+
+The operator creates the tenant with that hash (`POST /v1/operator/tenants`,
+`{"name", "adminLogin", "adminClaim", "timeZone"?}`); the answer names the tenant's id and when the
+claim expires, never a secret. The administrator then opens `https://<instance>/#invite=<secret>`
+(the content of the file) and is signed in as the tenant's administrator. A claim is redeemed once
+and within 7 days; any failure answers `claim.invalid`, without saying why. `init-tenant` on the
+host stays the way with a start token: whoever works there has access to the host.
 
 ### Development tenants
 
@@ -50,6 +97,9 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
 * A development instance (`I3CM_ALLOW_DEVELOPMENT=true`) also installs packages without a trusted
   signature, with a warning, so that a module under development need not be signed for every
   build. Do not set it on instances with business data.
+* Installing a package that is installed already, with all its files in place, changes nothing:
+  `module install` and `worker install` end with exit code 0, say `unchanged` on the error output
+  and answer `"unchanged": true`. A package whose files are missing is installed again.
 
 The installer checks the package, its catalog part against the installed catalog, creates the tables of
 the module (all or nothing) and puts `module.json`, `module.wasm`, texts, UI templates and sources into
@@ -299,9 +349,26 @@ characters) and a modules directory are set:
 | `POST /v1/operator/purge/object` | remove one object for good ([README.md](README.md#removing-data-for-good)) |
 | `POST /v1/operator/gc-blobs` | remove blobs nothing refers to, and stray files ([README.md](README.md#removing-data-for-good)) |
 | `GET /v1/operator/ui/pages` | the operator pages the loaded modules declare: `module`, `moduleTitle`, `name`, `title` ([api.md](../developer/api.md#pages-of-the-user-interface)) |
+| `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator` |
+| `POST /v1/operator/tenants` | create a tenant with a claim (above) |
+| `POST /v1/operator/session` | an operator session for a person (below) |
 
 All are authenticated with `Authorization: Bearer <operator token>`, separate from tenant tokens. Without
-the variable the surface does not exist.
+the variable this part of the surface does not exist.
+
+The last four also take a person holding `base:operator` in the operator tenant, whether or not
+`I3CM_OPERATOR_TOKEN` is set:
+
+* with the person's own token, issued on the command line (`create-token`, the start token of
+  `init-tenant`) or by a request made with such a token, never one made in a browser session;
+* or with an operator session: `POST /v1/operator/session` with the person's own token answers a
+  session token valid for 30 minutes, only at these routes and only in the header `Authorization`.
+
+They never take the device cookie of a browser sign-in (`operator.session_required`): code of a
+module page runs in the same origin as the person and could otherwise call them. A person without
+the profile, an agent and a module's carrier get `rights.denied`. Every call that changes something
+writes a line in the audit of the operator tenant with the person as actor, and one in the tenant it
+acts in with the actor `operator:<login>`.
 
 `GET /v1/operator/packages` answers the installed packages, one entry per module:
 

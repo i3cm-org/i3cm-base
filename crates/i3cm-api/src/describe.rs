@@ -13,7 +13,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/guide/agents", "Guide for agents (Markdown)"),
     ("get", "/openapi.json", "This description"),
     ("get", "/skill.zip", "The agent guide as a skill"),
-    ("get", "/v1/version", "Version and source revision of the server"),
+    ("get", "/v1/version", "Version, source revision and features of the server"),
     ("get", "/v1/catalog", "Types, references, aspects, profiles"),
     ("post", "/v1/orders", "Run an order (all operations or none)"),
     ("post", "/v1/objects", "Create an object"),

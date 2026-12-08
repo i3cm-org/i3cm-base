@@ -623,7 +623,16 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
         // the right key installs: module part, code, tables
         let r = i3cm_server::install::install(&pkg_db, &base, &mods, &pkg, std::slice::from_ref(&pubkey)).await.unwrap();
         assert_eq!(r.module, "example");
+        assert!(!r.unchanged);
         assert!(mods.join("example.wasm").exists() && mods.join("example.json").exists());
+        // the same package again: nothing to do, said so; a file gone is put back
+        let again = i3cm_server::install::install(&pkg_db, &base, &mods, &pkg, std::slice::from_ref(&pubkey)).await.unwrap();
+        assert!(again.unchanged && again.files.is_empty(), "{again:?}");
+        assert_eq!(serde_json::to_value(&again).unwrap()["unchanged"], json!(true));
+        std::fs::remove_file(mods.join("example.wasm")).unwrap();
+        let restored = i3cm_server::install::install(&pkg_db, &base, &mods, &pkg, std::slice::from_ref(&pubkey)).await.unwrap();
+        assert!(!restored.unchanged && mods.join("example.wasm").exists(), "{restored:?}");
+        assert!(serde_json::to_value(&restored).unwrap().get("unchanged").is_none());
         let model = i3cm_server::install::load_model(&base, Some(&mods)).unwrap();
         assert!(model.catalog.modules.iter().any(|m| m.name == "example" && !m.operations.is_empty()));
         // a tampered package fails the signature check
@@ -3186,7 +3195,10 @@ fn workers_install_signed_and_preview_without_tools() {
         assert!(format!("{e2:#}").contains("signature"), "{e2:#}");
         assert!(!mods.join("workers/mdplain").exists(), "nothing installed after a refusal");
         let r = install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
-        assert!(r.signed && r.signature_kept && r.tools.is_empty(), "{r:?}");
+        assert!(r.signed && r.signature_kept && r.tools.is_empty() && !r.unchanged, "{r:?}");
+        // the same package again: nothing to do, said so
+        let again = install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
+        assert!(again.unchanged && again.signed && again.sha256 == r.sha256, "{again:?}");
         // signed by a key this instance does not trust, on a development instance: taken, and the
         // signature is kept (marked untrusted) for drones that trust that key
         let umods = work.join(format!("modules-u-{}", uuid::Uuid::new_v4()));
