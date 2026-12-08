@@ -14,8 +14,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::str::FromStr;
 
-/// Most bytes (UTF-8) of a `text` to encode. A QR code of version 40 holds 2331 bytes at
-/// level M; the limit leaves room and keeps symbols readable.
+/// Most bytes (UTF-8) of a `text` to encode. A QR code of version 40 holds 2953 bytes of arbitrary
+/// text at level L and 2331 at M; at Q (1663) and H (1273) less fits and the encoder's limit
+/// answers first.
 pub const MAX_QR_TEXT_BYTES: usize = 2048;
 /// Most bytes of a request (JSON) for a QR code.
 pub const MAX_QR_REQUEST_BYTES: usize = 16 * 1024;
@@ -51,7 +52,7 @@ pub struct Girocode {
     /// Amount in euros: a string or number with at most two decimals, 0.01 to 999999999.99.
     #[serde(default)]
     pub amount: Option<Value>,
-    /// Purpose code: four upper case letters or digits (ISO 20022 external purpose code).
+    /// Purpose code: four upper case letters (ISO 20022 external purpose code).
     #[serde(default)]
     pub purpose: Option<String>,
     /// Structured remittance information: an RF creditor reference (ISO 11649).
@@ -110,10 +111,26 @@ pub fn render(req: &QrRequest) -> Result<Qr> {
         }
         _ => return Err(BaseError::invalid("qr.bad_request", "give exactly one of text and girocode")),
     };
-    let code = QrCode::with_error_correction_level(payload.as_bytes(), ec)
-        .map_err(|e| BaseError::invalid("qr.too_large", format!("the data do not fit into a QR code: {e}")).with("bytes", payload.len()))?;
+    let code = QrCode::with_error_correction_level(payload.as_bytes(), ec).map_err(|_| {
+        let (level, max) = level_capacity(ec);
+        BaseError::invalid("qr.too_large", format!("the text does not fit into a QR code at level {level}: at most {max} bytes of arbitrary text"))
+            .with("ecLevel", level)
+            .with("maxBytes", max.min(MAX_QR_TEXT_BYTES))
+            .with("bytes", payload.len())
+    })?;
     let svg = code.render::<svg::Color>().min_dimensions(200, 200).quiet_zone(true).build();
     Ok(Qr { payload, svg, modules: code.width() })
+}
+
+/// Name and capacity of a level: the bytes of arbitrary text (byte mode) a QR code of version 40
+/// holds. Texts of digits or upper case letters only are encoded more densely and fit more.
+fn level_capacity(ec: EcLevel) -> (&'static str, usize) {
+    match ec {
+        EcLevel::L => ("L", 2953),
+        EcLevel::M => ("M", 2331),
+        EcLevel::Q => ("Q", 1663),
+        EcLevel::H => ("H", 1273),
+    }
 }
 
 /// The EPC payload of a transfer (version 002), lines separated by LF, trailing empty lines left
@@ -136,8 +153,8 @@ pub fn epc_payload(g: &Girocode) -> Result<String> {
     let purpose = match opt(&g.purpose) {
         None => String::new(),
         Some(p) => {
-            if p.len() != 4 || !p.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
-                return Err(BaseError::invalid("qr.bad_purpose", "the purpose code is four upper case letters or digits").with("purpose", p));
+            if p.len() != 4 || !p.bytes().all(|c| c.is_ascii_uppercase()) {
+                return Err(BaseError::invalid("qr.bad_purpose", "the purpose code is four upper case letters (ISO 20022)").with("purpose", p));
             }
             p.to_string()
         }
@@ -167,11 +184,12 @@ fn opt(s: &Option<String>) -> Option<&str> {
 }
 
 /// A free text field: trimmed, at most `max` characters, no control characters (a line break
-/// would shift the fields after it).
+/// would shift the fields after it) and no format characters (a bidi override would show the
+/// name of the beneficiary reversed in the payer's app, a zero-width character hides in it).
 fn text_field(s: &str, field: &str, max: usize, id: &str) -> Result<String> {
     let s = s.trim();
-    if s.chars().any(char::is_control) {
-        return Err(BaseError::invalid(id, format!("{field} holds a line break or another control character")).with("field", field));
+    if s.chars().any(|c| c.is_control() || crate::is_format(c)) {
+        return Err(BaseError::invalid(id, format!("{field} holds a line break, another control character or an invisible format character")).with("field", field));
     }
     let n = s.chars().count();
     if n > max {
@@ -382,6 +400,12 @@ mod tests {
         assert_eq!(id(with("bic", json!("XYZ"))), "qr.bad_bic");
         assert_eq!(id(with("purpose", json!("char"))), "qr.bad_purpose");
         assert_eq!(id(with("purpose", json!("CHARI"))), "qr.bad_purpose");
+        assert_eq!(id(with("purpose", json!("1234"))), "qr.bad_purpose", "letters only");
+        assert!(with("purpose", json!("SALA")).is_ok());
+        // bidi overrides and zero-width characters are refused like line breaks
+        assert_eq!(id(with("name", json!("Muster\u{202E}HbmG"))), "qr.bad_name");
+        assert_eq!(id(with("remittance", json!("Invoice\u{200B}4711"))), "qr.bad_remittance");
+        assert_eq!(id(with("info", json!("\u{FEFF}thanks"))), "qr.bad_info");
         assert_eq!(id(with("reference", json!("RF19539007547034"))), "qr.bad_reference");
         assert_eq!(id(with("remittance", json!("x".repeat(141)))), "qr.bad_remittance");
         assert!(with("remittance", json!("x".repeat(140))).is_ok());
@@ -437,7 +461,13 @@ mod tests {
         assert_eq!(err(&long), "qr.too_large");
         assert!(render(&parse_request(&json!({"text": "x".repeat(MAX_QR_TEXT_BYTES)}).to_string()).unwrap()).is_ok(), "the longest text fits at level M");
         // at level H the longest text does not fit: the encoder's limit answers
-        assert_eq!(err(&json!({"text": "x".repeat(MAX_QR_TEXT_BYTES), "ecLevel": "H"}).to_string()), "qr.too_large");
+        let e = parse_request(&json!({"text": "x".repeat(MAX_QR_TEXT_BYTES), "ecLevel": "H"}).to_string()).and_then(|r| render(&r)).unwrap_err();
+        assert_eq!(e.error_id, "qr.too_large");
+        assert_eq!((e.params["ecLevel"].as_str(), e.params["maxBytes"].as_u64()), (Some("H"), Some(1273)), "{e:?}");
+        assert!(render(&parse_request(&json!({"text": "x".repeat(1663), "ecLevel": "Q"}).to_string()).unwrap()).is_ok(), "1663 bytes fit at Q");
+        let e = parse_request(&json!({"text": "x".repeat(1664), "ecLevel": "Q"}).to_string()).and_then(|r| render(&r)).unwrap_err();
+        assert_eq!(e.params["maxBytes"], 1663);
+        assert!(render(&parse_request(&json!({"text": "x".repeat(1273), "ecLevel": "H"}).to_string()).unwrap()).is_ok(), "1273 bytes fit at H");
         let huge = format!(r#"{{"text": "{}"}}"#, "x".repeat(MAX_QR_REQUEST_BYTES));
         assert_eq!(parse_request(&huge).unwrap_err().error_id, "qr.too_large");
     }

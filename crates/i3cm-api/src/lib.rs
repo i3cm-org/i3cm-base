@@ -419,7 +419,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/aspects/{a}/index", get(aspect_index).put(put_aspect_index))
         .route("/v1/aspects/{a}/drop", post(aspect_drop))
         .route("/v1/aspects/{a}/files", post(aspect_files))
-        .route("/v1/qr", post(qr))
+        // a QR request is small: a larger body is refused (413) before it is read
+        .route("/v1/qr", post(qr).layer(axum::extract::DefaultBodyLimit::max(i3cm_core::qr::MAX_QR_REQUEST_BYTES)))
         .route("/v1/tools/exec", post(tool_exec))
         .route("/v1/tools/{tool}", post(tool_call))
         .route("/v1/aspects", get(aspects))

@@ -190,12 +190,12 @@ qr-bad_bic = gib die BIC mit 8 oder 11 Buchstaben und Ziffern an, oder lass sie 
 qr-bad_ec_level = gib ecLevel für einen Text als L, M, Q oder H an; lass es bei einer Überweisung (girocode) weg
 qr-bad_iban = prüfe die IBAN: Ländercode, Prüfziffern und Kontonummer, wie die Bank sie nennt
 qr-bad_info = gib für info höchstens 70 Zeichen in einer Zeile an
-qr-bad_name = gib den Namen des Empfängers mit 1 bis 70 Zeichen in einer Zeile an
-qr-bad_purpose = gib einen Verwendungsschlüssel aus vier Großbuchstaben oder Ziffern an, etwa GDDS, oder lass ihn weg
+qr-bad_name = gib den Namen des Empfängers mit 1 bis 70 Zeichen in einer Zeile an, ohne unsichtbare Zeichen
+qr-bad_purpose = gib einen Verwendungsschlüssel aus vier Großbuchstaben an, etwa GDDS, oder lass ihn weg
 qr-bad_reference = prüfe die RF-Gläubigerreferenz (RF, zwei Prüfziffern, bis zu 21 Buchstaben oder Ziffern), oder gib den Text als remittance an
 qr-bad_remittance = gib entweder reference oder remittance an, den Verwendungszweck mit höchstens 140 Zeichen in einer Zeile
 qr-bad_request = sende JSON mit genau einem von text und girocode, dazu wahlweise ecLevel
-qr-too_large = kürze den Text oder die Felder der Überweisung
+qr-too_large = kürze den Text oder die Felder der Überweisung; ein Text passt mit niedrigerem ecLevel länger (maxBytes nennt die Grenze)
 query-bad_after = gib den after-Wert an, den die vorige Seite geliefert hat
 query-bad_filter = schreibe where= in der dokumentierten Filtersprache
 query-path_not_allowed = filtere hier auf Attribute des gelisteten Typs

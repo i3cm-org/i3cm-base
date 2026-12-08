@@ -659,6 +659,8 @@ async fn qr_codes_as_svg() {
         (json!({"girocode": {"name": "", "iban": "DE71110220330123456789"}}), "qr.bad_name"),
         (json!({"text": "a", "girocode": {"name": "Franz", "iban": "DE71110220330123456789"}}), "qr.bad_request"),
         (json!({"text": "x".repeat(i3cm_core::qr::MAX_QR_TEXT_BYTES + 1)}), "qr.too_large"),
+        (json!({"text": "x".repeat(1300), "ecLevel": "H"}), "qr.too_large"),
+        (json!({"girocode": {"name": "Franz\u{202E}", "iban": "DE71110220330123456789"}}), "qr.bad_name"),
     ] {
         let (code, _, body) = post(req.clone(), Some(token.clone())).await;
         assert_eq!(code, 400, "{req}: {body}");
@@ -668,6 +670,11 @@ async fn qr_codes_as_svg() {
     }
     let (code, _, body) = post(giro, None).await;
     assert_eq!(code, 401, "{body}");
+    // a body over the request limit is refused before it is read
+    let huge = json!({"text": "x".repeat(i3cm_core::qr::MAX_QR_REQUEST_BYTES)});
+    let (code, _, body) = post(huge, Some(token.clone())).await;
+    assert_eq!(code, 413, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error_id"], "request.too_large", "{body}");
     assert_eq!(env.admin.list("base:Person", &ListQuery::default()).await.unwrap().len(), before, "nothing written");
 }
 

@@ -8,11 +8,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 - **QR codes:** `POST /v1/qr` answers a QR code as SVG for a text (`{"text", "ecLevel"?}`) or a
   SEPA credit transfer (`{"girocode": {...}}`, the payload of the EPC guidelines EPC069-12
-  version 002, known as GiroCode): IBAN and RF creditor reference with checked check digits, amount
+  version 002, known as EPC QR code or GiroCode): IBAN and RF creditor reference with checked check digits, amount
   in euros with at most two decimals, at most 331 bytes, level M; bad fields answer `qr.bad_iban`,
-  `qr.bad_amount`, `qr.bad_reference`, … Any signed-in caller, no side effects. Module code calls
+  `qr.bad_amount`, `qr.bad_reference`, … Any signed-in account, no side effects. Module code calls
   `qr(request)` in WIT `i3cm:module@0.10.0`; components built against 0.9.0 and older keep running
-  (`wit/compat/module-0.9.0.wit`). The symbol comes from the crate `qrcode`
+  (`wit/compat/module-0.9.0.wit`). The QR symbol is drawn by the crate `qrcode`
   ([0027](docs/decisions/0027-qr-codes-from-a-library-with-our-own-epc-payload.md)).
 - **Published image:** a release tag builds the server image and publishes it as
   `ghcr.io/i3cm-org/i3cm-base:<version>`, signed with cosign (`cosign.pub` in the repository),
