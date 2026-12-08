@@ -22,6 +22,7 @@ import { shownValues, moduleText, confirmText, hasDetails } from "./lib/template
 import { placePages, ADMIN_LEVELS } from "./lib/pages.js";
 import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE } from "./lib/pagenav.js";
 import { apiCaller } from "./lib/api-call.js";
+import { treeActivation } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
 import { updatedModules } from "./lib/modules.js";
 
@@ -153,9 +154,10 @@ function syncingNotice(d) {
   const n = document.getElementById("syncing");
   if (n) n.hidden = syncingWaits === 0;
 }
-// only paths of the API; a 401 ends the session; `{ retry: false }` sends a request exactly once
+// only paths of the API; a 401 ends the session (not one begun after the call); `{ retry: false }`
+// sends a request exactly once. `nav` is read when a call is made, never while this file loads.
 const api = apiCaller({ fetch: (u, i) => fetch(u, i), base: config.apiBase, headers: () => ({ ...authHeaders(), "Accept-Language": uiLang }),
-  waiting: syncingNotice, unauthorized: () => resetSession() });
+  waiting: syncingNotice, unauthorized: () => resetSession(), session: () => nav.session });
 const q = (o) => new URLSearchParams(o).toString();
 const children = (a, node, offset) => api(`/v1/aspects/${encodeURIComponent(a)}/children?${q({ node, offset, limit: PAGE })}`).then((r) => r.json());
 const nodeDetail = (a, node) => api(`/v1/aspects/${encodeURIComponent(a)}/node?${q({ node })}`).then((r) => r.json());
@@ -346,24 +348,11 @@ async function expand(item, offset = 0) {
 // opens once. Nodes of aspects open when the person selects them (`change`), not when the frame does.
 /** Selections the frame set itself (item -> value): the `change` they cause opens nothing. */
 const frameSet = new WeakMap();
-/** The entry Enter was pressed on, until the task ends (a click the component derives from it is the same gesture). */
-let entered = null;
-const treeItemOf = (ev) => ev.target?.closest?.("fluent-tree-item") ?? null;
-$("#tree").addEventListener("keydown", (ev) => {
-  if (ev.key !== "Enter") return;
-  const item = treeItemOf(ev), page = item && info.get(item)?.page;
-  if (!page) return;
-  entered = item;
-  setTimeout(() => { if (entered === item) entered = null; }, 0);
-  openPageSafe(page, { push: true });
-});
-$("#tree").addEventListener("click", (ev) => {
-  const item = treeItemOf(ev), page = item && info.get(item)?.page;
-  if (!page || entered === item) return;
-  openPageSafe(page, { push: true });
-});
+// a gesture of the person: a selection the frame set on this entry earlier is forgotten, so that
+// the `change` it causes is the person's even if the component never reported the frame's own
+treeActivation($("#tree"), { pageOf: (item) => info.get(item)?.page ?? null, open: (page) => openPageSafe(page, { push: true }), acting: (item) => frameSet.delete(item) });
 $("#tree").addEventListener("change", (ev) => {
-  const item = treeItemOf(ev);
+  const item = ev.target?.closest?.("fluent-tree-item") ?? null;
   if (!item) return;
   if (frameSet.has(item) && frameSet.get(item) === item.selected) { frameSet.delete(item); return; }
   if (!item.selected) return;
@@ -575,6 +564,8 @@ async function loadModuleNow(ns) {
       if (r.ok) {
         const doc = new DOMParser().parseFromString(await r.text(), "text/html");
         if (gone()) return;
+        // appended only when all are read: a failure halfway leaves none behind for the next attempt
+        const take = [];
         for (const t of doc.querySelectorAll("template[data-aspect][data-type], template[data-page]")) {
           // code belongs in the module's components (ui/*.ts); code inside a snippet is allowed but strongly
           // discouraged, because the snippet is cloned for every object: warn, keep it
@@ -583,8 +574,9 @@ async function loadModuleNow(ns) {
           if (code) console.warn(`i3cm: modules/${ns}.html: ${code} element(s) with code in template ${t.dataset.page ?? `${t.dataset.aspect}/${t.dataset.type}`}; put code into a component (ui/*.ts)`);
           // a module brings only its own pages
           if (t.dataset.page != null && t.dataset.page !== ns) { console.warn(`i3cm: modules/${ns}.html: page template of another module (${t.dataset.page}) ignored`); continue; }
-          $("#module-templates").append(document.importNode(t, true));
+          take.push(document.importNode(t, true));
         }
+        $("#module-templates").append(...take);
       // a module without a template file that does not say so (`template` unknown) is not an error
       } else if (r.status !== 404 || moduleTemplate.get(ns) === true) failure = new ApiError(r.status, {});
     } catch (e) { if (gone()) return; failure = e; }
@@ -1226,6 +1218,9 @@ window.addEventListener("hashchange", () => {
   if ($("#app").hidden) return;
   const h = readAddress(location.hash);
   if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n });
+  // the page gives way: an entry of a page selected in the tree is no longer what is shown (the
+  // frame does not search the tree for the node; a node entry the person selected stays)
+  if (!$("#page").hidden) { const sel = selectedInTree(); if (sel && info.get(sel)?.page) selectInTree(null); }
   if (h.a && (h.a !== current?.aspect || h.n !== current?.entry.node))
     select(h.a, { node: h.n || "", file: !!h.f, name: h.f || undefined, displayName: h.f || h.a }, "");
   else if (!h.a && !$("#page").hidden) hidePage();
