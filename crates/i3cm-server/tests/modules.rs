@@ -961,7 +961,8 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
         assert_eq!(r.status().as_u16(), 409);
         // the hooks run at the first sync with module code, then there is nothing to do
         let s = store.sync_modules(init.tenant).await.unwrap();
-        assert_eq!(s.changes, vec!["example: version 1.1.0 recorded".to_string()], "{s:?}");
+        // the version is recorded in the module's object as well
+        assert_eq!(s.changes, vec!["example: version 1.1.0 recorded".to_string(), "example: module records written".to_string()], "{s:?}");
         let s = store.sync_modules(init.tenant).await.unwrap();
         assert!(s.changes.is_empty() && s.warnings.is_empty(), "{s:?}");
         // an operation that impersonates the carrier runs without any activation
