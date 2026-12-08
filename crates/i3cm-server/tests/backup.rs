@@ -50,6 +50,8 @@ fn urls() -> (String, String) {
         .clone()
 }
 
+const LONG: &str = "f:AnExtraordinarilyLongTypeNameThatGoesBeyondWhatTheDatabaseKeepsForNames";
+
 /// The kernel catalog plus a module `f` with a file type.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
@@ -61,9 +63,16 @@ fn model() -> Model {
             "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": {"mediaType": null}, "textTypes": []}))
         .unwrap(),
     );
+    // a type whose table name is longer than the database keeps: found as it was cut
+    c.types.push(
+        serde_json::from_value(json!({"name": LONG, "ns": "f", "local": &LONG[2..], "abstract": false, "extends": null,
+            "attributes": [{"name": "note", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": {"mediaType": null}, "textTypes": []}))
+        .unwrap(),
+    );
     c.modules.push(
         serde_json::from_value(json!({"name": "f", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": [
-            {"name": "f:writer", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["f:File"], "room": "root"}]}
+            {"name": "f:writer", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["f:File", LONG], "room": "root"}]}
         ]}))
         .unwrap(),
     );
@@ -113,6 +122,9 @@ async fn history(t: &Tenant) -> Uuid {
     o.link("base:GroupMembership.group", "m", "g");
     o.link("base:GroupMembership.member", "m", t.admin_account);
     o.create("x", None, json!({"f:File": {"title": "gone"}}));
+    let mut long = serde_json::Map::new();
+    long.insert(LONG.to_string(), json!({"note": "long"}));
+    o.create("l", None, Value::Object(long));
     let r = t.admin.order(&o).await.unwrap();
     let (f, x, room) = (r.created["f"], r.created["x"], r.created["r"]);
     let mut o = Order::new();
@@ -713,4 +725,46 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[tokio::test]
+async fn a_large_transaction_streams_whole() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    let (_d, token) = reader(&src, &t, &[t.id]).await;
+    let before = seq_of(&src, t.id).await;
+    // one transaction with several thousand rows
+    let mut o = Order::new();
+    for i in 0..1200 {
+        o.create(&format!("f{i}"), None, json!({"f:File": {"title": format!("file {i}")}}));
+    }
+    t.admin.order(&o).await.unwrap();
+    let big = seq_of(&src, t.id).await;
+    let mut o = Order::new();
+    o.create("after", None, json!({"f:File": {"title": "after"}}));
+    t.admin.order(&o).await.unwrap();
+    let http = reqwest::Client::new();
+    // maxRows far below the size of the transaction: the transaction comes whole, then the end
+    let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}&maxRows=5", t.id), &token).send().await.unwrap().text().await.unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let end = lines.last().unwrap();
+    assert_eq!(end["seq"], big, "{end}");
+    assert_eq!(end["more"], true);
+    let rows = &lines[..lines.len() - 1];
+    assert!(rows.len() > 5000, "{}", rows.len());
+    assert!(rows.iter().all(|r| r["seq"] == big));
+    assert_eq!(rows.iter().filter(|r| r["table"] == "object").count(), 1200);
+    // the same rows as from an answer without a small limit, in the same order
+    let all = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}&maxRows=100000", t.id), &token).send().await.unwrap().text().await.unwrap();
+    let all: Vec<Value> = all.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(&all[..rows.len()], rows);
+    assert_eq!(all.last().unwrap()["seq"], big + 1);
+    // and they restore
+    let dir = tmp("dir");
+    fetch(&base, &token, &dir, 3).await;
+    let (dst, _dbase) = served(&urls().1).await;
+    let r = dst.restore(&opts(&dir, &[&t.name], &[], None, Phase::Rows)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    let last = seq_of(&src, t.id).await;
+    assert_same(&dump(&src, t.id, last).await, &dump(&dst, t.id, last).await);
 }

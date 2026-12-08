@@ -7,11 +7,10 @@
 
 use crate::Store;
 use crate::context::{Ctx, db};
-use crate::schema::ref_table;
 use i3cm_core::catalog::{Art, Sign};
 use i3cm_core::{BaseError, ErrorKind, Result};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
@@ -194,32 +193,6 @@ pub(crate) async fn columns<C: GenericClient>(c: &C) -> Result<HashMap<String, V
     Ok(out)
 }
 
-/// One part of a key, ordered numbers before texts.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum KeyPart {
-    Null,
-    Int(i64),
-    Text(String),
-}
-
-fn key_parts(key: &Value, cols: &[&str]) -> Vec<KeyPart> {
-    cols.iter()
-        .map(|c| match key.get(camel(c)) {
-            Some(Value::Number(n)) => n.as_i64().map(KeyPart::Int).unwrap_or_else(|| KeyPart::Text(n.to_string())),
-            Some(Value::String(s)) => KeyPart::Text(s.clone()),
-            Some(Value::Bool(b)) => KeyPart::Int(*b as i64),
-            Some(Value::Null) | None => KeyPart::Null,
-            Some(v) => KeyPart::Text(v.to_string()),
-        })
-        .collect()
-}
-
-/// A row of the answer before it is ordered.
-struct Entry {
-    order: (usize, String, Vec<KeyPart>, u8),
-    line: String,
-}
-
 /// What a caller with the right `backup` reaches.
 #[derive(Debug, Clone, Default)]
 pub struct BackupScope {
@@ -231,6 +204,79 @@ impl BackupScope {
     pub fn covers(&self, tenant: Uuid) -> bool {
         self.all || self.tenants.contains(&tenant)
     }
+}
+
+/// Rows fetched from the database at a time while `changes` streams.
+const CHUNK: i32 = 500;
+
+/// The query behind `changes`: every row of the transactions with `seq` in `($2, $3]` of tenant
+/// `$1` as (seq, rank, table, key, op order, op, row, download), in the order of the answer:
+/// by `seq`, then the order of [`TABLES`], the table name, the key, `closed` before `opened`.
+/// Type and reference tables are taken from the schema, so none is missed. No list of ids is
+/// sent: the transactions and the objects they changed are joined in the database.
+fn changes_sql(cols: &HashMap<String, Vec<String>>) -> String {
+    let none = Vec::new();
+    let cols_of = |t: &str| cols.get(t).unwrap_or(&none);
+    let lit = |t: &str| format!("'{}'::text", t.replace('\'', "''"));
+    let mut parts = vec![format!(
+        "SELECT r.seq, 0, 'txn'::text, NULL::jsonb, 0, 'head'::text, ({} || jsonb_build_object('audit', coalesce((SELECT jsonb_agg({} ORDER BY a.seq) FROM txn_audit a WHERE a.tenant_id=t.tenant_id AND a.txn=t.id), '[]'::jsonb)))::text, NULL::text \
+         FROM txn t JOIN r ON r.id=t.id WHERE t.tenant_id=$1",
+        obj("t", cols_of("txn"), &["tenant_id"], &[]),
+        obj("a", cols_of("txn_audit"), &["tenant_id", "txn"], &[]),
+    )];
+    for (rank, spec) in TABLES.iter().enumerate() {
+        let tables: Vec<String> = match spec.part {
+            Part::Txn => continue,
+            // every type and reference table of the schema (an object has rows in the tables of
+            // its supertypes too; names longer than the database allows are found as it cut them)
+            Part::TypeTables | Part::RefTables => {
+                let set: BTreeSet<String> = cols.keys().filter(|t| spec_of(t).is_some_and(|s| s.part == spec.part)).cloned().collect();
+                set.into_iter().collect()
+            }
+            _ => vec![spec.name.to_string()],
+        };
+        for table in tables {
+            let tc = cols_of(&table);
+            if tc.is_empty() {
+                continue;
+            }
+            let has_to = tc.iter().any(|c| c == "valid_to");
+            let key = obj("x", &spec.key.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[], &[]);
+            // `last_txn` changes after the object's creation: the restore derives it
+            let skip: &[&str] = if table == "object" { &["tenant_id", "last_txn"] } else { &["tenant_id"] };
+            let full = obj("x", tc, skip, if has_to { &["valid_to"] } else { &[] });
+            let (t, q) = (lit(&table), quote(&table));
+            match spec.part {
+                Part::Txn => {}
+                Part::Object | Part::Change | Part::State | Part::Purge => {
+                    let (col, op) = match spec.part {
+                        Part::Object => ("created_txn", "'object'::text".to_string()),
+                        Part::Change => ("txn", "'opened'::text".to_string()),
+                        Part::State => ("txn", "'state'::text".to_string()),
+                        _ => ("txn", "CASE WHEN x.kind='redact' THEN 'redacted' ELSE 'purged' END".to_string()),
+                    };
+                    parts.push(format!("SELECT r.seq, {rank}, {t}, {key}, 1, {op}, ({full})::text, NULL::text FROM {q} x JOIN r ON r.id=x.{col} WHERE x.tenant_id=$1"));
+                }
+                Part::PerObject | Part::TypeTables | Part::Versioned | Part::RefTables => {
+                    // a row of an object counts for the transactions that changed the object
+                    let per_object = matches!(spec.part, Part::PerObject | Part::TypeTables);
+                    let by = |col: &str| if per_object { format!("JOIN p ON p.object_id=x.object_id AND p.txn=x.{col} JOIN r ON r.id=x.{col}") } else { format!("JOIN r ON r.id=x.{col}") };
+                    let download = if table == "content" { "'/v1/objects/' || x.object_id || '/content?at=' || x.valid_from || '&tenant=' || x.tenant_id" } else { "NULL::text" };
+                    parts.push(format!("SELECT r.seq, {rank}, {t}, {key}, 1, 'opened'::text, ({full})::text, {download} FROM {q} x {} WHERE x.tenant_id=$1", by("valid_from")));
+                    if has_to {
+                        parts.push(format!("SELECT r.seq, {rank}, {t}, {key}, 0, 'closed'::text, ({key})::text, NULL::text FROM {q} x {} WHERE x.tenant_id=$1", by("valid_to")));
+                    }
+                }
+            }
+        }
+    }
+    format!(
+        "WITH r AS MATERIALIZED (SELECT id, seq FROM txn WHERE tenant_id=$1 AND seq > $2 AND seq <= $3), \
+         p AS MATERIALIZED (SELECT c.object_id, c.txn FROM object_change c JOIN r ON r.id=c.txn WHERE c.tenant_id=$1 \
+           UNION SELECT o.id, o.created_txn FROM object o JOIN r ON r.id=o.created_txn WHERE o.tenant_id=$1) \
+         {} ORDER BY 1, 2, 3, 4, 5",
+        parts.join(" UNION ALL ")
+    )
 }
 
 fn line(seq: i64, table: &str, op: &str, row: &str, download: Option<String>) -> String {
@@ -369,156 +415,48 @@ impl Store {
         let gone = || BaseError::internal("the reader of changes went away");
         send.send(Ok(String::new())).await.map_err(|_| gone())?;
         let cols = columns(&*tx).await?;
+        let stmt = tx.prepare(&changes_sql(&cols)).await.map_err(db)?;
+        // whole transactions: the answer ends with the transaction in which `max_rows` is
+        // reached. Memory stays bounded whatever the size of a transaction: the rows of a range
+        // of transactions come ordered from one portal, CHUNK rows at a time.
         let mut seq = after;
         let mut rows: i64 = 0;
-        let mut batch: i64 = 16;
+        let mut span: i64 = 16;
         'all: while seq < highest {
-            let txns: Vec<(i64, i64)> = tx
-                .query("SELECT id, seq FROM txn WHERE tenant_id=$1 AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT $4", &[&tenant, &seq, &highest, &batch])
-                .await
-                .map_err(db)?
-                .iter()
-                .map(|r| (r.get(0), r.get(1)))
-                .collect();
-            if txns.is_empty() {
+            let hi = (seq + span).min(highest);
+            let portal = tx.bind(&stmt, &[&tenant, &seq, &hi]).await.map_err(db)?;
+            let mut current = seq;
+            loop {
+                let chunk = tx.query_portal(&portal, CHUNK).await.map_err(db)?;
+                let n = chunk.len();
+                for r in chunk {
+                    let s: i64 = r.get(0);
+                    if s != current {
+                        // the transaction before is complete
+                        if rows >= max_rows {
+                            seq = current;
+                            break 'all;
+                        }
+                        current = s;
+                    }
+                    let (table, op, row, download): (String, String, String, Option<String>) = (r.get(2), r.get(5), r.get(6), r.get(7));
+                    let text = if op == "head" { format!("{{\"seq\":{s},\"txn\":{row}}}") } else { line(s, &table, &op, &row, download) };
+                    rows += 1;
+                    send.send(Ok(text)).await.map_err(|_| gone())?;
+                }
+                if (n as i32) < CHUNK {
+                    break;
+                }
+            }
+            seq = hi;
+            if rows >= max_rows {
                 break;
             }
-            let seqs: HashMap<i64, i64> = txns.iter().copied().collect();
-            let mut per = self.batch_rows(&*tx, tenant, &seqs, &cols).await?;
-            for (id, s) in &txns {
-                let mut es = per.remove(id).unwrap_or_default();
-                es.sort_by(|a, b| a.order.cmp(&b.order));
-                rows += es.len() as i64;
-                for e in es {
-                    send.send(Ok(e.line)).await.map_err(|_| gone())?;
-                }
-                seq = *s;
-                if rows >= max_rows {
-                    break 'all;
-                }
-            }
-            batch = (batch * 2).min(1024);
+            span = (span * 2).min(1024);
         }
         tx.commit().await.map_err(db)?;
         let _ = send.send(Ok(json!({"end": true, "seq": seq, "more": seq < highest}).to_string())).await;
         Ok(())
-    }
-
-    /// The rows of a batch of transactions (id → seq), per transaction, unordered.
-    async fn batch_rows<C: GenericClient>(&self, c: &C, tenant: Uuid, seqs: &HashMap<i64, i64>, cols: &HashMap<String, Vec<String>>) -> Result<HashMap<i64, Vec<Entry>>> {
-        let txns: Vec<i64> = seqs.keys().copied().collect();
-        let txn_set: HashSet<i64> = txns.iter().copied().collect();
-        let mut out: HashMap<i64, Vec<Entry>> = HashMap::new();
-        let none = Vec::new();
-        let cols_of = |t: &str| cols.get(t).unwrap_or(&none);
-        // heads
-        let head = format!(
-            "SELECT t.id, ({} || jsonb_build_object('audit', coalesce((SELECT jsonb_agg({} ORDER BY a.seq) FROM txn_audit a WHERE a.tenant_id=t.tenant_id AND a.txn=t.id), '[]'::jsonb)))::text FROM txn t WHERE t.tenant_id=$1 AND t.id = ANY($2)",
-            obj("t", cols_of("txn"), &["tenant_id"], &[]),
-            obj("a", cols_of("txn_audit"), &["tenant_id", "txn"], &[]),
-        );
-        for r in c.query(&head, &[&tenant, &txns]).await.map_err(db)? {
-            let id: i64 = r.get(0);
-            let seq = seqs[&id];
-            let text: String = r.get(1);
-            out.entry(id).or_default().push(Entry { order: (0, String::new(), vec![], 0), line: format!("{{\"seq\":{seq},\"txn\":{text}}}") });
-        }
-        // the objects each transaction changed or created
-        let pairs: HashSet<(Uuid, i64)> = c
-            .query(
-                "SELECT object_id, txn FROM object_change WHERE tenant_id=$1 AND txn = ANY($2) UNION SELECT id, created_txn FROM object WHERE tenant_id=$1 AND created_txn = ANY($2)",
-                &[&tenant, &txns],
-            )
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| (r.get(0), r.get(1)))
-            .collect();
-        let ids: Vec<Uuid> = pairs.iter().map(|(o, _)| *o).collect::<BTreeSet<_>>().into_iter().collect();
-        let push = |out: &mut HashMap<i64, Vec<Entry>>, txn: i64, table: &str, spec: &TableSpec, op: &str, key: &Value, row: &str, download: Option<String>| {
-            let seq = seqs[&txn];
-            let op_rank = if op == "closed" { 0 } else { 1 };
-            out.entry(txn).or_default().push(Entry { order: (rank_of(table), table.to_string(), key_parts(key, spec.key), op_rank), line: line(seq, table, op, row, download) });
-        };
-        for spec in TABLES {
-            let tables: Vec<String> = match spec.part {
-                Part::Txn => continue,
-                Part::TypeTables => {
-                    if ids.is_empty() {
-                        continue;
-                    }
-                    // every type table: an object has rows in the tables of its supertypes too
-                    let set: BTreeSet<String> = cols.keys().filter(|t| spec_of(t).is_some_and(|s| s.part == Part::TypeTables)).cloned().collect();
-                    set.into_iter().collect()
-                }
-                Part::RefTables => {
-                    let set: BTreeSet<String> = self.model.catalog.references.iter().map(ref_table).filter(|t| cols.contains_key(t)).collect();
-                    set.into_iter().collect()
-                }
-                _ => vec![spec.name.to_string()],
-            };
-            for table in tables {
-                let tc = cols_of(&table);
-                let has_to = tc.iter().any(|c| c == "valid_to");
-                let key = obj("x", &spec.key.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[], &[]);
-                // `last_txn` changes after the object's creation: the restore derives it
-                let skip: &[&str] = if table == "object" { &["tenant_id", "last_txn"] } else { &["tenant_id"] };
-                let full = obj("x", tc, skip, if has_to { &["valid_to"] } else { &[] });
-                match spec.part {
-                    Part::Txn => {}
-                    Part::Object | Part::Change | Part::State | Part::Purge => {
-                        let (col, extra) = match spec.part {
-                            Part::Object => ("created_txn", ""),
-                            Part::Purge => ("txn", ", x.kind"),
-                            _ => ("txn", ""),
-                        };
-                        let extra = if extra.is_empty() { ", NULL::text".to_string() } else { extra.to_string() };
-                        let sql = format!("SELECT x.{col}, {key}, ({full})::text{extra} FROM {} x WHERE x.tenant_id=$1 AND x.{col} = ANY($2)", quote(&table));
-                        for r in c.query(&sql, &[&tenant, &txns]).await.map_err(db)? {
-                            let txn: i64 = r.get(0);
-                            let k: Value = r.get(1);
-                            let row: String = r.get(2);
-                            let op = match spec.part {
-                                Part::Object => "object",
-                                Part::Change => "opened",
-                                Part::State => "state",
-                                _ if r.get::<_, Option<String>>(3).as_deref() == Some("redact") => "redacted",
-                                _ => "purged",
-                            };
-                            push(&mut out, txn, &table, spec, op, &k, &row, None);
-                        }
-                    }
-                    Part::PerObject | Part::TypeTables | Part::Versioned | Part::RefTables => {
-                        let per_object = matches!(spec.part, Part::PerObject | Part::TypeTables);
-                        if per_object && ids.is_empty() {
-                            continue;
-                        }
-                        let filter = if per_object { "AND x.object_id = ANY($3)" } else { "" };
-                        let obj_col = if per_object { "x.object_id" } else { "NULL::uuid" };
-                        let sql = format!(
-                            "SELECT x.valid_from, x.valid_to, {obj_col}, {key}, ({full})::text FROM {} x WHERE x.tenant_id=$1 AND (x.valid_from = ANY($2) OR x.valid_to = ANY($2)) {filter}",
-                            quote(&table)
-                        );
-                        let rs = if per_object { c.query(&sql, &[&tenant, &txns, &ids]).await } else { c.query(&sql, &[&tenant, &txns]).await }.map_err(db)?;
-                        for r in rs {
-                            let (from, to, o): (i64, Option<i64>, Option<Uuid>) = (r.get(0), r.get(1), r.get(2));
-                            let k: Value = r.get(3);
-                            let row: String = r.get(4);
-                            // a row of an object counts for the transactions that changed the object
-                            let of = |t: i64| txn_set.contains(&t) && o.is_none_or(|o| pairs.contains(&(o, t)));
-                            if of(from) {
-                                let download = (table == "content").then(|| format!("/v1/objects/{}/content?at={from}&tenant={tenant}", k.get("objectId").and_then(Value::as_str).unwrap_or_default()));
-                                push(&mut out, from, &table, spec, "opened", &k, &row, download);
-                            }
-                            if let Some(t) = to.filter(|t| of(*t)) {
-                                push(&mut out, t, &table, spec, "closed", &k, &k.to_string(), None);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(out)
     }
 
     /// The content of an object of a tenant in the scope of a backup reader: of the version
