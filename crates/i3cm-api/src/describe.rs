@@ -88,6 +88,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/rooms/{id}/children", "Sub rooms"),
     ("get", "/v1/rooms/{id}/objects", "Objects in a room"),
     ("get", "/v1/rooms/{id}/path", "Path of a room"),
+    ("get", "/v1/park/{module}/objects", "Objects in a module's park room (tenant administrators; recorded, limited per minute)"),
+    ("get", "/v1/park/{module}/objects/{id}", "One object in a module's park room (tenant administrators; recorded)"),
     ("get", "/v1/types", "Types of the active modules: required attributes and value kinds"),
     ("get", "/v1/types/{t}", "One type in full with the references that end at it"),
     ("get", "/v1/types/{t}/objects", "List objects of a type (paging: after= or offset=)"),
