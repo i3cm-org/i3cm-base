@@ -1066,9 +1066,11 @@ module profile reaches. A module type may require `base:Registered` (`@requires`
   operator's own keys from `--trusted`, `I3CM_TRUSTED_KEYS` (comma-separated) and
   `I3CM_TRUSTED_KEYS_FILE` (one hex key per line, `#` comments). Own keys let an instance run
   self-signed modules, e.g. its own customisations.
-* An instance started with `I3CM_ALLOW_DEVELOPMENT` also installs packages without a trusted
-  signature (no `.sig`, or signed by an unknown key), with a warning in the log and in the result;
-  the checksums of the package are checked all the same. Other instances refuse them.
+* An instance started with both `I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES` also
+  installs packages without a trusted signature (no `.sig`, or signed by an unknown key), with a
+  warning in the log and in the result; the checksums of the package are checked all the same.
+  Other instances refuse them, and the refusal names both switches. The first switch alone allows
+  development tenants only.
 * Over HTTP: with `I3CM_OPERATOR_TOKEN` (at least 32 characters) and `--modules-dir`, the server
   offers `GET /v1/operator/registry` and `POST /v1/operator/modules/install` (`{"name", "version"?}`),
   authenticated with that secret, separate from tenant tokens. Off without the secret. (The

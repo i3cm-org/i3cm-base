@@ -17,7 +17,7 @@ pub struct Installed {
     pub sha256: String,
     pub tables: usize,
     pub files: Vec<String>,
-    /// Set when an unsigned (or not trusted) package was accepted on a development instance.
+    /// Set when an unsigned (or not trusted) package was accepted (`I3CM_ALLOW_UNSIGNED_PACKAGES`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// The same package was installed already, with all its files in place: nothing was done.
@@ -34,7 +34,8 @@ pub fn parse_keys(text: &str) -> Vec<String> {
 }
 
 /// What the instance trusts: the built-in key of i3cm-org, the operator's keys, and whether
-/// packages without a trusted signature are accepted (development instances only).
+/// packages without a trusted signature are accepted (development instances with
+/// `I3CM_ALLOW_UNSIGNED_PACKAGES` only).
 #[derive(Debug, Clone, Default)]
 pub struct Trust {
     pub keys: Vec<String>,
@@ -60,29 +61,46 @@ impl Trust {
     }
 
     /// The instance's trust: built-in keys, `extra` (command line), `I3CM_TRUSTED_KEYS`
-    /// (comma-separated), the file `I3CM_TRUSTED_KEYS_FILE`; unsigned packages are accepted
-    /// when the instance allows development (`I3CM_ALLOW_DEVELOPMENT`).
+    /// (comma-separated), the file `I3CM_TRUSTED_KEYS_FILE`; packages without a trusted
+    /// signature are accepted only with both switches, see [`unsigned_packages_allowed`].
     pub fn from_env(extra: &[String]) -> Result<Trust> {
         let file = match std::env::var("I3CM_TRUSTED_KEYS_FILE") {
             Ok(f) => Some(std::fs::read_to_string(&f).with_context(|| format!("cannot read I3CM_TRUSTED_KEYS_FILE {f}"))?),
             Err(_) => None,
         };
         let env = std::env::var("I3CM_TRUSTED_KEYS").unwrap_or_default();
-        let dev = flag("I3CM_ALLOW_DEVELOPMENT")?;
-        Ok(Trust::build(BUILTIN_KEYS, extra, &env, file.as_deref(), dev))
+        Ok(Trust::build(BUILTIN_KEYS, extra, &env, file.as_deref(), unsigned_packages_allowed()?))
     }
 
     /// The trust from its sources: built-in key file, extra keys, a comma-separated list, a key
-    /// file of the operator, development instance or not.
-    pub fn build(builtin: &str, extra: &[String], list: &str, file: Option<&str>, development: bool) -> Trust {
+    /// file of the operator, and whether packages without a trusted signature are accepted.
+    pub fn build(builtin: &str, extra: &[String], list: &str, file: Option<&str>, allow_unsigned: bool) -> Trust {
         let mut keys = parse_keys(builtin);
         keys.extend(extra.iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()));
         keys.extend(list.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()));
         keys.extend(file.map(parse_keys).unwrap_or_default());
         keys.sort();
         keys.dedup();
-        Trust { keys, allow_unsigned: development }
+        Trust { keys, allow_unsigned }
     }
+}
+
+/// What an operator sets to accept packages without a trusted signature; named in every refusal.
+pub const UNSIGNED_HINT: &str = "packages without a trusted signature are accepted only on a development instance with I3CM_ALLOW_DEVELOPMENT=true and I3CM_ALLOW_UNSIGNED_PACKAGES=true";
+
+/// Whether packages without a trusted signature (module packages, worker packages, catalog
+/// entries of the source `dev`) are accepted: only with `I3CM_ALLOW_DEVELOPMENT` and
+/// `I3CM_ALLOW_UNSIGNED_PACKAGES` both set. The second alone is an error that stops the start.
+pub fn unsigned_packages_allowed() -> Result<bool> {
+    unsigned_switches(flag("I3CM_ALLOW_DEVELOPMENT")?, flag("I3CM_ALLOW_UNSIGNED_PACKAGES")?)
+}
+
+/// [`unsigned_packages_allowed`] from the two switches.
+pub fn unsigned_switches(development: bool, unsigned: bool) -> Result<bool> {
+    if unsigned && !development {
+        bail!("I3CM_ALLOW_UNSIGNED_PACKAGES=true needs I3CM_ALLOW_DEVELOPMENT=true: unsigned packages are accepted only on a development instance; set both, or remove I3CM_ALLOW_UNSIGNED_PACKAGES");
+    }
+    Ok(development && unsigned)
 }
 
 /// A yes/no setting: unset is no; `true`, `1`, `yes` and `false`, `0`, `no` in any case; anything
@@ -598,10 +616,10 @@ pub fn verify_with(pkg: &[u8], sig_hex: Option<&str>, trust: &Trust) -> Result<(
     if !ok {
         let why = if sig_hex.is_none() { "package has no signature" } else { "package signature does not match any trusted key" };
         if !trust.allow_unsigned {
-            bail!("{why}");
+            bail!("{why}; {UNSIGNED_HINT}");
         }
-        tracing::warn!("{why}: accepted because the instance allows development");
-        warnings.push(format!("{why}: accepted because the instance allows development"));
+        tracing::warn!("{why}: accepted because the instance allows unsigned packages (I3CM_ALLOW_UNSIGNED_PACKAGES)");
+        warnings.push(format!("{why}: accepted because the instance allows unsigned packages (I3CM_ALLOW_UNSIGNED_PACKAGES)"));
     }
     let mut files = BTreeMap::new();
     // unpacked, a package may not grow beyond this (a small archive can unpack to anything)
@@ -771,7 +789,7 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     let sig = match std::fs::read_to_string(&sig_path) {
         Ok(s) => Some(s),
         Err(_) if trust.allow_unsigned => None,
-        Err(e) => return Err(anyhow::anyhow!("signature {} missing: {e}", sig_path.display())),
+        Err(e) => return Err(anyhow::anyhow!("signature {} missing: {e}; {UNSIGNED_HINT}", sig_path.display())),
     };
     let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
     // the modules directory is written by one install or bundle copy at a time

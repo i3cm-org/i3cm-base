@@ -35,7 +35,7 @@ uses (a package replaced) go once they are unchanged for an hour (another live c
 same version may still use a younger one; every hit refreshes a file's time), temporary files
 after an hour, and
 files of other wasmtime versions after 30 days unchanged, so containers of two versions can share
-the volume. `I3CM_WORKER_CACHE=off`
+the volume. `I3CM_WORKER_CACHE=off` (or `I3CM_WASM_CACHE=off`, which also covers module code)
 turns the cache off (every start compiles). If `.cache` is not the server's own directory (a link,
 another owner, writable by group or others), the kernel neither reads, writes nor cleans up there
 and compiles every worker (logged).

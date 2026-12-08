@@ -39,10 +39,12 @@ pub fn offer_default() -> bool {
     std::env::var("I3CM_REGISTRY_OFFER_DEFAULT").map(|v| v.trim().eq_ignore_ascii_case("all")).unwrap_or(false)
 }
 
-/// Whether this is a development instance (`I3CM_ALLOW_DEVELOPMENT`): entries of the source `dev`
-/// are installed only there.
+/// Whether entries of the source `dev` (unsigned packages) are installed: only on a development
+/// instance that also accepts unsigned packages (`I3CM_ALLOW_DEVELOPMENT` and
+/// `I3CM_ALLOW_UNSIGNED_PACKAGES`; the server refuses to start with the second alone).
 fn development_instance() -> bool {
-    std::env::var("I3CM_ALLOW_DEVELOPMENT").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")).unwrap_or(false)
+    let on = |name: &str| std::env::var(name).map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")).unwrap_or(false);
+    on("I3CM_ALLOW_DEVELOPMENT") && on("I3CM_ALLOW_UNSIGNED_PACKAGES")
 }
 
 /// A name, version or source: starts with a letter or digit, then letters, digits, `.`, `-`, `_`,

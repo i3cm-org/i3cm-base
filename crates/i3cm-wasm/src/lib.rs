@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use uuid::Uuid;
-use wasmtime::component::{Component, Linker, Resource, ResourceTable};
+use wasmtime::component::{Linker, Resource, ResourceTable};
 use wasmtime::{Config, Engine};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
@@ -86,6 +86,7 @@ mod v06 {
     });
 }
 
+pub mod cache;
 pub mod schedule;
 pub mod worker;
 
@@ -207,6 +208,8 @@ struct Inner {
     synced: std::sync::Mutex<HashMap<(Uuid, String), std::time::Instant>>,
     /// The installed workers (`run-worker`).
     workers: Arc<worker::Workers>,
+    /// Modules whose code was compiled at the start (the others came from the precompile cache).
+    compiled: u64,
 }
 
 /// A named filter bound to filter hooks (`on: enter | leave`).
@@ -298,6 +301,12 @@ impl Runtime {
         v06::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.6): {e}")))?;
         let mut pres = HashMap::new();
         let mut changed = std::collections::BTreeSet::new();
+        // precompiled module code (`<dir>/.cache`), kept under the instance's HMAC key and named
+        // after the code's sha256 and the engine and kernel version (`I3CM_WASM_CACHE=off`: none)
+        let key = if cache::off(false) { None } else { Some(store.worker_cache_key()) };
+        let code_cache = cache::Cache::new(dir.join(".cache"), &engine, key, env!("CARGO_PKG_VERSION"), "module");
+        let mut keep = BTreeSet::new();
+        let mut compiled = 0u64;
         for m in &store.model.catalog.modules {
             if m.operations.is_empty() {
                 continue;
@@ -308,8 +317,8 @@ impl Runtime {
             })?;
             // the code checked at the start (kept package or image bundle): the bytes compiled
             // are those read here, and they must be the checked ones
+            let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
             if let Some(code) = store.model.code.get(&m.name) {
-                let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
                 if code.wasm.as_deref() != Some(got.as_str()) {
                     // only this module is left without code; the start goes on (partial failure)
                     tracing::error!(module = %m.name, "module code differs from the checked package or bundle; the file changed after the start check; its operations and hooks are refused");
@@ -317,10 +326,17 @@ impl Runtime {
                     continue;
                 }
             }
-            let comp = Component::new(&engine, &bytes).map_err(|e| BaseError::internal(format!("module code invalid: {e}")).with("module", m.name.clone()))?;
+            // compiled once per code, wasmtime and kernel version; later starts take the
+            // precompiled code (a damaged or foreign file is compiled again, never a start error)
+            let started = std::time::Instant::now();
+            let (comp, fresh) = code_cache.component(&got, &bytes).map_err(|e| BaseError::internal(format!("module code invalid: {e}")).with("module", m.name.clone()))?;
+            tracing::info!(module = %m.name, ms = started.elapsed().as_millis() as u64, precompiled = !fresh, "module loaded");
+            compiled += u64::from(fresh);
+            keep.insert(code_cache.file_name(&got));
             let pre = linker.instantiate_pre(&comp).and_then(ModulePre::new).map_err(|e| BaseError::internal(format!("module code does not fit the kernel: {e}")).with("module", m.name.clone()))?;
             pres.insert(m.name.clone(), pre);
         }
+        code_cache.prune(&keep);
         let ticks = Arc::new(AtomicU64::new(0));
         {
             let engine = engine.clone();
@@ -336,13 +352,13 @@ impl Runtime {
         }
         let bound = bound_filters(&store.model)?;
         // workers installed next to the modules (`<dir>/workers/<name>/`)
-        // precompiled workers are kept under the instance's HMAC key (`I3CM_WORKER_CACHE=off`: none)
+        // precompiled workers are kept under the instance's HMAC key (`I3CM_WORKER_CACHE=off` or
+        // `I3CM_WASM_CACHE=off`: none)
         let mut trust = trust.clone();
-        let off = std::env::var("I3CM_WORKER_CACHE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
-        trust.cache_key = if off { None } else { Some(store.worker_cache_key()) };
+        trust.cache_key = if cache::off(true) { None } else { Some(store.worker_cache_key()) };
         let workers = Arc::new(worker::Workers::load(&dir.join("workers"), &trust)?);
         store.set_workers_info(workers.list());
-        let inner = Arc::new(Inner { engine, pres, changed, model: store.model.clone(), ticks, bound, synced: Default::default(), workers: workers.clone() });
+        let inner = Arc::new(Inner { engine, pres, changed, compiled, model: store.model.clone(), ticks, bound, synced: Default::default(), workers: workers.clone() });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
         store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
         Ok(Runtime { inner, store, workers })
@@ -355,6 +371,12 @@ impl Runtime {
     /// The installed workers.
     pub fn workers(&self) -> &worker::Workers {
         &self.workers
+    }
+
+    /// How many modules' code this runtime compiled at the start (the others came from the
+    /// precompile cache).
+    pub fn modules_compiled(&self) -> u64 {
+        self.inner.compiled
     }
 
     fn declared(&self, module: &str, op: &str) -> bool {

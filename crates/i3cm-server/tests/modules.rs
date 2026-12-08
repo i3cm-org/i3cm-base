@@ -818,9 +818,21 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     assert!(verify_with(&org_pkg, Some(&org_sig), &with_file).is_ok(), "operator keys add to the built-in key");
     let with_list = Trust::build(&builtin, &[], &format!(" {own} ,"), None, false);
     assert!(verify_with(&own_pkg, Some(&own_sig), &with_list).is_ok());
-    // unsigned: refused, except on a development instance (with a warning); checksums still count
+    // unsigned: refused, except with both switches (with a warning); checksums still count; the
+    // refusal names the second switch
     let e = verify_with(&own_pkg, None, &plain).unwrap_err();
     assert!(format!("{e:#}").contains("no signature"), "{e:#}");
+    assert!(format!("{e:#}").contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{e:#}");
+    let e = verify_with(&own_pkg, Some(&own_sig), &plain).unwrap_err();
+    assert!(format!("{e:#}").contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{e:#}");
+    // the real built-in key file: the key of i3cm-org; an operator key adds to it, a package
+    // signed by another key (here the test's "org" key) and an unsigned one are refused
+    let shipped = std::fs::read_to_string(root.join("deploy/keys/i3cm-org.pub")).unwrap();
+    let real = Trust::build(&shipped, &[], &own, None, false);
+    assert!(real.keys.contains(&I3CM_ORG_KEY.to_string()) && real.keys.contains(&own), "{:?}", real.keys);
+    assert!(verify_with(&own_pkg, Some(&own_sig), &real).is_ok(), "the operator's key adds to the built-in one");
+    assert!(verify_with(&org_pkg, Some(&org_sig), &real).is_err(), "signed by a key nobody trusts");
+    assert!(verify_with(&own_pkg, None, &real).is_err(), "unsigned");
     let dev = Trust::build(&builtin, &[], "", None, true);
     let (files, warnings) = verify_with(&own_pkg, None, &dev).unwrap();
     assert!(files.contains_key("module.wasm"));
@@ -6408,4 +6420,131 @@ fn a_package_with_conditions_is_left_out_at_start() {
     assert!(left.contains(&("dms", "module.conditions_unsupported")), "{left:?}");
     assert!(model.catalog.modules.iter().any(|m| m.name == "office"), "the other module loads");
     assert!(!model.catalog.modules.iter().any(|m| m.name == "dms"));
+}
+
+/// The public ed25519 key of i3cm-org built into the server.
+const I3CM_ORG_KEY: &str = "5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0";
+
+/// The built-in key file holds exactly the key of i3cm-org, a valid ed25519 public key.
+#[test]
+fn built_in_key_is_the_key_of_i3cm_org() {
+    use i3cm_server::install::Trust;
+    assert_eq!(Trust::builtin(), vec![I3CM_ORG_KEY.to_string()]);
+    let bytes: [u8; 32] = hex::decode(I3CM_ORG_KEY).unwrap().try_into().unwrap();
+    assert!(ed25519_dalek::VerifyingKey::from_bytes(&bytes).is_ok(), "a valid ed25519 point");
+    // operator keys (command line, list, file) add to it, never replace it
+    let shipped = std::fs::read_to_string(root().join("deploy/keys/i3cm-org.pub")).unwrap();
+    let own = "11".repeat(32);
+    for t in [Trust::build(&shipped, std::slice::from_ref(&own), "", None, false), Trust::build(&shipped, &[], &own, None, false), Trust::build(&shipped, &[], "", Some(&format!("{own}\n")), false)] {
+        assert_eq!(t.keys.len(), 2, "{:?}", t.keys);
+        assert!(t.keys.contains(&I3CM_ORG_KEY.to_string()) && t.keys.contains(&own));
+    }
+}
+
+/// `I3CM_ALLOW_DEVELOPMENT` allows development tenants only; unsigned packages also need
+/// `I3CM_ALLOW_UNSIGNED_PACKAGES`, which alone stops every command (the start included).
+#[test]
+fn unsigned_packages_need_both_switches() {
+    use i3cm_server::install::unsigned_switches;
+    assert!(!unsigned_switches(false, false).unwrap());
+    assert!(!unsigned_switches(true, false).unwrap(), "development alone: no unsigned packages");
+    assert!(unsigned_switches(true, true).unwrap());
+    let e = unsigned_switches(false, true).unwrap_err();
+    assert!(format!("{e:#}").contains("needs I3CM_ALLOW_DEVELOPMENT=true"), "{e:#}");
+    let (_, _, _, unsigned) = worker_packages().clone();
+    let unsigned = unsigned.to_str().unwrap().to_string();
+    let mods = std::env::temp_dir().join(format!("i3cm-switches-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&mods).unwrap();
+    let run = |envs: &[(&str, &str)], args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_i3cm-server"))
+            .args(args)
+            .env_remove("I3CM_ALLOW_DEVELOPMENT")
+            .env_remove("I3CM_ALLOW_UNSIGNED_PACKAGES")
+            .env_remove("I3CM_TRUSTED_KEYS")
+            .env_remove("I3CM_TRUSTED_KEYS_FILE")
+            .env("I3CM_MODULES_DIR", &mods)
+            // never reached: the package is refused before the database is opened
+            .env("I3CM_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
+            .envs(envs.iter().copied())
+            .output()
+            .unwrap()
+    };
+    let stderr = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).to_string();
+    let dev = [("I3CM_ALLOW_DEVELOPMENT", "true")];
+    let both = [("I3CM_ALLOW_DEVELOPMENT", "true"), ("I3CM_ALLOW_UNSIGNED_PACKAGES", "true")];
+    // the second switch alone: the start stops with a message, as does any other command
+    for args in [&["serve"][..], &["worker", "install", &unsigned][..]] {
+        let o = run(&[("I3CM_ALLOW_UNSIGNED_PACKAGES", "true")], args);
+        assert!(!o.status.success(), "{o:?}");
+        assert!(stderr(&o).contains("needs I3CM_ALLOW_DEVELOPMENT=true"), "{}", stderr(&o));
+    }
+    // a malformed value of the second switch stops it too
+    let o = run(&[("I3CM_ALLOW_DEVELOPMENT", "true"), ("I3CM_ALLOW_UNSIGNED_PACKAGES", "maybe")], &["serve"]);
+    assert!(!o.status.success() && stderr(&o).contains("not a yes/no value"), "{}", stderr(&o));
+    // development alone: an unsigned worker package is refused, the message names the switch
+    let o = run(&dev, &["worker", "install", &unsigned]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(stderr(&o).contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{}", stderr(&o));
+    assert!(!mods.join("workers/mdplain").exists());
+    // development alone: an unsigned module package (no .sig beside it) is refused as well
+    let fake = mods.join("example-0.1.0.tar.gz");
+    std::fs::write(&fake, b"not even a package").unwrap();
+    let o = run(&dev, &["module", "install", fake.to_str().unwrap()]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(stderr(&o).contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{}", stderr(&o));
+    // without any switch: the same
+    let o = run(&[], &["worker", "install", &unsigned]);
+    assert!(!o.status.success() && stderr(&o).contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{}", stderr(&o));
+    // both: the unsigned worker installs, with a warning
+    let o = run(&both, &["worker", "install", &unsigned]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap_or_default().contains("I3CM_ALLOW_UNSIGNED_PACKAGES"))), "{v}");
+    assert!(mods.join("workers/mdplain").is_dir());
+}
+
+/// The second start takes the module code from the precompile cache (`<modules dir>/.cache`),
+/// a damaged cache file is compiled again and replaced, two runtimes (containers) on one modules
+/// directory share the files.
+#[test]
+fn module_code_is_precompiled_once() {
+    rt().block_on(async {
+        let (cat, src) = example().clone();
+        let dir = std::env::temp_dir().join(format!("i3cm-precompile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(src.join("example.wasm"), dir.join("example.wasm")).unwrap();
+        let trust = i3cm_server::install::Trust { keys: vec![], allow_unsigned: true };
+        let cache = dir.join(".cache");
+        let cwasm = || {
+            let mut v: Vec<String> = std::fs::read_dir(&cache).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".cwasm")).collect()).unwrap_or_default();
+            v.sort();
+            v
+        };
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(&cat).unwrap(), 4).await.unwrap();
+        let started = std::time::Instant::now();
+        let first = i3cm_server::runtime_with(&store, &dir, &trust).unwrap();
+        let cold = started.elapsed();
+        assert_eq!(first.modules_compiled(), 1, "compiled at the first start");
+        let files = cwasm();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(std::fs::read(dir.join("example.wasm")).unwrap()));
+        assert!(files[0].starts_with(&format!("{sha}-")), "named after the code's sha256: {files:?}");
+        // a second container on the same directory and database (another store, same key)
+        let other = Store::connect(&db_url(), i3cm_server::load_catalog(&cat).unwrap(), 4).await.unwrap();
+        let started = std::time::Instant::now();
+        let second = i3cm_server::runtime_with(&other, &dir, &trust).unwrap();
+        let warm = started.elapsed();
+        assert_eq!(second.modules_compiled(), 0, "the second start loads from the cache");
+        eprintln!("module code: compiled {cold:?}, precompiled {warm:?}");
+        assert_eq!(cwasm(), files, "the same file, shared");
+        // a damaged file: compiled again, replaced, then a hit again
+        let f = cache.join(&files[0]);
+        let mut b = std::fs::read(&f).unwrap();
+        let n = b.len();
+        b[n / 2] ^= 0xff;
+        std::fs::write(&f, &b).unwrap();
+        assert_eq!(i3cm_server::runtime_with(&store, &dir, &trust).unwrap().modules_compiled(), 1, "the damaged file is compiled again");
+        assert_eq!(i3cm_server::runtime_with(&store, &dir, &trust).unwrap().modules_compiled(), 0);
+        drop((first, second));
+    });
 }

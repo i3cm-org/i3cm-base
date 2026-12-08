@@ -6,6 +6,22 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.3 (unreleased)
 
+- **Breaking: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` now allows
+  development tenants only. Module packages (command line, operator routes, loading at the start),
+  worker packages and catalog entries of the source `dev` without a trusted signature are accepted
+  only when `I3CM_ALLOW_UNSIGNED_PACKAGES=true` is set as well, with a warning. An existing
+  development instance refuses unsigned packages after the upgrade until it is set; the refusal
+  names both switches. `I3CM_ALLOW_UNSIGNED_PACKAGES` without `I3CM_ALLOW_DEVELOPMENT` stops the
+  start and every command
+  ([0037](docs/decisions/0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md)).
+- **Built-in key of i3cm-org:** `deploy/keys/i3cm-org.pub` now holds the public ed25519 key of
+  i3cm-org (`5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0`), trusted on every instance; operator keys add to it.
+- **Precompiled module code:** module code is compiled once and kept in `<modules dir>/.cache`
+  (named after the code's SHA-256, the wasmtime and the kernel version; signed with the instance's
+  secret like the worker cache, shared by containers on one volume), so later starts skip the
+  compilation (`module loaded` with `precompiled=true`). A damaged file is compiled again, never a
+  start error. `I3CM_WASM_CACHE=off` turns off the caches of module code and workers;
+  `I3CM_WASM_CACHE_MAX_MB` (default 2048) bounds each cache directory beyond the files in use.
 - **Catalog and installs through objects:** the controller of a host writes the catalog of each
   source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
   older lists `registry.stale_list`, other bytes for a known version `registry.bad_entry`) as

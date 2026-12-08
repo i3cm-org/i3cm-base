@@ -1941,7 +1941,8 @@ when it is offered, or else the newest offered release. A pre-release (`2.0.0-rc
 unless it is named. In the same transaction the kernel checks: the right (the tenant's
 administrators, and every account to which `base:installer` is assigned itself, not through a group,
 at the root; 404 `rights.denied` otherwise), the offer, the entry's origin (a known source; `dev`
-only on a development instance, `I3CM_ALLOW_DEVELOPMENT`), that the entry is not withdrawn, that the
+only on a development instance that allows unsigned packages, `I3CM_ALLOW_DEVELOPMENT` and
+`I3CM_ALLOW_UNSIGNED_PACKAGES`), that the entry is not withdrawn, that the
 tenant has no install of the module yet, the modules the package requires (active in the tenant, or
 being installed there), and that no other version of the package is on the instance or being
 installed for any tenant. The answer is the install:

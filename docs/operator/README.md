@@ -455,7 +455,8 @@ docker compose -f deploy/compose.yaml run --rm server worker install <name>-<ver
 ```
 
 The signature (`<package>.sig`) is checked against the same trusted keys as for modules; an unsigned
-package is accepted only on a development instance (`I3CM_ALLOW_DEVELOPMENT`). The server checks the
+package is accepted only on a development instance that also allows unsigned packages
+(`I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES`). The server checks the
 signature again at every start, against the trusted keys it has then: remove a key from
 `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE` and restart, and the workers it signed no longer load
 (on a development instance they load marked `trusted: false`, and drones get
@@ -486,6 +487,15 @@ that is no longer trusted go at the start, files no worker of the container uses
 unchanged, files of other wasmtime versions (containers of two kernel versions sharing the volume)
 after 30 days. `I3CM_WORKER_CACHE=off` runs without the cache. Details:
 [workers.md](../developer/workers.md).
+
+Module code is compiled once in the same way and kept in `<modules dir>/.cache`, one file per code
+(its SHA-256), wasmtime and kernel version: a new kernel version or a new package compiles again,
+the log line `module loaded` says `precompiled=true` when the file was used. The same secret signs
+the files, so several containers on one modules volume and one database share them; files are
+written to a temporary file and renamed. A damaged or foreign file is removed and compiled again,
+never a reason not to start. Each cache directory keeps at most `I3CM_WASM_CACHE_MAX_MB` (default
+2048) MiB of files beyond those in use. `I3CM_WASM_CACHE=off` runs module code and workers without
+the cache.
 
 Upgrading from a version that kept contents in the database (before the file store): add the `data`
 volume, start the new version (it reads old contents from the database), then move them once with
