@@ -154,29 +154,16 @@ CREATE INDEX IF NOT EXISTS room_grant_holder ON room_grant (tenant_id, holder);
 CREATE INDEX IF NOT EXISTS room_grant_room ON room_grant (tenant_id, room_id);
 -- a right without a fixed room acts only at the room of an assignment
 ALTER TABLE profile_right ALTER COLUMN room_id DROP NOT NULL;
-CREATE TABLE IF NOT EXISTS token (hash text PRIMARY KEY, tenant_id uuid NOT NULL, account uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'id') THEN ALTER TABLE token ADD COLUMN id uuid NOT NULL DEFAULT gen_random_uuid(); END IF; END $$;
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'label') THEN ALTER TABLE token ADD COLUMN label text; END IF; END $$;
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'expires_at') THEN ALTER TABLE token ADD COLUMN expires_at timestamptz; END IF; END $$;
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'revoked_at') THEN ALTER TABLE token ADD COLUMN revoked_at timestamptz; END IF; END $$;
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'last_used') THEN ALTER TABLE token ADD COLUMN last_used timestamptz; END IF; END $$;
-CREATE UNIQUE INDEX IF NOT EXISTS token_id ON token (id);
-CREATE INDEX IF NOT EXISTS token_account ON token (tenant_id, account);
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'kind') THEN ALTER TABLE token ADD COLUMN kind text NOT NULL DEFAULT 'bearer'; END IF; END $$;
-CREATE TABLE IF NOT EXISTS invitation (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tenant_id uuid NOT NULL, account uuid NOT NULL, hash text UNIQUE NOT NULL, created_by uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, used_at timestamptz, revoked_at timestamptz, device uuid);
-CREATE INDEX IF NOT EXISTS invitation_account ON invitation (tenant_id, account);
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'invitation' AND column_name = 'device_expires_at') THEN ALTER TABLE invitation ADD COLUMN device_expires_at timestamptz; END IF; END $$;
--- a claim: the hash the future administrator of a tenant created through the operator routes
--- gave; redeemed like an invitation, every failure answers `claim.invalid`
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'invitation' AND column_name = 'claim') THEN ALTER TABLE invitation ADD COLUMN claim boolean NOT NULL DEFAULT false; END IF; END $$;
--- a token issued by a request signed in through a browser session (the device cookie), or by a
--- token that was: never valid at operator routes (page code of a module could have made it)
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'from_session') THEN ALTER TABLE token ADD COLUMN from_session boolean NOT NULL DEFAULT false; END IF; END $$;
--- an operator session: the token it was opened with; it ends with it (revoked or expired)
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'parent') THEN ALTER TABLE token ADD COLUMN parent uuid; END IF; END $$;
--- a token issued over the bridge for a drone and not yet acknowledged: valid at once, but the
--- drone's previous tokens stay valid until it is acknowledged (first sign-in or ack)
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'provisional') THEN ALTER TABLE token ADD COLUMN provisional boolean NOT NULL DEFAULT false; END IF; END $$;
+-- tokens and invitations are objects (`base:Token`, `base:Invitation`); the hash of each secret
+-- lives here, outside the objects, so that they and their backups carry no secret. The row stays
+-- when the token or invitation is revoked, used or expired (the sign-in tells a revoked token from
+-- an unknown one). The former tables `token` and `invitation` are moved into objects at start
+-- (`migrate_credentials`) and then dropped.
+CREATE TABLE IF NOT EXISTS token_hash (hash text PRIMARY KEY, tenant_id uuid NOT NULL, kind text NOT NULL, object_id uuid NOT NULL, account uuid NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS token_hash_object ON token_hash (tenant_id, object_id);
+CREATE INDEX IF NOT EXISTS token_hash_account ON token_hash (tenant_id, account);
+-- when a token was last used: fleeting, not part of the object
+CREATE TABLE IF NOT EXISTS token_use (tenant_id uuid NOT NULL, object_id uuid NOT NULL, last_used timestamptz NOT NULL, PRIMARY KEY (tenant_id, object_id));
 -- hosts of the operator tenant: the controller's lock and its last report (never secrets)
 CREATE TABLE IF NOT EXISTS host_state (host uuid PRIMARY KEY, lock_holder text, lock_until timestamptz, report jsonb, reported_at timestamptz);
 -- the generation of the desired state of the hosts: rises with every change, never falls

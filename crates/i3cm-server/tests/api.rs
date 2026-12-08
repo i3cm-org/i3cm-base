@@ -1083,7 +1083,7 @@ async fn tokens_expire_and_are_revoked() {
     let exp = chrono::DateTime::parse_from_rfc3339(long.expires_at.as_deref().unwrap()).unwrap();
     assert!(exp < chrono::Utc::now() + chrono::Duration::days(91));
 
-    env.store.client().await.unwrap().execute("UPDATE token SET expires_at = now() - interval '1 second' WHERE id=$1", &[&t.id]).await.unwrap();
+    env.store.client().await.unwrap().execute("UPDATE t_base_token SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL", &[&t.id]).await.unwrap();
     let e = agent.me().await.unwrap_err();
     assert_eq!((e.status(), e.error_id()), (Some(401), Some("auth.expired_token")));
 
@@ -1617,7 +1617,11 @@ async fn unused_tokens_lapse() {
     let (p, cp) = env.person("idle", &[]).await;
     assert!(cp.me().await.is_ok());
     let c = env.store.client().await.unwrap();
-    c.execute("UPDATE token SET last_used = now() - interval '91 days' WHERE account=$1", &[&p]).await.unwrap();
+    c.execute(
+        "INSERT INTO token_use (tenant_id, object_id, last_used) SELECT tenant_id, object_id, now() - interval '91 days' FROM token_hash WHERE account=$1 AND kind='token' \
+         ON CONFLICT (tenant_id, object_id) DO UPDATE SET last_used=EXCLUDED.last_used",
+        &[&p],
+    ).await.unwrap();
     assert_eq!(cp.me().await.unwrap_err().error_id(), Some("auth.unused_token"));
 }
 
@@ -2914,7 +2918,7 @@ async fn invitations_are_redeemed_once() {
     assert_eq!((st, err(&v).as_str()), (401, "invitation.used"));
     // expired and revoked
     let (_, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
-    env.store.client().await.unwrap().execute("UPDATE invitation SET expires_at = now() - interval '1 second' WHERE id=$1", &[&Uuid::parse_str(inv["id"].as_str().unwrap()).unwrap()]).await.unwrap();
+    env.store.client().await.unwrap().execute("UPDATE t_base_invitation SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL", &[&Uuid::parse_str(inv["id"].as_str().unwrap()).unwrap()]).await.unwrap();
     assert_eq!(err(&redeem(&env, inv["secret"].as_str().unwrap(), &ip).await.2), "invitation.expired");
     let (_, inv) = invite(&env, &lea_token, None).await;
     let (st, _, _) = raw(&env, "DELETE", &format!("/v1/invitations/{}", inv["id"].as_str().unwrap()), None, Some(&lea_token), None, false, &ip).await;
@@ -3023,7 +3027,12 @@ async fn devices_are_listed_and_revoked() {
     let (_, h, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
     let d2 = set_cookie_token(&h);
     env.store.client().await.unwrap()
-        .execute("UPDATE token SET last_used = now() - interval '91 days', created_at = now() - interval '100 days' WHERE id=$1", &[&Uuid::parse_str(v["device"].as_str().unwrap()).unwrap()])
+        .batch_execute(&format!(
+            "INSERT INTO token_use (tenant_id, object_id, last_used) SELECT tenant_id, id, now() - interval '91 days' FROM object WHERE id='{0}' \
+             ON CONFLICT (tenant_id, object_id) DO UPDATE SET last_used=EXCLUDED.last_used; \
+             UPDATE object SET created_at = now() - interval '100 days' WHERE id='{0}'",
+            Uuid::parse_str(v["device"].as_str().unwrap()).unwrap()
+        ))
         .await.unwrap();
     let (st, _, v) = raw(&env, "GET", "/v1/me", None, None, Some(&d2), false, &ip).await;
     assert_eq!((st, v["error_id"].as_str()), (401, Some("auth.unused_token")));
@@ -3063,7 +3072,7 @@ async fn the_last_admin_keeps_a_way_in() {
     // an expired token of the administrator does not count
     let (st, _, t) = raw(&env, "POST", "/v1/tokens", Some(json!({"label": "old"})), None, Some(&device), true, &ip).await;
     assert_eq!(st, 200, "{t}");
-    env.store.client().await.unwrap().execute("UPDATE token SET expires_at = now() - interval '1 second' WHERE id=$1", &[&Uuid::parse_str(t["id"].as_str().unwrap()).unwrap()]).await.unwrap();
+    env.store.client().await.unwrap().execute("UPDATE t_base_token SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL", &[&Uuid::parse_str(t["id"].as_str().unwrap()).unwrap()]).await.unwrap();
     last(&raw(&env, "DELETE", &format!("/v1/devices/{device_id}"), None, None, Some(&device), true, &ip).await.2);
     // nor the valid token of the deactivated administrator (bob, see above)
     // signing out needs the request header too (it revokes the device)
@@ -5485,4 +5494,61 @@ async fn modules_profiles_and_registered_rooms_are_objects() {
     assert_eq!(records_of(&c, tenant, "t_base_registered", "key").await.get("t:tsub"), Some(&tsub), "found again by its key");
     let s = upgraded.sync_modules_named(&name).await.unwrap();
     assert!(records_written(&s).is_empty(), "{s:?}");
+}
+
+/// Tokens and invitations are objects in the park room of `base`: an order cannot make or change
+/// one, issuing and revoking write versions with a commit number, the hash of the secret is in
+/// `token_hash` and in no version of the object, and every hash names a live object of its kind.
+#[tokio::test]
+async fn tokens_and_invitations_are_objects_without_their_secret() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("t", None, json!({"base:Token": {"account": env.init.admin_account.to_string(), "kind": "bearer"}}));
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("base.managed"), "{e:?}");
+    let t = env.admin.issue_token(None, Some("objects"), Some(5)).await.unwrap();
+    let mut o = Order::new();
+    o.update(t.id, json!({"base:Token": {"revokedAt": "2030-01-01T00:00:00Z"}}));
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("base.managed"));
+    // the administrator reads it through the object API, without a secret
+    let r = reqwest::Client::new().get(format!("{}/v1/objects/{}", env.admin.base_url(), t.id)).bearer_auth(&env.init.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("objects") && !text.contains(&t.token) && !text.contains(&i3cm_store::tenant::hash_token(&t.token)), "{text}");
+    env.admin.revoke_token(t.id).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let versions: Vec<(Option<chrono::DateTime<chrono::Utc>>, Option<i64>)> = c
+        .query(
+            "SELECT x.\"revokedAt\", t.seq FROM t_base_token x JOIN txn t ON t.tenant_id=x.tenant_id AND t.id=x.valid_from WHERE x.object_id=$1 ORDER BY x.valid_from",
+            &[&t.id],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    assert!(versions[0].0.is_none() && versions[1].0.is_some());
+    assert!(versions.iter().all(|v| v.1.is_some()), "each version has a commit number: {versions:?}");
+    let hash = i3cm_store::tenant::hash_token(&t.token);
+    for tb in ["t_base_token", "t_base_invitation"] {
+        let n: i64 = c.query_one(&format!("SELECT count(*) FROM {tb} x WHERE to_jsonb(x)::text LIKE '%' || $1 || '%'"), &[&hash]).await.unwrap().get(0);
+        assert_eq!(n, 0, "no hash in {tb}");
+    }
+    let n: i64 = c.query_one("SELECT count(*) FROM token_hash WHERE hash=$1 AND object_id=$2", &[&hash, &t.id]).await.unwrap().get(0);
+    assert_eq!(n, 1);
+    // every hash names a live object of its kind, account and tenant
+    let stray: i64 = c
+        .query_one(
+            "SELECT count(*) FROM token_hash h WHERE NOT EXISTS (SELECT 1 FROM t_base_token x WHERE h.kind='token' AND x.tenant_id=h.tenant_id AND x.object_id=h.object_id AND x.valid_to IS NULL AND x.\"account\"::uuid=h.account) \
+             AND NOT EXISTS (SELECT 1 FROM t_base_invitation x WHERE h.kind='invitation' AND x.tenant_id=h.tenant_id AND x.object_id=h.object_id AND x.valid_to IS NULL AND x.\"account\"::uuid=h.account)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stray, 0);
+    // the revoked token is still told apart from an unknown one
+    let e = Client::new(env.admin.base_url(), &t.token).me().await.unwrap_err();
+    assert_eq!(e.error_id(), Some("auth.revoked_token"));
 }

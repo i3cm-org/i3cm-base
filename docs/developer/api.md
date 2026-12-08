@@ -1319,7 +1319,10 @@ the server as one order over all files.
 
 ## Tokens
 
-A token belongs to an account; the server stores only its hash. Without `account`, a caller
+A token belongs to an account; the server stores only its hash. Tokens and invitations are objects
+(`base:Token`, `base:Invitation`, [types](types.md#tokens-and-invitations)) that only these routes
+write; the hash is kept apart from them, so an object, its versions and a backup of them hold no
+secret. An order that creates or changes one answers `409 base.managed`. Without `account`, a caller
 issues a token for itself; it needs no right and never expires later than the token of the
 request. A token for another account needs the right to grant rights; a module's carrier account
 gets none (`token.carrier_account`, 400), it acts only through the module's code. `ttl` is in days

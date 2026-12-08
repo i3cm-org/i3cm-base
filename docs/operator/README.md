@@ -322,7 +322,13 @@ Checks that became stricter (a module that passed before may be refused on insta
   - the tables of hosts and the bridge (`host_state`, `host_generation`, `host_renewal`,
     `bridge_token`) and the types `base:Host` and `base:Deployment`;
   - the tables of the catalog and installs (`registry_source`, `install_request`), the types
-    `base:RegistryEntry` and `base:Install`, and the profile `base:installer` (assigned to no one).
+    `base:RegistryEntry` and `base:Install`, and the profile `base:installer` (assigned to no one);
+  - tokens and invitations become objects (`base:Token`, `base:Invitation`) with their ids; the
+    hashes of their secrets move to the table `token_hash`, the times of last use to `token_use`,
+    and the tables `token` and `invitation` are dropped once every tenant is moved. A tenant from
+    a version before park rooms is moved after its first module sync; until then its tokens and
+    invitations are not accepted. Take a backup first. Existing tokens, devices and invitations
+    keep working.
 
   An instance has no operator tenant until you create one with `init-tenant <name> --operator`;
   nothing else changes for existing tenants. Once it exists, **do not run older servers beside the

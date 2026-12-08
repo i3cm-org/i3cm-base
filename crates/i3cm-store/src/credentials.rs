@@ -1,0 +1,467 @@
+//! Tokens and invitations as objects.
+//!
+//! - Every token (bearer token, device, operator session, provisional token of the bridge or of a
+//!   controller's renewal) is an object `base:Token`; every invitation (a device invitation, an
+//!   agent invitation, a claim of a new tenant's administrator) an object `base:Invitation`. Both
+//!   lie in the park room of `base`, carry `@noFreeze` and are written only by the kernel
+//!   (`base.managed` for every order). Each change is a version with its transaction and `seq`.
+//! - The hash of the secret is not in the object: it lives in `token_hash`, keyed by the hash (a
+//!   sign-in and a redemption know only the hash, not the tenant). The objects, and so a backup of
+//!   them, carry no secret. The row stays when a token or invitation is revoked, used or expired:
+//!   the sign-in tells a revoked token from an unknown one, and the hash exists nowhere else.
+//! - When a token was last used is fleeting and stays in `token_use`.
+//!
+//! The kernel reads both through [`TOKENS`] and [`INVITATIONS`]: the current version of every
+//! object with the columns of the former tables `token` and `invitation`. It writes them with
+//! [`CredWrite`], inside the transaction of the route that changes them.
+
+use crate::context::db;
+use crate::schema::type_table;
+use crate::session::{commit_seq, Session};
+use chrono::{DateTime, SecondsFormat, Utc};
+use i3cm_core::catalog::Model;
+use i3cm_core::{BaseError, Result};
+use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+use tokio_postgres::GenericClient;
+use uuid::Uuid;
+
+pub const TOKEN: &str = "base:Token";
+pub const INVITATION: &str = "base:Invitation";
+
+/// `token_hash.kind` of a token and of an invitation.
+pub const HASH_TOKEN: &str = "token";
+pub const HASH_INVITATION: &str = "invitation";
+
+/// The current tokens with the columns of the former table `token`: `hash`, `tenant_id`, `id`,
+/// `account`, `label`, `created_at`, `expires_at`, `revoked_at`, `last_used`, `kind`,
+/// `from_session`, `parent`, `provisional`. Used as `FROM {TOKENS} t`.
+pub(crate) const TOKENS: &str = "(SELECT h.hash, x.tenant_id, x.object_id AS id, x.\"account\"::uuid AS account, x.\"label\" AS label, o.created_at, \
+     x.\"expiresAt\" AS expires_at, x.\"revokedAt\" AS revoked_at, u.last_used, x.\"kind\" AS kind, coalesce(x.\"fromSession\", false) AS from_session, \
+     x.\"parent\"::uuid AS parent, coalesce(x.\"provisional\", false) AS provisional \
+     FROM t_base_token x JOIN object o ON o.tenant_id=x.tenant_id AND o.id=x.object_id \
+     LEFT JOIN token_hash h ON h.tenant_id=x.tenant_id AND h.object_id=x.object_id \
+     LEFT JOIN token_use u ON u.tenant_id=x.tenant_id AND u.object_id=x.object_id \
+     WHERE x.valid_to IS NULL AND x.deleted_at IS NULL)";
+
+/// The current invitations with the columns of the former table `invitation`: `id`, `tenant_id`,
+/// `account`, `hash`, `created_by`, `created_at`, `expires_at`, `used_at`, `revoked_at`, `device`,
+/// `device_expires_at`, `claim`. Used as `FROM {INVITATIONS} i`.
+pub(crate) const INVITATIONS: &str = "(SELECT x.object_id AS id, x.tenant_id, x.\"account\"::uuid AS account, h.hash, x.\"createdBy\"::uuid AS created_by, o.created_at, \
+     x.\"expiresAt\" AS expires_at, x.\"usedAt\" AS used_at, x.\"revokedAt\" AS revoked_at, x.\"device\"::uuid AS device, \
+     x.\"deviceExpiresAt\" AS device_expires_at, coalesce(x.\"claim\", false) AS claim \
+     FROM t_base_invitation x JOIN object o ON o.tenant_id=x.tenant_id AND o.id=x.object_id \
+     LEFT JOIN token_hash h ON h.tenant_id=x.tenant_id AND h.object_id=x.object_id \
+     WHERE x.valid_to IS NULL AND x.deleted_at IS NULL)";
+
+/// A value of a date-time attribute.
+pub(crate) fn ts(t: DateTime<Utc>) -> Value {
+    Value::String(t.to_rfc3339_opts(SecondsFormat::Micros, true))
+}
+
+/// A value of an id attribute (accounts, tokens).
+pub(crate) fn id(u: Uuid) -> Value {
+    Value::String(u.to_string())
+}
+
+/// The values of a new object or a change, as attribute name and value.
+pub(crate) fn values<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
+    pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
+fn retry(id: Uuid) -> BaseError {
+    BaseError::conflict("order.retry", "a later order changed this object first").with("id", id.to_string()).hint("repeat the request")
+}
+
+/// A write of tokens and invitations of one tenant, inside an open database transaction.
+///
+/// It writes under a transaction of its own in the tenant (`function = 'credentials'`), numbered
+/// when it first writes, after the objects it changes are locked: the tenant's clock stays locked
+/// from then on until the commit, as for an audit line in a second tenant. Inside an open order
+/// that has written already ([`CredWrite::in_order`]) it writes under the order's transaction.
+pub(crate) struct CredWrite {
+    tenant: Uuid,
+    by: Uuid,
+    function: &'static str,
+    txn: Option<i64>,
+    park: Option<Uuid>,
+    now: Option<DateTime<Utc>>,
+}
+
+impl CredWrite {
+    /// A write by `by` (an account, or nil for the kernel) in `tenant`.
+    pub(crate) fn new(tenant: Uuid, by: Uuid) -> Self {
+        CredWrite { tenant, by, function: "credentials", txn: None, park: None, now: None }
+    }
+
+    /// A write inside the open order `sess` in its tenant: under the order's transaction once the
+    /// order wrote an object (before, the order may still take a newer number), else under one of
+    /// its own.
+    pub(crate) fn in_order(sess: &mut Session, tenant: Uuid, by: Uuid) -> Self {
+        let mut w = Self::new(tenant, by);
+        if !sess.written().is_empty() {
+            w.txn = Some(sess.txn);
+            sess.mark_wrote();
+        }
+        w
+    }
+
+    fn upgrade(tenant: Uuid) -> Self {
+        CredWrite { function: "upgrade", ..Self::new(tenant, Uuid::nil()) }
+    }
+
+    /// The transaction time of the write (`now()` of the database).
+    pub(crate) async fn now<C: GenericClient>(&mut self, c: &C) -> Result<DateTime<Utc>> {
+        if let Some(n) = self.now {
+            return Ok(n);
+        }
+        let n: DateTime<Utc> = c.query_one("SELECT now()", &[]).await.map_err(db)?.get(0);
+        self.now = Some(n);
+        Ok(n)
+    }
+
+    /// Lock the objects `ids` (in id order) as orders lock what they change. Objects that do not
+    /// exist are passed over.
+    pub(crate) async fn lock<C: GenericClient>(&mut self, c: &C, ids: &[Uuid]) -> Result<()> {
+        let mut want: Vec<Uuid> = ids.to_vec();
+        want.sort();
+        want.dedup();
+        if want.is_empty() {
+            return Ok(());
+        }
+        let rows = c
+            .query("SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&self.tenant, &want])
+            .await
+            .map_err(db)?;
+        if let Some(txn) = self.txn {
+            if let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > txn) {
+                return Err(retry(r.get(0)));
+            }
+        }
+        Ok(())
+    }
+
+    async fn number<C: GenericClient>(&mut self, c: &C) -> Result<i64> {
+        if let Some(t) = self.txn {
+            return Ok(t);
+        }
+        let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+        c.execute("INSERT INTO txn (tenant_id, id, account, function) VALUES ($1,$2,$3,$4)", &[&self.tenant, &txn, &self.by, &self.function]).await.map_err(db)?;
+        commit_seq(c, self.tenant, txn).await?;
+        self.txn = Some(txn);
+        Ok(txn)
+    }
+
+    async fn park<C: GenericClient>(&mut self, c: &C) -> Result<Uuid> {
+        if let Some(p) = self.park {
+            return Ok(p);
+        }
+        let p: Uuid = c
+            .query_opt("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='base:park'", &[&self.tenant])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0))
+            .ok_or_else(|| BaseError::internal("the tenant has no park room of base yet"))?;
+        self.park = Some(p);
+        Ok(p)
+    }
+
+    /// Create a token or invitation (`t`) with `values`, its secret's hash in `token_hash`.
+    pub(crate) async fn create<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, hash: &str, values: Map<String, Value>) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        self.create_with(c, m, t, id, hash, values).await?;
+        Ok(id)
+    }
+
+    async fn create_with<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, id: Uuid, hash: &str, values: Map<String, Value>) -> Result<()> {
+        let account: Uuid = values.get("account").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| BaseError::internal("a token or invitation names its account"))?;
+        let kind = if t == TOKEN { HASH_TOKEN } else { HASH_INVITATION };
+        let park = self.park(c).await?;
+        let txn = self.number(c).await?;
+        let tenant = self.tenant;
+        c.execute("INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &self.by, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) VALUES ($1,$2,$3,'',$4)", &[&tenant, &id, &park, &txn]).await.map_err(db)?;
+        let explicit: BTreeSet<String> = [t.to_string()].into();
+        for ty in m.implied_closure_in(&explicit, &Default::default()) {
+            c.execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &id, &ty, &(ty != t), &txn])
+                .await
+                .map_err(db)?;
+        }
+        insert_row(c, m, t, tenant, id, txn, &Value::Object(values)).await?;
+        c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO token_hash (hash, tenant_id, kind, object_id, account) VALUES ($1,$2,$3,$4,$5)", &[&hash, &tenant, &kind, &id, &account]).await.map_err(db)?;
+        Ok(())
+    }
+
+    /// A new version of the token or invitation `id` (type `t`) with `changes`.
+    pub(crate) async fn set<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, id: Uuid, changes: Map<String, Value>) -> Result<()> {
+        self.lock(c, &[id]).await?;
+        let tb = type_table(m.require_type(t)?);
+        let tenant = self.tenant;
+        let Some(cur) = c
+            .query_opt(&format!("SELECT valid_from, to_jsonb(x) FROM {tb} x WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"), &[&tenant, &id])
+            .await
+            .map_err(db)?
+        else {
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+        };
+        let txn = self.number(c).await?;
+        let (from, mut row): (i64, Value) = (cur.get(0), cur.get(1));
+        if let Some(o) = row.as_object_mut() {
+            o.extend(changes);
+        }
+        if from == txn {
+            c.execute(&format!("DELETE FROM {tb} WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3"), &[&tenant, &id, &txn]).await.map_err(db)?;
+        } else {
+            c.execute(&format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"), &[&tenant, &id, &txn]).await.map_err(db)?;
+        }
+        insert_row(c, m, t, tenant, id, txn, &row).await?;
+        c.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Revoke the tokens `ids` that are not revoked yet (checked again under their lock); returns
+    /// how many it revoked.
+    pub(crate) async fn revoke_tokens<C: GenericClient>(&mut self, c: &C, m: &Model, ids: &[Uuid]) -> Result<u64> {
+        self.revoke(c, m, TOKEN, ids).await
+    }
+
+    /// Revoke the invitations `ids` that are not revoked yet; returns how many it revoked.
+    pub(crate) async fn revoke_invitations<C: GenericClient>(&mut self, c: &C, m: &Model, ids: &[Uuid]) -> Result<u64> {
+        self.revoke(c, m, INVITATION, ids).await
+    }
+
+    async fn revoke<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, ids: &[Uuid]) -> Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.lock(c, ids).await?;
+        let tb = type_table(m.require_type(t)?);
+        let open: Vec<Uuid> = c
+            .query(&format!("SELECT object_id FROM {tb} WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND \"revokedAt\" IS NULL ORDER BY object_id"), &[&self.tenant, &ids])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let now = self.now(c).await?;
+        for id in &open {
+            self.set(c, m, t, *id, values([("revokedAt", ts(now))])).await?;
+        }
+        Ok(open.len() as u64)
+    }
+
+    /// Revoke the tokens of `tenant` that meet `cond` (on [`TOKENS`] as `t`, parameters from `$2`)
+    /// and are not revoked yet; returns how many.
+    pub(crate) async fn revoke_tokens_where<C: GenericClient>(&mut self, c: &C, m: &Model, cond: &str, params: &[&(dyn tokio_postgres::types::ToSql + Sync)]) -> Result<u64> {
+        let sql = format!("SELECT t.id FROM {TOKENS} t WHERE t.tenant_id=$1 AND t.revoked_at IS NULL AND ({cond})");
+        let mut p: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&self.tenant];
+        p.extend_from_slice(params);
+        let ids: Vec<Uuid> = c.query(&sql, &p).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        self.revoke_tokens(c, m, &ids).await
+    }
+}
+
+/// One row of the type table of `t` for object `id`, valid from `txn`, with the attribute values
+/// of `row` (absent ones empty).
+async fn insert_row<C: GenericClient>(c: &C, m: &Model, t: &str, tenant: Uuid, id: Uuid, txn: i64, row: &Value) -> Result<()> {
+    let def = m.require_type(t)?;
+    let tb = type_table(def);
+    let cols: Vec<String> = def.attributes.iter().map(|a| format!("\"{}\"", a.name.replace('"', "\"\""))).collect();
+    let picked: Vec<String> = cols.iter().map(|c| format!("r.{c}")).collect();
+    let sql = format!(
+        "INSERT INTO {tb} (tenant_id, object_id, valid_from, {}) SELECT $1, $2, $3, {} FROM jsonb_populate_record(NULL::{tb}, $4::jsonb) r",
+        cols.join(", "),
+        picked.join(", ")
+    );
+    c.execute(&sql, &[&tenant, &id, &txn, row]).await.map_err(db)?;
+    Ok(())
+}
+
+/// Note a use of the token `id` (at most once a minute is enough for the 90-day rule).
+pub(crate) async fn note_use<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid) -> Result<()> {
+    c.execute(
+        "INSERT INTO token_use (tenant_id, object_id, last_used) VALUES ($1,$2,now()) ON CONFLICT (tenant_id, object_id) DO UPDATE SET last_used=now()",
+        &[&tenant, &id],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+/// Where the hash `hash` belongs: tenant, kind (`token` or `invitation`) and object.
+pub(crate) async fn by_hash<C: GenericClient>(c: &C, hash: &str) -> Result<Option<(Uuid, String, Uuid)>> {
+    Ok(c.query_opt("SELECT tenant_id, kind, object_id FROM token_hash WHERE hash=$1", &[&hash]).await.map_err(db)?.map(|r| (r.get(0), r.get(1), r.get(2))))
+}
+
+// ---------------------------------------------------------------------- migration
+
+fn text(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(String::from)
+}
+
+fn uuid_of(v: &Value, k: &str) -> Option<Uuid> {
+    v.get(k).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok())
+}
+
+fn flag(v: &Value, k: &str) -> bool {
+    v.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// A value of the former tables as it came out of `to_jsonb` (date-times as text, or nothing).
+fn keep(v: &Value, k: &str) -> Value {
+    v.get(k).filter(|x| !x.is_null()).cloned().unwrap_or(Value::Null)
+}
+
+impl crate::Store {
+    /// Move the rows of the former tables `token` and `invitation` into objects (same ids, hash
+    /// into `token_hash`), each tenant in a transaction of its own, the moved rows deleted with
+    /// it. A tenant without the park room of `base` yet (a database of a version before park
+    /// rooms) waits for its module sync, which makes the park room and calls this again. When no
+    /// row of an existing tenant is left, the former tables go. At every start, cheap once they
+    /// are gone.
+    pub(crate) async fn migrate_credentials<C: GenericClient>(&self, c: &C) -> Result<()> {
+        match self.migrate_credentials_all(c).await {
+            // another container dropped the former tables meanwhile: nothing left to do
+            Err(e) if e.params.get("sqlstate").and_then(Value::as_str) == Some("42P01") => Ok(()),
+            other => other,
+        }
+    }
+
+    async fn migrate_credentials_all<C: GenericClient>(&self, c: &C) -> Result<()> {
+        let have: bool = c
+            .query_one("SELECT to_regclass('token') IS NOT NULL AND to_regclass('invitation') IS NOT NULL AND to_regclass('t_base_token') IS NOT NULL AND to_regclass('t_base_invitation') IS NOT NULL", &[])
+            .await
+            .map_err(db)?
+            .get(0);
+        if !have {
+            return Ok(());
+        }
+        let tenants: Vec<Uuid> = c
+            .query(
+                "SELECT t.id FROM tenant t WHERE (EXISTS (SELECT 1 FROM token x WHERE x.tenant_id=t.id) OR EXISTS (SELECT 1 FROM invitation x WHERE x.tenant_id=t.id)) \
+                 AND EXISTS (SELECT 1 FROM module_room r WHERE r.tenant_id=t.id AND r.name='base:park') ORDER BY t.id",
+                &[],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        for tenant in tenants {
+            c.batch_execute("BEGIN").await.map_err(db)?;
+            let res = self.migrate_credentials_of(c, tenant).await;
+            match res {
+                Ok(n) => {
+                    c.batch_execute("COMMIT").await.map_err(db)?;
+                    tracing::info!(tenant = %tenant, moved = n, "tokens and invitations became objects");
+                }
+                Err(e) => {
+                    let _ = c.batch_execute("ROLLBACK").await;
+                    return Err(e);
+                }
+            }
+        }
+        c.batch_execute("BEGIN").await.map_err(db)?;
+        let res = async {
+            c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-credentials-migration', 0))", &[]).await.map_err(db)?;
+            let still: bool = c.query_one("SELECT to_regclass('token') IS NOT NULL AND to_regclass('invitation') IS NOT NULL", &[]).await.map_err(db)?.get(0);
+            if !still {
+                return Ok(());
+            }
+            let left: bool = c
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM token x JOIN tenant t ON t.id=x.tenant_id) OR EXISTS (SELECT 1 FROM invitation x JOIN tenant t ON t.id=x.tenant_id)",
+                    &[],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
+            if !left {
+                c.batch_execute("DROP TABLE token; DROP TABLE invitation").await.map_err(db)?;
+            }
+            Ok::<_, BaseError>(())
+        }
+        .await;
+        match res {
+            Ok(()) => c.batch_execute("COMMIT").await.map_err(db),
+            Err(e) => {
+                let _ = c.batch_execute("ROLLBACK").await;
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Self::migrate_credentials`] after a module sync (on a connection of its own).
+    pub(crate) async fn migrate_credentials_now(&self) -> Result<()> {
+        let c = self.client().await?;
+        self.migrate_credentials(&**c).await
+    }
+
+    /// The tenant's rows of the former tables, inside an open transaction.
+    async fn migrate_credentials_of<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<usize> {
+        // one mover at a time (a start and module syncs in several containers)
+        c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-credentials-migration', 0))", &[]).await.map_err(db)?;
+        let still: bool = c.query_one("SELECT to_regclass('token') IS NOT NULL AND to_regclass('invitation') IS NOT NULL", &[]).await.map_err(db)?.get(0);
+        if !still {
+            return Ok(0);
+        }
+        let m = &self.model;
+        let mut w = CredWrite::upgrade(tenant);
+        let mut n = 0;
+        let tokens: Vec<(String, Value)> = c.query("SELECT x.hash, to_jsonb(x) FROM token x WHERE x.tenant_id=$1 ORDER BY x.created_at", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let invitations: Vec<(String, Value)> =
+            c.query("SELECT x.hash, to_jsonb(x) FROM invitation x WHERE x.tenant_id=$1 ORDER BY x.created_at", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        for (hash, v) in &tokens {
+            // tables of early versions had no id column
+            let id = uuid_of(v, "id").unwrap_or_else(Uuid::new_v4);
+            let Some(account) = uuid_of(v, "account") else { continue };
+            if c.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.is_some() {
+                continue;
+            }
+            let vals = values([
+                ("account", self::id(account)),
+                ("kind", Value::String(text(v, "kind").unwrap_or_else(|| "bearer".into()))),
+                ("label", keep(v, "label")),
+                ("expiresAt", keep(v, "expires_at")),
+                ("revokedAt", keep(v, "revoked_at")),
+                ("fromSession", Value::Bool(flag(v, "from_session"))),
+                ("parent", keep(v, "parent")),
+                ("provisional", Value::Bool(flag(v, "provisional"))),
+            ]);
+            w.create_with(c, m, TOKEN, id, hash, vals).await?;
+            c.execute("UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, v]).await.map_err(db)?;
+            if v.get("last_used").is_some_and(|x| !x.is_null()) {
+                c.execute("INSERT INTO token_use (tenant_id, object_id, last_used) VALUES ($1,$2,(($3::jsonb)->>'last_used')::timestamptz) ON CONFLICT DO NOTHING", &[&tenant, &id, v])
+                    .await
+                    .map_err(db)?;
+            }
+            n += 1;
+        }
+        for (hash, v) in &invitations {
+            let id = uuid_of(v, "id").unwrap_or_else(Uuid::new_v4);
+            let Some(account) = uuid_of(v, "account") else { continue };
+            if c.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.is_some() {
+                continue;
+            }
+            let vals = values([
+                ("account", self::id(account)),
+                ("createdBy", keep(v, "created_by")),
+                ("expiresAt", keep(v, "expires_at")),
+                ("usedAt", keep(v, "used_at")),
+                ("revokedAt", keep(v, "revoked_at")),
+                ("device", keep(v, "device")),
+                ("deviceExpiresAt", keep(v, "device_expires_at")),
+                ("claim", Value::Bool(flag(v, "claim"))),
+            ]);
+            w.create_with(c, m, INVITATION, id, hash, vals).await?;
+            c.execute("UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, v]).await.map_err(db)?;
+            n += 1;
+        }
+        c.execute("DELETE FROM token WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
+        c.execute("DELETE FROM invitation WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
+        Ok(n)
+    }
+}

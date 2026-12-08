@@ -9,12 +9,14 @@
 //! - Revoking a device or token keeps a valid way in for at least one active administrator.
 
 use crate::context::{db, Ctx};
+use crate::credentials::{self as cr, CredWrite, HASH_INVITATION, INVITATION, INVITATIONS, TOKEN, TOKENS};
 use crate::tenant::hash_token;
 use crate::Store;
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
 use i3cm_core::{BaseError, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
@@ -147,35 +149,41 @@ impl Store {
         if target != ctx.me() && !Self::may_grant_root(ctx) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
-        let c = self.client().await?;
+        let mut c = self.client().await?;
         self.invitable(&**c, ctx.tenant, target).await?;
         let cap = if target == ctx.me() { caller_expires } else { None };
-        self.insert_invitation(&**c, ctx.tenant, target, ctx.me(), hours, cap).await
+        let tx = c.transaction().await.map_err(db)?;
+        let issued = self.insert_invitation(&*tx, ctx.tenant, target, ctx.me(), hours, cap).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(issued)
     }
 
     /// Invite an account without rights check (command line: the first link for the first
     /// administrator).
     pub async fn create_invitation_unchecked(&self, tenant: Uuid, account: Uuid, ttl_hours: Option<i64>) -> Result<InvitationIssued> {
         let hours = check_invite_ttl(ttl_hours)?;
-        let c = self.client().await?;
+        let mut c = self.client().await?;
         self.invitable(&**c, tenant, account).await?;
-        self.insert_invitation(&**c, tenant, account, account, hours, None).await
+        let tx = c.transaction().await.map_err(db)?;
+        let issued = self.insert_invitation(&*tx, tenant, account, account, hours, None).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(issued)
     }
 
+    /// Record an invitation inside the open transaction `c`.
     async fn insert_invitation<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid, by: Uuid, hours: i64, cap: Option<DateTime<Utc>>) -> Result<InvitationIssued> {
         let secret = new_secret()?;
         let mut expires_at = Utc::now() + Duration::hours(hours);
         if let Some(cap) = cap {
             expires_at = expires_at.min(cap);
         }
-        let id: Uuid = c
-            .query_one(
-                "INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at, device_expires_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
-                &[&tenant, &account, &hash_token(&secret), &by, &expires_at, &cap],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
+        let vals = cr::values([
+            ("account", cr::id(account)),
+            ("createdBy", cr::id(by)),
+            ("expiresAt", cr::ts(expires_at)),
+            ("deviceExpiresAt", cap.map(cr::ts).unwrap_or(Value::Null)),
+        ]);
+        let id = CredWrite::new(tenant, by).create(c, &self.model, INVITATION, &hash_token(&secret), vals).await?;
         Ok(InvitationIssued { id, account, secret, expires_at })
     }
 
@@ -186,8 +194,10 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                "SELECT id, account, created_by, created_at, expires_at, used_at, revoked_at, expires_at <= now() FROM invitation \
-                 WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at DESC, id LIMIT 500",
+                &format!(
+                    "SELECT id, account, created_by, created_at, expires_at, used_at, revoked_at, expires_at <= now() FROM {INVITATIONS} i \
+                     WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at DESC, id LIMIT 500"
+                ),
                 &[&ctx.tenant, &filter],
             )
             .await
@@ -212,11 +222,19 @@ impl Store {
 
     /// Revoke an open invitation: one for the caller's account, or any with the right to grant rights.
     pub async fn revoke_invitation(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
-        let c = self.client().await?;
-        let owner: Option<Uuid> = c.query_opt("SELECT account FROM invitation WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id]).await.map_err(db)?.map(|r| r.get(0));
+        let mut c = self.client().await?;
+        let owner: Option<Uuid> = c.query_opt(&format!("SELECT account FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2"), &[&ctx.tenant, &id]).await.map_err(db)?.map(|r| r.get(0));
         match owner {
             Some(a) if a == ctx.me() || Self::may_grant_root(ctx) => {
-                c.execute("UPDATE invitation SET revoked_at=now() WHERE id=$1 AND used_at IS NULL AND revoked_at IS NULL", &[&id]).await.map_err(db)?;
+                let tx = c.transaction().await.map_err(db)?;
+                let mut w = CredWrite::new(ctx.tenant, ctx.me());
+                w.lock(&*tx, &[id]).await?;
+                // only an open one: a used invitation stays used
+                let open = tx.query_opt(&format!("SELECT 1 FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2 AND used_at IS NULL AND revoked_at IS NULL"), &[&ctx.tenant, &id]).await.map_err(db)?.is_some();
+                if open {
+                    w.revoke_invitations(&*tx, &self.model, &[id]).await?;
+                }
+                tx.commit().await.map_err(db)?;
                 Ok(())
             }
             _ => Err(BaseError::not_found("invitation.not_found", "not allowed or not found").with("id", id.to_string())),
@@ -232,16 +250,25 @@ impl Store {
         let hash = hash_token(secret.trim());
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        let row = tx
-            .query_opt(
-                "UPDATE invitation SET used_at=now() WHERE hash=$1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now() RETURNING id, tenant_id, account, device_expires_at",
-                &[&hash],
-            )
-            .await
-            .map_err(db)?;
+        // the invitation the hash belongs to, locked: of two redemptions at once the second waits
+        // and finds it used
+        let found = cr::by_hash(&*tx, &hash).await?.filter(|(_, kind, _)| kind == HASH_INVITATION);
+        let mut w = CredWrite::new(found.as_ref().map(|f| f.0).unwrap_or_default(), Uuid::nil());
+        let row = match found {
+            Some((tenant, _, id)) => {
+                w.lock(&*tx, &[id]).await?;
+                tx.query_opt(
+                    &format!("SELECT id, tenant_id, account, device_expires_at FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now()"),
+                    &[&tenant, &id],
+                )
+                .await
+                .map_err(db)?
+            }
+            None => None,
+        };
         let Some(row) = row else {
             let why = tx
-                .query_opt("SELECT used_at IS NOT NULL, revoked_at IS NOT NULL, expires_at <= now(), claim FROM invitation WHERE hash=$1", &[&hash])
+                .query_opt(&format!("SELECT used_at IS NOT NULL, revoked_at IS NOT NULL, expires_at <= now(), claim FROM {INVITATIONS} i WHERE hash=$1"), &[&hash])
                 .await
                 .map_err(db)?;
             // a claim (a secret of `i3cm claim new`, or anything that is no invitation secret)
@@ -271,7 +298,7 @@ impl Store {
         }
         let devices: i64 = tx
             .query_one(
-                "SELECT count(*) FROM token WHERE tenant_id=$1 AND account=$2 AND kind='device' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
+                &format!("SELECT count(*) FROM {TOKENS} t WHERE tenant_id=$1 AND account=$2 AND kind='device' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())"),
                 &[&tenant, &account],
             )
             .await
@@ -285,15 +312,13 @@ impl Store {
         if let Some(cap) = cap {
             expires_at = expires_at.min(cap);
         }
-        let device: Uuid = tx
-            .query_one(
-                "INSERT INTO token (hash, tenant_id, account, label, expires_at, kind) VALUES ($1,$2,$3,$4,$5,'device') RETURNING id",
-                &[&hash_token(&token), &tenant, &account, &name, &expires_at],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
-        tx.execute("UPDATE invitation SET device=$2 WHERE id=$1", &[&invitation, &device]).await.map_err(db)?;
+        // the invitation is used, the device made, in one transaction (a failure above leaves the
+        // invitation unused)
+        let now = w.now(&*tx).await?;
+        w.set(&*tx, &self.model, INVITATION, invitation, cr::values([("usedAt", cr::ts(now))])).await?;
+        let vals = cr::values([("account", cr::id(account)), ("kind", json!("device")), ("label", json!(name)), ("expiresAt", cr::ts(expires_at))]);
+        let device = w.create(&*tx, &self.model, TOKEN, &hash_token(&token), vals).await?;
+        w.set(&*tx, &self.model, INVITATION, invitation, cr::values([("device", cr::id(device))])).await?;
         let development: bool = tx.query_one("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         tx.commit().await.map_err(db)?;
         Ok(Redeemed { tenant, account, device, token, expires_at, development })
@@ -313,7 +338,7 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                "SELECT id, account, label, created_at, last_used, expires_at, revoked_at FROM token WHERE tenant_id=$1 AND account=$2 AND kind='device' ORDER BY created_at, id",
+                &format!("SELECT id, account, label, created_at, last_used, expires_at, revoked_at FROM {TOKENS} t WHERE tenant_id=$1 AND account=$2 AND kind='device' ORDER BY created_at, id"),
                 &[&ctx.tenant, &who],
             )
             .await
@@ -335,7 +360,7 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let owner: Option<Uuid> = tx
-            .query_opt("SELECT account FROM token WHERE tenant_id=$1 AND id=$2 AND ($3::text IS NULL OR kind=$3)", &[&ctx.tenant, &id, &kind])
+            .query_opt(&format!("SELECT account FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2 AND ($3::text IS NULL OR kind=$3)"), &[&ctx.tenant, &id, &kind])
             .await
             .map_err(db)?
             .map(|r| r.get(0));
@@ -343,11 +368,14 @@ impl Store {
             Some(a) if a == ctx.me() || Self::may_grant_root(ctx) => {}
             _ => return Err(BaseError::not_found(missing, "not allowed or not found").with("id", id.to_string()).with("kind", what)),
         }
+        // the token first, as orders lock what they change, then the administrators
+        let mut w = CredWrite::new(ctx.tenant, ctx.me());
+        w.lock(&*tx, &[id]).await?;
         crate::admin::lock_admins(&*tx, ctx.tenant).await?;
         if !self.keeps_admin_access(&*tx, ctx.tenant, id).await? {
             return Err(crate::admin::last_admin_error());
         }
-        tx.execute("UPDATE token SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL", &[&id]).await.map_err(db)?;
+        w.revoke_tokens(&*tx, &self.model, &[id]).await?;
         tx.commit().await.map_err(db)?;
         Ok(())
     }
@@ -357,7 +385,7 @@ impl Store {
     /// itself never blocks.
     pub(crate) async fn keeps_admin_access<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
         const VALID: &str = crate::admin::VALID_TOKEN;
-        let Some(row) = c.query_opt(&format!("SELECT account FROM token WHERE tenant_id=$1 AND id=$2 AND {VALID}"), &[&tenant, &id]).await.map_err(db)? else {
+        let Some(row) = c.query_opt(&format!("SELECT account FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2 AND {VALID}"), &[&tenant, &id]).await.map_err(db)? else {
             return Ok(true);
         };
         let account: Uuid = row.get(0);
@@ -368,7 +396,7 @@ impl Store {
             return Ok(true);
         }
         Ok(c
-            .query_opt(&format!("SELECT 1 FROM token WHERE tenant_id=$1 AND id<>$2 AND account = ANY($3) AND {VALID} LIMIT 1"), &[&tenant, &id, &admins])
+            .query_opt(&format!("SELECT 1 FROM {TOKENS} t WHERE tenant_id=$1 AND id<>$2 AND account = ANY($3) AND {VALID} LIMIT 1"), &[&tenant, &id, &admins])
             .await
             .map_err(db)?
             .is_some())

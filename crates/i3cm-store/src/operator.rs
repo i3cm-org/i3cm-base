@@ -17,6 +17,7 @@
 //!   operator pages reads only the catalog and is not audited.
 
 use crate::context::{db, Ctx};
+use crate::credentials::{self as cr, CredWrite, INVITATIONS, TOKENS};
 use crate::schema::type_table;
 use crate::tenant::{hash_token, Issued, TenantInit};
 use crate::{Auth, Store};
@@ -24,6 +25,7 @@ use chrono::{DateTime, Duration, Utc};
 use i3cm_core::catalog::Model;
 use i3cm_core::rights::Subject;
 use i3cm_core::{BaseError, ErrorKind, Result};
+use serde_json::json;
 use std::collections::HashMap;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -247,20 +249,26 @@ impl Store {
             let tx = c.transaction().await.map_err(db)?;
             tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-operator-sessions:' || ($1::uuid)::text, 0))", &[&ctx.me()]).await.map_err(db)?;
             // at most MAX_SESSIONS open: the oldest end first
-            tx.execute(
-                "UPDATE token SET revoked_at=now() WHERE id IN (SELECT id FROM token WHERE tenant_id=$1 AND account=$2 AND kind=$3 AND revoked_at IS NULL AND expires_at > now() ORDER BY created_at DESC, id OFFSET $4)",
-                &[&ctx.tenant, &ctx.me(), &SESSION_KIND, &(MAX_SESSIONS - 1)],
-            )
-            .await
-            .map_err(db)?;
-            let id = tx
-                .query_one(
-                    "INSERT INTO token (hash, tenant_id, account, label, expires_at, kind, parent) VALUES ($1,$2,$3,'operator session',$4,$5,$6) RETURNING id",
-                    &[&hash_token(&token), &ctx.tenant, &ctx.me(), &expires, &SESSION_KIND, &auth.token],
+            let older: Vec<Uuid> = tx
+                .query(
+                    &format!("SELECT id FROM {TOKENS} t WHERE tenant_id=$1 AND account=$2 AND kind=$3 AND revoked_at IS NULL AND expires_at > now() ORDER BY created_at DESC, id OFFSET $4"),
+                    &[&ctx.tenant, &ctx.me(), &SESSION_KIND, &(MAX_SESSIONS - 1)],
                 )
                 .await
                 .map_err(db)?
-                .get(0);
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            let mut w = CredWrite::new(ctx.tenant, ctx.me());
+            w.revoke_tokens(&*tx, &self.model, &older).await?;
+            let vals = cr::values([
+                ("account", cr::id(ctx.me())),
+                ("kind", json!(SESSION_KIND)),
+                ("label", json!("operator session")),
+                ("expiresAt", cr::ts(expires)),
+                ("parent", cr::id(auth.token)),
+            ]);
+            let id = w.create(&*tx, &self.model, cr::TOKEN, &hash_token(&token), vals).await?;
             tx.commit().await.map_err(db)?;
             id
         };
@@ -277,8 +285,10 @@ impl Store {
             return Err(denied().hint("send the operator session itself in Authorization; revoke other tokens with DELETE /v1/tokens/{id}"));
         }
         {
-            let c = self.client().await?;
-            c.execute("UPDATE token SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL", &[&auth.token]).await.map_err(db)?;
+            let mut c = self.client().await?;
+            let tx = c.transaction().await.map_err(db)?;
+            CredWrite::new(auth.tenant, auth.account).revoke_tokens(&*tx, &self.model, &[auth.token]).await?;
+            tx.commit().await.map_err(db)?;
         }
         self.operator_audit(caller, "operator.session_ended", &auth.token.to_string(), None).await?;
         Ok(auth.token)
@@ -330,7 +340,7 @@ impl Store {
             return Err(bad_hash("adminClaim is the SHA-256 of the administrator's secret: 64 hexadecimal digits"));
         }
         let c = self.client().await?;
-        if c.query_opt("SELECT 1 FROM invitation WHERE hash=$1", &[&claim]).await.map_err(db)?.is_some() {
+        if cr::by_hash(&**c, &claim).await?.is_some() {
             return Err(bad_hash("this hash was given before; the administrator creates a new secret"));
         }
         Ok(claim)
@@ -344,13 +354,18 @@ impl Store {
             OperatorCaller::Person { ctx, .. } => ctx.me(),
             OperatorCaller::Secret | OperatorCaller::Host => Uuid::nil(),
         };
-        let c = self.client().await?;
-        c.execute("INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at, claim) VALUES ($1,$2,$3,$4,$5,true)", &[&tenant, &account, &claim, &by, &expires])
-            .await
-            .map_err(|e| match e.as_db_error().map(|d| d.code().code().to_string()) {
-                Some(code) if code == "23505" => bad_hash("this hash was given before; the administrator creates a new secret"),
-                _ => db(e),
-            })?;
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let vals = cr::values([("account", cr::id(account)), ("createdBy", cr::id(by)), ("expiresAt", cr::ts(expires)), ("claim", json!(true))]);
+        // a hash given before (also by a concurrent call) meets the key of `token_hash`
+        match CredWrite::new(tenant, by).create(&*tx, &self.model, cr::INVITATION, claim, vals).await {
+            Ok(_) => {}
+            Err(e) if e.error_id == "value.not_unique" && e.params.get("constraint").and_then(|v| v.as_str()) == Some("token_hash_pkey") => {
+                return Err(bad_hash("this hash was given before; the administrator creates a new secret"));
+            }
+            Err(e) => return Err(e),
+        }
+        tx.commit().await.map_err(db)?;
         Ok(expires)
     }
 
@@ -371,12 +386,17 @@ impl Store {
         let account: Uuid = {
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
-            let rows = tx.query("SELECT account, used_at IS NOT NULL FROM invitation WHERE tenant_id=$1 AND claim FOR UPDATE", &[&tenant]).await.map_err(db)?;
-            if rows.is_empty() || rows.iter().any(|r| r.get::<_, bool>(1)) {
+            let claims = format!("SELECT id, account, used_at IS NOT NULL FROM {INVITATIONS} i WHERE tenant_id=$1 AND claim ORDER BY id");
+            let ids: Vec<Uuid> = tx.query(&claims, &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+            let mut w = CredWrite::new(tenant, Uuid::nil());
+            w.lock(&*tx, &ids).await?;
+            // read again under the locks: a redemption meanwhile wins
+            let rows = tx.query(&claims, &[&tenant]).await.map_err(db)?;
+            if rows.is_empty() || rows.iter().any(|r| r.get::<_, bool>(2)) {
                 return Err(claim_redeemed().with("tenant", tenant.to_string()));
             }
-            let account: Uuid = rows[0].get(0);
-            tx.execute("UPDATE invitation SET revoked_at=now() WHERE tenant_id=$1 AND claim AND revoked_at IS NULL", &[&tenant]).await.map_err(db)?;
+            let account: Uuid = rows[0].get(1);
+            w.revoke_invitations(&*tx, &self.model, &ids).await?;
             tx.commit().await.map_err(db)?;
             account
         };
