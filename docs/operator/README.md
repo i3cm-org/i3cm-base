@@ -30,6 +30,17 @@ docker compose -f deploy/compose.yaml up -d --build
 docker compose -f deploy/compose.yaml exec server i3cm-server init-tenant acme
 ```
 
+Each release from 0.12.1 on also publishes the image as `ghcr.io/i3cm-org/i3cm-base:<version>`
+(linux/amd64), signed with cosign; check it with cosign v2 (v3 looks for the signature
+elsewhere) against `cosign.pub` from the tagged state of the repository before running it:
+
+```sh
+cosign verify --key cosign.pub --insecure-ignore-tlog ghcr.io/i3cm-org/i3cm-base:0.12.1
+```
+
+To run the published image instead of building, replace `build:` of the service `server` in
+`deploy/compose.yaml` by `image: ghcr.io/i3cm-org/i3cm-base:<version>`.
+
 The server runs as user `i3cm` (uid 10001). Installed modules and contents are state: the compose files
 keep the modules directory on the volume `modules` (`/var/lib/i3cm/modules`) and the file store on the
 volume `data` (`/var/lib/i3cm/data`), so both survive a new container. When you run the image
@@ -164,19 +175,19 @@ The mandatory modules come with the image. At start the server copies them into 
 when they are missing there, or when the copy there came from an older image (all files of the module
 are compared); a version the operator installed over them, or a copy that did not come from an image,
 is kept (the log says so: `bundled modules: …`), unless the image brings a higher version of the
-module (from 0.12.1 on): then the image's version replaces it, and the log names both versions
+module (from 0.12.2 on): then the image's version replaces it, and the log names both versions
 (`bundled modules: studio: replaced version 0.3.1 installed by the operator with the image's version
 0.4.0`). Versions are compared by semantic versioning, a pre-release below its release
 (`0.3.1` < `0.4.0-pre.2` < `0.4.0`); a module without a version on either side is kept. A new
 image therefore updates the bundled modules without touching modules you installed in the same or a
 higher version.
 
-A module can name the smallest kernel version it runs on (`minKernel`, from 0.12.1 on). An older
+A module can name the smallest kernel version it runs on (`minKernel`, from 0.12.2 on). An older
 kernel refuses to install it (`module.kernel_too_old`) and, if its files are in the modules
 directory anyway, leaves it out at the start (with every module that requires it) and starts with the
 others; the log names it, and `GET /v1/modules` lists it with `"loaded": false` and the error. The same holds for a module part this
 kernel cannot read at all (`module.bad_part`), for instance one written for a later kernel.
-Kernels before 0.12.1 do not know `minKernel` and would load such a module. A module that is
+Kernels before 0.12.2 do not know `minKernel` and would load such a module. A module that is
 mandatory in development tenants only (`"mandatory": "development"`) is refused by them on install,
 because they read `mandatory` as true or false only; do not copy its files into their modules
 directory by hand, they stop at the start on a part they cannot read.

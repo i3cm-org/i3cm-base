@@ -321,7 +321,7 @@ object the identity cannot read.
 ```ts
 export const module = { name: "example", requires: ["base"], version: "1.1.0" };  // mandatory: true for kernel-delivered
                                                                     // modules, developmentOnly: true for tools such as the studio,
-                                                                    // minKernel: "0.12.1" for the smallest kernel it runs on
+                                                                    // minKernel: "0.12.2" for the smallest kernel it runs on
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["writer"] } ];
 export const operations: OperationDef[] = [ { name: "greet" }, { name: "stamp", impersonates: ["system"] } ];
 export const hooks: HookDef[] = [
@@ -568,14 +568,14 @@ A tenant has the base and the mandatory modules from its creation. In `module.ts
 development tenant (in a new one from its creation, in an existing one after the next module sync)
 and in no other tenant; such a module also declares `developmentOnly: true` (`typecat` refuses it
 otherwise, `typecat.mandatory`), so that it cannot be activated elsewhere (`module.development_only`).
-`typecat` writes the word `"development"` into the catalog; kernels before 0.12.1 read `mandatory`
+`typecat` writes the word `"development"` into the catalog; kernels before 0.12.2 read `mandatory`
 as true or false only and refuse to install such a package.
 
 `minKernel` names the smallest kernel version the module runs on, as `MAJOR.MINOR.PATCH`
 (`typecat.min_kernel` otherwise); `typecat` copies it into the catalog. A kernel older than that
 refuses to install the package (`module.kernel_too_old`) and leaves the module out at start if its
 files are there anyway (with the modules that require it); the start goes on. A pre-release kernel
-counts as its release. Kernels before 0.12.1 do not know the field and ignore it.
+counts as its release. Kernels before 0.12.2 do not know the field and ignore it.
 
 Other installed modules are
 activated by the tenant administrator: `POST /v1/modules/{name}/activate` checks that required

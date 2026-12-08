@@ -4,15 +4,15 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.1 (unreleased)
+## 0.12.2 (unreleased)
 
 - **Modules mandatory in development tenants:** `mandatory: "development"` in `module.ts` makes a
   module active in every development tenant (from its creation, or after the next module sync for
   an existing one) and in no other tenant; it needs `developmentOnly: true` as well
   (`typecat.mandatory`). `typecat` writes the word into the catalog, and `GET /v1/modules` gives
-  `mandatory` as `true`, `false` or `"development"`. Kernels before 0.12.1 refuse to install such a
+  `mandatory` as `true`, `false` or `"development"`. Kernels before 0.12.2 refuse to install such a
   package.
-- **Smallest kernel version:** `minKernel: "0.12.1"` in `module.ts` names the oldest kernel a module
+- **Smallest kernel version:** `minKernel: "0.12.2"` in `module.ts` names the oldest kernel a module
   runs on (`typecat.min_kernel` unless `MAJOR.MINOR.PATCH`). An older kernel refuses to install the
   package (`module.kernel_too_old`) and leaves the module out at start, with the modules that
   require it, instead of stopping. A module part the kernel cannot read at all (`module.bad_part`)
@@ -32,6 +32,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `modeOf`, `languageOf` and `referenceSnippet` from `@i3cm/ui`, and the declarations type the
   frame's `<base-code-editor>`, `<base-diagram>` and `<base-issue-list>`. The editor's background is
   the CSS variable `--ce-bg`, part of its contract.
+
+## 0.12.1 (2026-12-08)
+
+- **Published image:** a release tag builds the server image and publishes it as
+  `ghcr.io/i3cm-org/i3cm-base:<version>`, signed with cosign (`cosign.pub` in the repository),
+  with a GitHub release.
 - **Generators no longer rest over passing conflicts:** a run that meets `lock.held`,
   `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is logged as `conflict` and
   does not count toward the three failures that put a generator to rest. Occurrences of a module that
