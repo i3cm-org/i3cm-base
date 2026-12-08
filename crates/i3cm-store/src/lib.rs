@@ -431,7 +431,9 @@ impl Store {
             .query_opt(
                 "SELECT tenant_id, account, id, expires_at, revoked_at IS NOT NULL, expires_at IS NOT NULL AND expires_at <= now(), \
                  last_used IS NULL OR last_used < now() - interval '1 minute', \
-                 coalesce(last_used, created_at) < now() - interval '90 days', kind, from_session FROM token WHERE hash=$1",
+                 coalesce(last_used, created_at) < now() - interval '90 days', kind, from_session, \
+                 parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM token p WHERE p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())) \
+                 FROM token WHERE hash=$1",
                 &[&hash],
             )
             .await
@@ -442,6 +444,10 @@ impl Store {
         }
         if row.get::<_, bool>(5) {
             return Err(unauth("auth.expired_token", "the token has expired"));
+        }
+        if row.get::<_, bool>(10) {
+            // an operator session ends with the token it was opened with
+            return Err(unauth("auth.revoked_token", "the token this session was opened with was revoked or has expired"));
         }
         if row.get::<_, bool>(7) {
             // unused for 90 days: the token lapses

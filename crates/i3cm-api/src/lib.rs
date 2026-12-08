@@ -95,7 +95,7 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
     let auth = s.authenticate(&token).await?;
     // an operator session counts only at the operator routes
     if auth.kind == i3cm_store::operator::SESSION_KIND {
-        return Err(BaseError::new(ErrorKind::Unauthenticated, "auth.operator_session", "an operator session is valid only at the operator routes (/v1/operator/...)").into());
+        return Err(BaseError::new(ErrorKind::Unauthenticated, "auth.operator_session", "an operator session is valid only at /v1/operator/session, /v1/operator/tenants and /v1/operator/ui/pages").into());
     }
     let ctx = s.ctx(auth.tenant, auth.account).await?;
     let lang = s.i18n.pick(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));

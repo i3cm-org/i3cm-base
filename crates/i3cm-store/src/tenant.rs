@@ -66,7 +66,7 @@ impl Store {
         time_zone: Option<&str>,
     ) -> Result<TenantInit> {
         let made = self.setup_tenant(name, admin_login, development, time_zone, false).await?;
-        self.with_start_token(made).await
+        self.with_start_token_or_undo(name, made).await
     }
 
     /// Create the operator tenant of the instance (`init-tenant --operator`): a tenant like any
@@ -74,13 +74,22 @@ impl Store {
     /// `base:operator`. A second one is `operator.exists`.
     pub async fn init_operator_tenant(&self, name: &str, admin_login: &str, time_zone: Option<&str>) -> Result<TenantInit> {
         let made = self.setup_tenant(name, admin_login, false, time_zone, true).await?;
-        self.with_start_token(made).await
+        self.with_start_token_or_undo(name, made).await
     }
 
-    /// The first token of a new tenant: a start key, valid for one day.
-    async fn with_start_token(&self, mut made: TenantInit) -> Result<TenantInit> {
-        made.token = self.create_token_unchecked(made.tenant, made.admin_account, Some(INIT_TOKEN_TTL_DAYS)).await?.token;
-        Ok(made)
+    /// The first token of a new tenant: a start key, valid for one day. Without it nobody gets in:
+    /// when it cannot be issued, the tenant is removed again.
+    async fn with_start_token_or_undo(&self, name: &str, mut made: TenantInit) -> Result<TenantInit> {
+        match self.create_token_unchecked(made.tenant, made.admin_account, Some(INIT_TOKEN_TTL_DAYS)).await {
+            Ok(t) => {
+                made.token = t.token;
+                Ok(made)
+            }
+            Err(e) => {
+                self.undo_tenant(name).await;
+                Err(e)
+            }
+        }
     }
 
     /// Create a tenant without any token (`token` stays empty): root room, module rooms and
@@ -124,96 +133,113 @@ impl Store {
             self.mark_index_built(&*tx, tenant, root, txn).await?;
             tx.commit().await.map_err(db)?;
         }
-        let mut ctx = Ctx {
-            tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil() },
-            root,
-            inactive: Default::default(),
-            development,
-            operator,
-            time_zone: time_zone.map(String::from),
-            search_configs: None,
-            order: Default::default(),
-        };
-        let mut ops = vec![];
-        ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into(), same_rooms_as: None, same_whole_as: None });
-        ops.push(Op::Create {
-            local: Some("admin".into()),
-            room: None,
-            types: [("base:Person".into(), attrs(json!({"lastName": admin_login}))), ("base:PersonAccount".into(), attrs(json!({"login": admin_login})))].into(),
-            same_rooms_as: None,
-            same_whole_as: None,
-        });
-        ops.push(Op::Create { local: Some("m".into()), room: None, types: [("base:GroupMembership".into(), Map::new())].into(), same_rooms_as: None, same_whole_as: None });
-        ops.push(Op::Link { reference: "base:GroupMembership.group".into(), from: "m".into(), to: "admins".into(), rank: None });
-        ops.push(Op::Link { reference: "base:GroupMembership.member".into(), from: "m".into(), to: "admin".into(), rank: None });
-        let res = self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
-        let created: BTreeMap<String, Uuid> = res.created;
+        // from here on the tenant exists: a step that fails removes it again, so that a retry
+        // under the same name (or a second `--operator`) is not blocked by a half-made tenant
+        let res: Result<TenantInit> = async {
+            let mut ctx = Ctx {
+                tenant,
+                subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil() },
+                root,
+                inactive: Default::default(),
+                development,
+                operator,
+                time_zone: time_zone.map(String::from),
+                search_configs: None,
+                order: Default::default(),
+            };
+            let mut ops = vec![];
+            ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into(), same_rooms_as: None, same_whole_as: None });
+            ops.push(Op::Create {
+                local: Some("admin".into()),
+                room: None,
+                types: [("base:Person".into(), attrs(json!({"lastName": admin_login}))), ("base:PersonAccount".into(), attrs(json!({"login": admin_login})))].into(),
+                same_rooms_as: None,
+                same_whole_as: None,
+            });
+            ops.push(Op::Create { local: Some("m".into()), room: None, types: [("base:GroupMembership".into(), Map::new())].into(), same_rooms_as: None, same_whole_as: None });
+            ops.push(Op::Link { reference: "base:GroupMembership.group".into(), from: "m".into(), to: "admins".into(), rank: None });
+            ops.push(Op::Link { reference: "base:GroupMembership.member".into(), from: "m".into(), to: "admin".into(), rank: None });
+            let res = self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
+            let created: BTreeMap<String, Uuid> = res.created;
 
-        // the rooms (park rooms included) and profiles of the default modules, as the kernel
-        {
-            let _turn = self.write_turn(tenant).await;
-            let mut sess = self.begin(&ctx, &crate::session::Audit { module: None, function: Some("setup".into()), tool: None }).await?;
-            let res = async {
-                // a module sync of another instance may have reached the new tenant first: the
-                // rooms and profiles it wrote stay as it wrote them; the tenant clock row (written by
-                // the order above) is locked first so that such a sync has committed or waits
-                sess.client().execute("SELECT seq FROM tenant_clock WHERE tenant_id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
-                let mut have: HashMap<String, Uuid> =
-                    sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
-                    self.ensure_module_rooms(&mut sess, &mut ctx, m, root, &mut have).await?;
-                }
-                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
-                    for profile in &m.profiles {
-                        let exists = sess.client().query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &profile.name]).await.map_err(db)?.is_some();
-                        if exists {
-                            continue;
+            // the rooms (park rooms included) and profiles of the default modules, as the kernel
+            {
+                let _turn = self.write_turn(tenant).await;
+                let mut sess = self.begin(&ctx, &crate::session::Audit { module: None, function: Some("setup".into()), tool: None }).await?;
+                let res = async {
+                    // a module sync of another instance may have reached the new tenant first: the
+                    // rooms and profiles it wrote stay as it wrote them; the tenant clock row (written by
+                    // the order above) is locked first so that such a sync has committed or waits
+                    sess.client().execute("SELECT seq FROM tenant_clock WHERE tenant_id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
+                    let mut have: HashMap<String, Uuid> =
+                        sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
+                        self.ensure_module_rooms(&mut sess, &mut ctx, m, root, &mut have).await?;
+                    }
+                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
+                        for profile in &m.profiles {
+                            let exists = sess.client().query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &profile.name]).await.map_err(db)?.is_some();
+                            if exists {
+                                continue;
+                            }
+                            let rights = profile_rows(m, profile, root, &have)?;
+                            write_profile(sess.client(), tenant, profile, &rights).await?;
                         }
-                        let rights = profile_rows(m, profile, root, &have)?;
-                        write_profile(sess.client(), tenant, profile, &rights).await?;
+                    }
+                    // their records as objects (the module sync that follows adds versions and carriers)
+                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
+                        self.mirror_module(&mut sess, &mut ctx, m).await?;
+                    }
+                    sess.mark_wrote();
+                    Ok::<_, BaseError>(())
+                }
+                .await;
+                match res {
+                    Ok(()) => {
+                        sess.finish(self, &mut ctx, true).await?;
+                    }
+                    Err(e) => {
+                        sess.abort().await;
+                        return Err(e);
                     }
                 }
-                // their records as objects (the module sync that follows adds versions and carriers)
-                for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
-                    self.mirror_module(&mut sess, &mut ctx, m).await?;
-                }
-                sess.mark_wrote();
-                Ok::<_, BaseError>(())
             }
-            .await;
-            match res {
-                Ok(()) => {
-                    sess.finish(self, &mut ctx, true).await?;
-                }
-                Err(e) => {
-                    sess.abort().await;
-                    return Err(e);
-                }
+            let admins = created["admins"];
+            // the group "admins" gets the guardian profile: an assignment in the root
+            self.execute(&mut ctx, &Order { dry_run: false, ops: crate::order::assignment_ops("a", "base:admin", admins, None), ..Default::default() }).await?;
+            let admin = created["admin"];
+            // the operator tenant: its first person holds `base:operator`, assigned to the person at
+            // the root (never to a group)
+            if operator {
+                let ops = crate::order::assignment_ops("o", crate::operator::OPERATOR_PROFILE, admin, Some(root));
+                self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
             }
-        }
-        let admins = created["admins"];
-        // the group "admins" gets the guardian profile: an assignment in the root
-        self.execute(&mut ctx, &Order { dry_run: false, ops: crate::order::assignment_ops("a", "base:admin", admins, None), ..Default::default() }).await?;
-        let admin = created["admin"];
-        // the operator tenant: its first person holds `base:operator`, assigned to the person at
-        // the root (never to a group)
-        if operator {
-            let ops = crate::order::assignment_ops("o", crate::operator::OPERATOR_PROFILE, admin, Some(root));
-            self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
-        }
-        // the first token is a start key: valid for one day
-        // carriers (agent accounts) of the mandatory modules, and anything else their definition needs;
-        // a failure here does not undo the tenant: the sync is repeated at every server start
-        let mut warnings = vec![];
-        match self.sync_new_tenant(tenant).await {
-            Ok(s) => {
-                warnings.extend(s.warnings);
-                warnings.extend(s.failed.iter().map(|e| format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))));
+            // the first token is a start key: valid for one day
+            // carriers (agent accounts) of the mandatory modules, and anything else their definition needs;
+            // a failure here does not undo the tenant: the sync is repeated at every server start
+            let mut warnings = vec![];
+            match self.sync_new_tenant(tenant).await {
+                Ok(s) => {
+                    warnings.extend(s.warnings);
+                    warnings.extend(s.failed.iter().map(|e| format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))));
+                }
+                Err(e) => warnings.push(format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))),
             }
-            Err(e) => warnings.push(format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))),
+            Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token: String::new(), warnings })
         }
-        Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token: String::new(), warnings })
+        .await;
+        if res.is_err() {
+            self.undo_tenant(name).await;
+        }
+        res
+    }
+
+    /// Remove a tenant whose creation failed half-way (the whole of it, as `purge-tenant` does;
+    /// recorded in the purge log). A failure here is logged: the operator purges by hand.
+    pub(crate) async fn undo_tenant(&self, name: &str) {
+        if let Err(e) = self.purge_tenant(name, Some(name), "kernel: undo of a failed tenant creation").await {
+            tracing::error!(tenant = name, error = %e, "removing a half-made tenant failed; remove it with purge-tenant");
+        }
     }
 
     /// Name of a tenant (`GET /v1/me` reports it so that tools can check where they write).

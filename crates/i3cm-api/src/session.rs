@@ -76,20 +76,41 @@ pub struct Solo {
     /// `I3CM_PUBLIC_URL` is `http://localhost` or `http://127.0.0.1` (with or without port): people
     /// of every tenant sign in over plain HTTP, the device cookie goes without `Secure`.
     pub on: bool,
-    /// `I3CM_SOLO_PEERS`: the networks a cookie sign-in may come from (addresses or CIDR ranges).
+    /// `I3CM_SOLO_PEERS`: the networks a cookie sign-in may come from (addresses or CIDR ranges,
+    /// comma separated; `*`: any peer).
     pub peers: Option<String>,
-    /// The server runs in a container: without `peers` the peer is not checked (it is the
-    /// container runtime's address, never loopback).
+    /// The server runs in a container: the peer is the container runtime's address, never
+    /// loopback, so without `peers` every cookie sign-in is refused.
     pub container: bool,
 }
 
 static SOLO: std::sync::RwLock<Option<Solo>> = std::sync::RwLock::new(None);
 
 /// Whether a public URL is a local plain-HTTP address: `http://localhost` or `http://127.0.0.1`,
-/// with or without port and path.
+/// with or without port and path; never with user information (`http://localhost:80@host`).
 pub fn is_solo_url(url: &str) -> bool {
     let u = url.trim().to_ascii_lowercase();
-    ["http://localhost", "http://127.0.0.1"].iter().any(|p| u.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/')))
+    ["http://localhost", "http://127.0.0.1"].iter().any(|p| {
+        u.strip_prefix(p).is_some_and(|rest| {
+            let authority_rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let port_ok = authority_rest.is_empty() || authority_rest.strip_prefix(':').is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()));
+            port_ok && (rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
+        })
+    })
+}
+
+impl Solo {
+    /// Whether a cookie sign-in from `peer` may count: in `I3CM_SOLO_PEERS` (`*`: any); without
+    /// it, loopback outside a container and nothing inside one (fail closed).
+    pub fn peer_allowed(&self, peer: Option<IpAddr>) -> bool {
+        match (&self.peers, peer) {
+            (Some(list), _) if list.trim() == "*" => true,
+            (Some(list), Some(p)) => in_list(list, p),
+            (Some(_), None) => false,
+            (None, Some(p)) => !self.container && p.is_loopback(),
+            (None, None) => false,
+        }
+    }
 }
 
 impl Solo {
@@ -136,23 +157,17 @@ fn not_local() -> BaseError {
 }
 
 /// On a single-user installation over local HTTP, a sign-in by the device cookie (and redeeming
-/// an invitation, which sets it) counts only from this machine: the `Host` header names it, and
-/// the peer is in `I3CM_SOLO_PEERS` (or, without it and outside a container, loopback);
-/// otherwise `signin.not_local`. Requests with a bearer token are not affected.
+/// an invitation, which sets it, whatever else the request carries) counts only from this
+/// machine: the `Host` header names it, and the peer is allowed ([`Solo::peer_allowed`]);
+/// otherwise `signin.not_local`. Other requests with a bearer token are not affected.
 pub async fn solo_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let s = solo();
     if s.on {
         let h = req.headers();
-        let cookie_sign_in = !has_bearer(h) && (cookie_token(h).is_some() || req.uri().path() == "/v1/invitations/redeem");
+        let cookie_sign_in = req.uri().path() == "/v1/invitations/redeem" || (!has_bearer(h) && cookie_token(h).is_some());
         if cookie_sign_in {
             let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
-            let peer_ok = match (&s.peers, peer) {
-                (Some(list), Some(p)) => in_list(list, p),
-                (Some(_), None) => false,
-                (None, Some(p)) => s.container || p.is_loopback(),
-                (None, None) => s.container,
-            };
-            if !local_host(h) || !peer_ok {
+            if !local_host(h) || !s.peer_allowed(peer) {
                 return ApiError::from(not_local()).into_response();
             }
         }

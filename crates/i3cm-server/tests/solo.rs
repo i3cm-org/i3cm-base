@@ -36,6 +36,9 @@ async fn people_sign_in_over_local_http_from_this_machine_only() {
     assert!(std::env::var_os("I3CM_ALLOW_DEVELOPMENT").is_none(), "no development switch for a single-user installation");
     assert!(i3cm_api::session::is_solo_url("http://localhost:8480") && i3cm_api::session::is_solo_url("http://127.0.0.1") && i3cm_api::session::is_solo_url("http://localhost/"));
     assert!(!i3cm_api::session::is_solo_url("https://localhost:8480") && !i3cm_api::session::is_solo_url("http://localhost.example.org") && !i3cm_api::session::is_solo_url("http://example.org"));
+    for userinfo in ["http://localhost:80@example.org", "http://localhost:x@example.org/", "http://127.0.0.1:8480@evil"] {
+        assert!(!i3cm_api::session::is_solo_url(userinfo), "{userinfo}");
+    }
     let db = EmbeddedDb::start(None).await.unwrap();
     let url = db.database("solo_test").await.unwrap();
     let model = i3cm_server::load_catalog(&i3cm_server::test_catalog()).unwrap();
@@ -57,6 +60,9 @@ async fn people_sign_in_over_local_http_from_this_machine_only() {
     // signed in over HTTP, with the cookie without Secure
     let secret = invite("localhost:8480").await;
     let (st, _, v) = call(&base, "POST", "/v1/invitations/redeem", "example.org", Some(json!({"secret": secret})), None, None).await;
+    assert_eq!((st, err(&v)), (403, "signin.not_local"), "{v}");
+    // a bearer header of any kind does not take redeeming past the check
+    let (st, _, v) = call(&base, "POST", "/v1/invitations/redeem", "example.org", Some(json!({"secret": secret})), Some("bogus"), None).await;
     assert_eq!((st, err(&v)), (403, "signin.not_local"), "{v}");
     let (st, h, v) = call(&base, "POST", "/v1/invitations/redeem", "localhost:8480", Some(json!({"secret": secret})), None, None).await;
     assert_eq!(st, 200, "{v}");
@@ -83,6 +89,16 @@ async fn people_sign_in_over_local_http_from_this_machine_only() {
     let (st, _, v) = call(&base, "GET", "/v1/me", "kern:8480", None, Some(&t.token), None).await;
     assert_eq!(st, 200, "{v}");
     set_solo(Some(Solo { on: true, peers: Some("127.0.0.0/8".into()), container: true }));
+    let (st, _, v) = call(&base, "GET", "/v1/me", "localhost:8480", None, None, Some(&cookie)).await;
+    assert_eq!(st, 200, "{v}");
+    // in a container without I3CM_SOLO_PEERS the peer cannot be told apart: refused (fail closed);
+    // `*` lets any peer through on purpose
+    set_solo(Some(Solo { on: true, peers: None, container: true }));
+    let (st, _, v) = call(&base, "GET", "/v1/me", "localhost:8480", None, None, Some(&cookie)).await;
+    assert_eq!((st, err(&v)), (403, "signin.not_local"), "{v}");
+    let (st, _, v) = call(&base, "GET", "/v1/me", "kern:8480", None, Some(&t.token), None).await;
+    assert_eq!(st, 200, "{v}");
+    set_solo(Some(Solo { on: true, peers: Some("*".into()), container: true }));
     let (st, _, v) = call(&base, "GET", "/v1/me", "localhost:8480", None, None, Some(&cookie)).await;
     assert_eq!(st, 200, "{v}");
 

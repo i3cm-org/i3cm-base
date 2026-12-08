@@ -189,7 +189,7 @@ pub fn operator_router(op: Operator) -> axum::Router {
     use axum::Json;
     use serde_json::{json, Value};
     fn ok(op: &Operator, h: &HeaderMap) -> bool {
-        h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| {
+        h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).is_some_and(|t| {
             // constant-time comparison of the root secret
             t.len() == op.token.len() && t.bytes().zip(op.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
         })
@@ -262,7 +262,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
     /// Jobs kept for their status; the oldest finished ones go first.
     const JOBS_KEPT: usize = 100;
     fn ok(st: &St, h: &HeaderMap) -> bool {
-        h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| {
+        h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).is_some_and(|t| {
             t.len() == st.token.len() && t.bytes().zip(st.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
         })
     }

@@ -141,6 +141,10 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// A new claim for a tenant created through the operator routes whose claim nobody redeemed
+    /// (expired or lost): the open claims end; prints the new expiry. HASH: the SHA-256 the future
+    /// administrator printed with `i3cm claim new`
+    NewClaim { tenant: String, hash: String },
     /// What the operator may add (online office, tools for drones): writes Compose overlays and
     /// settings, starts nothing
     Offers {
@@ -257,40 +261,53 @@ enum WorkerCmd {
     },
 }
 
-/// A file for a secret (`--out`): created new with mode 0600 before anything else is done; an
-/// existing file is left as it is and stops the command.
+/// `--out`: the secret goes into a temporary file (mode 0600) beside the target, which is linked
+/// to the target only once it is written completely; an existing target is never overwritten,
+/// and a command that fails leaves nothing behind.
 struct SecretFile {
     path: PathBuf,
+    tmp: PathBuf,
     file: Option<std::fs::File>,
 }
 
 impl SecretFile {
     fn create(path: &std::path::Path) -> Result<SecretFile> {
         use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => anyhow::anyhow!("{} exists: it is not overwritten; name a new file or remove it first", path.display()),
-            _ => anyhow::anyhow!("cannot create {}: {e}", path.display()),
-        })?;
-        Ok(SecretFile { path: path.to_path_buf(), file: Some(file) })
+        let exists = || anyhow::anyhow!("{} exists: it is not overwritten; name a new file or remove it first", path.display());
+        if path.symlink_metadata().is_ok() {
+            return Err(exists());
+        }
+        let name = path.file_name().ok_or_else(|| anyhow::anyhow!("{}: name a file", path.display()))?.to_string_lossy().to_string();
+        let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| anyhow::anyhow!("cannot create a file beside {}: {e}", path.display()))?;
+        Ok(SecretFile { path: path.to_path_buf(), tmp, file: Some(file) })
     }
 
-    /// Write the secret (one line) and keep the file.
-    fn write(mut self, secret: &str) -> Result<PathBuf> {
+    /// Write the secret (one line) and put the file in place. When that fails, nothing is left
+    /// behind and the secret is lost: the error says how to get a new one.
+    fn write(mut self, secret: &str, again: &str) -> Result<PathBuf> {
         use std::io::Write;
-        let mut f = self.file.take().expect("open");
-        f.write_all(secret.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-        Ok(self.path.clone())
+        let res = (|| -> std::io::Result<()> {
+            let f = self.file.as_mut().expect("open");
+            f.write_all(secret.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            // a link does not replace an existing file (a rename would)
+            std::fs::hard_link(&self.tmp, &self.path)
+        })();
+        match res {
+            Ok(()) => Ok(self.path.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(anyhow::anyhow!("{} appeared meanwhile and is not overwritten; the secret was not saved: {again}", self.path.display())),
+            Err(e) => Err(anyhow::anyhow!("writing {} failed ({e}); the secret was not saved: {again}", self.path.display())),
+        }
     }
 }
 
 impl Drop for SecretFile {
-    /// A file left unwritten (the command failed) is removed again.
+    /// The temporary file goes in any case (after a successful write the target keeps the content).
     fn drop(&mut self) {
-        if self.file.take().is_some() {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        self.file.take();
+        let _ = std::fs::remove_file(&self.tmp);
     }
 }
 
@@ -433,10 +450,16 @@ async fn main() -> Result<()> {
             if i3cm_api::session::dev_http() {
                 tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
             }
-            if i3cm_api::session::solo().on {
+            let solo = i3cm_api::session::solo();
+            if solo.on {
                 tracing::warn!(
-                    "I3CM_PUBLIC_URL is a local http address (solo-http): people sign in over plain HTTP from this machine only; the server does not bind to loopback itself, keep its port unreachable from the network (i3cm-start binds it to loopback)"
+                    "I3CM_PUBLIC_URL is a local http address (solo-http): people sign in over plain HTTP from this machine only; the server does not bind to loopback itself, keep its port unreachable from the network (publish it as 127.0.0.1:8480:8480; i3cm-start does)"
                 );
+                if solo.container && solo.peers.is_none() {
+                    tracing::warn!(
+                        "solo-http in a container without I3CM_SOLO_PEERS: every sign-in through the browser is refused (signin.not_local), because the server cannot tell this machine from others here; publish the port on 127.0.0.1 only and set I3CM_SOLO_PEERS to the address its connections arrive from (the bridge network, for example 172.16.0.0/12)"
+                    );
+                }
             }
             // online office: with a discovery URL the WOPI host is on; proof keys in `enforce`
             // need the external base URL, so a missing one stops the start
@@ -455,7 +478,8 @@ async fn main() -> Result<()> {
                 Ok(_) if cli.modules_dir.is_none() => anyhow::bail!(
                     "I3CM_OPERATOR_TOKEN is set but no modules directory: set I3CM_MODULES_DIR (the operator surface installs modules there) or unset I3CM_OPERATOR_TOKEN"
                 ),
-                Ok(t) => Some(t),
+                // compared without surrounding spaces, as every presented bearer is
+                Ok(t) => Some(t.trim().to_string()),
                 Err(_) => None,
             };
             if let Some(dir) = &cli.modules_dir {
@@ -675,7 +699,7 @@ async fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut v = serde_json::to_value(&init)?;
             if let Some(f) = file {
-                let path = f.write(&init.token)?;
+                let path = f.write(&init.token, &format!("issue a token with `i3cm-server create-token {name} {admin}` or a link with `i3cm-server invite {name} {admin}`"))?;
                 if let Some(o) = v.as_object_mut() {
                     o.remove("token");
                 }
@@ -694,7 +718,7 @@ async fn main() -> Result<()> {
             let issued = store.create_token_unchecked(t, a, ttl).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             match file {
                 Some(f) => {
-                    let path = f.write(&issued.token)?;
+                    let path = f.write(&issued.token, "issue a new token with create-token and revoke the lost one (GET /v1/tokens lists it)")?;
                     println!("{}", serde_json::json!({"id": issued.id, "expiresAt": issued.expires_at, "tokenFile": path}));
                 }
                 None => {
@@ -726,6 +750,12 @@ async fn main() -> Result<()> {
             OffersCmd::External { office_url, public_url, dir } => i3cm_server::offers::external(&dir, &office_url, &public_url)?,
             OffersCmd::Tool { name, runner, runner_sha256, dir } => i3cm_server::offers::tool(&dir, &name, &runner, &runner_sha256)?,
         },
+        Cmd::NewClaim { tenant, hash } => {
+            let store = connect(&db()?, &catalog, 4).await?;
+            let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let made = store.operator_reissue_claim(&i3cm_store::operator::OperatorCaller::Host, t, &hash).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::json!({"id": made.id, "name": made.name, "adminAccount": made.admin_account, "claimExpiresAt": made.claim_expires_at}));
+        }
         Cmd::Invite { tenant, login, ttl, out } => {
             let file = out.as_deref().map(SecretFile::create).transpose()?;
             let store = connect(&db()?, &catalog, 4).await?;
@@ -739,7 +769,7 @@ async fn main() -> Result<()> {
             let link = format!("{}/#invite={}", base.trim_end_matches('/'), i.secret);
             match file {
                 Some(f) => {
-                    let path = f.write(&link)?;
+                    let path = f.write(&link, "issue a new invitation; the lost one lapses unused (or revoke it with DELETE /v1/invitations/{id})")?;
                     println!("{}", serde_json::json!({"id": i.id, "expiresAt": i.expires_at, "linkFile": path}));
                 }
                 None => {

@@ -1,5 +1,6 @@
 //! Operator routes a person holding `base:operator` reaches without the operator secret:
-//! `POST /v1/operator/session`, `GET` and `POST /v1/operator/tenants`, `GET /v1/operator/ui/pages`.
+//! `POST` and `DELETE /v1/operator/session`, `GET` and `POST /v1/operator/tenants`,
+//! `POST /v1/operator/tenants/{id}/claim`, `GET /v1/operator/ui/pages`.
 //!
 //! They take `Authorization: Bearer` with the operator secret (`I3CM_OPERATOR_TOKEN`, when set),
 //! an operator session, or the person's own token; never the device cookie
@@ -7,7 +8,7 @@
 //! same origin reaches none of them.
 
 use super::{ApiError, R};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -27,8 +28,9 @@ struct St {
 /// The routes; `secret`: the operator secret, if configured.
 pub fn router(store: Store, secret: Option<String>) -> Router {
     Router::new()
-        .route("/v1/operator/session", post(session))
+        .route("/v1/operator/session", post(session).delete(end_session))
         .route("/v1/operator/tenants", get(tenants).post(create_tenant))
+        .route("/v1/operator/tenants/{id}/claim", post(reissue_claim))
         .route("/v1/operator/ui/pages", get(ui_pages))
         .with_state(St { store, secret })
 }
@@ -65,10 +67,36 @@ async fn session(State(st): State<St>, h: HeaderMap) -> R<axum::response::Respon
     Ok(resp)
 }
 
-/// `GET /v1/operator/tenants`: id, name, `createdAt` and `operator` of every tenant.
+/// `DELETE /v1/operator/session` with the session itself: it ends at once.
+async fn end_session(State(st): State<St>, h: HeaderMap) -> R<Json<Value>> {
+    let c = caller(&st, &h).await?;
+    let id = st.store.end_operator_session(&c).await?;
+    Ok(Json(json!({"ended": id})))
+}
+
+/// `GET /v1/operator/tenants`: id, name, `createdAt` and `operator` of every tenant. A read
+/// across the instance: audited in the operator tenant.
 async fn tenants(State(st): State<St>, h: HeaderMap) -> R<Json<Value>> {
-    caller(&st, &h).await?;
-    Ok(Json(json!(st.store.operator_tenants().await?)))
+    let c = caller(&st, &h).await?;
+    let list = st.store.operator_tenants().await?;
+    st.store.operator_audit(&c, "operator.tenants_listed", &format!("{} tenants", list.len()), None).await?;
+    Ok(Json(json!(list)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewClaim {
+    admin_claim: String,
+}
+
+/// `POST /v1/operator/tenants/{id}/claim` (`{"adminClaim"}`): a new claim for a tenant whose
+/// claim nobody redeemed; the open ones end.
+async fn reissue_claim(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<NewClaim>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+    let c = caller(&st, &h).await?;
+    let id = uuid::Uuid::parse_str(&id).map_err(|_| ApiError::from(BaseError::not_found("tenant.unknown", "no such tenant").with("tenant", id.clone())))?;
+    let Json(b) = body.map_err(|e| ApiError::from(BaseError::invalid("operator.bad_request", "the body is {\"adminClaim\"}").with("detail", e.body_text())))?;
+    let made = st.store.operator_reissue_claim(&c, id, &b.admin_claim).await?;
+    Ok(Json(json!(made)))
 }
 
 #[derive(Deserialize)]

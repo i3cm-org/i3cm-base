@@ -9,8 +9,9 @@ use i3cm_core::{BaseError, Result};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
-/// A token or device that still lets its account in.
-pub(crate) const VALID_TOKEN: &str = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND coalesce(last_used, created_at) >= now() - interval '90 days'";
+/// A token or device that still lets its account in (an operator session does not: it opens only
+/// operator routes).
+pub(crate) const VALID_TOKEN: &str = "kind <> 'operator' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND coalesce(last_used, created_at) >= now() - interval '90 days'";
 
 /// The error for an order that would remove the last administrator.
 pub fn last_admin_error() -> BaseError {

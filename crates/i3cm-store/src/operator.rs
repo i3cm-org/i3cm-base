@@ -11,8 +11,10 @@
 //! - Tenants created through the operator routes get no start token: the future administrator
 //!   gives the hash of a secret only they know (a claim), redeemed like an invitation within 7
 //!   days.
-//! - Every operator route that changes something leaves a line in the audit of the operator
-//!   tenant (the person as actor) and one in each other tenant it acts in (`operator:<login>`).
+//! - Every operator route for people that changes something, and listing the tenants (a read
+//!   across the instance), leaves a line in the audit of the operator tenant (the person as
+//!   actor) and one in each other tenant it acts in (`operator:<login>`). Listing the modules'
+//!   operator pages reads only the catalog and is not audited.
 
 use crate::context::{db, Ctx};
 use crate::schema::type_table;
@@ -36,6 +38,8 @@ pub const SESSION_MINUTES: i64 = 30;
 pub const CLAIM_DAYS: i64 = 7;
 /// The kind of an operator session token.
 pub const SESSION_KIND: &str = "operator";
+/// Open operator sessions per person; opening one more ends the oldest.
+pub const MAX_SESSIONS: i64 = 5;
 
 pub fn exists_error() -> BaseError {
     BaseError::conflict("operator.exists", "the instance has an operator tenant already; there is only one")
@@ -69,6 +73,14 @@ pub fn reserved_error(profile: &str, room: Uuid) -> BaseError {
     .with("profile", profile)
     .with("room", room.to_string())
     .with("reason", "operator")
+}
+
+pub fn claim_redeemed() -> BaseError {
+    BaseError::conflict("claim.redeemed", "the tenant was claimed already, or was not created with a claim; its administrators invite people")
+}
+
+fn bad_hash(d: &str) -> BaseError {
+    BaseError::invalid("claim.bad_hash", d).with("attribute", "adminClaim")
 }
 
 fn denied() -> BaseError {
@@ -115,6 +127,8 @@ pub(crate) async fn check_last<C: GenericClient>(c: &C, m: &Model, tenant: Uuid)
 pub enum OperatorCaller {
     /// The instance's operator secret (`I3CM_OPERATOR_TOKEN`).
     Secret,
+    /// The command line on the host (`i3cm-server new-claim`).
+    Host,
     /// A person holding `base:operator` in the operator tenant.
     Person { ctx: Box<Ctx>, login: String, auth: Auth },
 }
@@ -124,6 +138,7 @@ impl OperatorCaller {
     pub fn actor(&self) -> String {
         match self {
             OperatorCaller::Secret => "operator:secret".into(),
+            OperatorCaller::Host => "operator:host".into(),
             OperatorCaller::Person { login, .. } => format!("operator:{login}"),
         }
     }
@@ -220,19 +235,48 @@ impl Store {
             return Err(session_required().hint("open a new session with your own token; a session does not extend itself"));
         }
         let token = crate::tenant::new_token();
-        let expires = Utc::now() + Duration::minutes(SESSION_MINUTES);
+        // never longer than the token it is opened with; it ends with that token, too
+        let expires = auth.expires_at.map_or(Utc::now() + Duration::minutes(SESSION_MINUTES), |e| e.min(Utc::now() + Duration::minutes(SESSION_MINUTES)));
         let id: Uuid = {
-            let c = self.client().await?;
-            c.query_one(
-                "INSERT INTO token (hash, tenant_id, account, label, expires_at, kind) VALUES ($1,$2,$3,'operator session',$4,$5) RETURNING id",
-                &[&hash_token(&token), &ctx.tenant, &ctx.me(), &expires, &SESSION_KIND],
+            let mut c = self.client().await?;
+            let tx = c.transaction().await.map_err(db)?;
+            tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-operator-sessions:' || ($1::uuid)::text, 0))", &[&ctx.me()]).await.map_err(db)?;
+            // at most MAX_SESSIONS open: the oldest end first
+            tx.execute(
+                "UPDATE token SET revoked_at=now() WHERE id IN (SELECT id FROM token WHERE tenant_id=$1 AND account=$2 AND kind=$3 AND revoked_at IS NULL AND expires_at > now() ORDER BY created_at DESC, id OFFSET $4)",
+                &[&ctx.tenant, &ctx.me(), &SESSION_KIND, &(MAX_SESSIONS - 1)],
             )
             .await
-            .map_err(db)?
-            .get(0)
+            .map_err(db)?;
+            let id = tx
+                .query_one(
+                    "INSERT INTO token (hash, tenant_id, account, label, expires_at, kind, parent) VALUES ($1,$2,$3,'operator session',$4,$5,$6) RETURNING id",
+                    &[&hash_token(&token), &ctx.tenant, &ctx.me(), &expires, &SESSION_KIND, &auth.token],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
+            tx.commit().await.map_err(db)?;
+            id
         };
         self.operator_audit(caller, "operator.session", &id.to_string(), None).await?;
         Ok(Issued { id, token, expires_at: Some(expires) })
+    }
+
+    /// End the operator session the request carries (`DELETE /v1/operator/session`).
+    pub async fn end_operator_session(&self, caller: &OperatorCaller) -> Result<Uuid> {
+        let OperatorCaller::Person { auth, .. } = caller else {
+            return Err(denied().hint("send the operator session itself in Authorization"));
+        };
+        if auth.kind != SESSION_KIND {
+            return Err(denied().hint("send the operator session itself in Authorization; revoke other tokens with DELETE /v1/tokens/{id}"));
+        }
+        {
+            let c = self.client().await?;
+            c.execute("UPDATE token SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL", &[&auth.token]).await.map_err(db)?;
+        }
+        self.operator_audit(caller, "operator.session_ended", &auth.token.to_string(), None).await?;
+        Ok(auth.token)
     }
 
     /// The tenants of the instance (operator routes).
@@ -255,34 +299,85 @@ impl Store {
         if name.is_empty() || admin_login.is_empty() {
             return Err(BaseError::invalid("operator.bad_request", "name and adminLogin are required"));
         }
-        let claim = admin_claim.trim().to_ascii_lowercase();
-        if claim.len() != 64 || !claim.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(BaseError::invalid("claim.bad_hash", "adminClaim is the SHA-256 of the administrator's secret: 64 hexadecimal digits").with("attribute", "adminClaim"));
+        let claim = self.check_claim(admin_claim).await?;
+        let made: TenantInit = self.setup_tenant(name, admin_login, false, time_zone, false).await?;
+        // tenant, claim and audit stand or fall together: without its claim nobody gets in
+        let res = async {
+            let expires = self.insert_claim(caller, made.tenant, made.admin_account, &claim).await?;
+            let target = format!("{} {}", made.tenant, name);
+            self.operator_audit(caller, "operator.tenant_created", &target, Some((made.tenant, made.root_room))).await?;
+            Ok::<_, BaseError>(expires)
         }
-        {
-            let c = self.client().await?;
-            if c.query_opt("SELECT 1 FROM invitation WHERE hash=$1", &[&claim]).await.map_err(db)?.is_some() {
-                return Err(BaseError::invalid("claim.bad_hash", "this hash was given before; the administrator creates a new secret").with("attribute", "adminClaim"));
+        .await;
+        match res {
+            Ok(expires) => Ok(TenantCreated { id: made.tenant, name: name.to_string(), root_room: made.root_room, admin_account: made.admin_account, claim_expires_at: expires, warnings: made.warnings }),
+            Err(e) => {
+                self.undo_tenant(name).await;
+                Err(e)
             }
         }
-        let made: TenantInit = self.setup_tenant(name, admin_login, false, time_zone, false).await?;
+    }
+
+    /// Check the form of a claim (SHA-256 in hex) and that it was not given before.
+    async fn check_claim(&self, admin_claim: &str) -> Result<String> {
+        let claim = admin_claim.trim().to_ascii_lowercase();
+        if claim.len() != 64 || !claim.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad_hash("adminClaim is the SHA-256 of the administrator's secret: 64 hexadecimal digits"));
+        }
+        let c = self.client().await?;
+        if c.query_opt("SELECT 1 FROM invitation WHERE hash=$1", &[&claim]).await.map_err(db)?.is_some() {
+            return Err(bad_hash("this hash was given before; the administrator creates a new secret"));
+        }
+        Ok(claim)
+    }
+
+    /// Record a claim for the administrator `account` of `tenant`, valid 7 days; a hash given
+    /// before (also by a concurrent call) is `claim.bad_hash`.
+    async fn insert_claim(&self, caller: &OperatorCaller, tenant: Uuid, account: Uuid, claim: &str) -> Result<DateTime<Utc>> {
         let expires = Utc::now() + Duration::days(CLAIM_DAYS);
         let by = match caller {
             OperatorCaller::Person { ctx, .. } => ctx.me(),
-            OperatorCaller::Secret => Uuid::nil(),
+            OperatorCaller::Secret | OperatorCaller::Host => Uuid::nil(),
         };
-        {
-            let c = self.client().await?;
-            c.execute(
-                "INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at, claim) VALUES ($1,$2,$3,$4,$5,true)",
-                &[&made.tenant, &made.admin_account, &claim, &by, &expires],
-            )
+        let c = self.client().await?;
+        c.execute("INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at, claim) VALUES ($1,$2,$3,$4,$5,true)", &[&tenant, &account, &claim, &by, &expires])
             .await
-            .map_err(db)?;
-        }
-        let target = format!("{} {}", made.tenant, name);
-        self.operator_audit(caller, "operator.tenant_created", &target, Some((made.tenant, made.root_room))).await?;
-        Ok(TenantCreated { id: made.tenant, name: name.to_string(), root_room: made.root_room, admin_account: made.admin_account, claim_expires_at: expires, warnings: made.warnings })
+            .map_err(|e| match e.as_db_error().map(|d| d.code().code().to_string()) {
+                Some(code) if code == "23505" => bad_hash("this hash was given before; the administrator creates a new secret"),
+                _ => db(e),
+            })?;
+        Ok(expires)
+    }
+
+    /// A new claim for a tenant created with one that nobody redeemed yet (expired, revoked or
+    /// lost): the open claims of the tenant end, the new one is valid 7 days. A tenant claimed
+    /// already, or created otherwise, is `claim.redeemed`.
+    pub async fn operator_reissue_claim(&self, caller: &OperatorCaller, tenant: Uuid, admin_claim: &str) -> Result<TenantCreated> {
+        let claim = self.check_claim(admin_claim).await?;
+        let (name, root): (String, Uuid) = {
+            let c = self.client().await?;
+            let r = c
+                .query_opt("SELECT name, root_room FROM tenant WHERE id=$1", &[&tenant])
+                .await
+                .map_err(db)?
+                .ok_or_else(|| BaseError::not_found("tenant.unknown", "no such tenant").with("tenant", tenant.to_string()))?;
+            (r.get(0), r.get(1))
+        };
+        let account: Uuid = {
+            let mut c = self.client().await?;
+            let tx = c.transaction().await.map_err(db)?;
+            let rows = tx.query("SELECT account, used_at IS NOT NULL FROM invitation WHERE tenant_id=$1 AND claim FOR UPDATE", &[&tenant]).await.map_err(db)?;
+            if rows.is_empty() || rows.iter().any(|r| r.get::<_, bool>(1)) {
+                return Err(claim_redeemed().with("tenant", tenant.to_string()));
+            }
+            let account: Uuid = rows[0].get(0);
+            tx.execute("UPDATE invitation SET revoked_at=now() WHERE tenant_id=$1 AND claim AND revoked_at IS NULL", &[&tenant]).await.map_err(db)?;
+            tx.commit().await.map_err(db)?;
+            account
+        };
+        let expires = self.insert_claim(caller, tenant, account, &claim).await?;
+        self.operator_audit(caller, "operator.claim_reissued", &format!("{tenant} {name}"), Some((tenant, root))).await?;
+        Ok(TenantCreated { id: tenant, name, root_room: root, admin_account: account, claim_expires_at: expires, warnings: vec![] })
     }
 
     /// The audit of an operator route: a line in the operator tenant (the person as actor; with
@@ -293,23 +388,24 @@ impl Store {
         let audit = crate::session::Audit { module: None, function: Some("operator".into()), tool: Some(actor.clone()) };
         let own = match caller {
             OperatorCaller::Person { ctx, .. } => Some((**ctx).clone()),
-            OperatorCaller::Secret => {
+            OperatorCaller::Secret | OperatorCaller::Host => {
                 let c = self.client().await?;
                 c.query_opt("SELECT id, root_room FROM tenant WHERE operator", &[]).await.map_err(db)?.map(|r| kernel_ctx(r.get(0), r.get(1), true))
             }
         };
-        if let Some(mut ctx) = own.filter(|c| other.map(|o| o.0) != Some(c.tenant)) {
-            let _turn = self.write_turn(ctx.tenant).await;
-            let mut sess = self.begin(&ctx, &audit).await?;
-            sess.audit(&ctx, 0, None, Some("operator"), action, Some(target)).await?;
-            sess.mark_wrote();
-            sess.finish(self, &mut ctx, true).await?;
-        }
+        // the tenant acted in first: when its line fails, the caller can still undo the act
         if let Some((tenant, root)) = other {
             let mut ctx = kernel_ctx(tenant, root, false);
             let _turn = self.write_turn(tenant).await;
             let mut sess = self.begin(&ctx, &audit).await?;
             sess.audit(&ctx, 0, None, Some("operator"), action, Some(&actor)).await?;
+            sess.mark_wrote();
+            sess.finish(self, &mut ctx, true).await?;
+        }
+        if let Some(mut ctx) = own.filter(|c| other.map(|o| o.0) != Some(c.tenant)) {
+            let _turn = self.write_turn(ctx.tenant).await;
+            let mut sess = self.begin(&ctx, &audit).await?;
+            sess.audit(&ctx, 0, None, Some("operator"), action, Some(target)).await?;
             sess.mark_wrote();
             sess.finish(self, &mut ctx, true).await?;
         }
