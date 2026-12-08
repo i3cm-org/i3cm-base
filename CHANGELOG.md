@@ -71,7 +71,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `pane.no_provider` (404), with several `pane.ambiguous` (409). Command line:
   `i3cm showpane <agent>`, `i3cm sendkeys <agent> [--enter] [--] <input>`.
 
-## 0.12.2 (unreleased)
+## 0.12.2 (2026-12-08)
 
 - **Hidden objects:** the right kind `hide` (on types and rooms like `freeze`) lets a caller hide
   an object with the order operation `{"op": "hide", "id", "reason"?}` and show it again with

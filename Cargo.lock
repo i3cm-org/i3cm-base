@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-api"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-cli"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "base64 0.22.1",
  "fuser",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-client"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "base64 0.22.1",
  "i3cm-sdk",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-core"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-core-client"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "libc",
  "serde",
@@ -1668,7 +1668,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-loadtest"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1684,14 +1684,14 @@ dependencies = [
 
 [[package]]
 name = "i3cm-sdk"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "i3cm-server"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-store"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-text"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "htmd",
  "html2text",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-tools"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1777,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-wasm"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
