@@ -442,6 +442,10 @@ impl Store {
             if !force {
                 return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)").hint("only its holder releases a lock; others may break it with `?break=true`"));
             }
+            // an agent a person invited never breaks a lock, whatever the person may do
+            if ctx.delegated.is_some() {
+                return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
+            }
             for r in &rows {
                 let oid: Uuid = r.get(0);
                 let path = state_of(tx, ctx.tenant, oid, None).await?.map(|s| s.places).filter(|p| !p.is_empty()).unwrap_or_else(|| vec![vec![ctx.root]]);

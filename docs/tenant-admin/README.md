@@ -162,6 +162,28 @@ used to issue it.
 The agent stores it with `i3cm-init --server … --tenant … < token.txt` and finds everything else in the
 server's self-description (`GET /guide/agents`).
 
+### Agents people invite themselves
+
+A person who holds `base:agentInviter` invites agents of their own and gives them a copy of their
+own rights at that moment (`POST /v1/agent-invitations`; the browser page **Invite an agent**
+lists them). Assign the profile at the root to person accounts only:
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"profile": "base:agentInviter", "carrier": "<person account id>"}' $SERVER/v1/assignments
+```
+
+What such an agent never gets, whatever you or the person assign: `grant`, the guardian role,
+`base:admin`, `base:operator`, `base:installer`, `base:agentInviter`, `base:backupReader`, any
+profile that carries `grant`, and a group membership. Blocks on the person act on their agents. Its
+orders name the person (`onBehalfOf`). You can end any of its assignments
+(`DELETE /v1/assignments/{id}`), add one (`POST /v1/assignments`, with `"mask": "read"` for an
+agent invited read only), revoke it (`DELETE /v1/agent-invitations/{id}`) and reactivate it
+(`POST /v1/agent-invitations/{id}/reactivate`). Deactivating or deleting the person deactivates
+their agents. After a module update the module sync names each agent whose copied profile now
+carries `grant` and so gives it nothing. Details: [API](../developer/api.md#agents-a-person-invites)
+and [profiles and rights](profiles-and-rights.md#agents-people-invite).
+
 ## Drone accounts
 
 Programs that work for the tenant on their own (text recognition, conversion, import) get a drone

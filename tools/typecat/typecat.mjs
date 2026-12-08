@@ -1008,11 +1008,15 @@ function checkPlacements(m, types, references, issues) {
 export function checkPlacementWarnings(catalog) {
   const issues = [];
   const profiles = new Map(catalog.modules.flatMap((m) => m.profiles.map((p) => [p.name, p])));
+  // includes may name a profile of the same module without its namespace
   const rightsOf = (name, seen = new Set()) => {
     if (seen.has(name)) return [];
     seen.add(name);
     const p = profiles.get(name);
-    return p ? [...(p.rights ?? []), ...(p.includes ?? []).flatMap((i) => rightsOf(i, seen))] : [];
+    if (!p) return [];
+    const ns = name.includes(":") ? name.slice(0, name.indexOf(":")) : "";
+    const full = (i) => (i.includes(":") || !ns ? i : `${ns}:${i}`);
+    return [...(p.rights ?? []), ...(p.includes ?? []).flatMap((i) => rightsOf(full(i), seen))];
   };
   for (const m of catalog.modules) {
     const held = new Set(m.carriers.flatMap((c) => c.profiles ?? []));
@@ -1036,6 +1040,36 @@ export function checkPlacementWarnings(catalog) {
         if (!held.has(p.name) && (p.rights ?? []).some((r) => r.sign === "+" && (r.art ?? []).some((a) => ["place", "remove", "freeze"].includes(a))))
           issues.push({ severity: "warning", source: "typecat", error_id: "profile.user_moves",
             description: "a profile no carrier holds lets people place, remove or freeze; placements are usually the module's (rules, carrier)", params: { module: m.name, profile: p.name } });
+  }
+  return issues;
+}
+
+// Warning on operations that hand out rights through a carrier: an operation that impersonates a
+// carrier whose profiles (with what they include) carry `grant`, and is not `humanOnly`, lets an
+// agent account start it and so assign, add members or create accounts with the carrier's rights.
+export function checkGrantsWithoutHuman(catalog) {
+  const issues = [];
+  const profiles = new Map(catalog.modules.flatMap((m) => m.profiles.map((p) => [p.name, p])));
+  // includes may name a profile of the same module without its namespace
+  const rightsOf = (name, seen = new Set()) => {
+    if (seen.has(name)) return [];
+    seen.add(name);
+    const p = profiles.get(name);
+    if (!p) return [];
+    const ns = name.includes(":") ? name.slice(0, name.indexOf(":")) : "";
+    const full = (i) => (i.includes(":") || !ns ? i : `${ns}:${i}`);
+    return [...(p.rights ?? []), ...(p.includes ?? []).flatMap((i) => rightsOf(full(i), seen))];
+  };
+  for (const m of catalog.modules) {
+    const carrier = (name) => (m.carriers ?? []).find((c) => c.name === name || c.name === `${m.name}:${name}`);
+    for (const o of m.operations ?? []) {
+      if (o.humanOnly === true) continue;
+      const granting = (o.impersonates ?? []).filter((c) => (carrier(c)?.profiles ?? []).some((p) => rightsOf(p).some((r) => r.sign === "+" && (r.art ?? []).includes("grant"))));
+      if (granting.length)
+        issues.push({ severity: "warning", source: "typecat", error_id: "operation.grants_without_human",
+          description: "the operation acts as a carrier that may grant rights and is not humanOnly: an agent account could start it",
+          params: { module: m.name, operation: o.name, carriers: granting.join(", ") } });
+    }
   }
   return issues;
 }
@@ -1353,7 +1387,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   if (checkMode) {
     const issues = [];
     let cat = null;
-    try { cat = buildCatalog(dir, { modules, issues }); issues.push(...checkUi(cat), ...checkUiCode(cat), ...checkSelfService(cat), ...checkPlacementWarnings(cat)); if (!issues.some((i) => i.severity === "error")) issues.push(...serverCheck(cat, server)); } catch (e) {
+    try { cat = buildCatalog(dir, { modules, issues }); issues.push(...checkUi(cat), ...checkUiCode(cat), ...checkSelfService(cat), ...checkPlacementWarnings(cat), ...checkGrantsWithoutHuman(cat)); if (!issues.some((i) => i.severity === "error")) issues.push(...serverCheck(cat, server)); } catch (e) {
       if (e instanceof CatError) issues.push({ severity: "error", source: "typecat", error_id: e.id, description: e.message, params: e.params });
       else issues.push({ severity: "error", source: "typecat", error_id: "typecat.internal", description: String(e?.message ?? e), params: {} });
     }

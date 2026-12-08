@@ -609,7 +609,7 @@ fresh key with every order.
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-panes`, `cli-out`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `cli-out`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -956,8 +956,8 @@ The command line: `i3cm default-views <id>… [--all] [--aspect ASPECT]` prints 
 
 ## Assignments
 
-An assignment of a profile is an object of type `base:Assignment` (`profile`, `profileRooms`)
-linked to its holder (`base:Assignment.holder`, an account or a group); it lies in the room where
+An assignment of a profile is an object of type `base:Assignment` (`profile`, `profileRooms`,
+`mask`, `origin`) linked to its holder (`base:Assignment.holder`, an account or a group); it lies in the room where
 the profile's rights act. Created alone in an order (`assignment.alone`) with its holder link, it
 never changes afterwards (`assignment.fixed` for `update`, `attach`, `detach` and the holder
 link); it ends by `delete`, or with its room, its group or its account. Creating and deleting it
@@ -976,6 +976,13 @@ carries `base:Registered`; the room or account itself can still be changed other
 reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an object across
 the boundary of a park room is `room.park_boundary`; writing in someone else's park room is
 `park.write_reserved`.
+
+`mask` is `read` or empty (`assignment.bad_mask`): with `read` only the `read` of the profile's plus
+rights acts. `origin` says where an assignment comes from: empty (made by a person),
+`agentCopy` (the copy of an invited agent), `module:<m>` (made in an order of module code; the
+kernel sets it) or `rule:<m>:<r>`; only the kernel sets it (`base.managed`). `base:Delegation` is
+written by the kernel only, like the module records; see [agents a person
+invites](#agents-a-person-invites).
 
 ## Rooms and placements
 
@@ -1332,6 +1339,95 @@ administrator (no drone) would hold a valid token or device: not revoked, not ex
 days. An expired token or one of a deactivated account does not count, nor one of an account that is
 no person or cannot grant rights on all types at the root room. Setting up the first administrator, or
 one who lost every device, is always possible from the command line (`i3cm-server invite`).
+
+## Agents a person invites
+
+A person can invite agents of their own (a coding agent, an assistant) and hand them a **copy of
+their own rights**. This is the person's own route; an agent that works for a team gets an account
+and assignments from a tenant administrator instead, and none of the person's rights.
+
+Inviting needs the profile `base:agentInviter` (assigned at the root, to person accounts only;
+`grant.reserved` for any other holder or room). The invitation creates, in one order of the person:
+an agent account (`base:AgentAccount`, login `agent:<random>`, `purpose` the label, `sponsor` the
+person), its record `base:Delegation` (`mode`, `state`, `label`, `person`, `agent`), and the copy.
+Account and record lie in the park room of `base`; only the kernel writes them (`base.managed`). An
+agent account with such a record, in any state, is a **delegated account**.
+
+**The copy** is taken at the moment of the invitation and does not follow the person afterwards: one
+direct `base:Assignment` (`origin` `agentCopy`, author the person) for each pair (profile, room) that
+acts for the person, through their own assignments and through groups and nested groups; the same
+pair once (`profileRooms` when one source has it). Never copied: memberships, assignments in park
+rooms and in the person's own room, profiles meant for people or data (`assign: "person"` or
+`"data"`), assignments module code or a rule made (`origin` `module:<m>` or `rule:<m>:<r>`, or made
+in an order of module code), and the exclusions below. In mode `read` every copied assignment
+carries the mask `read`.
+
+**Exclusions**, in both modes and for good, wherever an assignment came from: a delegated account never
+acts with `grant`, the guardian role, `base:admin`, `base:operator`, `base:installer`,
+`base:agentInviter`, `base:backupReader`, or any profile that carries `grant` itself or through a
+profile it includes (such an assignment gives nothing at all). A block that acts for the person,
+through their own assignments or a group, acts for their agents as well. Nobody adds a delegated
+account to a group (`grant.reserved`). The module sync names, among its warnings, each agent whose
+assignment gives nothing because its profile gained `grant` or became a guardian profile.
+
+**Read mode.** The mask `read` on an assignment keeps of its profile's plus rights only `read`
+(blocks stay). An agent invited read only runs only operations declared as data sources
+(`rights.denied` otherwise, `reason: readOnlyAgent`), and an assignment for it needs the mask
+(`409 agent.read_only`, also for a tenant administrator).
+
+**What the agent does** with its token is an ordinary request, checked against its own rights; its
+orders and their audit lines record the person (`onBehalfOf`, the column `on_behalf_of` of `txn`
+and `txn_audit`). It never breaks a lock of someone else. Module code acting for it as a carrier
+(`impersonate`) creates no assignment, membership or token (`grant.reserved`), and an operation
+marked `humanOnly` refuses it (`operation.human_only`). A delegated account is refused with 404
+`rights.denied` (`reason: delegated`), whatever its rights, at the routes of tokens, devices,
+invitations (redeeming excepted), agent invitations, assignments, drones, workers, module activation
+(`POST /v1/modules/{m}/activate`), installations, generators, settings, the operator and backup.
+
+| Request | Who | What |
+|---|---|---|
+| `POST /v1/agent-invitations {"label", "mode", "ttlMinutes"?, "tokenDays"?}` | holder of `base:agentInviter` | invites an agent; `mode` `own` or `read`; the invitation lives `ttlMinutes` (1–60, default 60), the agent's token `tokenDays` (1–365, default 90). The answer carries `id`, `account`, `secret` (once), `tenant`, `tenantId`, `expires`, `mode`, `label` and `url` (the instance, `I3CM_PUBLIC_URL` or the request's host; never the secret); `Cache-Control: no-store`; an `Idempotency-Key` is not honoured |
+| `POST /v1/invitations/redeem {"secret"}` | the agent (no token, `X-I3cm-Request: 1`) | once: `{account, token, expires}` in the body (no cookie); the same answers as any invitation, and `invitation.inactive` while the person or the agent is deactivated |
+| `GET /v1/agent-invitations` | the person | their invitations: `id`, `account`, `label`, `mode`, `state` (`open`, `redeemed`, `expired`, `revoked`), `delegation` (`active`, `revoked`, `personDeleted`), `createdAt`, `expires`, `redeemedAt`, `revokedAt`, `attemptsAfterUse` (redeem attempts after it was used), `lastUsed`, `tokenExpires`, `active`, `copyWider` and `wider` |
+| `GET /v1/agent-invitations/{id}/assignments` | the person | `agent`, `mode`, `assignments` (`id`, `profile`, `room`, `profileRooms`, `origin`, `mask`), `wider` |
+| `POST /v1/agent-invitations/{id}/assignments {"profile", "room"?, "profileRooms"?, "mask"?}` | the person, with `base:agentInviter` | adds a pair the person holds now (`rights.denied` otherwise), without the exclusions (`grant.reserved`); no `grant` of their own needed |
+| `DELETE /v1/agent-invitations/{id}/assignments/{a}` | the person | ends any assignment of the agent, also one an administrator made |
+| `POST /v1/agent-invitations/{id}/renew {"tokenDays"?}` | the person, with `base:agentInviter` | the agent's valid tokens last `tokenDays` (default 90) longer, at most 365 days from now; without a valid token `409 agent.token_expired` (invite anew) |
+| `DELETE /v1/agent-invitations/{id}` | the person or a tenant administrator | revokes in one order: the invitation ends, the account is deactivated, its tokens are revoked, all its assignments end, the record says `revoked` |
+| `POST /v1/agent-invitations/{id}/reactivate` | the person (with `base:agentInviter`) or a tenant administrator | switches a deactivated agent on again while the person is active and the record not revoked (`agent.sponsor_inactive`, `agent.inactive`) |
+
+**`copyWider`** is true when the agent may do something the person may not do today (after the blocks
+of both): the person lost a right after the invitation. `wider` lists the agent's assignments that
+cause it; the person shortens the copy or leaves it. A new right of the person never reaches the
+agent.
+
+**The person's account.** Deactivating the person deactivates their agents (their assignments stay;
+reactivating the person does not reactivate them). Deleting the person leaves the agents
+deactivated, ends their `agentCopy` assignments and sets the record to `personDeleted`; the record
+and the agent keep naming the person. A person who loses `base:agentInviter` keeps their agents
+working, but can no longer invite, renew or add (`rights.denied`); shortening and revoking stay.
+
+**Assignments of a delegated account** are made and ended by its person (above), a tenant
+administrator (`POST /v1/assignments`, with `"mask"` for a read agent; `DELETE /v1/assignments/{id}`)
+and the kernel; anyone else, even with `grant`, gets `rights.denied`.
+
+**The secret** is answered once and kept only as a hash. It never goes into an audit line, the
+idempotency store, a URL or a log.
+
+| Error | Status | When |
+|---|---|---|
+| `invitation.ttl` | 400 | `ttlMinutes` outside 1–60 or `tokenDays` outside 1–365 |
+| `agent.bad_label` | 400 | a label empty or longer than 100 characters |
+| `agent.bad_mode` | 400 | a mode other than `own` or `read` |
+| `assignment.bad_mask` | 400 | a mask other than `read` |
+| `agent.read_only` | 409 | an assignment without the mask for an agent invited read only |
+| `agent.token_expired` | 409 | renewing an agent without a valid token |
+| `agent.inactive` | 409 | reactivating a revoked agent |
+| `agent.sponsor_inactive` | 409 | reactivating while the person is deactivated or deleted |
+| `invitation.inactive` | 401 | redeeming while the person or the agent is deactivated |
+| `invitation.used` | 401 | redeeming again (counted in `attemptsAfterUse`) |
+| `rights.denied` | 404 | no `base:agentInviter`, not a person, someone else's invitation, a pair the person does not hold, a delegated account at a refused route |
+| `grant.reserved` | 404 | an excluded profile, a membership of a delegated account, module code acting for a delegated account creating rights |
 
 ## Online office (WOPI)
 

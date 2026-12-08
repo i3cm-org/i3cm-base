@@ -1528,6 +1528,11 @@ impl Store {
     /// the root, each right at the fixed room the profile names). A shorthand for an order that
     /// creates a `base:Assignment` there: the same rights and limits apply.
     pub async fn assign_in(&self, ctx: &Ctx, profile: &str, carrier: Uuid, room: Option<Uuid>) -> Result<Uuid> {
+        self.assign_masked(ctx, profile, carrier, room, None).await
+    }
+
+    /// Like [`Self::assign_in`], with a mask (`read`: of the profile's rights only `read` acts).
+    pub async fn assign_masked(&self, ctx: &Ctx, profile: &str, carrier: Uuid, room: Option<Uuid>, mask: Option<&str>) -> Result<Uuid> {
         let at = room.unwrap_or(ctx.root);
         {
             let c = self.client().await?;
@@ -1549,7 +1554,12 @@ impl Store {
         }
         // the root given by its id is the root
         let room = room.filter(|r| *r != ctx.root);
-        let ops = crate::order::assignment_ops("assignment", profile, carrier, room);
+        let mut ops = crate::order::assignment_ops("assignment", profile, carrier, room);
+        if let (Some(m), Some(crate::order::Op::Create { types, .. })) = (mask, ops.first_mut()) {
+            for v in types.values_mut() {
+                v.insert("mask".into(), serde_json::json!(m));
+            }
+        }
         let mut c = ctx.clone();
         let res = self.execute(&mut c, &Order { dry_run: false, ops, ..Default::default() }).await?;
         res.created.get("assignment").copied().ok_or_else(|| BaseError::internal("assignment not created"))

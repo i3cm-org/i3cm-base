@@ -181,6 +181,20 @@ DO $$ BEGIN
   END IF;
 END $$;
 CREATE TABLE IF NOT EXISTS txn_audit (tenant_id uuid NOT NULL, txn bigint NOT NULL, seq int NOT NULL, depth int NOT NULL, module text, function text, identity uuid NOT NULL, action text NOT NULL, target text, PRIMARY KEY (tenant_id, txn, seq));
+-- an order of an agent a person invited is made on the person's behalf (the sponsor): recorded
+-- with the order and with each of its audit lines
+ALTER TABLE txn ADD COLUMN IF NOT EXISTS on_behalf_of uuid;
+ALTER TABLE txn_audit ADD COLUMN IF NOT EXISTS on_behalf_of uuid;
+-- invitations of agents (`kind = 'agent'`): a person invites an agent account of their own; the
+-- label, mode and token lifetime as asked, and redeem attempts after the invitation was used
+ALTER TABLE invitation ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'device';
+ALTER TABLE invitation ADD COLUMN IF NOT EXISTS label text;
+ALTER TABLE invitation ADD COLUMN IF NOT EXISTS mode text;
+ALTER TABLE invitation ADD COLUMN IF NOT EXISTS attempts_after_use int NOT NULL DEFAULT 0;
+ALTER TABLE invitation ADD COLUMN IF NOT EXISTS token_days int;
+CREATE INDEX IF NOT EXISTS invitation_agent ON invitation (tenant_id, created_by) WHERE kind = 'agent';
+-- an assignment with the mask `read`: only `read` of its profile's rights acts (blocks still act)
+ALTER TABLE room_grant ADD COLUMN IF NOT EXISTS read_only boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS module_install (name text PRIMARY KEY, version text NOT NULL, sha256 text NOT NULL, installed_at timestamptz NOT NULL DEFAULT now(), catalog jsonb NOT NULL);
 -- every package ever installed per module (module_install holds the latest): a container whose
 -- kept package is an earlier one (its own modules volume, blue/green, a volume restored apart from

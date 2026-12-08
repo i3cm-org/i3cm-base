@@ -48,8 +48,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   file is never overwritten, and a failed command leaves nothing behind. `module install` and
   `worker install` of the same package (same bytes, signature and version name) with all files in
   place end with 0 and say `unchanged` (`"unchanged": true`).
-- **Features:** `GET /v1/version` names `features` (`agent-panes`, `cli-out`, `operator-tenant`,
-  `solo-http`, `ui-pages`).
+- **Features:** `GET /v1/version` names `features` (`agent-invitations`, `agent-panes`, `cli-out`,
+  `operator-tenant`, `solo-http`, `ui-pages`).
 - **Operations only a request starts:** an operation declared `directOnly: true` runs only when an
   account starts it with a request of its own (`POST /v1/modules/{m}/ops/{op}`, a function at a
   node, the pane routes); module code calling it (also its own module, also after
@@ -70,6 +70,29 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`pane.show`), at most one a minute per caller and agent. Without a readable pane object
   `pane.no_provider` (404), with several `pane.ambiguous` (409). Command line:
   `i3cm showpane <agent>`, `i3cm sendkeys <agent> [--enter] [--] <input>`.
+- **Agents a person invites:** a person holding the new profile `base:agentInviter` invites agents
+  of their own with `POST /v1/agent-invitations` (`label`, `mode` `own` or `read`, `ttlMinutes`
+  1–60, `tokenDays` 1–365, `invitation.ttl` otherwise) and redeems the secret once with
+  `POST /v1/invitations/redeem` for a bearer token. The agent gets a copy of the person's rights at
+  that moment (`base:Assignment` with `origin` `agentCopy`), never `grant`, a guardian role,
+  `base:admin`, `base:operator`, `base:installer`, `base:agentInviter`, `base:backupReader` or a
+  profile that carries `grant`; blocks on the person act on it. Read mode puts `mask: "read"` on
+  the assignments and allows only data sources. The person lists, shortens, extends, renews,
+  revokes and reactivates (`GET /v1/agent-invitations`, `/{id}/assignments`, `/{id}/renew`,
+  `DELETE /{id}`, `/{id}/reactivate`); `copyWider` says when the agent holds more than the person
+  does now. Delegated accounts are refused at the routes of tokens, devices, invitations,
+  assignments, drones, workers, module activation, installations, generators, settings, operator
+  and backup, never join a group, never break someone else's lock, and module code acting for them
+  creates no assignment or membership. Deactivating or deleting the person deactivates their agents.
+  New: `base:AgentAccount.sponsor`, the kernel-written `base:Delegation`, `base:Assignment.mask`
+  and `.origin` (the kernel stamps `module:<m>` on assignments made by module code), `on_behalf_of`
+  in `txn` and `txn_audit`, `read_only` in `room_grant`, `mask` on `POST /v1/assignments`; the
+  module sync warns about agents whose copied profile gained `grant`; the frame lists the page
+  `invite-agent` for holders of the profile. typecat warns with `operation.grants_without_human`
+  about an operation that impersonates a granting carrier without `humanOnly`
+  ([0032](docs/decisions/0032-agents-a-person-invites-get-a-copy-of-their-rights.md)).
+- **Changed:** deleting a person keeps `base:AgentAccount.sponsor` and `base:Delegation.person`
+  pointing at the deleted account.
 
 ## 0.12.2 (2026-12-08)
 

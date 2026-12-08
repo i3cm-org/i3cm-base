@@ -24,6 +24,12 @@ pub use grants::assignment_ops;
 pub(crate) use rules::{count_movements, recorded_is_current, Mode as RulesMode};
 pub use rules::{movements_total, rules_hash};
 pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
+pub(crate) use grants::profile_info;
+
+/// References that stay when their target is deleted: the person who invited an agent stays named
+/// by the agent and its record (`base:Delegation`) after the person is deleted; the kernel settles
+/// the agent in the same order.
+const KEPT_AT_TARGET: [&str; 2] = [crate::agents::SPONSOR, crate::agents::DELEGATION_PERSON];
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Order {
@@ -1035,6 +1041,110 @@ impl Exec<'_> {
         if self.allowed_on(art, t, places, id).await? { Ok(()) } else { Err(denied(art, t)) }
     }
 
+    /// The guards around agents a person invited (delegated accounts):
+    /// - an order of one creates no assignment, group or membership: `rights.denied` for its own
+    ///   request, `grant.reserved` where module code acts for it as a carrier (`impersonate`);
+    /// - an assignment for a delegated account is made by the kernel or a tenant administrator only
+    ///   (`rights.denied` for anyone else), never of an excluded profile or at a park room or a
+    ///   person's own room (`grant.reserved`), and for an agent invited read only with the mask
+    ///   `read` (`agent.read_only`);
+    /// - nobody adds a delegated account to a group (`grant.reserved`);
+    /// - `origin` and the sponsor of an agent are the kernel's to set (`base.managed`); `mask` is
+    ///   `read` or nothing.
+    async fn check_delegated(&self, op: &Op) -> Result<()> {
+        let kernel = self.ctx.subject.kernel();
+        let grant_type = |t: &str| GRANT_TYPES.iter().any(|g| self.m.is_a(t, g));
+        let refused = |what: &str| -> BaseError {
+            match &self.ctx.delegated {
+                Some(d) if d.agent == self.ctx.me() => denied(Art::Grant, what).with("reason", "delegated"),
+                _ => BaseError::not_found("grant.reserved", "an order of an agent a person invited creates no assignment, membership or token, also not through module code")
+                    .with("type", what.to_string())
+                    .with("reason", "delegated"),
+            }
+        };
+        match op {
+            Op::Create { types, .. } => {
+                if let Some(t) = types.keys().find(|t| grant_type(t)).filter(|_| self.ctx.delegated.is_some()) {
+                    return Err(refused(t));
+                }
+                for (t, v) in types.iter().filter(|(t, _)| self.m.is_a(t, ASSIGNMENT)) {
+                    if !kernel && v.get("origin").is_some_and(|o| !o.is_null() && o.as_str() != Some("")) {
+                        return Err(managed(t).with("attribute", "origin"));
+                    }
+                    match v.get("mask") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(m)) if m.is_empty() || m == crate::agents::MASK_READ => {}
+                        Some(other) => return Err(BaseError::invalid("assignment.bad_mask", "the mask of an assignment is \"read\" or nothing").with("mask", other.to_string())),
+                    }
+                }
+            }
+            Op::Attach { type_name, .. } if self.ctx.delegated.is_some() && grant_type(type_name) => return Err(refused(type_name)),
+            Op::Link { reference, from, to, .. } => {
+                let grants = [ASSIGNMENT_HOLDER, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER];
+                if self.ctx.delegated.is_some() && grants.contains(&reference.as_str()) {
+                    return Err(refused(reference));
+                }
+                if reference == crate::agents::SPONSOR && !kernel {
+                    return Err(managed("base:AgentAccount").with("reference", reference.clone()));
+                }
+                if reference == ASSIGNMENT_HOLDER || reference == MEMBERSHIP_MEMBER {
+                    let Some(target) = self.resolve(to).ok().filter(|t| !self.new_objects.contains(t)) else { return Ok(()) };
+                    let Some(agent) = self.store.delegation_of(self.tx, self.tenant(), target).await? else { return Ok(()) };
+                    let reserved = |why: &str| {
+                        BaseError::not_found("grant.reserved", "an agent a person invited never holds this assignment or membership")
+                            .with("holder", target.to_string())
+                            .with("reason", why.to_string())
+                    };
+                    if reference == MEMBERSHIP_MEMBER {
+                        return Err(reserved("group"));
+                    }
+                    if !kernel && !Store::may_grant_root(self.ctx) {
+                        return Err(denied(Art::Grant, ASSIGNMENT).with("reason", "delegated").hint("the person who invited the agent or a tenant administrator manages its assignments"));
+                    }
+                    let a = self.resolve(from)?;
+                    let Some(g) = self.grant_of_any(a).await? else { return Ok(()) };
+                    if let Some(why) = self.store.agent_excluded(self.tx, self.tenant(), &g.profile, g.room).await? {
+                        return Err(reserved(why).with("profile", g.profile.clone()));
+                    }
+                    if agent.read_only && self.mask_of(a).await?.as_deref() != Some(crate::agents::MASK_READ) {
+                        return Err(crate::agents::read_only_error(target));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The mask of assignment `id` as it is in this order.
+    async fn mask_of(&self, id: Uuid) -> Result<Option<String>> {
+        let at = type_table(self.m.require_type(ASSIGNMENT)?);
+        Ok(self
+            .tx
+            .query_opt(&format!("SELECT \"mask\" FROM {at} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL LIMIT 1"), &[&self.tenant(), &id])
+            .await
+            .map_err(db)?
+            .and_then(|r| r.get::<_, Option<String>>(0))
+            .filter(|m| !m.is_empty()))
+    }
+
+    /// An assignment created by module code (an operation, a hook, a carrier, the module sync)
+    /// carries `origin` `module:<m>`, unless it says where it comes from itself.
+    async fn mark_module_origin(&self, id: Uuid, types: &BTreeMap<String, Map<String, Value>>) -> Result<()> {
+        if !types.iter().any(|(t, v)| self.m.is_a(t, ASSIGNMENT) && v.get("origin").is_none_or(|o| o.is_null() || o.as_str() == Some(""))) {
+            return Ok(());
+        }
+        let module: Option<String> = self.tx.query_opt("SELECT module FROM txn WHERE tenant_id=$1 AND id=$2", &[&self.tenant(), &self.txn]).await.map_err(db)?.and_then(|r| r.get(0));
+        if let Some(m) = module {
+            let at = type_table(self.m.require_type(ASSIGNMENT)?);
+            self.tx
+                .execute(&format!("UPDATE {at} SET \"origin\"=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"), &[&self.tenant(), &id, &format!("module:{m}")])
+                .await
+                .map_err(db)?;
+        }
+        Ok(())
+    }
+
     /// Types `types` are written by the module sync only: anyone else gets `base.managed`.
     fn check_managed<'t>(&self, types: impl IntoIterator<Item = &'t String>) -> Result<()> {
         if self.ctx.subject.kernel() {
@@ -1441,7 +1551,8 @@ impl Exec<'_> {
     /// End every active reference of `id` (both ends), except the room tree.
     async fn end_references(&self, id: Uuid) -> Result<()> {
         for r in self.m.catalog.references.iter().filter(|r| r.name != "base:Room.parent") {
-            let sql = format!("UPDATE {} SET valid_to=$3 WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NULL", ref_table(r));
+            let ends = if KEPT_AT_TARGET.contains(&r.name.as_str()) { "a_id=$2" } else { "(a_id=$2 OR b_id=$2)" };
+            let sql = format!("UPDATE {} SET valid_to=$3 WHERE tenant_id=$1 AND {ends} AND valid_to IS NULL", ref_table(r));
             self.tx.execute(&sql, &[&self.tenant(), &id, &self.txn]).await.map_err(db)?;
         }
         Ok(())
@@ -1454,9 +1565,10 @@ impl Exec<'_> {
     async fn neighbours_split(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
         let (mut datum, mut lookup) = (vec![], vec![]);
         for r in &self.m.catalog.references {
+            let ends = if KEPT_AT_TARGET.contains(&r.name.as_str()) { "a_id=$2" } else { "(a_id=$2 OR b_id=$2)" };
             // `a_id = $2`: the neighbour is the target; otherwise the holder (always a datum)
             let sql = format!(
-                "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END, a_id=$2 FROM {} WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NULL",
+                "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END, a_id=$2 FROM {} WHERE tenant_id=$1 AND {ends} AND valid_to IS NULL",
                 ref_table(r)
             );
             for row in self.tx.query(&sql, &[&self.tenant(), &id]).await.map_err(db)? {
@@ -1929,6 +2041,7 @@ impl Exec<'_> {
 
     pub(crate) async fn apply(&mut self, op: &Op) -> Result<()> {
         let tenant = self.tenant();
+        self.check_delegated(op).await?;
         match op {
             Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
                 let id = Uuid::new_v4();
@@ -1949,6 +2062,7 @@ impl Exec<'_> {
                 self.unnamed.extend(hidden.iter().copied());
                 let r = self.create_in(id, &rooms, types).await;
                 hide_ids(r, &hidden)?;
+                self.mark_module_origin(id, types).await?;
                 if let Some(m) = same_whole_as {
                     self.same_whole(id, m).await?;
                 }

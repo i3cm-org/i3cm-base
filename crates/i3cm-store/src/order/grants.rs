@@ -36,7 +36,7 @@ fn derived_sql(m: &Model) -> Result<String> {
     let at = type_table(m.require_type(ASSIGNMENT)?);
     let hr = ref_table(m.ref_def(ASSIGNMENT_HOLDER).ok_or_else(|| BaseError::internal("catalog lacks base:Assignment.holder"))?);
     Ok(format!(
-        "SELECT a.tenant_id, a.object_id, h.b_id, p.room_id, a.\"profile\", coalesce(a.\"profileRooms\", false) FROM {at} a \
+        "SELECT a.tenant_id, a.object_id, h.b_id, p.room_id, a.\"profile\", coalesce(a.\"profileRooms\", false), coalesce(a.\"mask\", '') = 'read' FROM {at} a \
          JOIN object_state s ON s.tenant_id=a.tenant_id AND s.object_id=a.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
          JOIN {hr} h ON h.tenant_id=a.tenant_id AND h.a_id=a.object_id AND h.valid_to IS NULL \
          JOIN object_state hs ON hs.tenant_id=h.tenant_id AND hs.object_id=h.b_id AND hs.valid_to IS NULL AND hs.deleted_at IS NULL \
@@ -52,7 +52,7 @@ pub(crate) async fn recompute<C: GenericClient>(c: &C, m: &Model, tenant: Uuid, 
     }
     c.execute("DELETE FROM room_grant WHERE tenant_id=$1 AND assignment_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
     let sql = format!(
-        "INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms) {} AND a.object_id = ANY($2)",
+        "INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms, read_only) {} AND a.object_id = ANY($2)",
         derived_sql(m)?
     );
     c.execute(&sql, &[&tenant, &ids]).await.map_err(db)?;
@@ -196,6 +196,10 @@ impl Exec<'_> {
         if g.profile == crate::operator::OPERATOR_PROFILE && (!self.ctx.operator || g.room != self.ctx.root || !crate::operator::holds_operator(self.tx, self.m, tenant, self.ctx.me()).await?) {
             return Err(crate::operator::reserved_error(&g.profile, g.room));
         }
+        // `base:agentInviter`: only at the root (the holder is checked when it is linked)
+        if g.profile == crate::agents::AGENT_INVITER && g.room != self.ctx.root {
+            return Err(reserved("root"));
+        }
         if g.profile_rooms && (g.room != self.ctx.root || !guardian) {
             return Err(reserved("profileRooms"));
         }
@@ -232,14 +236,15 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// The holder of a new assignment of `base:operator` is a person account (no group, agent,
-    /// drone or carrier of a module): `grant.reserved` otherwise, for the kernel too.
+    /// The holder of a new assignment of `base:operator` or `base:agentInviter` is a person account
+    /// (no group, agent, drone or carrier of a module): `grant.reserved` otherwise, for the kernel
+    /// too.
     pub(super) async fn check_operator_holder(&self, reference: &str, assignment: Uuid, holder_types: &std::collections::BTreeMap<String, bool>) -> Result<()> {
         if reference != ASSIGNMENT_HOLDER {
             return Ok(());
         }
         let Some(g) = self.grant_of_any(assignment).await? else { return Ok(()) };
-        if g.profile != crate::operator::OPERATOR_PROFILE {
+        if g.profile != crate::operator::OPERATOR_PROFILE && g.profile != crate::agents::AGENT_INVITER {
             return Ok(());
         }
         if !self.m.set_is_a(holder_types.keys(), "base:PersonAccount") || self.m.set_is_a(holder_types.keys(), "base:AgentAccount") {
@@ -250,7 +255,7 @@ impl Exec<'_> {
 
     /// Like [`Self::grant_of`], for an assignment of this order whose placement may not be
     /// written yet: profile and `profileRooms`, the room nil when it has none yet.
-    async fn grant_of_any(&self, id: Uuid) -> Result<Option<Grant>> {
+    pub(super) async fn grant_of_any(&self, id: Uuid) -> Result<Option<Grant>> {
         if let Some(g) = self.grant_of(id).await? {
             return Ok(Some(g));
         }
@@ -495,6 +500,17 @@ impl Exec<'_> {
 
     /// The checks for an assignment `id` that ends (deleted itself or with its room or holder).
     pub(super) async fn check_ending(&self, id: Uuid) -> Result<()> {
+        // an assignment of an agent a person invited is ended by the kernel (for that person) or
+        // a tenant administrator only
+        if !self.kernel() && !Store::may_grant_root(self.ctx) {
+            let hr = ref_table(self.m.ref_def(ASSIGNMENT_HOLDER).ok_or_else(|| BaseError::internal("catalog lacks base:Assignment.holder"))?);
+            let holder: Option<Uuid> = self.tx.query_opt(&format!("SELECT b_id FROM {hr} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL LIMIT 1"), &[&self.tenant(), &id]).await.map_err(db)?.map(|r| r.get(0));
+            if let Some(h) = holder
+                && self.store.delegation_of(self.tx, self.tenant(), h).await?.is_some()
+            {
+                return Err(denied(Art::Grant, ASSIGNMENT).with("reason", "delegated"));
+            }
+        }
         if let Some(g) = self.grant_of(id).await? {
             // an assignment of a profile that no longer exists ends without a profile check
             if profile_info(self.tx, self.tenant(), &g.profile).await?.is_some() {
@@ -669,9 +685,9 @@ impl Store {
     pub async fn room_grant_mismatches(&self, tenant: Uuid) -> Result<Vec<Value>> {
         let c = self.client().await?;
         let want = derived_sql(&self.model)?;
-        let have = "SELECT tenant_id, assignment_id, holder, room_id, profile, profile_rooms FROM room_grant WHERE tenant_id=$1";
+        let have = "SELECT tenant_id, assignment_id, holder, room_id, profile, profile_rooms, read_only FROM room_grant WHERE tenant_id=$1";
         let sql = format!(
-            "SELECT 'missing', x.assignment_id, x.holder, x.room_id, x.profile, x.profile_rooms FROM (({want}) EXCEPT ({have})) x(tenant_id, assignment_id, holder, room_id, profile, profile_rooms) \
+            "SELECT 'missing', x.assignment_id, x.holder, x.room_id, x.profile, x.profile_rooms FROM (({want}) EXCEPT ({have})) x(tenant_id, assignment_id, holder, room_id, profile, profile_rooms, read_only) \
              UNION ALL SELECT 'extra', y.assignment_id, y.holder, y.room_id, y.profile, y.profile_rooms FROM (({have}) EXCEPT ({want})) y"
         );
         Ok(c.query(&sql, &[&tenant])
@@ -687,7 +703,7 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         tx.execute("DELETE FROM room_grant WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
-        let n = tx.execute(&format!("INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms) {}", derived_sql(&self.model)?), &[&tenant]).await.map_err(db)?;
+        let n = tx.execute(&format!("INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms, read_only) {}", derived_sql(&self.model)?), &[&tenant]).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(n)
     }
@@ -753,7 +769,7 @@ impl Store {
                     c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
                 }
                 c.execute("DELETE FROM room_grant WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
-                c.execute(&format!("INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms) {}", derived_sql(m)?), &[&tenant]).await.map_err(db)?;
+                c.execute(&format!("INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms, read_only) {}", derived_sql(m)?), &[&tenant]).await.map_err(db)?;
                 Ok::<_, BaseError>(())
             }
             .await;

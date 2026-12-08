@@ -66,6 +66,9 @@ pub struct Redeemed {
     /// The tenant is a development tenant (the cookie may go without `Secure` on a plain-HTTP
     /// development instance).
     pub development: bool,
+    /// An invitation of an agent: the token is a bearer token for the agent account, answered in
+    /// the body and never put in a cookie.
+    pub agent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,12 +237,21 @@ impl Store {
         let tx = c.transaction().await.map_err(db)?;
         let row = tx
             .query_opt(
-                "UPDATE invitation SET used_at=now() WHERE hash=$1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now() RETURNING id, tenant_id, account, device_expires_at",
+                "UPDATE invitation SET used_at=now() WHERE hash=$1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now() RETURNING id, tenant_id, account, device_expires_at, kind, created_by, token_days",
                 &[&hash],
             )
             .await
             .map_err(db)?;
         let Some(row) = row else {
+            // an agent invitation counts the attempts after it was used (shown to its sponsor)
+            let counted = tx
+                .execute("UPDATE invitation SET attempts_after_use = attempts_after_use + 1 WHERE hash=$1 AND kind='agent' AND used_at IS NOT NULL", &[&hash])
+                .await
+                .map_err(db)?;
+            if counted > 0 {
+                tx.commit().await.map_err(db)?;
+                return Err(BaseError::new(ErrorKind::Unauthenticated, "invitation.used", "this invitation was already redeemed"));
+            }
             let why = tx
                 .query_opt("SELECT used_at IS NOT NULL, revoked_at IS NOT NULL, expires_at <= now(), claim FROM invitation WHERE hash=$1", &[&hash])
                 .await
@@ -258,6 +270,10 @@ impl Store {
             });
         };
         let (invitation, tenant, account): (Uuid, Uuid, Uuid) = (row.get(0), row.get(1), row.get(2));
+        if row.get::<_, String>(4) == "agent" {
+            let (sponsor, days): (Uuid, Option<i32>) = (row.get(5), row.get(6));
+            return self.redeem_agent(tx, invitation, tenant, account, sponsor, days).await;
+        }
         // a tenant still syncing creates no device yet (the invitation stays unused)
         if !self.tenant_open_on(&*tx, tenant).await? {
             drop(tx);
@@ -296,7 +312,37 @@ impl Store {
         tx.execute("UPDATE invitation SET device=$2 WHERE id=$1", &[&invitation, &device]).await.map_err(db)?;
         let development: bool = tx.query_one("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         tx.commit().await.map_err(db)?;
-        Ok(Redeemed { tenant, account, device, token, expires_at, development })
+        Ok(Redeemed { tenant, account, device, token, expires_at, development, agent: false })
+    }
+
+    /// The rest of redeeming an agent invitation (its row is marked used in `tx`): the sponsor and
+    /// the agent are still active and the agent's record names the sponsor, then a bearer token for
+    /// the agent (`tokenDays`, default 90). A failure leaves the invitation unused.
+    async fn redeem_agent(&self, tx: deadpool_postgres::Transaction<'_>, invitation: Uuid, tenant: Uuid, account: Uuid, sponsor: Uuid, days: Option<i32>) -> Result<Redeemed> {
+        if !self.tenant_open_on(&*tx, tenant).await? {
+            drop(tx);
+            return Err(crate::sync_gate::syncing(tenant));
+        }
+        tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &account]).await.map_err(db)?;
+        let delegated = self.delegation_of(&*tx, tenant, account).await?;
+        if !self.is_human(&*tx, tenant, sponsor).await? || !self.account_active(&*tx, tenant, account).await? || delegated.is_none_or(|d| d.person != sponsor) {
+            return Err(BaseError::new(ErrorKind::Unauthenticated, "invitation.inactive", "the person who invited this agent, or the agent account, is deactivated; the invitation does not let it in"));
+        }
+        let days = days.map(i64::from).unwrap_or(crate::agents::TOKEN_DAYS_DEFAULT);
+        let token = crate::tenant::new_token();
+        let expires_at = Utc::now() + Duration::days(days);
+        let label: Option<String> = tx.query_one("SELECT label FROM invitation WHERE id=$1", &[&invitation]).await.map_err(db)?.get(0);
+        let id: Uuid = tx
+            .query_one(
+                "INSERT INTO token (hash, tenant_id, account, label, expires_at, kind) VALUES ($1,$2,$3,$4,$5,'bearer') RETURNING id",
+                &[&hash_token(&token), &tenant, &account, &label.map(|l| format!("agent: {l}")), &expires_at],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        tx.execute("UPDATE invitation SET device=$2 WHERE id=$1", &[&invitation, &id]).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(Redeemed { tenant, account, device: id, token, expires_at, development: false, agent: true })
     }
 
     /// Devices of the caller; with the right to grant rights those of another account.

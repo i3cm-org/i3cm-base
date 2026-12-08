@@ -73,6 +73,11 @@ const UI_DE = {
   "Add a device": "Gerät hinzufügen", "Open the link once on the other device. It is valid for 72 hours.": "Öffne den Link einmal auf dem anderen Gerät. Er gilt 72 Stunden.",
   "Create a sign-in link": "Anmeldelink erstellen", "Open invitations": "Offene Einladungen", "until": "bis", "device": "Gerät",
   " (this browser)": " (dieser Browser)",
+  "Agents": "Agenten", "Invite an agent": "Agent einladen", "Your agents": "Deine Agenten", "Label": "Bezeichnung", "Mode": "Modus",
+  "own rights": "eigene Rechte", "read only": "nur lesend", "Invite": "Einladen", "Renew": "Verlängern",
+  "Token until": "Token bis", "holds more than you now": "hat mehr als du jetzt",
+  "Give the agent this secret once; it is shown only now and valid for 60 minutes:": "Gib dem Agenten dieses Geheimnis einmal; es wird nur jetzt gezeigt und gilt 60 Minuten:",
+  "The agent gets a copy of your rights as they are now, never administration or the right to grant.": "Der Agent bekommt eine Kopie deiner jetzigen Rechte, nie Verwaltung oder das Recht, Rechte zu vergeben.",
   "Drones": "Drohnen", "Drones and workers": "Drohnen und Worker", "Workers": "Worker", "State": "Zustand", "Last contact": "Letzter Kontakt",
   "Locks": "Sperren", "Queue": "Warteschlange", "Errors": "Fehler", "Profiles": "Profile", "Configuration": "Konfiguration",
   "active": "aktiv", "idle": "ruhend", "deactivated": "abgeschaltet", "Switch off": "Abschalten", "Switch on": "Einschalten",
@@ -186,7 +191,7 @@ function resetSession() {
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
-  current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true;
+  current = null; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true; $("#agents").hidden = true;
   show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
@@ -932,6 +937,9 @@ async function start() {
   // the control panel only for tenant administrators (others get 404 and see no button)
   const admin = await fetch(config.apiBase + "/v1/workers", { credentials: "same-origin", headers: { ...authHeaders(), "Accept-Language": uiLang } }).then((r) => r.ok).catch(() => false);
   $("#drones").hidden = !admin; $("#modules").hidden = !admin;
+  // the agents page for people who may invite agents (the server lists the frame page for them)
+  const framePages = await api("/v1/ui/pages").then((r) => r.json()).catch(() => []);
+  $("#agents").hidden = !(Array.isArray(framePages) ? framePages : framePages.pages ?? []).some((p) => p.frame && p.name === "invite-agent");
   $("#new").hidden = false;
   show("#app");
   const h = new URLSearchParams(location.hash.slice(1));
@@ -1008,6 +1016,48 @@ async function showDevices() {
   await render();
 }
 $("#devices").addEventListener("click", () => showDevices().catch((e) => { $("#page").textContent = e.message; }));
+
+/** Agents the person invited with a copy of their rights: list, renew, revoke, invite. */
+async function showAgents() {
+  current = null;
+  const page = $("#page");
+  const msg = el("div", { class: "error", role: "status" });
+  const label = el("fluent-text-field", { placeholder: T("Label"), maxlength: "100" });
+  const mode = el("select", {}, el("option", { value: "own" }, T("own rights")), el("option", { value: "read" }, T("read only")));
+  const run = (f) => async () => {
+    try { await f(); } catch (e) { msg.textContent = errText(e); }
+  };
+  const render = async () => {
+    const list = (await (await api("/v1/agent-invitations")).json()).filter((i) => i.delegation !== "revoked" && i.state !== "revoked");
+    const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
+    page.replaceChildren(
+      el("h2", {}, T("Your agents")),
+      el("table", {}, el("tr", {}, ...[T("Label"), T("Mode"), T("State"), T("Last used"), T("Token until"), ""].map((h) => el("th", {}, h))),
+        ...list.map((i) => el("tr", {},
+          el("td", {}, i.label || "", i.copyWider ? ` (${T("holds more than you now")})` : ""),
+          el("td", {}, i.mode === "own" ? T("own rights") : T("read only")),
+          el("td", {}, i.active ? T("active") : T("deactivated")),
+          el("td", {}, fmtTime(i.lastUsed)), el("td", {}, fmtTime(i.tokenExpires)),
+          el("td", {},
+            el("fluent-button", { size: "small", onclick: run(async () => { await post(`/v1/agent-invitations/${i.id}/renew`); msg.textContent = ""; render(); }) }, T("Renew")), " ",
+            el("fluent-button", { size: "small", onclick: run(async () => { await api(`/v1/agent-invitations/${i.id}`, { method: "DELETE" }); msg.textContent = ""; render(); }) }, T("Revoke")))))),
+      el("h2", {}, T("Invite an agent")),
+      el("p", {}, T("The agent gets a copy of your rights as they are now, never administration or the right to grant.")),
+      label, " ", mode, " ",
+      el("fluent-button", { appearance: "primary", onclick: run(async () => {
+        const i = await (await post("/v1/agent-invitations", { label: label.value, mode: mode.value })).json();
+        // the secret is shown once and kept nowhere in the page
+        msg.replaceChildren(T("Give the agent this secret once; it is shown only now and valid for 60 minutes:"), " ", el("code", {}, i.secret), " ", el("code", {}, i.url));
+        render();
+      }) }, T("Invite")),
+      msg,
+    );
+  };
+  document.querySelector("main").hidden = true;
+  page.hidden = false;
+  await render();
+}
+$("#agents").addEventListener("click", () => showAgents().catch((e) => { $("#page").textContent = errText(e); }));
 
 // ---- control panel (tenant administrators) -----------------------------------------------
 const errText = (e) => `${e.message}${e.hint ? " — " + e.hint : ""}`;

@@ -150,6 +150,7 @@ impl Store {
                 hide_limit: None,
                 order: Default::default(),
                 requested: false,
+                delegated: None,
             };
             let mut ops = vec![];
             ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into(), same_rooms_as: None, same_whole_as: None });
@@ -1048,6 +1049,9 @@ impl Store {
             todo = again;
         }
         out.failed = failed;
+        // agents a person invited that hold a profile they never act with (it gained `grant`,
+        // became a guardian profile): named, so that their sponsors can shorten the copy
+        out.warnings.extend(self.agents_with_excluded_profiles(&*lock, tenant).await?);
         // a warning may be noted again when a module is tried again
         let mut seen = std::collections::HashSet::new();
         out.warnings.retain(|w| seen.insert(w.clone()));
@@ -1104,6 +1108,7 @@ impl Store {
             hide_limit: None,
             order: Default::default(),
             requested: false,
+            delegated: None,
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
         // the tenant's sync lock is held by the caller for the whole sync; a module held after an

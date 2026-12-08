@@ -4,6 +4,7 @@
 /// Source revision the binaries were built from (`I3CM_REV` or git).
 pub const REVISION: &str = env!("I3CM_REV");
 
+mod agents;
 pub mod describe;
 pub mod dev;
 mod icons;
@@ -174,6 +175,9 @@ struct AssignBody {
     /// The room the profile acts from (default: the root).
     #[serde(default)]
     room: Option<Uuid>,
+    /// `read`: of the profile's rights only `read` acts.
+    #[serde(default)]
+    mask: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -215,8 +219,9 @@ struct Mods {
 /// What this kernel offers, for tools that start or drive it (`GET /v1/version`): `solo-http`
 /// (sign-in over local HTTP on a single-user installation), `cli-out` (`--out` of the command
 /// line), `operator-tenant` (operator tenant, `base:operator`, operator sessions), `ui-pages`
-/// (`GET /v1/ui/pages`), `agent-panes` (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`).
-pub const FEATURES: &[&str] = &["agent-panes", "cli-out", "operator-tenant", "solo-http", "ui-pages"];
+/// (`GET /v1/ui/pages`), `agent-panes` (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`),
+/// `agent-invitations` (`/v1/agent-invitations`: agents a person invites with a copy of their rights).
+pub const FEATURES: &[&str] = &["agent-invitations", "agent-panes", "cli-out", "operator-tenant", "solo-http", "ui-pages"];
 
 /// The API with the WebAssembly runtime for module operations and hooks.
 pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
@@ -251,10 +256,11 @@ pub fn router_full(store: Store, rt: Option<i3cm_wasm::Runtime>, operator_secret
         .layer(axum::extract::DefaultBodyLimit::max((i3cm_store::wopi::MAX_FILE_BYTES + 1) as usize))
         .layer(axum::middleware::from_fn(wopi::refuse_too_large));
     let ops = operator::router(store.clone(), operator_secret);
-    base_router(store)
+    base_router(store.clone())
         .merge(mods)
         .merge(wopi_files)
         .merge(ops)
+        .layer(axum::middleware::from_fn_with_state(store, agents::delegated_guard))
         .layer(axum::middleware::from_fn(session::require_request_header))
         .layer(axum::middleware::from_fn(session::solo_guard))
         .layer(axum::middleware::from_fn(json_errors))
@@ -459,6 +465,12 @@ fn base_router(store: Store) -> Router {
         .route("/v1/assignments/{id}", delete(unassign))
         .route("/v1/tokens", post(token).get(tokens))
         .route("/v1/tokens/{id}", delete(revoke))
+        .route("/v1/agent-invitations", post(agents::create).get(agents::list))
+        .route("/v1/agent-invitations/{id}", delete(agents::revoke))
+        .route("/v1/agent-invitations/{id}/renew", post(agents::renew))
+        .route("/v1/agent-invitations/{id}/reactivate", post(agents::reactivate))
+        .route("/v1/agent-invitations/{id}/assignments", get(agents::assignments).post(agents::add))
+        .route("/v1/agent-invitations/{id}/assignments/{a}", delete(agents::remove))
         .route("/v1/invitations", post(session::invite).get(session::invitations))
         .route("/v1/invitations/redeem", post(session::redeem))
         .route("/v1/invitations/{id}", delete(session::revoke_invitation))
@@ -1882,7 +1894,7 @@ async fn profiles(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
 
 async fn assign(State(s): State<Store>, h: HeaderMap, Json(b): Json<AssignBody>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let id = s.assign_in(&r.ctx, &b.profile, b.carrier, b.room).await?;
+    let id = s.assign_masked(&r.ctx, &b.profile, b.carrier, b.room, b.mask.as_deref()).await?;
     Ok(Json(json!({"id": id})))
 }
 

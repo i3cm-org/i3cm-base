@@ -622,6 +622,12 @@ export const filters: Record<string, FilterDef> = {
   (`typecat.direct_only_schedule`); the server checks the same when it loads the catalog
   (`operation.direct_only`), and a generator cannot name it (`operation.direct_only`). See
   [0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md).
+  `typecat check` warns with `operation.grants_without_human` about an operation that impersonates
+  a carrier whose profiles (with what they include) carry `grant` and that is not `humanOnly`:
+  an agent a person invited could start it. The kernel refuses such an operation to create
+  assignments, memberships or tokens for an invited agent anyway (`grant.reserved`); the warning
+  asks to make the intent explicit. An invited agent in mode `read` runs only data sources
+  (`dataSource: true`), see [agents a person invites](api.md#agents-a-person-invites).
 * Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
   parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write

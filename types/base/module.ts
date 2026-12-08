@@ -3,7 +3,7 @@ import type { ProfileDef } from "../lib";
 export const module = { name: "base", requires: [] as string[] };
 export const rooms: string[] = [];
 /** The park room of `base` keeps what the kernel writes about the modules of the tenant. */
-export const park = { types: ["base:Module", "base:Profile", "base:Registered"] };
+export const park = { types: ["base:Module", "base:Profile", "base:Registered", "base:AgentAccount", "base:Delegation"] };
 export const profiles: ProfileDef[] = [
   { name: "admin", guardian: true, rights: [
     { sign: "+", art: ["read", "write", "create", "place", "remove", "delete", "grant"], types: ["*"], room: "root" },
@@ -13,6 +13,9 @@ export const profiles: ProfileDef[] = [
   // accounts, by a person who holds it (the kernel checks); it gives no rights on objects, it opens
   // the operator routes
   { name: "operator", rights: [] },
+  // invites agents with a copy of the holder's own rights (`POST /v1/agent-invitations`): assigned
+  // at the root, to person accounts only (the kernel checks); it gives no rights on objects
+  { name: "agentInviter", assign: "person", rights: [] },
   { name: "reader", rights: [ { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
   { name: "person-clerk", rights: [
     { sign: "+", art: ["write", "create", "delete"], types: ["base:Person", "base:Company"], room: "root" },

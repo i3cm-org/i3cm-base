@@ -413,6 +413,15 @@ impl Runtime {
             session.abort().await;
             return Err(hook_only_error(module, op));
         }
+        // an agent a person invited read only runs data sources only
+        if ctx.delegated.as_ref().is_some_and(|d| d.read_only) && !op_def(&self.inner.model, module, op).is_some_and(|d| d.data_source) {
+            session.abort().await;
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found")
+                .with("module", module)
+                .with("op", op)
+                .with("reason", "readOnlyAgent")
+                .hint("an agent invited read only runs only operations declared as data sources"));
+        }
         // an operation only a request starts: not a schedule or generator; for `humanOnly` the
         // account is a person's
         if let Some(d) = op_def(&self.inner.model, module, op).filter(|d| d.direct()) {
@@ -1901,6 +1910,9 @@ impl HostConnection for HostState {
             None => Some(from.subject.types_with(i3cm_core::catalog::Art::Hide)),
         };
         ctx.hides |= from.hides;
+        // an order of an agent a person invited stays one under the carrier: it creates no
+        // assignment, membership or token
+        ctx.delegated = from.delegated.clone();
         if let Some(sess) = g.as_mut() {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }
