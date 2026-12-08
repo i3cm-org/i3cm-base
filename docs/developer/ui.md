@@ -45,8 +45,8 @@ is no build step and no server-side rendering. Deploying is copying the director
 `index.html` is the **frame** of the base: sign-in, theme, tree, detail pane and the web components
 modules rely on. The frame speaks the browser's language where it has texts (German, otherwise
 English) and asks the API for error hints in that same language (`Accept-Language`), so a page does
-not mix languages; display names of types and views follow the instance's `I3CM_LANG`. Texts of
-modules follow the browser's language with a fallback to its base language and then English
+not mix languages; display names of types and views follow the browser's `Accept-Language` too.
+Texts of modules follow the browser's language with a fallback to its base language and then English
 (`translator` in `@i3cm/ui`). Each module delivers **one** file `modules/<namespace>.html` with
 `<template>` elements (no data) and, if it needs them, its own components (below). The frame loads
 them at the start for every namespace that has an aspect the caller sees and for every active
@@ -116,10 +116,11 @@ A module may bring its own web components and further code for the browser:
   message names the module above the tree (no silent fallback); the rest of the UI keeps working.
 * **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
   `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire`,
-  `open`/`objectHref` (below), `toolPageTitle`, `pageHref`, `renderMarkdown`/`splitFrontMatter`,
-  `fetchAll`/`loadBatches` (see below), the helpers for tool pages with the frame's editor, diagram
-  and issue list (`packages`, `fromCheckApi`, `positionOf`, `modeOf`, `languageOf`,
-  `referenceSnippet`; see "Components for tool pages") and
+  `open`/`objectHref` (below), `toolPageTitle`, `pageHref`,
+  `renderMarkdown`/`renderDescription`/`splitFrontMatter`, `fetchAll`/`loadBatches` (see below),
+  the helpers for tool pages with the frame's editor, diagram and issue list (`packages`,
+  `fromCheckApi`, `positionOf`, `modeOf`, `languageOf`, `referenceSnippet`; see "Components for
+  tool pages") and
   `registerFileAction({ label, applies, run, module?, labelKey? })`: a button next to the files of an
   object where `applies({ id, name, api })` is (or resolves to) true; `run({ id, name, api, show })` may
   put an element into the file's preview area with `show`, which wires it like any module element
@@ -174,6 +175,16 @@ A module may bring its own web components and further code for the browser:
   Index view); without it they are shown as text. `t` translates the frame's note on links that are
   not opened ("This link is not opened here."); without it, or with a module's `t` that lacks that
   text, the note stays English. Example: `box.append(renderMarkdown(splitFrontMatter(md).body))`.
+* **Descriptions of default views:** `renderDescription(md)` renders the `description` of a
+  [default view](api.md#default-views) in the mode "description": paragraphs, lists, emphasis and
+  code; links show their label, images their alternative text, tables their source, `[[target]]`
+  stays text. The kernel has masked the attribute values in it, so only the module's message
+  carries mark-up. The entry's `icon` is an address of `GET /v1/ui/modules/{path}` (no token).
+  Never insert the SVG into the page: show it as a CSS mask in the colour of the text, so that it
+  takes the page's colour as `currentColor` would (an `<img>` would draw it black), for example a
+  `span` of 1em by 1em with `background-color: currentColor` and `mask` (and `-webkit-mask`) set to
+  `url(<icon>) center / contain no-repeat`. The frame's lists will show icons the same way; they do
+  not use the default views yet.
 * **Long lists:** `fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {})` resolves to
   `{ items, truncated }`. It is for list routes paged with `offset` and `limit`: the lists of a
   type (`GET /v1/types/{type}/objects`) and of a reference end
@@ -1100,15 +1111,13 @@ content is shown there is not decided yet.
   period of an invitation, a list of the person's agents and invitations with "Extend" and
   "Revoke", and a page around the dialog.
 
-## Planned: search (0.12)
+## Planned: search in the frame
 
-Planned, nothing of it is available yet. The kernel gets a full-text search over the texts and
-explicit attributes of all objects, checked per hit against the caller's rights. The frame is
-planned to offer it on the main view: one search field, hits shown with their type, label and
-description and expandable to their most important views as links. The reference picker of the
-object form is planned to search through the same route instead of filtering only the entries
-already loaded. The route, the answer format and how hits are described per type follow the
-kernel's specification.
+The kernel's full-text search (`GET /v1/search`, see [api.md](api.md#full-text-search)) and the
+default views of its hits (`defaultViews`, [api.md](api.md#default-views)) are available; the frame
+does not offer them yet. Planned: one search field on the main view, hits shown with icon, display
+name and description (`renderDescription`) and their views as links; the reference picker of the
+object form searching through the same route.
 
 ## Running it
 
