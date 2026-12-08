@@ -185,6 +185,19 @@ impl Store {
     /// (it exists already, its rows do not fit this instance, its module sync failed) gets an
     /// error in its report and counts in `failed`; the others go on.
     pub async fn restore(&self, opt: &RestoreOptions) -> Result<Value> {
+        // options that only one phase knows
+        let only = |flag: &str, phases: &str| invalid("restore.option_invalid", format!("{flag} applies to --phase {phases} only")).with("option", flag.to_string()).with("phase", opt.phase.as_str());
+        if opt.phase != Phase::Contents {
+            if opt.export_id.is_some() {
+                return Err(only("--export-id", "contents"));
+            }
+            if opt.complete {
+                return Err(only("--complete", "contents"));
+            }
+        }
+        if opt.phase == Phase::Contents && opt.until.is_some() {
+            return Err(only("--until", "rows or all"));
+        }
         let all = read_tenants(&opt.from)?;
         let origin = match opt.export_id {
             Some(id) => id.to_string(),
@@ -206,6 +219,9 @@ impl Store {
             if !chosen.iter().any(|c| c["id"] == t["id"]) {
                 return Err(invalid("restore.tenant_unknown", "the tenant to rename is not restored").with("tenant", old.clone()));
             }
+            if renames.iter().any(|(id, _)| *id == t["id"]) {
+                return Err(invalid("restore.option_invalid", "--as names this tenant twice").with("option", "--as").with("tenant", old.clone()));
+            }
             renames.push((t["id"].clone(), new.clone()));
         }
         if opt.until.is_some() && chosen.len() > 1 {
@@ -222,7 +238,8 @@ impl Store {
             match self.restore_tenant(opt, t, rename.as_deref(), &origin).await {
                 Ok(r) => {
                     // rows written, but the module sync did not finish: the tenant is not usable
-                    if r.get("sync").and_then(|s| s.get("error")).is_some() {
+                    // or its contents failed
+                    if r.get("sync").and_then(|s| s.get("error")).is_some() || r.get("contents").and_then(|s| s.get("error")).is_some() {
                         failed += 1;
                     }
                     reports.push(r)
@@ -268,8 +285,8 @@ impl Store {
                 }
             }
         }
-        if reports.is_empty() && !(opt.tenants.is_empty() && opt.renames.is_empty()) {
-            return Err(invalid("restore.not_pending", "no tenant restored from this export and named by --tenant or --as waits for its contents").with("exportId", origin.to_string()));
+        if reports.is_empty() {
+            return Err(invalid("restore.not_pending", "no tenant restored from this export (and named by --tenant or --as) waits for its contents").with("exportId", origin.to_string()));
         }
         let lost: i64 = reports.iter().map(|r| r["lost"].as_i64().unwrap_or(0)).sum();
         Ok(json!({"phase": "contents", "tenants": reports, "failed": failed, "lost": lost}))
@@ -285,10 +302,16 @@ impl Store {
         if rename.is_some() {
             report["as"]["id"] = json!(tenant);
         }
+        // a failure of the contents keeps the report of the rows written; the tenant waits for
+        // its contents, a later run of phase contents goes on
         if opt.phase == Phase::All {
-            let c = self.restore_contents(&opt.from, tenant, true).await?;
-            report["lost"] = c["lost"].clone();
-            report["contents"] = c;
+            match self.restore_contents(&opt.from, tenant, true).await {
+                Ok(c) => {
+                    report["lost"] = c["lost"].clone();
+                    report["contents"] = c;
+                }
+                Err(e) => report["contents"] = json!({"error": e}),
+            }
         }
         Ok(report)
     }

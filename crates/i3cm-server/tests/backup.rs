@@ -577,8 +577,18 @@ async fn restore_until_purges_and_phases() {
     let r = dst.restore(&RestoreOptions { complete: true, ..opts(&dir, &[], &[], None, Phase::Contents) }).await.unwrap();
     assert_eq!(r["tenants"][0]["contents"]["complete"], true, "{r:#}");
     assert!(!dst.backup_tenants().await.unwrap().iter().any(|x| x["id"] == t.id.to_string() && x.get("contentsPending").is_some()));
-    let r = dst.restore(&opts(&dir, &[], &[], None, Phase::Contents)).await.unwrap();
-    assert_eq!(r["tenants"].as_array().unwrap().len(), 0, "nothing waits any more: {r:#}");
+    // nothing waits any more: refused, also without --tenant
+    let e = dst.restore(&opts(&dir, &[], &[], None, Phase::Contents)).await.unwrap_err();
+    assert_eq!(e.error_id, "restore.not_pending");
+    // options of another phase: refused
+    for o in [
+        RestoreOptions { complete: true, ..opts(&dir, &[], &[], None, Phase::Rows) },
+        RestoreOptions { export_id: Some(Uuid::new_v4()), ..opts(&dir, &[], &[], None, Phase::All) },
+        opts(&dir, &[], &[], Some(2), Phase::Contents),
+        opts(&dir, &[&t.name], &[(&t.name, "a"), (&t.id.to_string(), "b")], None, Phase::Rows),
+    ] {
+        assert_eq!(dst.restore(&o).await.unwrap_err().error_id, "restore.option_invalid");
+    }
 
     // blobs that do not match their hash: reported, the tenant restored, the contents lost
     let bad = tmp("bad");
@@ -654,8 +664,8 @@ async fn contents_follow_the_export() {
     let again = tmp("again");
     fetch(&base, &token, &again, 1000).await;
     std::fs::remove_file(again.join("blobs").join(&first[0..2]).join(&first[2..4]).join(&first)).unwrap();
-    let r = dst.restore(&opts(&again, &[], &[], None, Phase::Contents)).await.unwrap();
-    assert_eq!(r["tenants"].as_array().unwrap().len(), 0, "another export: {r:#}");
+    let e = dst.restore(&opts(&again, &[], &[], None, Phase::Contents)).await.unwrap_err();
+    assert_eq!(e.error_id, "restore.not_pending", "another export");
     // complete: the missing content is lost, written to the audit
     let r = dst.restore(&RestoreOptions { complete: true, export_id: Some(export_id), ..opts(&again, &[], &[], None, Phase::Contents) }).await.unwrap();
     assert_eq!(r["tenants"][0]["contents"]["missing"], 1, "{r:#}");

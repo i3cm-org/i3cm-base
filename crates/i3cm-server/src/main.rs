@@ -163,7 +163,8 @@ enum Cmd {
         files: bool,
     },
     /// Restore tenants from a backup directory (tenants.json, changes/<tenant id>/*.ndjson,
-    /// blobs/<aa>/<bb>/<sha256>); prints a report as JSON, exit 1 when a tenant failed
+    /// blobs/<aa>/<bb>/<sha256>); prints a report as JSON, exit 1 when a tenant failed, 3 when
+    /// contents were lost, 4 when the --report file could not be written
     Restore {
         /// Tenant to restore, by id or name in tenants.json (repeatable; default: every tenant)
         #[arg(long)]
@@ -180,7 +181,8 @@ enum Cmd {
         /// rows (every row, the tenant usable), contents (the files), or all
         #[arg(long, default_value = "all")]
         phase: String,
-        /// Write the report (the JSON printed) to this file as well
+        /// Write the report (the JSON printed, with the hashes of missing contents) to this
+        /// file as well, mode 0600
         #[arg(long)]
         report: Option<PathBuf>,
         /// With --phase contents: the last contents run; afterwards contents still missing are
@@ -543,10 +545,7 @@ async fn main() -> Result<()> {
             }
             let opt = i3cm_store::restore::RestoreOptions { from, tenants: tenant, renames, until, phase, complete, export_id };
             let r = store.restore(&opt).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            // the hashes of missing contents only in the report file, kept like the directory
-            if let Some(p) = report {
-                std::fs::write(&p, format!("{}\n", serde_json::to_string_pretty(&r)?)).map_err(|e| anyhow::anyhow!("--report {}: {e}", p.display()))?;
-            }
+            // the report first: a failure to write the file must not hide what was restored
             let mut shown = r.clone();
             for t in shown["tenants"].as_array_mut().into_iter().flatten() {
                 for p in t["contents"]["problems"].as_array_mut().into_iter().flatten() {
@@ -554,7 +553,15 @@ async fn main() -> Result<()> {
                 }
             }
             println!("{}", serde_json::to_string_pretty(&shown)?);
-            // 1: a tenant failed; 3: contents were lost (not in the directory)
+            // the hashes of missing contents only in the report file, readable by its owner only
+            if let Some(p) = report
+                && let Err(e) = write_private(&p, &format!("{}\n", serde_json::to_string_pretty(&r)?))
+            {
+                eprintln!("--report {}: {e}", p.display());
+                std::process::exit(4);
+            }
+            // 1: a tenant failed; 3: contents were lost (not in the directory); 4: the report
+            // file could not be written
             if r["failed"].as_u64().unwrap_or(0) > 0 {
                 std::process::exit(1);
             }
@@ -744,4 +751,23 @@ fn log_syncs(all: &[i3cm_store::tenant::ModuleSync]) {
             tracing::error!(tenant = %s.tenant, error = %e.error_id, params = %serde_json::Value::Object(e.params.clone()), "module sync failed; the module stays blocked (module.upgrade_pending), repeated at the next start or by `POST /v1/operator/modules/sync`");
         }
     }
+}
+
+/// Write a file only its owner can read (mode 0600), replacing an earlier one.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    let mut f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
 }
