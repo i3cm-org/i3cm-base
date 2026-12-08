@@ -263,26 +263,15 @@ CREATE OR REPLACE TRIGGER content_blob_count AFTER INSERT OR DELETE OR UPDATE OF
 CREATE OR REPLACE TRIGGER wopi_buffer_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON wopi_buffer FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER pickup_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON pickup FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
--- once: rows of module tables written before they named their transaction belong to the
--- tenant's first transaction, so that a backup from the start holds them
-DO $$ BEGIN
-IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='backup-txn-0.12') THEN
-  UPDATE module_room m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
-  UPDATE module_carrier m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
-  UPDATE module_version m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
-  UPDATE module_active m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
-  INSERT INTO kern_migration (name) VALUES ('backup-txn-0.12');
-END IF;
-END $$;
--- once: tokens and invitations written before they named their transaction belong to the
--- tenant's first one
-DO $$ BEGIN
-IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='backup-tokens-0.12') THEN
-  UPDATE token m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
-  UPDATE invitation m SET txn = f.id FROM txn f WHERE m.txn IS NULL AND f.tenant_id=m.tenant_id AND f.seq=1;
-  INSERT INTO kern_migration (name) VALUES ('backup-tokens-0.12');
-END IF;
-END $$;
+-- rows of module tables, tokens and invitations without their transaction (written before
+-- they named it, or by an older process during an upgrade): stamped at every start, see
+-- `Store::stamp_unnumbered`; these indexes keep the search cheap when there are none
+CREATE INDEX IF NOT EXISTS module_room_unstamped ON module_room (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS module_carrier_unstamped ON module_carrier (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS module_version_unstamped ON module_version (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS module_active_unstamped ON module_active (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS token_unstamped ON token (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS invitation_unstamped ON invitation (tenant_id) WHERE txn IS NULL;
 -- once: count the rows written before blobs were counted per tenant; the writers wait meanwhile,
 -- so every row is counted exactly once (the triggers count from here on)
 DO $$ BEGIN

@@ -797,3 +797,29 @@ async fn a_large_transaction_streams_whole() {
     let last = seq_of(&src, t.id).await;
     assert_same(&dump(&src, t.id, last).await, &dump(&dst, t.id, last).await);
 }
+
+#[tokio::test]
+async fn rows_without_their_transaction_are_stamped() {
+    let (store, base) = served(&urls().0).await;
+    let t = tenant(&store, &base).await;
+    let before = seq_of(&store, t.id).await;
+    let c = store.client().await.unwrap();
+    // as written before rows named their transaction, or by an older process
+    c.execute("UPDATE token SET txn=NULL WHERE tenant_id=$1", &[&t.id]).await.unwrap();
+    c.execute("UPDATE module_version SET txn=NULL WHERE tenant_id=$1", &[&t.id]).await.unwrap();
+    // (another test's start may stamp them first: the count is not checked)
+    store.stamp_unnumbered().await.unwrap();
+    let after = seq_of(&store, t.id).await;
+    assert!(after > before);
+    let open: i64 = c
+        .query_one("SELECT (SELECT count(*) FROM token WHERE tenant_id=$1 AND txn IS NULL) + (SELECT count(*) FROM module_version WHERE tenant_id=$1 AND txn IS NULL)", &[&t.id])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(open, 0);
+    // the stamped rows come with the next transaction of the tenant
+    let (_d, token) = reader(&store, &t, &[t.id]).await;
+    let http = reqwest::Client::new();
+    let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}", t.id), &token).send().await.unwrap().text().await.unwrap();
+    assert!(text.lines().any(|l| l.contains("\"table\":\"module_version\"") && l.contains(&format!("\"seq\":{after}"))), "{text}");
+}
