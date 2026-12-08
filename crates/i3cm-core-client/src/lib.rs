@@ -11,6 +11,11 @@
 //!   ([`Error`]);
 //! * locks (leases) by filter: one lock per object (`limit: 1`), presented with
 //!   `I3cm-Lock`, released on commit or with `DELETE /v1/locks/{id}`;
+//! * the bearer token can be swapped while the drone runs
+//!   ([`Client::reload_token_file`], [`Client::set_token`]) for the client and
+//!   all its clones; the previous token is held until
+//!   [`Client::confirm_token`] had a good answer with the new one, and a token
+//!   the core refused ([`is_token_refusal`]) is not taken again;
 //! * filter events (long-poll): the call follows the published contract and
 //!   its answer is read tolerantly until the core ships it; until then the
 //!   drone polls the filter after a pause.
@@ -51,6 +56,31 @@ pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// for example); the HTTP-date form is not used by the core and is ignored.
 fn retry_after(resp: &ureq::Response) -> Option<Duration> {
     resp.header("Retry-After").and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_secs)
+}
+
+/// What [`Client::reload_token_file`] and [`Client::set_token`] did with a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reload {
+    /// The token was taken; it is pending until [`Client::confirm_token`].
+    Taken,
+    /// The token is the current one (or the file is empty): nothing changed.
+    Unchanged,
+    /// The core refused this token at an earlier [`Client::confirm_token`]:
+    /// it is not taken again until another one comes.
+    Refused,
+}
+
+/// The outcome of [`Client::confirm_token`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenCheck {
+    /// The core took the token (or none was pending); the previous one is dropped.
+    Confirmed,
+    /// The core refused the new token; the client is back on the previous one.
+    RolledBack,
+    /// The token changed during the call (another thread swapped or rolled
+    /// back); this answer changed nothing. Check [`Client::token_pending`]:
+    /// a newer token may still wait for its own confirmation.
+    Superseded,
 }
 
 /// Why a call did not succeed.
@@ -146,6 +176,20 @@ pub fn is_bearer_refused(e: &Error) -> bool {
     matches!(e, Error::Auth { status: 401, error_id, .. } if error_id == "auth.revoked_token" || error_id == "auth.expired_token")
 }
 
+/// The core refused the bearer token itself: 401 with `auth.invalid_token`,
+/// `auth.revoked_token` or `auth.expired_token`. Only these make
+/// [`Client::confirm_token`] go back to the previous token; other `auth.*`
+/// refusals (`auth.account_inactive`, `auth.unused_token`) say nothing about
+/// a token just swapped in.
+///
+/// A work thread that gets such a refusal compares [`Client::token_generation`]
+/// read before its request with the value after it. When the generation moved
+/// (a rollback or a swap by another thread), it repeats its request once;
+/// otherwise it treats the refusal as before (it is in [`STOP_IDS`]).
+pub fn is_token_refusal(e: &Error) -> bool {
+    matches!(e, Error::Auth { status: 401, error_id, .. } if ["auth.invalid_token", "auth.revoked_token", "auth.expired_token"].contains(&error_id.as_str()))
+}
+
 /// Consecutive refusals of rights on single items after which a drone stops:
 /// a token that may read the filter but none of its items would otherwise
 /// fetch and refuse the same items until its deadline.
@@ -218,6 +262,40 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
         h.update(&buf[..n]);
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The bearer token with its swap count and, until the new one had a good
+/// answer, the previous one.
+struct Bearer {
+    cur: String,
+    generation: u64,
+    previous: Option<String>,
+    /// The last token the core refused after a swap: not taken again until
+    /// the file holds something else.
+    refused: Option<String>,
+}
+
+impl Bearer {
+    /// Takes `new` if it differs; the token before it is kept as `previous`
+    /// unless one is already held (the oldest unconfirmed good one wins).
+    fn swap(&mut self, new: String) -> Reload {
+        if self.cur == new {
+            return Reload::Unchanged;
+        }
+        if self.refused.as_deref() == Some(new.as_str()) {
+            return Reload::Refused;
+        }
+        self.refused = None;
+        let old = std::mem::replace(&mut self.cur, new);
+        if self.previous.is_none() {
+            self.previous = Some(old);
+        } else if self.previous.as_deref() == Some(self.cur.as_str()) {
+            // back to the previous token: nothing is pending any more
+            self.previous = None;
+        }
+        self.generation += 1;
+        Reload::Taken
+    }
 }
 
 /// A token as read from a file: trimmed, not empty, no whitespace or control
@@ -400,9 +478,8 @@ pub struct Events {
 #[derive(Clone)]
 pub struct Client {
     base: String,
-    /// Shared by all clones, so a swap reaches every thread at once; with
-    /// a generation that counts the swaps.
-    token: Arc<RwLock<(String, u64)>>,
+    /// Shared by all clones, so a swap reaches every thread at once.
+    token: Arc<RwLock<Bearer>>,
     agent: ureq::Agent,
     /// Pause before retry n is `backoff * 2^n`; tests set it to zero.
     pub backoff: Duration,
@@ -422,7 +499,7 @@ impl Client {
     pub fn new(base: &str, token: &str) -> Self {
         Client {
             base: base.trim_end_matches('/').to_string(),
-            token: Arc::new(RwLock::new((token.trim().to_string(), 0))),
+            token: Arc::new(RwLock::new(Bearer { cur: token.trim().to_string(), generation: 0, previous: None, refused: None })),
             agent: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(600)).redirects(0).build(),
             backoff: Duration::from_secs(2),
             part_size: PART_SIZE,
@@ -438,44 +515,126 @@ impl Client {
         Ok(Client::new(base, &std::fs::read_to_string(path)?))
     }
 
-    /// How often the bearer token was swapped. A thread reads it before a
-    /// call; when the call is refused with [`is_bearer_refused`] and the
-    /// generation has moved on meanwhile, another thread already took a new
-    /// token and the call is simply repeated.
+    /// How often the bearer token was swapped, a rollback in
+    /// [`Client::confirm_token`] included (going back to the previous token
+    /// counts as a swap too). A thread reads it before a call; when the call
+    /// is refused with [`is_token_refusal`] and the generation has moved on
+    /// meanwhile, another thread already took another token and the call is
+    /// repeated once.
     pub fn token_generation(&self) -> u64 {
-        self.token.read().unwrap_or_else(|p| p.into_inner()).1
+        self.token.read().unwrap_or_else(|p| p.into_inner()).generation
     }
 
-    /// Replaces the bearer token for this client and all its clones.
-    /// Refuses an empty token or one with whitespace or control characters.
-    pub fn set_token(&self, token: &str) -> std::io::Result<()> {
-        let t = plausible_token(token)?;
-        let mut cur = self.token.write().unwrap_or_else(|p| p.into_inner());
-        if cur.0 != t {
-            *cur = (t, cur.1 + 1);
+    /// Whether a swapped-in token still waits for its first good answer
+    /// (the previous token is held until then).
+    pub fn token_pending(&self) -> bool {
+        self.token.read().unwrap_or_else(|p| p.into_inner()).previous.is_some()
+    }
+
+    /// Acknowledges a swapped-in token with one request
+    /// (`GET /v1/drones/me`). Until then the previous token is held, so a
+    /// token file with a wrong or half-written token does not cut the drone
+    /// off. Going back only helps while the previous token still works:
+    /// `POST /v1/drones/{id}/rotate-token` revokes the drone's other tokens
+    /// at once, and after such a rotation the previous token is usually
+    /// refused as well.
+    ///
+    /// * [`TokenCheck::Confirmed`]: the core answered (2xx, or 404
+    ///   `drone.not_a_drone` for an account that is no drone); the previous
+    ///   token is dropped. Also without a pending token, then without a
+    ///   request.
+    /// * [`TokenCheck::RolledBack`]: the core refused the new token
+    ///   ([`is_token_refusal`]); the client is back on the previous one (one
+    ///   more swap, so the generation goes up), and the refused token is not
+    ///   taken again ([`Reload::Refused`]) until another one comes.
+    /// * [`TokenCheck::Superseded`]: the token changed during the call; this
+    ///   answer changed nothing. Check [`Client::token_pending`].
+    /// * `Err`: any other answer (infrastructure errors, a 401 with another
+    ///   or no `auth.*` id such as `auth.account_inactive`, 403, other
+    ///   refusals, which may come from a relay that never reached the core)
+    ///   keeps both tokens; so does a token refusal when another call
+    ///   confirmed the token meanwhile and there is nothing to go back to.
+    ///   The caller keeps working and tries again at its next tick; the
+    ///   client does not stop the drone for this, the caller's own time limit
+    ///   decides.
+    ///
+    /// Calling it after every swap is mandatory: only this call confirms or
+    /// rolls back, requests of the work threads change nothing. The caller
+    /// repeats it on every tick while [`Client::token_pending`]. The request
+    /// goes through the client's retries, so the call blocks for as long as
+    /// they take (up to [`RETRIES`] attempts with their pauses).
+    ///
+    /// The refused token is remembered in memory only. Should the core later
+    /// refuse the token the client went back to as well, while the file still
+    /// holds the refused one, the drone stops on that refusal as before and
+    /// a restart reads the file anew.
+    pub fn confirm_token(&self) -> Result<TokenCheck, Error> {
+        let Some(generation) = ({
+            let b = self.token.read().unwrap_or_else(|p| p.into_inner());
+            b.previous.as_ref().map(|_| b.generation)
+        }) else {
+            return Ok(TokenCheck::Confirmed);
+        };
+        let res = self.get("/v1/drones/me");
+        let mut b = self.token.write().unwrap_or_else(|p| p.into_inner());
+        if b.generation != generation {
+            // swapped again meanwhile: that newer token is confirmed on its own
+            return Ok(TokenCheck::Superseded);
         }
-        Ok(())
+        match res {
+            Ok(_) => {
+                b.previous = None;
+                Ok(TokenCheck::Confirmed)
+            }
+            Err(Error::Refused { status: 404, ref error_id, .. }) if error_id == "drone.not_a_drone" => {
+                b.previous = None;
+                Ok(TokenCheck::Confirmed)
+            }
+            Err(ref e) if is_token_refusal(e) && b.previous.is_some() => {
+                let prev = b.previous.take().unwrap_or_default();
+                let bad = std::mem::replace(&mut b.cur, prev);
+                b.refused = Some(bad);
+                b.generation += 1;
+                Ok(TokenCheck::RolledBack)
+            }
+            // a token refusal when another call confirmed this token meanwhile (nothing to
+            // go back to) is handed on like any other refusal; the token stays
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Replaces the bearer token for this client and all its clones and
+    /// says what it did ([`Reload`]). Refuses an empty token or one with
+    /// whitespace or control characters. The current token
+    /// ([`Reload::Unchanged`]) and the last refused one ([`Reload::Refused`],
+    /// see [`Client::confirm_token`]) change nothing. A taken token must be
+    /// confirmed with [`Client::confirm_token`].
+    pub fn set_token(&self, token: &str) -> std::io::Result<Reload> {
+        let t = plausible_token(token)?;
+        Ok(self.token.write().unwrap_or_else(|p| p.into_inner()).swap(t))
     }
 
     /// Reads the token file again (same checks as [`Client::from_token_file`])
-    /// and takes its token if it differs from the current one; true when it
-    /// did. An empty file is a replacement in progress and changes nothing.
-    /// The file must be replaced atomically (written aside, then renamed):
-    /// a half-written token would be taken. The token is never returned or
+    /// and takes its token as [`Client::set_token`] does: [`Reload::Taken`]
+    /// when it differs from the current one, [`Reload::Unchanged`] when it is
+    /// the current one or the file is empty (a replacement in progress), and
+    /// [`Reload::Refused`] when the core refused this token before. A
+    /// missing, unreadable, too open or implausible file gives an `Err` and
+    /// changes nothing; to the caller that means "no new token there yet": it
+    /// keeps working with the current token and reads again later. The file
+    /// need not be replaced atomically: a half-written but plausible token is
+    /// taken, the core refuses it at [`Client::confirm_token`], the client
+    /// goes back to the previous token, and the complete token, being other
+    /// content, is taken at a later read. The token is never returned or
     /// printed.
-    pub fn reload_token_file(&self, path: &Path) -> std::io::Result<bool> {
+    pub fn reload_token_file(&self, path: &Path) -> std::io::Result<Reload> {
         check_private(path)?;
         let raw = std::fs::read_to_string(path)?;
         if raw.trim().is_empty() {
-            return Ok(false);
+            return Ok(Reload::Unchanged);
         }
         let new = plausible_token(&raw)?;
-        let mut cur = self.token.write().unwrap_or_else(|p| p.into_inner());
-        if cur.0 == new {
-            return Ok(false);
-        }
-        *cur = (new, cur.1 + 1);
-        Ok(true)
+        Ok(self.token.write().unwrap_or_else(|p| p.into_inner()).swap(new))
     }
 
     fn url(&self, path: &str) -> String {
@@ -483,7 +642,7 @@ impl Client {
     }
 
     fn req(&self, method: &str, path: &str) -> ureq::Request {
-        self.agent.request(method, &self.url(path)).set("Authorization", &format!("Bearer {}", self.token.read().unwrap_or_else(|p| p.into_inner()).0))
+        self.agent.request(method, &self.url(path)).set("Authorization", &format!("Bearer {}", self.token.read().unwrap_or_else(|p| p.into_inner()).cur))
     }
 
     /// Pause before retry `attempt`: `backoff * 2^attempt`, or the server's
@@ -1454,9 +1613,9 @@ mod tests {
         let f = dir.0.join("token");
         std::fs::write(&f, "t0ken\n").unwrap();
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!c.reload_token_file(&f).unwrap(), "same token: no swap");
+        assert_eq!(c.reload_token_file(&f).unwrap(), Reload::Unchanged, "same token: no swap");
         std::fs::write(&f, "").unwrap();
-        assert!(!c.reload_token_file(&f).unwrap(), "empty file: no swap");
+        assert_eq!(c.reload_token_file(&f).unwrap(), Reload::Unchanged, "empty file: no swap");
         std::fs::write(&f, "half written\n").unwrap();
         assert!(c.reload_token_file(&f).is_err(), "a token with a blank is refused");
         assert_eq!(c.token_generation(), 0);
@@ -1464,7 +1623,7 @@ mod tests {
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(c.reload_token_file(&f).is_err(), "a file others can read is refused");
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(c.reload_token_file(&f).unwrap());
+        assert_eq!(c.reload_token_file(&f).unwrap(), Reload::Taken);
         assert_eq!(other.token_generation(), 1, "the clone sees the swap");
         m.answer("GET /v1/drones/me", 200, r#"{"name":"d"}"#, false);
         assert_eq!(other.drone_me().unwrap()["name"], "d", "the clone uses the new token");
@@ -1503,5 +1662,218 @@ mod tests {
         assert_eq!(c.module_op("dms", "unpack", &serde_json::json!({"id": "o1"}), "k3", None).unwrap_err().error_id(), "object.frozen");
         m.unfreeze("o1");
         assert_eq!(c.get("/v1/objects/o1").unwrap().body["frozen"], false);
+    }
+
+    #[test]
+    fn a_new_token_is_confirmed_or_rolled_back() {
+        let m = Mock::start();
+        let c = client(&m);
+        assert!(c.confirm_token().unwrap() == TokenCheck::Confirmed && !c.token_pending(), "nothing pending: no request");
+        assert!(!m.log().iter().any(|l| l.contains("/v1/drones/me")));
+        m.answer("GET /v1/drones/me", 200, r#"{"name":"d"}"#, false);
+        // accepted: the previous token is dropped
+        c.set_token("n3w").unwrap();
+        assert!(c.token_pending());
+        assert!(c.confirm_token().unwrap() == TokenCheck::Confirmed && !c.token_pending());
+        assert!(m.log().last().unwrap().contains("auth=Bearer n3w"));
+        // refused before its first good answer: back to the previous one
+        c.set_token("bad").unwrap();
+        m.revoke_bearer("bad");
+        let g = c.token_generation();
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::RolledBack);
+        assert!(!c.token_pending() && c.token_generation() == g + 1);
+        assert_eq!(c.drone_me().unwrap()["name"], "d");
+        assert!(m.log().last().unwrap().contains("auth=Bearer n3w"), "the previous token works on");
+        // two swaps before a confirmation keep the oldest good token
+        c.set_token("a1").unwrap();
+        c.set_token("a2").unwrap();
+        m.expire_bearer("a2");
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::RolledBack);
+        assert_eq!(c.drone_me().unwrap()["name"], "d");
+        assert!(m.log().last().unwrap().contains("auth=Bearer n3w"));
+        // a refused token still in the file is not taken again
+        let dir = std::env::temp_dir().join(format!("i3cm-cc-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("token");
+        std::fs::write(&f, "a2\n").unwrap();
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let (g, calls) = (c.token_generation(), m.log().len());
+        assert_eq!(c.reload_token_file(&f).unwrap(), Reload::Refused);
+        assert!(!c.token_pending() && c.token_generation() == g);
+        assert_eq!(m.log().len(), calls, "no request for a known refused token");
+        std::fs::write(&f, "a3\n").unwrap();
+        assert_eq!(c.reload_token_file(&f).unwrap(), Reload::Taken);
+        assert!(c.token_pending());
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::Confirmed);
+        let _ = std::fs::remove_dir_all(&dir);
+        // 404 drone.not_a_drone confirms: the core took the token
+        c.set_token("nd").unwrap();
+        m.answer("GET /v1/drones/me", 404, r#"{"error_id":"drone.not_a_drone"}"#, false);
+        assert!(c.confirm_token().unwrap() == TokenCheck::Confirmed && !c.token_pending());
+        // an infrastructure error keeps both for a later try
+        c.set_token("b1").unwrap();
+        m.answer("GET /v1/drones/me", 503, r#"{"error_id":"server.busy"}"#, false);
+        assert!(c.confirm_token().is_err() && c.token_pending());
+        // a 401 without auth.* or a 403 may come from a relay: keep both
+        m.answer("GET /v1/drones/me", 401, "{}", false);
+        assert!(c.confirm_token().is_err() && c.token_pending());
+        m.answer("GET /v1/drones/me", 403, r#"{"error_id":"rights.denied"}"#, false);
+        assert!(c.confirm_token().is_err() && c.token_pending());
+        m.answer("GET /v1/drones/me", 200, r#"{"name":"d"}"#, false);
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::Confirmed);
+        assert!(!c.token_pending());
+        // an unknown token is refused like a revoked one
+        c.set_token("unk").unwrap();
+        m.unknown_bearer("unk");
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::RolledBack);
+        assert!(m.log().last().unwrap().contains("auth=Bearer unk"));
+        // swapped again while the acknowledgement is in flight: nothing
+        // changes, the newer token stays pending and is confirmed next
+        c.set_token("s1").unwrap();
+        let c2 = c.clone();
+        m.before("GET /v1/drones/me", move || assert_eq!(c2.set_token("s2").unwrap(), Reload::Taken));
+        let g = c.token_generation();
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::Superseded);
+        assert!(c.token_pending() && c.token_generation() == g + 1);
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::Confirmed);
+        assert!(m.log().last().unwrap().contains("auth=Bearer s2"));
+    }
+
+    fn bearer(c: &Client) -> (String, Option<String>, Option<String>) {
+        let b = c.token.read().unwrap();
+        (b.cur.clone(), b.previous.clone(), b.refused.clone())
+    }
+
+    #[test]
+    fn a_401_after_another_confirmation_keeps_the_token() {
+        let m = Mock::start();
+        let c = client(&m);
+        c.set_token("n3w").unwrap();
+        // another thread confirms while this call is in flight (same generation): it gets the
+        // first queued answer, this call the 401 after it
+        m.queue("GET /v1/drones/me", 200, r#"{"name":"d"}"#);
+        m.queue("GET /v1/drones/me", 401, r#"{"error_id":"auth.invalid_token"}"#);
+        let c2 = c.clone();
+        m.before("GET /v1/drones/me", move || assert_eq!(c2.confirm_token().unwrap(), TokenCheck::Confirmed));
+        let g = c.token_generation();
+        let e = c.confirm_token().unwrap_err();
+        assert_eq!(e.error_id(), "auth.invalid_token");
+        assert_eq!(bearer(&c), ("n3w".to_string(), None, None), "nothing to go back to: the token stays");
+        assert!(!c.token_pending() && c.token_generation() == g);
+    }
+
+    #[test]
+    fn other_answers_keep_both_tokens() {
+        let m = Mock::start();
+        let c = client(&m);
+        c.set_token("n3w").unwrap();
+        m.answer("GET /v1/drones/me", 404, r#"{"error_id":"route.not_found"}"#, false);
+        assert_eq!(c.confirm_token().unwrap_err().error_id(), "route.not_found");
+        assert_eq!(bearer(&c), ("n3w".to_string(), Some("t0ken".to_string()), None));
+        // other 401 auth.* ids say nothing about the new token
+        m.answer("GET /v1/drones/me", 401, r#"{"error_id":"auth.account_inactive"}"#, false);
+        assert_eq!(c.confirm_token().unwrap_err().error_id(), "auth.account_inactive");
+        assert_eq!(bearer(&c), ("n3w".to_string(), Some("t0ken".to_string()), None));
+        // no core at all (the discard port, nothing listens): a network error after the retries
+        let mut dead = Client::new("http://127.0.0.1:9", "t0ken");
+        dead.backoff = Duration::ZERO;
+        dead.set_token("n3w").unwrap();
+        assert!(matches!(dead.confirm_token(), Err(Error::Infra(_))));
+        assert_eq!(bearer(&dead), ("n3w".to_string(), Some("t0ken".to_string()), None));
+    }
+
+    #[test]
+    fn swaps_back_and_refused_tokens() {
+        let m = Mock::start();
+        let c = client(&m);
+        // back to the previous token: nothing pending any more
+        assert_eq!(c.set_token("n3w").unwrap(), Reload::Taken);
+        assert_eq!(c.set_token("t0ken").unwrap(), Reload::Taken);
+        assert_eq!(c.set_token("t0ken").unwrap(), Reload::Unchanged);
+        assert_eq!(bearer(&c), ("t0ken".to_string(), None, None));
+        assert!(!c.token_pending() && c.token_generation() == 2);
+        // a refused token is not taken again by set_token either
+        c.set_token("bad").unwrap();
+        m.revoke_bearer("bad");
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::RolledBack);
+        let g = c.token_generation();
+        assert_eq!(c.set_token("bad").unwrap(), Reload::Refused);
+        assert_eq!(bearer(&c), ("t0ken".to_string(), None, Some("bad".to_string())));
+        assert_eq!(c.token_generation(), g);
+        // a missing token file is an error that changes nothing
+        let missing = std::env::temp_dir().join(format!("i3cm-cc-missing-{}", std::process::id())).join("token");
+        assert!(c.reload_token_file(&missing).is_err());
+        assert_eq!(bearer(&c), ("t0ken".to_string(), None, Some("bad".to_string())));
+        assert_eq!(c.token_generation(), g);
+    }
+
+    #[test]
+    fn token_refusals_are_told_apart() {
+        for id in ["auth.invalid_token", "auth.revoked_token", "auth.expired_token"] {
+            assert!(is_token_refusal(&classify(401, &format!(r#"{{"error_id":"{id}"}}"#))), "{id}");
+        }
+        for (st, b) in [(401, r#"{"error_id":"auth.account_inactive"}"#), (401, r#"{"error_id":"auth.unused_token"}"#), (401, "{}"), (403, r#"{"error_id":"auth.invalid_token"}"#)] {
+            assert!(!is_token_refusal(&classify(st, b)), "{st} {b}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_the_old_token_after_a_swap_is_superseded() {
+        let m = Mock::start();
+        let c = client(&m);
+        c.set_token("s1").unwrap();
+        m.unknown_bearer("s1");
+        // the confirmation of s1 is in flight when s2 comes; the 401 for s1 changes nothing
+        let c2 = c.clone();
+        m.before("GET /v1/drones/me", move || assert_eq!(c2.set_token("s2").unwrap(), Reload::Taken));
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::Superseded);
+        assert_eq!(bearer(&c), ("s2".to_string(), Some("t0ken".to_string()), None));
+        assert!(c.token_pending());
+    }
+
+    #[test]
+    fn two_refused_confirmations_roll_back_once() {
+        let m = Mock::start();
+        let c = client(&m);
+        c.set_token("bad").unwrap();
+        m.unknown_bearer("bad");
+        let g = c.token_generation();
+        // a second thread confirms while this call is in flight; both get the 401
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c2 = c.clone();
+        m.before("GET /v1/drones/me", move || tx.send(c2.confirm_token()).unwrap());
+        let outer = c.confirm_token();
+        assert_eq!(rx.recv().unwrap(), Ok(TokenCheck::RolledBack), "the first to finish rolls back");
+        assert_eq!(outer, Ok(TokenCheck::Superseded));
+        assert_eq!(c.token_generation(), g + 1, "one step");
+        assert_eq!(bearer(&c), ("t0ken".to_string(), None, Some("bad".to_string())));
+    }
+
+    #[test]
+    fn a_half_written_token_file_is_survived() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Mock::start();
+        let c = client(&m);
+        m.answer("GET /v1/drones/me", 200, r#"{"name":"d"}"#, false);
+        let dir = std::env::temp_dir().join(format!("i3cm-cc-half-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("token");
+        // the writer got as far as half the new token
+        std::fs::write(&f, "n3w_ha").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        m.unknown_bearer("n3w_ha");
+        assert_eq!(c.reload_token_file(&f).unwrap(), Reload::Taken);
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::RolledBack);
+        assert_eq!(c.drone_me().unwrap()["name"], "d", "work goes on with the previous token");
+        assert!(m.log().last().unwrap().contains("auth=Bearer t0ken"));
+        assert_eq!(c.reload_token_file(&f).unwrap(), Reload::Refused, "the half token is not taken again");
+        // the writer finishes
+        std::fs::write(&f, "n3w_half_written\n").unwrap();
+        assert_eq!(c.reload_token_file(&f).unwrap(), Reload::Taken);
+        assert_eq!(c.confirm_token().unwrap(), TokenCheck::Confirmed);
+        assert_eq!(bearer(&c), ("n3w_half_written".to_string(), None, None));
+        assert_eq!(c.drone_me().unwrap()["name"], "d");
+        assert!(m.log().last().unwrap().contains("auth=Bearer n3w_half_written"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

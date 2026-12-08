@@ -100,7 +100,7 @@ impl Store {
         }
         let mut ctx = Ctx {
             tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], guardian: true, drone: false },
+            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false },
             root,
             inactive: Default::default(),
             development,
@@ -136,11 +136,19 @@ impl Store {
         let room_of = |name: &str| -> Uuid { if name == "root" { root } else { created[&format!("room:{name}")] } };
         for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
             for r in &m.rooms {
-                tx.execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, r, &room_of(r)]).await.map_err(db)?;
+                tx.execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", &[&tenant, r, &room_of(r)]).await.map_err(db)?;
             }
         }
         for profile in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)).flat_map(|m| m.profiles.iter()) {
-            tx.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &profile.name, &guardian_of(profile)]).await.map_err(db)?;
+            // a module sync of another instance may have reached the new tenant first and written
+            // the profile complete with its rights: then it stays as that sync wrote it
+            let added = tx
+                .execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO NOTHING", &[&tenant, &profile.name, &guardian_of(profile)])
+                .await
+                .map_err(db)?;
+            if added == 0 {
+                continue;
+            }
             for (i, r) in profile.rights.iter().enumerate() {
                 let sign = match r.sign {
                     Sign::Plus => "+",
@@ -858,7 +866,7 @@ impl Store {
         let name = m.name.clone();
         let mut gctx = Ctx {
             tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], guardian: true, drone: false },
+            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false },
             root,
             inactive: inactive.clone(),
             development,

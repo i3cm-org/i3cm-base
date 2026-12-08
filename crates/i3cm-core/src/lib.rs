@@ -7,6 +7,7 @@ pub mod error;
 pub mod fhirpath;
 pub mod hints;
 pub mod i18n;
+pub mod pages;
 pub mod paths;
 pub mod rights;
 pub mod values;

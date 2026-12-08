@@ -192,6 +192,11 @@ impl I18n {
         self.render(lang, &format!("{}-{attr}-{value}", type_name.replace(':', "-")), &Map::new())
     }
 
+    /// A plain text of the modules' `.ftl` files (no variables), if the language has it.
+    pub fn text(&self, lang: &str, id: &str) -> Option<String> {
+        self.render(lang, id, &Map::new())
+    }
+
     /// Label of an attribute, folder, tab, column or function within an aspect.
     pub fn label(&self, aspect: &str, lang: &str, label: &str) -> String {
         let id = format!("{}--label-{}", aspect.replace(':', "-"), label);

@@ -159,10 +159,11 @@ come from. In a repository with `.i3cm/studio.toml`, `i3cm config` shows these v
 There is no merging; versions, branches and merges are git's. `load` stops (exit code 3) when it
 would throw away changes made in the tenant since the last load or save, `save` when it would
 throw away changes made on disk; `--force` goes on. Hidden files and `node_modules` are not
-copied. `load` writes structure, contents and hashes in one order (all or nothing). `save` refuses
-to write or delete through a symbolic link: if the repository directory, `i3cm/` or anything below
-it on the way to a file, the file itself included, is one, it stops with
-`<path>: is a symbolic link; not written through it` before it changes anything.
+copied. `load` writes structure, contents and hashes in one order (all or nothing); new files
+are created in the module's room (the first room of its container, for a new module the room
+`studio`). `save` refuses to write or delete through a symbolic link: if the repository
+directory, `i3cm/` or anything below it on the way to a file, the file itself included, is one, it
+stops with `<path>: is a symbolic link; not written through it` before it changes anything.
 
 The files of a module in the tenant are read in pages of 500, each file once by its id. The server
 leaves out files the caller cannot read, so a short page is not the last: reading ends at an empty
