@@ -5362,7 +5362,7 @@ async fn modules_profiles_and_registered_rooms_are_objects() {
     assert_eq!(v.attr("name"), Some(&json!("t")));
     assert_eq!(v.attr("version"), Some(&json!("1.0.0")));
     assert_eq!(v.attr("mandatory"), Some(&json!(false)));
-    assert!(v.attr("rulesHash").and_then(Value::as_str).is_some_and(|h| h.len() == 64), "{v:?}");
+    assert!(v.attr("rulesHash").is_none_or(Value::is_null), "no rules, no hash: {v:?}");
     let (t_park, tsub, drafts) = (room("t:park").await, room("tsub").await, room("t:park/drafts").await);
     assert_eq!(targets(&c, tenant, "r_base_module_park", t).await, vec![t_park]);
     let profiles = records_of(&c, tenant, "t_base_profile", "name").await;

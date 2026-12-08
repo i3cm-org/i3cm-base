@@ -200,6 +200,12 @@ conditions: a right with `when` or with the sign `-` refuses the module at load
 (`module.conditions_unsupported`). Write on rooms does not include `place` and `remove`; a profile
 that moves rooms names them on `base:Room`.
 
+Placement rules (`placements`) and assurances (`assurances`) in `module.ts` let the kernel place
+objects and check rooms and rights at the end of every order; see
+[modules](modules.md#placement-rules). The ends they read rooms from are room ends: declare them
+as data ends on `base:Room` (`room?: Ref<Room, "projects">`), and only the module's carrier sets
+them.
+
 ## Module records
 
 The base keeps what it knows about the modules of a tenant as objects of three types. The module
@@ -220,8 +226,9 @@ the module: only a comparison with the package tells them apart. A room path two
 one room, registered by the module that created it. A carrier named like a declared room path would
 share its key and is refused (`carrier.name_taken`). A module type may `@requires` one of these
 types, but not `@brings` it (`type.brings_managed`). Besides the types themselves, placing,
-removing, moving and deleting a registered room or carrier is `base.managed`. `rulesHash` is the hash over
-the module's placement rules and assurances; modules declare none yet, so it is the same for all.
+removing, moving and deleting a registered room or carrier is `base.managed`. `rulesHash` is the hash of
+the placement rules, assurances and rooms the tenant applied (written only when a rules run
+completes; empty for a module without rules).
 The profile `base:admin` reads the three types in the park room of `base` through the object API.
 
 ## Aspects (views)

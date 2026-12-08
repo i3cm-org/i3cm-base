@@ -24,6 +24,7 @@ pub mod read;
 pub mod registry;
 pub mod rights;
 pub mod purge;
+pub mod rules_run;
 pub mod schema;
 pub mod search;
 pub mod session;

@@ -476,8 +476,17 @@ These commands bypass versioning; they record who removed what and when in `purg
 After an upgrade, compare `GET /v1/version` with the version and revision you meant to deploy; the start
 log ends with a line `ready` that names address, version and revision.
 
+## Repairs
+
+* `i3cm-server repair room-end --tenant <name> --object <id> --end <end> (--room <id> | --clear)
+  --who <name> --reason <text>` sets or clears a room end of a module's placement rule or
+  assurance that the module cannot fix itself; see
+  [tenants and modules](tenants-and-modules.md#placement-rules-of-a-module).
+
 ## Checking an instance
 
 * `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (`cli-out`, `operator-tenant`, `solo-http`, `ui-pages`).
-* `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE).
+* `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE), and
+  the placements written by placement rules and by parts following their wholes since the start
+  (`placementMovements`).
 * `i3cm-server catalog check [catalog.json]` — checks a catalog with the server's checker, no database.

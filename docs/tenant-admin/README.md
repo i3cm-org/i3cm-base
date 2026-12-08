@@ -20,7 +20,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" $SERVER/v1/modules/mail/activate
 they are active in the tenant, and their operations. Activating needs the right to grant rights at the
 root room. It checks that the required modules are active, creates the module's rooms, profiles and
 carriers (agent accounts of the module), applies the module's imprinting rules to existing objects, all
-or nothing, and reports the rights it brings: `red` where they reach the root room or types of other
+or nothing, then its placement rules (if any) over the existing objects; if those fail (for example
+`module.assurance_failed`), activation answers the error, the module stays active but waits
+(`module.upgrade_pending`), and the operator's next sync applies them. It reports the rights it brings: `red` where they reach the root room or types of other
 modules, `green` otherwise. It also records the module, its profiles and the rooms and carriers
 it brought as objects (`base:Module`, `base:Profile`, `base:Registered`, see
 [profiles and rights](profiles-and-rights.md#park-rooms)). Activated modules stay active; there is no deactivation (**open question:**

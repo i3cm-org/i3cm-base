@@ -19,7 +19,10 @@ use tokio_postgres::{Client, GenericClient};
 use uuid::Uuid;
 
 mod grants;
+mod rules;
 pub use grants::assignment_ops;
+pub(crate) use rules::{count_movements, recorded_is_current, Mode as RulesMode};
+pub use rules::{movements_total, rules_hash};
 pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -186,6 +189,14 @@ pub struct OrderResult {
     /// module): a client reloads exactly that.
     #[serde(rename = "_written", default, skip_serializing_if = "Option::is_none")]
     pub written: Option<Written>,
+    /// Placements the kernel wrote for the order: by placement rules, and parts following their
+    /// wholes (none: left out).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub movements: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The objects and links an order wrote, readable ones by id; the rest counted in `hidden`.
@@ -390,6 +401,8 @@ pub(crate) struct Exec<'a> {
     /// Objects whose parts in the full-text index this order changed (searchable attributes or
     /// those of display names, texts, types): their index rows are rewritten at the end.
     pub(crate) searched: BTreeSet<Uuid>,
+    /// Placements written by placement rules and by parts following their wholes (`movements`).
+    pub(crate) moved: std::sync::atomic::AtomicU64,
 }
 
 /// What an order freezes at its end, and what that checks then.
@@ -573,6 +586,9 @@ impl Exec<'_> {
             .map_err(db)?;
         if n > 0 {
             self.note_change(id, 1).await?;
+            if !origin.is_empty() {
+                self.moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Ok(n > 0)
     }
@@ -592,6 +608,9 @@ impl Exec<'_> {
             .map_err(db)?;
         if gone + closed > 0 {
             self.note_change(id, 1).await?;
+            if !origin.is_empty() {
+                self.moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Ok(gone + closed > 0)
     }
@@ -1626,6 +1645,9 @@ impl Exec<'_> {
         let r = self.hidden(a, r).await;
         let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
         r?;
+        // a room end of a placement rule or assurance: only the module's carrier (also a link
+        // `sameWholeAs` makes)
+        self.check_room_end(&def.name).await?;
         // adding a member to a group: the limits of granting for what the group gives
         if def.name == MEMBERSHIP_GROUP && !self.limits_checked.contains(&b) {
             self.check_membership_limits(b).await?;
@@ -2026,6 +2048,8 @@ impl Exec<'_> {
                     if id == self.ctx.root {
                         return Err(BaseError::invalid("room.root_fixed", "the root room cannot be deleted"));
                     }
+                    // deleting a room a room end of a rule or assurance points at unlinks that end
+                    self.check_room_end_delete(id).await?;
                     // the objects lying there, locked before they are counted: a concurrent
                     // `remove` elsewhere cannot leave one of them without any room
                     let placed: Vec<Uuid> = self
@@ -2375,6 +2399,7 @@ impl Exec<'_> {
                 let r = self.hidden(a, r).await;
                 let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
                 r?;
+                self.check_room_end(&def.name).await?;
                 self.not_frozen(a, None).await?;
                 if def.is_datum(Side::Target) {
                     self.not_frozen(b, None).await?;
@@ -2548,6 +2573,13 @@ impl Exec<'_> {
         }
         let here = self.placements(id).await?;
         if !here.iter().any(|(r, o)| *r == room && o.is_empty()) {
+            if let Some((_, o)) = here.iter().find(|(r, o)| *r == room && o.starts_with("rule:")) {
+                let rule = o.trim_start_matches("rule:").to_string();
+                return Err(BaseError::conflict("placement.owned", "the object lies in this room through a placement rule; it leaves when the rule no longer holds")
+                    .with("id", id.to_string())
+                    .with("room", room.to_string())
+                    .with("rule", rule));
+            }
             if here.iter().any(|(r, _)| *r == room) {
                 return Err(BaseError::conflict("placement.owned", "the object lies in this room through its whole; it leaves with it").with("id", id.to_string()).with("room", room.to_string()));
             }

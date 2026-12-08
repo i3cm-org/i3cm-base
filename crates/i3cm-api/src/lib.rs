@@ -441,7 +441,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/session/signout", post(session::signout))
         .route("/v1/metrics", get(move |State(s): State<Store>, h: HeaderMap| async move {
             auth(&s, &h).await?;
-            Ok::<_, ApiError>(Json(json!({"requests": m.requests.load(Ordering::Relaxed)})))
+            Ok::<_, ApiError>(Json(json!({"requests": m.requests.load(Ordering::Relaxed), "placementMovements": i3cm_store::order::movements_total()})))
         }))
         .route("/v1/aspects/{a}/entry", get(aspect_entry))
         .route("/v1/aspects/{a}/index", get(aspect_index).put(put_aspect_index))
