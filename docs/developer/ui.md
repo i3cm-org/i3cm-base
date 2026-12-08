@@ -1105,7 +1105,8 @@ nothing, and a start overtaken by a newer one renders nothing.
   node is updated in place: what is expanded, selected and focused stays.
 * **Opening from the tree is activation:** a click on a leaf, or Enter on it, opens its page, also
   when the leaf is selected already, so a page left for a node opens again from its leaf. One
-  gesture opens once. Pages do not open on a change of the selection, and a selection the frame
+  gesture opens once: Enter and a click the tree component may derive from it count as one
+  (`ui/lib/tree-activation.js`, which listens in the capture phase). Pages do not open on a change of the selection, and a selection the frame
   sets or clears itself (below) opens nothing; nodes of aspects open when the person selects them.
 * **Overview:** every click on the node Administration or on one of its groups (and Enter on it)
   opens the page Administration (`showAdmin`, address `#p=_/admin`): the same groups as a list of
@@ -1153,7 +1154,9 @@ A page has an address in the fragment, so it can be linked and Back works:
 `pageKey` and `parsePageKey` in `ui/lib/pages.js` make and read the page part, `pageAddress` and
 `readAddress` in `ui/lib/pagenav.js` the fragment. The frame writes `/` and `:` unencoded, as in
 the table (`#p=postzugang/connect&a=tasks:mine&n=o:<id>`); only what would break the
-`key=value&…` form is percent-encoded. It reads both forms. An address given as a link or typed
+`key=value&…` form is percent-encoded. It reads both forms. `pageHref` (for module code, see
+above) encodes each value with `encodeURIComponent` and so writes `:` as `%3A`; such a link works
+as well. An address given as a link or typed
 in stays as it is while it names the page shown (`#p=studio` stays, and further parameters such
 as `&v=` stay readable for the page); a button or a tree entry writes the page's own address.
 
@@ -1281,62 +1284,19 @@ count of the grid, the lock line and the notes of "Sign out".
 
 ## Planned: pages by level (0.12)
 
-**Status: planned for 0.12; nothing here is available yet.** Nothing in this section is on `main`; the frame
-part is being built against a model of the server's answer, and the kernel part follows with
-0.12. Until then the frame works as described above. The reasons are recorded in
-[decision 0022](../decisions/0022-pages-by-level.md). Details that are still open are marked so.
+**Status:** what [Pages](#pages) describes is built: levels, the declaration, the list
+`GET /v1/ui/pages`, the places in the header, the person menu and the node Administration, the
+page beside the tree, addresses, the re-checks of the list and the frame's own pages. That section
+is what holds; this one keeps only what is still planned or proposed. The reasons are recorded in
+[decision 0022](../decisions/0022-pages-by-level.md).
 
-**Levels.** A module brings several pages, each for one level. Levels other than `work` are
-optional; a level is a place and an audience,
-not a right: the server still checks every order.
-
-| Level | Key | For whom | Place in the frame |
-|---|---|---|---|
-| Work | `work` | the module's users | a button in the header |
-| Own settings | `self` | every person, for themselves | the person menu (the person's name in the header) |
-| User administration | `useradmin` | who assigns persons to the module's profiles | **Administration** in the tree, under the module |
-| Module administration | `moduleadmin` | who sets up the module in the tenant | **Administration** in the tree, under the module |
-| Tenant administration | `tenantadmin` | tenant administrators | **Administration** in the tree, under the module |
-| Operation | `operator` | the operator of the instance | the operator page only, never the tenant frame |
-
-Operator pages of modules are declared and listed on the operator page; whether and how their
-content is shown there is not decided yet.
-
-* **Declaration:** a module lists its pages in `module.ts` beside `profiles` and `operations`
-  (name, level, title key, optional order, optional `requires` with profiles, a right, or
-  tenant administrators only); the body of a page stays a `<template data-page="<ns>"
-  data-name="<name>">` in the module's template file. A page may name the profile or right it
-  needs; without one, every caller who sees the module sees the page. A profile counts at any
-  room here: this is visibility, not a right, and a narrower condition needs a right with a
-  room. The single tool page of today becomes the
-  page `main` at the level `work`; a module that declares nothing keeps working unchanged.
-* **The server decides, the frame places:** the server answers a list of the pages the caller may
-  see (a new route `/ui/pages` below `/v1`, read with GET), with titles in the caller's language.
-  Pages of inactive modules, pages whose `requires` do not hold and operator pages are simply
-  absent; the frame decides nothing about visibility and has no other source of pages. If the
-  list cannot be read, the frame does not start and the sign-in screen names the failing request
-  (no silent fallback). The list is checked again when the tab becomes visible after a while,
-  after a module was activated or installed, and before the frame says "This page is not
-  available.".
-* **Placement:** `work` pages are buttons in the header (what does not fit goes into a "More"
-  menu); `self` pages are links in the person menu, which also holds Light/Dark and Sign out; the
-  pages of the three administration levels are leaves of a node **Administration** at the end of
-  the tree, grouped by module ("This tenant" first for the frame's pages about the whole tenant),
-  with an overview page that lists the same groups. The node exists only when the list has such a
-  page.
-* **The frame's own pages are listed the same way:** Devices (`self`, every person), Modules and
-  Drones (`tenantadmin`), and "Invite an agent" (`self`, below). The fixed header buttons of today
-  go; one rule, the server's, decides who sees a page.
-* **Addresses:** a page has an address in the fragment, `#p=<module>/<name>`, `#p=_/<name>` for
-  a page of the frame and `#p=_/<name>/<module>` for a frame page about one module; a page can be
-  opened for a node (`&a=<aspect>&n=<node>`), which gives its components a `context`. Today's
-  `#p=<ns>` stays valid and means `#p=<ns>/main`.
 * **Generic pages per module:** the frame brings, and the server lists for every active module,
   a user administration page ("Profiles of <module>": who holds the module's profiles, assign
   and remove within the rooms where the caller may grant them; the last tenant administrator
   cannot be removed) and a read-only tenant administration page ("<module> in this tenant":
-  activation state, required modules, rooms, installation). No module has to build these. The
-  user administration page waits for the kernel's answer formats.
+  activation state, required modules, rooms, installation). No module has to build these. Until
+  they are built the frame shows the note described under "Listed frame page the frame does not
+  have" in [Pages](#pages). The user administration page waits for the kernel's answer formats.
 * **Settings per person and module:** one settings object per person and module, in the person's
   own room, created at the first write. A module's `self` page can be one line,
   `<base-settings-form module="<ns>">`, a form built from the module's settings type, or its own
@@ -1346,22 +1306,21 @@ content is shown there is not decided yet.
   installed modules with activation (as today, the only place of activation), the installations
   of the tenant as objects with their state and next step (requested, fetching, waiting for a
   restart, syncing, active, failed), and the catalog of what the operator offers, also as
-  objects; "Install…" is offered once it is decided who may install (see below). The link to
-  the operator page stays until the installation path is settled.
+  objects; "Install…" is offered once it is decided who may install. The link to the operator
+  page stays until the installation path is settled.
+* **Operator pages** of modules are declared and listed on the operator page; whether and how
+  their content is shown there is not decided yet (see [Operator pages](#operator-pages)).
 * **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
   rights or read only, and shows the finished prompt with the invitation once. Specified, not
   built: it waits for the kernel part. Where the prompt text comes from is open.
-* **Not decided yet:** the place of own settings and of "Invite an agent" is to be confirmed; the
-  answer formats of the user administration, the installations and the catalog are assumptions
-  until the kernel fixes them; the operator page's session and pages wait for the kernel.
-* **Proposed, not decided:** a page in the place of the detail pane, with the tree staying
-  beside it; Light/Dark in the person menu; the "More" menu for header buttons
-  that do not fit; the triggers that check the list of pages again; the components
-  `<base-settings-form>` and `<base-config-form>`, and whether a one-line module template is
-  enough for a settings or configuration page; the read-only page "<module> in this tenant";
-  tenant administrators installing from the Modules page; for "Invite an agent", the validity
-  period of an invitation, a list of the person's agents and invitations with "Extend" and
-  "Revoke", and a page around the dialog.
+* **Not decided yet:** the answer formats of the user administration, the installations and the
+  catalog are assumptions until the kernel fixes them; the operator page's session and pages
+  wait for the kernel.
+* **Proposed, not decided:** the components `<base-settings-form>` and `<base-config-form>`, and
+  whether a one-line module template is enough for a settings or configuration page; the
+  read-only page "<module> in this tenant"; tenant administrators installing from the Modules
+  page; for "Invite an agent", the validity period of an invitation, a list of the person's
+  agents and invitations with "Extend" and "Revoke", and a page around the dialog.
 
 ## Planned: search (0.12)
 
