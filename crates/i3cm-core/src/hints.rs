@@ -201,6 +201,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("profile.foreign_room", "name only rooms of modules the module requires"),
     ("assignment.alone", "create a base:Assignment in an order of its own: the assignment and the link of its holder"),
     ("assignment.fixed", "an assignment does not change: delete it and create a new one"),
+    ("membership.fixed", "group and member of a membership do not change: delete it and create a new one"),
     ("grant.beyond_own", "assign only profiles whose rights you hold yourself at that room"),
     ("grant.reserved", "this assignment is reserved for a tenant administrator, the module's carrier or the module sync"),
     ("rooms.bad_path", "declare the parent room of a path too (`park` exists without being declared)"),

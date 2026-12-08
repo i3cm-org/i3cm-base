@@ -40,11 +40,12 @@ impl EffRight {
 }
 
 /// Types that shape rights and rooms. Modules cannot derive from these types (checker): only the
-/// base defines what a room, a group, a membership or an account is.
+/// base defines what a room, a group, a membership, an assignment or an account is.
 pub const STRUCTURAL: &[&str] = &[
     "base:Room",
     "base:Group",
     "base:GroupMembership",
+    "base:Assignment",
     "base:Carrier",
     "base:Account",
     "base:PersonAccount",

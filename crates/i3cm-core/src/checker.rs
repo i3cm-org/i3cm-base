@@ -20,12 +20,12 @@ pub fn check(m: &Model) -> Result<()> {
                 return Err(err("type.unknown_supertype", "unknown supertype").with("type", t.name.clone()).with("supertype", p.clone()));
             }
         }
-        // rooms, groups, memberships and accounts shape rights: only the base defines their kinds,
+        // rooms, groups, memberships, assignments and accounts shape rights: only the base defines their kinds,
         // so `rights::STRUCTURAL` names them all
         if Model::module_of(&t.name) != "base" {
             if let Some(p) = &t.extends {
                 if crate::rights::STRUCTURAL.contains(&p.as_str()) || m.ancestors(p).iter().any(|a| crate::rights::STRUCTURAL.contains(&a.name.as_str())) {
-                    return Err(err("type.structural_subtype", "a module cannot derive a type from a room, group, membership or account type")
+                    return Err(err("type.structural_subtype", "a module cannot derive a type from a room, group, membership, assignment or account type")
                         .with("type", t.name.clone())
                         .with("supertype", p.clone())
                         .hint("attach an own type with @requires to the base type instead of deriving from it"));

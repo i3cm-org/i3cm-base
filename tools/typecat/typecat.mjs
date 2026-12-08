@@ -797,7 +797,7 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
     }
   }
   const attachable = (t) => t.requires.types.length > 0 || t.imprintsOn.length > 0;
-  const structural = new Set(["base:Room", "base:Group", "base:GroupMembership", "base:Carrier", "base:Account", "base:PersonAccount", "base:AgentAccount", "base:DroneAccount", "base:DroneConfig"]);
+  const structural = new Set(["base:Room", "base:Group", "base:GroupMembership", "base:Assignment", "base:Carrier", "base:Account", "base:PersonAccount", "base:AgentAccount", "base:DroneAccount", "base:DroneConfig"]);
   for (const t of types) {
     const c = chain(t.name);
     if (t.autoFreeze && attachable(t))

@@ -22,6 +22,8 @@ use uuid::Uuid;
 pub(crate) const ASSIGNMENT: &str = "base:Assignment";
 pub(crate) const ASSIGNMENT_HOLDER: &str = "base:Assignment.holder";
 pub(crate) const GROUP: &str = "base:Group";
+pub(crate) const MEMBERSHIP_GROUP: &str = "base:GroupMembership.group";
+pub(crate) const MEMBERSHIP_MEMBER: &str = "base:GroupMembership.member";
 
 /// Types written only with `grant` (never with `create`, `write` or `delete`): they decide who
 /// holds which rights.
@@ -168,6 +170,15 @@ impl Exec<'_> {
             return Err(denied(Art::Grant, ASSIGNMENT).with("room", g.room.to_string()));
         }
         self.check_park_grant(g.room).await?;
+        self.check_limits(g, &info, &path).await
+    }
+
+    /// The two limits of granting for assignment `g` of a profile `info` at a room with the
+    /// ancestors `path`: reserved profiles (`grant.reserved`) and rights beyond the actor's own
+    /// (`grant.beyond_own`). They apply to creating and ending an assignment and to every
+    /// assignment a membership change gives or takes.
+    async fn check_limits(&self, g: &Grant, info: &ProfileInfo, path: &[Uuid]) -> Result<()> {
+        let tenant = self.tenant();
         let guardian = self.ctx.subject.guardian;
         let reserved = |why: &str| {
             BaseError::not_found("grant.reserved", "only an administrator, or the module's carrier in the module's rooms, may assign this profile here")
@@ -192,7 +203,7 @@ impl Exec<'_> {
                     None => continue,
                 }
             } else {
-                path.clone()
+                path.to_vec()
             };
             let at = [at];
             for a in &r.arts {
@@ -324,6 +335,50 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// The group a membership `id` adds its member to, if it is linked to one.
+    pub(super) async fn group_of_membership(&self, id: Uuid) -> Result<Option<Uuid>> {
+        let Some(gref) = self.m.ref_def(MEMBERSHIP_GROUP).map(ref_table) else { return Ok(None) };
+        Ok(self
+            .tx
+            .query_opt(&format!("SELECT b_id FROM {gref} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL ORDER BY b_id LIMIT 1"), &[&self.tenant(), &id])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0)))
+    }
+
+    /// The live assignments held by `group` and by every group it is a member of, directly or
+    /// through other groups: what a member of `group` holds through it.
+    async fn group_assignments(&self, group: Uuid) -> Result<Vec<Uuid>> {
+        let (Some(member), Some(gref), Some(holder)) = (self.m.ref_def(MEMBERSHIP_MEMBER), self.m.ref_def(MEMBERSHIP_GROUP), self.m.ref_def(ASSIGNMENT_HOLDER)) else {
+            return Ok(vec![]);
+        };
+        let (member, gref, holder) = (ref_table(member), ref_table(gref), ref_table(holder));
+        let live = |x: &str, id: &str| format!("JOIN object_state {x} ON {x}.tenant_id=$1 AND {x}.object_id={id} AND {x}.valid_to IS NULL AND {x}.deleted_at IS NULL");
+        let sql = format!(
+            "WITH RECURSIVE g(id) AS (SELECT $2::uuid UNION                SELECT gr.b_id FROM {member} mm JOIN g ON mm.b_id=g.id {}                JOIN {gref} gr ON gr.tenant_id=mm.tenant_id AND gr.a_id=mm.a_id AND gr.valid_to IS NULL {}                WHERE mm.tenant_id=$1 AND mm.valid_to IS NULL)              SELECT DISTINCT h.a_id FROM {holder} h JOIN g ON h.b_id=g.id {} WHERE h.tenant_id=$1 AND h.valid_to IS NULL ORDER BY 1",
+            live("ms", "mm.a_id"),
+            live("gs", "gr.b_id"),
+            live("hs", "h.a_id"),
+        );
+        Ok(self.tx.query(&sql, &[&self.tenant(), &group]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
+    }
+
+    /// Adding a member to `group` or taking one out: the two limits of granting for every
+    /// assignment of the group and of the groups above it, as if the actor made or ended each.
+    pub(super) async fn check_membership_limits(&self, group: Uuid) -> Result<()> {
+        if self.kernel() {
+            return Ok(());
+        }
+        for a in self.group_assignments(group).await? {
+            let Some(g) = self.grant_of(a).await? else { continue };
+            // an assignment of a profile that no longer exists gives nothing
+            let Some(info) = profile_info(self.tx, self.tenant(), &g.profile).await? else { continue };
+            let path = anc_path(self.tx, self.tenant(), g.room).await?;
+            self.check_limits(&g, &info, &path).await?;
+        }
+        Ok(())
+    }
+
     /// The live objects a delete of `id` ends with it: in a room, its assignments, groups and
     /// memberships; of a group, its memberships (either end) and assignments; of an account, its
     /// memberships and assignments. Checked like ending each of them by hand.
@@ -380,17 +435,23 @@ impl Exec<'_> {
     }
 
     /// Before a cascade ends `ids`: an assignment ends with the checks of ending it by hand; a
-    /// membership needs `grant` on memberships in its room; a group `grant` on groups there.
+    /// membership needs `grant` on memberships in its room and the limits of granting for the
+    /// assignments of its group (and the groups above it); a group `grant` on groups there.
     pub(super) async fn check_cascade(&self, ids: &[Uuid]) -> Result<()> {
         for id in ids {
             let types = types_of(self.tx, self.tenant(), *id, None).await?;
-            if types.contains_key(ASSIGNMENT) {
+            if self.m.set_is_a(types.keys(), ASSIGNMENT) {
                 self.check_ending(*id).await?;
             } else if !self.kernel() {
-                for t in [GROUP, GROUP_MEMBERSHIP].into_iter().filter(|t| types.contains_key(*t)) {
+                for t in [GROUP, GROUP_MEMBERSHIP].into_iter().filter(|t| self.m.set_is_a(types.keys(), t)) {
                     let (_, places) = self.live(*id).await?;
                     if !self.ctx.subject.may(Art::Grant, t, &places) {
                         return Err(denied(Art::Grant, t).hint("deleting this ends groups, memberships or assignments, which needs `grant` on them"));
+                    }
+                    if t == GROUP_MEMBERSHIP {
+                        if let Some(g) = self.group_of_membership(*id).await? {
+                            self.check_membership_limits(g).await?;
+                        }
                     }
                 }
             }
@@ -476,6 +537,19 @@ impl Store {
             .iter()
             .map(|r| (r.get(0), r.get(1)))
             .collect();
+        // a tenant without a root room has nowhere to put its assignments: they are not
+        // converted and give no rights from now on; say so instead of passing over it
+        for r in c
+            .query(
+                "SELECT t.id, t.name, count(*) FROM assignment a JOIN tenant t ON t.id=a.tenant_id WHERE a.valid_to IS NULL AND t.root_room IS NULL GROUP BY t.id, t.name",
+                &[],
+            )
+            .await
+            .map_err(db)?
+        {
+            let (id, name, n): (Uuid, String, i64) = (r.get(0), r.get(1), r.get(2));
+            tracing::warn!(tenant = %name, tenant_id = %id, assignments = n, "tenant without a root room: its assignments are not converted to objects and give no rights");
+        }
         for (tenant, root) in tenants {
             c.batch_execute("BEGIN").await.map_err(db)?;
             let res = async {

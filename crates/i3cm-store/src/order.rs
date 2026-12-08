@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 mod grants;
 pub use grants::assignment_ops;
-pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES};
+pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Order {
@@ -297,6 +297,15 @@ fn write_art(t: &str) -> Art {
 
 fn assignment_fixed() -> BaseError {
     BaseError::conflict("assignment.fixed", "profile, holder and profileRooms of an assignment never change").hint("end the assignment and create a new one")
+}
+
+/// The ends `group` and `member` of a membership: fixed once the membership exists.
+fn is_membership_end(reference: &str) -> bool {
+    reference == MEMBERSHIP_GROUP || reference == MEMBERSHIP_MEMBER
+}
+
+fn membership_fixed() -> BaseError {
+    BaseError::conflict("membership.fixed", "group and member of a membership never change").hint("delete the membership and create a new one")
 }
 
 pub(crate) struct Exec<'a> {
@@ -1382,8 +1391,10 @@ impl Exec<'_> {
                     Some(r) => self.resolve(r)?,
                     None => self.ctx.root,
                 };
-                // an assignment at a park room is reserved, before it is a write there
-                if types.contains_key(ASSIGNMENT) {
+                // an assignment at a park room is reserved, before it is a write there (any type
+                // that is one or brings one counts)
+                let bringing: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
+                if self.m.set_is_a(&self.m.implied_closure_in(&bringing, &self.ctx.inactive), ASSIGNMENT) {
                     self.check_park_grant(room).await?;
                 }
                 self.hold_target_room(room).await?;
@@ -1411,8 +1422,8 @@ impl Exec<'_> {
                 for t in need {
                     self.check(create_art(t), t, &path)?;
                 }
-                if explicit.contains(ASSIGNMENT) {
-                    if explicit.len() > 1 {
+                if self.m.set_is_a(&closure, ASSIGNMENT) {
+                    if explicit.len() > 1 || !explicit.contains(ASSIGNMENT) {
                         return Err(BaseError::invalid("assignment.alone", "an assignment carries no other type"));
                     }
                     let v = values.get(ASSIGNMENT).cloned().unwrap_or_default();
@@ -1467,9 +1478,10 @@ impl Exec<'_> {
                         let r = self.check_on(write_art(t), t, &path, id).await;
                         self.hidden(id, r).await?;
                     }
-                    if values.contains_key(ASSIGNMENT) {
-                        return Err(assignment_fixed());
-                    }
+                }
+                // not even in the order that created it: its values were checked as created
+                if !values.is_empty() && self.m.set_is_a(set.keys(), ASSIGNMENT) {
+                    return Err(assignment_fixed());
                 }
                 if !values.is_empty() {
                     self.not_frozen(id, None).await?;
@@ -1486,7 +1498,7 @@ impl Exec<'_> {
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
                     return Err(BaseError::conflict("object.fixed_room", "an object becomes a room only when it is created as one").with("type", type_name.clone()));
                 }
-                if type_name == ASSIGNMENT {
+                if self.m.is_a(type_name, ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
                 let id = self.resolve(id)?;
@@ -1507,6 +1519,11 @@ impl Exec<'_> {
                 }
                 let explicit: BTreeSet<String> = cur.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t.clone()).chain([type_name.clone()]).collect();
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+                // an object becomes an assignment only when it is created as one, and an
+                // assignment carries nothing else (also through a type that brings one)
+                if self.m.set_is_a(&closure, ASSIGNMENT) {
+                    return Err(assignment_fixed().with("type", type_name.clone()));
+                }
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
                 let given: BTreeMap<String, Map<String, Value>> = [(type_name.clone(), values.clone())].into();
@@ -1553,13 +1570,16 @@ impl Exec<'_> {
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
                     return Err(BaseError::conflict("object.fixed_room", "a room stays a room until it is deleted").with("type", type_name.clone()));
                 }
-                if type_name == ASSIGNMENT {
+                if self.m.is_a(type_name, ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
                 let cur = types_of(self.tx, tenant, id, None).await?;
+                if self.m.set_is_a(cur.keys(), ASSIGNMENT) {
+                    return Err(assignment_fixed().with("type", type_name.clone()));
+                }
                 match cur.get(type_name) {
                     Some(false) => {}
                     Some(true) => return Err(BaseError::invalid("type.implied", "implied types are detached with the type that implies them").with("type", type_name.clone())),
@@ -1604,7 +1624,12 @@ impl Exec<'_> {
                 if is_room {
                     self.lock_room_tree().await?;
                 }
-                // the object, its parts and everything a reference of them ends at
+                // the object, its parts and the groups, memberships and assignments that end with
+                // it in one batch in id order (two deletes of overlapping cascades never wait on
+                // each other crosswise), then everything a reference of them ends at
+                let mut first = self.with_parts(id).await?;
+                first.extend(self.cascade_of(id).await?);
+                self.lock(&first).await?;
                 self.lock_parts(&[id], true).await?;
                 let parts = self.with_parts(id).await?;
                 self.check_content_lease(&parts).await?;
@@ -1614,11 +1639,19 @@ impl Exec<'_> {
                 // object carries (explicit ones; implied types go with them); a block at any of its
                 // rooms stops it
                 let now_types = types_of(self.tx, tenant, id, None).await?;
-                let granting: Vec<&str> = GRANT_TYPES.iter().copied().filter(|t| now_types.contains_key(*t)).collect();
+                let granting: Vec<&str> = GRANT_TYPES.iter().copied().filter(|t| self.m.set_is_a(now_types.keys(), t)).collect();
                 if !granting.is_empty() {
                     for t in granting {
                         let r = if t == ASSIGNMENT { self.check_ending(id).await } else { self.check_on(Art::Grant, t, &path, id).await };
                         self.hidden(id, r).await?;
+                        // taking a member out of a group: the limits of granting for what the
+                        // group gives
+                        if t == GROUP_MEMBERSHIP {
+                            if let Some(g) = self.group_of_membership(id).await? {
+                                let r = self.check_membership_limits(g).await;
+                                self.hidden(id, r).await?;
+                            }
+                        }
                     }
                 } else if self.check(Art::Delete, ANY, &path).is_err() {
                     let types = types_of(self.tx, tenant, id, None).await?;
@@ -1815,10 +1848,24 @@ impl Exec<'_> {
                 if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
                     return Err(assignment_fixed());
                 }
+                // one holder: a second link would give the assignment rights twice over
+                if def.name == ASSIGNMENT_HOLDER && self.count_end(&def, Side::Holder, a).await? > 0 {
+                    return Err(BaseError::conflict("integrity.violated", "the end state violates integrity rules").with(
+                        "violations",
+                        json!([{"error_id": "cardinality.violated", "object": a, "end": def.holder.end, "reference": def.name, "count": 2, "min": def.holder.min, "max": def.holder.max}]),
+                    ));
+                }
+                if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
+                    return Err(membership_fixed());
+                }
                 let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await;
                 let r = self.hidden(a, r).await;
                 let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
                 r?;
+                // adding a member to a group: the limits of granting for what the group gives
+                if def.name == MEMBERSHIP_GROUP {
+                    self.check_membership_limits(b).await?;
+                }
                 self.not_frozen(a, None).await?;
                 if def.is_datum(Side::Target) {
                     self.not_frozen(b, None).await?;
@@ -2047,6 +2094,9 @@ impl Exec<'_> {
                 }
                 if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
                     return Err(assignment_fixed());
+                }
+                if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
+                    return Err(membership_fixed());
                 }
                 let (_, pa) = self.live(a).await?;
                 let (_, pb) = self.live(b).await?;
