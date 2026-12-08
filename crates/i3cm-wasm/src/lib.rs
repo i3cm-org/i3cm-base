@@ -566,11 +566,17 @@ async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx
 }
 
 fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
+    shared_within(inner, store, session, ORDER_TIMEOUT)
+}
+
+/// The shared state of an order whose module code has `budget` (the order deadline, or the
+/// shorter time of a view provider).
+fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duration) -> Arc<Shared> {
     let now = inner.ticks.load(Ordering::SeqCst);
     Arc::new(Shared {
         store: store.clone(),
         session: Mutex::new(Some(session)),
-        deadline_tick: now + ORDER_TIMEOUT.as_millis() as u64 / TICK_MS,
+        deadline_tick: now + (budget.as_millis() as u64 / TICK_MS).max(1),
         trans: std::sync::Mutex::new(BTreeMap::new()),
         puts: std::sync::atomic::AtomicU32::new(0),
         worker_running: std::sync::atomic::AtomicBool::new(false),
@@ -638,7 +644,55 @@ struct HookRunner {
     inner: Arc<Inner>,
 }
 
+/// Run the view provider `op` (`ns:op`) of a default view: a data source of its module, in the
+/// caller's identity, on a transaction of its own that is rolled back (it only reads, and nothing
+/// of it is audited or committed), with `budget` as its deadline.
+async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, params: Value, budget: Duration) -> IResult<Value> {
+    let (module, name) = op.split_once(':').ok_or_else(|| BaseError::invalid("defaultView.provider_unknown", "the view provider is no ns:op").with("provider", op))?;
+    if inner.changed.contains(module) {
+        return Err(code_changed(module));
+    }
+    let source = inner.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == name && o.data_source && !o.hook_only));
+    if !source {
+        return Err(BaseError::invalid("defaultView.provider_not_data_source", "a view provider is an operation marked dataSource").with("provider", op));
+    }
+    if ctx.inactive.contains(module) {
+        return Err(BaseError::not_found("module.inactive", "the module of the view provider is not active in this tenant").with("module", module));
+    }
+    if !inner.pres.contains_key(module) {
+        return Err(BaseError::conflict("module.no_runtime", "the module's code is not loaded on this server").with("module", module));
+    }
+    let audit = Audit { module: Some(module.into()), function: Some(name.into()), tool: Some("defaultView".into()) };
+    let session = store.begin(ctx, &audit).await?;
+    if let Err(e) = module_gate(inner, store, session.client(), ctx.tenant, module).await {
+        session.abort().await;
+        return Err(e.with("op", name));
+    }
+    let order = shared_within(inner, store, session, budget);
+    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), name.to_string(), 0, false, "data source", params.to_string(), false).await;
+    if let Some(session) = order.session.lock().await.take() {
+        session.discard_staged(store);
+        session.abort().await;
+    }
+    // a failed call the module caught still fails the provider
+    if let Some(e) = order.failure() {
+        return Err(e.with("module", module).with("op", name));
+    }
+    match res {
+        Ok(Ok(out)) => serde_json::from_str(&out).map_err(|_| BaseError::invalid("defaultView.provider_bad_answer", "the view provider answered no JSON").with("module", module).with("op", name)),
+        Ok(Err(e)) => Err(module_error(&e).with("module", module).with("op", name)),
+        Err(trap) => {
+            let timeout = is_timeout(&trap);
+            Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "the view provider failed").with("module", module).with("op", name).with("detail", format!("{trap:#}")))
+        }
+    }
+}
+
 impl i3cm_store::OrderRunner for HookRunner {
+    fn provide_view<'a>(&'a self, store: &'a Store, ctx: &'a Ctx, op: &'a str, params: Value, budget: Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Value>> + Send + 'a>> {
+        Box::pin(provide_view(&self.inner, store, ctx, op, params, budget))
+    }
+
     fn run<'a>(&'a self, store: &'a Store, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>> {
         Box::pin(execute_with(&self.inner, store, ctx, order))
     }

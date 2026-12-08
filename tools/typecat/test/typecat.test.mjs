@@ -1086,6 +1086,26 @@ test("default views against the build: iconRule, views, texts and weight are che
   assert.deepEqual(ids(two(["o"], "o:X")), ["defaultView.view_type"]);
 });
 
+test("a view provider is a data-source operation of the module that declares the type", () => {
+  const withOps = (deco, ops) => tmpTypes({
+    "modules/m/module.ts": dvModule("m") + `export const operations = ${ops};\n`,
+    "modules/m/t.ts": `import { ns, defaultView } from "../../lib";\n${deco}\n@ns("m") export class A { title!: string; }\n@ns("m") export class B extends A {}\n`,
+    "modules/m/i18n/en.ftl": "m-A-name = { $title }\nm-A--view-description = *{ $title }*\n",
+    "modules/m/ui/icons/a.svg": SVG(),
+  });
+  const source = `[{ name: "describe", dataSource: true }, { name: "write" }]`;
+  const dir = withOps(`@defaultView({ icon: "a.svg", provider: "describe" })`, source);
+  assert.deepEqual(ids(dir), []);
+  const cat = buildCatalog(dir);
+  assert.equal(cat.types.find((x) => x.name === "m:A").defaultView.provider, "m:describe", "kept qualified");
+  assert.equal(cat.types.find((x) => x.name === "m:B").defaultView, undefined, "inherited at run time");
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "m:describe" })`, source)), []);
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "nope" })`, source)), ["defaultView.provider_unknown"]);
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "o:describe" })`, source)), ["defaultView.provider_unknown"]);
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "write" })`, source)), ["defaultView.provider_not_data_source"]);
+  assert.throws(() => buildCatalog(withOps(`@defaultView({ icon: "a.svg", provider: 7 } as any)`, source)), /defaultView.bad_definition|provider/);
+});
+
 test("pack carries the checked icons under ui/<name>/icons/ and refuses other files there", () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-iconpack-"));
   const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true }); fs.writeFileSync(path.join(repo, rel), text); };

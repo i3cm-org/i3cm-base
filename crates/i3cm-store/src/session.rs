@@ -315,6 +315,11 @@ impl Session {
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);
         self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, searched: ex.searched, limits_checked: ex.limits_checked, unnamed: ex.unnamed, rules_dirty: true, movements };
         res?;
+        // hiding and showing again write no version, but they change what callers may read: the
+        // order gets a commit number like any write (caches keyed on it start afresh)
+        if matches!(op, Op::Hide { .. } | Op::Unhide { .. }) {
+            self.state.marked = true;
+        }
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
             Op::Update { id, types } if types.values().any(|m| m.get("deactivated") == Some(&serde_json::Value::Bool(true))) => Uuid::parse_str(id).ok(),

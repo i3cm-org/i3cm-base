@@ -1066,13 +1066,13 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
   }
 }
 
-// `@defaultView({ icon, iconRule?, views? })` as the catalog carries it (checked against the build
-// in checkDefaultViews).
+// `@defaultView({ icon, iconRule?, views?, provider? })` as the catalog carries it (checked against
+// the build in checkDefaultViews); `provider` is kept qualified (`ns:op`).
 function defaultViewOf(type, args, consts) {
   const v = args.length === 1 ? literalJson(args[0], consts) : null;
-  const bad = (what) => new CatError("defaultView.bad_definition", `@defaultView takes { icon, iconRule?, views? }: ${what}`, { class: type });
+  const bad = (what) => new CatError("defaultView.bad_definition", `@defaultView takes { icon, iconRule?, views?, provider? }: ${what}`, { class: type });
   if (!v || typeof v !== "object" || Array.isArray(v)) throw bad("one object literal");
-  const extra = Object.keys(v).filter((k) => !["icon", "iconRule", "views"].includes(k));
+  const extra = Object.keys(v).filter((k) => !["icon", "iconRule", "views", "provider"].includes(k));
   if (extra.length) throw bad(`unknown field ${extra[0]}`);
   if (typeof v.icon !== "string" || !v.icon) throw new CatError("icon.missing", "@defaultView needs an icon: an SVG file of the module under ui/icons/", { class: type });
   const out = { icon: v.icon };
@@ -1084,6 +1084,11 @@ function defaultViewOf(type, args, consts) {
   }
   if (v.views !== undefined && (!Array.isArray(v.views) || v.views.some((x) => typeof x !== "string"))) throw bad("views is a list of aspect names (ns:aspect)");
   out.views = v.views ?? [];
+  if (v.provider !== undefined) {
+    if (typeof v.provider !== "string" || !/^([a-z][a-zA-Z0-9]*:)?[a-zA-Z][a-zA-Z0-9_]*$/.test(v.provider)) throw bad("provider names an operation of the module (op or ns:op)");
+    const ns = type.includes(":") ? type.slice(0, type.indexOf(":")) : "";
+    out.provider = v.provider.includes(":") ? v.provider : `${ns}:${v.provider}`;
+  }
   return out;
 }
 
@@ -1128,6 +1133,13 @@ function checkDefaultViews(types, modules, moduleOf, positions, issues) {
         }
         if (!chain(t.name).some((c) => c.name === hit.a.entry.type))
           fail("defaultView.view_type", "the entry type of the view is neither the type nor a supertype", { type: t.name, view: v, entry: hit.a.entry.type }, at);
+      }
+      // the view provider: a data-source operation of the module that declares the type
+      if (own.provider) {
+        const [pns, pop] = own.provider.split(":");
+        const o = pns === mname ? (m?.operations ?? []).find((x) => x.name === pop) : null;
+        if (!o) fail("defaultView.provider_unknown", "provider names no operation of the module that declares the type", { type: t.name, provider: own.provider }, at);
+        else if (!o.dataSource || o.hookOnly) fail("defaultView.provider_not_data_source", "a view provider is an operation marked dataSource: true", { type: t.name, provider: own.provider }, at);
       }
     }
     // the description in every language that names the type, from the type or the nearest supertype

@@ -495,6 +495,10 @@ pub struct DefaultViewDef {
     pub icon_rule: Option<IconRule>,
     #[serde(default)]
     pub views: Vec<String>,
+    /// The view provider (`ns:op`): a data-source operation of the declaring type's module that
+    /// assembles display values and fields for a page of objects, with the caller's rights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 /// An icon by the value of an enumeration attribute (`map`: value -> file; others show `icon`).

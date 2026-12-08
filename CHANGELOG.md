@@ -50,6 +50,23 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   place end with 0 and say `unchanged` (`"unchanged": true`).
 - **Features:** `GET /v1/version` names `features` (`cli-out`, `operator-tenant`, `solo-http`,
   `ui-pages`).
+- **View providers for default views:** `@defaultView({ …, provider: "op" })` names a data-source
+  operation of the type's module that assembles display values and fields from other attributes
+  and linked objects. The kernel calls it once per type for all objects of a request
+  (`POST /v1/objects/default-views`, `GET /v1/objects/{id}/default-views`, the search hits), in the
+  caller's identity and read only, within 2 s for the whole request. Its values fill the name and
+  description messages (masked like attributes); its fields come as `fields: [{"key", "label",
+  "value"}]`, labelled by `<ns>-<Type>--field-<key>`. When it fails, writes, answers for objects it
+  was not given or runs out of time, the entry is the declared view and `provider.state` says
+  `failed` or `timeout`. Answers are reused per caller for at most 60 s while nothing is committed
+  in the tenant. typecat and the server refuse a provider that is no data source of the module
+  (`defaultView.provider_unknown`, `defaultView.provider_not_data_source`). No new WIT function;
+  the example module's `example:Note` shows the note above it and the notes below it
+  ([0031](docs/decisions/0031-view-providers-assemble-default-views-with-the-callers-rights.md)).
+- **Changed:** every entry of the default views carries `fields` (`[]` without a provider) and
+  `provider` (`null` without one).
+- **Changed:** an order that hides or shows an object again now gets a commit number of its
+  tenant, like any other write.
 
 ## 0.12.2 (unreleased)
 

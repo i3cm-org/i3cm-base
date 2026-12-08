@@ -39,6 +39,9 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | objects per request for default views (`MAX_DEFAULT_VIEWS`) | 200 | one answer stays small; the queries do not grow with the objects | `objects.too_many` |
+| time of the view providers of one request together (`PROVIDER_BUDGET`) | 2 s | a slow module must not hold up a list | — (the declared view, `provider.state` `timeout`) |
+| reuse of a view provider's answer (`PROVIDER_CACHE_AGE`, `PROVIDER_CACHE_ENTRIES`) | 60 s, only while the tenant's commit number is the same; at most 50,000 objects per process | repeated lists cost no module call | — |
+| values / fields per object from a view provider (`MAX_PROVIDER_VALUES`, `MAX_PROVIDER_FIELDS`), text of one (`MAX_PROVIDER_TEXT`), answer of one call (`MAX_PROVIDER_ANSWER`) | 50 / 20, 1000 characters, 1 MiB | one entry stays small | — (the declared view, `provider.error` `defaultView.provider_bad_answer`) |
 | size of an icon of a default view (`MAX_ICON_BYTES`, typecat and server) | 32 KiB | icons are small vector drawings, carried in the catalog | `icon.too_large` (typecat) |
 | matching index rows ranked per configuration (`RANK_CAP`) | 10 000 | a word in every object still answers fast | — (`totalAtLeast`, `"ranked": "partial"`) |
 | hits per page of the search | 1 to 100, default 20 | | `value.out_of_range` |
@@ -909,8 +912,10 @@ caller may read none of its types (or it is deleted or unknown).
 {"id": "…", "entries": [
   {"type": "mail:Mail", "implied": false, "general": false,
    "icon": "/v1/ui/modules/mail/icons/mail-open.svg", "iconWeight": 500,
-   "displayName": "Invoice March", "description": "From **billing\\@example\\.org**, received …",
-   "views": [{"aspect": "mail:threads", "label": "Threads", "node": "o:<id>", "href": "#a=mail:threads&n=o:<id>"}]}
+   "displayName": "Invoice March", "description": "From **Billing department**, received …",
+   "views": [{"aspect": "mail:threads", "label": "Threads", "node": "o:<id>", "href": "#a=mail:threads&n=o:<id>"}],
+   "fields": [{"key": "sender", "label": "Sender", "value": "Billing department"}],
+   "provider": {"op": "mail:describeMail", "state": "ok", "cached": false}}
 ]}
 ```
 
@@ -943,8 +948,24 @@ order asked, each id once. The route only reads: no `Idempotency-Key` (it is mar
 * Types and views of modules that are not active in the tenant do not exist here, not even with
   `all`. Frozen objects show as others.
 * The number of queries does not depend on the number of objects: one for the types, one per type
-  part and one per view named, so it grows with the kinds of objects in the list; no module code
-  runs and nothing is written.
+  part and one per view named, so it grows with the kinds of objects in the list. Nothing is
+  written. Module code runs only for types whose default view names a view provider (below).
+* `fields` and `provider` come from the **view provider** of the type's default view
+  ([types](types.md#view-providers)): without one, `fields` is `[]` and `provider` is `null`. The
+  kernel calls each provider once per type for all objects of the request that are not cached, in
+  the caller's identity and read only; its values fill the name and the description, its fields
+  come as `{"key", "label", "value"}` in plain text (render them as text, never as mark-up).
+  `provider.state` is `ok` (with `cached: true` when the answer was reused), `failed` or
+  `timeout`; then `error` names why (`module.read_only` when it tried to write,
+  `defaultView.provider_bad_answer` when its answer named an object it was not given or broke a
+  limit, `module.timeout`, `defaultView.provider_budget` when the request's 2 s were used up before
+  it ran, or the module's own error), and the entry is the declared one: name and description from
+  the attributes alone, no fields. The request itself answers 200.
+* A provider reads what the caller may read and nothing more: a linked object the caller may not
+  read does not exist for it; a hidden one exists only for a caller who may hide it, and in its
+  lists (reference ends, queries) only when the request asked with `?hidden=true`. Answers are
+  reused per caller, language, aspect and `hidden` for at most 60 s, and only while nothing was
+  committed in the tenant since (any write, an assignment, hiding or showing an object).
 * The icons answer with a strong `ETag` (`If-None-Match` gives 304) and a
   `Content-Security-Policy` of `default-src 'none'; sandbox`, as does every SVG file of the
   modules' UI.
@@ -1187,7 +1208,9 @@ read.
   notice a hide, and the versions list shows nothing of it; the audit trail records it: each
   change writes an audit line (`hide` or `unhide`) with the identity that acted. Placements stay
   as they are. Hiding a hidden object again changes nothing, its reason included (to change the
-  reason, show it and hide it again); showing a visible object changes nothing either.
+  reason, show it and hide it again); showing a visible object changes nothing either. An order
+  with `hide` or `unhide` still counts as a write of the tenant (it gets a commit number), so
+  answers reused while the tenant is unchanged, such as those of view providers, start afresh.
 * The object then carries `"hidden": {"at", "by", "onBehalfOf", "reason"}`: when, `by` the
   account that hid it (the carrier when module code hid it with `impersonate`), `onBehalfOf` the
   caller of that module operation (otherwise `null`), and why.

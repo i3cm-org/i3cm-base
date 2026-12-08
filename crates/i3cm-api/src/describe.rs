@@ -19,7 +19,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/objects", "Create an object"),
     ("post", "/v1/objects/batch", "Read several objects with their versions (at most 200)"),
     ("post", "/v1/objects/default-views", "Default views of several objects (at most 200; reads only): {ids, all?, aspect?} -> {objects: [{id, entries}], missing}"),
-    ("get", "/v1/objects/{id}/default-views", "Default views of one object: per readable type icon, display name, description (Markdown) and the views that show it; all=true adds the other types, aspect= the texts and icons of a view"),
+    ("get", "/v1/objects/{id}/default-views", "Default views of one object: per readable type icon, display name, description (Markdown), the views that show it, and fields and provider state of a view provider; all=true adds the other types, aspect= the texts and icons of a view"),
     ("get", "/v1/objects/{id}", "Read an object (readable type parts)"),
     ("patch", "/v1/objects/{id}", "Change attributes"),
     ("delete", "/v1/objects/{id}", "Delete an object"),

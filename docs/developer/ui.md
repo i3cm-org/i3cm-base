@@ -185,6 +185,12 @@ A module may bring its own web components and further code for the browser:
   `span` of 1em by 1em with `background-color: currentColor` and `mask` (and `-webkit-mask`) set to
   `url(<icon>) center / contain no-repeat`. The frame's lists will show icons the same way; they do
   not use the default views yet.
+* **Fields of default views:** an entry whose type names a view provider carries `fields`, a list
+  of `{key, label, value}` in plain text (the sender's name, a count), and `provider` with its
+  `state`. Show the fields as text below the description (`el("dt", {}, f.label)`,
+  `el("dd", {}, f.value)`; never as HTML or Markdown), in the order given. With `state` `failed` or
+  `timeout` the entry is the declared view without fields; a frame may mark it quietly, but it
+  must not hide the entry. `cached: true` needs no display.
 * **Long lists:** `fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {})` resolves to
   `{ items, truncated }`. It is for list routes paged with `offset` and `limit`: the lists of a
   type (`GET /v1/types/{type}/objects`) and of a reference end
@@ -1120,7 +1126,7 @@ content is shown there is not decided yet.
 The kernel's full-text search (`GET /v1/search`, see [api.md](api.md#full-text-search)) and the
 default views of its hits (`defaultViews`, [api.md](api.md#default-views)) are available; the frame
 does not offer them yet. Planned: one search field on the main view, hits shown with icon, display
-name and description (`renderDescription`) and their views as links; the reference picker of the
+name, description (`renderDescription`) and the fields of a view provider, and their views as links; the reference picker of the
 object form searching through the same route.
 
 ## Running it

@@ -10,8 +10,16 @@
 //!
 //! The number of queries does not depend on the number of objects: one for the types of all
 //! objects, one per type part for their attributes (with the rights in SQL), one per view named
-//! for the visibility. Everything runs with the caller's rights; no module code runs and nothing
-//! is written.
+//! for the visibility. Everything runs with the caller's rights and nothing is written.
+//!
+//! A default view may name a view provider (`provider`, a data-source operation of the declaring
+//! type's module). The kernel calls it once per provider and type for the objects of the request
+//! that are not cached, in the caller's identity and read only, within [`PROVIDER_BUDGET`] for the
+//! whole request. Its values become variables of the name and description messages, its fields
+//! come out as `fields` with labels from the module's texts. When it fails or runs out of time,
+//! the entry is the declared one and `provider.state` says so. Answers are cached per caller,
+//! tenant commit number, language, aspect and object: any committed write in the tenant (a value,
+//! a link, an assignment, a hidden object) starts afresh.
 
 use crate::context::{db, Ctx};
 use crate::schema::type_table;
@@ -22,11 +30,178 @@ use i3cm_core::{BaseError, Model, Result};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
 /// Most objects one `POST /v1/objects/default-views` asks for.
 pub const MAX_DEFAULT_VIEWS: usize = 200;
+
+/// Time the view providers of one request have together; what has not answered by then shows
+/// the declared view (`provider.state` `timeout`).
+pub const PROVIDER_BUDGET: Duration = Duration::from_secs(2);
+/// How long an answer of a view provider is reused for the same caller and tenant state.
+pub const PROVIDER_CACHE_AGE: Duration = Duration::from_secs(60);
+/// Most cached provider answers (objects) per process.
+pub const PROVIDER_CACHE_ENTRIES: usize = 50_000;
+/// Most values a provider gives per object.
+pub const MAX_PROVIDER_VALUES: usize = 50;
+/// Most fields a provider gives per object.
+pub const MAX_PROVIDER_FIELDS: usize = 20;
+/// Longest text of a value or field (characters).
+pub const MAX_PROVIDER_TEXT: usize = 1000;
+/// Largest answer of one provider call (bytes of JSON).
+pub const MAX_PROVIDER_ANSWER: usize = 1 << 20;
+
+/// A display field from the view provider: its key, the label from the module's texts
+/// (`<ns>-<Type>--field-<key>`, else the key) and the value as plain text.
+#[derive(Debug, Clone, Serialize)]
+pub struct Field {
+    pub key: String,
+    pub label: String,
+    pub value: String,
+}
+
+/// How the view provider of an entry did: `ok`, `failed` or `timeout` (then the entry is the
+/// declared view), whether the answer came from the cache, and the error of a failure.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderState {
+    pub op: String,
+    pub state: &'static str,
+    pub cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What a provider gave for one object.
+#[derive(Debug, Clone, Default)]
+struct Provided {
+    values: Map<String, Value>,
+    fields: Vec<(String, String)>,
+}
+
+/// One cached answer: who asked, in which state of the tenant, for what.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct CacheKey {
+    tenant: Uuid,
+    account: Uuid,
+    /// The tenant's commit number: any committed write gives a new key.
+    seq: i64,
+    hidden: bool,
+    requested: bool,
+    lang: String,
+    aspect: Option<String>,
+    op: String,
+    type_name: String,
+    id: Uuid,
+}
+
+/// The answers of view providers kept in this process (see [`PROVIDER_CACHE_AGE`]).
+#[derive(Default)]
+pub struct ViewCache {
+    map: std::sync::Mutex<HashMap<CacheKey, (Instant, Provided)>>,
+}
+
+impl ViewCache {
+    fn get(&self, k: &CacheKey) -> Option<Provided> {
+        let m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(k).filter(|(at, _)| at.elapsed() < PROVIDER_CACHE_AGE).map(|(_, p)| p.clone())
+    }
+
+    fn put(&self, k: CacheKey, v: Provided) {
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= PROVIDER_CACHE_ENTRIES {
+            m.retain(|_, (at, _)| at.elapsed() < PROVIDER_CACHE_AGE);
+            if m.len() >= PROVIDER_CACHE_ENTRIES {
+                m.clear();
+            }
+        }
+        m.insert(k, (Instant::now(), v));
+    }
+}
+
+/// A key of a value or field: a Fluent identifier of at most 64 characters.
+fn provider_key(s: &str) -> bool {
+    let mut c = s.chars();
+    s.len() <= 64 && c.next().is_some_and(|f| f.is_ascii_alphabetic()) && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
+}
+
+/// A scalar of a provider's answer as text (fields), `None` for anything else.
+fn provider_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Check a provider's answer `{"objects": {"<id>": {"values": {...}, "fields": [...]}}}`: only
+/// objects it was asked for, keys that are identifiers, scalar values, texts within the limits.
+/// Anything else refuses the whole answer (the detail says what).
+fn parse_provided(v: &Value, asked: &HashSet<Uuid>) -> std::result::Result<HashMap<Uuid, Provided>, String> {
+    if v.to_string().len() > MAX_PROVIDER_ANSWER {
+        return Err(format!("the answer is larger than {MAX_PROVIDER_ANSWER} bytes"));
+    }
+    let Some(objects) = v.get("objects").and_then(Value::as_object) else {
+        return Err("the answer has no object `objects`".into());
+    };
+    if v.as_object().is_some_and(|o| o.keys().any(|k| k != "objects")) {
+        return Err("the answer has keys beside `objects`".into());
+    }
+    let mut out = HashMap::new();
+    for (k, o) in objects {
+        let id = Uuid::parse_str(k).map_err(|_| format!("`{k}` is no object id"))?;
+        if !asked.contains(&id) {
+            return Err(format!("the answer names object {id}, which it was not given"));
+        }
+        let Some(o) = o.as_object() else { return Err(format!("the entry of {id} is no object")) };
+        if o.keys().any(|k| k != "values" && k != "fields") {
+            return Err(format!("the entry of {id} has keys beside `values` and `fields`"));
+        }
+        let mut p = Provided::default();
+        if let Some(vals) = o.get("values") {
+            let Some(vals) = vals.as_object() else { return Err(format!("`values` of {id} is no object")) };
+            if vals.len() > MAX_PROVIDER_VALUES {
+                return Err(format!("{id} has more than {MAX_PROVIDER_VALUES} values"));
+            }
+            for (name, x) in vals {
+                if !provider_key(name) {
+                    return Err(format!("`{name}` is no name of a value (letters, digits, _)"));
+                }
+                match x {
+                    Value::Null | Value::Bool(_) | Value::Number(_) => {}
+                    Value::String(t) if t.chars().count() <= MAX_PROVIDER_TEXT => {}
+                    Value::String(_) => return Err(format!("value `{name}` of {id} is longer than {MAX_PROVIDER_TEXT} characters")),
+                    _ => return Err(format!("value `{name}` of {id} is no text, number or boolean")),
+                }
+                p.values.insert(name.clone(), x.clone());
+            }
+        }
+        if let Some(fields) = o.get("fields") {
+            let Some(fields) = fields.as_array() else { return Err(format!("`fields` of {id} is no list")) };
+            if fields.len() > MAX_PROVIDER_FIELDS {
+                return Err(format!("{id} has more than {MAX_PROVIDER_FIELDS} fields"));
+            }
+            for f in fields {
+                let key = f.get("key").and_then(Value::as_str).filter(|k| provider_key(k));
+                let value = f.get("value").and_then(provider_text);
+                let (Some(key), Some(value)) = (key, value) else {
+                    return Err(format!("a field of {id} is not {{\"key\": <name>, \"value\": <text, number or boolean>}}"));
+                };
+                if f.as_object().is_some_and(|o| o.len() != 2) {
+                    return Err(format!("field `{key}` of {id} has keys beside `key` and `value`"));
+                }
+                if value.chars().count() > MAX_PROVIDER_TEXT {
+                    return Err(format!("field `{key}` of {id} is longer than {MAX_PROVIDER_TEXT} characters"));
+                }
+                p.fields.push((key.to_string(), value));
+            }
+        }
+        out.insert(id, p);
+    }
+    Ok(out)
+}
 
 /// A view an object can be opened in: the aspect, its display name, the node and the link of the
 /// frame (`#a=<aspect>&n=o:<id>`).
@@ -54,6 +229,10 @@ pub struct Entry {
     /// Markdown (paragraphs, lists, emphasis, code); empty without a description.
     pub description: String,
     pub views: Vec<ViewLink>,
+    /// Display fields from the view provider (plain text); empty without one.
+    pub fields: Vec<Field>,
+    /// The view provider and how it did; `null` when the default view names none.
+    pub provider: Option<ProviderState>,
 }
 
 /// The entries of one object, highest icon weight first, then by type name.
@@ -92,6 +271,8 @@ impl Store {
             Some(a) if self.model.aspect(a).is_some() && !ctx.inactive.contains(Model::module_of(a)) => Some(a),
             Some(a) => return Err(BaseError::not_found("aspect.unknown", "unknown aspect").with("aspect", a)),
         };
+        // the view providers run as the caller asked (their lists as the request's lists)
+        let caller = ctx;
         // objects asked for by id: a hidden one counts for a caller who may see it hidden
         let by_id;
         let ctx = if ctx.hides && !ctx.show_hidden {
@@ -154,6 +335,8 @@ impl Store {
         struct Pending {
             entry: Entry,
             views: Vec<String>,
+            /// With a view provider: its operation, the type's chain and the values it got.
+            provider: Option<(String, Vec<String>, Map<String, Value>)>,
         }
         let mut found: HashMap<Uuid, Vec<Pending>> = HashMap::new();
         let mut asked: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
@@ -204,8 +387,9 @@ impl Store {
                 let Some((owner, dv)) = dv else {
                     let name = if self.i18n.has_name(lang, t) || self.i18n.has_name(i3cm_core::i18n::DEFAULT_LANG, t) { name } else { format!("{t} {}", &id.simple().to_string()[..8]) };
                     list.push(Pending {
-                        entry: Entry { type_name: t.clone(), implied: *implied, general: true, icon: None, icon_weight: weight, display_name: name, description: String::new(), views: vec![] },
+                        entry: Entry { type_name: t.clone(), implied: *implied, general: true, icon: None, icon_weight: weight, display_name: name, description: String::new(), views: vec![], fields: vec![], provider: None },
                         views: vec![],
+                        provider: None,
                     });
                     continue;
                 };
@@ -216,13 +400,49 @@ impl Store {
                 for v in &views {
                     asked.entry(v.clone()).or_default().push(*id);
                 }
+                let provider = dv.provider.clone().map(|op| (op, names.iter().map(|n| n.to_string()).collect(), merged));
                 list.push(Pending {
-                    entry: Entry { type_name: t.clone(), implied: *implied, general: false, icon: Some(icon), icon_weight: weight, display_name: name, description, views: vec![] },
+                    entry: Entry { type_name: t.clone(), implied: *implied, general: false, icon: Some(icon), icon_weight: weight, display_name: name, description, views: vec![], fields: vec![], provider: None },
                     views,
+                    provider,
                 });
             }
             if any {
                 found.insert(*id, list);
+            }
+        }
+        // the view providers: per provider and type one call for the objects not cached
+        let mut groups: BTreeMap<(String, String), Vec<(Uuid, Map<String, Value>)>> = BTreeMap::new();
+        for (id, list) in &found {
+            for p in list {
+                if let Some((op, _, merged)) = &p.provider {
+                    groups.entry((op.clone(), p.entry.type_name.clone())).or_default().push((*id, merged.clone()));
+                }
+            }
+        }
+        if !groups.is_empty() {
+            let provided = self.run_providers(c, caller, groups, aspect, lang).await?;
+            // the entries with what their providers gave: values as variables of the messages,
+            // fields with their labels
+            for (id, list) in found.iter_mut() {
+                for p in list.iter_mut() {
+                    let Some((_, chain, merged)) = p.provider.take() else { continue };
+                    let Some((given, st)) = provided.get(&(p.entry.type_name.clone(), *id)) else { continue };
+                    p.entry.provider = Some(st.clone());
+                    let Some(given) = given else { continue };
+                    let names: Vec<&str> = chain.iter().map(String::as_str).collect();
+                    if !given.values.is_empty() {
+                        let mut merged = merged;
+                        merged.extend(given.values.clone());
+                        p.entry.display_name = self.i18n.names_in(aspect, lang, &p.entry.type_name, &merged).0;
+                        p.entry.description = self.i18n.view_description(aspect, lang, &names, &merged);
+                    }
+                    p.entry.fields = given
+                        .fields
+                        .iter()
+                        .map(|(k, v)| Field { key: k.clone(), label: self.i18n.field_label(aspect, lang, &names, k).unwrap_or_else(|| k.clone()), value: v.clone() })
+                        .collect();
+                }
             }
         }
         // the views: per view one query over all objects that name it
@@ -255,6 +475,86 @@ impl Store {
             out.objects.push(ObjectEntries { id, entries });
         }
         Ok(out)
+    }
+
+    /// Run the view providers: per (provider, type) one call with the objects not cached, in the
+    /// caller's identity, all of them within [`PROVIDER_BUDGET`]. Per (type, object) what was
+    /// given (`None` when the provider failed or ran out of time) and how the provider did.
+    async fn run_providers<C: GenericClient>(
+        &self,
+        c: &C,
+        caller: &Ctx,
+        groups: BTreeMap<(String, String), Vec<(Uuid, Map<String, Value>)>>,
+        aspect: Option<&str>,
+        lang: &str,
+    ) -> Result<HashMap<(String, Uuid), (Option<Provided>, ProviderState)>> {
+        let mut provided = HashMap::new();
+        crate::read::trip();
+        let seq: i64 = c.query_opt("SELECT seq FROM tenant_clock WHERE tenant_id=$1", &[&caller.tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(0);
+        let key = |op: &str, t: &str, id: Uuid| CacheKey {
+            tenant: caller.tenant,
+            account: caller.me(),
+            seq,
+            hidden: caller.show_hidden,
+            requested: caller.requested,
+            lang: lang.to_string(),
+            aspect: aspect.map(str::to_string),
+            op: op.to_string(),
+            type_name: t.to_string(),
+            id,
+        };
+        let deadline = Instant::now() + PROVIDER_BUDGET;
+        let runner = self.order_runner();
+        for ((op, t), objs) in groups {
+            let state = |state: &'static str, cached: bool, error: Option<String>| ProviderState { op: op.clone(), state, cached, error };
+            let mut misses = vec![];
+            for (id, merged) in objs {
+                match self.view_cache.get(&key(&op, &t, id)) {
+                    Some(p) => {
+                        provided.insert((t.clone(), id), (Some(p), state("ok", true, None)));
+                    }
+                    None => misses.push((id, merged)),
+                }
+            }
+            if misses.is_empty() {
+                continue;
+            }
+            let asked: HashSet<Uuid> = misses.iter().map(|(id, _)| *id).collect();
+            let params = serde_json::json!({
+                "type": t,
+                "lang": lang,
+                "aspect": aspect,
+                "objects": misses.iter().map(|(id, m)| serde_json::json!({ "id": id, "values": m })).collect::<Vec<_>>(),
+            });
+            let left = deadline.saturating_duration_since(Instant::now());
+            let outcome: std::result::Result<HashMap<Uuid, Provided>, (&'static str, String, String)> = match &runner {
+                _ if left.is_zero() => Err(("timeout", "defaultView.provider_budget".into(), "the time of the request's view providers was used up".into())),
+                None => Err(("failed", "module.no_runtime".into(), "no module code runs on this server".into())),
+                // the runtime keeps the budget itself; this is the guard around it
+                Some(r) => match tokio::time::timeout(left + Duration::from_millis(250), r.provide_view(self, caller, &op, params, left)).await {
+                    Err(_) => Err(("timeout", "module.timeout".into(), "the view provider did not answer in time".into())),
+                    Ok(Err(e)) if e.error_id == "module.timeout" => Err(("timeout", e.error_id.clone(), e.description.clone())),
+                    Ok(Err(e)) => Err(("failed", e.error_id.clone(), e.description.clone())),
+                    Ok(Ok(v)) => parse_provided(&v, &asked).map_err(|d| ("failed", "defaultView.provider_bad_answer".to_string(), d)),
+                },
+            };
+            match outcome {
+                Ok(mut answers) => {
+                    for id in asked {
+                        let p = answers.remove(&id).unwrap_or_default();
+                        self.view_cache.put(key(&op, &t, id), p.clone());
+                        provided.insert((t.clone(), id), (Some(p), state("ok", false, None)));
+                    }
+                }
+                Err((st, error_id, detail)) => {
+                    tracing::warn!(tenant = %caller.tenant, provider = %op, type_name = %t, error = %error_id, detail = %detail, "view provider failed; the declared default view is shown");
+                    for id in asked {
+                        provided.insert((t.clone(), id), (None, state(st, false, Some(error_id.clone()))));
+                    }
+                }
+            }
+        }
+        Ok(provided)
     }
 
     /// The icon of a type's default view: the aspect's icon for the type (or a supertype) when

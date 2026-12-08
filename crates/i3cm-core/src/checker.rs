@@ -303,6 +303,19 @@ pub fn check(m: &Model) -> Result<()> {
             }
         }
     }
+    // view providers: a data-source operation of the module that declares the default view
+    for t in &c.types {
+        let Some(p) = t.default_view.as_ref().and_then(|d| d.provider.as_ref()) else { continue };
+        let module = Model::module_of(&t.name);
+        let (ns, op) = p.split_once(':').unwrap_or(("", p.as_str()));
+        let found = c.modules.iter().find(|x| x.name == module && ns == module).and_then(|x| x.operations.iter().find(|o| o.name == op));
+        let Some(o) = found else {
+            return Err(err("defaultView.provider_unknown", "the view provider names no operation of the module that declares the default view").with("type", t.name.clone()).with("provider", p.clone()));
+        };
+        if !o.data_source || o.hook_only {
+            return Err(err("defaultView.provider_not_data_source", "a view provider is an operation marked dataSource").with("type", t.name.clone()).with("provider", p.clone()));
+        }
+    }
     for a in m.aspects() {
         check_aspect(m, a)?;
     }
