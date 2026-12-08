@@ -6,6 +6,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.3 (unreleased)
 
+- **`i3cm-text` as a component:** the crate builds and is tested as `wasm32-wasip2`;
+  `make test-text-wasm` (part of `make test` and CI) runs its tests on the kernel's wasm engine
+  (`crates/i3cm-wasm/examples/wasi-run.rs` as the cargo runner). The drones' tests for `mdplain`
+  and HTML to Markdown are its acceptance set (`crates/i3cm-text/tests/acceptance.rs`).
+- **`pack.foreign_dependency`:** `pack.mjs` warns about every git dependency in a `Cargo.toml`
+  under `ops/` that is not `https://github.com/i3cm-org/i3cm-base` pinned to a commit or a tag
+  (file and line on stderr, `warnings` in the result); it still packs
+  ([0021](docs/decisions/0021-products-depend-only-on-the-kernel.md)).
 - **Catalog and installs through objects:** the controller of a host writes the catalog of each
   source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
   older lists `registry.stale_list`, other bytes for a known version `registry.bad_entry`) as

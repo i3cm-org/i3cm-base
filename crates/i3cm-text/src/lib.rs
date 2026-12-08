@@ -296,55 +296,16 @@ pub fn verdict(text: &str, pages: u32, th: &Thresholds) -> Verdict {
 mod tests {
     use super::*;
 
-    // The cases of the former line filter, unchanged.
+    // The cases taken over from the drones' mdplain library are in tests/acceptance.rs; they run
+    // natively and as wasm32-wasip2 (`make test-text-wasm`).
 
-    #[test]
-    fn cuts_images_and_comments() {
-        let md = "# Title\n\n![figure](img/a.png)\n\n<!-- image -->\n\nSee [the docs](https://x.y/z) now.\n\n\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
-        let p = to_mdplain(md);
-        assert_eq!(p, "# Title\n\nSee the docs now.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
-    }
-
-    #[test]
-    fn keeps_angle_brackets_that_are_not_tags() {
-        let p = to_mdplain("a < b and c > d, mail <info@example.org>, <https://e.org>\n");
-        assert!(p.contains("a < b and c > d"));
-        assert!(p.contains("info@example.org"));
-        assert!(p.contains("https://e.org"));
-    }
-
-    #[test]
-    fn removes_simple_tags() {
-        assert_eq!(to_mdplain("x<br>y <span class=\"q\">z</span>\n"), "xy z\n");
-    }
-
-    #[test]
-    fn drops_control_characters_but_keeps_tab() {
-        assert_eq!(to_mdplain("a\u{0C}b\tc\u{7}d\r\ne\u{1B}[0m\n"), "ab\tcd\ne[0m\n");
-    }
-
-    #[test]
-    fn unterminated_comment_drops_rest() {
-        assert_eq!(to_mdplain("a\n<!-- never closed\nb\n"), "a\n");
-    }
-
-    #[test]
-    fn verdict_grades() {
-        let th = Thresholds::default();
-        assert_eq!(verdict("", 1, &th).grade, Grade::Empty);
-        assert_eq!(verdict("short text here, two pages of nothing", 2, &th).grade, Grade::Poor);
-        let good = "Sehr geehrte Damen und Herren, ".repeat(10);
-        assert_eq!(verdict(&good, 1, &th).grade, Grade::Ok);
-        let bad = format!("{}{}", good, "\u{FFFD}".repeat(20));
-        let v = verdict(&bad, 1, &th);
-        assert_eq!(v.grade, Grade::Poor);
-        assert_eq!(v.replacement_chars, 20);
-    }
-
-    #[test]
-    fn counts_tables() {
-        assert_eq!(count_tables("| a |\n|---|\n|1|\n\n| b | c |\n| :-- | --: |\n"), 2);
-        assert_eq!(count_tables("--- not a table\n"), 0);
+    /// Runs `f` on a 512 KiB stack, the size a worker's thread may get. In a wasm32-wasip2 build
+    /// (no threads) it runs on the component's own stack, which is the stack that counts there.
+    pub(crate) fn on_small_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        #[cfg(not(target_os = "wasi"))]
+        return std::thread::Builder::new().stack_size(512 << 10).spawn(f).unwrap().join().unwrap();
+        #[cfg(target_os = "wasi")]
+        return f();
     }
 
     // Where a line filter fails.

@@ -941,6 +941,21 @@ node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
 A required module is given by `--module` as its repo, its package (`dms-0.4.2.tar.gz`) or its
 registry entry (`dms-0.4.2.json`), see [Building against the kernel](#building-against-the-kernel).
 
+A module depends on other code only through published crates and the kernel repository. `pack`
+reads every `Cargo.toml` under `ops/` (not `ops/target/`) and warns with `pack.foreign_dependency`
+for each git dependency, in any dependency or `[patch]` table, that is not
+`https://github.com/i3cm-org/i3cm-base` (with or without `.git`) pinned to a commit
+(`rev = "<commit id>"`, hex) or a tag (`tag = "v<x.y.z>"`). A private repository over SSH, another
+repository, a `branch` or no pin at all is named with file and line, on stderr and in `warnings` of
+the result printed on stdout:
+
+```text
+pack: warning pack.foreign_dependency: ops/logic/Cargo.toml:5: dependency mdplain: git ssh://git@github.com/someone/private.git is not https://github.com/i3cm-org/i3cm-base (…)
+```
+
+It is a warning: the package is written all the same, and the registry entry carries no warnings.
+Such a module may build on its author's machine and on no other build host.
+
 A module without code packs without `--wasm`. The release workflow of
 `examples/example-module/.github/workflows/release.yml` packs and attaches the files to a GitHub
 release on every tag `v*`; it needs the secret `I3CM_SIGNING_KEY` (for modules of i3cm-org the

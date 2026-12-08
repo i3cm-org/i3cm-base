@@ -73,6 +73,106 @@ export function modulePart(catalog, name) {
   };
 }
 
+// Git dependencies of a module's code (ops/): only the kernel repository, pinned to a commit or a
+// tag. Anything else may not build on someone else's build host (a private repository over SSH, a
+// moving branch), so `pack` warns with pack.foreign_dependency; it still packs.
+export const KERNEL_GIT = "https://github.com/i3cm-org/i3cm-base";
+const DEP_TABLE = /^(?:(?:workspace|target\.(?:"[^"]*"|'[^']*'|[^.]+))\.)?(?:dev-|build-)?dependencies$|^patch\.(?:"[^"]*"|'[^']*'|[^.]+)$/;
+
+// The line without its comment (a `#` outside strings).
+function stripComment(line) {
+  let q = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === "\\" && q === '"') i++; else if (c === q) q = null; }
+    else if (c === '"' || c === "'") q = c;
+    else if (c === "#") return line.slice(0, i);
+  }
+  return line;
+}
+
+// key = "value" pairs of a (possibly dotted) key list or inline table: { git: ..., rev: ... }
+function stringKeys(text) {
+  const out = {};
+  for (const m of text.matchAll(/([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/g)) out[m[1]] = m[2] ?? m[3];
+  return out;
+}
+
+/** The pack.foreign_dependency warnings for one Cargo.toml (its text; `file` names it). */
+export function foreignDependencies(text, file = "ops/Cargo.toml") {
+  const deps = new Map(); // "<table> <name>" -> { name, line, keys }
+  const at = (table, name, line) => {
+    const k = `${table} ${name}`;
+    if (!deps.has(k)) deps.set(k, { name, line, keys: {} });
+    return deps.get(k).keys;
+  };
+  let table = null, dep = null; // [dependencies] or [dependencies.<name>]
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    let line = stripComment(lines[i]).trim();
+    const start = i;
+    // an inline table over several lines: read on until its braces close
+    while (line.includes("{") && (line.match(/{/g) ?? []).length > (line.match(/}/g) ?? []).length && i + 1 < lines.length) line += " " + stripComment(lines[++i]).trim();
+    if (!line) continue;
+    const h = /^\[\s*([^\[\]]+?)\s*\]$/.exec(line);
+    if (h) {
+      const name = h[1].replace(/\s*\.\s*/g, ".");
+      if (DEP_TABLE.test(name)) { table = name; dep = null; continue; }
+      const sub = /^(.*)\.("[^"]*"|'[^']*'|[A-Za-z0-9_-]+)$/.exec(name);
+      if (sub && DEP_TABLE.test(sub[1])) { table = sub[1]; dep = sub[2].replace(/^["']|["']$/g, ""); at(table, dep, start + 1); continue; }
+      table = null; dep = null;
+      continue;
+    }
+    if (line.startsWith("[")) { table = null; dep = null; continue; } // [[bin]] and other arrays of tables
+    if (!table) continue;
+    const kv = /^("[^"]*"|'[^']*'|[A-Za-z0-9_-]+)((?:\s*\.\s*[A-Za-z0-9_-]+)*)\s*=\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[1].replace(/^["']|["']$/g, "");
+    if (dep) { Object.assign(at(table, dep, start + 1), stringKeys(line)); continue; }
+    const rest = kv[2].replace(/\s/g, "").replace(/^\./, "");
+    if (rest) Object.assign(at(table, key, start + 1), stringKeys(`${rest.split(".").pop()} = ${kv[3]}`));
+    else if (kv[3].startsWith("{")) Object.assign(at(table, key, start + 1), stringKeys(kv[3]));
+  }
+  const norm = (u) => u.trim().replace(/\/+$/, "").replace(/\.git$/, "").toLowerCase();
+  const warnings = [];
+  for (const { name, line, keys } of deps.values()) {
+    if (keys.git === undefined) continue;
+    const kernel = norm(keys.git) === KERNEL_GIT.toLowerCase();
+    const pinned = (keys.rev !== undefined && /^[0-9a-f]{7,64}$/i.test(keys.rev)) || (keys.tag !== undefined && keys.tag !== "");
+    if (kernel && pinned) continue;
+    const why = !kernel
+      ? `git ${keys.git} is not ${KERNEL_GIT}`
+      : keys.branch !== undefined ? `follows the branch ${keys.branch}, not a fixed rev or tag`
+      : keys.rev !== undefined ? `rev ${keys.rev} is no commit id`
+      : "names no fixed rev or tag";
+    warnings.push({
+      severity: "warning", source: "pack", error_id: "pack.foreign_dependency",
+      description: `${file}:${line}: dependency ${name}: ${why}`,
+      hint: `depend on other repositories only through published crates; from ${KERNEL_GIT} pin a commit (rev = "<commit id>") or a tag (tag = "v<x.y.z>")`,
+      file, line, params: { dependency: name, git: keys.git },
+    });
+  }
+  return warnings;
+}
+
+/** The pack.foreign_dependency warnings for every Cargo.toml under <repo>/ops (target/ and hidden directories skipped). */
+export function opsDependencyWarnings(repo) {
+  const root = path.resolve(repo);
+  const ops = path.join(root, "ops");
+  if (!fs.existsSync(ops) || !fs.statSync(ops).isDirectory()) return [];
+  const warnings = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (e.name.startsWith(".") || e.name === "target" || e.name === "node_modules") continue;
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name === "Cargo.toml" && e.isFile()) warnings.push(...foreignDependencies(fs.readFileSync(p, "utf8"), path.relative(root, p).split(path.sep).join("/")));
+    }
+  };
+  walk(ops);
+  return warnings;
+}
+
 export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem }) {
   const root = moduleRoot(repo);
   const cat = buildCatalog(typesDir, { modules: [...modules, repo] });
@@ -133,7 +233,9 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
   }
   const entry = { name, version, requires: part.modules[0].requires, sha256: digest, file };
   fs.writeFileSync(path.join(out, `${name}-${version}.json`), JSON.stringify(entry, null, 1) + "\n");
-  return entry;
+  // warnings go with the result, never into the registry entry
+  const warnings = fs.existsSync(repo) && fs.statSync(repo).isDirectory() ? opsDependencyWarnings(repo) : [];
+  return { ...entry, warnings };
 }
 
 function writePackage(out, file, entries, keyPem) {
@@ -248,6 +350,7 @@ if (process.argv[1]?.endsWith("pack.mjs")) {
     const known = new Set(["--wasm", "--version", "--out", "--module", "--key"]);
     for (let i = 2; i < a.length; i += 2) if (!known.has(a[i])) { console.error(`pack: unknown option ${a[i]}`); process.exit(2); }
     const e = pack({ typesDir: a[0], repo: a[1], wasm: opt("--wasm"), version: opt("--version") ?? undefined, out: opt("--out") ?? ".", modules, keyPem });
+    for (const w of e.warnings) console.error(`pack: warning ${w.error_id}: ${w.description} (${w.hint})`);
     console.log(JSON.stringify(e));
   }
 }
