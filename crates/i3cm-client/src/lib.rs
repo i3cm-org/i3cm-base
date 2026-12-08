@@ -351,6 +351,9 @@ pub struct SearchQuery {
     /// The last word matches as a word start.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub prefix: bool,
+    /// Also types without a default view (they do not count otherwise).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
 }
 
 /// The answer of a search: the JSON body (`hits`, `total` or `totalAtLeast`, `ranked`,
@@ -473,6 +476,17 @@ impl Client {
         let resp = Self::check(self.req(reqwest::Method::GET, "/search").query(q).send_retry().await?).await?;
         let next = resp.headers().get("i3cm-next").and_then(|v| v.to_str().ok()).map(str::to_string);
         Ok(SearchPage { body: resp.json().await?, next })
+    }
+
+    /// The default views of objects (at most 200), in the order asked: `{"objects": [{"id",
+    /// "entries"}], "missing": [ids]}`; `all` adds the types without a default view, `aspect`
+    /// takes the texts and icons of that view.
+    pub async fn default_views(&self, ids: &[Uuid], all: bool, aspect: Option<&str>) -> Result<Value> {
+        let mut body = serde_json::json!({ "ids": ids, "all": all });
+        if let Some(a) = aspect {
+            body["aspect"] = Value::String(a.to_string());
+        }
+        self.post("/objects/default-views", &body).await
     }
 
     /// Set the search configurations of the tenant (tenant administrators); the index is rebuilt.

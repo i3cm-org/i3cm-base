@@ -26,7 +26,7 @@ export function svg(tag, attrs = {}, ...kids) {
 }
 
 export { ApiError } from "./api-error.js";
-export { renderMarkdown, splitFrontMatter } from "./markdown.js";
+export { renderMarkdown, renderDescription, splitFrontMatter } from "./markdown.js";
 export { fetchAll, loadBatches } from "./fetching.js";
 
 /**
