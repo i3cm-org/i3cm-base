@@ -24,7 +24,7 @@ test: catalog test-typecat test-ui doccheck
 # (crates/i3cm-wasm/examples/wasi-run.rs is the cargo runner; needs the wasm32-wasip2 target)
 test-text-wasm:
 	cargo build --locked --release -p i3cm-wasm --example wasi-run
-	CARGO_TARGET_WASM32_WASIP2_RUNNER="$${CARGO_TARGET_DIR:-$(CURDIR)/target}/release/examples/wasi-run" \
+	CARGO_TARGET_WASM32_WASIP2_RUNNER="$$(cd "$${CARGO_TARGET_DIR:-target}" && pwd)/release/examples/wasi-run" \
 		cargo test --locked --release -p i3cm-text --all-features --target wasm32-wasip2
 
 loadtest: catalog

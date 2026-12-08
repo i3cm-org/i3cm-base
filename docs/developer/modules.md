@@ -942,7 +942,8 @@ A required module is given by `--module` as its repo, its package (`dms-0.4.2.ta
 registry entry (`dms-0.4.2.json`), see [Building against the kernel](#building-against-the-kernel).
 
 A module depends on other code only through published crates and the kernel repository. `pack`
-reads every `Cargo.toml` under `ops/` (not `ops/target/`) and warns with `pack.foreign_dependency`
+reads every `Cargo.toml` under `ops/` (not in directories named `target` or `node_modules`, nor in
+hidden ones) and warns with `pack.foreign_dependency`
 for each git dependency, in any dependency or `[patch]` table, that is not
 `https://github.com/i3cm-org/i3cm-base` (with or without `.git`) pinned to a commit
 (`rev = "<commit id>"`, hex) or a tag (`tag = "v<x.y.z>"`). A private repository over SSH, another
@@ -953,7 +954,8 @@ the result printed on stdout:
 pack: warning pack.foreign_dependency: ops/logic/Cargo.toml:5: dependency mdplain: git ssh://git@github.com/someone/private.git is not https://github.com/i3cm-org/i3cm-base (…)
 ```
 
-It is a warning: the package is written all the same, and the registry entry carries no warnings.
+It is a warning: the package is written all the same. The result on stdout always has `warnings`
+(empty when there are none); the registry entry file carries none.
 Such a module may build on its author's machine and on no other build host.
 
 A module without code packs without `--wasm`. The release workflow of

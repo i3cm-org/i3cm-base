@@ -91,6 +91,19 @@ function stripComment(line) {
   return line;
 }
 
+// Braces opened and not closed in the line, outside strings.
+function openBraces(line) {
+  let q = null, n = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === "\\" && q === '"') i++; else if (c === q) q = null; }
+    else if (c === '"' || c === "'") q = c;
+    else if (c === "{") n++;
+    else if (c === "}") n--;
+  }
+  return n;
+}
+
 // key = "value" pairs of a (possibly dotted) key list or inline table: { git: ..., rev: ... }
 function stringKeys(text) {
   const out = {};
@@ -112,7 +125,8 @@ export function foreignDependencies(text, file = "ops/Cargo.toml") {
     let line = stripComment(lines[i]).trim();
     const start = i;
     // an inline table over several lines: read on until its braces close
-    while (line.includes("{") && (line.match(/{/g) ?? []).length > (line.match(/}/g) ?? []).length && i + 1 < lines.length) line += " " + stripComment(lines[++i]).trim();
+    // (only `key = {`; braces inside strings do not count)
+    if (/^[^=\[]*=\s*{/.test(line)) while (openBraces(line) > 0 && i + 1 < lines.length) line += " " + stripComment(lines[++i]).trim();
     if (!line) continue;
     const h = /^\[\s*([^\[\]]+?)\s*\]$/.exec(line);
     if (h) {
@@ -123,7 +137,7 @@ export function foreignDependencies(text, file = "ops/Cargo.toml") {
       table = null; dep = null;
       continue;
     }
-    if (line.startsWith("[")) { table = null; dep = null; continue; } // [[bin]] and other arrays of tables
+    if (/^\[\[.*\]\]$/.test(line)) { table = null; dep = null; continue; } // [[bin]] and other arrays of tables
     if (!table) continue;
     const kv = /^("[^"]*"|'[^']*'|[A-Za-z0-9_-]+)((?:\s*\.\s*[A-Za-z0-9_-]+)*)\s*=\s*(.*)$/.exec(line);
     if (!kv) continue;
@@ -175,6 +189,8 @@ export function opsDependencyWarnings(repo) {
 
 export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem }) {
   const root = moduleRoot(repo);
+  // warnings go with the result, never into the registry entry
+  const warnings = fs.existsSync(repo) && fs.statSync(repo).isDirectory() ? opsDependencyWarnings(repo) : [];
   const cat = buildCatalog(typesDir, { modules: [...modules, repo] });
   const name = /name\s*:\s*["']([\w-]+)["']/.exec(fs.readFileSync(path.join(root, "module.ts"), "utf8"))[1];
   const part = modulePart(cat, name);
@@ -233,8 +249,6 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
   }
   const entry = { name, version, requires: part.modules[0].requires, sha256: digest, file };
   fs.writeFileSync(path.join(out, `${name}-${version}.json`), JSON.stringify(entry, null, 1) + "\n");
-  // warnings go with the result, never into the registry entry
-  const warnings = fs.existsSync(repo) && fs.statSync(repo).isDirectory() ? opsDependencyWarnings(repo) : [];
   return { ...entry, warnings };
 }
 

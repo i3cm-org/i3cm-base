@@ -1204,6 +1204,8 @@ test("pack.foreign_dependency: git dependencies other than the kernel repository
     `y = { git = "https://x.org/not-a-dependency-either" }`,
   ].join("\n"));
   assert.deepEqual(forms, ["d1:2", "d2:4", "d3:6", "d4:8", "d5:10", "d6:11", "d7:15", "d8:17"]);
+  // braces and brackets in strings or arrays do not hide what follows
+  assert.deepEqual(ids(`[package]\ndescription = "uses {"\n[package.metadata.m]\nx = [\n  ["a", "b"],\n]\n[dependencies]\nlist = { version = "1", features = [\n  "x",\n] }\nz = { git = "https://x.org/z" }\n`), ["z:11"]);
   // a # inside a string is no comment; the dependency in a commented line does not count
   assert.deepEqual(ids(`[dependencies]\n# old = { git = "https://x.org/old" }\nh = { git = "https://x.org/a#b", rev = "abcdef1" }\n`), ["h:3"]);
 });
