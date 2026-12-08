@@ -56,8 +56,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`POST /v1/objects/default-views`, `GET /v1/objects/{id}/default-views`, the search hits), in the
   caller's identity and read only, within 2 s for the whole request. Its values fill the name and
   description messages (masked like attributes); its fields come as `fields: [{"key", "label",
-  "value"}]`, labelled by `<ns>-<Type>--field-<key>`. When it fails, writes, answers for objects it
-  was not given or runs out of time, the entry is the declared view and `provider.state` says
+  "value"}]`, labelled by `<ns>-<Type>--field-<key>`. When it fails, writes, answers badly (objects
+  it was not given, a broken limit) or runs out of time, the entry is the declared view and `provider.state` says
   `failed` or `timeout`. Answers are reused per caller for at most 60 s while nothing is committed
   in the tenant. typecat and the server refuse a provider that is no data source of the module
   (`defaultView.provider_unknown`, `defaultView.provider_not_data_source`). No new WIT function;

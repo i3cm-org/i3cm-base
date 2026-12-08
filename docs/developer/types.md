@@ -203,7 +203,8 @@ mail-Mail--field-sender = Sender
 
 * `provider` names an operation of the module that declares the type (`op` or `ns:op`; the catalog
   keeps `ns:op`), marked `dataSource: true` and not `hookOnly`: `defaultView.provider_unknown` for
-  any other name, `defaultView.provider_not_data_source` for an operation that may write. The server
+  any other name, `defaultView.provider_not_data_source` for an operation without `dataSource: true` or with
+  `hookOnly`. The server
   checks the same when it loads the catalog. A subtype without its own `@defaultView` inherits the
   provider with the rest; it is then called with the subtype's name as `type`.
 * The kernel calls it once per provider and type for all objects of a request (a page of the

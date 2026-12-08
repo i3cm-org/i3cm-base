@@ -32,8 +32,8 @@ Constraints:
    reached through the existing `run` export. A new export in the WIT world would have to be
    implemented by every component built against it, and the provider needs nothing the host
    interface does not already offer (`get`, `query`, `ends`, `search`, `person-settings`).
-   The latest world, `i3cm:module@0.10.0`, is released with kernel 0.12.2 and does not change
-   any more. Components of every supported WIT version can be providers.
+   The current world, `i3cm:module@0.10.0`, was released with kernel 0.12.2 and is frozen; view
+   providers need no change to it. Components of every supported WIT version can be providers.
 3. **One call per provider and type, per request.** The kernel builds the declared entries first.
    Then, for each (provider, type), it calls the provider once with every object of the request
    that is not cached: `{"type", "lang", "aspect", "objects": [{"id", "values"}]}`, where `values`
@@ -48,7 +48,8 @@ Constraints:
    context, so its reads by id and its lists treat hidden objects exactly as for the caller.
    Hiding and showing again now give the order a commit number, like any other write.
 6. **The answer.** `{"objects": {"<id>": {"values": {...}, "fields": [{"key", "value"}]}}}`.
-   `values` (text, numbers, booleans, at most 50 per object) become extra variables of the name
+   `values` (text of at most 1000 characters, numbers, booleans or null, at most 50 per object,
+   names of at most 64 letters, digits and `_`) become extra variables of the name
    and description messages, and override attributes of the same name. They are masked in the
    Markdown like every placeable. `fields` (at most 20 per object, plain text) come out as
    `fields: [{"key", "label", "value"}]`, with the label taken from the module's message
@@ -59,7 +60,8 @@ Constraints:
    declared, and each such entry says so: `provider: {"op", "state": "failed" | "timeout",
    "error"}`. The server logs a warning. Nothing falls back silently.
 8. **Cache.** Answers are kept for at most 60 s per process, keyed on tenant, account, the
-   tenant's commit number, language, aspect, `hidden`, provider, type and object. Any committed
+   tenant's commit number, the modules active in the tenant, language, aspect, `hidden`, whether
+   the person made the request, provider, type and object. Any committed
    write in the tenant gives a new commit number: a changed value or link of any object, a new or
    removed assignment, a hidden object. A cached entry says `cached: true`. Failures are not
    cached.
@@ -90,5 +92,10 @@ Constraints:
   and the list still answers.
 - Hiding and showing objects now count as writing transactions of the tenant (they get a commit
   number).
+- Providers of one request run one after another; a slow one can use up the time of the others.
+  Each call opens a database transaction of its own beside the request's.
+- A provider is also callable as `POST /v1/modules/{m}/ops/{op}`, with that caller's rights.
+- The cache is held in each process, bounded by entries and by bytes (64 MiB); the oldest answers
+  go first.
 - Not covered yet: the frame's own lists and trees do not render default views; the icon cannot
   be chosen by a provider.

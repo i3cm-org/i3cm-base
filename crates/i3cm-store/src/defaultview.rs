@@ -44,6 +44,8 @@ pub const PROVIDER_BUDGET: Duration = Duration::from_secs(2);
 pub const PROVIDER_CACHE_AGE: Duration = Duration::from_secs(60);
 /// Most cached provider answers (objects) per process.
 pub const PROVIDER_CACHE_ENTRIES: usize = 50_000;
+/// Most bytes of cached provider answers per process (texts counted).
+pub const PROVIDER_CACHE_BYTES: usize = 64 << 20;
 /// Most values a provider gives per object.
 pub const MAX_PROVIDER_VALUES: usize = 50;
 /// Most fields a provider gives per object.
@@ -87,6 +89,8 @@ struct CacheKey {
     account: Uuid,
     /// The tenant's commit number: any committed write gives a new key.
     seq: i64,
+    /// A hash of the modules not active in the tenant.
+    inactive: u64,
     hidden: bool,
     requested: bool,
     lang: String,
@@ -99,24 +103,56 @@ struct CacheKey {
 /// The answers of view providers kept in this process (see [`PROVIDER_CACHE_AGE`]).
 #[derive(Default)]
 pub struct ViewCache {
-    map: std::sync::Mutex<HashMap<CacheKey, (Instant, Provided)>>,
+    inner: std::sync::Mutex<CacheInner>,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    map: HashMap<CacheKey, (Instant, usize, Provided)>,
+    bytes: usize,
+}
+
+impl Provided {
+    /// The bytes an answer takes in the cache, roughly (its texts and a share for the key).
+    fn size(&self) -> usize {
+        let v: usize = self.values.iter().map(|(k, v)| k.len() + v.as_str().map_or(16, str::len)).sum();
+        let f: usize = self.fields.iter().map(|(k, v)| k.len() + v.len()).sum();
+        256 + v + f
+    }
 }
 
 impl ViewCache {
     fn get(&self, k: &CacheKey) -> Option<Provided> {
-        let m = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        m.get(k).filter(|(at, _)| at.elapsed() < PROVIDER_CACHE_AGE).map(|(_, p)| p.clone())
+        let m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        m.map.get(k).filter(|(at, _, _)| at.elapsed() < PROVIDER_CACHE_AGE).map(|(_, _, p)| p.clone())
     }
 
+    /// Keep an answer; beyond the limits the expired answers go first, then the oldest.
     fn put(&self, k: CacheKey, v: Provided) {
-        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() >= PROVIDER_CACHE_ENTRIES {
-            m.retain(|_, (at, _)| at.elapsed() < PROVIDER_CACHE_AGE);
-            if m.len() >= PROVIDER_CACHE_ENTRIES {
-                m.clear();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let m = &mut *g;
+        let size = v.size();
+        if m.map.len() >= PROVIDER_CACHE_ENTRIES || m.bytes + size > PROVIDER_CACHE_BYTES {
+            m.map.retain(|_, (at, _, _)| at.elapsed() < PROVIDER_CACHE_AGE);
+            m.bytes = m.map.values().map(|(_, s, _)| s).sum();
+            if m.map.len() >= PROVIDER_CACHE_ENTRIES || m.bytes + size > PROVIDER_CACHE_BYTES {
+                // down to three quarters of both limits, oldest first
+                let mut by_age: Vec<(Instant, CacheKey)> = m.map.iter().map(|(k, (at, _, _))| (*at, k.clone())).collect();
+                by_age.sort_by_key(|(at, _)| *at);
+                for (_, old) in by_age {
+                    if m.map.len() < PROVIDER_CACHE_ENTRIES * 3 / 4 && m.bytes + size <= PROVIDER_CACHE_BYTES * 3 / 4 {
+                        break;
+                    }
+                    if let Some((_, s, _)) = m.map.remove(&old) {
+                        m.bytes -= s;
+                    }
+                }
             }
         }
-        m.insert(k, (Instant::now(), v));
+        if let Some((_, s, _)) = m.map.insert(k, (Instant::now(), size, v)) {
+            m.bytes -= s;
+        }
+        m.bytes += size;
     }
 }
 
@@ -194,6 +230,9 @@ fn parse_provided(v: &Value, asked: &HashSet<Uuid>) -> std::result::Result<HashM
                 }
                 if value.chars().count() > MAX_PROVIDER_TEXT {
                     return Err(format!("field `{key}` of {id} is longer than {MAX_PROVIDER_TEXT} characters"));
+                }
+                if p.fields.iter().any(|(k, _)| k == key) {
+                    return Err(format!("field `{key}` of {id} is given twice"));
                 }
                 p.fields.push((key.to_string(), value));
             }
@@ -311,6 +350,15 @@ impl Store {
             }
             carried.entry(r.get(0)).or_default().insert(t, r.get(2));
         }
+        // with a view provider among the types: the tenant's commit number before the values are
+        // read, so a cached answer is never filed under a newer state than what it was built from
+        let with_provider = carried.values().flat_map(|set| set.keys()).any(|t| self.model.ancestors(t).iter().any(|a| a.default_view.as_ref().is_some_and(|d| d.provider.is_some())));
+        let seq = if with_provider {
+            crate::read::trip();
+            Some(c.query_opt("SELECT seq FROM tenant_clock WHERE tenant_id=$1", &[&caller.tenant]).await.map_err(db)?.map(|r| r.get::<_, i64>(0)).unwrap_or(0))
+        } else {
+            None
+        };
         // the readable type parts with their attributes: one query per part type for all objects
         let mut by_part: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
         for (id, set) in &carried {
@@ -421,7 +469,7 @@ impl Store {
             }
         }
         if !groups.is_empty() {
-            let provided = self.run_providers(c, caller, groups, aspect, lang).await?;
+            let provided = self.run_providers(caller, seq.unwrap_or(0), groups, aspect, lang).await?;
             // the entries with what their providers gave: values as variables of the messages,
             // fields with their labels
             for (id, list) in found.iter_mut() {
@@ -480,21 +528,28 @@ impl Store {
     /// Run the view providers: per (provider, type) one call with the objects not cached, in the
     /// caller's identity, all of them within [`PROVIDER_BUDGET`]. Per (type, object) what was
     /// given (`None` when the provider failed or ran out of time) and how the provider did.
-    async fn run_providers<C: GenericClient>(
+    async fn run_providers(
         &self,
-        c: &C,
         caller: &Ctx,
+        seq: i64,
         groups: BTreeMap<(String, String), Vec<(Uuid, Map<String, Value>)>>,
         aspect: Option<&str>,
         lang: &str,
     ) -> Result<HashMap<(String, Uuid), (Option<Provided>, ProviderState)>> {
         let mut provided = HashMap::new();
-        crate::read::trip();
-        let seq: i64 = c.query_opt("SELECT seq FROM tenant_clock WHERE tenant_id=$1", &[&caller.tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(0);
+        // the modules not active in the tenant (their activation is a write as well; kept in the
+        // key in case one is not)
+        let inactive = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            caller.inactive.hash(&mut h);
+            h.finish()
+        };
         let key = |op: &str, t: &str, id: Uuid| CacheKey {
             tenant: caller.tenant,
             account: caller.me(),
             seq,
+            inactive,
             hidden: caller.show_hidden,
             requested: caller.requested,
             lang: lang.to_string(),

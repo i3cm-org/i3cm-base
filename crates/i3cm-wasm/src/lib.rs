@@ -674,11 +674,13 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
         session.discard_staged(store);
         session.abort().await;
     }
-    // a failed call the module caught still fails the provider
-    if let Some(e) = order.failure() {
+    // a failed call the module caught still fails the provider (a trap, the time above all, says
+    // more)
+    if let (Some(e), Ok(_)) = (order.failure(), &res) {
         return Err(e.with("module", module).with("op", name));
     }
     match res {
+        Ok(Ok(out)) if out.len() > i3cm_store::defaultview::MAX_PROVIDER_ANSWER => Err(BaseError::invalid("defaultView.provider_bad_answer", "the view provider's answer is too large").with("module", module).with("op", name).with("limit", i3cm_store::defaultview::MAX_PROVIDER_ANSWER as u64)),
         Ok(Ok(out)) => serde_json::from_str(&out).map_err(|_| BaseError::invalid("defaultView.provider_bad_answer", "the view provider answered no JSON").with("module", module).with("op", name)),
         Ok(Err(e)) => Err(module_error(&e).with("module", module).with("op", name)),
         Err(trap) => {

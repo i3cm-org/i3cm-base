@@ -747,12 +747,12 @@ Fluent messages see them. The operation answers, for any of these objects:
   out); a hidden one is there only for a caller who may hide it, and in lists only when the
   request asked with `?hidden=true`. Handle missing objects as a normal case.
 * `values`: text (at most 1000 characters), numbers, booleans or `null`, at most 50 per object,
-  names of letters, digits and `_` starting with a letter. They are variables of the type's name
+  names of at most 64 letters, digits and `_`, starting with a letter. They are variables of the type's name
   and description messages, beside the attributes (a value overrides an attribute of the same
   name), masked in the Markdown like any value. Return values, not mark-up: the message decides
   what is emphasised.
 * `fields`: at most 20 per object, `key` as for values, `value` a text, number or boolean
-  (as text, at most 1000 characters). The label is the module's message
+  (as text, at most 1000 characters), each key once. The label is the module's message
   `<ns>-<Type>--field-<key>`.
 * An object left out of the answer gets no values and no fields; an answer that names an object
   it was not given, has keys beside these, or breaks a limit is refused as a whole
