@@ -102,6 +102,8 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
     ctx.show_hidden = h.contains_key(SHOW_HIDDEN);
     // the account asks itself (not module code in its name)
     ctx.requested = true;
+    // what the order writes names the token (id and label)
+    ctx.token = Some(auth.token);
     let lang = s.i18n.pick(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
     Ok(Req { ctx, lang, auth })
 }
@@ -217,8 +219,29 @@ struct Mods {
 /// line), `host-objects` (hosts, deployments and the bridge for drone tokens), `install-objects`
 /// (the catalog and installs through objects), `operator-tenant` (operator tenant,
 /// `base:operator`, operator sessions), `ui-pages` (`GET /v1/ui/pages`), `agent-panes`
-/// (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`).
-pub const FEATURES: &[&str] = &["agent-panes", "cli-out", "host-objects", "install-objects", "operator-tenant", "solo-http", "ui-pages"];
+/// (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`), `audit-token` (every transaction names the
+/// token's id and label), `cli-audit` (an audit line per command of the command line), `cli-json`
+/// (`--json` and fixed exit codes), `db-url-file` (`I3CM_DATABASE_URL_FILE`), `events` (the
+/// controller's long poll `GET /v1/operator/hosts/me/events`), `host-trust-audit` (changed trusted
+/// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
+/// prefix), `keys-reload` (the key file read at every check).
+pub const FEATURES: &[&str] = &[
+    "agent-panes",
+    "audit-token",
+    "cli-audit",
+    "cli-json",
+    "cli-out",
+    "db-url-file",
+    "events",
+    "host-objects",
+    "host-trust-audit",
+    "install-objects",
+    "keys-by-prefix",
+    "keys-reload",
+    "operator-tenant",
+    "solo-http",
+    "ui-pages",
+];
 
 /// The API with the WebAssembly runtime for module operations and hooks.
 pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {

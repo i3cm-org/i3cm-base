@@ -6,6 +6,33 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.3 (unreleased)
 
+- **Command line for scripts and controllers:** `init-tenant`, `create-token`, `invite`, `module
+  install` and `worker install` each write an audit line (`function` `cli`, tool `cli:<user>`, never
+  the secret; installations in the operator tenant). `init-tenant` and `create-token` take
+  `--label`; `init-tenant` names the start token's id (`token_id`). `--json` answers with one JSON
+  object, errors included. Exit codes are fixed: 2 wrong call or input, 3 exists already
+  (`init-tenant` of an existing tenant changes nothing), 4 not found, 5 database not configured or
+  not reachable, 6 refused (untrusted package, development not allowed), 1 anything else. Scripts
+  that treated every non-zero code alike are not affected; `create-token` without `--out` now also
+  prints `id: …` on stderr. Features `cli-audit`, `cli-json`
+  ([0038](docs/decisions/0038-command-line-and-controller-contract.md)).
+- **`I3CM_DATABASE_URL_FILE`** (`--db-file`): the database URL from a file, so the password is not
+  in the container's environment; both set stops the command (exit code 5). Feature `db-url-file`.
+- **Transactions name their token:** every transaction of an order, of the operator routes and of a
+  host's controller records the token's id and label (`txn.token_id`, `txn.token_label`, new
+  columns filled from the next start). Feature `audit-token`.
+- **Long poll for controllers:** `GET /v1/operator/hosts/me/events?after=<generation>&wait=60`
+  answers as soon as the desired state changes, or with `changed: false` after the wait. Feature
+  `events`.
+- **Host reports audited for changes of trust:** a report naming other trusted lists, or another
+  kind of runtime, mode or development flag than the previous one, writes `host.trust_changed` or
+  `host.runtime_changed` in the operator tenant. Feature `host-trust-audit`.
+- **Trusted keys bound to a name prefix:** a line `<key> <prefix>` in `I3CM_TRUSTED_KEYS_FILE`
+  trusts the key only for module and worker packages whose name begins with the prefix (refused
+  otherwise as `package.untrusted`; a development instance accepts it with a warning). A malformed
+  line in the file now stops the command instead of being taken as a key. The file is read at every
+  check, so installations through the operator surface use a changed file without a restart.
+  Features `keys-by-prefix`, `keys-reload`.
 - **Catalog and installs through objects:** the controller of a host writes the catalog of each
   source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
   older lists `registry.stale_list`, other bytes for a known version `registry.bad_entry`) as

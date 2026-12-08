@@ -10,6 +10,9 @@ struct Cli {
     /// PostgreSQL URL
     #[arg(long, env = "I3CM_DATABASE_URL", global = true)]
     db: Option<String>,
+    /// File holding the PostgreSQL URL (a secret mounted into the container), instead of --db
+    #[arg(long, env = "I3CM_DATABASE_URL_FILE", global = true)]
+    db_file: Option<PathBuf>,
     /// catalog.json produced by typecat
     #[arg(long, env = "I3CM_CATALOG", global = true)]
     catalog: Option<PathBuf>,
@@ -19,6 +22,10 @@ struct Cli {
     /// Data directory for content and uploads (a volume); required to serve
     #[arg(long, env = "I3CM_DATA_DIR", global = true)]
     data_dir: Option<PathBuf>,
+    /// Answer as one JSON object on stdout, errors too (`{"error": {"exitCode", "errorId",
+    /// "description"}}`); secrets only where no --out file takes them
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -117,6 +124,9 @@ enum Cmd {
         /// Write the admin token to this file (mode 0600, never overwritten) instead of the output
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Label of the admin token (default "command line"), named in the token list and the audit
+        #[arg(long)]
+        label: Option<String>,
     },
     /// Issue a token for an existing login; prints token and expiry
     CreateToken {
@@ -128,6 +138,9 @@ enum Cmd {
         /// Write the token to this file (mode 0600, never overwritten); the output names id and expiry only
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Label of the token (default "command line"), named in the token list and the audit
+        #[arg(long)]
+        label: Option<String>,
     },
     /// Invite a person account (the first administrator, a person who lost all devices); prints the
     /// one-time sign-in link (base: I3CM_PUBLIC_URL)
@@ -307,7 +320,7 @@ struct SecretFile {
 impl SecretFile {
     fn create(path: &std::path::Path) -> Result<SecretFile> {
         use std::os::unix::fs::OpenOptionsExt;
-        let exists = || anyhow::anyhow!("{} exists: it is not overwritten; name a new file or remove it first", path.display());
+        let exists = || exit::fail(exit::USAGE, "out.exists", format!("{} exists: it is not overwritten; name a new file or remove it first", path.display()));
         if path.symlink_metadata().is_ok() {
             return Err(exists());
         }
@@ -347,7 +360,7 @@ impl Drop for SecretFile {
 
 /// Use the data directory for content and uploads.
 fn with_data(store: i3cm_store::Store, dir: &std::path::Path) -> Result<i3cm_store::Store> {
-    store.with_files(dir).map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))
+    store.with_files(dir).map_err(be)
 }
 
 /// The time of day the blob collector runs (`I3CM_BLOB_GC_AT`, `HH:MM` in the server's local
@@ -414,6 +427,23 @@ async fn spawn_search_builds(store: &i3cm_store::Store) {
     store.spawn_reindexer();
 }
 
+/// The database URL: `--db` (`I3CM_DATABASE_URL`) or the first line of the file `--db-file`
+/// (`I3CM_DATABASE_URL_FILE`), never both. The URL itself is never part of an error.
+fn database_url(url: Option<&str>, file: Option<&std::path::Path>) -> std::result::Result<String, String> {
+    match (url.map(str::trim).filter(|u| !u.is_empty()), file) {
+        (Some(_), Some(_)) => Err("both I3CM_DATABASE_URL and I3CM_DATABASE_URL_FILE are set: keep one of them (the file keeps the password out of the environment)".into()),
+        (Some(u), None) => Ok(u.to_string()),
+        (None, Some(f)) => {
+            let text = std::fs::read_to_string(f).map_err(|e| format!("cannot read I3CM_DATABASE_URL_FILE {}: {e}", f.display()))?;
+            match text.lines().map(str::trim).find(|l| !l.is_empty()) {
+                Some(u) => Ok(u.to_string()),
+                None => Err(format!("I3CM_DATABASE_URL_FILE {} is empty: write the PostgreSQL URL into it", f.display())),
+            }
+        }
+        (None, None) => Err("--db or I3CM_DATABASE_URL required (or I3CM_DATABASE_URL_FILE naming a file that holds it)".into()),
+    }
+}
+
 /// The operator allows development tenants (and unsigned module packages) on this instance.
 fn development_allowed() -> Result<bool> {
     flag("I3CM_ALLOW_DEVELOPMENT")
@@ -465,17 +495,128 @@ fn spawn_discovery(url: String, mode: i3cm_api::wopi::ProofMode, public_url: Str
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     // logs go to stderr so that command output on stdout stays machine-readable
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tokio_postgres=warn".into()))
         .init();
+    // usage errors end here with exit code 2 (clap)
     let cli = Cli::parse();
+    let json = cli.json;
+    if let Err(e) = run(cli).await {
+        let (code, id) = exit::classify(&e);
+        eprintln!("Error: {e:#}");
+        if json {
+            println!("{}", serde_json::json!({"error": {"exitCode": code, "errorId": id, "description": format!("{e:#}")}}));
+        }
+        std::process::exit(code);
+    }
+}
+
+/// Exit codes of the commands (fixed; scripts and controllers rely on them).
+mod exit {
+    use i3cm_core::{BaseError, ErrorKind};
+
+    /// Any other failure.
+    pub const OTHER: i32 = 1;
+    /// A wrong call or input: unknown option, bad value (clap uses 2 for its own usage errors).
+    pub const USAGE: i32 = 2;
+    /// What the command would create exists already (`init-tenant` for an existing tenant);
+    /// nothing changed.
+    pub const EXISTS: i32 = 3;
+    /// Something named does not exist: tenant, login, package file.
+    pub const NOT_FOUND: i32 = 4;
+    /// The database is not configured or not reachable.
+    pub const DATABASE: i32 = 5;
+    /// Refused: a package without a trusted signature, a setting of the instance that does not
+    /// allow it, a conflict with the state.
+    pub const REFUSED: i32 = 6;
+
+    /// A failure with its exit code and error id, made by the command itself.
+    #[derive(Debug)]
+    pub struct Fail {
+        pub code: i32,
+        pub id: &'static str,
+        pub text: String,
+    }
+
+    impl std::fmt::Display for Fail {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.text)
+        }
+    }
+
+    impl std::error::Error for Fail {}
+
+    pub fn fail(code: i32, id: &'static str, text: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Fail { code, id, text: text.into() })
+    }
+
+    /// Exit code and error id of a failure.
+    pub fn classify(e: &anyhow::Error) -> (i32, String) {
+        if let Some(f) = e.downcast_ref::<Fail>() {
+            return (f.code, f.id.to_string());
+        }
+        if let Some(b) = e.downcast_ref::<BaseError>() {
+            let code = match b.error_id.as_str() {
+                "tenant.exists" | "operator.exists" => EXISTS,
+                // no connection (the pool), or a fault of the connection rather than of a statement
+                "internal" if b.description.starts_with("pool:") || (b.description.starts_with("database:") && !b.params.contains_key("sqlstate")) => DATABASE,
+                _ => match b.kind {
+                    ErrorKind::NotFound => NOT_FOUND,
+                    ErrorKind::Invalid | ErrorKind::Unprocessable => USAGE,
+                    ErrorKind::Conflict | ErrorKind::Forbidden | ErrorKind::Unauthenticated => REFUSED,
+                    _ => OTHER,
+                },
+            };
+            return (code, b.error_id.clone());
+        }
+        if let Some(r) = e.downcast_ref::<i3cm_server::install::Refused>() {
+            return (REFUSED, r.id.to_string());
+        }
+        for cause in e.chain() {
+            if let Some(io) = cause.downcast_ref::<std::io::Error>()
+                && io.kind() == std::io::ErrorKind::NotFound
+            {
+                return (NOT_FOUND, "file.not_found".into());
+            }
+            if cause.downcast_ref::<tokio_postgres::Error>().is_some() {
+                return (DATABASE, "database.unreachable".into());
+            }
+        }
+        (OTHER, "failed".into())
+    }
+}
+
+/// A store error, kept for its exit code.
+fn be(e: i3cm_core::BaseError) -> anyhow::Error {
+    anyhow::Error::new(e)
+}
+
+/// The audit line of a command (see `Store::cli_audit`). The command is done when this runs: a
+/// line that cannot be written is reported (stderr, and `auditFailed` in the answer), not
+/// hidden, and does not undo the command.
+async fn cli_audit(store: &i3cm_store::Store, tenant: Option<uuid::Uuid>, action: &str, target: &str, answer: Option<&mut serde_json::Value>) {
+    let user = std::env::var("USER").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "unknown".into());
+    match store.cli_audit(tenant, &user, action, target).await {
+        Ok(true) => {}
+        Ok(false) => eprintln!("note: no operator tenant on this instance; {action} is not in an audit trail"),
+        Err(e) => {
+            eprintln!("warning: the command was done, but its audit line could not be written ({}: {})", e.error_id, e.description);
+            if let Some(v) = answer {
+                v["auditFailed"] = serde_json::json!(e.error_id);
+            }
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     // a yes/no setting with another value stops every command instead of reading as "no"
     flag("I3CM_ALLOW_DEVELOPMENT")?;
     let catalog = cli.catalog.clone().unwrap_or_else(default_catalog);
-    let db = || cli.db.clone().ok_or_else(|| anyhow::anyhow!("--db or I3CM_DATABASE_URL required"));
+    let db_url = database_url(cli.db.as_deref(), cli.db_file.as_deref());
+    let db = || db_url.clone().map_err(|e| exit::fail(exit::DATABASE, "database.not_configured", e));
     match cli.cmd {
         Cmd::Serve { listen, pool } => {
             // settings that would otherwise switch something off silently are checked first
@@ -543,7 +684,7 @@ async fn main() -> Result<()> {
             };
             // a serving instance: its generation orders its sync records against other instances'
             // (the live instance started last decides); the command line does not register
-            store.register_instance().await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
+            store.register_instance().await.map_err(be)?;
             // modules left out because their package was not kept yet (installed before 0.11.1):
             // fetched from the registry in the background; the start does not wait
             if let Some(dir) = cli.modules_dir.clone() {
@@ -580,6 +721,7 @@ async fn main() -> Result<()> {
                     modules_dir: dir.clone(),
                     registry: std::env::var("I3CM_REGISTRY").ok(),
                     trust: i3cm_server::install::Trust::from_env(&[])?,
+                    reload_trust: true,
                 }),
                 _ => None,
             };
@@ -610,7 +752,7 @@ async fn main() -> Result<()> {
                 store = with_data(store, d)?;
             }
             let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
-            let r = store.purge_tenant(&name, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let r = store.purge_tenant(&name, confirm.as_deref(), &who).await.map_err(be)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::PurgeObject { tenant, id, confirm } => {
@@ -619,12 +761,12 @@ async fn main() -> Result<()> {
                 store = with_data(store, d)?;
             }
             let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
-            let r = store.purge_object(&tenant, id, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let r = store.purge_object(&tenant, id, confirm.as_deref(), &who).await.map_err(be)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::Repair { cmd: RepairCmd::RoomEnd { tenant, object, end, room, clear: _, who, reason } } => {
             let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
-            let r = store.repair_room_end(&tenant, object, &end, room, &who, &reason).await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
+            let r = store.repair_room_end(&tenant, object, &end, room, &who, &reason).await.map_err(be)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::ReindexSearch { tenant, types, restart } => {
@@ -654,21 +796,21 @@ async fn main() -> Result<()> {
             let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
             let store = with_data(connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?, &d)?;
             let t = match tenant {
-                Some(n) => Some(store.tenant_by_name(&n).await.map_err(|e| anyhow::anyhow!("{e}"))?),
+                Some(n) => Some(store.tenant_by_name(&n).await.map_err(be)?),
                 None => None,
             };
-            let r = store.gc_blobs(t, files).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let r = store.gc_blobs(t, files).await.map_err(be)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::UploadKey => {
             let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 2).await?;
-            let k = store.upload_public_key().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let k = store.upload_public_key().map_err(be)?;
             println!("{}", hex::encode(k));
         }
         Cmd::MigrateBlobs => {
             let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
             let store = with_data(connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?, &d)?;
-            let n = store.migrate_blobs().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let n = store.migrate_blobs().await.map_err(be)?;
             println!("{}", serde_json::json!({"moved": n}));
         }
         Cmd::Catalog { cmd: CatalogCmd::Check { file } } => {
@@ -683,20 +825,30 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Worker { cmd: WorkerCmd::Install { package, trusted } } => {
-            let dir = cli.modules_dir.clone().ok_or_else(|| anyhow::anyhow!("--modules-dir or I3CM_MODULES_DIR required"))?;
+            let dir = cli.modules_dir.clone().ok_or_else(|| exit::fail(exit::USAGE, "modules_dir.missing", "--modules-dir or I3CM_MODULES_DIR required"))?;
             let trust = i3cm_server::install::Trust::from_env(&trusted)?;
             let server = i3cm_server::install::Trust::from_env(&[])?;
             let r = i3cm_server::install::install_worker_for(&dir, &package, &trust, &server)?;
             if r.unchanged {
                 eprintln!("{} {}: unchanged (this package is installed already)", r.worker, r.version);
             }
-            println!("{}", serde_json::to_string_pretty(&r)?);
+            let mut v = serde_json::to_value(&r)?;
+            // a worker installs without the database; the audit line needs it
+            match db() {
+                Ok(url) => {
+                    let store = connect(&url, &catalog, 2).await?;
+                    let target = format!("{} {} {}{}", r.worker, r.version, r.sha256, if r.unchanged { " unchanged" } else { "" });
+                    cli_audit(&store, None, "cli.worker_install", &target, Some(&mut v)).await;
+                }
+                Err(_) => eprintln!("note: no database configured (I3CM_DATABASE_URL or I3CM_DATABASE_URL_FILE); the installation is not in an audit trail"),
+            }
+            println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::Module { cmd: ModuleCmd::Install { package, registry, trusted } } => {
-            let dir = cli.modules_dir.clone().ok_or_else(|| anyhow::anyhow!("--modules-dir or I3CM_MODULES_DIR required"))?;
+            let dir = cli.modules_dir.clone().ok_or_else(|| exit::fail(exit::USAGE, "modules_dir.missing", "--modules-dir or I3CM_MODULES_DIR required"))?;
             let trust = i3cm_server::install::Trust::from_env(&trusted)?;
-            if trust.keys.is_empty() && !trust.allow_unsigned {
-                anyhow::bail!("no trusted keys (built-in key of i3cm-org, --trusted, I3CM_TRUSTED_KEYS or I3CM_TRUSTED_KEYS_FILE)");
+            if trust.keys.is_empty() && trust.bound.is_empty() && !trust.allow_unsigned {
+                return Err(exit::fail(exit::REFUSED, "module.untrusted", "no trusted keys (built-in key of i3cm-org, --trusted, I3CM_TRUSTED_KEYS or I3CM_TRUSTED_KEYS_FILE)"));
             }
             let r = match &registry {
                 Some(src) if !package.exists() => {
@@ -712,7 +864,11 @@ async fn main() -> Result<()> {
             if r.unchanged {
                 eprintln!("{}: unchanged (this package is installed already)", r.module);
             }
-            println!("{}", serde_json::to_string_pretty(&r)?);
+            let mut v = serde_json::to_value(&r)?;
+            let store = connect(&db()?, &catalog, 2).await?;
+            let target = format!("{} {}{}", r.module, r.sha256, if r.unchanged { " unchanged" } else { "" });
+            cli_audit(&store, None, "cli.module_install", &target, Some(&mut v)).await;
+            println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::InitTenant {
             name,
@@ -721,22 +877,29 @@ async fn main() -> Result<()> {
             operator,
             time_zone,
             out,
+            label,
         } => {
             if development && !development_allowed()? {
-                anyhow::bail!("development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)");
+                return Err(exit::fail(exit::REFUSED, "tenant.development_not_allowed", "development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)"));
             }
+            let label = i3cm_store::tenant::check_label(label.as_deref()).map_err(be)?;
             let file = out.as_deref().map(SecretFile::create).transpose()?;
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let init = if operator {
-                store.init_operator_tenant(&name, &admin, time_zone.as_deref()).await
-            } else {
-                store.init_tenant_zoned(&name, &admin, development, time_zone.as_deref()).await
-            }
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            // a tenant of this name exists already: nothing changes, exit code 3 (tenant.exists)
+            let init = store.init_tenant_cli(&name, &admin, development, operator, time_zone.as_deref(), label.as_deref()).await.map_err(be)?;
             let mut v = serde_json::to_value(&init)?;
+            let kind = if operator {
+                " operator"
+            } else if development {
+                " development"
+            } else {
+                ""
+            };
+            let target = format!("{name}{kind} {admin} token {} {}", init.token_id, label.as_deref().unwrap_or("command line"));
+            cli_audit(&store, Some(init.tenant), "cli.init_tenant", &target, Some(&mut v)).await;
             if let Some(f) = file {
                 let path = f.write(&init.token, &format!("issue a token with `i3cm-server create-token {name} {admin}` or a link with `i3cm-server invite {name} {admin}`"))?;
                 if let Some(o) = v.as_object_mut() {
@@ -749,21 +912,31 @@ async fn main() -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
-        Cmd::CreateToken { tenant, login, ttl, out } => {
+        Cmd::CreateToken { tenant, login, ttl, out, label } => {
+            let label = i3cm_store::tenant::check_label(label.as_deref()).map_err(be)?;
             let file = out.as_deref().map(SecretFile::create).transpose()?;
             let store = connect(&db()?, &catalog, 4).await?;
-            let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            let a = store.account_by_login(t, &login).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            let issued = store.create_token_unchecked(t, a, ttl).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let t = store.tenant_by_name(&tenant).await.map_err(be)?;
+            let a = store.account_by_login(t, &login).await.map_err(be)?;
+            let issued = store.create_token_labeled(t, a, ttl, label.as_deref()).await.map_err(be)?;
+            let label = label.unwrap_or_else(|| "command line".into());
+            let mut v = serde_json::json!({"id": issued.id, "expiresAt": issued.expires_at, "label": label});
+            cli_audit(&store, Some(t), "cli.create_token", &format!("{login} {} {label}", issued.id), Some(&mut v)).await;
             match file {
                 Some(f) => {
                     let path = f.write(&issued.token, "issue a new token with create-token and revoke the lost one (GET /v1/tokens lists it)")?;
-                    println!("{}", serde_json::json!({"id": issued.id, "expiresAt": issued.expires_at, "tokenFile": path}));
+                    v["tokenFile"] = serde_json::json!(path);
+                    println!("{v}");
+                }
+                None if cli.json => {
+                    v["token"] = serde_json::json!(issued.token);
+                    println!("{v}");
                 }
                 None => {
                     if let Some(exp) = issued.expires_at {
                         eprintln!("expires: {}", exp.to_rfc3339());
                     }
+                    eprintln!("id: {}", issued.id);
                     println!("{}", issued.token);
                 }
             }
@@ -791,25 +964,32 @@ async fn main() -> Result<()> {
         },
         Cmd::NewClaim { tenant, hash } => {
             let store = connect(&db()?, &catalog, 4).await?;
-            let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            let made = store.operator_reissue_claim(&i3cm_store::operator::OperatorCaller::Host, t, &hash).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let t = store.tenant_by_name(&tenant).await.map_err(be)?;
+            let made = store.operator_reissue_claim(&i3cm_store::operator::OperatorCaller::Host, t, &hash).await.map_err(be)?;
             println!("{}", serde_json::json!({"id": made.id, "name": made.name, "adminAccount": made.admin_account, "claimExpiresAt": made.claim_expires_at}));
         }
         Cmd::Invite { tenant, login, ttl, out } => {
             let file = out.as_deref().map(SecretFile::create).transpose()?;
             let store = connect(&db()?, &catalog, 4).await?;
-            let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            let a = store.account_by_login(t, &login).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            let i = store.create_invitation_unchecked(t, a, ttl).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let t = store.tenant_by_name(&tenant).await.map_err(be)?;
+            let a = store.account_by_login(t, &login).await.map_err(be)?;
+            let i = store.create_invitation_unchecked(t, a, ttl).await.map_err(be)?;
             let base = std::env::var("I3CM_PUBLIC_URL").unwrap_or_default();
             if base.is_empty() {
                 eprintln!("I3CM_PUBLIC_URL is not set: put the address of the web interface in front of the link");
             }
             let link = format!("{}/#invite={}", base.trim_end_matches('/'), i.secret);
+            let mut v = serde_json::json!({"id": i.id, "expiresAt": i.expires_at});
+            cli_audit(&store, Some(t), "cli.invite", &format!("{login} {}", i.id), Some(&mut v)).await;
             match file {
                 Some(f) => {
                     let path = f.write(&link, "issue a new invitation; the lost one lapses unused (or revoke it with DELETE /v1/invitations/{id})")?;
-                    println!("{}", serde_json::json!({"id": i.id, "expiresAt": i.expires_at, "linkFile": path}));
+                    v["linkFile"] = serde_json::json!(path);
+                    println!("{v}");
+                }
+                None if cli.json => {
+                    v["link"] = serde_json::json!(link);
+                    println!("{v}");
                 }
                 None => {
                     eprintln!("expires: {}", i.expires_at.to_rfc3339());
@@ -842,13 +1022,13 @@ async fn main() -> Result<()> {
             let url = pg.database("i3cm").await?;
             let dir = cli.data_dir.clone().unwrap_or_else(|| std::fs::canonicalize(".").unwrap_or_default().join(".data"));
             let store = with_data(connect(&url, &catalog, 32).await?, &dir)?;
-            store.register_instance().await.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
+            store.register_instance().await.map_err(be)?;
             spawn_sweep(store.clone(), blob_gc_at()?);
             spawn_search_builds(&store).await;
             match store.tenant_by_name("dev").await {
                 Ok(_) => tracing::info!("tenant dev exists; use create-token for a new token"),
                 Err(_) => {
-                    let init = store.init_tenant("dev", "admin").await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let init = store.init_tenant("dev", "admin").await.map_err(be)?;
                     println!("admin token: {}", init.token);
                 }
             }

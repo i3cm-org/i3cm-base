@@ -587,6 +587,7 @@ impl Store {
             order: Default::default(),
             requested: false,
             pane_op: None,
+            token: None,
         })
     }
 }

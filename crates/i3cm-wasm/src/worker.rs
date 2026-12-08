@@ -176,8 +176,9 @@ fn same_minor(a: &str, b: &str) -> bool {
     matches!((split(a), split(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// `verify(package, signature hex)`: the trusted key (hex) that made the signature, if any.
-pub type VerifyFn = dyn Fn(&[u8], &str) -> Option<String> + Send + Sync;
+/// `verify(worker name, package, signature hex)`: the key (hex) trusted for this worker that made
+/// the signature, if any.
+pub type VerifyFn = dyn Fn(&str, &[u8], &str) -> Option<String> + Send + Sync;
 
 /// The keys a worker package is checked against at load: `verify(package, signature hex)`
 /// answers the trusted key (hex) that made the signature, if any; `allow_untrusted` (development
@@ -453,7 +454,7 @@ impl Workers {
                 // the signature first: nothing of an untrusted package is unpacked or compiled
                 let sig = sig.map(|b| String::from_utf8_lossy(&b).trim().to_string());
                 // trust as of now: a key removed from the trust list no longer vouches for it
-                let key = sig.as_deref().and_then(|s| (trust.verify)(&pkg, s));
+                let key = sig.as_deref().and_then(|s| (trust.verify)(&name, &pkg, s));
                 if key.is_none() && !trust.allow_untrusted {
                     revoked.push(record.sha256.clone());
                     return Err(if sig.is_some() {

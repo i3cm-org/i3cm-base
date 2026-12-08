@@ -6,7 +6,7 @@ Many tenants share one database and one main container; every record carries its
 separation is done by the base alone (modules know nothing of tenants).
 
 ```sh
-i3cm-server init-tenant <name> [--admin <login>] [--time-zone <IANA name>] [--operator] [--out <file>]
+i3cm-server init-tenant <name> [--admin <login>] [--time-zone <IANA name>] [--operator] [--out <file>] [--label <label>] [--json]
 ```
 
 creates the root room, the rooms, profiles and carriers (agent accounts) of the base and the mandatory
@@ -26,6 +26,42 @@ whole link (output: `id`, `expiresAt`, `linkFile`).
 
 A tenant whose creation fails half-way is removed again, so the name (and, with `--operator`, the
 one operator tenant) stays free for the next attempt; the purge log records it.
+
+### Commands for scripts and controllers
+
+`init-tenant` and `create-token` take `--label <label>` (at most 200 characters, no control
+characters; default `command line`): the token carries it in the token list (`GET /v1/tokens`) and
+in every transaction written with it. `init-tenant` names the start token's id (`token_id`),
+`create-token` names it as `id` (without `--out` and `--json` on stderr as `id: …`, the token alone
+on stdout).
+
+`init-tenant`, `create-token`, `invite`, `module install` and `worker install` each write one line
+in the audit trail (`txn_audit`, `function` `cli`, the transaction's tool `cli:<user>` with the
+user running the command as the host's `USER` says, the kernel as identity): in the tenant for the
+first three (`cli.init_tenant`, `cli.create_token`, `cli.invite`, naming login, token or invitation
+id and label), in the operator tenant for the installations (`cli.module_install`,
+`cli.worker_install`, naming package and checksum and `unchanged` for a repeat); without an
+operator tenant an installation is in no audit trail (a note on stderr). A line holds no secret.
+The line is written after the command did its work; if it cannot be written, the command is not
+undone: a warning goes to stderr and the answer carries `auditFailed` with the error id.
+
+`--json` (any command) answers with one JSON object on stdout: `create-token` gives `id`,
+`expiresAt`, `label` and the token (`token`) unless `--out` takes it (`tokenFile`); `invite` gives
+`id`, `expiresAt` and the link (`link`) unless `--out` takes it (`linkFile`); the other commands
+answer JSON anyway. A failure answers `{"error": {"exitCode", "errorId", "description"}}` on stdout
+as well (the message also goes to stderr).
+
+Exit codes are fixed:
+
+| Code | Meaning |
+|---|---|
+| 0 | done, including a repeat that changed nothing (`module install` and `worker install` of an installed package say `unchanged`) |
+| 1 | any other failure |
+| 2 | a wrong call or input: unknown option, bad value (`token.bad_label`, a lifetime out of range), an `--out` file that exists |
+| 3 | what the command would create exists already: `init-tenant` for an existing tenant (`tenant.exists`) or a second operator tenant (`operator.exists`); nothing changed |
+| 4 | something named does not exist: tenant (`tenant.not_found`), login, package file |
+| 5 | the database is not configured (`database.not_configured`) or not reachable |
+| 6 | refused: a package without a trusted signature (`package.untrusted`, `module.untrusted`), a development tenant where the instance does not allow them, a conflict with the state |
 
 ### The operator tenant
 
@@ -144,6 +180,19 @@ host's deployments end, and its lock is released. **The drones of the host stop 
 run again when the new controller has fetched and acknowledged new tokens with the reason
 `replace`. Requests of the old controller that are still under way are refused. For a token that
 is only about to expire, the controller's renewal is enough.
+
+**Listening instead of asking.** The controller may wait for a change of its desired state instead
+of reading it on a timer: `GET /v1/operator/hosts/me/events?after=<generation>&wait=60` answers as
+soon as the generation is above the one it knows, or after the wait with `changed: false`. A change
+made in the same container wakes it at once, one made in another container within about a second.
+
+**Reports name changes of trust.** When a host's report names other trusted lists (a list added or
+removed, or another address, registry prefix, root fingerprint or package key of a list) or another
+kind of runtime, mode or development flag than its previous report, the kernel writes a line in the
+audit of the operator tenant (`host.trust_changed`, `host.runtime_changed`; the controller as
+actor, the list names or old and new values as target). A new version of a list is not a change.
+This is the kernel's trace of what was decided on the host (adding a list of your own, for
+example), which the controller cannot alter afterwards.
 
 The routes, the desired state and the errors are in
 [api.md](../developer/api.md#hosts-deployments-and-the-bridge-for-drone-tokens).

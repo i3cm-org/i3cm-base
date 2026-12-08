@@ -82,7 +82,8 @@ the default. The image sets the variables marked "image".
 
 | Option | Variable | Default | Meaning |
 |---|---|---|---|
-| `--db` | `I3CM_DATABASE_URL` | — (required) | PostgreSQL URL (version 14 or later) |
+| `--db` | `I3CM_DATABASE_URL` | — (required, or the file below) | PostgreSQL URL (version 14 or later) |
+| `--db-file` | `I3CM_DATABASE_URL_FILE` | — | file holding the PostgreSQL URL (its first line that is not empty), for example a secret mounted into the container, so the password is not in the container's environment; setting both this and `I3CM_DATABASE_URL` stops every command that needs the database (exit code 5), and an error never shows the URL |
 | `--catalog` | `I3CM_CATALOG` | `catalog.json` at the root of the source tree the server was built from; image: `/etc/i3cm/catalog.json` | catalog of the kernel, built by `typecat` |
 | `--data-dir` | `I3CM_DATA_DIR` | — (required to serve); image: `/var/lib/i3cm/data` (a volume) | file store: contents per tenant addressed by SHA-256 (`blobs/<tenant>/`) and the staging area of upload sessions (`staging/`); must be writable, else the server does not start |
 | — | `I3CM_TICKET_TTL` | `86400` | seconds a pickup ticket stays valid unattached; with the other upload and collector variables above it must be a positive whole number: anything else (a non-number, zero, a negative number) stops the start (`config.bad_value`) |
@@ -93,7 +94,7 @@ the default. The image sets the variables marked "image".
 | `serve --pool` | — | `32` | database connections |
 | `module install --registry` | `I3CM_REGISTRY` | — | registry (URL or file of `registry.json`) |
 | `module install --trusted` | `I3CM_TRUSTED_KEYS` | — | further trusted ed25519 public keys (hex), comma-separated; added to the built-in key of i3cm-org |
-| — | `I3CM_TRUSTED_KEYS_FILE` | — | file with further trusted keys, one hex key per line, `#` comments |
+| — | `I3CM_TRUSTED_KEYS_FILE` | — | file with further trusted keys, one hex key per line, `#` comments; a line `<key> <prefix>` binds the key to module and worker packages whose name begins with the prefix (letters, digits, `-`, `_`, `.`, `:`), and a package of another name signed only by it counts as not trusted. A file of comments only is valid; a malformed line stops the command. The file is read at every check (each `module install`, each installation through the operator surface, and module parts and workers at each start), so a changed file holds for the next installation without a restart; modules and workers already loaded keep running until the next start |
 | — | `I3CM_REGISTRY_TOKEN` | — | bearer token for private release assets when fetching packages; sent to the registry's host and to `I3CM_REGISTRY_TOKEN_HOSTS` only |
 | — | `I3CM_REGISTRY_OFFER_DEFAULT` | `none` | `all`: new entries of the catalog in the operator tenant are offered to every tenant at once; `none` or any other value: a person with `base:operator` offers each one (the single-user installation sets `all`, and its controller sets the restart window to `"always"`) |
 | — | `I3CM_REGISTRY_TOKEN_HOSTS` | — | further hosts (comma separated) that receive `I3CM_REGISTRY_TOKEN`, e.g. the host of release assets |
