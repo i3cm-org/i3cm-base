@@ -39,6 +39,13 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | objects per request for default views (`MAX_DEFAULT_VIEWS`) | 200 | one answer stays small; the queries do not grow with the objects | `objects.too_many` |
+| time of the view providers of one request together (`PROVIDER_BUDGET`) | 2 s | a slow module must not hold up a list | — (the declared view, `provider.state` `timeout`) |
+| view providers running at once per process (`provider_slots`) | a quarter of the database pool, at least 1 | a call holds a connection beside the request's; lists must not drain the pool | — (`timeout`, `provider.error` `defaultView.provider_busy`) |
+| linear memory of a view provider's frame (`PROVIDER_MEMORY`) | 64 MiB | a provider must not take the server's memory | — (`failed`, `module.trap`) |
+| input of a view provider: one attribute value / one call (`MAX_PROVIDER_INPUT_VALUE`, `MAX_PROVIDER_INPUT`) | 4 KiB of JSON (larger values are left out) / 1 MiB | long texts are not copied into every call | — (`failed`, `defaultView.provider_input_too_large`) |
+| reuse of a view provider's answer (`PROVIDER_CACHE_AGE`, `PROVIDER_FAILURE_AGE`, `PROVIDER_CACHE_ENTRIES`) | 60 s, failures and timeouts 30 s, only while the number of the tenant's sequence and the caller's rights are the same; at most 50,000 objects and 64 MiB per process (`PROVIDER_CACHE_BYTES`), the oldest go first | repeated lists cost no module call | — |
+| values / fields per object from a view provider (`MAX_PROVIDER_VALUES`, `MAX_PROVIDER_FIELDS`), their names, text of one (`MAX_PROVIDER_TEXT`), answer of one call (`MAX_PROVIDER_ANSWER`) | 50 / 20, names of at most 64 characters, 1000 characters, 1 MiB | one entry stays small | — (the declared view, `provider.error` `defaultView.provider_bad_answer`) |
+| module error id in `provider.moduleError` (`MAX_MODULE_ERROR_ID`) | 64 characters of letters, digits and `_.:-` | a module's text must not pose as a kernel error or carry mark-up | — (`invalid`) |
 | size of an icon of a default view (`MAX_ICON_BYTES`, typecat and server) | 32 KiB | icons are small vector drawings, carried in the catalog | `icon.too_large` (typecat) |
 | matching index rows ranked per configuration (`RANK_CAP`) | 10 000 | a word in every object still answers fast | — (`totalAtLeast`, `"ranked": "partial"`) |
 | hits per page of the search | 1 to 100, default 20 | | `value.out_of_range` |
@@ -126,7 +133,8 @@ written; the server repeats such an order once by itself, clients may repeat it 
 same `Idempotency-Key`. Linking can end the same way, also for the object at a lookup end (see
 [References](#references-rights-and-deletion)). Versions therefore form a clean chain per object, and each committed
 writing transaction gets the next number of its tenant's sequence, taken right before the commit
-(gap-free, in commit order; read-only orders and refused orders take none). A dry run reports
+(gap-free, in commit order; read-only orders and refused orders take none; orders with `hide` or
+`unhide` take one though they write no version, see [Hiding](#hiding)). A dry run reports
 the number it would have taken; it is not committed and never becomes a version. Keep orders
 short: an operation holds what it locked until its order ends.
 
@@ -801,6 +809,7 @@ in the transaction of their order: what is committed is found, what an open orde
 | `all` | `true`: the index rows of types without a [default view](#default-views) count too. Without it a row counts only where the object carries a type with a default view that is the row's type part or a subtype of it: a word only in a type without one is not found, even if the object has another type with a default view. With `types`, only the named types (and subtypes) that have a default view are searched; naming only types without one gives no hits, with the warning `search.no_default_view`, unless `all=true`. `total` counts the same way. Module code searches with `all=true` unless it says otherwise |
 | `limit` | 1 to 100, default 20 (`value.out_of_range`) |
 | `after` | the marker of the next page, from the header `I3cm-Next` of the previous answer |
+| `views` | `declared`: the hits' default views without running [view providers](#default-views) (`provider.state` `skipped`) |
 
 The answer:
 
@@ -904,19 +913,21 @@ How objects show in a mixed list (search hits, the header of a viewer, any list 
 readable type with a [default view](types.md#default-views) one entry with icon, display name,
 description and the views to open the object in.
 
-`GET /v1/objects/{id}/default-views?all=&aspect=` for one object; `404 object.not_found` when the
+`GET /v1/objects/{id}/default-views?all=&aspect=&views=` for one object; `404 object.not_found` when the
 caller may read none of its types (or it is deleted or unknown).
 
 ```json
 {"id": "…", "entries": [
   {"type": "mail:Mail", "implied": false, "general": false,
    "icon": "/v1/ui/modules/mail/icons/mail-open.svg", "iconWeight": 500,
-   "displayName": "Invoice March", "description": "From **billing\\@example\\.org**, received …",
-   "views": [{"aspect": "mail:threads", "label": "Threads", "node": "o:<id>", "href": "#a=mail:threads&n=o:<id>"}]}
+   "displayName": "Invoice March", "description": "From **Billing department**, received …",
+   "views": [{"aspect": "mail:threads", "label": "Threads", "node": "o:<id>", "href": "#a=mail:threads&n=o:<id>"}],
+   "fields": [{"key": "sender", "label": "Sender", "value": "Billing department"}],
+   "provider": {"op": "mail:describeMail", "state": "ok", "cached": false}}
 ]}
 ```
 
-`POST /v1/objects/default-views` with `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` for at
+`POST /v1/objects/default-views` with `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect", "views"?: "declared"}` for at
 most 200 objects (`objects.too_many`): `{"objects": [{"id", "entries"}], "missing": [ids]}` in the
 order asked, each id once. The route only reads: no `Idempotency-Key` (it is marked `x-read-only` in
 `openapi.json`).
@@ -945,8 +956,41 @@ order asked, each id once. The route only reads: no `Idempotency-Key` (it is mar
 * Types and views of modules that are not active in the tenant do not exist here, not even with
   `all`. Frozen objects show as others.
 * The number of queries does not depend on the number of objects: one for the types, one per type
-  part and one per view named, so it grows with the kinds of objects in the list; no module code
-  runs and nothing is written.
+  part and one per view named, so it grows with the kinds of objects in the list. Nothing is
+  written. Module code runs only for types whose default view names a view provider (below).
+* `fields` and `provider` come from the **view provider** of the type's default view
+  ([types](types.md#view-providers)): without one, `fields` is `[]` and `provider` is `null`. The
+  kernel calls each provider once per type for all objects of the request that are not cached, in
+  the caller's identity and read only; its values fill the name and the description, its fields
+  come as `{"key", "label", "value"}` in plain text (render them as text, never as mark-up). `ok`
+  with `fields: []` is possible: the provider left the object out or gave no fields.
+* `provider` is `{"op": "ns:op", "state", "cached", "error"?, "moduleError"?}`. `state` is `ok`,
+  `failed`, `timeout` or `skipped`; `cached` is `true` when the outcome was reused (an answer for
+  60 s, a failure or timeout for 30 s); `error`, a kernel error id, comes only with `failed` and
+  `timeout`. `timeout` comes with `module.timeout` (the provider ran out of time),
+  `defaultView.provider_budget` (the request's 2 s were used up before it ran) or
+  `defaultView.provider_busy` (no free slot in time); every other error is `failed`:
+  `module.read_only` (it tried to write), `module.trap`, `defaultView.provider_bad_answer` (its
+  answer named an object it was not given or broke a limit),
+  `defaultView.provider_input_too_large`, `module.no_runtime`, `module.inactive`, or
+  `defaultView.provider_failed` when the module returned an error itself; its id then comes in
+  `moduleError` (letters, digits and `_.:-`, at most 64 characters, else `invalid`). With any of
+  them the entry is the declared one: name and description from the attributes alone, no fields.
+  The request itself answers 200. `error` and `moduleError` are for logs and tooltips, not texts
+  for the user.
+* `views=declared` (query parameter, or `"views": "declared"` in the body; also on
+  `GET /v1/search`) gives the declared views without running any provider: `provider.state`
+  `skipped`, `fields: []`. A client can show the list at once and ask again for the full views;
+  any other value of `views` is `400 value.out_of_range`.
+* A provider reads what the caller may read and nothing more: a linked object the caller may not
+  read does not exist for it; a hidden one exists only for a caller who may hide it, and in its
+  lists (reference ends, queries) only when the request asked with `?hidden=true`. Answers are
+  reused per caller and the caller's rights as loaded for the request (carriers, profiles, rooms,
+  inactive modules, hiding settings), whether the person made the request itself (as for
+  `person-settings`, [modules](modules.md)), language, aspect and `hidden`, for at most 60 s, and
+  only while nothing was committed in the tenant since (any write, an assignment, hiding or showing
+  an object, a module activated or deactivated). What is not committed in the tenant (the clock,
+  other tenants, the outside world) is seen once the answer has aged out.
 * The icons answer with a strong `ETag` (`If-None-Match` gives 304) and a
   `Content-Security-Policy` of `default-src 'none'; sandbox`, as does every SVG file of the
   modules' UI.
@@ -1196,7 +1240,11 @@ read.
   notice a hide, and the versions list shows nothing of it; the audit trail records it: each
   change writes an audit line (`hide` or `unhide`) with the identity that acted. Placements stay
   as they are. Hiding a hidden object again changes nothing, its reason included (to change the
-  reason, show it and hide it again); showing a visible object changes nothing either.
+  reason, show it and hide it again); showing a visible object changes nothing either. Every order
+  with `hide` or `unhide`, even one that changes nothing, takes the next number of the tenant's
+  sequence as its `txn` (it is no version of the object, so versions written afterwards may skip
+  it), so answers kept while the tenant is unchanged, such as those of view providers, start
+  afresh.
 * The object then carries `"hidden": {"at", "by", "onBehalfOf", "reason"}`: when, `by` the
   account that hid it (the carrier when module code hid it with `impersonate`), `onBehalfOf` the
   caller of that module operation (otherwise `null`), and why.

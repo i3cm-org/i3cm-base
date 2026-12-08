@@ -68,6 +68,14 @@ pub trait OrderRunner: Send + Sync {
         let _ = (store, tenant, module, on, params);
         Box::pin(async move { Ok(session) })
     }
+
+    /// Run the view provider `op` (`ns:op`, a data source) of a default view in the caller's
+    /// identity, read only, within `budget`; nothing it does is committed. The answer is the
+    /// module's own JSON (checked by the caller).
+    fn provide_view<'a>(&'a self, store: &'a Store, ctx: &'a Ctx, op: &'a str, params: serde_json::Value, budget: std::time::Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + 'a>> {
+        let _ = (store, ctx, params, budget);
+        Box::pin(async move { Err(BaseError::conflict("module.no_runtime", "no module code runs on this server").with("op", op)) })
+    }
 }
 
 /// Seconds a request waits for a database connection before it fails.
@@ -119,6 +127,10 @@ pub struct Store {
     pub(crate) blob_limits: Arc<std::sync::RwLock<blobs::BlobLimits>>,
     /// Uploads running per upload token in this process.
     pub(crate) upload_slots: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    /// What view providers answered, per caller, rights and number of the tenant's sequence (see `defaultview`).
+    pub(crate) view_cache: Arc<defaultview::ViewCache>,
+    /// View providers running at once in this process (see `defaultview::provider_slots`).
+    pub(crate) provider_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -276,6 +288,8 @@ impl Store {
             upload_seed: [0; 32],
             blob_limits: Arc::new(std::sync::RwLock::new(blobs::BlobLimits::from_env()?)),
             upload_slots: Default::default(),
+            view_cache: Default::default(),
+            provider_slots: Arc::new(tokio::sync::Semaphore::new(defaultview::provider_slots(pool_size))),
         };
         let zone = Zone::from_env().map_err(|m| {
             BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")

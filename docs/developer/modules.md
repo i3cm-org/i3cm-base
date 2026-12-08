@@ -743,6 +743,74 @@ mkdir -p ../modules && cp target/wasm32-wasip2/release/<crate>.wasm ../modules/<
 i3cm-server serve --modules-dir ../modules
 ```
 
+### View providers
+
+A default view can name a data-source operation as its view provider
+(`@defaultView({ icon, provider: "describeMail" })`, see [types.md](types.md#view-providers)).
+The kernel calls it when a mixed list (the default views, the search) shows objects of the type,
+once per type with all objects of the page whose answer is not cached (possibly fewer than the
+page; after a change only some). Compute each object's values from that object and what it links
+to, never from the other objects of the call. The parameters:
+
+```json
+{"type": "mail:Mail", "lang": "de", "aspect": null,
+ "objects": [{"id": "…", "values": {"subject": "Invoice March", "status": "open", "…": "…"}}]}
+```
+
+`lang` is the language the answer is given in (from `Accept-Language`); `aspect` is the aspect the
+list was asked in (`aspect` of the request), else `null`. Field labels and messages are looked up
+in them; return language-dependent values in that language too. `values` are the attributes of the
+type and its supertypes that the caller may read, as the Fluent messages see them; a value whose
+JSON is larger than 4 KiB (a long text, a large structure) is left out, and a call whose input
+would exceed 1 MiB fails (`defaultView.provider_input_too_large`): read such values with `get` if
+you need them. The operation answers, for any of these objects:
+
+```json
+{"objects": {"<id>": {"values": {"senderName": "Billing department", "attachments": 2},
+                     "fields": [{"key": "sender", "value": "Billing department"}]}}}
+```
+
+* It runs in the identity of the person or agent who asked, never as the module's carrier, and it
+  only reads: a write is refused with `module.read_only`, and its transaction is rolled back.
+  Everything it reads goes through `get`, `query`, `ends` and the other host functions, so a
+  linked object the caller may not read is not there for it (`get` fails, `references` leave it
+  out); a hidden one is there only for a caller who may hide it, and in lists only when the
+  request asked with `?hidden=true`. Handle missing objects as a normal case.
+* `values`: text (at most 1000 characters), numbers, booleans or `null`, at most 50 per object,
+  names of at most 64 letters, digits and `_`, starting with a letter. They are variables of the type's name
+  and description messages, beside the attributes (a value overrides an attribute of the same
+  name), masked in the Markdown like any value. Return values, not mark-up: the message decides
+  what is emphasised.
+* `fields`: at most 20 per object, `key` as for values, `value` a text, number or boolean
+  (as text, at most 1000 characters), each key once. The label is the module's message
+  `<ns>-<Type>--field-<key>` (fallbacks in [types.md](types.md#view-providers); without any, the
+  key is shown). typecat does not check that the label exists.
+* An object left out of the answer gets no values and no fields; an answer that names an object
+  it was not given, carries other keys than `objects`, `values`, `fields`, `key` and `value`, gives
+  a field key twice, is larger than 1 MiB or breaks another limit is refused as a whole
+  (`defaultView.provider_bad_answer`).
+* All providers of one request have 2 s together (`PROVIDER_BUDGET`); the module's deadline is
+  what is left of them. Code that computes without calling the host still gives its thread back
+  every 10 ms and ends at the deadline. Its frame has at most 64 MiB of linear memory. At most a
+  quarter of the server's database pool (at least one) runs providers at once; a call that finds
+  no free slot within the budget is a `timeout` (`defaultView.provider_busy`). Read each linked
+  object once per page (several objects often share a sender or a project) and prefer one
+  `query` to many `get`s. The example module's `describeNote`
+  (`examples/example-module/ops/src/lib.rs`) reads 100 notes and their 10 notes above in about
+  0.1 s on a test machine.
+* What fails (an error, a trap, the time, a bad answer) leaves the declared view in place and
+  says so in `provider` of each entry; the server logs a warning with the module's error. An
+  error the module returns itself shows as `defaultView.provider_failed`, its id apart in
+  `provider.moduleError` (letters, digits and `_.:-`, at most 64 characters, else `invalid`).
+  Answers are reused for the same caller (and the same rights) while nothing is committed in the
+  tenant, for at most 60 s, failures and timeouts for 30 s. A provider must therefore not depend
+  on the clock to be right, nor on anything outside the tenant's data and the caller (another
+  tenant, a drone, the outside world): the cache only notices commits of this tenant. Code
+  replaced in a development tenant shows when the answers have aged out.
+* A client that wants the list at once, without providers, asks with `views=declared`.
+* The provider is an ordinary operation: anybody may also call it with
+  `POST /v1/modules/{m}/ops/{op}`, and it then reads with that caller's rights too.
+
 ### Panes of agents
 
 A module that runs agents in terminal panes (as drones on hosts) lets people look at a pane and type

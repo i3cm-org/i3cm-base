@@ -4268,6 +4268,11 @@ fn module_packages_are_checked_at_every_start() {
         // the sources the installer placed belong to the module's files as well
         let st = Command::new("cp").arg("-r").arg(mods.join("src")).arg(&bundled).status().unwrap();
         assert!(st.success());
+        // and its UI files (the icons of its default views)
+        if mods.join("ui").is_dir() {
+            let st = Command::new("cp").arg("-r").arg(mods.join("ui")).arg(&bundled).status().unwrap();
+            assert!(st.success());
+        }
         std::fs::remove_file(&kp).unwrap();
         assert!(verified(trust_check(&mods, Some(&bundled), &nokey, &installed)(&p, &bytes, &part)));
         // the part named like a bundled module but with other bytes is not the bundle

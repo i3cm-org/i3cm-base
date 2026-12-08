@@ -72,6 +72,10 @@ export interface DefaultViewDef {
   icon: string;
   iconRule?: { attr: string; map: Record<string, string> };
   views?: string[];
+  /** The view provider: a data-source operation of this module (`op` or `ns:op`) that the kernel
+   *  calls with a page of objects, with the caller's rights, to add display values (variables of
+   *  the Fluent messages) and fields (`<ns>-<Type>--field-<key>` as label). */
+  provider?: string;
 }
 export function defaultView(_def: DefaultViewDef): ClassDeco { return noopC; }
 /** Order of the icons and entries of an object's types, highest first: 0 to 1000, default 0. */

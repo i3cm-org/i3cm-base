@@ -285,6 +285,55 @@ impl Guest for Example {
                 }
                 Ok(json!({ "me": conn.me(), "read": true }).to_string())
             }
+            // the view provider of example:Note (a data source): for a page of notes, the title of
+            // the note above each and the number of notes below it, read with the rights of whoever
+            // looks; a note above that the caller may not read stays out. Titles with "provider
+            // spins", "provider writes", "provider refuses" or "provider leaks" make it misbehave
+            // (kernel tests).
+            "describeNote" => {
+                let objects = args["objects"].as_array().cloned().unwrap_or_default();
+                let titles: Vec<String> = objects.iter().filter_map(|o| o["values"]["title"].as_str().map(str::to_string)).collect();
+                let asked = |what: &str| titles.iter().any(|t| t.contains(what));
+                if asked("provider spins") {
+                    #[allow(clippy::empty_loop)]
+                    loop {}
+                }
+                if asked("provider writes") {
+                    note(conn, "written by a view provider")?;
+                }
+                if asked("provider refuses") {
+                    return Err(json!({ "error_id": "example.provider_refused", "description": "asked to refuse", "params": {} }).to_string());
+                }
+                let title_of = |v: &Value| v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).map(str::to_string);
+                // each note above is read once per page
+                let mut above: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+                let mut out = serde_json::Map::new();
+                for o in &objects {
+                    let id = o["id"].as_str().unwrap_or_default();
+                    let Ok(raw) = conn.get(id) else { continue };
+                    let me: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    let parent = me["references"]["parent"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(str::to_string);
+                    let parent_title = parent.and_then(|p| {
+                        above.entry(p.clone()).or_insert_with(|| conn.get(&p).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).and_then(|v| title_of(&v))).clone()
+                    });
+                    let children = me["references"]["children"].as_array().map(|a| a.len()).unwrap_or(0);
+                    let mut values = json!({ "hasParent": if parent_title.is_some() { "yes" } else { "no" }, "children": children });
+                    let mut fields = vec![];
+                    if let Some(t) = &parent_title {
+                        values["parentTitle"] = json!(t);
+                        fields.push(json!({ "key": "parent", "value": t }));
+                    }
+                    fields.push(json!({ "key": "children", "value": children }));
+                    out.insert(id.to_string(), json!({ "values": values, "fields": fields }));
+                }
+                // an object it was not given (the note above): the kernel refuses the whole answer
+                if asked("provider leaks") {
+                    for v in above.keys() {
+                        out.insert(v.clone(), json!({ "values": { "title": "leaked" } }));
+                    }
+                }
+                Ok(json!({ "objects": out }).to_string())
+            }
             // a data source calling a writing operation: the callee inherits the read-only handle
             "sourceCallsWriter" => conn.call("example:addNote", &json!({ "title": "via a data source" }).to_string()),
             // an ordinary operation calling the data source (which still may not write)
