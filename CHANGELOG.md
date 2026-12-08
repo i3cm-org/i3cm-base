@@ -129,8 +129,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Changed:** module code that computes without calling the host gives its thread back at every
   10 ms tick until its deadline, instead of holding it until the deadline traps.
 
-- **Features:** `GET /v1/version` names `features` (`agent-panes`, `cli-out`, `operator-tenant`,
-  `solo-http`, `ui-pages`).
 - **Operations only a request starts:** an operation declared `directOnly: true` runs only when an
   account starts it with a request of its own (`POST /v1/modules/{m}/ops/{op}`, a function at a
   node); module code calling it (also its own module, also after
