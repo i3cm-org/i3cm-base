@@ -644,6 +644,12 @@ pub struct Model {
 /// down still lies where its wholes lie, but needs rights of its own.
 pub const INHERIT_DEPTH: usize = 4;
 
+/// How far down parts take the hidden state of their whole: four times as far as rights reach,
+/// so a part is hidden with its whole however its chain mixes part types (each nesting up to
+/// [`INHERIT_DEPTH`] levels); the bound also ends a cycle of part references. A part further
+/// down is not hidden through that whole.
+pub const HIDDEN_DEPTH: usize = 4 * INHERIT_DEPTH;
+
 /// One origin of the placements a part has through its wholes: `whole:<reference>:<level>`, and
 /// the whole types up the chain whose rights reach a placement of that origin.
 #[derive(Debug, Clone, PartialEq, Eq)]

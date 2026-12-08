@@ -261,10 +261,14 @@ impl Store {
     /// Whether object `id` shows in a list of the caller: not hidden, or hidden and the list asks
     /// for hidden objects (`hidden=true`; whether the caller may see it is asked by the read).
     pub(crate) async fn listed<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
-        if !ctx.hides || ctx.show_hidden {
+        if !ctx.hides || (ctx.show_hidden && ctx.hide_limit.is_none()) {
             return Ok(true);
         }
-        Ok(self.hidden_of(c, ctx, id).await?.is_none())
+        if self.hidden_of(c, ctx, id).await?.is_none() {
+            return Ok(true);
+        }
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        Ok(self.lists_hidden(ctx, types.keys().map(String::as_str)))
     }
 
     /// What lies directly in room `room` and what the caller may read: objects (keyset by id after
@@ -1181,6 +1185,10 @@ impl Store {
             .await
             .map_err(db)?;
         let more = rows.len() as i64 == EVENT_BATCH;
+        // a stream keeps its context for a while: ask again whether the tenant hides anything
+        if !rows.is_empty() && !ctx.hides {
+            ctx.hides = self.tenant_hides(&**c, ctx.tenant).await?;
+        }
         let mut out = vec![];
         let mut last = after;
         for r in rows {

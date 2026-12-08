@@ -272,7 +272,8 @@ event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers gro
 order in which orders committed; they are not contiguous and need not start small. A filter whose type the caller cannot read anywhere, or
 whose module is not active, is `404 filter.unknown`; a subscriber gets only events of
 objects it may read (a leave of a deleted object: if it may read objects of the type where the
-object lay). Two ways to receive them:
+object lay). A hidden object's events are left out unless the subscriber may hide it and asks
+with `?hidden=true` (see [Hiding](#hiding)). Two ways to receive them:
 
 * Long poll: `?after=<seq>&wait=<s>` answers `{"events": [...], "next": <seq>}` as soon as there is
   something, at the latest after `wait` seconds (at most 60). Without `after` the answer starts at
@@ -456,7 +457,7 @@ The single-operation shortcuts take the same fields as the operations of an orde
 
 `frozen` tells whether the object is frozen and `frozenVersion` the version that froze it (see
 [Freezing](#freezing)); read with `?at=`, both describe the object at that version. A hidden
-object, read by a caller with the right `hide`, carries `hidden` (see [Hiding](#hiding)).
+object, read by a caller who may hide it, carries `hidden` (see [Hiding](#hiding)).
 
 `rooms` names the rooms the object lies in that the caller may read (a version read with `?at=`
 names all of them). `room` is kept for now as the first of them; read `rooms`. When the caller may read none of the
@@ -741,7 +742,7 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so
   compare with that form;
 * `_frozen = true` / `_frozen = false` (also `!=`): the object is frozen or not;
-* `_hidden = true` / `_hidden = false`: the object is hidden or not (itself or through a whole);
+* `_hidden = true` / `_hidden = false` (also `!=`): the object is hidden or not (itself or through a whole);
   only in queries of a caller who holds `hide` somewhere (others get 400
   `query.hidden_needs_right`), not in named filters of the catalog (`path.hidden_in_catalog`), and
   useful only together with `?hidden=true` (see [Hiding](#hiding));
@@ -1036,7 +1037,7 @@ They keep their own placements in addition.
 * A part that would then lie in no room refuses the order (`object.last_room`), also when it is
   detached or its link to the whole is ended: place it in a room of its own first.
 * A part takes every right the caller has on its whole for the arts checked at an object: `read`,
-  `write`, `delete`, `freeze`, `derive`, `history`. It does so through the placements it has from
+  `write`, `delete`, `freeze`, `hide`, `derive`, `history`. It does so through the placements it has from
   the whole: a right on the whole's type in such a room acts on the part as well, over up to four
   levels of parts (a part of a part of …); deeper parts need rights of their own. `create`,
   `place`, `remove` and `grant` do not pass to parts. A block on the part's type still stops the
@@ -1138,35 +1139,62 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
 `{"op": "hide", "id": "<id>", "reason"?: "<text>"}` hides an object, `{"op": "unhide", "id":
 "<id>"}` shows it again. Both also work in the order that creates the object (by its local name).
 Hiding is meant for objects that should be out of sight without being deleted, such as spam.
+Hiding is an order operation only; there is no single-object shortcut yet. Not to be confused
+with `hidden` in `_written` and in the kinds of versions, which count what the caller cannot
+read.
 
-* It needs read on the object (otherwise `object.not_found`) and `hide` on one of its types (or a
-  supertype) in one of its rooms, or on `*`; for parts the right on the whole suffices, as for
-  `freeze`. Without it: `rights.denied`. Structural objects (such as rooms, groups, memberships, accounts,
-  assignments) are refused with 409 `hide.structural`.
+* Hiding and showing again need read on the object (otherwise `object.not_found`) and `hide` on
+  one of its types (or a supertype) in one of its rooms, or on `*`; for parts the right on the
+  whole suffices, as for `freeze`. Without it: `rights.denied`, also for a structural object.
+  With it, structural objects (rooms, groups, memberships, assignments, accounts and carriers,
+  module records) are refused with 409 `hide.structural`. A write lock someone else holds on the
+  object stops hiding with `lock.held` until it ends.
 * Hiding makes no version and changes no attribute, so a frozen object can be hidden and shown
-  again. Placements stay as they are. Each change writes an audit line (`hide` or `unhide`) with
-  the account that did it. Hiding a hidden object and showing a visible one change nothing.
-* The object then carries `"hidden": {"at", "by", "onBehalfOf", "reason"}`: when, by which account,
-  on whose behalf (a module's carrier that hides with `impersonate` records the caller of the
-  operation) and why.
-* **Parts take the hidden state of their whole**, over up to sixteen levels; this is computed, so
-  it also covers parts added later. Such a part carries `hidden` with `inheritedFrom` (the whole).
-  Showing a part again while its whole is hidden answers 409 `hide.inherited` (`params.whole`
-  when the caller may read the whole); the part's own state is kept and counts once the whole is
-  shown.
-* **Without `hide`, a hidden object behaves as if the caller could not read it,** on every path:
-  `GET /v1/objects/{id}` (404), content, texts, versions, the batch read (`missing`), type lists,
-  queries and named filters, counts (`groups`), ends of other objects, the objects of a room,
-  search and default views, views and their files (FUSE and wiki), `grep`, locks, writes in
-  orders (`object.not_found`), events of named filters, and `may` (`false` for every art).
-* **With `hide`**, a read by id (object, content, texts, versions, default views, batch) always
-  shows the hidden object. Lists, queries, counts, ends, room listings, search and events leave it
-  out unless the request carries `?hidden=true`; then they include hidden objects the caller may
-  hide. `_hidden` in a query narrows to hidden or visible objects.
+  again. `_version` and the `ETag` stay as they are, so `expectVersions` and `If-Match` do not
+  notice a hide, and the versions list shows nothing of it; the audit trail records it: each
+  change writes an audit line (`hide` or `unhide`) with the identity that acted. Placements stay
+  as they are. Hiding a hidden object again changes nothing, its reason included (to change the
+  reason, show it and hide it again); showing a visible object changes nothing either.
+* The object then carries `"hidden": {"at", "by", "onBehalfOf", "reason"}`: when, `by` the
+  account that hid it (the carrier when module code hid it with `impersonate`), `onBehalfOf` the
+  caller of that module operation (otherwise `null`), and why.
+* **Parts take the hidden state of their whole**, over every `@partOf` reference and up to
+  sixteen levels down (four times as far as rights pass to parts; a part further down is not
+  hidden through that whole). This is computed, so it also covers parts added later. Such a part
+  carries `hidden` with `inheritedFrom`, the whole, named only to a caller who may read the whole.
+  A caller sees such a part when it may hide the part, which a right on the whole gives over four
+  levels. Showing a part again while its whole is hidden answers 409 `hide.inherited`
+  (`params.whole` when the caller may read the whole); the part's own state is kept and counts
+  once the whole is shown.
+* **A caller who may not hide the object** (no `hide` on one of its types in one of its rooms,
+  nor through its whole) **meets a hidden object as if it could not read it**: `GET
+  /v1/objects/{id}` (404), content, texts, versions, the batch read (`missing`), type lists,
+  queries and named filters, counts (`groups`), ends of other objects, the objects of a room and
+  of a park room, search and default views, views and their files (FUSE and wiki), `grep`, locks,
+  WOPI, every write in an order (update, content, texts, delete, freeze, a link to it or a part
+  under it: `object.not_found`), events of named filters, and `may` (`false` for every art). A
+  caller who holds `hide` on other types or in other rooms only is such a caller too.
+* **A caller who may hide the object** reads it by id always: object, content, texts, versions,
+  default views, the batch read, and an object reached in a view by its path. Lists, queries,
+  counts, ends, room listings, search and events leave it out unless the request carries
+  `?hidden=true` (or `hidden=1`); then they take in the hidden objects the caller may hide. List
+  entries do not say which of them are hidden: query with `_hidden = true` (together with
+  `?hidden=true`), or read the object by id, where it carries `hidden`.
+* `?hidden=true` acts on any request, module operations included. A module's carrier reached
+  with `impersonate` lists hidden objects only when the caller holds `hide` and asked for them,
+  and then only of the types the caller may hide; to read a hidden object at all, the carrier
+  needs `hide` itself.
 * Module hooks `{ type, on: "hide" | "unhide", phase?, op }` run for the operation, for the object
-  named (not for its parts).
-* A tenant without hidden objects pays nothing on lists; reads by id ask once whether the object
-  is hidden only after the tenant has hidden something.
+  it names (not for its parts), also when the object was hidden already (see
+  [modules](modules.md)).
+* Events: hiding writes no `leave`, since a subscriber who may not see the hidden object would
+  not get it; its events are left out from then on. Showing an object again writes an `enter`
+  for it and for each part that becomes visible with it, in every event-carrying filter it
+  belongs to, so event-driven workers see it again.
+* A tenant without hidden objects pays nothing: neither lists nor reads by id ask, until an object
+  is hidden. While it has hidden objects, a read by id asks once more, and a list builds the set
+  of hidden objects (parts of hidden wholes included) once per query and probes it as a hash per
+  row.
 
 ### Derived texts
 

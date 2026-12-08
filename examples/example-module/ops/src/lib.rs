@@ -264,6 +264,14 @@ impl Guest for Example {
             }
             // runs "order" as the module's carrier
             "orderAsSystem" => conn.impersonate("system")?.order(&args["order"].to_string()),
+            // the ids of the notes the carrier finds (one page)
+            "queryAsSystem" => {
+                let sys = conn.impersonate("system")?;
+                let f = json!({ "where": args["where"].as_str().unwrap_or("title != ''"), "limit": 500 });
+                let page: Value = serde_json::from_str(&sys.query("example:Note", &f.to_string())?).map_err(|e| e.to_string())?;
+                let ids: Vec<Value> = page["items"].as_array().cloned().unwrap_or_default().iter().map(|o| o["id"].clone()).collect();
+                Ok(json!({ "ids": ids }).to_string())
+            }
             // runs "order" and goes on when it fails: the kernel still aborts the whole order
             "orderIgnore" => {
                 if args["first"].is_array() {

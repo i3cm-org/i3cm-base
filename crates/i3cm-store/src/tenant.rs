@@ -108,6 +108,7 @@ impl Store {
             search_configs: None,
             hides: false,
             show_hidden: false,
+            hide_limit: None,
             order: Default::default(),
         };
         let mut ops = vec![];
@@ -982,6 +983,7 @@ impl Store {
             search_configs: None,
             hides: false,
             show_hidden: false,
+            hide_limit: None,
             order: Default::default(),
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;

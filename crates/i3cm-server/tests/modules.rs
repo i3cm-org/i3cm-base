@@ -421,6 +421,8 @@ fn hide_as_carrier_runs_hooks_and_silences_events() {
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "spam", "status": "open"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "o", "types": {"example:Note": {"title": "ham", "status": "done"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
 
         // the carrier hides on behalf of the caller of the operation
         let (code, v) = e.op("orderAsSystem", json!({"order": {"ops": [{"op": "hide", "id": n, "reason": "spam"}]}})).await;
@@ -437,9 +439,32 @@ fn hide_as_carrier_runs_hooks_and_silences_events() {
         let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={head}&wait=1&hidden=true")).await;
         assert!(v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n) && x["kind"] == "enter"), "{v}");
 
-        // showing it again runs the hook on unhide
+        // the carrier lists the hidden note only when the caller holds hide and asks for it
+        let found = |v: &Value| v["ids"].as_array().unwrap().iter().any(|x| x == &json!(n));
+        let (code, v) = e.post("/v1/modules/example/ops/queryAsSystem?hidden=true", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(found(&v), "the administrator holds hide: {v}");
+        let (_, v) = e.op("queryAsSystem", json!({})).await;
+        assert!(!found(&v), "without hidden=true: {v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "p", "types": {"base:Person": {"firstName": "N", "lastName": "H"}, "base:PersonAccount": {"login": "nohide"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let pid = v["created"]["p"].as_str().unwrap().to_string();
+        let (_, t) = e.post("/v1/tokens", json!({"account": pid})).await;
+        let ptoken = t["token"].as_str().unwrap().to_string();
+        let r = e.http.post(format!("{}/v1/modules/example/ops/queryAsSystem?hidden=true", e.base)).bearer_auth(&ptoken).json(&json!({})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        assert_eq!(code, 200, "{v}");
+        assert!(!v["ids"].as_array().unwrap().is_empty(), "the carrier finds the other notes: {v}");
+        assert!(!found(&v), "a caller without hide gets nothing hidden through the carrier: {v}");
+
+        // showing it again runs the hook on unhide and the note enters `open` again
+        let (_, v) = e.get("/v1/filters/example:open/events").await;
+        let before_unhide = v["next"].as_i64().unwrap();
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unhide", "id": n}]})).await;
         assert_eq!(code, 200, "{v}");
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={before_unhide}&wait=2")).await;
+        assert!(v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n) && x["kind"] == "enter"), "an enter on unhide: {v}");
         let (_, o) = e.get(&format!("/v1/objects/{n}")).await;
         assert!(o.get("hidden").is_none_or(Value::is_null), "{o}");
         assert!(e.notes().await.contains(&format!("leave {n}")), "the hook on unhide ran");

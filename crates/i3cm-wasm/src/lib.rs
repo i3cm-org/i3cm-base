@@ -890,6 +890,44 @@ async fn membership(rt: &Inner, shared: &Shared, ctx: &Ctx, id: Uuid) -> IResult
     Ok(out)
 }
 
+/// Before `unhide`: the object and its parts that are hidden now (only when a bound filter
+/// carries events).
+async fn hidden_before(rt: &Inner, shared: &Shared, ctx: &Ctx, id: &str) -> IResult<Vec<Uuid>> {
+    if !ctx.hides || !rt.bound.iter().any(|b| b.events && bound_active(b, &ctx.inactive)) {
+        return Ok(vec![]);
+    }
+    let g = shared.session.lock().await;
+    let Some(s) = g.as_ref() else { return Ok(vec![]) };
+    let Some(uid) = s.resolve_id(id) else { return Ok(vec![]) };
+    let mut out = vec![];
+    for o in std::iter::once(uid).chain(shared.store.parts_deep(s.client(), ctx.tenant, uid).await?) {
+        if shared.store.hidden_of(s.client(), ctx, o).await?.is_some() {
+            out.push(o);
+        }
+    }
+    Ok(out)
+}
+
+/// After `unhide`: an object (or part) visible again enters the event-carrying filters it
+/// belongs to, so that event-driven workers see it (its earlier events were left out while it
+/// was hidden). Hiding writes no `leave`: who may not see hidden objects would not get it.
+async fn shown_again(rt: &Inner, shared: &Shared, ctx: &Ctx, ids: &[Uuid]) -> IResult<()> {
+    let mut g = shared.session.lock().await;
+    let Some(sess) = g.as_mut() else { return Ok(()) };
+    for id in ids {
+        if shared.store.hidden_of(sess.client(), ctx, *id).await?.is_some() {
+            continue;
+        }
+        for b in rt.bound.iter().filter(|b| b.events && bound_active(b, &ctx.inactive)) {
+            if shared.store.object_matches(sess.client(), ctx, &b.type_name, &b.filter, *id).await? {
+                let e = shared.store.pending_filter_event(sess.client(), ctx.tenant, &b.name, *id, "enter", &b.type_name).await?;
+                sess.push_event(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Before an operation changes an existing object for the first time in the order: remember
 /// which bound filters it belongs to.
 async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<()> {
@@ -1040,6 +1078,11 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
         }
     }
     note_before(rt, shared, ctx, op).await?;
+    // showing an object again: which objects were hidden before (for the events afterwards)
+    let was_hidden = match op {
+        Op::Unhide { id } => hidden_before(rt, shared, ctx, id).await?,
+        _ => vec![],
+    };
     let created = {
         let mut g = shared.session.lock().await;
         let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
@@ -1049,6 +1092,9 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     };
     if let Some(c) = created {
         shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(c).or_default();
+    }
+    if !was_hidden.is_empty() {
+        shown_again(rt, shared, ctx, &was_hidden).await?;
     }
     if let Some((on, types, id, tt)) = &ev {
         let id = id.or(created);
@@ -1647,9 +1693,15 @@ impl HostConnection for HostState {
         ctx.order.locks = from.order.locks.clone();
         ctx.order.holder = Some(from.order.holder.unwrap_or(from.me()));
         ctx.order.expect = from.order.expect.clone();
-        // lists of the carrier take in hidden objects as the caller's request asked; whether the
-        // tenant hides anything may have changed in this order
-        ctx.show_hidden = from.show_hidden;
+        // lists of the carrier take in hidden objects as the caller's request asked, but only
+        // when the caller holds `hide` and only of the types it may hide; whether the tenant
+        // hides anything may have changed in this order
+        ctx.show_hidden = from.show_hidden && from.subject.holds_anywhere(i3cm_core::catalog::Art::Hide);
+        ctx.hide_limit = match &from.hide_limit {
+            Some(l) => Some(l.clone()),
+            None if from.subject.guardian => None,
+            None => Some(from.subject.types_with(i3cm_core::catalog::Art::Hide)),
+        };
         ctx.hides |= from.hides;
         if let Some(sess) = g.as_mut() {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;

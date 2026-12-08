@@ -13,6 +13,10 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 static DB_URL: OnceLock<String> = OnceLock::new();
+
+/// The levels of the chain of part types in the model: one more than parts take the hidden
+/// state of their whole.
+const DEEP: usize = i3cm_core::catalog::HIDDEN_DEPTH + 1;
 static PG_STOP: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::Mutex::new(None);
 
 unsafe extern "C" {
@@ -75,6 +79,14 @@ fn model() -> Model {
     };
     c.references.push(r("h:Att.mail", "h:Att", "mail", "h:Mail", "atts", true));
     c.references.push(r("h:Task.mail", "h:Task", "mail", "h:Mail", "tasks", false));
+    // a chain of part types one below the other, deeper than parts take the hidden state
+    let chain: Vec<String> = (0..=DEEP).map(|i| format!("h:L{i}")).collect();
+    for (i, t) in chain.iter().enumerate() {
+        c.types.push(ty(t, false, &[]));
+        if i > 0 {
+            c.references.push(r(&format!("{t}.up"), t, "up", &chain[i - 1], "down", true));
+        }
+    }
     let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
     c.modules.push(
         serde_json::from_value(json!({"name": "h", "requires": ["base"], "rooms": [], "mandatory": true,
@@ -83,8 +95,9 @@ fn model() -> Model {
             "aspects": [{"name": "h:mails", "entry": {"type": "h:Mail", "groupBy": []},
                 "nodes": {"h:Mail": {"attributes": [], "subNodes": [], "files": [{"name": "body.txt", "path": "_texts.`h:txt`"}], "tabs": [], "functions": [], "filesFirst": true}}}],
             "profiles": [
-                {"name": "h:reader", "rights": [plus(&["read"], &["h:Mail", "h:Att", "h:Task"])]},
-                {"name": "h:writer", "rights": [plus(&["read", "write", "create"], &["h:Mail", "h:Att", "h:Task"])]},
+                {"name": "h:reader", "rights": [plus(&["read"], &["h:Mail", "h:Att", "h:Task"]), plus(&["read"], &chain.iter().map(String::as_str).collect::<Vec<_>>())]},
+                {"name": "h:writer", "rights": [plus(&["read", "write", "create", "delete", "freeze"], &["h:Mail", "h:Att", "h:Task"])]},
+                {"name": "h:atthider", "rights": [plus(&["read", "hide"], &["h:Att"])]},
                 {"name": "h:reviewer", "rights": [plus(&["read"], &["h:Mail", "h:Att", "h:Task"]), plus(&["hide"], &["h:Mail"])]},
                 {"name": "h:star", "rights": [plus(&["*"], &["h:Mail"])]}
             ]}))
@@ -421,4 +434,161 @@ async fn no_hidden_objects_no_extra_round_trips() {
     println!("trips without hidden objects: list {list0}, get {get0}; with: list {list1}, get {get1}");
     assert_eq!(list1, list0, "a list asks in the same statements");
     assert_eq!(get1, get0 + 1, "a read by id asks once whether the object is hidden");
+}
+
+/// A writer without `hide` meets a hidden object as an unknown id whatever it does: update,
+/// content, text, delete, freeze, lock, a link to it, a new part under it; nothing changes.
+#[tokio::test]
+async fn without_hide_a_hidden_object_cannot_be_written() {
+    let e = env().await;
+    let m = e.mail("spam", "x").await;
+    e.admin.order(&one(|o| { o.hide(m, None); })).await.unwrap();
+    let (_, w) = e.user("h:writer").await;
+    let refused = |r: Result<i3cm_client::OrderResult, ClientError>| r.map(|_| ()).map_err(err_id);
+    let nf = Err("object.not_found".to_string());
+    assert_eq!(refused(w.order(&one(|o| { o.update(m, json!({"h:Mail": {"title": "x"}})); })).await), nf, "update");
+    assert_eq!(refused(w.order(&one(|o| { o.content(m, b"new", "text/plain", None); })).await), nf, "content");
+    assert_eq!(refused(w.order(&one(|o| { o.text(m, "h:txt", "new"); })).await), nf, "text");
+    assert_eq!(refused(w.order(&one(|o| { o.delete(m); })).await), nf, "delete");
+    assert_eq!(refused(w.order(&one(|o| { o.freeze(m); })).await), nf, "freeze");
+    let mut o = Order::new();
+    o.create("t", None, json!({"h:Task": {"title": "t"}}));
+    o.link("h:Task.mail", "t", m);
+    assert_eq!(refused(w.order(&o).await), nf, "a link to it");
+    let mut o = Order::new();
+    o.create("a", None, json!({"h:Att": {"title": "a"}}));
+    o.link("h:Att.mail", "a", m);
+    assert_eq!(refused(w.order(&o).await), nf, "a part under it");
+    let lock = w.post_value("/locks", &json!({"objects": [m], "ttl": 60})).await.unwrap_err();
+    assert_eq!(lock.status(), Some(404), "lock");
+    // an existing visible object linked as a part under the hidden whole: refused as well
+    let free = {
+        let mut o = Order::new();
+        o.create("a", None, json!({"h:Att": {"title": "free"}}));
+        w.order(&o).await.unwrap().created["a"]
+    };
+    assert_eq!(refused(w.order(&one(|o| { o.link("h:Att.mail", free, m); })).await), nf, "attach under it");
+    let v = e.admin.get_object(m, None).await.unwrap();
+    assert_eq!(v.parts[0].attributes["title"], "spam");
+    assert!(!v.frozen && !v.deleted);
+    assert_eq!(e.admin.get_text(m, "h:txt").await.unwrap(), "x");
+    // with hide the same writer would get through: the refusal is the hiding
+    e.admin.order(&one(|o| { o.unhide(m); })).await.unwrap();
+    w.order(&one(|o| { o.update(m, json!({"h:Mail": {"title": "ham"}})); })).await.unwrap();
+}
+
+/// A part hidden through a whole the caller cannot read carries `hidden` without naming the
+/// whole; a part sixteen levels below a hidden whole is hidden, one level more is not.
+#[tokio::test]
+async fn inherited_from_and_the_depth_limit() {
+    let e = env().await;
+    let m = e.mail("spam", "x").await;
+    let a = e.att(m, "att").await;
+    e.admin.order(&one(|o| { o.hide(m, None); })).await.unwrap();
+    let (_, h) = e.user("h:atthider").await;
+    let v = h.get_object(a, None).await.unwrap();
+    let hidden = v.hidden.expect("hidden");
+    assert!(hidden.get("inheritedFrom").is_none(), "the whole stays unnamed: {hidden}");
+    assert!(h.get_object(m, None).await.is_err());
+
+    let mut ids = vec![];
+    let mut o = Order::new();
+    for i in 0..=DEEP {
+        o.create(&format!("l{i}"), None, json!({format!("h:L{i}"): {"title": format!("l{i}")}}));
+        if i > 0 {
+            o.link(&format!("h:L{i}.up"), format!("l{i}").as_str(), format!("l{}", i - 1).as_str());
+        }
+    }
+    let created = e.admin.order(&o).await.unwrap().created;
+    for i in 0..=DEEP {
+        ids.push(created[&format!("l{i}")]);
+    }
+    e.admin.order(&one(|o| { o.hide(ids[0], None); })).await.unwrap();
+    let (_, r) = e.user("h:reader").await;
+    let depth = i3cm_core::catalog::HIDDEN_DEPTH;
+    assert!(r.get_object(ids[depth], None).await.is_err(), "level {depth} is hidden");
+    assert!(r.get_object(ids[depth + 1], None).await.is_ok(), "level {} is not", depth + 1);
+    let v = e.admin.get_object(ids[depth], None).await.unwrap();
+    assert_eq!(v.hidden.unwrap()["inheritedFrom"], json!(ids[0].to_string()));
+}
+
+/// The cost of hiding many objects: ten thousand hidden mails beside two thousand visible ones
+/// (and a thousand parts of hidden mails), lists and counts timed through the store, and the
+/// predicate forms compared on the type table directly.
+#[tokio::test]
+async fn many_hidden_objects_stay_cheap() {
+    let e = env().await;
+    let (hidden_n, visible_n, parts_n) = (10_000usize, 2_000usize, 1_000usize);
+    let mut mails: Vec<Uuid> = vec![];
+    for chunk in 0..(hidden_n + visible_n) / 1000 {
+        let mut o = Order::new();
+        for i in 0..1000 {
+            o.create(&format!("m{i}"), None, json!({"h:Mail": {"title": format!("m{chunk}-{i}")}}));
+        }
+        let created = e.admin.order(&o).await.unwrap().created;
+        mails.extend((0..1000).map(|i| created[&format!("m{i}")]));
+    }
+    for chunk in 0..parts_n / 500 {
+        let mut o = Order::new();
+        for i in 0..500 {
+            o.create(&format!("a{i}"), None, json!({"h:Att": {"title": "part"}}));
+            o.link("h:Att.mail", format!("a{i}").as_str(), mails[chunk * 500 + i]);
+        }
+        e.admin.order(&o).await.unwrap();
+    }
+    let db = sql().await;
+    let admin = e.store.account_by_login(e.tenant, "admin").await.unwrap();
+    // the same list before anything is hidden, for comparison
+    let (_, r0) = e.user("h:reader").await;
+    let _ = r0.list("h:Mail", &ListQuery { limit: Some(100), ..Default::default() }).await.unwrap();
+    let t = std::time::Instant::now();
+    let _ = r0.list("h:Mail", &ListQuery { limit: Some(100), ..Default::default() }).await.unwrap();
+    let list0_ms = t.elapsed().as_millis();
+    let hide: Vec<Uuid> = mails[..hidden_n].to_vec();
+    db.execute("INSERT INTO object_hidden (tenant_id, object_id, by_account) SELECT $1, unnest($2::uuid[]), $3", &[&e.tenant, &hide, &admin]).await.unwrap();
+    db.execute("ANALYZE object_hidden", &[]).await.unwrap();
+    let (_, r) = e.user("h:reader").await;
+    let _ = r.list("h:Mail", &ListQuery { limit: Some(100), ..Default::default() }).await.unwrap();
+    let t = std::time::Instant::now();
+    let n = r.list("h:Mail", &ListQuery { limit: Some(100), ..Default::default() }).await.unwrap().len();
+    let list_ms = t.elapsed().as_millis();
+    assert_eq!(n, 100);
+    let t = std::time::Instant::now();
+    let atts = r.list("h:Att", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().len();
+    let parts_ms = t.elapsed().as_millis();
+    assert_eq!(atts, 0, "every part lies under a hidden mail");
+    let t = std::time::Instant::now();
+    let found = listed(&r, "/search", &[("q", "m1"), ("all", "true")]).await.len();
+    let search_ms = t.elapsed().as_millis();
+    let _ = found;
+    // the predicate forms over the whole table: an array, a probe per row plus a hashed set of
+    // the parts, and one hashed set of everything (the form in use)
+    let tb = i3cm_store::schema::type_table(model().type_def("h:Mail").unwrap());
+    let links = "SELECT a_id, b_id FROM r_h_att_mail WHERE tenant_id=$1 AND valid_to IS NULL";
+    let all = format!("WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < 16) SELECT id FROM hd");
+    let parts = format!("WITH RECURSIVE hd(id, d) AS (SELECT l.a_id, 1 FROM object_hidden h JOIN ({links}) l ON l.b_id = h.object_id WHERE h.tenant_id=$1 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < 16) SELECT id FROM hd");
+    let forms = [
+        ("array", format!("NOT (x.object_id = ANY(ARRAY({all})))")),
+        ("probe+hashed parts", format!("NOT (EXISTS (SELECT 1 FROM object_hidden h WHERE h.tenant_id=$1 AND h.object_id=x.object_id) OR x.object_id IN ({parts}))")),
+        ("hashed all", format!("NOT (x.object_id IN ({all}))")),
+    ];
+    let mut report = format!("{hidden_n} hidden, {visible_n} visible, {parts_n} parts: list of 100 {list_ms} ms (before hiding {list0_ms} ms), list of parts {parts_ms} ms, search {search_ms} ms");
+    for (name, pred) in &forms {
+        let q = format!("SELECT count(*) FROM {tb} x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND {pred}");
+        let _ = db.query_one(&q, &[&e.tenant]).await.unwrap();
+        let t = std::time::Instant::now();
+        let c: i64 = db.query_one(&q, &[&e.tenant]).await.unwrap().get(0);
+        report.push_str(&format!("; {name}: {} ms", t.elapsed().as_millis()));
+        assert_eq!(c as usize, visible_n, "{name}");
+    }
+    println!("{report}");
+    assert!(list_ms < 2000, "{report}");
+    let plan: Vec<String> = db
+        .query(&format!("EXPLAIN SELECT count(*) FROM {tb} x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND {}", forms[2].1), &[&e.tenant])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(plan.iter().any(|l| l.contains("hashed SubPlan")), "the set is probed as a hash: {plan:?}");
 }

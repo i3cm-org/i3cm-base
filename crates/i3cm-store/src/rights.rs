@@ -259,13 +259,14 @@ impl Store {
     }
 
     /// May `me` perform `art` on type part `t` of object `id`, which lies at `places`? The same
-    /// answer as the list queries give with [`Store::rights_clause`]. A hidden object is read
-    /// only by a caller who may hide it (whatever `show_hidden` says: this is a read by id).
+    /// answer as the list queries give with [`Store::rights_clause`]. A hidden object exists only
+    /// for a caller who may hide it (whatever `show_hidden` says: this is about one object), for
+    /// every art: who may not hide it can neither read nor write it.
     pub async fn may_obj<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
         if !self.may_obj_raw(c, ctx, art, t, places, id).await? {
             return Ok(false);
         }
-        if art != Art::Read || !ctx.hides {
+        if art == Art::Hide || !ctx.hides {
             return Ok(true);
         }
         self.hidden_seen(c, ctx, id, places).await
@@ -341,9 +342,8 @@ impl Store {
 
 const ROOM: &str = "base:Room";
 
-/// How far down parts take the hidden state of their whole (references between objects of
-/// the same type nest at most a few levels; this bounds a cycle of references as well).
-const HIDDEN_DEPTH: i32 = 16;
+/// How far down parts take the hidden state of their whole (see the constant in the catalog).
+const HIDDEN_DEPTH: usize = i3cm_core::catalog::HIDDEN_DEPTH;
 
 /// The hidden state of an object: who hid it, when, for whom and why; `from` names the whole it
 /// is hidden through (a part's own state is never stored).
@@ -374,15 +374,17 @@ impl Store {
         if parts.is_empty() { None } else { Some(parts.join(" UNION ALL ")) }
     }
 
-    /// `ARRAY(…)`: every hidden object of tenant `$1`, the parts of hidden wholes included. An
-    /// uncorrelated subquery: evaluated once per statement, an index lookup that finds nothing in
-    /// a tenant without hidden objects.
-    pub(crate) fn hidden_ids_sql(&self) -> String {
+    /// Condition: object `x` of tenant `$1` is hidden, itself or through a whole. The set of
+    /// hidden objects (the parts below hidden wholes included) is an uncorrelated subquery:
+    /// Postgres builds it once per statement and probes it as a hash per row (measured with ten
+    /// thousand hidden objects: faster than a probe of `object_hidden` per row, and far faster
+    /// than `= ANY` of an array, which compares each row with every element).
+    pub(crate) fn is_hidden_sql(&self) -> String {
         match self.part_links_sql() {
-            None => "ARRAY(SELECT h.object_id FROM object_hidden h WHERE h.tenant_id=$1)".to_string(),
+            None => "x.object_id IN (SELECT h.object_id FROM object_hidden h WHERE h.tenant_id=$1)".to_string(),
             Some(links) => format!(
-                "ARRAY(WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 \
-                 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < {HIDDEN_DEPTH}) SELECT DISTINCT id FROM hd)"
+                "x.object_id IN (WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 \
+                 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < {HIDDEN_DEPTH}) SELECT id FROM hd)"
             ),
         }
     }
@@ -394,11 +396,24 @@ impl Store {
         if !a.read || !ctx.hides {
             return Ok(String::new());
         }
-        let not_hidden = format!("NOT (x.object_id = ANY({}))", self.hidden_ids_sql());
+        let not_hidden = format!("NOT ({})", self.is_hidden_sql());
         if !ctx.show_hidden || !ctx.subject.holds_anywhere(Art::Hide) {
             return Ok(format!(" AND {not_hidden}"));
         }
-        let may = self.may_hide_sql(ctx, &a.t, params)?;
+        let mut may = self.may_hide_sql(ctx, &a.t, params)?;
+        // a carrier lists hidden objects only of the types its caller may hide
+        if let Some(limit) = &ctx.hide_limit {
+            if !limit.iter().any(|t| t == i3cm_core::catalog::ANY) {
+                let mut names: Vec<String> = limit.iter().filter(|t| self.model.type_def(t).is_some()).flat_map(|t| self.model.subtypes_closure(t)).collect();
+                names.sort();
+                names.dedup();
+                params.push(Box::new(names));
+                may = format!(
+                    "({may} AND EXISTS (SELECT 1 FROM object_type lt WHERE lt.tenant_id=x.tenant_id AND lt.object_id=x.object_id AND lt.type_name = ANY(${}) AND lt.valid_to IS NULL AND lt.deleted_at IS NULL))",
+                    params.len()
+                );
+            }
+        }
         Ok(format!(" AND ({not_hidden} OR {may})"))
     }
 
@@ -441,6 +456,25 @@ impl Store {
             1 => out.pop().unwrap(),
             _ => format!("({})", out.join(" OR ")),
         })
+    }
+
+    /// Whether a list of the caller takes in a hidden object carrying `types` (whether the caller
+    /// may see it is asked by the read): with `hidden=true`, and for a carrier only of the types
+    /// its caller may hide.
+    pub(crate) fn lists_hidden<'t>(&self, ctx: &Ctx, mut types: impl Iterator<Item = &'t str>) -> bool {
+        if !ctx.show_hidden {
+            return false;
+        }
+        match &ctx.hide_limit {
+            None => true,
+            Some(l) if l.iter().any(|t| t == i3cm_core::catalog::ANY) => true,
+            Some(l) => types.any(|t| l.iter().any(|w| self.model.is_a(t, w))),
+        }
+    }
+
+    /// Whether tenant `tenant` has hidden objects now (one index probe).
+    pub async fn tenant_hides<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<bool> {
+        Ok(c.query_one("SELECT EXISTS (SELECT 1 FROM object_hidden WHERE tenant_id=$1)", &[&tenant]).await.map_err(db)?.get(0))
     }
 
     /// Whether object `id` is hidden, itself or through a whole (the nearest one counts), and
@@ -922,7 +956,7 @@ impl Store {
                     // nothing is hidden in the tenant
                     return Ok(if *yes { "false".to_string() } else { "true".to_string() });
                 }
-                format!("{}(x.object_id = ANY({}))", if *yes { "" } else { "NOT " }, self.hidden_ids_sql())
+                format!("{}({})", if *yes { "" } else { "NOT " }, self.is_hidden_sql())
             }
             Filter::HasContent(yes) => {
                 let guard = self.content_guard(q, params)?.map(|r| format!("{r} AND ")).unwrap_or_default();

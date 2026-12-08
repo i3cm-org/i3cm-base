@@ -41,11 +41,17 @@ leader of one team). Profiles come with the modules (`profiles` in `module.ts`) 
 - `derive`: write derived texts (renderings, OCR), also on a frozen object. It allows nothing
   else. Workers that write such texts for objects that get frozen need it from the start: `write`
   writes derived texts only until the object is frozen.
-- `hide`: hide an object with its parts and show it again, and see hidden objects (by id always,
-  in lists and search with `?hidden=true`). For everyone without it, a hidden object behaves as
-  if they could not read it, wherever it shows. Hiding keeps the object, its versions and its
-  placements; a frozen object can be hidden too. A module such as `mail` gives this right to a
-  profile for reviewing spam; the kernel only provides the mechanism.
+- `hide`: hide an object with its parts and show it again, and see the hidden objects one may
+  hide (by id always, in lists and search with `?hidden=true`). For everyone else, a hidden object
+  behaves as if they could not read it: they neither see nor change it. Hiding keeps the object,
+  its versions and its placements; a frozen object can be hidden too. `*` includes `hide`:
+  `base:admin` and every profile with `*` on a type may hide objects of that type and see hidden
+  ones. A module can give this right to a profile, for example one for reviewing spam; the kernel
+  only provides the mechanism. Profiles come from the modules, so a tenant administrator cannot
+  add `hide` to one. To let someone review hidden objects, assign a profile that holds `hide` on
+  the types concerned (a module profile that holds `hide`, or one with `*`) at the room where the
+  objects lie, as with any assignment (see below). The right acts like the others: only on those
+  types and only downwards from that room.
 - `history`: read earlier versions. `base:admin` holds it; it is not yet enforced on reads of
   versions.
 

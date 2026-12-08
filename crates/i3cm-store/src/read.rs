@@ -350,9 +350,16 @@ impl Store {
         let path = st.places.clone();
         // a hidden object (as it is now, also when read at an earlier version) exists only for a
         // caller who may hide it
-        let hidden = if ctx.hides { self.hidden_of(c, ctx, id).await? } else { None };
+        let mut hidden = if ctx.hides { self.hidden_of(c, ctx, id).await? } else { None };
         if hidden.is_some() && !self.may_hide(c, ctx, id, &path, &types_of(c, ctx.tenant, id, None).await?).await? {
             return Err(nf());
+        }
+        // the whole it is hidden through is named only to a caller who may read the whole
+        if let Some(h) = hidden.as_mut()
+            && let Some(w) = h.from
+            && !self.readable_on(c, ctx, w).await?
+        {
+            h.from = None;
         }
         let mut set = types_of(c, ctx.tenant, id, at).await?;
         set.retain(|t, _| !ctx.inactive.contains(i3cm_core::Model::module_of(t)));
@@ -769,12 +776,11 @@ impl Store {
         Ok((refs_out, truncated))
     }
 
-    /// Whether the caller can read the object at all.
     /// Whether the caller can read the object at all, as an entry of a list (a hidden object
     /// only with `hidden=true`).
     async fn readable<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
         match self.view(c, ctx, id, None, "en").await {
-            Ok(v) => Ok(!v.deleted && (v.hidden.is_none() || ctx.show_hidden)),
+            Ok(v) => Ok(!v.deleted && (v.hidden.is_none() || self.lists_hidden(ctx, v.types.iter().map(|t| t.type_name.as_str())))),
             Err(e) if e.kind == i3cm_core::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
@@ -815,7 +821,7 @@ impl Store {
     /// the list does not ask for hidden objects (`hidden=true`).
     pub(crate) async fn summary<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, lang: &str) -> Result<Option<Summary>> {
         match self.view(c, ctx, id, None, lang).await {
-            Ok(v) if !v.deleted && (v.hidden.is_none() || ctx.show_hidden) => Ok(Some(Summary {
+            Ok(v) if !v.deleted && (v.hidden.is_none() || self.lists_hidden(ctx, v.types.iter().map(|t| t.type_name.as_str()))) => Ok(Some(Summary {
                 id,
                 display_name: self.main_type(&v.types).map(|t| t.display_name.clone()).unwrap_or_default(),
                 types: v.types.iter().map(|t| t.type_name.clone()).collect(),

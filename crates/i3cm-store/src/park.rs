@@ -123,7 +123,13 @@ impl Store {
         let k = Self::park_ctx(ctx);
         let mut objects = vec![];
         for id in ids {
-            objects.push(self.view(&**c, &k, id, None, lang).await?);
+            // a list: a hidden object only with `hidden=true` and only for who may see it
+            match self.view(&**c, &k, id, None, lang).await {
+                Ok(v) if v.hidden.is_none() || self.lists_hidden(&k, v.types.iter().map(|t| t.type_name.as_str())) => objects.push(v),
+                Ok(_) => {}
+                Err(e) if e.error_id == "object.not_found" && k.hides => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(ParkPage { module: module.to_string(), room, objects, next })
     }

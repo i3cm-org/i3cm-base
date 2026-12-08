@@ -31,6 +31,9 @@ pub struct Ctx {
     /// Lists, searches and counts take in the hidden objects the caller may see (`hidden=true`);
     /// otherwise they leave out every hidden object. Reads by id are not affected.
     pub show_hidden: bool,
+    /// A carrier reached with `impersonate` lists hidden objects only of the types the calling
+    /// identity may hide (`Some`); `None`: no limit beyond the carrier's own rights.
+    pub hide_limit: Option<Vec<String>>,
     /// What the current order brings beyond its operations: locks it holds, expected versions,
     /// its idempotency key.
     pub order: OrderCtx,
@@ -255,7 +258,7 @@ impl Store {
             .unwrap_or((false, None, None, false));
         let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
-        Ok(Ctx { tenant, subject, root, inactive, development, time_zone, search_configs, hides, show_hidden: false, order: Default::default() })
+        Ok(Ctx { tenant, subject, root, inactive, development, time_zone, search_configs, hides, show_hidden: false, hide_limit: None, order: Default::default() })
     }
 
     /// Modules of the catalog that are neither default (in this tenant) nor activated in the tenant.

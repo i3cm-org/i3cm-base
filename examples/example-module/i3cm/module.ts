@@ -69,6 +69,8 @@ export const operations: OperationDef[] = [
   { name: "orderRaw" },
   /** Runs the order it is given as the module's carrier. */
   { name: "orderAsSystem", impersonates: ["system"] },
+  /** Queries notes as the module's carrier (one page of ids). */
+  { name: "queryAsSystem", impersonates: ["system"] },
   { name: "orderIgnore" },
   { name: "onAttached" },
   { name: "onNoteDelete" },

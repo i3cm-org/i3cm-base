@@ -809,6 +809,7 @@ impl Exec<'_> {
             .query("SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &want])
             .await
             .map_err(db)?;
+        self.refresh_hides().await?;
         if rows.len() < want.len() {
             let found: BTreeSet<Uuid> = rows.iter().map(|r| r.get(0)).collect();
             let missing = want.iter().find(|i| !found.contains(i)).copied().unwrap_or_default();
@@ -1188,8 +1189,8 @@ impl Exec<'_> {
         let n = self
             .tx
             .execute(
-                "INSERT INTO object_hidden (tenant_id, object_id, by_account, on_behalf_of, reason, txn) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
-                &[&tenant, &id, &me, &behalf, &reason, &self.txn],
+                "INSERT INTO object_hidden (tenant_id, object_id, by_account, on_behalf_of, reason) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+                &[&tenant, &id, &me, &behalf, &reason],
             )
             .await
             .map_err(db)?;
@@ -1224,7 +1225,14 @@ impl Exec<'_> {
     /// The rooms an existing, not deleted object lies in, and per room its ancestors.
     async fn live(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Vec<Uuid>>)> {
         match state_of(self.tx, self.tenant(), id, None).await? {
-            Some(st) if st.deleted.is_none() => Ok((st.rooms, st.places)),
+            // a hidden object exists only for a caller who may hide it: whatever the operation,
+            // the others get the answer for an unknown id
+            Some(st) if st.deleted.is_none() => {
+                if self.ctx.hides && !self.new_objects.contains(&id) && !self.store.hidden_seen(self.tx, self.ctx, id, &st.places).await? {
+                    return Err(not_found(id));
+                }
+                Ok((st.rooms, st.places))
+            }
             _ => Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string())),
         }
     }
@@ -1425,6 +1433,16 @@ impl Exec<'_> {
     /// Hold existing objects at lookup ends until commit (shared row lock: they cannot be deleted
     /// meanwhile) without giving them a version; they count for the cardinality checks at the
     /// end of the order. A write lock of someone else on them does not stop the link.
+    /// The context was loaded before the order (and it may have waited for a lock): while it says
+    /// the tenant hides nothing, ask again after each lock, so an object hidden meanwhile is not
+    /// written or read as visible. A stale `true` only costs a lookup.
+    async fn refresh_hides(&mut self) -> Result<()> {
+        if !self.ctx.hides {
+            self.ctx.hides = self.store.tenant_hides(self.tx, self.tenant()).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn hold(&mut self, ids: &[Uuid], strict: bool) -> Result<()> {
         let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
         want.sort();
@@ -1443,6 +1461,7 @@ impl Exec<'_> {
             "SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR SHARE"
         };
         let rows = self.tx.query(sql, &[&tenant, &want]).await.map_err(db)?;
+        self.refresh_hides().await?;
         if rows.len() < want.len() {
             return Err(BaseError::not_found("object.not_found", "object not found"));
         }
