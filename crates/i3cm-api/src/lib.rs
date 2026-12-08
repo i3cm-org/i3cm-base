@@ -8,6 +8,7 @@ pub mod describe;
 pub mod dev;
 mod icons;
 mod files;
+pub mod operator;
 pub mod pages;
 pub mod session;
 pub mod wopi;
@@ -48,6 +49,7 @@ impl IntoResponse for ApiError {
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             ErrorKind::TooMany => StatusCode::TOO_MANY_REQUESTS,
+            ErrorKind::Forbidden => StatusCode::FORBIDDEN,
         };
         let mut e = self.0;
         // every error names the next step: the kernel's table fills what the code left open
@@ -91,6 +93,10 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
         None => session::cookie_token(h).ok_or_else(|| BaseError::new(ErrorKind::Unauthenticated, "auth.missing_token", "bearer token or device cookie required"))?,
     };
     let auth = s.authenticate(&token).await?;
+    // an operator session counts only at the operator routes
+    if auth.kind == i3cm_store::operator::SESSION_KIND {
+        return Err(BaseError::new(ErrorKind::Unauthenticated, "auth.operator_session", "an operator session is valid only at /v1/operator/session, /v1/operator/tenants and /v1/operator/ui/pages").into());
+    }
     let mut ctx = s.ctx(auth.tenant, auth.account).await?;
     ctx.show_hidden = h.contains_key(SHOW_HIDDEN);
     // the account asks itself (not module code in its name)
@@ -205,8 +211,20 @@ struct Mods {
     rt: Option<i3cm_wasm::Runtime>,
 }
 
+/// What this kernel offers, for tools that start or drive it (`GET /v1/version`): `solo-http`
+/// (sign-in over local HTTP on a single-user installation), `cli-out` (`--out` of the command
+/// line), `operator-tenant` (operator tenant, `base:operator`, operator sessions), `ui-pages`
+/// (`GET /v1/ui/pages`).
+pub const FEATURES: &[&str] = &["cli-out", "operator-tenant", "solo-http", "ui-pages"];
+
 /// The API with the WebAssembly runtime for module operations and hooks.
 pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
+    router_full(store, rt, None)
+}
+
+/// The API with module code and the operator routes a person reaches; `operator_secret`: the
+/// operator secret (`I3CM_OPERATOR_TOKEN`), accepted there too.
+pub fn router_full(store: Store, rt: Option<i3cm_wasm::Runtime>, operator_secret: Option<String>) -> Router {
     let mods = Router::new()
         .route("/v1/orders", post(mod_order))
         .route("/v1/modules", get(modules))
@@ -229,10 +247,13 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .with_state(store.clone())
         .layer(axum::extract::DefaultBodyLimit::max((i3cm_store::wopi::MAX_FILE_BYTES + 1) as usize))
         .layer(axum::middleware::from_fn(wopi::refuse_too_large));
+    let ops = operator::router(store.clone(), operator_secret);
     base_router(store)
         .merge(mods)
         .merge(wopi_files)
+        .merge(ops)
         .layer(axum::middleware::from_fn(session::require_request_header))
+        .layer(axum::middleware::from_fn(session::solo_guard))
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn(localize_hints))
         .layer(axum::middleware::from_fn(hidden_param))
@@ -365,7 +386,7 @@ fn base_router(store: Store) -> Router {
         .route("/skill.zip", get(|| async { ([(header::CONTENT_TYPE, "application/zip")], describe::skill_zip()) }))
         .route("/v1/ui/modules/{*path}", get(module_ui_file))
         .route("/v1/ui/pages", get(ui_pages))
-        .route("/v1/version", get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION"), "revision": env!("I3CM_REV")})) }))
+        .route("/v1/version", get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION"), "revision": env!("I3CM_REV"), "features": FEATURES})) }))
         .route("/v1/catalog", get(catalog))
         .route("/v1/objects", post(create))
         .route("/v1/objects/batch", post(objects_batch))

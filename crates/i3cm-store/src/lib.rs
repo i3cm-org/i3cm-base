@@ -16,6 +16,7 @@ pub mod leases;
 pub mod context;
 pub mod defaultview;
 pub mod drones;
+pub mod operator;
 pub mod order;
 pub mod park;
 pub mod pages;
@@ -125,6 +126,19 @@ pub struct Auth {
     pub account: uuid::Uuid,
     pub token: uuid::Uuid,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// `bearer` (a token), `device` (the cookie of a signed-in browser) or `operator` (an
+    /// operator session, valid only at operator routes).
+    pub kind: String,
+    /// The token was issued by a request signed in through a browser session, or by a token
+    /// that was (never valid at operator routes).
+    pub from_session: bool,
+}
+
+impl Auth {
+    /// Whether tokens issued by this request count as made in a browser session.
+    pub fn taints(&self) -> bool {
+        self.kind == "device" || self.from_session
+    }
 }
 
 /// The zone `today()` is the calendar day of (see [`i3cm_core::i18n::Zone`]).
@@ -460,7 +474,9 @@ impl Store {
             .query_opt(
                 "SELECT tenant_id, account, id, expires_at, revoked_at IS NOT NULL, expires_at IS NOT NULL AND expires_at <= now(), \
                  last_used IS NULL OR last_used < now() - interval '1 minute', \
-                 coalesce(last_used, created_at) < now() - interval '90 days' FROM token WHERE hash=$1",
+                 coalesce(last_used, created_at) < now() - interval '90 days', kind, from_session, \
+                 parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM token p WHERE p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())) \
+                 FROM token WHERE hash=$1",
                 &[&hash],
             )
             .await
@@ -471,6 +487,10 @@ impl Store {
         }
         if row.get::<_, bool>(5) {
             return Err(unauth("auth.expired_token", "the token has expired"));
+        }
+        if row.get::<_, bool>(10) {
+            // an operator session ends with the token it was opened with
+            return Err(unauth("auth.revoked_token", "the token this session was opened with was revoked or has expired"));
         }
         if row.get::<_, bool>(7) {
             // unused for 90 days: the token lapses
@@ -485,7 +505,7 @@ impl Store {
         if row.get::<_, bool>(6) {
             c.execute("UPDATE token SET last_used=now() WHERE id=$1", &[&id]).await.map_err(db)?;
         }
-        Ok(Auth { tenant: tenant_id, account, token: id, expires_at: row.get(3) })
+        Ok(Auth { tenant: tenant_id, account, token: id, expires_at: row.get(3), kind: row.get(8), from_session: row.get(9) })
     }
 
     /// Load the request context for an account; a deactivated or deleted account cannot act

@@ -26,6 +26,8 @@ pub const INVITE_TTL_MAX_HOURS: i64 = 720;
 pub const DEVICES_MAX: i64 = 20;
 /// Longest lifetime of a device token in days.
 pub const DEVICE_TTL_DAYS: i64 = 365;
+/// The beginning of every invitation secret (a claim begins with `clm_`).
+pub const INVITATION_PREFIX: &str = "inv_";
 /// Longest device name.
 pub const DEVICE_NAME_MAX: usize = 100;
 
@@ -82,7 +84,7 @@ pub struct DeviceInfo {
 fn new_secret() -> Result<String> {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
-    Ok(format!("inv_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)))
+    Ok(format!("{INVITATION_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)))
 }
 
 fn check_invite_ttl(hours: Option<i64>) -> Result<i64> {
@@ -239,9 +241,14 @@ impl Store {
             .map_err(db)?;
         let Some(row) = row else {
             let why = tx
-                .query_opt("SELECT used_at IS NOT NULL, revoked_at IS NOT NULL, expires_at <= now() FROM invitation WHERE hash=$1", &[&hash])
+                .query_opt("SELECT used_at IS NOT NULL, revoked_at IS NOT NULL, expires_at <= now(), claim FROM invitation WHERE hash=$1", &[&hash])
                 .await
                 .map_err(db)?;
+            // a claim (a secret of `i3cm claim new`, or anything that is no invitation secret)
+            // fails alike, whatever the reason
+            if !secret.trim().starts_with(INVITATION_PREFIX) || why.as_ref().is_some_and(|r| r.get::<_, bool>(3)) {
+                return Err(crate::operator::claim_invalid());
+            }
             let unauth = |id: &str, d: &str| BaseError::new(ErrorKind::Unauthenticated, id, d);
             return Err(match why.map(|r| state_of(r.get(0), r.get(1), r.get(2))) {
                 Some("used") => unauth("invitation.used", "this invitation was already redeemed"),

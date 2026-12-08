@@ -6,7 +6,7 @@
 
 /// Errors raised only by the operator's command line (`i3cm-server …`); their hints speak of
 /// commands, all others of requests and the user interface.
-pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required", "repair.bad_room"];
+pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required", "repair.bad_room", "operator.exists"];
 
 /// The table: error id → next step.
 pub const HINTS: &[(&str, &str)] = &[
@@ -35,6 +35,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("auth.expired_token", "sign in again or ask for a new token"),
     ("auth.invalid_token", "send a valid token as Authorization: Bearer <token>"),
     ("auth.missing_token", "send a token as Authorization: Bearer <token>"),
+    ("auth.operator_session", "use the operator session only at /v1/operator/session, /v1/operator/tenants and /v1/operator/ui/pages; for anything else send your own token or sign in"),
     ("auth.request_header_missing", "send X-I3cm-Request: 1 with requests that change something when signed in by the device cookie"),
     ("auth.revoked_token", "this token was revoked; ask for a new one"),
     ("auth.unused_token", "use the token once before it expires, or ask for a new one"),
@@ -182,6 +183,14 @@ pub const HINTS: &[(&str, &str)] = &[
     ("object.not_found", "check the id; you may lack read access to the object"),
     ("objects.too_many", "ask for fewer objects in one request"),
     ("operator.bad_request", "send the fields the operator request expects"),
+    ("operator.exists", "the instance has its operator tenant already; give more people base:operator there instead of creating a second one"),
+    ("operator.last", "give another active person base:operator in the operator tenant first, then repeat the request"),
+    ("operator.no_tenant", "the operator creates the operator tenant of the instance first; until then this part is not available"),
+    ("operator.session_required", "open an operator session with POST /v1/operator/session and your own token, then send it as Authorization: Bearer <session>"),
+    ("claim.bad_hash", "give the SHA-256 the future administrator's claim command printed: 64 hexadecimal digits, a new one for every tenant"),
+    ("claim.invalid", "make a new secret with the claim command and ask the operator for a new claim of the tenant with its hash (POST /v1/operator/tenants/{id}/claim); a claim is redeemed once within 7 days"),
+    ("claim.redeemed", "a claim of this tenant was redeemed already, or it was created without one: its administrators invite people"),
+    ("signin.not_local", "open the installation on this machine (http://localhost); people sign in over plain HTTP only from here"),
     ("operator.install_note", "the installation is in force after the next start of the server"),
     ("order.bad_expect", "use the id and _version of an object read earlier"),
     ("order.bad_local", "give the object another ref; this name is reserved"),

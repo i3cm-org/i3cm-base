@@ -873,9 +873,9 @@ async fn operator_lists_the_operator_pages() {
     let http = reqwest::Client::new();
     let r = http.get(format!("http://{addr}/v1/operator/ui/pages")).bearer_auth("wrong").send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
-    // a tenant token is no operator secret
+    // a token of a tenant that is not the operator tenant opens no operator route
     let r = http.get(format!("http://{addr}/v1/operator/ui/pages")).bearer_auth(&env.init.token).send().await.unwrap();
-    assert_eq!(r.status().as_u16(), 401);
+    assert_eq!(r.status().as_u16(), 404);
     let r = http.get(format!("http://{addr}/v1/operator/ui/pages")).bearer_auth("o".repeat(40)).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let v: Value = r.json().await.unwrap();

@@ -32,6 +32,8 @@ pub enum ErrorKind {
     Unavailable,
     /// Too many requests of one account in a short time (429).
     TooMany,
+    /// Refused for where the request comes from, whoever sends it (403).
+    Forbidden,
 }
 
 impl BaseError {

@@ -27,8 +27,13 @@ works; a setup that mounts the binaries elsewhere calls them by their full path.
 
 ```sh
 docker compose -f deploy/compose.yaml up -d --build
+docker compose -f deploy/compose.yaml exec server i3cm-server init-tenant ops --operator --admin <you>
 docker compose -f deploy/compose.yaml exec server i3cm-server init-tenant acme
 ```
+
+On a new instance, create the operator tenant first (`--operator`), then the tenants for business
+data. The operator tenant is where you work as the operator: its first person holds `base:operator`
+([tenants-and-modules.md](tenants-and-modules.md#the-operator-tenant)).
 
 Each release from 0.12.1 on also publishes the image as `ghcr.io/i3cm-org/i3cm-base:<version>`
 (linux/amd64), signed with cosign; check it with cosign v2 (v3 looks for the signature
@@ -51,18 +56,20 @@ local `GET /health`); compose restarts the server unless it was stopped.
 The database is PostgreSQL 14 or later (the compose file ships 17). On an older server the start
 fails while the schema is set up: its triggers are written with `CREATE OR REPLACE TRIGGER`.
 
-`init-tenant` prints a start token for the login `admin` that is valid for one day. A token issued
+`init-tenant` prints a start token for the login `admin` that is valid for one day (with `--out <file>`
+it goes into a new file with mode 0600 instead). A token issued
 with it over the API (`POST /v1/tokens`) never outlives it; a lasting token comes from the command
 line: `i3cm-server create-token <tenant> <login>` (see [tokens-backup-fuse.md](tokens-backup-fuse.md)). The server listens on port 8480.
 TLS belongs to a reverse proxy in front of it.
 
 People sign in through invitations, not tokens. The first administrator gets the first link from the
-command line, `i3cm-server invite <tenant> <login> [--ttl <hours>]`; set `I3CM_PUBLIC_URL` to the
+command line, `i3cm-server invite <tenant> <login> [--ttl <hours>] [--out <file>]`; set `I3CM_PUBLIC_URL` to the
 address of the web interface (for example `https://erp.example.org`) so that links are complete. The
 link is valid once; the browser that opens it keeps a device cookie with the `Secure` flag, so the web
-interface must be reached over HTTPS. Only for a development instance on plain HTTP, set
-`I3CM_DEV_HTTP=1`: cookies of development tenants then go without `Secure` (the server warns at start;
-never on a production instance). Redeeming is limited per source address. Behind a proxy, name the
+interface must be reached over HTTPS. There are two exceptions. On a development instance on plain
+HTTP, set `I3CM_DEV_HTTP=1`: cookies of development tenants then go without `Secure` (the server
+warns at start; never on a production instance). On a single-user installation over local HTTP,
+cookies of every tenant go without `Secure` ([below](#single-user-installation)). Redeeming is limited per source address. Behind a proxy, name the
 proxy in `I3CM_TRUSTED_PROXIES` (addresses or CIDR ranges, for compose the network of the web
 container, e.g. `172.16.0.0/12`): only from there does the server believe the `X-Real-IP` the bundled
 nginx sets; otherwise every request counts for the proxy's own address.
@@ -77,6 +84,47 @@ from the host through the UI port, e.g.
 
 Without Docker, build with `cargo build --release -p i3cm-server -p i3cm-cli` and the catalog with
 `make catalog`, then run `i3cm-server serve` with the settings from [configuration.md](configuration.md).
+
+## Single-user installation
+
+A single-user installation is an ordinary instance reached only from its own machine; it differs
+from a backend in configuration, not in kind, and checks module signatures like any other. With
+`I3CM_PUBLIC_URL=http://localhost:8480` (or `http://127.0.0.1`, with or without port) people of every
+tenant sign in over plain HTTP: the device cookie goes without `Secure` (feature `solo-http` in
+`GET /v1/version`). `I3CM_ALLOW_DEVELOPMENT` and `I3CM_DEV_HTTP` are not needed for it.
+
+* A sign-in by the cookie, and redeeming an invitation (whatever else the request carries), counts
+  only when two things hold. First, the `Host` header is `localhost`, `127.0.0.1` or `[::1]` (with or
+  without port). Second, the connection comes from an allowed peer:
+  * with `I3CM_SOLO_PEERS` set: from those addresses or networks (comma separated; entries that
+    do not parse allow nothing; `*` allows any peer, on purpose);
+  * without it, outside a container: from loopback;
+  * without it, inside a container (the server looks for `/.dockerenv` or `/run/.containerenv`):
+    from nowhere. The server cannot tell this machine from others there, so it refuses and says
+    so at start.
+
+  Anything else answers `403 signin.not_local`. Other requests with a token do not depend on
+  `Host`.
+* **In a container, publish the port on loopback only** and name where its connections arrive
+  from:
+
+  ```sh
+  docker run -p 127.0.0.1:8480:8480 -e I3CM_PUBLIC_URL=http://localhost:8480 \
+    -e I3CM_SOLO_PEERS=172.16.0.0/12 … ghcr.io/i3cm-org/i3cm-base:<version>
+  ```
+
+  With Docker's default port forwarding every connection through the published port arrives from
+  the bridge gateway (`172.17.0.1` on the default bridge; a compose network has its own address in
+  `172.16.0.0/12`). `I3CM_SOLO_PEERS` therefore narrows which networks may reach the server; it
+  does not tell this machine from another one. The binding to `127.0.0.1` is the guard that counts.
+* **A proxy in front** (the web container of `compose.ui.yaml`, a reverse proxy on the host) makes
+  every connection come from the proxy, so the peer check sees only the proxy. Bind the proxy to
+  `127.0.0.1` as well; the server cannot check anything behind it.
+* The server does not bind to loopback itself: keep its port unreachable from the network
+  (`i3cm-start` binds it to loopback). The server warns about this at start.
+* The `Host` header is no security boundary. It keeps a browser from being led to the installation
+  under another name; whoever reaches the port from the network sets it as they like, and if the
+  port is open by mistake, sign-in and cookies cross the network unencrypted.
 
 ## Development instance
 
@@ -266,6 +314,16 @@ Checks that became stricter (a module that passed before may be refused on insta
   carrier and does not name them answers `rights.denied` until it is updated.
 - **0.12:** ending the parent link of a room no longer takes it out of the tree: the room stays
   where it is. `room.has_parent` is gone: linking a new parent, or `move` on the room, moves it.
+- **0.12.3:** the first start adds a flag to tenants (the operator tenant), to invitations (claims)
+  and two to tokens (made in a browser session; the token an operator session was opened with).
+  An instance has no operator tenant until you create one with `init-tenant <name> --operator`;
+  nothing else changes for existing tenants. Once it exists, **do not run older servers beside the
+  new ones**: they issue tokens without the mark that keeps tokens made in a browser away from the
+  operator routes.
+- **0.12.3:** a tenant token at `GET /v1/operator/ui/pages` answers 404 `rights.denied` instead of
+  401, and the route exists without `I3CM_OPERATOR_TOKEN` (for people holding `base:operator`). A
+  redeem secret that is not an invitation (`inv_…`) answers 409 `claim.invalid` instead of 401
+  `invitation.unknown`.
 - **0.12.2:** the module sync records the modules, profiles and the rooms and carriers modules
   brought as objects (`base:Module`, `base:Profile`, `base:Registered`). The first sync of each
   tenant after the upgrade writes them (the catalog changed, so every tenant is synced at the
@@ -474,7 +532,7 @@ log ends with a line `ready` that names address, version and revision.
 
 ## Checking an instance
 
-* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version and source revision (also `i3cm-server --version`).
+* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (`cli-out`, `operator-tenant`, `solo-http`, `ui-pages`).
 * `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE), and
   the placements written by placement rules and by parts following their wholes since the start
   (`placementMovements`).

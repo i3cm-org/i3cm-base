@@ -556,12 +556,12 @@ impl Store {
             .map_err(db)?
             .get(0);
         let inactive = self.inactive_modules(&**c, tenant).await?;
-        let development: bool = c
-            .query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant])
+        let (development, operator): (bool, bool) = c
+            .query_opt("SELECT development, operator FROM tenant WHERE id=$1", &[&tenant])
             .await
             .map_err(db)?
-            .map(|r| r.get(0))
-            .unwrap_or(false);
+            .map(|r| (r.get(0), r.get(1)))
+            .unwrap_or((false, false));
         Ok(Ctx {
             tenant,
             subject: i3cm_core::rights::Subject {
@@ -578,6 +578,7 @@ impl Store {
             root,
             inactive,
             development,
+            operator,
             time_zone: None,
             search_configs: None,
             hides: false,

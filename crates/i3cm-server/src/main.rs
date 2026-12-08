@@ -108,9 +108,15 @@ enum Cmd {
         /// Development tenant (studio); only if the operator allows it with I3CM_ALLOW_DEVELOPMENT=true
         #[arg(long)]
         development: bool,
+        /// The operator tenant of the instance (one at most): its first person also holds base:operator
+        #[arg(long, conflicts_with = "development")]
+        operator: bool,
         /// Time zone of the tenant (IANA name such as Europe/Berlin); default: I3CM_TIMEZONE
         #[arg(long)]
         time_zone: Option<String>,
+        /// Write the admin token to this file (mode 0600, never overwritten) instead of the output
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Issue a token for an existing login; prints token and expiry
     CreateToken {
@@ -119,6 +125,9 @@ enum Cmd {
         /// Lifetime in days (default 90, at most 365)
         #[arg(long)]
         ttl: Option<i64>,
+        /// Write the token to this file (mode 0600, never overwritten); the output names id and expiry only
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Invite a person account (the first administrator, a person who lost all devices); prints the
     /// one-time sign-in link (base: I3CM_PUBLIC_URL)
@@ -128,7 +137,14 @@ enum Cmd {
         /// Lifetime in hours (default 72, at most 720)
         #[arg(long)]
         ttl: Option<i64>,
+        /// Write the link to this file (mode 0600, never overwritten); the output names id and expiry only
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
+    /// A new claim for a tenant created through the operator routes whose claim nobody redeemed
+    /// (expired or lost): the open claims end; prints the new expiry. HASH: the SHA-256 the future
+    /// administrator printed with `i3cm claim new`
+    NewClaim { tenant: String, hash: String },
     /// What the operator may add (online office, tools for drones): writes Compose overlays and
     /// settings, starts nothing
     Offers {
@@ -279,6 +295,56 @@ enum WorkerCmd {
     },
 }
 
+/// `--out`: the secret goes into a temporary file (mode 0600) beside the target, which is linked
+/// to the target only once it is written completely; an existing target is never overwritten,
+/// and a command that fails leaves nothing behind.
+struct SecretFile {
+    path: PathBuf,
+    tmp: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl SecretFile {
+    fn create(path: &std::path::Path) -> Result<SecretFile> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let exists = || anyhow::anyhow!("{} exists: it is not overwritten; name a new file or remove it first", path.display());
+        if path.symlink_metadata().is_ok() {
+            return Err(exists());
+        }
+        let name = path.file_name().ok_or_else(|| anyhow::anyhow!("{}: name a file", path.display()))?.to_string_lossy().to_string();
+        let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| anyhow::anyhow!("cannot create a file beside {}: {e}", path.display()))?;
+        Ok(SecretFile { path: path.to_path_buf(), tmp, file: Some(file) })
+    }
+
+    /// Write the secret (one line) and put the file in place. When that fails, nothing is left
+    /// behind and the secret is lost: the error says how to get a new one.
+    fn write(mut self, secret: &str, again: &str) -> Result<PathBuf> {
+        use std::io::Write;
+        let res = (|| -> std::io::Result<()> {
+            let f = self.file.as_mut().expect("open");
+            f.write_all(secret.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            // a link does not replace an existing file (a rename would)
+            std::fs::hard_link(&self.tmp, &self.path)
+        })();
+        match res {
+            Ok(()) => Ok(self.path.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(anyhow::anyhow!("{} appeared meanwhile and is not overwritten; the secret was not saved: {again}", self.path.display())),
+            Err(e) => Err(anyhow::anyhow!("writing {} failed ({e}); the secret was not saved: {again}", self.path.display())),
+        }
+    }
+}
+
+impl Drop for SecretFile {
+    /// The temporary file goes in any case (after a successful write the target keeps the content).
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
 /// Use the data directory for content and uploads.
 fn with_data(store: i3cm_store::Store, dir: &std::path::Path) -> Result<i3cm_store::Store> {
     store.with_files(dir).map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))
@@ -418,6 +484,17 @@ async fn main() -> Result<()> {
             if i3cm_api::session::dev_http() {
                 tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
             }
+            let solo = i3cm_api::session::solo();
+            if solo.on {
+                tracing::warn!(
+                    "I3CM_PUBLIC_URL is a local http address (solo-http): people sign in over plain HTTP from this machine only; the server does not bind to loopback itself, keep its port unreachable from the network (publish it as 127.0.0.1:8480:8480; i3cm-start does)"
+                );
+                if solo.container && solo.peers.is_none() {
+                    tracing::warn!(
+                        "solo-http in a container without I3CM_SOLO_PEERS: every sign-in through the browser is refused (signin.not_local), because the server cannot tell this machine from others here; publish the port on 127.0.0.1 only and set I3CM_SOLO_PEERS to the address its connections arrive from (the bridge network, for example 172.16.0.0/12)"
+                    );
+                }
+            }
             // online office: with a discovery URL the WOPI host is on; proof keys in `enforce`
             // need the external base URL, so a missing one stops the start
             let wopi = match std::env::var("I3CM_WOPI_DISCOVERY").ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
@@ -435,7 +512,8 @@ async fn main() -> Result<()> {
                 Ok(_) if cli.modules_dir.is_none() => anyhow::bail!(
                     "I3CM_OPERATOR_TOKEN is set but no modules directory: set I3CM_MODULES_DIR (the operator surface installs modules there) or unset I3CM_OPERATOR_TOKEN"
                 ),
-                Ok(t) => Some(t),
+                // compared without surrounding spaces, as every presented bearer is
+                Ok(t) => Some(t.trim().to_string()),
                 Err(_) => None,
             };
             if let Some(dir) = &cli.modules_dir {
@@ -609,6 +687,9 @@ async fn main() -> Result<()> {
             let trust = i3cm_server::install::Trust::from_env(&trusted)?;
             let server = i3cm_server::install::Trust::from_env(&[])?;
             let r = i3cm_server::install::install_worker_for(&dir, &package, &trust, &server)?;
+            if r.unchanged {
+                eprintln!("{} {}: unchanged (this package is installed already)", r.worker, r.version);
+            }
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::Module { cmd: ModuleCmd::Install { package, registry, trusted } } => {
@@ -628,36 +709,64 @@ async fn main() -> Result<()> {
                 }
                 _ => i3cm_server::install::install_with(&db()?, &catalog, &dir, &package, &trust).await?,
             };
+            if r.unchanged {
+                eprintln!("{}: unchanged (this package is installed already)", r.module);
+            }
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::InitTenant {
             name,
             admin,
             development,
+            operator,
             time_zone,
+            out,
         } => {
             if development && !development_allowed()? {
                 anyhow::bail!("development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)");
             }
+            let file = out.as_deref().map(SecretFile::create).transpose()?;
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let init = store
-                .init_tenant_zoned(&name, &admin, development, time_zone.as_deref())
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string_pretty(&init)?);
+            let init = if operator {
+                store.init_operator_tenant(&name, &admin, time_zone.as_deref()).await
+            } else {
+                store.init_tenant_zoned(&name, &admin, development, time_zone.as_deref()).await
+            }
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut v = serde_json::to_value(&init)?;
+            if let Some(f) = file {
+                let path = f.write(&init.token, &format!("issue a token with `i3cm-server create-token {name} {admin}` or a link with `i3cm-server invite {name} {admin}`"))?;
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("token");
+                }
+                v["tokenFile"] = serde_json::json!(path);
+            }
+            if operator {
+                v["operator"] = serde_json::json!(true);
+            }
+            println!("{}", serde_json::to_string_pretty(&v)?);
         }
-        Cmd::CreateToken { tenant, login, ttl } => {
+        Cmd::CreateToken { tenant, login, ttl, out } => {
+            let file = out.as_deref().map(SecretFile::create).transpose()?;
             let store = connect(&db()?, &catalog, 4).await?;
             let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let a = store.account_by_login(t, &login).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let issued = store.create_token_unchecked(t, a, ttl).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            if let Some(exp) = issued.expires_at {
-                eprintln!("expires: {}", exp.to_rfc3339());
+            match file {
+                Some(f) => {
+                    let path = f.write(&issued.token, "issue a new token with create-token and revoke the lost one (GET /v1/tokens lists it)")?;
+                    println!("{}", serde_json::json!({"id": issued.id, "expiresAt": issued.expires_at, "tokenFile": path}));
+                }
+                None => {
+                    if let Some(exp) = issued.expires_at {
+                        eprintln!("expires: {}", exp.to_rfc3339());
+                    }
+                    println!("{}", issued.token);
+                }
             }
-            println!("{}", issued.token);
         }
         Cmd::Offers { what } => match what {
             OffersCmd::List => i3cm_server::offers::list(),
@@ -680,17 +789,33 @@ async fn main() -> Result<()> {
             OffersCmd::External { office_url, public_url, dir } => i3cm_server::offers::external(&dir, &office_url, &public_url)?,
             OffersCmd::Tool { name, runner, runner_sha256, dir } => i3cm_server::offers::tool(&dir, &name, &runner, &runner_sha256)?,
         },
-        Cmd::Invite { tenant, login, ttl } => {
+        Cmd::NewClaim { tenant, hash } => {
+            let store = connect(&db()?, &catalog, 4).await?;
+            let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let made = store.operator_reissue_claim(&i3cm_store::operator::OperatorCaller::Host, t, &hash).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::json!({"id": made.id, "name": made.name, "adminAccount": made.admin_account, "claimExpiresAt": made.claim_expires_at}));
+        }
+        Cmd::Invite { tenant, login, ttl, out } => {
+            let file = out.as_deref().map(SecretFile::create).transpose()?;
             let store = connect(&db()?, &catalog, 4).await?;
             let t = store.tenant_by_name(&tenant).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let a = store.account_by_login(t, &login).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let i = store.create_invitation_unchecked(t, a, ttl).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             let base = std::env::var("I3CM_PUBLIC_URL").unwrap_or_default();
-            eprintln!("expires: {}", i.expires_at.to_rfc3339());
             if base.is_empty() {
                 eprintln!("I3CM_PUBLIC_URL is not set: put the address of the web interface in front of the link");
             }
-            println!("{}/#invite={}", base.trim_end_matches('/'), i.secret);
+            let link = format!("{}/#invite={}", base.trim_end_matches('/'), i.secret);
+            match file {
+                Some(f) => {
+                    let path = f.write(&link, "issue a new invitation; the lost one lapses unused (or revoke it with DELETE /v1/invitations/{id})")?;
+                    println!("{}", serde_json::json!({"id": i.id, "expiresAt": i.expires_at, "linkFile": path}));
+                }
+                None => {
+                    eprintln!("expires: {}", i.expires_at.to_rfc3339());
+                    println!("{link}");
+                }
+            }
         }
         Cmd::Health { listen } => {
             let host = match listen.ip() {

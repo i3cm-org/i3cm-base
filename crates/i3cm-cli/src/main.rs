@@ -19,6 +19,9 @@
 //!   `.i3cm/studio.toml`. `i3cm -C <path> studio|scaffold …` starts in `<path>` (as git does).
 //! * `i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]`: frames for
 //!   the IDE in the module repository.
+//! * `i3cm claim new --out FILE`: a secret for the administrator of a tenant the operator creates
+//!   (written to FILE with mode 0600, never overwritten); prints its SHA-256, which goes to the
+//!   operator as `adminClaim`.
 
 use i3cm_cli::{api, config, fuse, scaffold, studio};
 use i3cm_tools::{join, parse, render, Call, Tool, TOOLS};
@@ -57,6 +60,7 @@ fn usage() -> i32 {
          i3cm [-C PATH] studio load|save|status [--force]   module repository <-> development tenant\n       \
          i3cm [-C PATH] studio register --tenant NAME [--server URL] [--token-file FILE]\n       \
          i3cm [-C PATH] scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]\n       \
+         i3cm claim new --out FILE          secret for a tenant the operator creates; prints its SHA-256\n       \
          i3cm <tool> args…                 tool on tree paths (tools: {})",
         TOOLS.join(" ")
     );
@@ -96,6 +100,7 @@ fn base(args: &[String]) -> i32 {
         }
         Some("cd") => cd(&args[1..]),
         Some("default-views") => default_views(&args[1..]),
+        Some("claim") => claim(&args[1..]),
         Some("search") => search(&args[1..]),
         Some("studio") => studio_cmd(&args[1..], &start),
         Some("scaffold") => scaffold_cmd(&args[1..], &start),
@@ -321,6 +326,39 @@ fn links(dir: &str) -> i32 {
 fn fail(name: &str, msg: &str) -> i32 {
     eprintln!("{name}: {msg}");
     2
+}
+
+/// `i3cm claim new --out FILE`: a 256-bit secret (`clm_…`) in a new file with mode 0600; the
+/// output is its SHA-256 only, which the operator gives as `adminClaim` when creating the tenant.
+/// The secret is redeemed like an invitation (open `<server>/#invite=<secret>`) within 7 days.
+fn claim(args: &[String]) -> i32 {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const NAME: &str = "i3cm claim";
+    let (Some("new"), Some(out), 3) = (args.first().map(String::as_str), flag(args, "--out"), args.len()) else {
+        return fail(NAME, "usage: i3cm claim new --out FILE");
+    };
+    let mut b = [0u8; 32];
+    if let Err(e) = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)) {
+        return fail(NAME, &format!("random source unavailable: {e}"));
+    }
+    let secret = format!("clm_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b));
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(out);
+    let mut file = match file {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return fail(NAME, &format!("{out} exists: it is not overwritten; name a new file")),
+        Err(e) => return fail(NAME, &format!("cannot create {out}: {e}")),
+    };
+    if let Err(e) = writeln!(file, "{secret}").and_then(|_| file.sync_all()) {
+        let _ = std::fs::remove_file(out);
+        return fail(NAME, &format!("cannot write {out}: {e}"));
+    }
+    let hash: String = Sha256::digest(secret.as_bytes()).iter().map(|x| format!("{x:02x}")).collect();
+    println!("{hash}");
+    eprintln!("the secret is in {out}; give the operator only the line above (adminClaim). Redeem the secret within 7 days of the tenant's creation: open <server>/#invite=<secret>");
+    0
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {

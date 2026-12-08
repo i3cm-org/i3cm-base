@@ -183,6 +183,7 @@ impl Store {
                         root: ctx.root,
                         inactive: ctx.inactive.clone(),
                         development: ctx.development,
+                        operator: ctx.operator,
                         time_zone: ctx.time_zone.clone(),
                         search_configs: None,
                         hides: ctx.hides,

@@ -4,6 +4,53 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.3 (unreleased)
+
+- **Operator tenant and `base:operator`:** `i3cm-server init-tenant <name> --operator` creates the
+  one operator tenant of an instance (a second one: `operator.exists`); its first person holds
+  `base:admin` and `base:operator`. The profile is assigned only there, at the root, to person
+  accounts, by a holder (`grant.reserved`), and its last assignment does not end
+  (`operator.last`). It gives no rights on objects. Existing instances get the new columns at the
+  next start and have no operator tenant until the operator creates one; do not run older servers
+  beside the new ones once it exists
+  ([0028](docs/decisions/0028-one-operator-tenant-and-operator-sessions.md)). A tenant whose
+  creation fails half-way is removed again.
+- **Operator routes for people:** `POST` and `DELETE /v1/operator/session`, `GET` and
+  `POST /v1/operator/tenants`, `POST /v1/operator/tenants/{id}/claim` and
+  `GET /v1/operator/ui/pages` take a person holding `base:operator` with their own token or an
+  operator session, and the operator secret where it is set; they work without
+  `I3CM_OPERATOR_TOKEN`. A session lasts 30 minutes, never longer than the token it was opened
+  with, ends when that token is revoked, and counts only at these routes (401
+  `auth.operator_session` elsewhere); at most five are open per person. The device cookie, and
+  tokens issued through it, are refused with 401 `operator.session_required`. Opening and ending a
+  session, creating a tenant, a new claim and listing the tenants are audited in the operator
+  tenant, and in the tenant acted in (`operator:<login>`).
+- **Changed:** a tenant token at `GET /v1/operator/ui/pages` now answers 404 `rights.denied`
+  instead of 401, and the route exists without `I3CM_OPERATOR_TOKEN`.
+- **Tenants with a claim:** `POST /v1/operator/tenants` (`{"name", "adminLogin", "adminClaim",
+  "timeZone"?}`) creates a tenant without any secret passing through the operator; the future
+  administrator makes the secret with `i3cm claim new --out FILE` and redeems it with
+  `POST /v1/invitations/redeem` once within 7 days. Failures answer 409 `claim.invalid`; a bad or
+  reused hash 400 `claim.bad_hash`. A tenant nobody claimed gets a new claim with
+  `POST /v1/operator/tenants/{id}/claim` or `i3cm-server new-claim <tenant> <hash>`
+  (`claim.redeemed` once claimed).
+- **Changed:** redeeming a secret that is not an invitation (`inv_…`) answers 409 `claim.invalid`
+  instead of 401 `invitation.unknown`.
+- **Single-user installation over local HTTP:** with `I3CM_PUBLIC_URL=http://localhost[:port]` (or
+  `http://127.0.0.1`) the device cookie goes without `Secure` in every tenant, and a sign-in by the
+  cookie, and every redeem, counts only with a local `Host` header and from an allowed peer
+  (`I3CM_SOLO_PEERS`; without it loopback outside a container, nothing inside one), else 403
+  `signin.not_local`. Token requests are unaffected; the server warns at start that it does not
+  bind to loopback itself, and in a container without `I3CM_SOLO_PEERS` that browser sign-in is
+  refused.
+- **Command line:** `--out FILE` on `init-tenant`, `create-token` and `invite` writes the secret to a
+  new file with mode 0600 (through a temporary file beside it) and prints none of it; an existing
+  file is never overwritten, and a failed command leaves nothing behind. `module install` and
+  `worker install` of the same package (same bytes, signature and version name) with all files in
+  place end with 0 and say `unchanged` (`"unchanged": true`).
+- **Features:** `GET /v1/version` names `features` (`cli-out`, `operator-tenant`, `solo-http`,
+  `ui-pages`).
+
 ## 0.12.2 (2026-12-08)
 
 - **Hidden objects:** the right kind `hide` (on types and rooms like `freeze`) lets a caller hide
