@@ -52,8 +52,11 @@ leader of one team). Profiles come with the modules (`profiles` in `module.ts`) 
   the types concerned (a module profile that holds `hide`, or one with `*`) at the room where the
   objects lie, as with any assignment (see below). The right acts like the others: only on those
   types and only downwards from that room.
-- `history`: read earlier versions. `base:admin` holds it; it is not yet enforced on reads of
-  versions.
+- `history`: read earlier versions: the version list of an object and its state, content and
+  texts at an earlier version. Without it a person reads the current state only, and the version
+  an object was frozen in; objects a frozen object points to are read in their state then through
+  that object. `base:admin` holds it, `*` includes it, `write` does not. Give it in the profiles
+  of the people who need the versions tab.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \

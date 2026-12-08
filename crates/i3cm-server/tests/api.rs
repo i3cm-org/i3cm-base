@@ -178,7 +178,7 @@ fn test_cat() -> Catalog {
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
                 {"name": "t:write-mail", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sample:Mail"], "room": "root"}]},
                 {"name": "t:read-mail", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Mail", "sample:MailAttachment"], "room": "root"}]},
-                {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveNote"], "room": "root"}]},
+                {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read", "history"], "types": ["t:LeaveNote"], "room": "root"}]},
                 {"name": "t:read-persons", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
                 {"name": "t:team-writer", "rights": [{"sign": "+", "art": ["create", "write"], "types": ["t:Team"], "room": "root"}]},
                 {"name": "t:team-granter", "rights": [{"sign": "+", "art": ["write", "grant"], "types": ["t:Team"], "room": "root"}]},

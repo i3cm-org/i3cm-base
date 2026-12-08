@@ -87,6 +87,7 @@ fn model() -> Model {
     c.references.push(r("p:Task.peer", "p:Task", "peer", "p:Mail", "peers", false, true));
     c.references.push(r("p:Mail.concerns", "p:Mail", "concerns", "p:Topic", "mails", false, false));
     c.references.push(r("p:Archive.of", "p:Archive", "of", "p:Mail", "archives", false, false));
+    c.references.push(r("p:Topic.lead", "p:Topic", "lead", "p:Task", "leads", false, false));
     for n in 1..=5 {
         c.references.push(r(&format!("p:L{n}.up"), &format!("p:L{n}"), "up", &format!("p:L{}", n - 1), "downs", true, false));
     }
@@ -98,6 +99,7 @@ fn model() -> Model {
                         {"name": "p:lockmeOpen", "type": "p:Mail", "where": "title = 'lockme' and _frozen = false"}],
             "profiles": [
             {"name": "p:reader", "rights": [plus(&["read"], &["p:Mail", "p:Task", "p:Topic"])]},
+            {"name": "p:historian", "rights": [plus(&["read", "history"], &["p:Mail"]), plus(&["read"], &["p:Task", "p:Topic"])]},
             {"name": "p:writer", "rights": [plus(&["read", "write"], &["p:Mail", "p:Task", "p:Topic"])]},
             {"name": "p:deriver", "rights": [plus(&["read", "derive"], &["p:Mail"]), plus(&["read"], &["p:Topic"])]},
             {"name": "p:blind", "rights": [plus(&["derive"], &["p:Mail"]), plus(&["read"], &["p:Topic"])]},
@@ -121,6 +123,7 @@ fn model() -> Model {
 
 struct Env {
     admin: Client,
+    admin_id: Uuid,
     base: String,
     store: Store,
     tenant: Uuid,
@@ -131,7 +134,7 @@ async fn env() -> Env {
     let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
     let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let base = format!("http://{addr}");
-    Env { admin: Client::new(&base, &init.token), base, store, tenant: init.tenant }
+    Env { admin: Client::new(&base, &init.token), admin_id: init.admin_account, base, store, tenant: init.tenant }
 }
 
 impl Env {
@@ -628,4 +631,130 @@ async fn place_needs_read() {
     assert_eq!(fails(&p, &one(|o| { o.move_to(x, ra); })).await, "object.not_found", "move");
     assert_eq!(fails(&p, &one(|o| { o.link("p:Att.mail", x, mail); })).await, "object.not_found", "attach as a part");
     assert_eq!(fails(&p, &one(|o| { o.place(Uuid::new_v4(), ra); })).await, "object.not_found", "as an unknown id");
+}
+
+/// Earlier versions need the right `history` on the part read, besides reading it now: the list
+/// of versions, `?at=` on the object, its content and its texts. The current state stays
+/// readable; the version the object was frozen in needs no `history`; `*` includes it.
+#[tokio::test]
+async fn history_is_needed_for_earlier_versions() {
+    let env = env().await;
+    let m = env.mail(None, "first").await;
+    let v1 = env.admin.get_object(m, None).await.unwrap().version;
+    env.admin.order(&one(|o| { o.update(m, json!({"p:Mail": {"title": "second"}})); o.content(m, b"other", "text/plain", Some("m.txt")); o.text(m, "p:txt", "changed"); })).await.unwrap();
+    let (_, r) = env.user("p:reader").await;
+    assert_eq!(r.get_object(m, None).await.unwrap().attr("title"), Some(&json!("second")), "the current state stays readable");
+    for e in [
+        r.versions(m).await.map(|_| ()).unwrap_err(),
+        r.get_object(m, Some(v1)).await.map(|_| ()).unwrap_err(),
+        r.get_content_at(m, v1).await.map(|_| ()).unwrap_err(),
+        r.get_text_at(m, "p:txt", v1).await.map(|_| ()).unwrap_err(),
+    ] {
+        assert_eq!(params(&e)["art"], json!("history"), "{e:?}");
+        assert_eq!(err_id(e), "rights.denied");
+    }
+    // with `history`, and with `*`
+    for profile in ["p:historian", "p:star"] {
+        let (_, h) = env.user(profile).await;
+        assert!(!h.versions(m).await.unwrap().is_empty(), "{profile}");
+        assert_eq!(h.get_object(m, Some(v1)).await.unwrap().attr("title"), Some(&json!("first")), "{profile}");
+        assert_eq!(h.get_content_at(m, v1).await.unwrap(), b"bytes".to_vec(), "{profile}");
+        assert_eq!(h.get_text_at(m, "p:txt", v1).await.unwrap(), "plain", "{profile}");
+    }
+    // who cannot read the object learns nothing about its versions
+    let (_, t) = env.user("p:att-reader").await;
+    assert_eq!(err_id(t.versions(m).await.map(|_| ()).unwrap_err()), "object.not_found");
+    // the version it was frozen in is its state now: no `history` needed
+    env.freeze(&env.admin, m).await.unwrap();
+    let fv = env.admin.get_object(m, None).await.unwrap().frozen_version.unwrap();
+    assert_eq!(r.get_object(m, Some(fv)).await.unwrap().attr("title"), Some(&json!("second")));
+    assert_eq!(r.get_content_at(m, fv).await.unwrap(), b"other".to_vec());
+}
+
+/// From a frozen object, `ends` shows the objects at its datum ends as they were when it was
+/// frozen, also when one was changed afterwards by an order that began before the freeze and
+/// committed after it; `via` reads that state without `history`, for one step only, only with
+/// read on the object now, only for the version of the frozen object and only for what hung at
+/// it. Views pin those objects; lookup ends stay as they are now.
+#[tokio::test]
+async fn traversal_through_a_frozen_object() {
+    let env = env().await;
+    let m = env.mail(None, "m").await;
+    let t = env.make("p:Topic", None, "before").await;
+    let k = env.make("p:Task", None, "lead").await;
+    let t2 = env.make("p:Topic", None, "other").await;
+    env.link("p:Mail.concerns", m, t).await;
+    env.link("p:Topic.lead", t, k).await;
+    let task = env.make("p:Task", None, "task").await;
+    env.link("p:Task.mail", task, m).await;
+    let created = env.admin.get_object(m, None).await.unwrap().version;
+
+    // an order changing the topic begins before the freeze and commits after it
+    let mut ctx = env.store.ctx(env.tenant, env.admin_id).await.unwrap();
+    let mut sess = env.store.begin(&ctx, &i3cm_store::session::Audit { module: None, function: None, tool: None }).await.unwrap();
+    let mut types = std::collections::BTreeMap::new();
+    types.insert("p:Topic".to_string(), json!({"title": "after"}).as_object().unwrap().clone());
+    sess.apply(&env.store, &mut ctx, &i3cm_store::Op::Update { id: t.to_string(), types }).await.unwrap();
+    env.freeze(&env.admin, m).await.unwrap();
+    sess.finish(&env.store, &mut ctx, true).await.unwrap();
+    let fv = env.admin.get_object(m, None).await.unwrap().frozen_version.unwrap();
+    assert_eq!(env.admin.get_object(t, None).await.unwrap().attr("title"), Some(&json!("after")));
+
+    // `ends` names the version; `via` reads the topic as it was then, without `history`
+    let (_, r) = env.user("p:reader").await;
+    let e = r.ends(m, "concerns", 10, 0).await.unwrap();
+    assert_eq!((e.len(), e[0].id, e[0].at), (1, t, Some(fv)), "{e:?}");
+    let then = r.get_object_via(t, fv, m, "concerns").await.unwrap();
+    assert_eq!(then.attr("title"), Some(&json!("before")), "the state committed before the freeze");
+    assert_eq!(r.ends_at(m, "concerns", fv).await.unwrap()[0].at, Some(fv));
+    // a lookup end has no earlier states, and lists its objects without `at`
+    let e = env.admin.get_q_value(&format!("/objects/{t}/ends/mails"), &[("at", &fv.to_string())]).await.unwrap_err();
+    assert_eq!((e.status(), err_id(e)), (Some(400), "ends.at_unsupported".to_string()));
+    assert_eq!(r.ends(m, "tasks", 10, 0).await.unwrap()[0].at, None, "the frozen mail's lookup end is read as it is now");
+
+    // not a second step, not for another version of the mail, not for what did not hang at it
+    for (who, id, at, via, end) in [(&r, k, fv, t, "lead"), (&r, t, created, m, "concerns"), (&r, t2, fv, m, "concerns")] {
+        assert_eq!(err_id(who.get_object_via(id, at, via, end).await.unwrap_err()), "rights.denied", "{id} via {via}");
+    }
+    // not without reading the object now
+    let (_, mr) = env.user("p:mail-reader").await;
+    assert_eq!(err_id(mr.get_object_via(t, fv, m, "concerns").await.unwrap_err()), "object.not_found");
+    // with `history` on the mail: an earlier version of it as well
+    let (_, h) = env.user("p:historian").await;
+    assert_eq!(h.get_object_via(t, created, m, "concerns").await.unwrap().attr("title"), Some(&json!("before")));
+    assert_eq!(err_id(h.get_object_via(t, created - 1, m, "concerns").await.unwrap_err()), "version.unknown");
+
+    // a view pins the topic under the frozen mail: in its state then, without children
+    let kids = |node: String| {
+        let r = &r;
+        async move { r.get_q_value("/aspects/_id/children", &[("node", node.as_str())]).await.unwrap().as_array().cloned().unwrap_or_default() }
+    };
+    let pinned = kids(format!("f:{m}:concerns")).await;
+    assert_eq!(pinned.len(), 1, "{pinned:?}");
+    assert_eq!((pinned[0]["node"].as_str(), pinned[0]["pinned"].as_bool(), pinned[0]["at"].as_i64()), (Some(format!("p:{m}:{t}").as_str()), Some(true), Some(fv)), "{pinned:?}");
+    assert!(kids(format!("p:{m}:{t}")).await.is_empty(), "a pinned node has no children");
+    let node = r.get_q_value("/aspects/_id/node", &[("node", &format!("p:{m}:{t}"))]).await.unwrap();
+    let title = node["attributes"].as_array().unwrap().iter().find(|a| a["key"] == "title").map(|a| a["values"].clone());
+    assert_eq!(title, Some(json!(["before"])), "{node}");
+    let free = kids(format!("f:{m}:tasks")).await;
+    assert!(free.len() == 1 && free[0]["pinned"].is_null() && free[0]["node"] == json!(format!("o:{task}")), "a lookup end shows as it is now: {free:?}");
+}
+
+/// `purge-object` refuses a frozen object, and a frozen part.
+#[tokio::test]
+async fn purge_refuses_frozen_objects() {
+    let env = env().await;
+    let m = env.mail(None, "m").await;
+    let a = env.att(m, "a").await;
+    env.freeze(&env.admin, m).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let name: String = c.query_one("SELECT name FROM tenant WHERE id=$1", &[&env.tenant]).await.unwrap().get(0);
+    for id in [m, a] {
+        let e = env.store.purge_object(&name, id, Some(&name), "test").await.unwrap_err();
+        assert_eq!(e.error_id, "object.frozen", "{e:?}");
+        assert!(env.admin.get_object(id, None).await.is_ok(), "still there");
+    }
+    // an object that is not frozen goes
+    let x = env.make("p:Topic", None, "x").await;
+    env.store.purge_object(&name, x, Some(&name), "test").await.unwrap();
 }

@@ -807,6 +807,8 @@ impl i3cm_store::OrderRunner for HookRunner {
             ctx.order.as_module = true;
             let mut session = session;
             session.mark_lifecycle();
+            // what would fail at a frozen object is left out and counted (`frozenSkipped`)
+            session.skip_frozen();
             // resumed after a restart: from the hook that answered `more` last, with its state;
             // the hooks after it start afresh
             let given = params;
@@ -871,9 +873,12 @@ impl i3cm_store::OrderRunner for HookRunner {
                         store.mark_sections(session.client(), tenant, module, Some(&marker)).await?;
                         session.mark_wrote();
                         let mut c = ctx.clone();
+                        let skipped = session.frozen_skipped().clone();
                         session.finish(store, &mut c, true).await?;
                         let mut s = store.begin(&ctx, &i3cm_store::session::Audit { module: Some(module.to_string()), function: Some("lifecycle".into()), tool: None }).await?;
                         s.mark_lifecycle();
+                        s.skip_frozen();
+                        s.add_frozen_skipped(skipped);
                         if let Err(e) = store.mark_sections(s.client(), tenant, module, None).await {
                             s.abort().await;
                             return Err(e);
@@ -1332,9 +1337,15 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     let created = {
         let mut g = shared.session.lock().await;
         let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        let skipped_before: u64 = s.frozen_skipped().values().sum();
         let r = s.apply(&shared.store, ctx, op).await;
         // also after a failed operation: what it did stays in the open transaction
-        r?
+        let r = r?;
+        // left out at a frozen object (an `activate` or `upgrade` hook): no after hooks either
+        if s.frozen_skipped().values().sum::<u64>() != skipped_before {
+            return Ok(None);
+        }
+        r
     };
     if let Some(c) = created {
         shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(c).or_default();

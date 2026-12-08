@@ -6,7 +6,7 @@ use crate::context::{db, Ctx};
 use crate::order::{Exec, Op, OrderResult};
 use crate::Store;
 use i3cm_core::Result;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 
 /// Who acts in an order beyond the account: module, function and tool.
@@ -17,7 +17,7 @@ pub struct Audit {
     pub tool: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct State {
     local: HashMap<String, Uuid>,
     new_objects: BTreeSet<Uuid>,
@@ -81,6 +81,16 @@ pub struct PendingEvent {
     pub type_name: String,
 }
 
+/// The object an operation writes (its id or local name), for counting a skipped one.
+fn op_object(op: &Op) -> Option<String> {
+    match op {
+        Op::Update { id, .. } | Op::Attach { id, .. } | Op::Detach { id, .. } | Op::Delete { id } | Op::Freeze { id } | Op::Content { id, .. } | Op::SetContent { id, .. } | Op::Text { id, .. } | Op::SetText { id, .. } => Some(id.clone()),
+        Op::Link { from, .. } => Some(from.clone()),
+        Op::Unlink { id, .. } => Some(id.clone()),
+        _ => None,
+    }
+}
+
 /// Room for the events of one order within a tenant's commit number.
 pub const EVENTS_PER_ORDER: i64 = 1_000_000;
 
@@ -93,6 +103,11 @@ pub struct Session {
     /// The order runs lifecycle hooks (activation, module sync): it may record module versions
     /// itself, so what it sees of them is not yet committed.
     lifecycle: bool,
+    /// The order runs `activate` or `upgrade` hooks: an operation that would fail because an
+    /// object is frozen is left out and counted (per type) instead of refused.
+    skip_frozen: bool,
+    /// Operations left out for frozen objects, per type of the object.
+    frozen_skipped: BTreeMap<String, u64>,
 }
 
 /// One line of the audit trail of order `txn`, numbered after the lines it has (operations of
@@ -173,7 +188,7 @@ impl Store {
         client.batch_execute("BEGIN").await.map_err(db)?;
         client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
-        let mut s = Session { client: Some(client), txn: 0, state: State::default(), inline_limit, lifecycle: false };
+        let mut s = Session { client: Some(client), txn: 0, state: State::default(), inline_limit, lifecycle: false, skip_frozen: false, frozen_skipped: BTreeMap::new() };
         let c = s.client();
         let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
         c.execute(
@@ -207,6 +222,24 @@ impl Session {
     /// Whether the order runs lifecycle hooks.
     pub fn is_lifecycle(&self) -> bool {
         self.lifecycle
+    }
+
+    /// The order runs `activate` or `upgrade` hooks: operations on frozen objects are left out
+    /// and counted instead of refused (see [`Session::frozen_skipped`]).
+    pub fn skip_frozen(&mut self) {
+        self.skip_frozen = true;
+    }
+
+    /// Operations left out so far for frozen objects, per type of the object.
+    pub fn frozen_skipped(&self) -> &BTreeMap<String, u64> {
+        &self.frozen_skipped
+    }
+
+    /// Take the counts over from an earlier order of the same hook (a hook in sections).
+    pub fn add_frozen_skipped(&mut self, counts: BTreeMap<String, u64>) {
+        for (t, n) in counts {
+            *self.frozen_skipped.entry(t).or_default() += n;
+        }
     }
 
     /// The order wrote rows outside its operations: it gets a sequence number at commit.
@@ -262,6 +295,38 @@ impl Session {
     /// Apply one operation immediately inside the open transaction; returns the object created
     /// by a `create` (its local name or id).
     pub async fn apply(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Option<Uuid>> {
+        if !self.skip_frozen {
+            return self.apply_op(store, ctx, op).await;
+        }
+        // an operation of an `activate` or `upgrade` hook that fails at a frozen object is left
+        // out: its writes and what it noted are undone, and it counts per type of the object
+        let saved = (self.state.clone(), self.txn);
+        self.client().batch_execute("SAVEPOINT frozen_skip").await.map_err(db)?;
+        match self.apply_op(store, ctx, op).await {
+            Err(e) if e.error_id == "object.frozen" => {
+                self.client().batch_execute("ROLLBACK TO SAVEPOINT frozen_skip").await.map_err(db)?;
+                (self.state, self.txn) = saved;
+                let id = e.params.get("id").and_then(|v| v.as_str()).and_then(|v| Uuid::parse_str(v).ok()).or_else(|| op_object(op).and_then(|x| self.resolve_id(&x)));
+                let types = match id {
+                    Some(id) => crate::read::types_of(self.client(), ctx.tenant, id, None).await?.into_iter().filter(|(_, implied)| !implied).map(|(t, _)| t).collect::<Vec<_>>(),
+                    None => vec![],
+                };
+                let key = types.into_iter().next().unwrap_or_else(|| "*".into());
+                *self.frozen_skipped.entry(key).or_default() += 1;
+                self.client().batch_execute("RELEASE SAVEPOINT frozen_skip").await.map_err(db)?;
+                Ok(None)
+            }
+            r => {
+                // a failed order is rolled back as a whole anyway
+                if r.is_ok() {
+                    self.client().batch_execute("RELEASE SAVEPOINT frozen_skip").await.map_err(db)?;
+                }
+                r
+            }
+        }
+    }
+
+    async fn apply_op(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Option<Uuid>> {
         if self.state.admin_before.is_none() && self.may_remove_admin(store, ctx, op).await? {
             // read without the administrators' lock: `finish` takes it after all object locks
             // (lock order: objects, administrators, leases, clock) and checks again

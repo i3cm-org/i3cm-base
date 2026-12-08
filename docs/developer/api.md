@@ -593,16 +593,16 @@ fresh key with every order.
 | `POST`/`DELETE /v1/objects/{id}/types/{type}` | attach / detach a type |
 | `POST /v1/objects/{id}/move` | `{"room", "from"?}`: move to a room (see [Rooms and placements](#rooms-and-placements)) |
 | `POST /v1/objects/{id}/freeze` | freeze the object with its parts (see [Freezing](#freezing)) |
-| `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for history |
+| `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for an earlier state (needs `history`, see [Earlier versions](#earlier-versions)); `?at=&via=&end=` for an object reached through a frozen object |
 | `POST /v1/objects/default-views` | `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` (at most 200): the [default views](#default-views) of the objects, `{"objects": [{"id", "entries"}], "missing": [...]}`; reads only |
 | `GET /v1/objects/{id}/default-views?all=&aspect=` | the [default views](#default-views) of one object, `{"id", "entries"}` |
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
-| `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
-| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are) |
-| `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
+| `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
+| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)) |
+| `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
 | `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket` | uploads and tickets (see [Uploads](#uploads)) |
-| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
+| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text; `GET` takes `?at=` and `?at=&via=&end=` as the object, a derived text comes as it is now); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
 | `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
@@ -1210,7 +1210,8 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   `content`, `delete`; `text` for a text type that is content (`params.textType`); `link` and
   `unlink` at a datum end the object holds (so also new and removed parts, and `@mutual` links);
   `delete` of an object a frozen object points to through a datum end, and of a whole with a
-  frozen part; `purge-object` of such a target alike.
+  frozen part; `purge-object` of such a target alike, and `purge-object` of a frozen object or of
+  an object with a frozen part.
 * Free stay: derived texts (with `derive`), links whose datum end is at the other object (the
   frozen object gets no version), `place`, `remove` and locks.
 * Checks run in this order: who cannot read the object gets `object.not_found` (as for an unknown
@@ -1221,6 +1222,48 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
 * What freezing takes along is checked again at the end of the order: a type marked `@noFreeze`
   attached in the same order, a part created or linked before or after the `freeze`, a block on
   `freeze` at a part.
+* In the order of a module's `activate` or `upgrade` hook (and when an activation imprints types
+  on existing objects), what would fail with `object.frozen` is left out instead: the operation
+  is undone and counted, the hook goes on. The module sync reports the counts per type of the
+  object as `frozenSkipped` (`{"example:Template": 1}`), the activation as well; imprinting
+  leaves frozen objects without the new type. New required attributes do not reach frozen
+  objects. In every other order it stays the error.
+* Reading through a frozen object: see [Earlier versions](#earlier-versions).
+
+### Earlier versions
+
+* **The right `history`.** `GET /v1/objects/{id}/versions` and `?at=<version>` on an object, its
+  content and its texts need `history` on the part read, besides reading it now (the rights of
+  now, where the object lies now). A part without it is left out; without `history` on any part
+  readable now the answer is `rights.denied` with `params.art: "history"`. The current state with
+  `_version` stays readable without it. `write` does not include `history`; `*` does, and so does
+  `base:admin`. Modules give it in their own profiles.
+* **The version an object was frozen in** is read with `?at=<frozenVersion>` without `history`:
+  it is the object's state now (derived texts are always read as they are now).
+* **Ends at a version.** `GET /v1/objects/{F}/ends/{end}?at=<version>` lists a datum end of F as
+  it was in that version, each object in its state then; a lookup end answers 400
+  `ends.at_unsupported`. Without `history` on the part of F that declares the end, only F's
+  `frozenVersion` is allowed. A version that is not one of F's answers 400 `version.unknown`.
+* **A frozen object pins what it points to.** `ends` of a frozen object F lists the objects at
+  its datum ends as they were when F was frozen; each entry carries `"at": <frozenVersion>`.
+  Lookup ends list their objects as they are now, without `at`.
+* **`via`, one step.** `GET /v1/objects/{X}?at=<v>&via=<F>&end=<end>` reads X in that state
+  without `history` on X, when the caller reads F and the part of F declaring `end` now, `v` is
+  F's `frozenVersion` (any version of F with `history` on that part), X hung at the datum end
+  `end` of F in version `v`, and the caller reads X now. Only the parts of X the caller reads now
+  are shown; attributes, datum ends, content and content texts come in the state then, derived
+  texts as they are now. The state of X is its last version committed no later than `v` (by the
+  tenant's commit sequence, so an order that began before the freeze and committed after it is
+  not part of it). From X it goes no further back: `via=<X>` needs X frozen or `history` on it.
+  An object that did not hang at F, another version without `history` and a second step answer
+  `rights.denied` (`params.art: "history"`); an F or X the caller cannot read now
+  `object.not_found`; `via` without `at` or `end` 400 `via.incomplete`. Content and texts take
+  the same parameters.
+* **Views.** Below the node of a frozen object (`o:<F>`, also in its folders) an aspect shows the
+  objects at F's datum ends pinned: node `p:<F>:<X>`, with `"pinned": true`, `at`, `via` and
+  `end`, display name and attributes in their state when F was frozen. A pinned node has no
+  children and no files; read it through the object API with `via`. Objects reached over lookup
+  ends show as they are now.
 
 ### Hiding
 

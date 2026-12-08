@@ -701,6 +701,16 @@ export const filters: Record<string, FilterDef> = {
   what is missing. Without module code on the server, an activation of such a module is refused
   (`module.no_runtime`) and a sync leaves the version unrecorded. The example module sets up
   `example:Template` objects by `purpose` this way.
+* Frozen objects keep their data, also against lifecycle hooks: in the order of an `activate` or
+  `upgrade` hook (sections included), an operation that would fail with `object.frozen` is left
+  out (undone, its after hooks do not run) and answered as if it had succeeded; the sync and the
+  activation report the count per type as `frozenSkipped`. A data migration therefore never stops
+  at frozen stock, and new required attributes do not reach it. Imprinting at activation leaves
+  frozen objects without the new type. Every other order still gets the error. A derived text is
+  written as usual (it does not fail at a frozen object with `derive`).
+* A new version of a module in a tenant lists, in the sync's `partsWidened`, its `@partOf`
+  references declared without `@inheritsRights` (`{"part", "end", "whole", "reference"}`): their
+  parts take every right on their whole now.
 * A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
   the order's time limit: it answers `{"more": true, "state": …}`; the kernel commits what it did
   so far and calls it again in an order of its own, with `state` (what it handed on, at most 1 MiB

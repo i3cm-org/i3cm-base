@@ -454,7 +454,8 @@ update is available.
 
 `<base-version-history>` (`ui/components/version-history.js`) shows the versions of one object,
 the object as it was at a version, and the differences between two versions. The frame puts it
-into the **Versions** tab of every object (see Layout).
+into the **Versions** tab of every object (see Layout). It needs the right `history` on the
+object; without it the server answers `rights.denied` and the tab shows that error with its hint.
 
 * **List:** read only from `GET /v1/objects/{id}/versions?newest=true`, newest first: version, time
   (in the browser's language), account and what changed. The server lists every version the
