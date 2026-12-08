@@ -4,7 +4,8 @@
 # Demo data: python3 deploy/ui/seed-demo.py http://localhost:8090 <token>
 services:
   db:
-    image: postgres:17
+    # postgres:17 with the German dictionary of the full-text search
+    build: { context: .., dockerfile: deploy/postgres/Dockerfile }
     environment:
       POSTGRES_PASSWORD: i3cm
       POSTGRES_DB: i3cm

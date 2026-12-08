@@ -29,7 +29,9 @@ export class JournalLine {
 * Class decorators: `@ns`, `@abstractType`, `@requires(A, B)` (one of), `@requiresAll(A, B)`,
   `@brings(B)` (every object of this type is also a B), `@imprintsOn(A)` (every A is also of
   this type), `@hasContent(mediaType?)`, `@texts("name:mediaType", ...)`, `@noGrep("name", ...)` (text
-  types not searched by `grep`, e.g. the OCR layer of a scan), `@uniqueIn("room", "attr")`
+  types not searched by `grep`, e.g. the OCR layer of a scan), `@noSearch("name", ...)` (text types
+  left out of the full-text search; independent of `@noGrep`; a name not declared with `@texts` is
+  `typecat.unknown_text`), `@uniqueIn("room", "attr")`
   (attribute `attr`, own or inherited, unique per room among the objects that carry this type:
   `@uniqueIn("room", "contentHash")` on a subtype of a document makes only objects of the subtype
   count, not every document in the room; a second one gives `409 integrity.not_unique`),
@@ -43,7 +45,10 @@ export class JournalLine {
   not on attachable types, `nofreeze.attachable`, nor on a part of a type without it,
   `nofreeze.part`). `@autoFreeze` and `@noFreeze` in one line of inheritance are `freeze.conflict`.
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
-  on the end state of an order); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
+  on the end state of an order), `@searchable` (the value goes into the full-text search with weight
+  B; `@searchable("A")` to `@searchable("D")` choose the weight, A ranks highest; only on string,
+  text, enumeration, date and formatted attributes, else `typecat.bad_searchable`, in the catalog
+  `type.bad_searchable`; an enumeration is indexed by its display label); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
   redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`.
   `@rightsRelevant` is no longer needed and ignored (`typecat check` warns).
 * References are directed: both ends are named, but each end is either a **datum** of its object

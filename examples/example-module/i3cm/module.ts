@@ -30,6 +30,9 @@ export const operations: OperationDef[] = [
   { name: "makeDoc" },
   { name: "aspectData" },
   { name: "aspectDataAfterWrite" },
+  /** 0.9: search, and a search after a write in the same order. */
+  { name: "search" },
+  { name: "searchAfterWrite" },
   { name: "setup" },
   { name: "stampDenied" },
   { name: "callGreet" },

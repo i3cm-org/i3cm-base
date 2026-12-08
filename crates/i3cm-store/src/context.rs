@@ -22,6 +22,9 @@ pub struct Ctx {
     /// The tenant's time zone (IANA name such as `Europe/Berlin`), if set; `today()` is the
     /// calendar day there (see [`crate::Store::zone_of`]).
     pub time_zone: Option<String>,
+    /// The tenant's text search configurations (its own list or the server's default), as loaded
+    /// with the context; `None`: not loaded, looked up when needed.
+    pub search_configs: Option<Vec<String>>,
     /// What the current order brings beyond its operations: locks it holds, expected versions,
     /// its idempotency key.
     pub order: OrderCtx,
@@ -235,9 +238,14 @@ impl Store {
             }
         }
         let inactive = self.inactive_modules(c, tenant).await?;
-        let (development, time_zone): (bool, Option<String>) =
-            c.query_opt("SELECT development, time_zone FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| (r.get(0), r.get(1))).unwrap_or((false, None));
-        Ok(Ctx { tenant, subject, root, inactive, development, time_zone, order: Default::default() })
+        let (development, time_zone, configs): (bool, Option<String>, Option<Vec<String>>) = c
+            .query_opt("SELECT development, time_zone, search_configs FROM tenant WHERE id=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .unwrap_or((false, None, None));
+        let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
+        Ok(Ctx { tenant, subject, root, inactive, development, time_zone, search_configs, order: Default::default() })
     }
 
     /// Modules of the catalog that are neither default nor activated in the tenant.

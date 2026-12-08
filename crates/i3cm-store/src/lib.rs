@@ -22,6 +22,7 @@ pub mod read;
 pub mod rights;
 pub mod purge;
 pub mod schema;
+pub mod search;
 pub mod session;
 pub mod sql;
 pub mod sync_gate;
@@ -65,6 +66,15 @@ pub struct Store {
     pub i18n: Arc<I18n>,
     /// The trigram index for the search prefilter exists.
     pub trigram: bool,
+    /// The index of the full-text search exists (extension btree_gin).
+    pub search_ok: bool,
+    /// The configuration `german_compound` exists (its dictionary is installed).
+    pub compound: bool,
+    /// The text search configurations PostgreSQL knows (read at the start; empty: unknown, every
+    /// name is taken as it is).
+    pub ts_configs: Arc<std::collections::BTreeSet<String>>,
+    /// Attributes some display name uses (a change of one rewrites the object's index rows).
+    pub(crate) name_vars: Arc<std::collections::BTreeSet<String>>,
     /// Hooks of module code for every order, when a module runtime is loaded.
     runner: Arc<std::sync::RwLock<Option<Arc<dyn OrderRunner>>>>,
     /// File store for content and uploads (`I3CM_DATA_DIR`); without one, content stays in the
@@ -209,6 +219,7 @@ impl Store {
         cfg.pool = Some(pc);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
+        let name_vars = Arc::new(i18n.name_vars());
         // module syncs share slots; each holds up to three connections while it runs (the
         // tenant's sync lock, the module's transaction, one for module code), and a reserve of
         // the pool stays for requests
@@ -220,6 +231,10 @@ impl Store {
             model: Arc::new(model),
             i18n: Arc::new(i18n),
             trigram: false,
+            search_ok: false,
+            compound: false,
+            ts_configs: Default::default(),
+            name_vars,
             runner: Default::default(),
             files: None,
             turns: Default::default(),
@@ -240,7 +255,8 @@ impl Store {
                 .with("detail", m)
                 .hint("set an IANA name such as Europe/Berlin or a fixed offset such as +01:00")
         })?;
-        store.trigram = store.migrate().await?;
+        (store.trigram, store.search_ok, store.compound) = store.migrate().await?;
+        store.ts_configs = Arc::new(store.known_ts_configs().await);
         store.worker_cache_key = store.instance_secret("worker_cache").await?;
         store.upload_seed = store.instance_secret("upload_signing").await?;
         if let Zone::Named(n) = &zone {
@@ -317,8 +333,9 @@ impl Store {
         self.pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")))
     }
 
-    /// Create or extend the schema; returns whether the trigram index is available.
-    async fn migrate(&self) -> Result<bool> {
+    /// Create or extend the schema; returns whether the trigram index, the full-text index and
+    /// the configuration `german_compound` are available.
+    async fn migrate(&self) -> Result<(bool, bool, bool)> {
         let c = self.client().await?;
         c.batch_execute("SELECT pg_advisory_lock(4711)").await.map_err(db)?;
         let res = async {
@@ -349,13 +366,28 @@ impl Store {
             // placements through wholes in the form of an earlier version, at every start (cheap
             // when there are none)
             c.batch_execute(&schema::whole_origin_conversion(&self.model)).await.map_err(db)?;
-            Ok::<_, BaseError>(match c.batch_execute(schema::TRIGRAM).await {
+            let trigram = match c.batch_execute(schema::TRIGRAM).await {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::warn!(error = %e, "pg_trgm unavailable: the grep prefilter scans texts without index");
                     false
                 }
-            })
+            };
+            let search = match c.batch_execute(schema::SEARCH_INDEX).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "btree_gin unavailable: the full-text search answers search.unavailable until CREATE EXTENSION btree_gin is run");
+                    false
+                }
+            };
+            let compound = match c.batch_execute(schema::GERMAN_COMPOUND).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "the German dictionary for compound words (de_de.dict, de_de.affix in tsearch_data) is missing: the configuration german is used instead of german_compound, and searches say so (config.fallback)");
+                    false
+                }
+            };
+            Ok::<_, BaseError>((trigram, search, compound))
         }
         .await;
         c.batch_execute("SELECT pg_advisory_unlock(4711)").await.map_err(db)?;

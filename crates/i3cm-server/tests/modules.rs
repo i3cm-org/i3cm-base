@@ -5425,6 +5425,43 @@ fn modules_built_against_wit_0_6_keep_running() {
     });
 }
 
+/// Components built against WIT `i3cm:module@0.9.0` search with the rights of their handle; the
+/// index holds committed writes, so an order does not find what it wrote itself.
+#[test]
+fn modules_built_against_wit_0_9_search_committed_objects() {
+    rt().block_on(async {
+        let ex = root().join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v09-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v09", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success());
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.9.0".len()).any(|w| w == b"i3cm:module/host@0.9.0"), "built against 0.9.0");
+        let (cat, _) = example().clone();
+        let dir = std::env::temp_dir().join(format!("i3cm-v09-mods-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&wasm, dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let (code, v) = e.op("searchAfterWrite", json!({"title": "zebrafinch"})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["found"]["total"], 0, "not within the order: {v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let (code, v) = e.op("search", json!({"q": "zebrafinch"})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["total"], 1, "{v}");
+        assert_eq!(v["hits"][0]["id"].as_str(), Some(id.as_str()), "{v}");
+        let (code, v) = e.op("search", json!({"q": "zebrafinch", "limit": 0})).await;
+        assert!(code >= 400 && v.to_string().contains("value.out_of_range"), "{code} {v}");
+    });
+}
+
 /// A tenant created on the command line (not a serving instance: its record carries no
 /// generation, and it has no module code) is synced by a running server at the first request:
 /// the lifecycle hooks of the mandatory module run there and its operations answer.

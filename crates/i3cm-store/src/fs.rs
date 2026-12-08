@@ -260,6 +260,10 @@ impl Tree for FsTree<'_> {
         Box::pin(async move { self.store.text_candidates(self.ctx, literal, icase).await.ok() })
     }
 
+    fn word_candidates<'b>(&'b self, word: &'b str, icase: bool) -> Fut<'b, Option<HashSet<String>>> {
+        Box::pin(async move { self.store.word_candidates(self.ctx, word, icase).await.ok().flatten() })
+    }
+
     fn write<'b>(&'b self, files: &'b [(Node, Vec<u8>)]) -> Fut<'b, Result<i64, String>> {
         Box::pin(async move {
             let mut items = vec![];

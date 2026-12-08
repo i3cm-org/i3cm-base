@@ -27,6 +27,53 @@ Changeable by the operator:
 | a tool call that walks the tree (`find`, `grep -r`, `tree`) | 20,000 entries, 30 s (then `tools.too_large`) | — |
 | request body behind the bundled nginx | 200 MiB (`client_max_body_size`) | `deploy/ui/nginx.conf`; uploads send parts of at most 64 MiB |
 
+## Full-text search
+
+The search (`GET /v1/search`) needs the PostgreSQL extension `btree_gin`, part of the contrib
+modules that come with every regular PostgreSQL package and the `postgres` images. The server
+creates it at the start; when that fails (a database user without the right to create extensions)
+it logs a warning and the route answers `503 search.unavailable`: run
+`CREATE EXTENSION btree_gin;` as a superuser and restart the server.
+
+**Dictionary for compound words.** The configuration `german_compound` splits German compound
+words (`Rechnung` finds `Eingangsrechnung`). It needs a Hunspell dictionary in the `tsearch_data`
+directory of the PostgreSQL server (not of the i3cm server): the files `de_de.dict` and
+`de_de.affix`, in UTF-8. On Debian and Ubuntu with the PostgreSQL packages:
+
+```sh
+apt-get install hunspell-de-de    # the dictionary (igerman98, GPL-2 or GPL-3 at your choice)
+pg_updatedicts                    # converts it and links de_de.dict/.affix into tsearch_data
+```
+
+For the `postgres` image, `deploy/postgres/Dockerfile` does this; `deploy/compose.yaml` builds it.
+Then restart the i3cm server: at its start it creates the configuration when the files are there.
+Without them it logs a warning and uses `german` instead: searches work, compound words are found
+only as a whole, and every answer carries the warning `config.fallback`. Installing the dictionary
+later and restarting rebuilds the index of every tenant that uses `german_compound`.
+
+**Index and rebuilds.** Writes are indexed in their order's transaction. The index is rebuilt in
+batches of 500 objects in the background (every container takes part; a stopped rebuild goes on
+where it stopped):
+
+* at the first start with full-text search, for every existing tenant (until it is done, answers
+  carry `"complete": false` and the progress);
+* when a tenant's configurations change, or the dictionary comes or goes;
+* after a module is activated, upgraded or synced, for its types.
+
+While a rebuild other than the first is open, answers carry `"rebuilding": true`. A batch that
+fails (logged with the error) is rolled back and its rebuild waits, 5 seconds after the first
+failure, twice as long after each further one, at most 10 minutes; the other rebuilds go on
+meanwhile. The table `search_state` shows `failures` and `last_error` per open rebuild.
+
+`i3cm-server reindex-search [--tenant NAME] [--type ns:Type,...] [--restart]` queues a rebuild
+and runs it to the end in the foreground, then prints the size of the index and the open rebuilds
+whose last batch failed (`failed`).
+
+**Unknown configurations.** A name in `I3CM_SEARCH_CONFIGS` that PostgreSQL does not know is
+logged at the start and left out (`simple` stands in when no name is left; an empty list counts as
+unset); answers carry the warning `config.unknown`. Writes never fail because of it. A tenant's own
+list is checked when it is set.
+
 ## Server (`i3cm-server`)
 
 The server has no configuration file. Every value comes from a command line option or, where named,
@@ -69,6 +116,7 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_INSTANCE_GRACE` | `300` | seconds a container that stopped counting as live still decides for the tenants it synced |
 | — | `I3CM_WORKER_SLOTS` | `4` | workers computing at the same time in this container (previews and module code together); a value that is no number above 0 keeps the default |
 | — | `I3CM_WORKER_CACHE` | on | `off`: precompiled workers are neither read from nor written to the modules volume (every start compiles) |
+| — | `I3CM_SEARCH_CONFIGS` | `simple,german_compound` | text search configurations of tenants that have not set their own (`PUT /v1/tenant/search-configs`), comma separated; names PostgreSQL does not know are left out with a warning; see [Full-text search](#full-text-search) |
 | — | `RUST_LOG` | `info` | log filter; logs go to stderr |
 
 Settings are never dropped silently: a value the server cannot use stops the start with a message that

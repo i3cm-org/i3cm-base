@@ -264,7 +264,59 @@ IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='blob-count-0.12') THEN
   INSERT INTO kern_migration (name) VALUES ('blob-count-0.12');
 END IF;
 END $$;
+-- full-text search: one row per object, type part and text search configuration, derived from
+-- the current state (not backed up; `reindex-search` rebuilds it)
+CREATE TABLE IF NOT EXISTS search_doc (tenant_id uuid NOT NULL, object_id uuid NOT NULL, type text NOT NULL, cfg text NOT NULL, tsv tsvector NOT NULL, updated_txn bigint NOT NULL, truncated boolean NOT NULL DEFAULT false, PRIMARY KEY (tenant_id, object_id, type, cfg));
+-- rebuilds of the search index per tenant: the whole tenant (`scope` '') or the objects of some
+-- types; `first`: the first build of the tenant (the search answers `complete: false` meanwhile)
+CREATE TABLE IF NOT EXISTS search_state (tenant_id uuid NOT NULL, scope text NOT NULL, types text[], configs text[] NOT NULL, first boolean NOT NULL DEFAULT false, cursor uuid, done bigint NOT NULL DEFAULT 0, total bigint NOT NULL DEFAULT 0, started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz, PRIMARY KEY (tenant_id, scope));
+-- a batch that failed: the rebuild waits until `retry_at` (longer after each failure), the
+-- other rebuilds go on meanwhile
+ALTER TABLE search_state ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
+ALTER TABLE search_state ADD COLUMN IF NOT EXISTS retry_at timestamptz;
+ALTER TABLE search_state ADD COLUMN IF NOT EXISTS last_error text;
+-- the text search configurations of a tenant (NULL: the server's default)
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS search_configs text[];
+-- the tsvector of a row from texts by weight; on `string is too long for tsvector` the texts of
+-- weight D, then C, are halved (at character boundaries) until it fits
+CREATE OR REPLACE FUNCTION i3cm_search_tsv(cfg regconfig, a text, b text, c text, d text, OUT tsv tsvector, OUT truncated boolean) LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  truncated := false;
+  LOOP
+    BEGIN
+      tsv := setweight(to_tsvector(cfg, coalesce(a, '')), 'A') || setweight(to_tsvector(cfg, coalesce(b, '')), 'B')
+        || setweight(to_tsvector(cfg, coalesce(c, '')), 'C') || setweight(to_tsvector(cfg, coalesce(d, '')), 'D');
+      RETURN;
+    EXCEPTION WHEN program_limit_exceeded THEN
+      truncated := true;
+      IF length(coalesce(d, '')) > 0 THEN d := left(d, length(d) / 2);
+      ELSIF length(coalesce(c, '')) > 0 THEN c := left(c, length(c) / 2);
+      ELSIF length(coalesce(b, '')) > 0 THEN b := left(b, length(b) / 2);
+      ELSE RAISE;
+      END IF;
+    END;
+  END LOOP;
+END $$;
 "#;
+
+/// The GIN index of the full-text search: per tenant and configuration first, so a search reads
+/// only its own tenant (needs the extension btree_gin). No pending list (`fastupdate`): its
+/// flush would land on one writer.
+pub const SEARCH_INDEX: &str = "CREATE EXTENSION IF NOT EXISTS btree_gin; \
+CREATE INDEX IF NOT EXISTS search_doc_tsv ON search_doc USING gin (tenant_id, cfg, tsv) WITH (fastupdate = off);";
+
+/// The configuration `german_compound`: German with a Hunspell dictionary that splits compound
+/// words (`de_de.dict`, `de_de.affix` in the server's `tsearch_data` directory), then the German
+/// stemmer for words the dictionary does not know.
+pub const GERMAN_COMPOUND: &str = "DO $$ BEGIN
+IF NOT EXISTS (SELECT 1 FROM pg_ts_dict WHERE dictname = 'german_hunspell') THEN
+  CREATE TEXT SEARCH DICTIONARY german_hunspell (TEMPLATE = ispell, DictFile = de_de, AffFile = de_de, StopWords = german);
+END IF;
+IF NOT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname = 'german_compound') THEN
+  CREATE TEXT SEARCH CONFIGURATION german_compound (COPY = pg_catalog.german);
+  ALTER TEXT SEARCH CONFIGURATION german_compound ALTER MAPPING FOR asciiword, asciihword, hword_asciipart, word, hword, hword_part WITH german_hunspell, german_stem;
+END IF;
+END $$;";
 
 /// Trigram index for the search prefilter of `grep` (needs the extension pg_trgm; without it
 /// the prefilter query scans the texts).

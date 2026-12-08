@@ -386,6 +386,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/references/{reference}/{id}", delete(unlink))
         .route("/v1/me", get(me))
         .route("/v1/tenant/time-zone", axum::routing::put(set_time_zone))
+        .route("/v1/tenant/search-configs", axum::routing::put(set_search_configs))
+        .route("/v1/search", get(search))
         .route("/v1/me/groups", get(my_groups))
         .route("/v1/groups/{id}/members", get(members))
         .route("/v1/rooms", get(rooms))
@@ -1490,6 +1492,64 @@ async fn set_time_zone(State(s): State<Store>, h: HeaderMap, Json(body): Json<Va
     };
     let set = s.set_time_zone(&r.ctx, zone.as_deref()).await?;
     Ok(Json(json!({ "timeZone": set })))
+}
+
+/// `PUT /v1/tenant/search-configs {"configs": ["simple", "german_compound"] | null}`: the text
+/// search configurations of the tenant (tenant administrators only); the index is rebuilt with
+/// them in the background.
+async fn set_search_configs(State(s): State<Store>, h: HeaderMap, Json(body): Json<Value>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let list = match body.get("configs") {
+        Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_str().map(String::from).ok_or(())).collect::<std::result::Result<Vec<_>, ()>>().map_err(|_| BaseError::invalid("search.bad_configs", "configs is a list of names"))?),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err(BaseError::invalid("search.bad_configs", "configs is a list of names or null").hint("send {\"configs\": [\"simple\", \"german_compound\"]}").into()),
+    };
+    let set = s.set_search_configs(&r.ctx, list).await?;
+    let (used, warnings) = s.effective_configs(&set);
+    Ok(Json(json!({ "configs": set, "used": used, "warnings": warnings })))
+}
+
+#[derive(Deserialize)]
+struct SearchParams {
+    q: Option<String>,
+    types: Option<String>,
+    room: Option<String>,
+    #[serde(rename = "where")]
+    where_: Option<String>,
+    cfg: Option<String>,
+    limit: Option<i64>,
+    after: Option<String>,
+    #[serde(default)]
+    prefix: bool,
+}
+
+/// `GET /v1/search?q=…`: full-text search over the objects the caller may read, best first; the
+/// marker of the next page comes in `I3cm-Next`.
+async fn search(State(s): State<Store>, h: HeaderMap, Query(p): Query<SearchParams>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let room = match p.room.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+        None => None,
+        Some(x) => Some(Uuid::parse_str(x).map_err(|_| BaseError::invalid("object.bad_id", "room is not a UUID").with("room", x.to_string()))?),
+    };
+    let q = i3cm_store::search::SearchQuery {
+        q: p.q.unwrap_or_default(),
+        types: p.types.as_deref().map(|t| t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default(),
+        room,
+        where_: p.where_,
+        cfg: p.cfg,
+        limit: p.limit.unwrap_or(20),
+        after: p.after,
+        prefix: p.prefix,
+    };
+    if !(1..=100).contains(&q.limit) {
+        return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 100").with("limit", q.limit).into());
+    }
+    let res = s.search(&r.ctx, &q, &r.lang).await?;
+    let mut resp = Json(res.body).into_response();
+    if let Some(n) = res.next.and_then(|n| axum::http::HeaderValue::from_str(&n).ok()) {
+        resp.headers_mut().insert("i3cm-next", n);
+    }
+    Ok(resp)
 }
 
 async fn my_groups(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {

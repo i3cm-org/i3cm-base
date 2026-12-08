@@ -340,6 +340,9 @@ pub(crate) struct Exec<'a> {
     pub(crate) bumped: BTreeSet<Uuid>,
     /// What gets frozen at the end of the order.
     pub(crate) to_freeze: Freezing,
+    /// Objects whose parts in the full-text index this order changed (searchable attributes or
+    /// those of display names, texts, types): their index rows are rewritten at the end.
+    pub(crate) searched: BTreeSet<Uuid>,
 }
 
 /// What an order freezes at its end, and what that checks then.
@@ -1455,6 +1458,7 @@ impl Exec<'_> {
                 }
                 self.new_objects.insert(id);
                 self.touched.insert(id);
+                self.searched.insert(id);
                 // created with an `@autoFreeze` type: frozen at the end of the order, without the
                 // right `freeze`
                 if self.m.auto_freezes(closure.iter()) {
@@ -1491,6 +1495,9 @@ impl Exec<'_> {
                 }
                 for (t, changes) in &values {
                     self.version_type_row(id, t, changes, None).await?;
+                }
+                if values.iter().any(|(t, changes)| changes.keys().any(|k| self.store.search_relevant(t, k))) {
+                    self.searched.insert(id);
                 }
                 self.touched.insert(id);
             }
@@ -1568,6 +1575,7 @@ impl Exec<'_> {
                     }
                 }
                 self.touched.insert(id);
+                self.searched.insert(id);
             }
             Op::Detach { id, type_name } => {
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
@@ -1616,6 +1624,7 @@ impl Exec<'_> {
                 }
                 self.touched.insert(id);
                 self.detached.insert(id);
+                self.searched.insert(id);
                 let (datum, lookup) = self.neighbours_split(id).await?;
                 self.touched.extend(datum);
                 self.ends.extend(lookup);
@@ -2004,6 +2013,9 @@ impl Exec<'_> {
                         return Err(BaseError::not_found("text.none", "the object has no such text").with("textType", text_type.clone()));
                     }
                     self.touched.insert(id);
+                    if def.search {
+                        self.searched.insert(id);
+                    }
                     return Ok(());
                 };
                 if def.owner == "base:DroneConfig" {
@@ -2017,6 +2029,9 @@ impl Exec<'_> {
                     .await
                     .map_err(db)?;
                 self.touched.insert(id);
+                if def.search {
+                    self.searched.insert(id);
+                }
             }
             Op::Unlink { reference, id, end: Some(end), target } => {
                 let obj = self.resolve(id)?;

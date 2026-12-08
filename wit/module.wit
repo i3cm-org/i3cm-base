@@ -1,6 +1,9 @@
-package i3cm:module@0.8.0;
+package i3cm:module@0.9.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
+///
+/// 0.9.0 (kernel 0.12) adds `search`, the full-text search with the rights of the handle. The
+/// kernel still runs components built against 0.8 (`wit/compat/module-0.8.0.wit`), 0.7 and 0.6.
 ///
 /// 0.8.0 (kernel 0.12): files travel as pickup tickets (`tk_…`). `put-upload` and `run-worker`
 /// answer tickets, `upload` reads the bytes of a ticket without taking it, `content-ticket` is
@@ -130,6 +133,12 @@ interface host {
     /// cannot read is absent. Reads on the order's connection: what the open order wrote so far
     /// is seen.
     aspect-data: func(aspect: string, node: string) -> result<string, string>;
+    /// Full-text search (0.9.0) over the objects the identity may read, as `GET /v1/search`.
+    /// `request` is JSON `{"q", "types": [..], "room", "where", "cfg", "limit", "after",
+    /// "prefix"}` (only `q` is needed); the answer is the JSON of `GET /v1/search` with the
+    /// marker of the next page in `next` (pass it as `after`). The index holds what was
+    /// committed: what the open order wrote is found only after its commit.
+    search: func(request: string) -> result<string, string>;
   }
 }
 

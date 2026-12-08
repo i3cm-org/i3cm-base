@@ -250,7 +250,7 @@ export function buildCatalog(typesDir, opts = {}) {
           const full = `${ns}:${st.name.text}`;
           const t = { name: full, ns, local: st.name.text, abstract: false, extends: null, attributes: [],
             requires: { mode: "any", types: [] }, imprintsOn: [], brings: [], content: null, textTypes: [] };
-          const ownTexts = [], noGrep = [];
+          const ownTexts = [], noGrep = [], noSearch = [];
           for (const d of decoratorsOf(st)) {
             const typeArgs = () => d.args.map((a) => classFullName(a));
             switch (d.name) {
@@ -272,6 +272,7 @@ export function buildCatalog(typesDir, opts = {}) {
                 }
                 break;
               case "noGrep": noGrep.push(...d.args.map((a) => a.text)); break;
+              case "noSearch": noSearch.push(...d.args.map((a) => a.text)); break;
               case "derivedTexts": derivedOf.set(full, [...(derivedOf.get(full) ?? []), ...d.args.map((a) => a.text)]); break;
               case "autoFreeze": t.autoFreeze = true; break;
               case "noFreeze": t.noFreeze = true; break;
@@ -291,6 +292,11 @@ export function buildCatalog(typesDir, opts = {}) {
             const tt = ownTexts.find((x) => x.name === `${ns}:${n}`);
             if (!tt) throw new CatError("typecat.unknown_text", "@noGrep names a text type the class does not declare", { class: full, text: n });
             tt.grep = false;
+          }
+          for (const n of noSearch) {
+            const tt = ownTexts.find((x) => x.name === `${ns}:${n}`);
+            if (!tt) throw new CatError("typecat.unknown_text", "@noSearch names a text type the class does not declare", { class: full, text: n });
+            tt.search = false;
           }
           const ext = st.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);
           if (ext) t.extends = classFullName(ext.types[0].expression);
@@ -347,7 +353,7 @@ export function buildCatalog(typesDir, opts = {}) {
             }
             const vt = valueType(tn, full, name);
             for (const d of decos) {
-              if (!["indexed", "unique", "uniqueIn"].includes(d.name))
+              if (!["indexed", "unique", "uniqueIn", "searchable"].includes(d.name))
                 throw new CatError("typecat.unknown_decorator", "decorator not allowed on attribute", { type: full, attribute: name, decorator: d.name });
             }
             if (name.startsWith("_")) throw new CatError("typecat.reserved_name", "names starting with _ are reserved", { type: full, attribute: name });
@@ -357,7 +363,16 @@ export function buildCatalog(typesDir, opts = {}) {
               throw new CatError("typecat.bad_unique_in", "@uniqueIn takes the scope \"room\"", { type: full, attribute: name });
             if (uIn && list)
               throw new CatError("typecat.bad_unique_in", "@uniqueIn applies to single values", { type: full, attribute: name });
-            t.attributes.push({ name, vt, required: !optional, list, indexed: has("indexed") || has("unique") || !!uIn, unique: has("unique"), ...(scope ? { uniqueIn: scope } : {}) });
+            const sDeco = decos.find((d) => d.name === "searchable");
+            let weight;
+            if (sDeco) {
+              weight = sDeco.args[0] && ts.isStringLiteral(sDeco.args[0]) ? sDeco.args[0].text : sDeco.args.length ? null : "B";
+              if (!["A", "B", "C", "D"].includes(weight))
+                throw new CatError("typecat.bad_searchable", "@searchable takes a weight \"A\", \"B\", \"C\" or \"D\"", { type: full, attribute: name });
+              if (!["string", "text", "enum", "date", "formatted"].includes(vt.kind))
+                throw new CatError("typecat.bad_searchable", "only string, text, enum, date and formatted attributes can be searchable", { type: full, attribute: name, kind: vt.kind });
+            }
+            t.attributes.push({ name, vt, required: !optional, list, indexed: has("indexed") || has("unique") || !!uIn, unique: has("unique"), ...(scope ? { uniqueIn: scope } : {}), ...(weight ? { searchable: weight } : {}) });
             });
           }
           ownTypes.push(t);

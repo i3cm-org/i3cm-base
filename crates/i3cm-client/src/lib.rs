@@ -327,6 +327,40 @@ pub struct AspectNode {
     pub ino: Option<u64>,
 }
 
+/// A full-text search (`GET /v1/search`); only `q` is needed.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SearchQuery {
+    pub q: String,
+    /// Types, comma separated (supertypes stand for their subtypes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub types: Option<String>,
+    /// Only objects placed in this room or below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<Uuid>,
+    /// A filter over the attributes of the one type in `types`.
+    #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
+    pub where_: Option<String>,
+    /// One configuration instead of all of the tenant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cfg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    /// The marker of the next page from the previous answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// The last word matches as a word start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub prefix: bool,
+}
+
+/// The answer of a search: the JSON body (`hits`, `total` or `totalAtLeast`, `ranked`,
+/// `complete`, …) and the marker of the next page (`I3cm-Next`).
+#[derive(Debug, Clone)]
+pub struct SearchPage {
+    pub body: Value,
+    pub next: Option<String>,
+}
+
 /// An issued token (the secret is shown once).
 #[derive(Debug, Clone, Deserialize)]
 pub struct IssuedToken {
@@ -432,6 +466,18 @@ impl Client {
 
     async fn post<T: for<'de> Deserialize<'de>>(&self, path: &str, body: &Value) -> Result<T> {
         Ok(Self::check(self.req(reqwest::Method::POST, path).json(body).send_retry().await?).await?.json().await?)
+    }
+
+    /// Full-text search over the objects the caller may read, best first.
+    pub async fn search(&self, q: &SearchQuery) -> Result<SearchPage> {
+        let resp = Self::check(self.req(reqwest::Method::GET, "/search").query(q).send_retry().await?).await?;
+        let next = resp.headers().get("i3cm-next").and_then(|v| v.to_str().ok()).map(str::to_string);
+        Ok(SearchPage { body: resp.json().await?, next })
+    }
+
+    /// Set the search configurations of the tenant (tenant administrators); the index is rebuilt.
+    pub async fn set_search_configs(&self, configs: &[&str]) -> Result<Value> {
+        Ok(Self::check(self.req(reqwest::Method::PUT, "/tenant/search-configs").json(&serde_json::json!({ "configs": configs })).send_retry().await?).await?.json().await?)
     }
 
     /// Send an order with a fresh `Idempotency-Key` (a retry after a network error does not
