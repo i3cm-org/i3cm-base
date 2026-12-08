@@ -1,6 +1,7 @@
 //! The type catalog produced by `typecat` from the TypeScript type definitions.
 
 use crate::error::{BaseError, Result};
+use crate::pages::PageDef;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -53,6 +54,9 @@ pub struct Module {
     /// What the module's park room may hold besides structure (`park.types`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub park: Option<ParkDef>,
+    /// Browser pages of the module, each for one level (see [`crate::pages`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageDef>,
 }
 
 /// The park room of a module: a room outside the tree under `root` that only the module writes

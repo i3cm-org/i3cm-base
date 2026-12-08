@@ -75,6 +75,10 @@ pub struct Subject {
     /// Rooms in which a carrier of `me` holds an assignment: each of them may be read (the room
     /// object itself), whatever the profile says.
     pub assigned_rooms: Vec<Uuid>,
+    /// The profiles that act for `me` (assigned to a carrier at any room, with what they
+    /// include), as the rights above count them: none of a module not loaded, none that gives
+    /// nothing (a condition or a minus right of an older package).
+    pub profiles: std::collections::BTreeSet<String>,
     pub guardian: bool,
     /// A drone account: never holds the right to grant rights.
     pub drone: bool,

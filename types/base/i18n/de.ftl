@@ -19,3 +19,8 @@ base-Room-description = Raum
 base--label-_id = Nach Kennung
 base--label-_type = Nach Typ
 
+
+## Pages of the frame
+base-page-devices = Geräte
+base-page-modules = Module
+base-page-drones = Drohnen

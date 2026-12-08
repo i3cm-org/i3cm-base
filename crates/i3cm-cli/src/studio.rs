@@ -257,6 +257,8 @@ fn attr<'a>(obj: &'a Value, ty: &str, name: &str) -> Option<&'a Value> {
 /// The module under development and its files, as the tenant holds them.
 pub struct Remote {
     pub container: Option<String>,
+    /// The first room of the container the caller may read (`rooms` of `GET /v1/objects/{id}`).
+    pub room: Option<String>,
     pub files: Vec<TenantFile>,
 }
 
@@ -293,8 +295,10 @@ pub fn read_pages(mut page: impl FnMut(usize) -> Result<Vec<Value>, String>) -> 
 fn fetch(api: &Api, name: &str) -> Result<Remote, String> {
     let list = api.get_json(&format!("/types/{CONTAINER_TYPE}/objects"), &[("attr", "name"), ("eq", name), ("limit", "2")])?;
     let Some(id) = list.as_array().and_then(|a| a.first()).and_then(|o| o["id"].as_str()).map(String::from) else {
-        return Ok(Remote { container: None, files: vec![] });
+        return Ok(Remote { container: None, room: None, files: vec![] });
     };
+    let container = api.get_json(&format!("/objects/{id}"), &[])?;
+    let room = container["rooms"].as_array().and_then(|r| r.first()).and_then(|r| r.as_str()).map(String::from);
     let ends = read_pages(|offset| {
         let offset = offset.to_string();
         let page = api.get_json(&format!("/objects/{id}/ends/{FILE_END}"), &[("limit", PAGE_STR), ("offset", &offset)])?;
@@ -315,7 +319,7 @@ fn fetch(api: &Api, name: &str) -> Result<Remote, String> {
             return Err(format!("the tenant holds {} twice in module {name}; delete one in the studio", f.path));
         }
     }
-    Ok(Remote { container: Some(id), files })
+    Ok(Remote { container: Some(id), room, files })
 }
 
 /// Whether a `.gitignore` already ignores `.i3cm/` (one of the four usual spellings on a line).
@@ -387,7 +391,8 @@ pub fn status(api: &Api, start: &Path) -> Result<i32, String> {
 
 /// The operations of `load`: the container if missing, new files with their link, contents of new
 /// and changed files, deleted files, the hashes of the disk state, time and revision. One order,
-/// all or nothing.
+/// all or nothing. `room` is the room of the module: a missing container and every new file are
+/// created in it (without one, the server files them in the root room).
 pub fn load_ops(name: &str, room: Option<&str>, remote: &Remote, disk: &BTreeMap<String, Vec<u8>>, plan: &LoadPlan, now: &str, revision: Option<&str>) -> Vec<Value> {
     let mut ops = vec![];
     let container = match &remote.container {
@@ -404,7 +409,11 @@ pub fn load_ops(name: &str, room: Option<&str>, remote: &Remote, disk: &BTreeMap
     let mut ids: BTreeMap<&str, String> = remote.files.iter().map(|f| (f.path.as_str(), f.id.clone())).collect();
     for (i, p) in plan.create.iter().enumerate() {
         let r = format!("f{i}");
-        ops.push(json!({"op": "create", "ref": r, "types": {FILE_TYPE: {"path": p}}}));
+        let mut op = json!({"op": "create", "ref": r, "types": {FILE_TYPE: {"path": p}}});
+        if let Some(room) = room {
+            op["room"] = json!(room);
+        }
+        ops.push(op);
         ops.push(json!({"op": "link", "reference": FILE_REFERENCE, "from": r, "to": container}));
         ids.insert(p.as_str(), r);
     }
@@ -442,7 +451,13 @@ pub fn load(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
         return refuse("load", &blocking);
     }
     let plan = plan_load(&states);
-    let room = if remote.container.is_none() { api.get_json("/rooms", &[])?[ROOM].as_str().map(String::from) } else { None };
+    // The module's room: the first room of its container, else (a new container, or one in no
+    // room the caller may read) the studio room.
+    let room = match &remote.room {
+        Some(r) => Some(r.clone()),
+        None if remote.container.is_none() || !plan.create.is_empty() => api.get_json("/rooms", &[])?[ROOM].as_str().map(String::from),
+        None => None,
+    };
     let ops = load_ops(&name, room.as_deref(), &remote, &disk, &plan, &now(), revision(&repo).as_deref());
     api.post_json("/orders", &json!({"ops": ops}))?;
     println!("i3cm studio load: module {name}: {} new, {} changed, {} deleted", plan.create.len(), plan.update.len(), plan.delete.len());
@@ -576,7 +591,7 @@ mod tests {
 
     #[test]
     fn load_is_one_order_with_contents() {
-        let remote = Remote { container: None, files: vec![tf("old.ts", "o", Some("o")), tf("changed.ts", "x", Some("x"))] };
+        let remote = Remote { container: None, room: None, files: vec![tf("old.ts", "o", Some("o")), tf("changed.ts", "x", Some("x"))] };
         let d = disk(&[("changed.ts", "y"), ("module.ts", "export const module = { name: \"demo\" };")]);
         let plan = plan_load(&compare(&remote.files, &d));
         let ops = load_ops("demo", Some("room-1"), &remote, &d, &plan, "2026-11-27T00:00:00Z", Some("v1-2-gabc"));
@@ -587,11 +602,26 @@ mod tests {
         ]);
         assert_eq!(ops[0]["room"], "room-1");
         assert_eq!(ops[1]["types"][FILE_TYPE]["path"], "module.ts");
+        assert_eq!(ops[1]["room"], "room-1");
         assert_eq!(ops[2]["to"], "m");
         assert_eq!(ops[3]["filename"], "module.ts");
         assert_eq!(base64::engine::general_purpose::STANDARD.decode(ops[4]["base64"].as_str().unwrap()).unwrap(), b"y");
         assert_eq!(ops[6]["types"][FILE_TYPE]["diskHash"], hash(b"y"));
         assert_eq!(ops[8]["types"][CONTAINER_TYPE]["revision"], "v1-2-gabc");
+    }
+
+    #[test]
+    fn new_files_of_an_existing_module_go_into_its_room() {
+        let remote = Remote { container: Some("c1".into()), room: Some("room-2".into()), files: vec![tf("changed.ts", "x", Some("x"))] };
+        let d = disk(&[("changed.ts", "y"), ("new.ts", "n")]);
+        let plan = plan_load(&compare(&remote.files, &d));
+        let ops = load_ops("demo", remote.room.as_deref(), &remote, &d, &plan, "2026-11-27T00:00:00Z", None);
+        let creates: Vec<&Value> = ops.iter().filter(|o| o["op"] == "create").collect();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["types"][FILE_TYPE]["path"], "new.ts");
+        assert_eq!(creates[0]["room"], "room-2");
+        assert!(ops.iter().filter(|o| o["op"] != "create").all(|o| o.get("room").is_none()));
+        assert_eq!(ops.iter().find(|o| o["op"] == "link").unwrap()["to"], "c1");
     }
 
     #[test]

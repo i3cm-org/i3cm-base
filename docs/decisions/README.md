@@ -26,7 +26,7 @@ New records start from [the template](0000-template.md).
 | [0015](0015-references-are-directed.md) | References are directed: each end is data or a lookup | accepted |
 | [0016](0016-contents-are-blobs-per-tenant.md) | Contents are blobs by hash per tenant; uploading carries no rights | accepted |
 | [0017](0017-objects-can-be-protected.md) | Objects can be protected: delete locks, freezing, derived texts | accepted |
-| [0018](0018-parts-take-the-rights-of-their-whole.md) | Parts take the rights of their whole | proposed |
+| [0018](0018-parts-take-the-rights-of-their-whole.md) | Parts take the rights of their whole | accepted |
 | [0019](0019-placements-are-equal.md) | Placements are equal; moving objects is the business of modules | accepted |
 | [0020](0020-stored-content-is-never-run-as-a-page.md) | Stored content is never run as a page | accepted |
 | [0021](0021-products-depend-only-on-the-kernel.md) | Products depend only on the kernel; shared libraries live in the kernel repository | accepted |

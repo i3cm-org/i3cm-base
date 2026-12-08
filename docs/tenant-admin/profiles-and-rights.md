@@ -124,8 +124,7 @@ headers); that needs a right on mails.
   parts, without a right on the parts' types. A block on a part's type still stops it. `create`,
   `place`, `remove` and `grant` do not pass to parts. This holds for every part reference to a whole
   of a named type (not for a whole of any type, `*`), also
-  where a module did not declare `@inheritsRights` before. **Open question:** whether `delete` and
-  `freeze` should pass to parts as well is not settled yet; this is how the 0.12 branch behaves.
+  where a module did not declare `@inheritsRights` before.
 - Deleting an object needs `delete` on `*` or on each type the object carries (implied types go
   with the types that imply them).
 

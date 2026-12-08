@@ -20,6 +20,7 @@ test("operator.js imports no module code and no templates", () => {
   for (const i of imports) assert.match(i, /^\.\/(vendor|components|lib)\//, i);
   assert.ok(!/modules\//.test(js), "nothing under modules/");
   assert.ok(!/import\(/.test(js), "no dynamic import");
+  assert.ok(!imports.includes("./lib/i3cm-ui.js"), "not the module library (it brings the Markdown renderer)");
 });
 
 test("the operator page refuses frames and openers, and the server forbids framing it", () => {

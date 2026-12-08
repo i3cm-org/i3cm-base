@@ -7,6 +7,7 @@ pub const REVISION: &str = env!("I3CM_REV");
 pub mod describe;
 pub mod dev;
 mod files;
+pub mod pages;
 pub mod session;
 pub mod wopi;
 use axum::body::Bytes;
@@ -335,6 +336,7 @@ fn base_router(store: Store) -> Router {
         .route("/openapi.json", get(|| async { Json(describe::openapi()) }))
         .route("/skill.zip", get(|| async { ([(header::CONTENT_TYPE, "application/zip")], describe::skill_zip()) }))
         .route("/v1/ui/modules/{*path}", get(module_ui_file))
+        .route("/v1/ui/pages", get(ui_pages))
         .route("/v1/version", get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION"), "revision": env!("I3CM_REV")})) }))
         .route("/v1/catalog", get(catalog))
         .route("/v1/objects", post(create))
@@ -459,6 +461,53 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) ->
         Ok(data) if ui_file_allowed(&store.model, &path, &data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
         _ => not_found(),
     }
+}
+
+/// `GET /v1/ui/pages`: the pages of the user interface the caller may see, with a strong `ETag`
+/// over the caller's list (`If-None-Match` answers 304).
+async fn ui_pages(State(s): State<Store>, h: HeaderMap) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let facts = s.page_facts(&r.ctx).await?;
+    let legacy = legacy_pages(&s.model);
+    let list = pages::visible(&s.model, &s.i18n, &r.lang, &r.ctx, &facts, &legacy);
+    Ok(pages::answer(&h, &list))
+}
+
+/// The single tool page of every loaded module that declares no pages, from its template file
+/// (`ui/<module>.html`, used only as `ui_file_allowed` says). Read once per loaded catalog: a
+/// module's files change only with an installation, which takes effect at the next start.
+fn legacy_pages(model: &Arc<i3cm_core::Model>) -> Arc<BTreeMap<String, pages::LegacyPage>> {
+    type Cached = (std::sync::Weak<i3cm_core::Model>, Arc<BTreeMap<String, pages::LegacyPage>>);
+    static CACHE: std::sync::Mutex<Vec<Cached>> = std::sync::Mutex::new(Vec::new());
+    let find = |c: &mut Vec<Cached>| {
+        c.retain(|(w, _)| w.strong_count() > 0);
+        c.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(model))).map(|(_, v)| v.clone())
+    };
+    if let Some(v) = find(&mut CACHE.lock().unwrap_or_else(|e| e.into_inner())) {
+        return v;
+    }
+    let base = dev::modules_dir().join("ui");
+    let root = std::fs::canonicalize(&base).ok();
+    let mut out = BTreeMap::new();
+    for m in model.catalog.modules.iter().filter(|m| m.pages.is_empty()) {
+        let file = format!("{}.html", m.name);
+        // like the file route: the resolved file stays inside the UI directory
+        let Some(path) = root.as_ref().and_then(|r| std::fs::canonicalize(base.join(&file)).ok().filter(|f| f.starts_with(r))) else { continue };
+        let Ok(data) = std::fs::read(&path) else { continue };
+        if !ui_file_allowed(model, &file, &data) {
+            continue;
+        }
+        if let Some(p) = pages::legacy_page(&m.name, &String::from_utf8_lossy(&data)) {
+            out.insert(m.name.clone(), p);
+        }
+    }
+    let v = Arc::new(out);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(have) = find(&mut c) {
+        return have;
+    }
+    c.push((Arc::downgrade(model), v.clone()));
+    v
 }
 
 /// Whether a file of the modules' UI (`path` below the UI directory, its bytes as read) may be

@@ -97,7 +97,7 @@ impl Store {
         }
         let mut ctx = Ctx {
             tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], guardian: true, drone: false, root: Uuid::nil() },
+            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil() },
             root,
             inactive: Default::default(),
             development,
@@ -945,7 +945,7 @@ impl Store {
         let name = m.name.clone();
         let mut gctx = Ctx {
             tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], guardian: true, drone: false, root: Uuid::nil() },
+            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil() },
             root,
             inactive: inactive.clone(),
             development,
