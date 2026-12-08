@@ -106,6 +106,58 @@ impl FileStore {
         }
     }
 
+    /// Copy a file from outside the data directory to the tenant blob of `sha` and `size`,
+    /// checking both while copying: written to a temporary file, hashed in the same pass, put in
+    /// place only when it matches. The outer error is a fault of the data directory; the inner
+    /// one names what is wrong with the source (`missing`, `unreadable`, `size`, `hash`).
+    pub fn copy_tenant_checked(&self, src: &Path, tenant: uuid::Uuid, sha: &str, size: i64) -> Result<std::result::Result<(), &'static str>> {
+        use std::io::{Read, Write};
+        let dst = self.tenant_blob_path(tenant, sha, size);
+        if dst.is_file() {
+            return Ok(Ok(()));
+        }
+        let Ok(mut f) = std::fs::File::open(src) else {
+            return Ok(Err("missing"));
+        };
+        let tmp = self.tmp();
+        std::fs::create_dir_all(tmp.parent().expect("tmp dir")).map_err(|e| io("create tmp dir", e))?;
+        let mut out = std::fs::File::create(&tmp).map_err(|e| io("create tmp file", e))?;
+        let res: Result<std::result::Result<(), &'static str>> = (|| {
+            let mut h = <sha2::Sha256 as sha2::Digest>::new();
+            let mut buf = vec![0u8; 1 << 20];
+            let mut n: i64 = 0;
+            loop {
+                let k = match f.read(&mut buf) {
+                    Ok(k) => k,
+                    Err(_) => return Ok(Err("unreadable")),
+                };
+                if k == 0 {
+                    break;
+                }
+                n += k as i64;
+                if n > size {
+                    return Ok(Err("size"));
+                }
+                sha2::Digest::update(&mut h, &buf[..k]);
+                out.write_all(&buf[..k]).map_err(|e| io("write blob", e))?;
+            }
+            if n != size {
+                return Ok(Err("size"));
+            }
+            if hex::encode(sha2::Digest::finalize(h)) != sha {
+                return Ok(Err("hash"));
+            }
+            out.sync_all().map_err(|e| io("write blob", e))?;
+            std::fs::create_dir_all(dst.parent().expect("blob dir")).map_err(|e| io("create blob dir", e))?;
+            std::fs::rename(&tmp, &dst).map_err(|e| io("store blob", e))?;
+            Ok(Ok(()))
+        })();
+        if !matches!(res, Ok(Ok(()))) {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
+    }
+
     /// Write a stream to a temporary file, at most `limit` bytes (upload endpoint).
     pub async fn write_upload(&self, body: Chunks<'_>, limit: u64) -> Result<(PathBuf, String, u64)> {
         self.write_stream(body, limit, "upload.too_large").await

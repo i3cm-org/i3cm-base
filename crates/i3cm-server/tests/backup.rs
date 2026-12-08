@@ -614,7 +614,7 @@ async fn restore_until_purges_and_phases() {
     assert_eq!(r.status(), 404);
     let body = r.json::<Value>().await.unwrap();
     assert_eq!(body["error_id"], "content.lost");
-    assert!(body["params"]["sha256"].is_string());
+    assert!(body["params"]["sha256"].is_null(), "no hash in the answer");
     // without export.json: refused
     std::fs::remove_file(bad.join("export.json")).unwrap();
     let e = dst.restore(&opts(&bad, &[&t.name], &[(&t.name, "other")], None, Phase::All)).await.unwrap_err();

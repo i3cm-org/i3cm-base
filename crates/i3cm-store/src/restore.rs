@@ -132,33 +132,6 @@ fn blob_path(dir: &Path, sha: &str) -> PathBuf {
     dir.join("blobs").join(a).join(b).join(sha)
 }
 
-/// Check a blob of the directory against its hash and size.
-fn check_blob(dir: &Path, sha: &str, size: i64) -> std::result::Result<PathBuf, &'static str> {
-    use std::io::Read;
-    let p = blob_path(dir, sha);
-    let Ok(mut f) = std::fs::File::open(&p) else {
-        return Err("missing");
-    };
-    let mut h = <sha2::Sha256 as sha2::Digest>::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut n: i64 = 0;
-    loop {
-        let k = f.read(&mut buf).map_err(|_| "unreadable")?;
-        if k == 0 {
-            break;
-        }
-        n += k as i64;
-        sha2::Digest::update(&mut h, &buf[..k]);
-    }
-    if n != size {
-        return Err("size");
-    }
-    if hex::encode(sha2::Digest::finalize(h)) != sha {
-        return Err("hash");
-    }
-    Ok(p)
-}
-
 /// The origin of a directory: the `exportId` of its `export.json`, written by the reader that
 /// fetched it. Phase `rows` records it with the source tenant's id; phase `contents` finds the
 /// tenants by it.
@@ -511,11 +484,9 @@ impl Store {
                 present += 1;
                 continue;
             }
-            match check_blob(dir, &sha, size) {
-                Ok(p) => {
-                    fs.link_tenant(&p, tenant, &sha, size)?;
-                    loaded += 1;
-                }
+            // copied and checked in one pass: the instance never shares a file with the directory
+            match fs.copy_tenant_checked(&blob_path(dir, &sha), tenant, &sha, size)? {
+                Ok(()) => loaded += 1,
                 Err(why) => {
                     let (objects, versions): (Vec<Uuid>, Vec<i64>) = (r.get(3), r.get(4));
                     for (o, v) in objects.iter().zip(versions) {

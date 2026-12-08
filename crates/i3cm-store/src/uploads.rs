@@ -102,8 +102,20 @@ impl Store {
         if c.query_opt("SELECT 1 FROM restore_pending WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.is_some() {
             return Err(BaseError::new(i3cm_core::ErrorKind::Unavailable, "content.not_restored", "the contents of this tenant are loaded after its rows have been restored; repeat later").with("retryAfter", 60));
         }
+        // a loss the restore recorded is known; any other is a fault of the file store and goes
+        // to the log as an error (the answer stays 404: the content is not there)
+        let known: bool = c
+            .query_one("SELECT EXISTS (SELECT 1 FROM txn_audit WHERE tenant_id=$1 AND action='restore.contents_missing')", &[&tenant])
+            .await
+            .map_err(db)?
+            .get(0);
+        if known {
+            tracing::warn!(%tenant, sha256 = sha, size, "content missing after a restore without it");
+        } else {
+            tracing::error!(%tenant, sha256 = sha, size, "content missing in the file store");
+        }
         // read only after the caller's right to read the object was checked: others never get here
-        Err(BaseError::not_found("content.lost", "this content is missing in the instance; for a restored tenant: it was not in the backup").with("sha256", sha.to_string()))
+        Err(BaseError::not_found("content.lost", "this content is missing in the instance; for a restored tenant: it was not in the backup"))
     }
 
     /// Expire tickets and upload sessions, clean the staging area and old idempotent answers.
