@@ -195,6 +195,9 @@ impl Store {
                 if off(&x) {
                     continue;
                 }
+                if !unsupported.contains(&x) {
+                    subject.profiles.insert(x.clone());
+                }
                 // the guardian role acts only from the root
                 if guardians.contains(&x) && lies == root && !acting_as_module && !module_carriers.contains(&carrier) {
                     subject.guardian = true;

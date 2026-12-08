@@ -202,7 +202,7 @@ export function buildCatalog(typesDir, opts = {}) {
   const uiDirs = new Map(); // module name -> ui directory
   for (const dir of moduleDirs) {
     const files = program.getSourceFiles().filter((sf) => !sf.isDeclarationFile && ownerOf(path.dirname(sf.fileName)) === dir);
-    const mod = { name: null, requires: [], rooms: [], profiles: [], i18n: {}, aspects: [], operations: [], hooks: [], schedules: [], carriers: [], filters: [], mandatory: false, developmentOnly: false };
+    const mod = { name: null, requires: [], rooms: [], profiles: [], i18n: {}, aspects: [], operations: [], hooks: [], schedules: [], carriers: [], filters: [], mandatory: false, developmentOnly: false, pages: [] };
     const ownTypes = [], ownRefs = [];
     for (const sf of files) {
       if (path.basename(sf.fileName) === "module.ts") {
@@ -218,6 +218,7 @@ export function buildCatalog(typesDir, opts = {}) {
             if (d.name.getText() === "schedules") mod.schedules = v;
             if (d.name.getText() === "carriers") mod.carriers = v;
             if (d.name.getText() === "filters") mod.filters = v;
+            if (d.name.getText() === "pages") mod.pages = v;
           }
         }
         continue;
@@ -437,7 +438,9 @@ export function buildCatalog(typesDir, opts = {}) {
           throw new CatError("typecat.hook_only_schedule", "a schedule cannot run an operation for hooks only", { module: mod.name, op: sc.op });
         if (!/^FREQ=/.test(sc.rrule)) throw new CatError("typecat.bad_rrule", "schedule needs an RRULE starting with FREQ=", { module: mod.name, op: sc.op });
       }
+      mod.pages = checkPages(mod, uiDirs.get(mod.name) ?? null, q);
     }, path.join(dir, "module.ts"));
+    if (!mod.pages?.length) delete mod.pages;
     modules.push(mod);
   }
   const known = new Map();
@@ -478,6 +481,28 @@ export function buildCatalog(typesDir, opts = {}) {
             throw new CatError("profile.guardian_not_allowed", "a module's carrier may not hold a guardian profile (only the module base brings them)", { module: m.name, carrier: c.name, profile: p });
     }
   }
+  // profiles and types a page requires exist somewhere in the build, in the page's module, in
+  // base or in a module it requires (a module left out takes the pages naming it along)
+  {
+    const profiles = new Set(modules.flatMap((m) => m.profiles.map((p) => p.name)));
+    const typeNames = new Set(types.map((t) => t.name));
+    for (const m of modules)
+      for (const p of m.pages ?? [])
+        guarded(issues, null, () => {
+          const r = p.requires ?? {};
+          const reachable = (name) => { const owner = name.split(":")[0]; return owner === m.name || owner === "base" || (m.requires ?? []).includes(owner); };
+          for (const x of r.profiles ?? []) {
+            if (!profiles.has(x)) throw new CatError("page.requires_unknown", "a page requires a profile no module of the build defines", { module: m.name, page: p.name, profile: x });
+            if (!reachable(x)) throw new CatError("page.not_required", "a page requires a profile of a module its module does not require", { module: m.name, page: p.name, profile: x });
+          }
+          if (r.may && r.may.type !== "*") {
+            if (!typeNames.has(r.may.type))
+              throw new CatError("page.requires_unknown", "a page requires a right on a type no module of the build defines", { module: m.name, page: p.name, type: r.may.type });
+            if (!reachable(r.may.type))
+              throw new CatError("page.not_required", "a page requires a right on a type of a module its module does not require", { module: m.name, page: p.name, type: r.may.type });
+          }
+        });
+  }
   guarded(issues, null, () => checkNames(types, references, moduleOf));
   checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, refPos, issues);
   types.sort((a, b) => a.name.localeCompare(b.name));
@@ -487,6 +512,83 @@ export function buildCatalog(typesDir, opts = {}) {
   Object.defineProperty(catalog, "uiDirs", { value: uiDirs, enumerable: false });
   Object.defineProperty(catalog, "positions", { value: positions, enumerable: false });
   return catalog;
+}
+
+const PAGE_LEVELS = ["work", "self", "useradmin", "moduleadmin", "tenantadmin", "operator"];
+// names the frame keeps for its own pages
+const PAGE_RESERVED = ["admin", "devices", "modules", "drones", "profiles", "module", "invite-agent"];
+const PAGE_KEYS = ["name", "level", "title", "titleKey", "requires"];
+// a page requires one art: rights are loaded art by art, `*` would never hold
+const ARTS = ["read", "write", "create", "place", "remove", "delete", "grant", "freeze", "derive", "history"];
+
+/** The page templates of module `ns` in its template file (ui/<ns>.html): `{ name, line }`, the
+ *  name null for a template without `data-name` (the page `main`). */
+export function pageTemplates(ns, uiDir) {
+  const f = uiDir ? path.join(uiDir, `${ns}.html`) : null;
+  if (!f || !fs.existsSync(f)) return [];
+  const text = fs.readFileSync(f, "utf8");
+  const out = [];
+  for (const m of text.matchAll(/<template\b([^>]*)>/gi)) {
+    const attrs = {};
+    for (const a of m[1].matchAll(/([A-Za-z_:][-A-Za-z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g))
+      attrs[a[1].toLowerCase()] ??= a[2] ?? a[3] ?? a[4] ?? "";
+    if (attrs["data-page"] !== ns) continue;
+    out.push({ name: attrs["data-name"] ?? null, line: text.slice(0, m.index).split("\n").length, file: f });
+  }
+  return out;
+}
+
+// The pages a module declares (`export const pages: PageDef[]`): a name `[a-z][a-z0-9-]*` unique in
+// the module and not reserved, a known level, a title (and a titleKey its .ftl files define),
+// `requires` only off the operator level, with at least one condition, naming rights on `root` or
+// a room of the module; every
+// page but an operator page has its template in the module's template file. Returns the pages as
+// the catalog carries them (profiles qualified with the module).
+function checkPages(mod, uiDir, q) {
+  if (!Array.isArray(mod.pages)) throw new CatError("page.name", "pages is a list of pages", { module: mod.name });
+  const templates = pageTemplates(mod.name, uiDir);
+  const seen = new Set();
+  return mod.pages.map((p) => {
+    const params = { module: mod.name, page: p?.name ?? null };
+    if (!p || typeof p !== "object") throw new CatError("page.name", "a page is an object with name, level and title", params);
+    const extra = Object.keys(p).filter((k) => !PAGE_KEYS.includes(k));
+    if (extra.length) throw new CatError("page.unknown_field", `a page has the fields ${PAGE_KEYS.join(", ")} only`, { ...params, field: extra[0] });
+    if (typeof p.name !== "string" || !/^[a-z][a-z0-9-]*$/.test(p.name) || PAGE_RESERVED.includes(p.name) || seen.has(p.name))
+      throw new CatError("page.name", "a page name is [a-z][a-z0-9-]*, unique in its module and not reserved for the frame's own pages (" + PAGE_RESERVED.join(", ") + ")", params);
+    seen.add(p.name);
+    if (!PAGE_LEVELS.includes(p.level)) throw new CatError("page.unknown_level", `a page level is one of ${PAGE_LEVELS.join(", ")}`, { ...params, level: p.level ?? null });
+    if (typeof p.title !== "string" || !p.title.trim()) throw new CatError("page.title_missing", "a page needs a title", params);
+    if (p.titleKey != null) {
+      const defined = typeof p.titleKey === "string" && Object.values(mod.i18n).some((src) => new RegExp(`^${p.titleKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=`, "m").test(src));
+      if (!defined) throw new CatError("page.title_missing", "the titleKey of a page names no text of the module's .ftl files", { ...params, titleKey: p.titleKey });
+    }
+    const out = { name: p.name, level: p.level, title: p.title };
+    if (p.titleKey != null) out.titleKey = p.titleKey;
+    if (p.requires != null) {
+      if (p.level === "operator") throw new CatError("page.operator_requires", "an operator page takes no requires: only the operator sees it", params);
+      const r = p.requires;
+      const bad = typeof r !== "object" || Object.keys(r).some((k) => !["profiles", "may", "tenantAdmin"].includes(k)) ||
+        (r.profiles != null && (!Array.isArray(r.profiles) || !r.profiles.every((x) => typeof x === "string"))) ||
+        (r.tenantAdmin != null && typeof r.tenantAdmin !== "boolean") ||
+        (r.may != null && (typeof r.may !== "object" || Object.keys(r.may).some((k) => !["art", "type", "room"].includes(k)) ||
+          ![...ARTS, "*"].includes(r.may.art) || typeof r.may.type !== "string" || typeof r.may.room !== "string"));
+      if (bad) throw new CatError("page.requires_unknown", "requires is { profiles?: string[], may?: { art, type, room }, tenantAdmin?: boolean }", params);
+      if (r.may && r.may.art === "*") throw new CatError("page.bad_art", `requires.may names one art (${ARTS.join(", ")}), not *`, params);
+      if (r.may && r.may.room !== "root" && !mod.rooms.includes(r.may.room))
+        throw new CatError("page.foreign_room", "a page requires a right at root or at a room of its module", { ...params, room: r.may.room });
+      out.requires = {};
+      if (r.profiles?.length) out.requires.profiles = r.profiles.map(q);
+      if (r.may) out.requires.may = { art: r.may.art, type: r.may.type, room: r.may.room };
+      if (r.tenantAdmin === true) out.requires.tenantAdmin = true;
+      // an empty requires would show the page to every signed-in account, more than none
+      if (!Object.keys(out.requires).length)
+        throw new CatError("page.requires_empty", "requires names no condition: give profiles, may or tenantAdmin: true, or drop requires", params);
+    }
+    // the body of a page is a template of the module's template file; operator pages are declared only
+    if (p.level !== "operator" && !templates.some((t) => t.name === p.name || (t.name === null && p.name === "main")))
+      throw new CatError("page.no_template", `the page needs <template data-page="${mod.name}" data-name="${p.name}"> in the module's template file ui/${mod.name}.html`, params);
+    return out;
+  });
 }
 
 // Copy the UI template files of all modules (i3cm/ui/*.html) into the frame's modules directory.
@@ -612,10 +714,21 @@ export function checkSelfService(catalog) {
 
 // Code inside the template snippets of a module's UI files (i3cm/ui/*.html): <script>, on… handlers,
 // javascript: links. Allowed but strongly discouraged (snippets are cloned per object; code belongs in
-// the module's ui/*.js components), so these are warnings, never errors.
+// the module's ui/*.js components), so these are warnings, never errors. Also warnings: a page
+// template with `data-name` that the module's `pages` do not declare (nobody can open it), and work
+// pages without one named `main` (the link to the module opens `main`).
 export function checkUi(catalog) {
   const issues = [];
   for (const [module, dir] of catalog.uiDirs ?? []) {
+    const pages = catalog.modules.find((m) => m.name === module)?.pages ?? [];
+    const declared = pages.map((p) => p.name);
+    if (pages.some((p) => p.level === "work") && !declared.includes("main"))
+      issues.push({ severity: "warning", source: "typecat", error_id: "page.no_main",
+        description: "the module declares work pages but none named main, which the link to the module opens", params: { module }, file: path.join(dir, `${module}.html`), line: 1 });
+    for (const t of pageTemplates(module, dir))
+      if (t.name !== null && !declared.includes(t.name))
+        issues.push({ severity: "warning", source: "typecat", error_id: "page.undeclared_template",
+          description: `the template of page ${t.name} is not declared in the module's pages`, params: { module, page: t.name }, file: t.file, line: t.line });
     for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".html")).sort()) {
       const text = fs.readFileSync(path.join(dir, f), "utf8");
       const rules = [[/<script\b/gi, "script element"], [/\son[a-z]+\s*=/gi, "event handler attribute"], [/javascript:/gi, "javascript: link"]];

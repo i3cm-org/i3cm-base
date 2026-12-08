@@ -292,6 +292,7 @@ characters) and a modules directory are set:
 | `GET /v1/operator/modules/sync/{job}` | state and result of such a sync |
 | `POST /v1/operator/purge/object` | remove one object for good ([README.md](README.md#removing-data-for-good)) |
 | `POST /v1/operator/gc-blobs` | remove blobs nothing refers to, and stray files ([README.md](README.md#removing-data-for-good)) |
+| `GET /v1/operator/ui/pages` | the operator pages the loaded modules declare: `module`, `moduleTitle`, `name`, `title` ([api.md](../developer/api.md#pages-of-the-user-interface)) |
 | `GET`/`PUT`/`DELETE /v1/operator/backup-scopes/{drone}?tenant=` | the tenants a backup reader reads ([tokens-backup-fuse.md](tokens-backup-fuse.md#application-backup)) |
 
 All are authenticated with `Authorization: Bearer <operator token>`, separate from tenant tokens. Without

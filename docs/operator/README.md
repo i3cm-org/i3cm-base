@@ -222,7 +222,8 @@ Checks that became stricter (a module that passed before may be refused on insta
 - **0.12:** rights carry no conditions and no minus rights. A module whose profiles have a `when`
   condition (also a `_room` path) or a right with the sign `-` no longer loads
   (`module.conditions_unsupported`, listed in `GET /v1/modules` with `loadError`); such rights
-  give nothing after the upgrade. Install a version of the module without them. The bundled
+  give nothing after the upgrade. The server still starts: installed packages with such rights,
+  active or not, are left out with that error. Install a version of the module without them. The bundled
   profiles `tasks:assignee` and `dms:sourceReader` are gone; assign a profile at a room instead.
 - **0.12:** a module's carrier no longer gets `place` and `remove` on rooms from write on rooms.
   Its profile names them. A module that moves rooms as its

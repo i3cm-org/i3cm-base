@@ -1,6 +1,6 @@
 # 0018 — Parts take the rights of their whole
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-06
 
 ## Context
@@ -21,11 +21,10 @@ declare `@inheritsRights` for parts to follow their whole.
 
 - **Only where a module declares it (`@inheritsRights`):** the earlier rule; parts without the
   declaration needed rights of their own.
-- **Only `read` and `write` pass:** whether `delete` and `freeze` should pass as well is the part
-  that is still open.
+- **Only `read` and `write` pass:** whoever may delete or freeze a whole would still need separate
+  rights on its parts, so deleting or freezing the whole could fail halfway.
 
 ## Consequences
 
 - Modules that did not declare `@inheritsRights` give wider rights on their parts than before.
   `typecat` warns about it (`partOf.rights_widened`).
-- The status stays "proposed" until it is settled whether `delete` and `freeze` pass to parts.

@@ -299,6 +299,17 @@ environment of the drone. A drone reads its own entry (configuration, state, err
 | `POST /v1/drones/{id}/rotate-token` | body `{"ttl": 90}` optional; answers a new token once (`token.token`) and revokes every other token of the drone at once (`revoked`: how many) |
 | `GET /v1/workers` | installed workers and workers named in drone configurations: `name`, `version`, `description`, `tools`, `previewable`, `installed`, `signature` (`signed`: the package came with a signature; `trusted`: a key this instance trusts made it, with `key`), `sha256`, `loadError` (why an installed worker did not load), `drones` (ids). For tenant administrators only (it names the drones); a drone learns its worker from `GET /v1/drones/me` and the version from the package |
 
+The drones' client (`i3cm-core-client`) can take a new token from its token file while it runs. It
+keeps the previous token until a request with the new one succeeds (`GET /v1/drones/me` answers, or
+404 `drone.not_a_drone`), and goes back to the previous token when the new one is refused with 401
+`auth.invalid_token`, `auth.revoked_token` or `auth.expired_token`; a refused token is not taken
+from the file again until the file holds another. Any other answer keeps both tokens, and the drone
+tries again at its next tick. Only this confirmation request of the drone (`confirm_token`)
+confirms the new token or goes back; the drone's work requests change nothing, and a work request
+refused while the token changed is repeated once. Because `rotate-token` revokes the other tokens at
+once, going back only helps while the previous token is still valid, for example after a wrong or
+half-written token file.
+
 The queue counts what a listing of the filter would show the drone (its rights, blocks
 included), at most for the first 10 configured filters of a drone. It takes any named
 filter a drone can poll with `POST /v1/locks {"filter": …}`, also one with paths, `now()` or
@@ -1034,6 +1045,45 @@ order (see [modules](modules.md)). Errors from module code come back with the mo
 the status it set (400, 404, 409 or 422; 400 otherwise); kernel errors module code passes on keep
 their status.
 
+### Pages of the user interface
+
+`GET /v1/ui/pages` lists the pages of the user interface the caller may see: the pages modules
+declare ([modules.md](modules.md#pages)) and the frame's own pages about the whole tenant.
+
+```json
+[
+  {"module": "demo", "moduleTitle": "Demo", "name": "main", "level": "work", "title": "Mail", "titleKey": "demo-page-main"},
+  {"frame": true, "name": "devices", "level": "self", "title": "Devices"},
+  {"module": "demo", "moduleTitle": "Demo", "name": "people", "level": "useradmin", "title": "People"},
+  {"frame": true, "name": "modules", "level": "tenantadmin", "title": "Modules"},
+  {"frame": true, "name": "drones", "level": "tenantadmin", "title": "Drones"}
+]
+```
+
+* Sorted by level (`work`, `self`, `useradmin`, `moduleadmin`, `tenantadmin`), within a level the
+  frame's pages first, then by module, a module's pages in the order it declares them.
+* `title` and `moduleTitle` are in the caller's language (`Accept-Language`, English where a text
+  is missing); `titleKey` is only a hint. A page of the frame carries `"frame": true` and no module.
+* The frame's pages: `devices` (`self`, every account but drones), `modules` and `drones`
+  (`tenantadmin`, for tenant administrators: those `GET /v1/workers` answers).
+* Not listed: pages of modules inactive in the tenant, pages whose `requires` do not hold,
+  `tenantadmin` pages for anyone but tenant administrators, and `operator` pages, in no tenant. A
+  hidden page is simply absent. A `tenantadmin` page without `requires` is listed for every tenant
+  administrator; another page without `requires` for every caller who sees the module. The single
+  tool page of a module that declares no pages is listed for every signed-in account, drones
+  included.
+* The answer carries a strong `ETag` over the caller's list and `Cache-Control: private, no-cache`;
+  with `If-None-Match` naming that tag the answer is `304 Not Modified` without a body. The list
+  depends on the caller, the language and the loaded and active modules.
+* Errors: `401` without a token or device cookie; `503 tenant.syncing` while the tenant's modules
+  are synced, as for every request ([a tenant still syncing](#a-tenant-still-syncing)).
+
+The operator lists the modules' operator pages with `GET /v1/operator/ui/pages` (operator secret,
+[operator surface](#operator-surface)): `module`, `moduleTitle`, `name`, `title` (and `titleKey`),
+sorted by module, a module's pages in the order it declares them, of every loaded module (a
+module left out at the start lists none). The pages are declared and listed only; no module code is
+loaded for them.
+
 ## Development tenants and source checks (studio)
 
 The operator allows development tenants per instance with `I3CM_ALLOW_DEVELOPMENT=true`; then
@@ -1139,8 +1189,8 @@ Separate from tenant tokens and off by default: with `I3CM_OPERATOR_TOKEN` (at l
 characters) and a modules directory, the server also offers the operator calls,
 authenticated with that secret: the registry's entries and installing from it
 (`GET /v1/operator/registry`, `POST /v1/operator/modules/install`), the module sync of tenants
-(state, a forced sync and its result), removing one object for good and removing unreferenced
-blobs, and the scope of backup readers. The table of all calls is in
+(state, a forced sync and its result), removing one object for good, removing unreferenced
+blobs, the modules' operator pages (`GET /v1/operator/ui/pages`) and the scope of backup readers. The table of all calls is in
 [the operator documentation](../operator/tenants-and-modules.md#the-operator-surface-over-http);
 installing is also described in [modules.md](modules.md).
 

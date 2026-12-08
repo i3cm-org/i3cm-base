@@ -996,12 +996,15 @@ table styled with the theme tokens. A few texts of the frame are English in ever
 tree's "Loading…", "Load more (n shown)…" and "(empty)", the tab title "Preview" of a file, the row
 count of the grid, the lock line and the notes of "Sign out".
 
-## Planned: pages by level (0.12)
+## Pages by level
 
-**Status: planned for 0.12; nothing here is available yet.** Nothing in this section is on `main`; the frame
-part is being built against a model of the server's answer, and the kernel part follows with
-0.12. Until then the frame works as described above. The reasons are recorded in
-[decision 0022](../decisions/0022-pages-by-level.md). Details that are still open are marked so.
+**Status: the server part is available; the frame does not use it yet.** Modules declare
+their pages in `module.ts` ([modules.md](modules.md#pages)), and the server lists the pages a
+caller may see (`GET /v1/ui/pages`) and the modules' operator pages (`GET /v1/operator/ui/pages`),
+as described in [api.md](api.md#pages-of-the-user-interface). The frame does not read the list
+yet: it is being built against the server's answer and works as described above until then. The
+reasons are recorded in [decision 0022](../decisions/0022-pages-by-level.md). Details that are
+still open are marked so.
 
 **Levels.** A module brings several pages, each for one level. Levels other than `work` are
 optional; a level is a place and an audience,
@@ -1020,15 +1023,16 @@ Operator pages of modules are declared and listed on the operator page; whether 
 content is shown there is not decided yet.
 
 * **Declaration:** a module lists its pages in `module.ts` beside `profiles` and `operations`
-  (name, level, title key, optional order, optional `requires` with profiles, a right, or
-  tenant administrators only); the body of a page stays a `<template data-page="<ns>"
-  data-name="<name>">` in the module's template file. A page may name the profile or right it
-  needs; without one, every caller who sees the module sees the page. A profile counts at any
+  (name, level, title, optional title key, optional `requires` with profiles, a right, or
+  tenant administrators only; available, [modules.md](modules.md#pages)); the body of a page
+  stays a `<template data-page="<ns>" data-name="<name>">` in the module's template file. A page may name the profile or right it
+  needs; without one, every caller who sees the module sees the page (a `tenantadmin` page:
+  every tenant administrator). A profile counts at any
   room here: this is visibility, not a right, and a narrower condition needs a right with a
   room. The single tool page of today becomes the
   page `main` at the level `work`; a module that declares nothing keeps working unchanged.
 * **The server decides, the frame places:** the server answers a list of the pages the caller may
-  see (a new route `/ui/pages` below `/v1`, read with GET), with titles in the caller's language.
+  see (`GET /v1/ui/pages`, available), with titles in the caller's language.
   Pages of inactive modules, pages whose `requires` do not hold and operator pages are simply
   absent; the frame decides nothing about visibility and has no other source of pages. If the
   list cannot be read, the frame does not start and the sign-in screen names the failing request
@@ -1042,13 +1046,14 @@ content is shown there is not decided yet.
   with an overview page that lists the same groups. The node exists only when the list has such a
   page.
 * **The frame's own pages are listed the same way:** Devices (`self`, every person), Modules and
-  Drones (`tenantadmin`), and "Invite an agent" (`self`, below). The fixed header buttons of today
+  Drones (`tenantadmin`), and "Invite an agent" (`self`, below; not listed by the server yet).
+  The server lists Devices for every account but drones (persons and agents). The fixed header buttons of today
   go; one rule, the server's, decides who sees a page.
 * **Addresses:** a page has an address in the fragment, `#p=<module>/<name>`, `#p=_/<name>` for
   a page of the frame and `#p=_/<name>/<module>` for a frame page about one module; a page can be
   opened for a node (`&a=<aspect>&n=<node>`), which gives its components a `context`. Today's
   `#p=<ns>` stays valid and means `#p=<ns>/main`.
-* **Generic pages per module:** the frame brings, and the server lists for every active module,
+* **Generic pages per module:** the frame brings, and the server will list (not yet) for every active module,
   a user administration page ("Profiles of <module>": who holds the module's profiles, assign
   and remove within the rooms where the caller may grant them; the last tenant administrator
   cannot be removed) and a read-only tenant administration page ("<module> in this tenant":

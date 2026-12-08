@@ -239,6 +239,7 @@ pub fn check(m: &Model) -> Result<()> {
     for a in m.aspects() {
         check_aspect(m, a)?;
     }
+    crate::pages::check_pages(c)?;
     // include cycles
     let incl: HashMap<String, Vec<String>> = m.profiles().map(|r| (r.name.clone(), r.includes.clone())).collect();
     let mut done = BTreeSet::new();
