@@ -1,7 +1,8 @@
 //! The modules of a tenant as objects: `base:Module` per active module (`base` and the mandatory
 //! ones included), `base:Profile` per profile, both in the park room of `base`, and
-//! `base:Registered` on the rooms the module declares (its park room included) and on its
-//! carriers.
+//! `base:Registered` on the rooms the module declares and on its carriers. The park room carries
+//! none: `base:Module.park` names it, and it lies outside the tree, where nothing could read the
+//! mark.
 //!
 //! The kernel tables (`module_active`, `module_version`, `module_room`, `module_carrier`,
 //! `profile`) stay what the kernel works from; the objects mirror them in the same transaction:
@@ -117,7 +118,7 @@ impl Store {
 
     /// Bring the objects of module `m` in line with the kernel tables, inside the open order of
     /// `sess` (the kernel's context `kctx`). Returns whether anything was written, and warnings
-    /// (a declared room another module registered first, a key taken by another object).
+    /// (a key taken by another object).
     pub(crate) async fn mirror_module(&self, sess: &mut Session, kctx: &mut Ctx, m: &Module) -> Result<(bool, Vec<String>)> {
         let tenant = kctx.tenant;
         let name = m.name.as_str();
@@ -197,11 +198,8 @@ impl Store {
             changed |= self.link_alone(sess, kctx, PROFILE_MODULE, "module", id, module, now.get(&id)).await?;
         }
 
-        // base:Registered on the declared rooms (the park room first) and the carriers
+        // base:Registered on the declared rooms and the carriers
         let mut wanted: Vec<(String, Uuid)> = vec![];
-        if let Some(park) = rooms.get(&room_key(name, "park")) {
-            wanted.push((format!("{name}:park"), *park));
-        }
         for path in m.rooms.iter().filter(|p| p.as_str() != "park") {
             if let Some(id) = rooms.get(&room_key(name, path)) {
                 wanted.push((format!("{name}:{path}"), *id));
@@ -226,11 +224,9 @@ impl Store {
         for (key, id) in wanted {
             match carrying.get(&id) {
                 Some(k) if *k == key => {}
-                Some(k) => {
-                    // a room path two modules declare is one room; the first registers it
-                    warnings.push(format!("{name}: {key} is registered as {k}"));
-                    continue;
-                }
+                // a room path two modules declare is one room; the module that created it registered
+                // it, and the other leaves it so (no warning: nothing to do about it)
+                Some(_) => continue,
                 None => {
                     if have.get(&key).is_some_and(|(other, _)| *other != id) {
                         warnings.push(format!("{name}: {key} is registered on another object"));

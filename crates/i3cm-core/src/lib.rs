@@ -86,6 +86,24 @@ mod tests {
         assert_eq!(e.error_id, "type.structural_subtype");
     }
 
+    /// Module records are written by the module sync only: a type that brings one could never be
+    /// created; a carrier named like a declared room would share its key.
+    #[test]
+    fn module_records_are_not_brought_and_carriers_do_not_take_room_names() {
+        let mut c = catalog();
+        let mut reg = c["types"][1].clone();
+        reg["name"] = json!("base:Registered");
+        reg["ns"] = json!("base");
+        reg["local"] = json!("Registered");
+        c["types"].as_array_mut().unwrap().push(reg);
+        c["types"][1]["brings"] = json!(["base:Registered"]);
+        assert_eq!(Model::new(serde_json::from_value(c).unwrap()).unwrap_err().error_id, "type.brings_managed");
+        let mut c = catalog();
+        c["modules"][0]["rooms"] = json!(["desk"]);
+        c["modules"][0]["carriers"] = json!([{"name": "m:desk", "profiles": []}]);
+        assert_eq!(Model::new(serde_json::from_value(c).unwrap()).unwrap_err().error_id, "carrier.name_taken");
+    }
+
     #[test]
     fn rejects_unknown_supertype_and_reserved_names() {
         let mut c = catalog();

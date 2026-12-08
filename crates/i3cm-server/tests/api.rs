@@ -4939,10 +4939,18 @@ async fn modules_profiles_and_registered_rooms_are_objects() {
     assert_eq!(p.attr("rights"), Some(&json!([{"sign": "+", "arts": "read", "types": "t:LeaveRequest", "room": "root"}])));
     let registered = records_of(&c, tenant, "t_base_registered", "key").await;
     let parker = env.store.module_carrier(tenant, "t", "t:parker").await.unwrap();
-    for (key, id) in [("t:park", t_park), ("t:tsub", tsub), ("t:park/drafts", drafts), ("t:parker", parker)] {
+    for (key, id) in [("t:tsub", tsub), ("t:park/drafts", drafts), ("t:parker", parker)] {
         assert_eq!(registered.get(key), Some(&id), "{key}: {registered:?}");
         assert_eq!(targets(&c, tenant, "r_base_registered_module", id).await, vec![t], "{key}");
     }
+    // a park room carries no mark: base:Module.park names it
+    assert!(!registered.contains_key("t:park") && !registered.contains_key("base:park"), "{registered:?}");
+    let marked: i64 = c
+        .query_one("SELECT count(*) FROM t_base_registered WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL", &[&tenant, &vec![t_park, base_park]])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(marked, 0);
     let r = env.admin.get_object(tsub, None).await.unwrap();
     assert!(r.has_type("base:Registered") && r.attr("key") == Some(&json!("t:tsub")), "{r:?}");
     grants_consistent(&env, "activation").await;
@@ -4952,6 +4960,14 @@ async fn modules_profiles_and_registered_rooms_are_objects() {
     assert!(listed.contains(&read_leave) && listed.contains(&profiles["base:admin"]), "{listed:?}");
     let listed: Vec<Uuid> = env.admin.list("base:Module", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().iter().map(|s| s.id).collect();
     assert!(listed.contains(&t) && listed.contains(&modules["base"]));
+    // base:Registered: on rooms and carriers in the tree through list and read alike; on a room in
+    // another module's park room neither, only through the recorded look
+    let listed: Vec<Uuid> = env.admin.list("base:Registered", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().iter().map(|s| s.id).collect();
+    assert!(listed.contains(&tsub) && listed.contains(&parker), "{listed:?}");
+    assert!(!listed.contains(&drafts), "{listed:?}");
+    assert!(env.admin.get_object(drafts, None).await.is_err());
+    let look = env.admin.get_q_value(&format!("/park/t/objects/{drafts}"), &[]).await.unwrap();
+    assert!(look.to_string().contains("t:park/drafts"), "{look}");
     let (wid, writer) = env.person("records-writer", &[]).await;
     env.admin.assign("t:all-but-grant", wid).await.unwrap();
     assert!(writer.get_object(t, None).await.is_err(), "a right on everything at the root does not reach the park room of base");
@@ -4974,6 +4990,27 @@ async fn modules_profiles_and_registered_rooms_are_objects() {
     let fresh = env.admin.order(Order::new().create("r", Some(tsub), json!({"base:Room": {"name": "fresh"}}))).await.unwrap().created["r"];
     assert_eq!(code(env.admin.order(Order::new().attach(fresh, "base:Registered", json!({"key": "t:fresh"}))).await.unwrap_err()), "base.managed");
     assert_eq!(code(writer.order(Order::new().update(tsub, json!({"base:Registered": {"key": "t:other"}}))).await.unwrap_err()), "base.managed");
+    // nor placed, removed or moved: a registered room stays where the module put it
+    let (mid, mover) = env.person("records-mover", &[]).await;
+    env.admin.assign("base:person-clerk", mid).await.unwrap();
+    env.admin.assign("base:reader", mid).await.unwrap();
+    let elsewhere = env.admin.order(Order::new().create("r", None, json!({"base:Room": {"name": "elsewhere"}}))).await.unwrap().created["r"];
+    for (who, cl) in [("mover", &mover), ("admin", &env.admin)] {
+        for o in [
+            Order::new().move_to(tsub, elsewhere).clone(),
+            Order::new().link("base:Room.parent", tsub, elsewhere).clone(),
+            Order::new().place(parker, elsewhere).clone(),
+        ] {
+            assert_eq!(code(cl.order(&o).await.unwrap_err()), "base.managed", "{who} {o:?}");
+        }
+    }
+    assert_eq!(code(env.admin.order(Order::new().place(read_leave, elsewhere)).await.unwrap_err()), "base.managed");
+    let parent_link: Uuid = c
+        .query_one("SELECT id FROM r_base_room_parent WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", &[&tenant, &tsub])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(code(env.admin.order(Order::new().unlink("base:Room.parent", parent_link)).await.unwrap_err()), "base.managed");
 
     // a sync writes nothing more; what is missing it writes again
     let records_written = |s: &i3cm_store::tenant::ModuleSync| s.changes.iter().filter(|c| c.ends_with("module records written")).cloned().collect::<Vec<_>>();

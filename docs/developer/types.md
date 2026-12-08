@@ -121,11 +121,15 @@ and by anyone, is `409 base.managed`; modules cannot derive types from them
 |---|---|---|
 | `base:Module` | `name` (`@unique`), `version` (the version whose lifecycle hooks ran in the tenant), `packageSha256` (of the installed package; none for a module of the server's own catalog), `mandatory`, `rulesHash`; `park: Ref<Room, "parkOf", "0..1">` (the module's park room) | park room of `base` |
 | `base:Profile` | `name` (`@unique`), `guardian`, `includes: string[]`, `rights: Struct<{sign, arts, types, room?}>[]` (arts and types comma-separated, `room` as the module declares it); `module: Ref<Module, "profiles">` | park room of `base` |
-| `base:Registered` | `key` (`@unique`): `<module>:<path>` for a declared room (`<module>:park` for the park room), the carrier's name for a carrier; `module: Ref<Module, "registered">` | attached to the room or the carrier account |
+| `base:Registered` | `key` (`@unique`): `<module>:<path>` for a declared room, the carrier's name (`<module>:<name>`) for a carrier; `module: Ref<Module, "registered">` | attached to the room or the carrier account (not to the park room: `base:Module.park` names it) |
 
 There is one `base:Module` per active module, `base` and the mandatory modules included. Profiles a
-module no longer defines keep their `base:Profile`, as they keep their rights. A room path two
-modules declare is one room, registered by the module that created it. `rulesHash` is the hash over
+module no longer defines keep their `base:Profile`, as they keep their rights, and stay linked to
+the module: only a comparison with the package tells them apart. A room path two modules declare is
+one room, registered by the module that created it. A carrier named like a declared room path would
+share its key and is refused (`carrier.name_taken`). A module type may `@requires` one of these
+types, but not `@brings` it (`type.brings_managed`). Besides the types themselves, placing,
+removing, moving and deleting a registered room or carrier is `base.managed`. `rulesHash` is the hash over
 the module's placement rules and assurances; modules declare none yet, so it is the same for all.
 The profile `base:admin` reads the three types in the park room of `base` through the object API.
 

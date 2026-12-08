@@ -73,7 +73,9 @@ Only the module writes in its park room: its carrier (module code with `imperson
 module sync. Everyone else gets `park.write_reserved`, a tenant administrator included; another
 type is `park.type_not_allowed`; nothing is placed or moved across the boundary between the park
 room and the tree (`room.park_boundary`). Neither the guardian role nor rights at the root reach
-the park room; tenant administrators look in through `GET /v1/park/{module}/objects`. The sync
+the park room; tenant administrators look in through `GET /v1/park/{module}/objects`. `base:admin`
+has one explicit right there: read on the module records in the park room of `base`
+([types](types.md#module-records)). The sync
 assigns each carrier's profiles at the park room as well, so a carrier's rights act there.
 
 A right in a profile names its room as `"root"`, a declared path, `"park"` (or a path under it), or
@@ -572,12 +574,18 @@ kernel, as in the module sync.
 
 In the same order the kernel records the module as objects (see
 [module records](types.md#module-records)): a `base:Module`, a `base:Profile` per profile, and
-`base:Registered` on each declared room (the park room included, key `<module>:<path>`) and on
-each carrier (key: the carrier's name). Every module sync brings them to the installed package: an
-upgrade updates the same objects, found by name and by `base:Registered.key`; a tenant that has
-none yet gets them at its next sync. The kernel still works from its own tables; the objects show
-the same state. Module code reads them like other objects where a profile allows it, and never
-writes them (`base.managed`).
+`base:Registered` on each declared room (key `<module>:<path>`) and on each carrier (key: the
+carrier's name, `<module>:<name>`); the park room carries none, `base:Module.park` names it.
+Carriers and room paths share these keys: a carrier named like a declared room path is refused when
+the package is loaded (`carrier.name_taken`). A room path two modules declare is one room,
+registered by the module that created it. Every module sync brings the objects to the installed
+package: an upgrade updates the same objects, found by name and by `base:Registered.key`; a tenant
+that has none yet gets them at its next sync. The kernel still works from its own tables; the
+objects show the same state. Module code never writes them (`base.managed`), and never places,
+moves or deletes a registered room or carrier. It sees `base:Registered` on the rooms and carrier
+accounts it can read; `base:Module` and `base:Profile` lie in the park room of `base`, which no
+module profile reaches. A module type may require `base:Registered` (`@requires`) but not bring it
+(`type.brings_managed`).
 
 ## Installing (operator)
 

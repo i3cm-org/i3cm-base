@@ -30,9 +30,10 @@ export class Profile {
   module?: Ref<Module, "profiles">;
 }
 
-/** Marks an object the module sync created for a module: a declared room (`<module>:<path>`, the
- * park room as `<module>:park`) or a carrier (`<module>:carrier:<name>`). An upgrade finds the
- * object again by `key`. Written by the module sync only (`base.managed`). */
+/** Marks an object the module sync created for a module: a declared room (`<module>:<path>`) or a
+ * carrier (its name, `<module>:<name>`). The park room carries none; `Module.park` names it. An
+ * upgrade finds the object again by `key`. Written by the module sync only (`base.managed`), which
+ * also places, moves and deletes such a room or carrier. */
 @ns("base")
 export class Registered {
   @unique @indexed key!: string;

@@ -795,9 +795,11 @@ also needs the two limits above for every assignment of the group and of the gro
 `group` and `member` of a membership never change after it is created (`membership.fixed` for
 linking or unlinking them later). The module records `base:Module`, `base:Profile` and
 `base:Registered` ([types](types.md#module-records)) are written by the module sync only: creating,
-updating, attaching, detaching, deleting or linking them in an order is `409 base.managed`, also
-deleting a room or a carrier account that carries `base:Registered`. `base:admin` reads them in
-the park room of `base`. Placing or moving an object across
+updating, attaching, detaching, deleting, linking or unlinking them in an order is
+`409 base.managed` (`not found` for a caller who cannot read the object), and so is deleting,
+placing, removing or moving (also through `base:Room.parent`) a room or a carrier account that
+carries `base:Registered`; the room or account itself can still be changed otherwise. `base:admin`
+reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an object across
 the boundary of a park room is `room.park_boundary`; writing in someone else's park room is
 `park.write_reserved`.
 

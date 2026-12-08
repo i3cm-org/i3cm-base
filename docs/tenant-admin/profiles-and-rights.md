@@ -23,6 +23,9 @@ The order operations change where an object lies:
   comes from the whole is not removed on its own (`placement.owned`).
 - A room is deleted only without child rooms and without live objects that lie only there
   (`room.not_empty`). Objects that also lie elsewhere lose that placement.
+- A room a module declared (it carries `base:Registered`) is neither deleted nor moved, placed or
+  taken out of its parent (`base.managed`); only the module sync does that. It can still be
+  renamed.
 
 The operations in full: [Rooms and placements](../developer/api.md#rooms-and-placements).
 
@@ -160,7 +163,8 @@ Objects a caller may not read do not exist for them: the API answers `not found`
 
 Every active module has a park room: a room outside the tree under the root, for what the module
 keeps for itself (templates, settings). Neither rights at the root nor a tenant administrator reach
-it through the object API; a block at the root does. Only the module writes there: its carrier
+it through the object API (one exception: `base:admin` reads the module records in the park room of
+`base`, below); a block at the root does. Only the module writes there: its carrier
 (with `impersonate`) and the module sync. Every other write, also by a tenant administrator, is
 `park.write_reserved`. Objects do not cross between a park room and the tree (`room.park_boundary`);
 a new object is created from a template instead.
@@ -180,13 +184,20 @@ runs several containers, an account gets up to sixty looks a minute from each of
 The park room of `base` holds what the kernel records about the modules of the tenant: one
 `base:Module` per active module (name, version, package hash, whether it is mandatory) and one
 `base:Profile` per profile (its rights as the module declares them). The rooms and carriers a
-module brought carry `base:Registered` with a key such as `mail:inbox`. `base:admin` reads these
-objects through the ordinary object API, without a look being recorded:
+module brought carry `base:Registered` with a key such as `mail:inbox` (a carrier's key is its
+name, such as `mail:sender`); a park room itself carries none, `base:Module` names it. `base:admin`
+reads `base:Module` and `base:Profile`, and `base:Registered` on rooms and carrier accounts in the
+tree, through the ordinary object API, without a look being recorded; the registered rooms inside a
+module's park room are seen through `GET /v1/park/{module}/objects`:
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/types/base:Module/objects"
 curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/types/base:Profile/objects"
+curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/types/base:Registered/objects"
 ```
 
-Only the module sync writes them; changing, attaching, detaching or deleting them in an order, also
-deleting a room or a carrier the module registered, is `base.managed` (409).
+Only the module sync writes them: creating, changing, attaching, detaching, linking, unlinking or
+deleting them in an order is `base.managed` (409), and so is deleting, placing, removing or moving a
+room or carrier the module registered. The room or the carrier account itself can still be renamed
+or changed. Tenants created before 0.12.1 get these objects at the first module sync after the
+upgrade; their module rooms and carrier accounts show one new version then.

@@ -925,8 +925,6 @@ impl Exec<'_> {
         if self.allowed_on(art, t, places, id).await? { Ok(()) } else { Err(denied(art, t)) }
     }
 
-    /// A refusal for want of rights on an existing object: to a caller who cannot read the object
-    /// it does not exist (as for an unknown id).
     /// Types `types` are written by the module sync only: anyone else gets `base.managed`.
     fn check_managed<'t>(&self, types: impl IntoIterator<Item = &'t String>) -> Result<()> {
         if self.ctx.subject.kernel() {
@@ -938,6 +936,25 @@ impl Exec<'_> {
         }
     }
 
+    /// Object `id` carries a type only the module sync writes (a module record, a room or carrier
+    /// it registered): placing, removing or moving it is the module sync's too. To a caller who
+    /// cannot read the object it does not exist.
+    async fn check_managed_object(&self, id: Uuid) -> Result<()> {
+        if self.ctx.subject.kernel() || self.new_objects.contains(&id) {
+            return Ok(());
+        }
+        let types = types_of(self.tx, self.tenant(), id, None).await?;
+        if let Err(e) = self.check_managed(types.keys()) {
+            if !self.store.readable_on(self.tx, self.ctx, id).await? {
+                return Err(not_found(id));
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// A refusal for want of rights on an existing object: to a caller who cannot read the object
+    /// it does not exist (as for an unknown id).
     async fn hidden<T>(&self, id: Uuid, r: Result<T>) -> Result<T> {
         match r {
             Err(e) if e.error_id == "rights.denied" && !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? => Err(not_found(id)),
@@ -1816,6 +1833,7 @@ impl Exec<'_> {
             Op::Move { id, room, from } => {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
+                self.check_managed_object(id).await?;
                 // an object the caller cannot read does not exist for it (whatever it is)
                 if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
                     return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
@@ -1843,11 +1861,13 @@ impl Exec<'_> {
             Op::Place { id, room } => {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
+                self.check_managed_object(id).await?;
                 self.place(id, target).await?;
             }
             Op::Remove { id, room } => {
                 let id = self.resolve(id)?;
                 let r = self.resolve(room)?;
+                self.check_managed_object(id).await?;
                 self.remove(id, r).await?;
             }
             Op::Link { reference, from, to, rank } => {
@@ -1856,6 +1876,8 @@ impl Exec<'_> {
                 let a = self.resolve(from)?;
                 let b = self.resolve(to)?;
                 if def.name == ROOM_PARENT {
+                    // a room a module registered is moved by the module sync only
+                    self.check_managed_object(a).await?;
                     // the parent of a room is where it lies: linking it moves the room (both ends
                     // are rooms; anything else is refused like any end of the wrong type)
                     for x in [a, b] {
@@ -2126,6 +2148,7 @@ impl Exec<'_> {
                     .ok_or_else(|| BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()))?;
                 let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
                 if def.name == ROOM_PARENT {
+                    self.check_managed_object(a).await?;
                     // a room always lies in its parent: ending the link alone moves nothing (the
                     // room stays where it is until a new parent is linked in the same order, and
                     // the link is restored at the end otherwise); it needs `remove` on rooms in

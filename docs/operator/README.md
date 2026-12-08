@@ -241,6 +241,16 @@ Checks that became stricter (a module that passed before may be refused on insta
   carrier and does not name them answers `rights.denied` until it is updated.
 - **0.12:** ending the parent link of a room no longer takes it out of the tree: the room stays
   where it is. `room.has_parent` is gone: linking a new parent, or `move` on the room, moves it.
+- **0.12.1:** the module sync records the modules, profiles and the rooms and carriers modules
+  brought as objects (`base:Module`, `base:Profile`, `base:Registered`). The first sync of each
+  tenant after the upgrade writes them (the catalog changed, so every tenant is synced at the
+  start); later syncs write nothing unless a package changed. This adds a version to every module
+  room and carrier account (the attached `base:Registered`) and creates the records in the park
+  room of `base`; the sync result lists `<module>: module records written` per module. A key
+  already used by another object is skipped with the warning
+  `<module>: <key> is registered on another object`. A
+  [forced sync](tenants-and-modules.md#status-and-a-forced-sync) of one tenant writes what is
+  missing there.
 - **0.12.1:** assignments become objects (`base:Assignment`). The first start converts the
   assignments of every tenant once and records that it did. Take a backup first, and keep it.
   - **No rolling update.** Stop every server of the database before the first 0.12.1 server
@@ -254,11 +264,6 @@ Checks that became stricter (a module that passed before may be refused on insta
     (`tenant without a root room`).
   - The limit of sixty looks a minute into a park room (`park.rate`) is counted by each server
     process: with several containers an account gets up to sixty looks a minute from each.
-  - The module sync records the modules, profiles and the rooms and carriers modules brought as
-    objects (`base:Module`, `base:Profile`, `base:Registered`). The first sync of each tenant
-    after the upgrade writes them (the catalog changed, so every tenant is synced at the start);
-    later syncs write nothing unless a package changed. `POST /v1/operator/modules/sync` with
-    `{"tenant": "<name>"}` writes what is missing for one tenant.
 - **0.11.3:** with an office offer, run `offers enable <offer>` again after the upgrade (an office
   run elsewhere: `offers external`): the overlays are new and `offers/office.env` gains
   `I3CM_OFFICE_OFFER`; `i3cm-server offers check` reports `FAIL` until then. An `image:` line in
