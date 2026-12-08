@@ -176,3 +176,17 @@ Each look is recorded in the audit (`park.read`); the further pages of a list (`
 the previous page) within ten minutes count as one look. More than sixty looks of one account in a
 minute are refused with `park.rate` (429). Each server process counts on its own: where an instance
 runs several containers, an account gets up to sixty looks a minute from each of them.
+
+The park room of `base` holds what the kernel records about the modules of the tenant: one
+`base:Module` per active module (name, version, package hash, whether it is mandatory) and one
+`base:Profile` per profile (its rights as the module declares them). The rooms and carriers a
+module brought carry `base:Registered` with a key such as `mail:inbox`. `base:admin` reads these
+objects through the ordinary object API, without a look being recorded:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/types/base:Module/objects"
+curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/types/base:Profile/objects"
+```
+
+Only the module sync writes them; changing, attaching, detaching or deleting them in an order, also
+deleting a room or a carrier the module registered, is `base.managed` (409).

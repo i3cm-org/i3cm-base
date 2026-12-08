@@ -567,7 +567,17 @@ activated by the tenant administrator: `POST /v1/modules/{name}/activate` checks
 modules are active, creates the module's rooms, profiles and carriers, applies imprinting rules to
 existing objects, runs its `activate` hooks, all or nothing, and reports the new rights (`red` where they reach the root room
 or types of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
-modules not active in a tenant do not exist for it.
+modules not active in a tenant do not exist for it. The carriers' profiles are assigned by the
+kernel, as in the module sync.
+
+In the same order the kernel records the module as objects (see
+[module records](types.md#module-records)): a `base:Module`, a `base:Profile` per profile, and
+`base:Registered` on each declared room (the park room included, key `<module>:<path>`) and on
+each carrier (key: the carrier's name). Every module sync brings them to the installed package: an
+upgrade updates the same objects, found by name and by `base:Registered.key`; a tenant that has
+none yet gets them at its next sync. The kernel still works from its own tables; the objects show
+the same state. Module code reads them like other objects where a profile allows it, and never
+writes them (`base.managed`).
 
 ## Installing (operator)
 

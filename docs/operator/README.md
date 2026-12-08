@@ -243,6 +243,11 @@ Checks that became stricter (a module that passed before may be refused on insta
     (`tenant without a root room`).
   - The limit of sixty looks a minute into a park room (`park.rate`) is counted by each server
     process: with several containers an account gets up to sixty looks a minute from each.
+  - The module sync records the modules, profiles and the rooms and carriers modules brought as
+    objects (`base:Module`, `base:Profile`, `base:Registered`). The first sync of each tenant
+    after the upgrade writes them (the catalog changed, so every tenant is synced at the start);
+    later syncs write nothing unless a package changed. `POST /v1/operator/modules/sync` with
+    `{"tenant": "<name>"}` writes what is missing for one tenant.
 - **0.11.3:** with an office offer, run `offers enable <offer>` again after the upgrade (an office
   run elsewhere: `offers external`): the overlays are new and `offers/office.env` gains
   `I3CM_OFFICE_OFFER`; `i3cm-server offers check` reports `FAIL` until then. An `image:` line in

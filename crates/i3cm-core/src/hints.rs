@@ -209,6 +209,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("park.write_reserved", "a park room is written only by its module (its carrier with impersonate, or the module sync)"),
     ("park.type_not_allowed", "keep only the types the module names in `park.types` in its park room"),
     ("park.rate", "wait a minute before looking again"),
+    ("base.managed", "modules, profiles and registered rooms and carriers come from the module packages: activate the module or install a new version instead"),
     ("module.unknown", "name an active module of the tenant (GET /v1/modules lists them)"),
     ("room.park_boundary", "create a new object from it in the other room"),
     ("profile.unknown", "assign a profile of an active module; GET /v1/catalog lists them"),

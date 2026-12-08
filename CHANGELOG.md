@@ -54,6 +54,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   Existing assignments are converted at the first start: stop every server first, and there is
   no way back without the backup (operator upgrade notes).
 - **Rights without a fixed room** act only where their profile is assigned.
+- **Modules as objects:** every active module (`base` and the mandatory ones included) is an object
+  `base:Module` (`name`, `version`, `packageSha256`, `mandatory`, `rulesHash`, link `park` to its
+  park room), every profile a `base:Profile` (`name`, `guardian`, `includes`, `rights`, link
+  `module`), both in the park room of `base`; the declared rooms and the carriers of a module carry
+  `base:Registered` (`key` `<module>:<path>` or the carrier's name, link `module`). Activation,
+  tenant setup and the module sync write them in the same transaction as the kernel's own records,
+  which stay what the kernel works from; an upgrade updates the same objects. Only the module sync
+  writes these types (`base.managed`, 409), also for deleting a registered room or carrier.
+  `base:admin` reads them through the object API (a right on the three types in the park room of
+  `base`). Existing tenants get them at the first sync after the upgrade. Modules cannot derive
+  from them.
+- **Activation** assigns the carriers' profiles as the kernel, like the module sync: a carrier
+  profile with rights in the module's park room no longer refuses the activation with
+  `grant.beyond_own`.
 - **Room paths:** `rooms` in `module.ts` declares paths (`desk/archive`); `rooms()` in module code
   resolves them by path (`rooms.bad_path` for an undeclared parent).
 - **Park rooms:** every module has a room outside the tree, written only by the module
