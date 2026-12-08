@@ -37,12 +37,14 @@ pane is close to a shell on its host, so two things must hold:
    the command line still works with a token.
 4. **A module offers panes** with `export const pane = { type, show, keys }`: a type of its own
    with exactly one reference to `base:AgentAccount` or a subtype (from the type to the account),
-   and two of its operations, both `directOnly` (`pane.not_direct` otherwise). For
+   and two of its operations, both `directOnly` or `humanOnly` (`pane.not_direct` otherwise). For
    `GET /v1/agents/{a}/pane` and `POST /v1/agents/{a}/pane/keys` the kernel looks in every active
    provider for objects of that type (or a subtype) linked to the account. Only objects the caller
    reads count. None gives `pane.no_provider` (404), whether no module offers a pane or the caller
    reads none. More than one gives `pane.ambiguous` (409), an error the specification did not
    name. Input needs `write` on the object (`rights.denied`); the kernel adds no right of its own.
+   The kernel asks the rights just before it opens the operation's order, not inside it: a right
+   withdrawn in that moment still lets one input through, and that input is audited.
 5. **What the operations get:** `show` gets `{agent, object}`, `keys` gets
    `{agent, object, keys, enter}`. Both run in the caller's identity, as a request of the caller's
    own. Their answer is passed on as it is, without `_written`. `i3cm showpane` prints its `text`,

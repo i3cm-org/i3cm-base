@@ -27,18 +27,25 @@ const SHOW_LINE_EVERY: Duration = Duration::from_secs(60);
 /// When a snapshot of (tenant, caller, agent) was last recorded, per server process.
 static SHOWN: Mutex<Option<HashMap<(Uuid, Uuid, Uuid), Instant>>> = Mutex::new(None);
 
-fn show_due(key: (Uuid, Uuid, Uuid)) -> bool {
-    let g = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref().and_then(|m| m.get(&key)).is_none_or(|t| t.elapsed() >= SHOW_LINE_EVERY)
-}
-
-fn show_recorded(key: (Uuid, Uuid, Uuid)) {
+/// Claim the `pane.show` line of (tenant, caller, agent) for now, under one lock: true when no
+/// line was claimed in the last minute. A failed snapshot gives its claim back.
+fn show_claim(key: (Uuid, Uuid, Uuid)) -> bool {
     let mut g = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
-    if m.len() > 100_000 {
+    if m.len() > 10_000 {
         m.retain(|_, t| t.elapsed() < SHOW_LINE_EVERY);
     }
+    if m.get(&key).is_some_and(|t| t.elapsed() < SHOW_LINE_EVERY) {
+        return false;
+    }
     m.insert(key, Instant::now());
+    true
+}
+
+fn show_release(key: (Uuid, Uuid, Uuid)) {
+    if let Some(m) = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&key);
+    }
 }
 
 fn no_runtime() -> BaseError {
@@ -51,18 +58,18 @@ pub(crate) async fn show(State(m): State<Mods>, h: HeaderMap, Path(agent): Path<
     let rt = m.rt.as_ref().ok_or_else(no_runtime)?;
     let t = m.store.pane_target(&r.ctx, agent).await?;
     let key = (r.ctx.tenant, r.ctx.me(), agent);
-    let due = show_due(key);
+    let due = show_claim(key);
     let target = json!({ "agent": agent }).to_string();
     let line = due.then_some(AuditLine { action: "pane.show", target: &target });
     let params = json!({ "agent": agent, "object": t.object });
     let v = match rt.run_op_lined(&r.ctx, &t.module, &t.show, &params, Some("pane"), line).await {
         Err(e) if e.error_id == "order.retry" => rt.run_op_lined(&r.ctx, &t.module, &t.show, &params, Some("pane"), line).await,
         other => other,
-    }?;
-    if due {
-        show_recorded(key);
+    };
+    if v.is_err() && due {
+        show_release(key);
     }
-    Ok(Json(v).into_response())
+    Ok(Json(v?).into_response())
 }
 
 #[derive(Deserialize)]

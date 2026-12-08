@@ -61,7 +61,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`operation.direct_only`)
   ([0030](docs/decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
 - **Panes of agents:** a module declares `export const pane = { type, show, keys }` (a type of its
-  own with exactly one reference to `base:AgentAccount`, two `directOnly` operations; typecat
+  own with exactly one reference to `base:AgentAccount`, two `directOnly` or `humanOnly` operations; typecat
   `pane.bad_type`, `pane.agent_ref`, `pane.unknown_operation`, `pane.not_direct`).
   `GET /v1/agents/{a}/pane` runs `show` with `read` on the agent's pane object,
   `POST /v1/agents/{a}/pane/keys` (`{"keys", "enter"?}`, at most 1,024 characters,
