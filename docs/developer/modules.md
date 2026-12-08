@@ -123,6 +123,156 @@ export const color = { start: 7 };
 scheme: after the scheme's last number the colors go on at 0. The catalog carries `color` when the
 module names it, `GET /v1/modules` always (`{"start": 0}` by default).
 
+### Placement rules
+
+`placements` lets the kernel put objects into rooms, or hang a room under another one, while a
+trigger holds. The kernel evaluates the rules at the end of every order, after the operations and
+their hooks and before the `commit` hooks, acting as the module's first carrier. A module with
+placement rules must declare a carrier (`carriers`); without one, orders that touch objects of a
+rule's type fail with `module.no_carrier`.
+
+```ts
+export const placements = [
+  // a document lies in the room of its project (one step over a reference)
+  { name: "docsAtProject", type: "demo:Doc", on: "project", action: "place", target: "project.room", fallback: "@demo" },
+  // a state is a room
+  { name: "activeTemplate", type: "demo:Template", on: "status", is: ["active"], action: "place", target: "@demo/active", fallback: "@demo" },
+  // the room of an archived project hangs under the archive
+  { name: "archive", type: "demo:Project", on: "status", is: ["archived"], action: "reparent", room: "room", target: "@demo/archive", fallback: "@demo" },
+];
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | name of the rule, unique in the module, without `:`; its placements have the origin `rule:<module>:<name>` |
+| `type` | type of the objects the rule looks at (also a type of another module) |
+| `on` | the trigger: an attribute or a data end of the type |
+| `is` | only with an attribute: the values at which the rule holds; without `is` it holds once the attribute is set |
+| `action` | `place` (put the object into the target room) or `reparent` (hang the room at the end `room` under the target room) |
+| `target` | `@path` (a room the module declares in `rooms`, or `park`), `end` (a data end of the object on `base:Room`) or `end.end2` (one step over a data end, there a data end on `base:Room`) |
+| `room` | only `reparent`: the data end of the object on the room to hang |
+| `leave` | only `place`: an expression like `target`. While the rule holds, the kernel ends the object's ordinary placement in that room (not one from a rule or a whole); it does not put it back when the rule stops holding. The carrier needs `remove` there |
+| `fallback` | `@path`: where the object goes when the rule's placement would be its last one, and where a `reparent` room goes when the rule no longer holds; required unless `on` is a reference with a minimum of 1 (an attribute trigger always needs one) |
+
+* Which objects: those the order wrote or created, those at a lookup end of a link it made or
+  ended, those holding a placement of a rule (they may have lost the rule's type), and, for a rule
+  with `end.end2`, every object reaching an object whose `end2` the order linked or unlinked, or
+  that it deleted. A plain write of that far object (its title) evaluates nothing.
+* While the rule holds, the kernel computes the rule's rooms for the object and brings the
+  placements of the rule's origin to exactly that set; once it no longer holds, it takes back
+  exactly these placements. Two rules into the same room keep it while one of them holds. The
+  last placement of an object goes to the fallback room as an ordinary placement (not the rule's:
+  it stays when the rule holds again, and whoever has `remove` there may end it); without a
+  fallback the order fails with `placement.last_room`.
+* A reached object without the type of `end2` is passed over; one with it but without a room
+  there fails the order with `placement.no_target`.
+* The carrier needs `place` in the target room for the object's types and read on the object; for
+  `leave` also `remove` there; for `reparent` read on the object and `remove` and `place` on
+  `base:Room`. A missing right fails the order with `placement.denied` (`rule`, `art`, `room`).
+  Nothing crosses the park boundary (`room.park_boundary`); a room never hangs under itself
+  (`room.cycle`). A target in a park room whose module does not keep the type fails with
+  `park.type_not_allowed`, a declared room missing in the tenant with `room.unknown`. These errors
+  (409) leave out a `room` or `id` the caller may not read.
+* Rules run once per order, over what the operations and their hooks wrote: what one rule writes
+  does not trigger other rules in the same order (the next order that writes the object does).
+  Hooks of phase `before` and `after` do not see the rules' placements; `commit` hooks see the end
+  state with them.
+* A placement of a rule belongs to the rule: `remove` on it answers `placement.owned` (`rule`).
+  Placements of rules run no hooks. The order's result counts what rules and parts following
+  their wholes placed or took out in `movements` (left out when none).
+
+### Assurances
+
+`assurances` state what must hold for every object of a type; the kernel checks them at the end
+of each order for what it touched, and over the whole stock in a rules run:
+
+```ts
+export const assurances = [
+  // the contracts room lies inside the project's room
+  { name: "contractsInside", per: "demo:Project", room: "room", requires: "contracts" },
+  // nobody who holds `guest` in the project reaches its contracts room
+  { name: "guestNoContracts", per: "demo:Project", room: "room", profile: "guest", excludes: "contracts" },
+];
+```
+
+* `per` and `room`: the assurance holds per object of `per`; `room` is its data end on its room.
+  An object without a room at `room` is not checked.
+* An assurance has either `requires`, or `profile` with `excludes`, never both
+  (`assurance.bad_reference`); `profile` is a profile of the module itself (`guest` or
+  `demo:guest`).
+* `requires`: every room at that end lies in the subtree of the object's room.
+* `profile` with `excludes`: let R be the object's room and E a room at `excludes`. No account may
+  both hold `profile` at R or below it, and hold any profile of the declaring module in the circle
+  of E: at E, below E, or at an ancestor of E up to and including the topmost room the module
+  declares on that way (with rooms `projects` and `projects/archive`, an assignment at `projects`
+  counts for a project under the archive); the root never counts, and without a declared room on
+  the way every ancestor below the root counts. An account holds a profile directly or as a member
+  of a group (transitively). Only assignments count, not the rights a profile gives: a profile
+  that grants nothing in E still reaches E. An assignment with `profileRooms` counts at the fixed
+  rooms of its profile's rights. Profiles of other modules and of `base` (administrators) do not
+  count. Since R usually lies above E, assigning `profile` at R itself reaches E and breaks the
+  assurance: assign it at a room inside R beside E (a "public" room of the project).
+* The kernel checks an object when the order created it or linked or unlinked one of the
+  assurance's ends on it, and the objects whose room lies in or above a room the order hung
+  elsewhere, at which it wrote an assignment, or at which a group whose members it changed (or a
+  group above it) holds assignments. A room whose attributes alone changed counts for nothing.
+  Such orders take the tenant's room tree lock, so two orders that only together break an
+  assurance never both commit. A broken assurance fails the order with `assurance.violated`
+  (409; `assurance`, `room`, `id`, `reason`: `requires` or `excludes`; `room` and `id` only when
+  the caller may read them). `POST /v1/assignments` and the rules run check them too.
+
+### Room ends
+
+The ends a rule or assurance reads rooms from (`end` and `end2` of `target` and `leave`, `room`,
+and `room`, `requires`, `excludes` of an assurance) are room ends: only the declaring module's
+code acting as one of its carriers (an operation with `impersonates`, using `impersonate(...)`, a
+schedule of the module), the kernel's own rules run, or the operator's repair links or unlinks
+them. An order through the API, also with a token of a carrier's account (the API issues none:
+`token.carrier_account`), an operation or hook of the module in the caller's identity, the
+carrier of another module, a tenant administrator: all get `placement.end_reserved` (409, `rule`
+or `assurance`, `end`), also when creating the object and for a room of the same order. Deleting
+the room such an end points at counts as unlinking. The first end of `end.end2` is no room end.
+The ends are reserved per reference, for every object that links it. While the declaring module
+is not active in a tenant, its rules do not run there and its room ends are not reserved. A
+module with room ends offers operations that set them as its carrier ("create project", "assign
+room"); the trigger of a rule (a status) stays writable for users. An operator repairs a wrong
+room end with `i3cm-server repair room-end` (docs/operator/tenants-and-modules.md).
+
+### Changed rules
+
+A tenant records a hash of the rules, assurances and rooms of the module it applied
+(`rulesHash` on the module's `base:Module`, written only when a rules run is done). Every change
+of `placements`, `assurances` or `rooms`, also a rename or a new order of the entries, makes the
+next sync run the module's rules over the whole stock of each tenant, in batches of 1,000
+objects, each its own order as the carrier: first it takes back placements of rules that no
+longer hold or no longer exist, then it writes those of the new rules, then it checks the
+assurances. A renamed rule takes back its placements and writes them anew under its new origin. A
+version that drops all its rules and assurances gets such a run too: it takes their placements
+back (an object's last one stays as an ordinary placement). On activation the rules run once over
+what the tenant has, at the end of the activation, not per object.
+
+Until the run of a tenant is done, the module's operations, its hooks in others' orders, and
+writers of its types and of the types its rules look at (`type`, and the type of the far object
+of `end.end2`, also of another module) answer `module.upgrade_pending` there, and its schedules
+wait; reads go on. Orders that change rooms or rights meanwhile are checked against the module's
+new assurances, so the run misses nothing. The tenant's sync record stays incomplete until the
+run is done: a run cut short (a stop, a failed batch) starts over at the next start or retry.
+When a tenant's stock breaks an assurance, the module stays held in that tenant
+(`module.assurance_failed` in the sync's result, with the `assurance.violated` under `cause`)
+without holding up the next tenant; the next sync tries again.
+
+typecat checks the rules, and the server refuses a module with the same errors when it loads:
+`placement.bad_name` (a name that is empty, repeated in the module or contains `:`),
+`placement.trigger_not_datum`, `placement.bad_target` (params `field`, `reason`: unknown type or
+end, a lookup end, an end not on `base:Room`, more than one step, an `@path` the module does not
+declare, `room` missing on `reparent` or given on `place`, `leave` on `reparent`, rooms of the park
+and of the tree in one rule), `placement.no_fallback`, `assurance.bad_reference`. typecat also
+reports `assurance.broken_by_profile` (the profile of `excludes` is held by a carrier or has
+rights at a fixed room) and `assurance.broken_by_rule` (a `place` rule whose `target` is the
+excluded end places objects the profile reads there; other paths into the room are found only at
+run time), and the warnings `placement.into_block`, `placement.no_carrier_right` and
+`profile.user_moves` (a profile no carrier holds that places, removes or freezes).
+
 ## Building against the kernel
 
 With a checkout of the kernel (`i3cm-org/i3cm-base`) at `$KERNEL`:
@@ -514,6 +664,19 @@ export const filters: Record<string, FilterDef> = {
   what is missing. Without module code on the server, an activation of such a module is refused
   (`module.no_runtime`) and a sync leaves the version unrecorded. The example module sets up
   `example:Template` objects by `purpose` this way.
+* A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
+  the order's time limit: it answers `{"more": true, "state": …}`; the kernel commits what it did
+  so far and calls it again in an order of its own, with `state` (what it handed on, at most 1 MiB
+  as JSON, else `module.section_state_too_large`) and `section` (1 for the second call, 2 for the
+  third, …) in its parameters; the first call has neither. It goes on until the hook answers
+  without `more`, at most 10,000 calls per hook and run (`module.too_many_sections`); the count
+  survives a restart. The hooks after it get their parameters without `state` and `section`.
+  Until then the module answers `module.upgrade_pending`. After a restart the next sync continues
+  with the hook that last answered `more`, with its last `state` and `section`; such a call also
+  carries `resume` (the name of that hook's operation). If the module's new code no longer
+  declares that hook, the sync fails with `module.section_hook_gone`; if a newer version arrives
+  meanwhile, the unfinished sections are dropped and the new version's hooks run from the start.
+  Write such hooks so that a section can run twice.
 * Schedules are module generators: they run per tenant in the identity of the module's first
   carrier, exactly once per occurrence even with several main containers (rules as for
   [generators](api.md#generators); module generators may run more often than hourly). In a

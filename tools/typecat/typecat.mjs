@@ -241,6 +241,8 @@ export function buildCatalog(typesDir, opts = {}) {
             if (d.name.getText() === "park") mod.park = v;
             if (d.name.getText() === "pages") mod.pages = v;
             if (d.name.getText() === "color") mod.color = v;
+            if (d.name.getText() === "placements") mod.placements = v;
+            if (d.name.getText() === "assurances") mod.assurances = v;
           }
         }
         continue;
@@ -506,6 +508,8 @@ export function buildCatalog(typesDir, opts = {}) {
       mod.pages = checkPages(mod, uiDirs.get(mod.name) ?? null, q);
     }, path.join(dir, "module.ts"));
     if (!mod.pages?.length) delete mod.pages;
+    if (!mod.placements?.length) delete mod.placements;
+    if (!mod.assurances?.length) delete mod.assurances;
     modules.push(mod);
   }
   const known = new Map();
@@ -610,6 +614,7 @@ export function buildCatalog(typesDir, opts = {}) {
           }
         });
   }
+  for (const m of modules) checkPlacements(m, types, references, issues);
   guarded(issues, null, () => checkNames(types, references, moduleOf));
   checkDefaultViews(types, modules, moduleOf, positions, issues);
   checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, refPos, issues);
@@ -850,6 +855,146 @@ export function checkUi(catalog) {
         }
       }
     }
+  }
+  return issues;
+}
+
+// The ends and attributes an object of type `t` has (its own and those of its ancestors).
+function shapeOf(types, references, t) {
+  const byName = new Map(types.map((x) => [x.name, x]));
+  const chain = [];
+  for (let c = byName.get(t); c && !chain.includes(c.name); c = c.extends ? byName.get(c.extends) : null) chain.push(c.name);
+  const attrs = new Set(chain.flatMap((n) => (byName.get(n)?.attributes ?? []).map((a) => a.name)));
+  const ends = new Map();
+  for (const r of references) {
+    if (chain.includes(r.holder.type) && !ends.has(r.holder.end)) ends.set(r.holder.end, { ref: r, datum: true, other: r.target.type, required: r.holder.min >= 1 });
+    if (chain.includes(r.target.type) && !ends.has(r.target.end)) ends.set(r.target.end, { ref: r, datum: !!(r.mutual || r.partOf), other: r.holder.type, required: r.target.min >= 1 });
+  }
+  return { exists: chain.length > 0, chain, attrs, ends };
+}
+
+// Placement rules and assurances of a module (module.ts `placements`, `assurances`): the ends they
+// name are data ends on base:Room, at most one step, one side of the park boundary. The server's
+// check finds the same; typecat names the place in the source.
+function checkPlacements(m, types, references, issues) {
+  const declares = (p) => p === "park" || (m.rooms ?? []).includes(p);
+  const inPark = (p) => p === "park" || p.startsWith("park/");
+  const roomEnd = (t, name) => {
+    const e = shapeOf(types, references, t).ends.get(name);
+    if (!e) return "unknown end";
+    if (!e.datum) return "a lookup end, not a data end";
+    if (e.other !== "base:Room") return "the end does not point at base:Room";
+    return null;
+  };
+  const expr = (t, x) => {
+    if (typeof x !== "string") return "not an expression";
+    if (x.startsWith("@")) return declares(x.slice(1)) ? null : "not a room the module declares";
+    const parts = x.split(".");
+    if (parts.length === 1) return roomEnd(t, parts[0]);
+    if (parts.length > 2) return "more than one step";
+    const first = shapeOf(types, references, t).ends.get(parts[0]);
+    if (!first) return "unknown end";
+    if (!first.datum) return "a lookup end, not a data end";
+    return roomEnd(first.other, parts[1]);
+  };
+  const names = new Set();
+  for (const d of m.placements ?? [])
+    guarded(issues, null, () => {
+      const q = `${m.name}:${d.name}`;
+      const bad = (field, expression, reason) => new CatError("placement.bad_target", "a placement rule names a room it cannot reach", { rule: q, field, expression, reason });
+      if (typeof d.name !== "string" || d.name === "" || d.name.includes(":") || names.has(d.name))
+        throw new CatError("placement.bad_name", "a placement rule needs a name of its own, unique in its module, without ':'", { rule: q });
+      names.add(d.name);
+      const shape = shapeOf(types, references, d.type);
+      if (!shape.exists) throw bad("type", d.type, "unknown type");
+      const end = shape.ends.get(d.on);
+      const isAttr = shape.attrs.has(d.on);
+      if (!isAttr && (!end || !end.datum))
+        throw new CatError("placement.trigger_not_datum", "the trigger of a placement rule is neither an attribute nor a data end of its type", { rule: q, on: d.on });
+      if (d.is != null && !isAttr) throw new CatError("placement.trigger_not_datum", "`is` needs an attribute as trigger", { rule: q, on: d.on });
+      if (d.action !== "place" && d.action !== "reparent") throw bad("action", d.action, "action is place or reparent");
+      let why = expr(d.type, d.target);
+      if (why) throw bad("target", d.target, why);
+      if (d.action === "reparent") {
+        if (d.room == null) throw bad("room", "", "reparent needs the end on the room to hang");
+        if ((why = roomEnd(d.type, d.room))) throw bad("room", d.room, why);
+        if (d.leave != null) throw bad("leave", d.leave, "only place takes objects out");
+      } else {
+        if (d.room != null) throw bad("room", d.room, "only reparent names a room end");
+        if (d.leave != null && (why = expr(d.type, d.leave))) throw bad("leave", d.leave, why);
+      }
+      if (d.fallback != null && !(typeof d.fallback === "string" && d.fallback.startsWith("@") && declares(d.fallback.slice(1))))
+        throw bad("fallback", d.fallback, "the fallback is a room the module declares (@path)");
+      const sides = new Set([d.target, d.leave, d.fallback].filter((x) => typeof x === "string" && x.startsWith("@")).map((x) => inPark(x.slice(1))));
+      if (sides.size > 1) throw bad("target", d.target, "rooms of the park room and of the tree in one rule");
+      if (d.fallback == null && !(end && end.required))
+        throw new CatError("placement.no_fallback", "a placement rule whose trigger is not a required reference needs a fallback room", { rule: q });
+    });
+  const anames = new Set();
+  for (const a of m.assurances ?? [])
+    guarded(issues, null, () => {
+      const q = `${m.name}:${a.name}`;
+      const bad = (field, expression, reason) => new CatError("assurance.bad_reference", "an assurance names something its type does not have", { assurance: q, field, expression, reason });
+      if (typeof a.name !== "string" || a.name === "" || a.name.includes(":") || anames.has(a.name)) throw bad("name", a.name, "a name of its own, unique in its module, without ':'");
+      anames.add(a.name);
+      if (!shapeOf(types, references, a.per).exists) throw bad("per", a.per, "unknown type");
+      let why;
+      for (const f of ["room", "requires", "excludes"]) if (a[f] != null && (why = roomEnd(a.per, a[f]))) throw bad(f, a[f], why);
+      if (a.room == null) throw bad("room", "", "unknown end");
+      const profile = a.profile == null ? null : a.profile.includes(":") ? a.profile : `${m.name}:${a.profile}`;
+      const requires = a.requires != null, excludes = a.excludes != null;
+      if (!((requires && !excludes && profile == null) || (!requires && excludes && profile != null)))
+        throw bad("requires", "", "an assurance has either requires, or profile with excludes");
+      if (profile != null) {
+        const p = m.profiles.find((x) => x.name === profile);
+        if (!p) throw bad("profile", profile, "not a profile of the module");
+        // a profile a carrier holds or with rights at fixed rooms of the module reaches the
+        // excluded room by itself
+        if (m.carriers.some((c) => (c.profiles ?? []).includes(profile)) || (p.rights ?? []).some((r) => r.room))
+          throw new CatError("assurance.broken_by_profile", "the profile of an assurance with excludes is held by a carrier or has rights at a fixed room", { assurance: q, profile });
+        // a rule placing objects the profile reads into the excluded room
+        const reads = (t) => (p.rights ?? []).some((r) => r.sign === "+" && (r.art ?? []).includes("read") && (r.types ?? []).some((x) => x === "*" || shapeOf(types, references, t).chain.includes(x)));
+        for (const d of m.placements ?? [])
+          if (d.action === "place" && d.target === a.excludes && reads(d.type))
+            throw new CatError("assurance.broken_by_rule", "a rule places objects the profile reads into the room the assurance excludes", { assurance: q, rule: `${m.name}:${d.name}` });
+      }
+    });
+}
+
+// Warnings on placement rules and profiles: a rule into a module room where a profile of the module
+// blocks, a rule whose type no carrier profile may place, a profile no carrier holds that moves
+// objects (`place`, `remove`, `freeze`).
+export function checkPlacementWarnings(catalog) {
+  const issues = [];
+  const profiles = new Map(catalog.modules.flatMap((m) => m.profiles.map((p) => [p.name, p])));
+  const rightsOf = (name, seen = new Set()) => {
+    if (seen.has(name)) return [];
+    seen.add(name);
+    const p = profiles.get(name);
+    return p ? [...(p.rights ?? []), ...(p.includes ?? []).flatMap((i) => rightsOf(i, seen))] : [];
+  };
+  for (const m of catalog.modules) {
+    const held = new Set(m.carriers.flatMap((c) => c.profiles ?? []));
+    for (const d of m.placements ?? []) {
+      const chain = shapeOf(catalog.types, catalog.references, d.type).chain;
+      const art = d.action === "reparent" ? "base:Room" : null;
+      const covers = (r) => (r.types ?? []).some((x) => x === "*" || (art ? x === art : chain.includes(x)));
+      const carrierRights = [...held].flatMap((p) => rightsOf(p));
+      if (!carrierRights.some((r) => r.sign === "+" && (r.art ?? []).includes("place") && covers(r)))
+        issues.push({ severity: "warning", source: "typecat", error_id: "placement.no_carrier_right",
+          description: "no carrier profile of the module may place the rule's objects", params: { module: m.name, rule: `${m.name}:${d.name}`, type: d.type } });
+      for (const t of [d.target, d.fallback].filter((x) => typeof x === "string" && x.startsWith("@")))
+        for (const p of m.profiles)
+          if ((p.rights ?? []).some((r) => r.sign === "block" && r.room === t.slice(1) && covers(r)))
+            issues.push({ severity: "warning", source: "typecat", error_id: "placement.into_block",
+              description: "the rule places into a room where a profile of the module blocks the type", params: { module: m.name, rule: `${m.name}:${d.name}`, room: t, profile: p.name } });
+    }
+    // the kernel's own profiles (administrators) move objects by design
+    if (m.name !== "base")
+      for (const p of m.profiles)
+        if (!held.has(p.name) && (p.rights ?? []).some((r) => r.sign === "+" && (r.art ?? []).some((a) => ["place", "remove", "freeze"].includes(a))))
+          issues.push({ severity: "warning", source: "typecat", error_id: "profile.user_moves",
+            description: "a profile no carrier holds lets people place, remove or freeze; placements are usually the module's (rules, carrier)", params: { module: m.name, profile: p.name } });
   }
   return issues;
 }
@@ -1167,7 +1312,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   if (checkMode) {
     const issues = [];
     let cat = null;
-    try { cat = buildCatalog(dir, { modules, issues }); issues.push(...checkUi(cat), ...checkUiCode(cat), ...checkSelfService(cat)); if (!issues.some((i) => i.severity === "error")) issues.push(...serverCheck(cat, server)); } catch (e) {
+    try { cat = buildCatalog(dir, { modules, issues }); issues.push(...checkUi(cat), ...checkUiCode(cat), ...checkSelfService(cat), ...checkPlacementWarnings(cat)); if (!issues.some((i) => i.severity === "error")) issues.push(...serverCheck(cat, server)); } catch (e) {
       if (e instanceof CatError) issues.push({ severity: "error", source: "typecat", error_id: e.id, description: e.message, params: e.params });
       else issues.push({ severity: "error", source: "typecat", error_id: "typecat.internal", description: String(e?.message ?? e), params: {} });
     }

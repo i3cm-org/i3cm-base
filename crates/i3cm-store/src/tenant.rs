@@ -297,6 +297,11 @@ impl Store {
                 if !self.model.set_is_a(set.keys(), "base:Account") {
                     return Err(BaseError::invalid("token.not_an_account", "tokens can only be issued for accounts"));
                 }
+                // a module's carrier acts only through the module's code
+                if c.query_opt("SELECT 1 FROM module_carrier WHERE tenant_id=$1 AND account=$2", &[&ctx.tenant, &a]).await.map_err(db)?.is_some() {
+                    return Err(BaseError::invalid("token.carrier_account", "a module's carrier acts only through the module's code; no token is issued for it")
+                        .hint("use the module's operations"));
+                }
                 a
             }
             _ => {
@@ -616,6 +621,16 @@ impl Store {
                 sess.finish(self, &mut gctx, !dry_run).await?;
                 if !dry_run {
                     self.reindex_module(tenant, name).await;
+                    // the module's placement rules, once, over the stock it finds
+                    if self.rules_pending_on(&**self.client().await?, tenant, name).await? {
+                        if let Err(e) = self.run_rules(tenant, name).await {
+                            // the tenant's sync record is no longer complete: the next start or
+                            // retry runs the rules again
+                            let c = self.client().await?;
+                            c.execute("UPDATE tenant_sync SET state='held_modules', complete=false WHERE tenant_id=$1 AND catalog=$2", &[&tenant, &self.gate.catalog]).await.map_err(db)?;
+                            return Err(e.hint("the module is active; it waits until its placement rules are applied at the next module sync"));
+                        }
+                    }
                 }
                 Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, dry_run })
             }
@@ -656,7 +671,12 @@ impl Store {
         if !m.hooks.iter().any(|h| h.on == "activate" || h.on == "upgrade") {
             return Ok(false);
         }
-        let had: Option<Option<String>> = c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.map(|r| r.get(0));
+        let row = c.query_opt("SELECT version, sections IS NOT NULL FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?;
+        // a lifecycle hook in sections that has not ended
+        if row.as_ref().is_some_and(|r| r.get::<_, bool>(1)) {
+            return Ok(true);
+        }
+        let had: Option<Option<String>> = row.map(|r| r.get(0));
         Ok(match had {
             // nothing recorded: pending only for a module active in the tenant (a module not
             // active waits for nothing; its activation runs the hooks)
@@ -667,6 +687,14 @@ impl Store {
             Some(v) if v == m.version => false,
             Some(v) => !matches!(version_order(v.as_deref(), m.version.as_deref()), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)),
         })
+    }
+
+    /// Note (or clear, `None`) that a lifecycle hook of `module` continues in sections: the hook,
+    /// the state it handed on and its parameters. A module with a note waits for its hooks
+    /// (`module.upgrade_pending`); the next sync continues the hook from the note.
+    pub async fn mark_sections<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, module: &str, marker: Option<&Value>) -> Result<()> {
+        c.execute("UPDATE module_version SET sections=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &module, &marker]).await.map_err(db)?;
+        Ok(())
     }
 
     /// The account of a carrier owned by a module in a tenant (created on activation); only these
@@ -961,6 +989,30 @@ impl Store {
         let complete = out.failed.is_empty() && !out.warnings.iter().any(|w| w.ends_with(WAIT_FOR_CODE));
         let held: Vec<(String, String)> =
             out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone()))).collect();
+        // placement rules that changed are applied to the stock once the modules are synced (a
+        // module that failed its sync keeps its old rules and waits); until their run is done the
+        // record stays incomplete, so that a run cut short (a stop, a crash) is taken up again by
+        // the next start or retry
+        let skip: Vec<String> = out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(str::to_string)).collect();
+        let rules_wait = !self.pending_rules_on(&*lock, tenant).await?.iter().all(|m| skip.contains(m));
+        self.record_sync_on(&*lock, tenant, &held, complete && !rules_wait).await?;
+        lock.commit().await.map_err(db)?;
+        drop(lc);
+        self.note_open(tenant, !complete || rules_wait);
+        if !rules_wait {
+            return Ok(out);
+        }
+        // in batches that each take the sync lock; a run that fails holds its module
+        let (changes, mut broke) = self.run_pending_rules(tenant, &skip).await;
+        out.changes.extend(changes);
+        let ran = broke.is_empty();
+        out.failed.append(&mut broke);
+        let held: Vec<(String, String)> =
+            out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone()))).collect();
+        let complete = complete && ran;
+        let mut lc = self.client().await?;
+        let lock = lc.transaction().await.map_err(db)?;
+        self.take_sync_lock(&lock, tenant).await?;
         self.record_sync_on(&*lock, tenant, &held, complete).await?;
         lock.commit().await.map_err(db)?;
         self.note_open(tenant, !complete);
@@ -1122,6 +1174,36 @@ impl Store {
                 },
                 Some(_) => None,
             };
+            // a hook in sections that did not end (the process stopped): it continues from its note
+            let marker: Option<Value> =
+                sess.client().query_opt("SELECT sections FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.and_then(|r| r.get(0));
+            // the version changed again meanwhile: the new code's hooks start from the beginning
+            let marker = match marker {
+                Some(_) if life.is_some() => {
+                    self.mark_sections(sess.client(), tenant, &name, None).await?;
+                    changes.push(format!("{name}: a lifecycle hook in sections of an earlier version was dropped; this version's hooks run from the start"));
+                    None
+                }
+                m => m,
+            };
+            let (life, resumed) = match (life, marker) {
+                (None, Some(mk)) => {
+                    let on = if mk.get("on").and_then(Value::as_str) == Some("activate") { "activate" } else { "upgrade" };
+                    let mut params = mk.get("params").cloned().unwrap_or_else(|| json!({}));
+                    if let Some(o) = params.as_object_mut() {
+                        o.insert("state".into(), mk.get("state").cloned().unwrap_or(Value::Null));
+                        o.insert("section".into(), mk.get("section").cloned().unwrap_or(Value::Null));
+                        o.insert("resume".into(), mk.get("op").cloned().unwrap_or(Value::Null));
+                    }
+                    (Some((on, params)), true)
+                }
+                (l, _) => (l, false),
+            };
+            if resumed && self.order_runner().is_some() {
+                self.mark_sections(sess.client(), tenant, &name, None).await?;
+                changes.push(format!("{name}: lifecycle hook continued in sections"));
+                return Ok::<_, BaseError>((changes, life));
+            }
             let life = match life {
                 Some((on, _)) if self.has_lifecycle(&name, on) && self.order_runner().is_none() => {
                     warnings.push(format!("{name}: {on}{WAIT_FOR_CODE}"));

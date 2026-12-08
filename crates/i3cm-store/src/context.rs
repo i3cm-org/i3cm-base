@@ -48,6 +48,11 @@ pub struct OrderCtx {
     pub idem: Option<String>,
     /// Who presented the locks (a carrier's handle writes with the locks of the order's caller).
     pub holder: Option<Uuid>,
+    /// The writer is module code acting as one of its carriers (an operation that impersonates
+    /// it, a schedule, a generator running the module's operation, a placement rule). Only such a
+    /// writer, or the kernel, sets the room ends of the module's placement rules and assurances;
+    /// a token of the carrier's account alone does not.
+    pub as_module: bool,
     /// Uploads a module carrier may assign for the caller of the running operation: the
     /// caller's account and the handles that came in the operation's parameters unchanged.
     pub uploads_of: Option<UploadsOf>,
