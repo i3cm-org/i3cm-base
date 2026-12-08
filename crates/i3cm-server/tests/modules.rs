@@ -5502,6 +5502,45 @@ fn modules_built_against_wit_0_9_search_committed_objects() {
     });
 }
 
+/// Components built against WIT `i3cm:module@0.10.0` pass a fallback room to `may`: an id, or
+/// the path of a room of the module.
+#[test]
+fn modules_built_against_wit_0_10_pass_a_fallback_to_may() {
+    rt().block_on(async {
+        let ex = root().join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v10-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v10", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success());
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.10.0".len()).any(|w| w == b"i3cm:module/host@0.10.0"), "built against 0.10.0");
+        let (cat, _) = example().clone();
+        let dir = std::env::temp_dir().join(format!("i3cm-v10-mods-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&wasm, dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let (code, v) = e.op("addNote", json!({"title": "model"})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "beside the model: {v}");
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note", "fallback": "example"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "a room of the module as fallback: {v}");
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note", "fallback": "no/such/room"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("room.unknown")), "{v}");
+        // the search of 0.9 is still there
+        let (code, v) = e.op("search", json!({"q": "model"})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
 /// A tenant created on the command line (not a serving instance: its record carries no
 /// generation, and it has no module code) is synced by a running server at the first request:
 /// the lifecycle hooks of the mandatory module run there and its operations answer.

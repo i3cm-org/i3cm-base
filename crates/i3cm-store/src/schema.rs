@@ -14,8 +14,9 @@ pub fn type_table(t: &TypeDef) -> String {
 
 /// the state of an object (deletion mark, placements, their ancestors): a function, because PL/pgSQL
 /// keeps the plan per connection; the same query sent as text is planned anew on every call, and
-/// views of many objects (a page of an end) call it once per object
-pub const STATE_FUNCTIONS: [&str; 2] = [
+/// views of many objects (a page of an end) call it once per object. `i3cm_placements` adds the
+/// origins of the placements per room; `i3cm_state` stays for servers of earlier versions.
+pub const STATE_FUNCTIONS: [&str; 4] = [
     r#"CREATE OR REPLACE FUNCTION i3cm_state(t uuid, o uuid) RETURNS TABLE (deleted_at timestamptz, room_id uuid, anc_id uuid) LANGUAGE plpgsql STABLE AS $f$
 BEGIN
   RETURN QUERY SELECT s.deleted_at, p.room_id, a.anc_id FROM (SELECT x.deleted_at FROM object_state x WHERE x.tenant_id=t AND x.object_id=o AND x.valid_to IS NULL) s
@@ -27,6 +28,20 @@ END $f$"#,
 BEGIN
   RETURN QUERY SELECT s.deleted_at, p.room_id, a.anc_id FROM (SELECT x.deleted_at FROM object_state x WHERE x.tenant_id=t AND x.object_id=o AND x.valid_from <= v AND (x.valid_to IS NULL OR x.valid_to > v)) s
     LEFT JOIN LATERAL (SELECT y.room_id FROM object_room y WHERE y.tenant_id=t AND y.object_id=o AND y.valid_from <= v AND (y.valid_to IS NULL OR y.valid_to > v)) p ON true
+    LEFT JOIN LATERAL (SELECT z.anc_id, z.depth FROM room_anc z WHERE z.tenant_id=t AND z.room_id=p.room_id) a ON true
+    ORDER BY p.room_id, a.depth DESC;
+END $f$"#,
+    r#"CREATE OR REPLACE FUNCTION i3cm_placements(t uuid, o uuid) RETURNS TABLE (deleted_at timestamptz, room_id uuid, anc_id uuid, origins text[]) LANGUAGE plpgsql STABLE AS $f$
+BEGIN
+  RETURN QUERY SELECT s.deleted_at, p.room_id, a.anc_id, p.origins FROM (SELECT x.deleted_at FROM object_state x WHERE x.tenant_id=t AND x.object_id=o AND x.valid_to IS NULL) s
+    LEFT JOIN LATERAL (SELECT y.room_id, array_agg(y.origin ORDER BY y.origin) AS origins FROM object_room y WHERE y.tenant_id=t AND y.object_id=o AND y.valid_to IS NULL GROUP BY y.room_id) p ON true
+    LEFT JOIN LATERAL (SELECT z.anc_id, z.depth FROM room_anc z WHERE z.tenant_id=t AND z.room_id=p.room_id) a ON true
+    ORDER BY p.room_id, a.depth DESC;
+END $f$"#,
+    r#"CREATE OR REPLACE FUNCTION i3cm_placements_at(t uuid, o uuid, v bigint) RETURNS TABLE (deleted_at timestamptz, room_id uuid, anc_id uuid, origins text[]) LANGUAGE plpgsql STABLE AS $f$
+BEGIN
+  RETURN QUERY SELECT s.deleted_at, p.room_id, a.anc_id, p.origins FROM (SELECT x.deleted_at FROM object_state x WHERE x.tenant_id=t AND x.object_id=o AND x.valid_from <= v AND (x.valid_to IS NULL OR x.valid_to > v)) s
+    LEFT JOIN LATERAL (SELECT y.room_id, array_agg(y.origin ORDER BY y.origin) AS origins FROM object_room y WHERE y.tenant_id=t AND y.object_id=o AND y.valid_from <= v AND (y.valid_to IS NULL OR y.valid_to > v) GROUP BY y.room_id) p ON true
     LEFT JOIN LATERAL (SELECT z.anc_id, z.depth FROM room_anc z WHERE z.tenant_id=t AND z.room_id=p.room_id) a ON true
     ORDER BY p.room_id, a.depth DESC;
 END $f$"#,

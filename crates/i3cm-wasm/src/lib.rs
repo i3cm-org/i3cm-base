@@ -12,7 +12,7 @@
 use i3cm_core::catalog::{HookDef, Model};
 use i3cm_core::{BaseError, Result as IResult};
 use i3cm_store::context::Ctx;
-use i3cm_store::order::{Op, Order, OrderResult};
+use i3cm_store::order::{Op, Order, OrderResult, SameRooms};
 use i3cm_store::session::{Audit, Session};
 use i3cm_store::Store;
 use serde_json::{json, Map, Value};
@@ -37,8 +37,20 @@ wasmtime::component::bindgen!({
 
 use i3cm::module::host::{Host, HostConnection, WorkerInput};
 
+/// The world `i3cm:module@0.9.0` (`wit/compat`): components built against 0.9 keep running.
+/// Their `connection` is the same host resource; every function goes to the 0.10 implementation.
+mod v09 {
+    wasmtime::component::bindgen!({
+        path: "../../wit/compat/module-0.9.0.wit",
+        world: "module",
+        imports: { default: async | trappable },
+        exports: { default: async },
+        with: { "i3cm:module/host.connection": super::ConnRep },
+    });
+}
+
 /// The world `i3cm:module@0.8.0` (`wit/compat`): components built against 0.8 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.9 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.10 implementation.
 mod v08 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.8.0.wit",
@@ -273,6 +285,7 @@ impl Runtime {
         let mut linker: Linker<HostState> = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
         Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker: {e}")))?;
+        v09::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.9): {e}")))?;
         v08::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.8): {e}")))?;
         v07::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.7): {e}")))?;
         v06::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.6): {e}")))?;
@@ -1215,7 +1228,7 @@ impl HostState {
         }
         let mut created = Map::new();
         // `room` may name a room of this module
-        let named = ops.iter().any(|o| matches!(o, Op::Create { room: Some(r), .. } | Op::Move { room: r, .. } | Op::Place { room: r, .. } | Op::Remove { room: r, .. } if Uuid::parse_str(r).is_err()));
+        let named = ops.iter().any(|o| matches!(o, Op::Create { room: Some(r), .. } | Op::Create { same_rooms_as: Some(SameRooms::WithFallback { fallback: Some(r), .. }), .. } | Op::Move { room: r, .. } | Op::Place { room: r, .. } | Op::Remove { room: r, .. } if Uuid::parse_str(r).is_err()));
         let ops: Vec<Op> = if named {
             let rooms = {
                 let g = self.order.session.lock().await;
@@ -1227,7 +1240,11 @@ impl HostState {
             };
             ops.into_iter()
                 .map(|o| match o {
-                    Op::Create { local, room: Some(r), types } if rooms.contains_key(&r) => Op::Create { local, room: Some(rooms[&r].to_string()), types },
+                    Op::Create { local, room: Some(r), types, same_rooms_as, same_whole_as } if rooms.contains_key(&r) => Op::Create { local, room: Some(rooms[&r].to_string()), types, same_rooms_as, same_whole_as },
+                    // the fallback room of `sameRoomsAs` may be named like `room`
+                    Op::Create { local, room, types, same_rooms_as: Some(SameRooms::WithFallback { of, fallback: Some(f) }), same_whole_as } if rooms.contains_key(&f) => {
+                        Op::Create { local, room, types, same_rooms_as: Some(SameRooms::WithFallback { of, fallback: Some(rooms[&f].to_string()) }), same_whole_as }
+                    }
                     Op::Move { id, room, from } if rooms.contains_key(&room) || from.as_ref().is_some_and(|f| rooms.contains_key(f)) => {
                         let named = |r: String| rooms.get(&r).map(|u| u.to_string()).unwrap_or(r);
                         Op::Move { id, room: named(room), from: from.map(named) }
@@ -1671,7 +1688,7 @@ impl HostConnection for HostState {
         Ok(res.map(|v| v.to_string()).map_err(err))
     }
 
-    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
+    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String, fallback: Option<String>) -> wasmtime::Result<std::result::Result<bool, String>> {
         let c = self.conn(&s)?;
         // "write" or "write@ns:Type": the right on the whole object or on one of its types
         let (art, only): (String, Option<String>) = match art.split_once('@') {
@@ -1689,7 +1706,21 @@ impl HostConnection for HostState {
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Ok(false)) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.may_on(sess.client(), &c.ctx, uid, art, only.as_deref()).await.map_err(err))
+        // the fallback room: an id, or the path of a room of this module (as in `order`)
+        let fallback = match fallback.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+            None => None,
+            Some(f) => match Uuid::parse_str(f) {
+                Ok(u) => Some(u),
+                Err(_) => match self.order.store.module_rooms_on(sess.client(), c.ctx.tenant, &c.module).await {
+                    Ok(rooms) => match rooms.get(f) {
+                        Some(u) => Some(*u),
+                        None => return Ok(Err(err(BaseError::invalid("room.unknown", "the fallback room is neither a room id nor a room of this module").with("room", f)))),
+                    },
+                    Err(e) => return Ok(Err(err(e))),
+                },
+            },
+        };
+        Ok(self.order.store.may_on_with(sess.client(), &c.ctx, uid, art, only.as_deref(), fallback).await.map_err(err))
     }
 
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -1798,7 +1829,7 @@ impl v06::i3cm::module::host::HostConnection for HostState {
         HostConnection::generator(self, s, request).await
     }
     async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        HostConnection::may(self, s, id, art).await
+        HostConnection::may(self, s, id, art, None).await
     }
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
@@ -1852,7 +1883,7 @@ impl v07::i3cm::module::host::HostConnection for HostState {
         HostConnection::generator(self, s, request).await
     }
     async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        HostConnection::may(self, s, id, art).await
+        HostConnection::may(self, s, id, art, None).await
     }
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
@@ -1919,7 +1950,7 @@ impl v08::i3cm::module::host::HostConnection for HostState {
         HostConnection::generator(self, s, request).await
     }
     async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        HostConnection::may(self, s, id, art).await
+        HostConnection::may(self, s, id, art, None).await
     }
     async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
@@ -1933,6 +1964,76 @@ impl v08::i3cm::module::host::HostConnection for HostState {
     }
     async fn aspect_data(&mut self, s: Resource<ConnRep>, aspect: String, node: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::aspect_data(self, s, aspect, node).await
+    }
+    async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
+        HostConnection::drop(self, rep).await
+    }
+}
+
+impl v09::i3cm::module::host::Host for HostState {}
+
+/// 0.9 components: the same functions as 0.10; `may` without a fallback room.
+impl v09::i3cm::module::host::HostConnection for HostState {
+    async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
+        HostConnection::me(self, s).await
+    }
+    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::get(self, s, id).await
+    }
+    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::query(self, s, t, filter).await
+    }
+    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::ends(self, s, id, end, offset, limit).await
+    }
+    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::order(self, s, ops).await
+    }
+    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::call(self, s, op, params).await
+    }
+    async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
+        HostConnection::impersonate(self, s, carrier).await
+    }
+    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::rooms(self, s).await
+    }
+    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+        HostConnection::content(self, s, id).await
+    }
+    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::text(self, s, id, text_type).await
+    }
+    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+        HostConnection::upload(self, s, handle).await
+    }
+    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::put_upload(self, s, data).await
+    }
+    async fn content_ticket(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::content_ticket(self, s, id).await
+    }
+    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::generator(self, s, request).await
+    }
+    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
+        HostConnection::may(self, s, id, art, None).await
+    }
+    async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::room_children(self, s, room, limit, cursor).await
+    }
+    async fn call_data(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::call_data(self, s, op, params).await
+    }
+    async fn run_worker(&mut self, s: Resource<ConnRep>, name: String, task: String, inputs: Vec<v09::i3cm::module::host::WorkerInput>) -> wasmtime::Result<std::result::Result<String, String>> {
+        let inputs = inputs.into_iter().map(|i| WorkerInput { name: i.name, object: i.object, ticket: i.ticket, media_type: i.media_type }).collect();
+        HostConnection::run_worker(self, s, name, task, inputs).await
+    }
+    async fn aspect_data(&mut self, s: Resource<ConnRep>, aspect: String, node: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::aspect_data(self, s, aspect, node).await
+    }
+    async fn search(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::search(self, s, request).await
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         HostConnection::drop(self, rep).await

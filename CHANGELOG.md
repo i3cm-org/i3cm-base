@@ -6,6 +6,31 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.1 (unreleased)
 
+- **Create like another object:** `create` (in orders, module code and `POST /v1/objects`) takes
+  `sameRoomsAs` (`"<id>"` or `{"of", "fallback"}`) and `sameWholeAs`: the new object lies in the
+  rooms the model object lies in of its own (`create` checked in each, else the fallback room,
+  else 409 `create.no_rooms`) and becomes a part of its whole, with the caller's rights; errors
+  never name those rooms or the whole. New errors `create.room_and_same_rooms`,
+  `create.no_part_reference`, `create.one_room`.
+- **WIT `i3cm:module@0.10.0`:** `may` takes a fallback room. `may(id, "create@ns:Type")` on an
+  object that is no room now answers whether a create with `sameRoomsAs` and `sameWholeAs` of it
+  would succeed (for components of every WIT version), and on a room as the order would, also when
+  the room is not readable. Components built against 0.9.0 and older keep running.
+- **Parts of the same type** (a task in a task) nest at most four levels below the topmost whole
+  of that type, as far as rights reach; a deeper link is refused with 409 `partOf.too_deep`.
+- **Named filters with paths from module code:** a `query` whose `where` is one named filter of
+  the catalog alone may follow references as the catalog declares it; other expressions keep the
+  restriction (`query.path_not_allowed`).
+- **Placements in the view:** `GET /v1/objects/{id}` (and `get` in module code) names per readable
+  room the origin of the placement in `placements: [{room, origin}]` (`own` or `whole`); `rooms`
+  stays.
+- **`pathName` in the aspect API:** `children`, `entry` and the index (`_pathName` in the front
+  matter) name the entry as the file system shows it, collisions resolved (`Plan ~2`); an index
+  read without `name` links from that name.
+- **`GET /v1/rooms/{id}/objects`** pages with `I3cm-Next` like the other lists.
+- **Operators:** the server creates the database functions `i3cm_placements` and
+  `i3cm_placements_at` at the start; the older `i3cm_state` functions stay for servers of the
+  previous version.
 - **Generators no longer rest over passing conflicts:** a run that meets `lock.held`,
   `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is logged as `conflict` and
   does not count toward the three failures that put a generator to rest. Occurrences of a module that

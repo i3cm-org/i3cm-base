@@ -248,7 +248,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | Function | What it does |
 |---|---|
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
-| `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
+| `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. A `where` that is one named filter of the catalog alone (`"@ns:name"`, or `"@name"` of the type's module) may follow references as the catalog declares it; any other expression may not (`query.path_not_allowed`), also when it combines a named filter with other terms. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
 | `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen) |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
@@ -265,8 +265,8 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `search(request)` | full-text search (0.9.0) with the rights of the handle, as `GET /v1/search`: `request` is JSON `{"q", "types": [...], "room", "where", "cfg", "limit", "after", "prefix"}` (only `q` is needed), the answer the JSON of the route with the marker of the next page in `next` (pass it as `after`). The index holds committed writes: what the open order wrote is found only after its commit. Errors as the route (`search.missing_query`, `value.out_of_range`, …; `search.bad_request` for a request that is not JSON) |
 | `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
 
-In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`) may
-also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
+In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`, and the
+`fallback` of `sameRoomsAs` in `create`) may also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
 (0.6.5): if one of the objects changed since it was read (`_version` from `get`), the whole order is
 aborted with `version.changed`, as in `POST /v1/orders`. Without `expectVersions` the last writer
 wins; to protect work across several orders, lock the objects first (`POST /v1/locks`) and call the
@@ -282,11 +282,15 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.9.0` (kernel 0.12): it adds `search`. In 0.8.0 (also kernel 0.12)
+The WIT package is `i3cm:module@0.10.0` (kernel 0.12.1): `may` takes a third parameter, the
+fallback room of `create@ns:Type` asked on a model object (`option<string>`: a room id or the path of
+a room of the module; an unknown path is `room.unknown`). Components built against `0.9.0` keep
+running (`wit/compat/module-0.9.0.wit`); their `may` asks without a fallback. 0.9.0 (kernel 0.12)
+adds `search`. In 0.8.0 (also kernel 0.12)
 files travel as pickup tickets, `content-ticket` is new, and worker inputs and outputs name
 `ticket`. Components built against `i3cm:module@0.8.0`, `0.7.0` (`call-data`, `run-worker`,
 `aspect-data`) and `0.6.x` keep running unchanged (the kernel offers `wit/compat/module-0.8.0.wit`,
-`wit/compat/module-0.7.0.wit` and `wit/compat/module-0.6.6.wit` beside 0.9.0); for 0.7 and 0.6 the
+`wit/compat/module-0.7.0.wit` and `wit/compat/module-0.6.6.wit` beside 0.10.0); for 0.7 and 0.6 the
 strings `put-upload` answers and `upload` takes are tickets too, and a 0.7.0 worker input `upload` is
 a ticket. Move a module to 0.8.0 when it uses `content-ticket`, to 0.9.0 when it uses `search`. Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
@@ -302,9 +306,14 @@ for: create on each type, a type needing a host finds it among the others, as fo
 `may(id, "create@ns:Type")` answers what an order would: a type that needs a host (`@requires`,
 `@requiresAll`) is only ever attached, so on an object that meets the requirement it asks whether
 the type may be attached there (`false` if it is attached already), and on any other object or
-room `false`; a type of its own asks, on a room, whether it may be created in it, and on another
-object whether it may be created in that object's room (e.g. the next task beside a completed
-one). Both need create on the type and on each further type whose rows get a required attribute
+room `false`; a type of its own asks, on a room, whether it may be created in it (also when the
+identity cannot read the room: the order does not read it either), and on another object whether
+a `create` with `sameRoomsAs` and `sameWholeAs` of that object would succeed (e.g. the next task
+beside a completed one): create in each room the object lies in of its own, else in the fallback
+room (third parameter, 0.10.0; without one such an object gives `false`), and write on the
+object's whole, which must not be frozen nor take the new part deeper than four levels. The
+object must be readable. Since kernel 0.12.1 this holds for components of every WIT version; before,
+`may` asked for the object's room only. Both need create on the type and on each further type whose rows get a required attribute
 (a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
 an object it cannot read at all gives `false`. With `+`, a type needing a host also finds it

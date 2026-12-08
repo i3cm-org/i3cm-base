@@ -69,7 +69,9 @@ export class JournalLine {
   freezes its parts. `typecat check` warns `partOf.rights_widened` for a `@partOf` without
   `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
   none), and refuses a declared chain of parts deeper than four levels (`partOf.too_deep`; a type
-  that is a part of itself is fine and inherits to the fourth level).
+  that is a part of itself is fine and inherits to the fourth level). The server holds such data
+  to the same depth: a link that would put a part of the same type as its whole more than four
+  levels below the topmost whole of that type is refused with `partOf.too_deep` (409).
 
 ## Value types
 

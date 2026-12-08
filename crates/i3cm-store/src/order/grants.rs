@@ -485,7 +485,7 @@ pub fn assignment_ops(local: &str, profile: &str, holder: Uuid, room: Option<Uui
     values.insert("profile".into(), json!(profile));
     values.insert("profileRooms".into(), json!(room.is_none()));
     vec![
-        super::Op::Create { local: Some(local.to_string()), room: room.map(|r| r.to_string()), types: [(ASSIGNMENT.to_string(), values)].into() },
+        super::Op::Create { local: Some(local.to_string()), room: room.map(|r| r.to_string()), types: [(ASSIGNMENT.to_string(), values)].into(), same_rooms_as: None, same_whole_as: None },
         super::Op::Link { reference: ASSIGNMENT_HOLDER.into(), from: local.to_string(), to: holder.to_string(), rank: None },
     ]
 }

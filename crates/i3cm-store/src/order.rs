@@ -40,6 +40,33 @@ pub struct Order {
     pub expect: BTreeMap<String, i64>,
 }
 
+/// The model object of `sameRoomsAs`: its id, or `{"of": id, "fallback": room}` with the room
+/// taken when the model object lies in no room of its own.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum SameRooms {
+    Of(String),
+    WithFallback {
+        of: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
+    },
+}
+
+impl SameRooms {
+    pub fn of(&self) -> &str {
+        match self {
+            SameRooms::Of(x) | SameRooms::WithFallback { of: x, .. } => x,
+        }
+    }
+    pub fn fallback(&self) -> Option<&str> {
+        match self {
+            SameRooms::Of(_) => None,
+            SameRooms::WithFallback { fallback, .. } => fallback.as_deref(),
+        }
+    }
+}
+
 /// Object ids in operations are UUIDs or the local name (`ref`) of an object created earlier
 /// in the same order.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -51,6 +78,12 @@ pub enum Op {
         #[serde(default)]
         room: Option<String>,
         types: BTreeMap<String, Map<String, Value>>,
+        /// Put the object into the rooms of its own of another object (instead of `room`).
+        #[serde(rename = "sameRoomsAs", default, skip_serializing_if = "Option::is_none")]
+        same_rooms_as: Option<SameRooms>,
+        /// Make the object a part of the whole of another object.
+        #[serde(rename = "sameWholeAs", default, skip_serializing_if = "Option::is_none")]
+        same_whole_as: Option<String>,
     },
     Update { id: String, types: BTreeMap<String, Map<String, Value>> },
     Attach {
@@ -374,6 +407,29 @@ const MAX_WHOLE_LEVEL: usize = 16;
 
 fn not_found(id: Uuid) -> BaseError {
     BaseError::not_found("object.not_found", "object not found").with("id", id.to_string())
+}
+
+/// An error without the ids it must not name (rooms and wholes taken from a model object):
+/// parameters that mention one of them are left out.
+fn hide_ids<T>(r: Result<T>, hidden: &[Uuid]) -> Result<T> {
+    r.map_err(|mut e| {
+        if !hidden.is_empty() {
+            let ids: Vec<String> = hidden.iter().map(|h| h.to_string()).collect();
+            e.params.retain(|_, v| {
+                let t = v.to_string();
+                !ids.iter().any(|i| t.contains(i.as_str()))
+            });
+        }
+        e
+    })
+}
+
+/// A part of the same type as its whole below the fourth level.
+pub(crate) fn part_too_deep(def: &RefDef) -> BaseError {
+    BaseError::conflict("partOf.too_deep", "parts of the same type nest at most four levels below the topmost whole")
+        .with("reference", def.name.clone())
+        .with("max", i3cm_core::catalog::INHERIT_DEPTH)
+        .hint("attach the part to a whole higher up, or keep it on its own")
 }
 
 fn denied(art: Art, t: &str) -> BaseError {
@@ -1383,94 +1439,316 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// The model object of `sameRoomsAs` / `sameWholeAs`: it must be readable (or created in this
+    /// order).
+    async fn model_object(&self, m: &str) -> Result<Uuid> {
+        let m = self.resolve(m)?;
+        if !self.new_objects.contains(&m) && !self.store.readable_on(self.tx, self.ctx, m).await? {
+            return Err(not_found(m));
+        }
+        Ok(m)
+    }
+
+    /// The rooms of `sameRoomsAs`: the rooms the model object lies in of its own (not through a
+    /// whole), else the fallback room. Answers the rooms and those not to be named in an answer.
+    async fn same_rooms(&self, sr: &SameRooms) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
+        let m = self.model_object(sr.of()).await?;
+        let rooms: Vec<Uuid> = self
+            .tx
+            .query("SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND origin='' AND valid_to IS NULL ORDER BY valid_from, room_id", &[&self.tenant(), &m])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        if !rooms.is_empty() {
+            return Ok((rooms.clone(), rooms));
+        }
+        match sr.fallback() {
+            Some(f) => Ok((vec![self.resolve(f)?], vec![])),
+            None => Err(BaseError::conflict("create.no_rooms", "the model object lies in no room of its own")
+                .hint("give a fallback room: \"sameRoomsAs\": {\"of\": \"<id>\", \"fallback\": \"<room>\"}")),
+        }
+    }
+
+    /// `sameWholeAs`: link the new object `id` to each whole of the model object, over the same
+    /// reference if the object can be a part over it, else over the one part reference that
+    /// fits both; with the caller's rights, the whole never named in an answer.
+    async fn same_whole(&mut self, id: Uuid, m: &str) -> Result<()> {
+        let m = self.model_object(m).await?;
+        let tenant = self.tenant();
+        let mut wholes: Vec<(String, Uuid)> = vec![];
+        for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
+            let sql = format!(
+                "SELECT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.a_id=$2 AND x.valid_to IS NULL ORDER BY x.seq",
+                ref_table(r)
+            );
+            for row in self.tx.query(&sql, &[&tenant, &m]).await.map_err(db)? {
+                wholes.push((r.name.clone(), row.get(0)));
+            }
+        }
+        if wholes.is_empty() {
+            return Ok(());
+        }
+        let mine: BTreeSet<String> = types_of(self.tx, tenant, id, None).await?.into_keys().collect();
+        for (name, w) in wholes {
+            let fits = self.m.ref_def(&name).is_some_and(|d| self.m.set_is_a(mine.iter(), &d.holder.type_name));
+            let reference = if fits {
+                name
+            } else {
+                let theirs: BTreeSet<String> = types_of(self.tx, tenant, w, None).await?.into_keys().collect();
+                let cands: Vec<String> = self
+                    .m
+                    .catalog
+                    .references
+                    .iter()
+                    .filter(|r| r.part_of && r.target.type_name != ANY && self.m.set_is_a(mine.iter(), &r.holder.type_name) && self.m.set_is_a(theirs.iter(), &r.target.type_name))
+                    .map(|r| r.name.clone())
+                    .collect();
+                match cands.as_slice() {
+                    [one] => one.clone(),
+                    _ => {
+                        return Err(BaseError::invalid("create.no_part_reference", "the new object cannot be a part of the model object's whole over one reference").with("reference", name).hint("create the object without `sameWholeAs` and link it yourself"));
+                    }
+                }
+            };
+            let r = self.link(&reference, &id.to_string(), &w.to_string(), &None).await;
+            hide_ids(r, &[w])?;
+        }
+        Ok(())
+    }
+
+    /// Link `from` to `to` over `reference` (operation `link`).
+    async fn link(&mut self, reference: &String, from: &str, to: &str, rank: &Option<i32>) -> Result<()> {
+        let tenant = self.tenant();
+        let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
+        let a = self.resolve(from)?;
+        let b = self.resolve(to)?;
+        if def.name == ROOM_PARENT {
+            // the parent of a room is where it lies: linking it moves the room (both ends
+            // are rooms; anything else is refused like any end of the wrong type)
+            for x in [a, b] {
+                if !types_of(self.tx, tenant, x, None).await?.contains_key(ROOM) {
+                    return Err(BaseError::invalid("reference.wrong_type", "both ends of a room's parent link are rooms").with("reference", reference.clone()).with("type", ROOM));
+                }
+            }
+            self.move_room(a, b).await?;
+            if let Some(rid) = self.parent_link_id(a, b).await? {
+                if !self.links.contains(&rid) {
+                    self.links.push(rid);
+                }
+            }
+            return Ok(());
+        }
+        if def.part_of {
+            // one sorted batch first (no b-before-a), then parts that turned up meanwhile
+            let mut first = self.with_parts(a).await?;
+            first.push(b);
+            self.lock(&first).await?;
+            self.lock_parts(&[a], false).await?;
+        } else {
+            self.lock_link(&def, a, b).await?;
+        }
+        let (rooms_a, pa) = self.live(a).await?;
+        let (rooms_b, pb) = self.live(b).await?;
+        // an existing object put into the rooms of a whole must be readable (as `place`)
+        if def.part_of && !self.new_objects.contains(&a) && !self.store.readable_on(self.tx, self.ctx, a).await? {
+            return Err(not_found(a));
+        }
+        let ta = types_of(self.tx, tenant, a, None).await?;
+        let tb = types_of(self.tx, tenant, b, None).await?;
+        if !self.m.set_is_a(ta.keys(), &def.holder.type_name) {
+            return Err(BaseError::invalid("reference.wrong_type", "holder lacks the required type").with("reference", reference.clone()).with("type", def.holder.type_name.clone()));
+        }
+        if !self.m.set_is_a(tb.keys(), &def.target.type_name) {
+            return Err(BaseError::invalid("reference.wrong_type", "target lacks the required type").with("reference", reference.clone()).with("type", def.target.type_name.clone()));
+        }
+        if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
+            return Err(assignment_fixed());
+        }
+        // one holder: a second link would give the assignment rights twice over
+        if def.name == ASSIGNMENT_HOLDER && self.count_end(&def, Side::Holder, a).await? > 0 {
+            return Err(BaseError::conflict("integrity.violated", "the end state violates integrity rules").with(
+                "violations",
+                json!([{"error_id": "cardinality.violated", "object": a, "end": def.holder.end, "reference": def.name, "count": 2, "min": def.holder.min, "max": def.holder.max}]),
+            ));
+        }
+        if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
+            return Err(membership_fixed());
+        }
+        let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await;
+        let r = self.hidden(a, r).await;
+        let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
+        r?;
+        // adding a member to a group: the limits of granting for what the group gives
+        if def.name == MEMBERSHIP_GROUP && !self.limits_checked.contains(&b) {
+            self.check_membership_limits(b).await?;
+            self.limits_checked.insert(b);
+        }
+        self.not_frozen(a, None).await?;
+        if def.is_datum(Side::Target) {
+            self.not_frozen(b, None).await?;
+        }
+        // an existing object attached to a whole that gets frozen in this order is frozen
+        // with it; whether it may be is checked at the end of the order (in any order of
+        // link and freeze)
+        if def.part_of && !self.new_objects.contains(&a) {
+            self.to_freeze.attached.entry(a).or_insert_with(|| pa.to_vec());
+        }
+        // a part lies where its whole lies: attaching an object that existed before the
+        // order needs `place` in each room of the whole it does not lie in yet; checked
+        // before anything is written
+        let follow = def.part_of && rooms_b.iter().any(|r| !rooms_a.contains(r));
+        if follow {
+            if !self.new_objects.contains(&a) {
+                for r in rooms_b.iter().filter(|r| !rooms_a.contains(r)) {
+                    let path = anc_path(self.tx, tenant, *r).await?;
+                    self.check_placing(a, Art::Place, &path).await?;
+                }
+            }
+            let all = self.with_parts(a).await?;
+            self.check_content_lease(&all).await?;
+        }
+        // parts of the same type (a task in a task) nest at most as deep as rights reach
+        if def.part_of && !self.store.part_depth_ok(self.tx, tenant, &def, Some(a), b).await? {
+            return Err(part_too_deep(&def));
+        }
+        let rid = Uuid::new_v4();
+        self.tx
+            .execute(
+                &format!("INSERT INTO {} (tenant_id, id, a_id, b_id, rank, valid_from) VALUES ($1,$2,$3,$4,$5,$6)", ref_table(&def)),
+                &[&tenant, &rid, &a, &b, rank, &self.txn],
+            )
+            .await
+            .map_err(db)?;
+        if def.part_of {
+            self.sync_whole(a).await?;
+        }
+        self.links.push(rid);
+        self.touched.insert(a);
+        if def.is_datum(Side::Target) { self.touched.insert(b) } else { self.ends.insert(b) };
+        Ok(())
+    }
+
+    /// Create object `id` with `types` in `rooms` (each needs create there), the first room
+    /// being where an assignment or a room lies.
+    async fn create_in(&mut self, id: Uuid, rooms: &[Uuid], types: &BTreeMap<String, Map<String, Value>>) -> Result<()> {
+        let tenant = self.tenant();
+        let room = *rooms.first().ok_or_else(|| BaseError::internal("create without a room"))?;
+        // an assignment at a park room is reserved, before it is a write there (any type
+        // that is one or brings one counts)
+        let bringing: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
+        let brought = self.m.implied_closure_in(&bringing, &self.ctx.inactive);
+        // a room lies in one parent, an assignment in one room
+        if rooms.len() > 1 && (self.m.set_is_a(&brought, ASSIGNMENT) || brought.contains(ROOM)) {
+            return Err(BaseError::invalid("create.one_room", "a room or an assignment lies in exactly one room").hint("create it with `room`"));
+        }
+        if self.m.set_is_a(&brought, ASSIGNMENT) {
+            self.check_park_grant(room).await?;
+        }
+        let mut paths = vec![];
+        for r in rooms {
+            self.hold_target_room(*r).await?;
+            paths.push(one(&anc_path(self.tx, tenant, *r).await?));
+        }
+        if types.is_empty() {
+            return Err(BaseError::invalid("order.no_types", "an object needs at least one type"));
+        }
+        let explicit: BTreeSet<String> = types.keys().cloned().collect();
+        if !self.ctx.subject.kernel() {
+            for module in self.parks_of_rooms(rooms).await? {
+                self.check_park_types(&module, &explicit)?;
+            }
+        }
+        for t in &explicit {
+            if self.m.require_type(t)?.is_abstract {
+                return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", t.clone()));
+            }
+            self.active(t)?;
+        }
+        let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+        let tables = self.m.table_types(&closure);
+        let values = self.distribute(types, &tables)?;
+        let mut need: BTreeSet<&String> = explicit.iter().collect();
+        need.extend(values.keys());
+        for path in &paths {
+            for t in &need {
+                self.check(create_art(t), t, path)?;
+            }
+        }
+        if self.m.set_is_a(&closure, ASSIGNMENT) {
+            if explicit.len() > 1 || !explicit.contains(ASSIGNMENT) {
+                return Err(BaseError::invalid("assignment.alone", "an assignment carries no other type"));
+            }
+            let v = values.get(ASSIGNMENT).cloned().unwrap_or_default();
+            let profile = v.get("profile").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("value.required", "an assignment names its profile").with("attribute", "profile"))?;
+            let profile_rooms = v.get("profileRooms").and_then(Value::as_bool).unwrap_or(false);
+            self.check_grant(&grants::Grant { profile: profile.to_string(), room, profile_rooms }).await?;
+        }
+        self.tx
+            .execute("INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &self.ctx.me(), &self.txn])
+            .await
+            .map_err(db)?;
+        self.tx
+            .execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &self.txn])
+            .await
+            .map_err(db)?;
+        for r in rooms {
+            self.tx
+                .execute("INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) VALUES ($1,$2,$3,'',$4)", &[&tenant, &id, r, &self.txn])
+                .await
+                .map_err(db)?;
+        }
+        for t in &closure {
+            self.set_type_entry(id, t, !explicit.contains(t), false).await?;
+        }
+        let empty = Map::new();
+        for t in &tables {
+            self.insert_type_row(id, t, values.get(t).unwrap_or(&empty)).await?;
+        }
+        self.new_objects.insert(id);
+        self.touched.insert(id);
+        self.searched.insert(id);
+        // created with an `@autoFreeze` type: frozen at the end of the order, without the
+        // right `freeze`
+        if self.m.auto_freezes(closure.iter()) {
+            self.to_freeze.marked.insert(id);
+        }
+        // a room lies in its parent: the room it is created in
+        if closure.contains(ROOM) {
+            // after a move of an ancestor committed, not before: its subtree is rewritten
+            // without this room otherwise
+            self.lock_room_tree().await?;
+            self.anc_insert(id, room).await?;
+            self.set_parent_link(id, room).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn apply(&mut self, op: &Op) -> Result<()> {
         let tenant = self.tenant();
         match op {
-            Op::Create { local, room, types } => {
+            Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
                 let id = Uuid::new_v4();
                 if let Some(l) = local {
                     if self.local.insert(l.clone(), id).is_some() {
                         return Err(BaseError::invalid("order.duplicate_ref", "local reference used twice").with("ref", l.clone()));
                     }
                 }
-                let room = match room {
-                    Some(r) => self.resolve(r)?,
-                    None => self.ctx.root,
+                // the rooms: given, those of a model object (never named in an answer), or the root
+                let (rooms, hidden) = match (room, same_rooms_as) {
+                    (Some(_), Some(_)) => {
+                        return Err(BaseError::invalid("create.room_and_same_rooms", "give either `room` or `sameRoomsAs`, not both").hint("drop `room` to take the rooms of the model object"));
+                    }
+                    (_, Some(sr)) => self.same_rooms(sr).await?,
+                    (Some(r), None) => (vec![self.resolve(r)?], vec![]),
+                    (None, None) => (vec![self.ctx.root], vec![]),
                 };
-                // an assignment at a park room is reserved, before it is a write there (any type
-                // that is one or brings one counts)
-                let bringing: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
-                if self.m.set_is_a(&self.m.implied_closure_in(&bringing, &self.ctx.inactive), ASSIGNMENT) {
-                    self.check_park_grant(room).await?;
-                }
-                self.hold_target_room(room).await?;
-                let path = one(&anc_path(self.tx, tenant, room).await?);
-                if types.is_empty() {
-                    return Err(BaseError::invalid("order.no_types", "an object needs at least one type"));
-                }
-                let explicit: BTreeSet<String> = types.keys().cloned().collect();
-                if !self.ctx.subject.kernel() {
-                    for module in self.parks_of_rooms(&[room]).await? {
-                        self.check_park_types(&module, &explicit)?;
-                    }
-                }
-                for t in &explicit {
-                    if self.m.require_type(t)?.is_abstract {
-                        return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", t.clone()));
-                    }
-                    self.active(t)?;
-                }
-                let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
-                let tables = self.m.table_types(&closure);
-                let values = self.distribute(types, &tables)?;
-                let mut need: BTreeSet<&String> = explicit.iter().collect();
-                need.extend(values.keys());
-                for t in need {
-                    self.check(create_art(t), t, &path)?;
-                }
-                if self.m.set_is_a(&closure, ASSIGNMENT) {
-                    if explicit.len() > 1 || !explicit.contains(ASSIGNMENT) {
-                        return Err(BaseError::invalid("assignment.alone", "an assignment carries no other type"));
-                    }
-                    let v = values.get(ASSIGNMENT).cloned().unwrap_or_default();
-                    let profile = v.get("profile").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("value.required", "an assignment names its profile").with("attribute", "profile"))?;
-                    let profile_rooms = v.get("profileRooms").and_then(Value::as_bool).unwrap_or(false);
-                    self.check_grant(&grants::Grant { profile: profile.to_string(), room, profile_rooms }).await?;
-                }
-                self.tx
-                    .execute("INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &self.ctx.me(), &self.txn])
-                    .await
-                    .map_err(db)?;
-                self.tx
-                    .execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &self.txn])
-                    .await
-                    .map_err(db)?;
-                self.tx
-                    .execute("INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) VALUES ($1,$2,$3,'',$4)", &[&tenant, &id, &room, &self.txn])
-                    .await
-                    .map_err(db)?;
-                for t in &closure {
-                    self.set_type_entry(id, t, !explicit.contains(t), false).await?;
-                }
-                let empty = Map::new();
-                for t in &tables {
-                    self.insert_type_row(id, t, values.get(t).unwrap_or(&empty)).await?;
-                }
-                self.new_objects.insert(id);
-                self.touched.insert(id);
-                self.searched.insert(id);
-                // created with an `@autoFreeze` type: frozen at the end of the order, without the
-                // right `freeze`
-                if self.m.auto_freezes(closure.iter()) {
-                    self.to_freeze.marked.insert(id);
-                }
-                // a room lies in its parent: the room it is created in
-                if closure.contains(ROOM) {
-                    // after a move of an ancestor committed, not before: its subtree is rewritten
-                    // without this room otherwise
-                    self.lock_room_tree().await?;
-                    self.anc_insert(id, room).await?;
-                    self.set_parent_link(id, room).await?;
+                let r = self.create_in(id, &rooms, types).await;
+                hide_ids(r, &hidden)?;
+                if let Some(m) = same_whole_as {
+                    self.same_whole(id, m).await?;
                 }
             }
             Op::Update { id, types } => {
@@ -1818,108 +2096,7 @@ impl Exec<'_> {
                 self.remove(id, r).await?;
             }
             Op::Link { reference, from, to, rank } => {
-                let def = self.m.ref_def(reference).ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?.clone();
-                let a = self.resolve(from)?;
-                let b = self.resolve(to)?;
-                if def.name == ROOM_PARENT {
-                    // the parent of a room is where it lies: linking it moves the room (both ends
-                    // are rooms; anything else is refused like any end of the wrong type)
-                    for x in [a, b] {
-                        if !types_of(self.tx, tenant, x, None).await?.contains_key(ROOM) {
-                            return Err(BaseError::invalid("reference.wrong_type", "both ends of a room's parent link are rooms").with("reference", reference.clone()).with("type", ROOM));
-                        }
-                    }
-                    self.move_room(a, b).await?;
-                    if let Some(rid) = self.parent_link_id(a, b).await? {
-                        if !self.links.contains(&rid) {
-                            self.links.push(rid);
-                        }
-                    }
-                    return Ok(());
-                }
-                if def.part_of {
-                    // one sorted batch first (no b-before-a), then parts that turned up meanwhile
-                    let mut first = self.with_parts(a).await?;
-                    first.push(b);
-                    self.lock(&first).await?;
-                    self.lock_parts(&[a], false).await?;
-                } else {
-                    self.lock_link(&def, a, b).await?;
-                }
-                let (rooms_a, pa) = self.live(a).await?;
-                let (rooms_b, pb) = self.live(b).await?;
-                // an existing object put into the rooms of a whole must be readable (as `place`)
-                if def.part_of && !self.new_objects.contains(&a) && !self.store.readable_on(self.tx, self.ctx, a).await? {
-                    return Err(not_found(a));
-                }
-                let ta = types_of(self.tx, tenant, a, None).await?;
-                let tb = types_of(self.tx, tenant, b, None).await?;
-                if !self.m.set_is_a(ta.keys(), &def.holder.type_name) {
-                    return Err(BaseError::invalid("reference.wrong_type", "holder lacks the required type").with("reference", reference.clone()).with("type", def.holder.type_name.clone()));
-                }
-                if !self.m.set_is_a(tb.keys(), &def.target.type_name) {
-                    return Err(BaseError::invalid("reference.wrong_type", "target lacks the required type").with("reference", reference.clone()).with("type", def.target.type_name.clone()));
-                }
-                if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
-                    return Err(assignment_fixed());
-                }
-                // one holder: a second link would give the assignment rights twice over
-                if def.name == ASSIGNMENT_HOLDER && self.count_end(&def, Side::Holder, a).await? > 0 {
-                    return Err(BaseError::conflict("integrity.violated", "the end state violates integrity rules").with(
-                        "violations",
-                        json!([{"error_id": "cardinality.violated", "object": a, "end": def.holder.end, "reference": def.name, "count": 2, "min": def.holder.min, "max": def.holder.max}]),
-                    ));
-                }
-                if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
-                    return Err(membership_fixed());
-                }
-                let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb), false).await;
-                let r = self.hidden(a, r).await;
-                let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
-                r?;
-                // adding a member to a group: the limits of granting for what the group gives
-                if def.name == MEMBERSHIP_GROUP && !self.limits_checked.contains(&b) {
-                    self.check_membership_limits(b).await?;
-                    self.limits_checked.insert(b);
-                }
-                self.not_frozen(a, None).await?;
-                if def.is_datum(Side::Target) {
-                    self.not_frozen(b, None).await?;
-                }
-                // an existing object attached to a whole that gets frozen in this order is frozen
-                // with it; whether it may be is checked at the end of the order (in any order of
-                // link and freeze)
-                if def.part_of && !self.new_objects.contains(&a) {
-                    self.to_freeze.attached.entry(a).or_insert_with(|| pa.to_vec());
-                }
-                // a part lies where its whole lies: attaching an object that existed before the
-                // order needs `place` in each room of the whole it does not lie in yet; checked
-                // before anything is written
-                let follow = def.part_of && rooms_b.iter().any(|r| !rooms_a.contains(r));
-                if follow {
-                    if !self.new_objects.contains(&a) {
-                        for r in rooms_b.iter().filter(|r| !rooms_a.contains(r)) {
-                            let path = anc_path(self.tx, tenant, *r).await?;
-                            self.check_placing(a, Art::Place, &path).await?;
-                        }
-                    }
-                    let all = self.with_parts(a).await?;
-                    self.check_content_lease(&all).await?;
-                }
-                let rid = Uuid::new_v4();
-                self.tx
-                    .execute(
-                        &format!("INSERT INTO {} (tenant_id, id, a_id, b_id, rank, valid_from) VALUES ($1,$2,$3,$4,$5,$6)", ref_table(&def)),
-                        &[&tenant, &rid, &a, &b, rank, &self.txn],
-                    )
-                    .await
-                    .map_err(db)?;
-                if def.part_of {
-                    self.sync_whole(a).await?;
-                }
-                self.links.push(rid);
-                self.touched.insert(a);
-                if def.is_datum(Side::Target) { self.touched.insert(b) } else { self.ends.insert(b) };
+                self.link(reference, from, to, rank).await?;
             }
             Op::Content { id, media_type, filename, ticket, upload, base64 } => match (ticket.as_ref().or(upload.as_ref()), base64) {
                 (Some(t), None) => {

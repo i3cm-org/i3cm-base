@@ -109,13 +109,15 @@ impl Store {
             order: Default::default(),
         };
         let mut ops = vec![];
-        ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into() });
+        ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into(), same_rooms_as: None, same_whole_as: None });
         ops.push(Op::Create {
             local: Some("admin".into()),
             room: None,
             types: [("base:Person".into(), attrs(json!({"lastName": admin_login}))), ("base:PersonAccount".into(), attrs(json!({"login": admin_login})))].into(),
+            same_rooms_as: None,
+            same_whole_as: None,
         });
-        ops.push(Op::Create { local: Some("m".into()), room: None, types: [("base:GroupMembership".into(), Map::new())].into() });
+        ops.push(Op::Create { local: Some("m".into()), room: None, types: [("base:GroupMembership".into(), Map::new())].into(), same_rooms_as: None, same_whole_as: None });
         ops.push(Op::Link { reference: "base:GroupMembership.group".into(), from: "m".into(), to: "admins".into(), rank: None });
         ops.push(Op::Link { reference: "base:GroupMembership.member".into(), from: "m".into(), to: "admin".into(), rank: None });
         let res = self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
@@ -528,7 +530,7 @@ impl Store {
             let mut carriers = vec![];
             for cr in &m.carriers {
                 let id = sess
-                    .apply(self, &mut gctx, &Op::Create { local: Some(format!("carrier:{}", cr.name)), room: None, types: [("base:AgentAccount".into(), attrs(json!({"login": cr.name, "purpose": format!("module {name}")})))].into() })
+                    .apply(self, &mut gctx, &Op::Create { local: Some(format!("carrier:{}", cr.name)), room: None, types: [("base:AgentAccount".into(), attrs(json!({"login": cr.name, "purpose": format!("module {name}")})))].into(), same_rooms_as: None, same_whole_as: None })
                     .await?
                     .ok_or_else(|| BaseError::internal("carrier not created"))?;
                 sess.client()
@@ -771,7 +773,7 @@ impl Store {
                 None => (root, p.as_str()),
             };
             let id = sess
-                .apply(self, kctx, &Op::Create { local: Some(format!("room:{key}")), room: Some(parent.to_string()), types: [("base:Room".into(), attrs(json!({"name": name})))].into() })
+                .apply(self, kctx, &Op::Create { local: Some(format!("room:{key}")), room: Some(parent.to_string()), types: [("base:Room".into(), attrs(json!({"name": name})))].into(), same_rooms_as: None, same_whole_as: None })
                 .await?
                 .ok_or_else(|| BaseError::internal("room not created"))?;
             sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, &key, &id]).await.map_err(db)?;
@@ -1057,7 +1059,7 @@ impl Store {
                     Some(id) => *id,
                     None => {
                         let id = sess
-                            .apply(self, &mut gctx, &Op::Create { local: Some(format!("carrier:{}", cr.name)), room: None, types: [("base:AgentAccount".into(), attrs(json!({"login": cr.name, "purpose": format!("module {name}")})))].into() })
+                            .apply(self, &mut gctx, &Op::Create { local: Some(format!("carrier:{}", cr.name)), room: None, types: [("base:AgentAccount".into(), attrs(json!({"login": cr.name, "purpose": format!("module {name}")})))].into(), same_rooms_as: None, same_whole_as: None })
                             .await?
                             .ok_or_else(|| BaseError::internal("carrier not created"))?;
                         sess.client()
