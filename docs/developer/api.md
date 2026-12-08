@@ -534,7 +534,8 @@ fresh key with every order.
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
 | `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
-| `GET /v1/rooms` | module rooms by name and `root` |
+| `GET /v1/rooms` | module rooms by key (the declared path; `<module>:park…` for park rooms) and `root` |
+| `GET /v1/park/{module}/objects`, `/objects/{id}` | tenant administrators only: the objects in a module's park room, paged with `after` (the `next` of the previous page) and `limit`; each look is recorded (`park.read`), more than 60 looks a minute are `park.rate` (429), counted per server process (with several containers each counts on its own); see [profiles and rights](../tenant-admin/profiles-and-rights.md#park-rooms) |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree |
 | `GET /v1/types` | types of the active modules: `[{"type", "abstract", "extends", "required": [...], "attributes": {"name": "kind"}}]` |
 | `GET /v1/types/{type}` | one type in full and the references that end at it (`type.unknown` for a type of no active module) |
@@ -542,8 +543,8 @@ fresh key with every order.
 | `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), combinable with `attr` together with `eq` or `from`/`to` (the intersection of both, one query; the values follow the attribute's type: an integer or decimal only as digits, a boolean as `true` or `false`, else `value.invalid`), not with `attr` alone, `desc` or `offset` (`list.where_combined`); an invalid `where` gives the error of the filter language |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
 | `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles |
-| `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>"}` |
-| `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments (`?carrier=` filters), end one |
+| `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>", "room"?: "<room>"}`: a shorthand for an order creating a `base:Assignment` (see [Assignments](#assignments)) |
+| `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room` and `profileRooms` (`?carrier=` filters), end one (an order deleting it) |
 | `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token; see Tokens |
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process |
@@ -704,6 +705,23 @@ absent. Module code can ask `query` for the references of each result with `"ref
 
 Lists check rights on the placements of each object and the ancestors of those rooms, and page by
 key, so every page costs the same.
+
+## Assignments
+
+An assignment of a profile is an object of type `base:Assignment` (`profile`, `profileRooms`)
+linked to its holder (`base:Assignment.holder`, an account or a group); it lies in the room where
+the profile's rights act. Created alone in an order (`assignment.alone`) with its holder link, it
+never changes afterwards (`assignment.fixed` for `update`, `attach`, `detach` and the holder
+link); it ends by `delete`, or with its room, its group or its account. Creating and deleting it
+needs `grant` on `base:Assignment` at its room, rights of the profile the actor holds there
+(`grant.beyond_own`), and for reserved profiles more (`grant.reserved`, see
+[profiles and rights](../tenant-admin/profiles-and-rights.md#assignments-are-objects)). Creating,
+changing and deleting groups and memberships needs `grant` too; adding or taking out a member
+also needs the two limits above for every assignment of the group and of the groups above it.
+`group` and `member` of a membership never change after it is created (`membership.fixed` for
+linking or unlinking them later). Placing or moving an object across
+the boundary of a park room is `room.park_boundary`; writing in someone else's park room is
+`park.write_reserved`.
 
 ## Rooms and placements
 

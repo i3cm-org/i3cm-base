@@ -14,6 +14,26 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the modules' operator pages. The frame does not use the list yet. A page names profiles and
   types only of its own module, of `base` or of a module it requires; a module whose pages fail the
   server's check is left out at the start, the others load.
+- **Assignments are objects** (`base:Assignment`, linked to its holder, lying in its room): created
+  and deleted through orders, so a module's carrier assigns profiles with `impersonate`;
+  `POST`/`DELETE /v1/assignments` remain as shorthands. Granting is limited to rights the actor
+  holds (`grant.beyond_own`); guardian profiles, `profileRooms` and profiles with `place`,
+  `remove`, `grant` or a block are reserved (`grant.reserved`); an assignment never changes
+  (`assignment.fixed`). Groups and memberships need `grant`; adding a member to a group or taking
+  one out is held to the same limits for every assignment of the group and of the groups above it,
+  and group and member of a membership never change (`membership.fixed`). Modules cannot derive
+  from `base:Assignment`. Deleting a room, group or account ends the groups, memberships and
+  assignments that depend on it. `GET /v1/assignments` reports `room` and `profileRooms`.
+  Existing assignments are converted at the first start: stop every server first, and there is
+  no way back without the backup (operator upgrade notes).
+- **Rights without a fixed room** act only where their profile is assigned.
+- **Room paths:** `rooms` in `module.ts` declares paths (`desk/archive`); `rooms()` in module code
+  resolves them by path (`rooms.bad_path` for an undeclared parent).
+- **Park rooms:** every module has a room outside the tree, written only by the module
+  (`park.write_reserved`, `park.type_not_allowed`, `room.park_boundary`), with types declared in
+  `park.types` (`park.bad_type`); neither the guardian role nor rights at the root reach it.
+  Tenant administrators read it through `GET /v1/park/{module}/objects`, recorded and limited
+  (`park.rate`, 429, counted per server process).
 
 ## 0.12.0 (2026-12-07)
 

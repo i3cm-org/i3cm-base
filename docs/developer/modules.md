@@ -52,6 +52,34 @@ Every name in `requires` must be a module that is part of the same build (the ke
 another module repo given to `typecat`); otherwise `typecat` stops with `typecat.unknown_module`. A
 module name given twice stops with `typecat.duplicate_module`.
 
+### Rooms, the park room and profiles
+
+`rooms` declares the module's rooms as paths: `"desk"` lies under the root, `"desk/archive"` under
+`desk`. A path's parent must be declared too (`rooms.bad_path`). The module sync creates missing
+rooms, parents first.
+
+Every module also gets a park room, a room outside the tree under the root, for what the module
+keeps for itself (templates, settings). Rooms below it are declared with the prefix `park/`
+(`"park/templates"`). `park` names the types that may lie there besides rooms, groups,
+memberships and assignments; they belong to the module itself or to a module in `requires`
+(`park.bad_type`):
+
+```ts
+export const rooms: string[] = ["desk", "desk/archive", "park/templates"];
+export const park = { types: ["demo:Template"] };
+```
+
+Only the module writes in its park room: its carrier (module code with `impersonate`) and the
+module sync. Everyone else gets `park.write_reserved`, a tenant administrator included; another
+type is `park.type_not_allowed`; nothing is placed or moved across the boundary between the park
+room and the tree (`room.park_boundary`). Neither the guardian role nor rights at the root reach
+the park room; tenant administrators look in through `GET /v1/park/{module}/objects`. The sync
+assigns each carrier's profiles at the park room as well, so a carrier's rights act there.
+
+A right in a profile names its room as `"root"`, a declared path, `"park"` (or a path under it), or
+a room of a module in `requires`. A right without `room` has no fixed room: it acts only at the
+room where its profile is assigned.
+
 ## Building against the kernel
 
 With a checkout of the kernel (`i3cm-org/i3cm-base`) at `$KERNEL`:
@@ -228,7 +256,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `run-worker(name, task, inputs)` | an installed worker without tools (0.7.0), inside the order. `inputs`: records `{name, object?, ticket?, media-type?}` (0.7.0: `upload?`), objects the identity may read (the role `content` reads the content, another declared name a text) or pickup tickets (read, not used up). Answers JSON with `verdict`, `texts`, `files` (`name`, `mediaType`, `size`, `sha256`, `ticket`: attached in the same order like one from `put-upload`; also as `upload` for 0.7.0 code), `metrics`, `note`, `toolVersion`, `log`, `durationMs`. Limits: the rest of the order's deadline, 256 MiB memory, 16 MiB of outputs, one worker at a time per order, at most `I3CM_WORKER_SLOTS` (4) in a process (`worker.timeout`, `worker.out_of_memory`, `worker.too_large`, `worker.busy`); `worker.needs_tools` for a worker with tools; not on a read-only handle |
 | `aspect-data(aspect, node)` | the data of an aspect's object node as raw values with the rights of the view (0.7.0), as `GET /v1/aspects/{a}/data`; reads on the order's connection, so it sees what the open order wrote so far |
 | `impersonate(carrier)` | a handle acting as a carrier of this module (`system` or `<ns>:system`), for operations marked for it; a hook's handler is such an operation: a hook may impersonate when the operation its `op` names lists the carrier, also when the hook runs inside another operation. Its `order` attaches a ticket the caller passed in like any order (`"ticket": "tk_…"` in a `content` operation) |
-| `rooms()` | the rooms of this module in the tenant as `{name: id}` |
+| `rooms()` | the rooms of this module in the tenant as `{path: id}`: the declared paths (`desk`, `desk/archive`) and `park` with the paths under it; module code finds a declared room by its path here |
 | `content(id)` | the bytes of an object's content (read right needed) |
 | `text(id, text-type)` | a text of an object |
 | `upload(ticket)` | the bytes of a pickup ticket (`tk_…`) without using it up, e.g. one a client handed to an operation |
@@ -237,7 +265,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`) may
-also be the name of one of the module's own rooms (`"room": "example"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
+also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
 (0.6.5): if one of the objects changed since it was read (`_version` from `get`), the whole order is
 aborted with `version.changed`, as in `POST /v1/orders`. Without `expectVersions` the last writer
 wins; to protect work across several orders, lock the objects first (`POST /v1/locks`) and call the
@@ -317,6 +345,10 @@ export const filters: Record<string, FilterDef> = {
   use the same rule. Named filters are part of the catalog, not objects of a tenant.
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
+  In an order with `impersonate` it creates and deletes assignments (`base:Assignment` with the
+  link `base:Assignment.holder`) like a tenant administrator, within its own rights and, for
+  profiles with `place`, `remove`, `grant` or a block, only in the module's own rooms; see
+  [profiles and rights](../tenant-admin/profiles-and-rights.md#assignments-are-objects).
   `impersonate` is allowed only for operations listing the carrier. What the carrier writes inside
   the order of someone else (module code after `impersonate`, a hook acting as the carrier) needs
   the carrier's rights only, not those of the identity of the whole order.

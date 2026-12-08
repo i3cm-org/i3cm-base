@@ -51,9 +51,34 @@ pub struct Module {
     /// The module's own version (`module.version` in its declaration), if it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// What the module's park room may hold besides structure (`park.types`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub park: Option<ParkDef>,
     /// Browser pages of the module, each for one level (see [`crate::pages`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<PageDef>,
+}
+
+/// The park room of a module: a room outside the tree under `root` that only the module writes
+/// (its carriers through `impersonate`, and the module sync).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParkDef {
+    /// Types allowed in the park room and below it, besides rooms, groups, memberships and
+    /// assignments: the module's own types and those of modules it requires.
+    #[serde(default)]
+    pub types: Vec<String>,
+}
+
+impl Module {
+    /// The declared room paths of the module under `root` (not under its park room).
+    pub fn tree_rooms(&self) -> impl Iterator<Item = &String> {
+        self.rooms.iter().filter(|r| !is_park_path(r))
+    }
+}
+
+/// Whether a declared room path lies in the module's park room (`park` or `park/...`).
+pub fn is_park_path(path: &str) -> bool {
+    path == "park" || path.starts_with("park/")
 }
 
 /// An operation exported by a module's WebAssembly component.
@@ -246,7 +271,10 @@ pub struct RightDef {
     pub sign: Sign,
     pub art: Vec<Art>,
     pub types: Vec<String>,
-    /// "root" or the name of a module room.
+    /// The fixed room of the right: "root", the path of a module room (`tpl/active`), "park" or a
+    /// path under it (the module's park room), or a room of a required module. Empty: no fixed
+    /// room; the right acts only at the room of an assignment without `profileRooms`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub room: String,
     /// Rights path: the right applies only to objects for which this condition holds, e.g.
     /// `applicant.team.leader = %me` (plus rights and blocks).
@@ -749,6 +777,32 @@ impl Model {
     }
 
     /// Modules a tenant has without activation: the base and the mandatory ones.
+    /// The types allowed in park rooms besides what modules declare in `park.types`: rooms and
+    /// what shapes rights.
+    pub const PARK_STRUCTURE: [&'static str; 4] = ["base:Room", "base:Group", "base:GroupMembership", "base:Assignment"];
+
+    /// May type `t` (or the type part `t` of an object) lie in a park room of `module`: a
+    /// structural type, a type the module names in `park.types` or one of its subtypes.
+    pub fn allowed_in_park(&self, module: &str, t: &str) -> bool {
+        Self::PARK_STRUCTURE.contains(&t)
+            || self.catalog.modules.iter().filter(|m| m.name == module).flat_map(|m| m.park.iter().flat_map(|p| &p.types)).any(|p| p == t || self.ancestors(t).iter().any(|a| &a.name == p))
+    }
+
+    /// Can objects carrying type part `t` lie in some park room? Queries over such types keep
+    /// to the root where they would otherwise take everything.
+    pub fn parkable(&self, t: &str) -> bool {
+        if t == ANY || Self::PARK_STRUCTURE.contains(&t) {
+            return true;
+        }
+        let ancestors_t: Vec<&str> = self.ancestors(t).iter().map(|a| a.name.as_str()).collect();
+        let imprints: Vec<&String> = self.type_def(t).map(|d| d.imprints_on.iter().collect()).unwrap_or_default();
+        self.catalog.modules.iter().flat_map(|m| m.park.iter().flat_map(|p| &p.types)).any(|p| {
+            let up: Vec<&str> = self.ancestors(p).iter().map(|a| a.name.as_str()).collect();
+            // a subtype of a park type, a supertype of one, or a type imprinted on one
+            ancestors_t.contains(&p.as_str()) || up.contains(&t) || p == t || imprints.iter().any(|h| up.contains(&h.as_str()))
+        })
+    }
+
     pub fn is_default_module(&self, name: &str) -> bool {
         name == "base" || self.catalog.modules.iter().any(|m| m.name == name && m.mandatory)
     }

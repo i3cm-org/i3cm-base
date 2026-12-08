@@ -96,7 +96,9 @@ export const profiles: ProfileDef[] = [
 
 `sign`: `+` or `block`. `art`: read, write (includes read), create, place, remove, delete, grant,
 freeze, derive, history (see [profiles and rights](../tenant-admin/profiles-and-rights.md)).
-`types`: type names or `*`. `room`: `root` or a room of the module. `includes` lists profiles that
+`types`: type names or `*`. `room`: `root`, a room path of the module, `park` (or a path under it),
+or a room of a module in `requires`; without `room` the right acts only where the profile is
+assigned (see [modules](modules.md#rooms-the-park-room-and-profiles)). `includes` lists profiles that
 a profile contains. A right acts at its room and on everything that lies below it. Rights carry no
 conditions: a right with `when` or with the sign `-` refuses the module at load
 (`module.conditions_unsupported`). Write on rooms does not include `place` and `remove`; a profile

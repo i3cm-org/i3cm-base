@@ -94,7 +94,14 @@ export type Sign = "+" | "-" | "block";
 export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant" | "freeze" | "derive" | "history" | "*";
 /** `when`: condition in the filter language, e.g. `"status = 'submitted' and applicant.team.leader = %me"`
  *  or a named filter `"@submitted"` (plus rights on named types only). */
-export interface RightDef { sign: Sign; art: Art[]; types: string[]; room: string; when?: string }
+/** `room`: "root", a room the module declares (its path, such as "tpl/active"), "park" or a path
+ *  under it, or a room of a required module. Without `room` the right has no fixed room: it acts
+ *  only at the room of an assignment made there (not through an assignment with `profileRooms`). */
+export interface RightDef { sign: Sign; art: Art[]; types: string[]; room?: string; when?: string }
+/** `export const park: ParkDef` in module.ts: the types the module keeps in its park room, a room
+ *  outside the tree that only the module's carriers write. `types` names types of the module itself
+ *  or of a module in `requires`. */
+export interface ParkDef { types: string[] }
 /** `selfService`: why this profile may write data its own conditions depend on (silences the
  *  `rights.self_service` warning of `typecat check`). */
 export interface ProfileDef { name: string; guardian?: boolean; includes?: string[]; rights: RightDef[]; selfService?: string }

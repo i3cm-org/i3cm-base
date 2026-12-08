@@ -230,6 +230,19 @@ Checks that became stricter (a module that passed before may be refused on insta
   carrier and does not name them answers `rights.denied` until it is updated.
 - **0.12:** ending the parent link of a room no longer takes it out of the tree: the room stays
   where it is. `room.has_parent` is gone: linking a new parent, or `move` on the room, moves it.
+- **0.12.1:** assignments become objects (`base:Assignment`). The first start converts the
+  assignments of every tenant once and records that it did. Take a backup first, and keep it.
+  - **No rolling update.** Stop every server of the database before the first 0.12.1 server
+    starts. An older server that still runs writes its assignments where 0.12.1 no longer reads
+    them: they give no rights, and the conversion does not run again.
+  - **No way back without the backup.** An older version reads the assignments as they were
+    before the conversion, including those ended since, which would give their rights again.
+    Going back means restoring the database from the backup taken before the upgrade.
+  - A tenant without a root room has nowhere to put its assignments: they are not converted and
+    give no rights. The start logs a warning naming each such tenant
+    (`tenant without a root room`).
+  - The limit of sixty looks a minute into a park room (`park.rate`) is counted by each server
+    process: with several containers an account gets up to sixty looks a minute from each.
 - **0.11.3:** with an office offer, run `offers enable <offer>` again after the upgrade (an office
   run elsewhere: `offers external`): the overlays are new and `offers/office.env` gains
   `I3CM_OFFICE_OFFER`; `i3cm-server offers check` reports `FAIL` until then. An `image:` line in

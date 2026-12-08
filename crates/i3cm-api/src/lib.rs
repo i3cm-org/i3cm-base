@@ -46,6 +46,7 @@ impl IntoResponse for ApiError {
             ErrorKind::Unprocessable => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorKind::TooMany => StatusCode::TOO_MANY_REQUESTS,
         };
         let mut e = self.0;
         // every error names the next step: the kernel's table fills what the code left open
@@ -391,6 +392,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/rooms/{id}/children", get(room_children))
         .route("/v1/rooms/{id}/objects", get(room_objects))
         .route("/v1/rooms/{id}/path", get(room_path))
+        .route("/v1/park/{module}/objects", get(park_objects))
+        .route("/v1/park/{module}/objects/{id}", get(park_object))
         .route("/v1/types", get(types))
         .route("/v1/types/{t}", get(type_info))
         .route("/v1/types/{t}/objects", get(list))
@@ -1513,6 +1516,25 @@ async fn room_objects(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>
     let r = auth(&s, &h).await?;
     let v = s.room_objects(&r.ctx, id, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
     Ok(Json(serde_json::to_value(v).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct ParkQuery {
+    after: Option<Uuid>,
+    limit: Option<i64>,
+}
+
+/// A page of the objects in a module's park room, for a tenant administrator; recorded.
+async fn park_objects(State(s): State<Store>, h: HeaderMap, Path(module): Path<String>, Query(q): Query<ParkQuery>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let page = s.park_objects(&r.ctx, &module, q.after, q.limit.unwrap_or(100).clamp(1, 1000), &r.lang).await?;
+    Ok(Json(serde_json::to_value(page).unwrap_or_default()))
+}
+
+/// One object of a module's park room, for a tenant administrator; recorded.
+async fn park_object(State(s): State<Store>, h: HeaderMap, Path((module, id)): Path<(String, Uuid)>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(serde_json::to_value(s.park_object(&r.ctx, &module, id, &r.lang).await?).unwrap_or_default()))
 }
 
 async fn room_path(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
