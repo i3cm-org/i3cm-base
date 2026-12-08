@@ -4360,6 +4360,37 @@ fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
     });
 }
 
+/// A generator of a module that is not active in the tenant is skipped, not failed: no failure
+/// counted, no resting; once the module is active again, the run happens.
+#[test]
+fn scheduler_skips_an_inactive_module_without_failing() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "inactive-run"}}})).await;
+        assert_eq!(code, 200, "{g}");
+        let gid = uuid::Uuid::parse_str(g["id"].as_str().unwrap()).unwrap();
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.unwrap();
+        let active = c.query("DELETE FROM module_active WHERE tenant_id=$1 AND name='example' RETURNING *", &[&e.tenant]).await.unwrap();
+        assert_eq!(active.len(), 1);
+        for _ in 0..4 {
+            e.rt.tick("one").await.unwrap();
+        }
+        let state: (String, i32) = c.query_one("SELECT state, failures FROM generator WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.map(|r| (r.get(0), r.get(1))).unwrap();
+        assert_eq!(state, ("active".to_string(), 0));
+        // the module's schedules are kept while it is inactive
+        let kept: i64 = c.query_one("SELECT count(*) FROM generator WHERE tenant_id=$1 AND module='example' AND name LIKE 'schedule:%'", &[&e.tenant]).await.unwrap().get(0);
+        let declared = e.store.model.catalog.modules.iter().find(|m| m.name == "example").unwrap().schedules.len() as i64;
+        assert_eq!(kept, declared);
+        assert!(!e.notes().await.iter().any(|n| n == "inactive-run"));
+        // active again (the row as it was): the run happens
+        c.execute("INSERT INTO module_active (tenant_id, name) VALUES ($1, 'example')", &[&e.tenant]).await.unwrap();
+        e.rt.tick("one").await.unwrap();
+        assert_eq!(e.notes().await.iter().filter(|n| *n == "inactive-run").count(), 1);
+    });
+}
+
 /// A catalog with a second module `twin` running the example's code: its lifecycle hooks
 /// write templates of the example, and it has a hook on the example's templates.
 fn twin_catalog() -> (PathBuf, PathBuf) {

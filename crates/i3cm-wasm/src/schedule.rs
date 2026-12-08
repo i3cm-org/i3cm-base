@@ -95,6 +95,14 @@ impl Runtime {
             // held between the check above and the run (a hook of a module waiting for its
             // lifecycle hooks, say): skipped as above
             Err(e) if e.error_id == "module.upgrade_pending" || e.error_id == "tenant.syncing" => false,
+            // a passing conflict (a lock on one object, a newer version, a busy tenant): logged,
+            // not counted toward rest; the next occurrence tries again
+            Err(e) if PASSING.contains(&e.error_id.as_str()) => {
+                if let Err(e2) = store.note_generator_conflict(g, due, worker, &e).await {
+                    tracing::warn!(error = %e2.description, "noting a generator conflict failed");
+                }
+                false
+            }
             Err(e) => {
                 tracing::warn!(generator = %g.id, error = %e.description, "generator run failed");
                 // a few attempts; if the database stays away, the run is retried on a later pass
@@ -179,13 +187,18 @@ impl Runtime {
 }
 
 /// Whether a generator's tenant or the module of its operation cannot run yet.
+/// Errors of a generator run that pass by themselves: they do not count toward rest.
+const PASSING: &[&str] = &["lock.held", "lock.expired", "version.changed", "order.retry", "tenant.busy"];
+
 async fn held(store: &i3cm_store::Store, g: &Generator) -> Result<bool> {
     let module = match g.target.get("op").and_then(Value::as_str) {
         Some(op) => Some(op.split_once(':').map(|(m, _)| m).unwrap_or(op).to_string()),
         None => g.module.clone(),
     };
     match module {
-        Some(m) => store.module_held(g.tenant, &m).await,
+        // a module that is not installed (its package left out at start) or not active in the
+        // tenant: skipped until it is back, like a module waiting for its hooks
+        Some(m) => Ok(store.module_held(g.tenant, &m).await? || !store.module_present(g.tenant, &m).await?),
         None => Ok(!store.tenant_synced(g.tenant).await?),
     }
 }

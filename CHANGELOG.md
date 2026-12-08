@@ -6,6 +6,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.1 (unreleased)
 
+- **Generators no longer rest over passing conflicts:** a run that meets `lock.held`,
+  `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is logged as `conflict` and
+  does not count toward the three failures that put a generator to rest. Runs of a module that is
+  not installed or not active in the tenant are skipped instead of failed, and the module's
+  schedules are kept until it is back.
 - **`i3cm studio load`** creates new source files in the module's room instead of the root room, so
   a developer with rights only in the room `studio` can load new files.
 - **Pages per level:** a module declares its browser pages in `module.ts` (`pages`: name, level,

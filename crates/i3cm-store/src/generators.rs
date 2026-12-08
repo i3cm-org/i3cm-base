@@ -1050,6 +1050,9 @@ impl Store {
                     }
                     seen.insert((module, name));
                 }
+                // a module that is missing (its package left out at start) or inactive keeps
+                // its schedules: they are skipped until it is back
+                None if !self.model.catalog.modules.iter().any(|m| m.name == module) || inactive.contains(&module) => {}
                 None => delete_gen_rows(&**c, tenant, id).await?,
             }
         }
@@ -1137,6 +1140,32 @@ impl Store {
         let c = self.client().await?;
         c.execute("UPDATE generator_run SET created=$4 WHERE tenant_id=$1 AND generator_id=$2 AND due=$3", &[&g.tenant, &g.id, &due, &created]).await.map_err(db)?;
         trim_log(&**c, g).await
+    }
+
+    /// A run that met a passing conflict (a lock, a newer version, a busy tenant): logged with
+    /// the result `conflict`, without a notice and without counting toward rest; the next
+    /// occurrence tries again.
+    pub async fn note_generator_conflict(&self, g: &Generator, due: DateTime<Utc>, worker: &str, e: &BaseError) -> Result<()> {
+        let c = self.client().await?;
+        let err = json!({"error_id": e.error_id, "description": e.description, "params": e.params});
+        c.execute(
+            "UPDATE generator_run SET done_at=now(), worker=$4, result='conflict', error=$5 WHERE tenant_id=$1 AND generator_id=$2 AND due=$3 AND done_at IS NULL",
+            &[&g.tenant, &g.id, &due, &worker, &err],
+        )
+        .await
+        .map_err(db)?;
+        let _ = trim_log(&**c, g).await;
+        Ok(())
+    }
+
+    /// Whether a module is installed and active in a tenant (generators of a module that is not
+    /// are skipped, not failed).
+    pub async fn module_present(&self, tenant: Uuid, module: &str) -> Result<bool> {
+        if !self.model.catalog.modules.iter().any(|m| m.name == module) {
+            return Ok(false);
+        }
+        let c = self.client().await?;
+        Ok(!self.inactive_modules(&**c, tenant).await?.contains(module))
     }
 
     /// A failed run: logged, a notice (one per generator, updated on later failures), and rest
