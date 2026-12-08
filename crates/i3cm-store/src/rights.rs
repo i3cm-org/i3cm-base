@@ -34,6 +34,9 @@ pub struct Access {
     /// Parts take the rights on their wholes: per group of placement origins
     /// (`whole:<reference>:<level>`), the rooms where a right on a whole type up the chain acts.
     pub wholes: Vec<WholeAccess>,
+    /// The access is for reading: hidden objects count as not readable (see
+    /// [`Store::hidden_sql`]).
+    pub read: bool,
 }
 
 /// The rights reaching a part through the placements it has from its wholes: a placement whose
@@ -106,7 +109,7 @@ const CREATED_AT: &str = "(SELECT ob.created_at FROM object ob WHERE ob.tenant_i
 impl Store {
     /// The rooms under which `me` may perform `art` on type `t`.
     pub fn access(&self, ctx: &Ctx, art: Art, t: &str) -> Result<Access> {
-        let mut a = Access { t: t.to_string(), root: ctx.root, ..Access::default() };
+        let mut a = Access { t: t.to_string(), root: ctx.root, read: art == Art::Read, ..Access::default() };
         // types of modules not active in the tenant do not exist for it
         if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
             return Ok(a);
@@ -219,7 +222,7 @@ impl Store {
 
     /// One boolean SQL condition on `x.object_id` (the object's state `s` joined as well, for
     /// callers that need it). Pushes its parameters; `$1` must be the tenant.
-    pub fn rights_clause(&self, a: &Access, _ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
+    pub fn rights_clause(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
         let mut parts = Self::direct_branches(a, params);
         if !parts.iter().any(|p| p == "true") {
             for w in &a.wholes {
@@ -231,20 +234,22 @@ impl Store {
             1 => parts.pop().unwrap(),
             _ => format!("({})", parts.join(" OR ")),
         };
-        let blocks = Self::block_sql(a, params);
+        let mut blocks = Self::block_sql(a, params);
+        blocks.push_str(&self.hidden_sql(a, ctx, params)?);
         Ok(if blocks.is_empty() { any } else { format!("({any}{blocks})") })
     }
 
     /// Branch conditions for a paged `UNION`: one per part of the access, each a condition on
     /// `x` without `OR`. Pushes the parameters.
-    pub fn rights_branches(&self, a: &Access, _ctx: &Ctx, params: &mut Vec<Param>) -> Result<Vec<String>> {
+    pub fn rights_branches(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<Vec<String>> {
         let mut out = Self::direct_branches(a, params);
         if !out.iter().any(|p| p == "true") {
             for w in &a.wholes {
                 out.push(Self::whole_sql(a, w, params));
             }
         }
-        let blocks = Self::block_sql(a, params);
+        let mut blocks = Self::block_sql(a, params);
+        blocks.push_str(&self.hidden_sql(a, ctx, params)?);
         if !blocks.is_empty() {
             for b in &mut out {
                 b.push_str(&blocks);
@@ -254,8 +259,44 @@ impl Store {
     }
 
     /// May `me` perform `art` on type part `t` of object `id`, which lies at `places`? The same
-    /// answer as the list queries give with [`Store::rights_clause`].
+    /// answer as the list queries give with [`Store::rights_clause`]. A hidden object is read
+    /// only by a caller who may hide it (whatever `show_hidden` says: this is a read by id).
     pub async fn may_obj<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
+        if !self.may_obj_raw(c, ctx, art, t, places, id).await? {
+            return Ok(false);
+        }
+        if art != Art::Read || !ctx.hides {
+            return Ok(true);
+        }
+        self.hidden_seen(c, ctx, id, places).await
+    }
+
+    /// Whether object `id` (lying at `places`) is not hidden, or the caller may see it hidden.
+    pub(crate) async fn hidden_seen<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, places: &Places) -> Result<bool> {
+        if !ctx.hides || self.hidden_of(c, ctx, id).await?.is_none() {
+            return Ok(true);
+        }
+        let types = crate::read::types_of(c, ctx.tenant, id, None).await?;
+        self.may_hide(c, ctx, id, places, &types).await
+    }
+
+    /// May `me` hide object `id` (and see it hidden)? `hide` on one of the types the object
+    /// carries (or a supertype of one) in one of its rooms, as rights through its wholes give it
+    /// too; reading is asked separately.
+    pub(crate) async fn may_hide<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, places: &Places, types: &BTreeMap<String, bool>) -> Result<bool> {
+        if ctx.subject.may(Art::Hide, i3cm_core::catalog::ANY, places) {
+            return Ok(true);
+        }
+        for t in self.model.table_types(&types.keys().cloned().collect()) {
+            if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj_raw(c, ctx, Art::Hide, &t, places, id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// [`Store::may_obj`] without asking whether the object is hidden.
+    pub(crate) async fn may_obj_raw<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
         match self.may_obj_direct(ctx, art, t, places, id) {
             Direct::Yes => return Ok(true),
             Direct::Blocked => return Ok(false),
@@ -299,6 +340,138 @@ impl Store {
 }
 
 const ROOM: &str = "base:Room";
+
+/// How far down parts take the hidden state of their whole (references between objects of
+/// the same type nest at most a few levels; this bounds a cycle of references as well).
+const HIDDEN_DEPTH: i32 = 16;
+
+/// The hidden state of an object: who hid it, when, for whom and why; `from` names the whole it
+/// is hidden through (a part's own state is never stored).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Hidden {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub by: Uuid,
+    #[serde(rename = "onBehalfOf")]
+    pub on_behalf_of: Option<Uuid>,
+    pub reason: Option<String>,
+    /// The whole the object is hidden through; none when it is hidden itself.
+    #[serde(rename = "inheritedFrom", default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Uuid>,
+}
+
+impl Store {
+    /// The links from parts to their wholes over every `@partOf` reference, as
+    /// `SELECT a_id, b_id …` (part, whole) of tenant `$1`; none without such references.
+    fn part_links_sql(&self) -> Option<String> {
+        let parts: Vec<String> = self
+            .model
+            .catalog
+            .references
+            .iter()
+            .filter(|r| r.part_of)
+            .map(|r| format!("SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND valid_to IS NULL", ref_table(r)))
+            .collect();
+        if parts.is_empty() { None } else { Some(parts.join(" UNION ALL ")) }
+    }
+
+    /// `ARRAY(…)`: every hidden object of tenant `$1`, the parts of hidden wholes included. An
+    /// uncorrelated subquery: evaluated once per statement, an index lookup that finds nothing in
+    /// a tenant without hidden objects.
+    pub(crate) fn hidden_ids_sql(&self) -> String {
+        match self.part_links_sql() {
+            None => "ARRAY(SELECT h.object_id FROM object_hidden h WHERE h.tenant_id=$1)".to_string(),
+            Some(links) => format!(
+                "ARRAY(WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 \
+                 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < {HIDDEN_DEPTH}) SELECT DISTINCT id FROM hd)"
+            ),
+        }
+    }
+
+    /// ` AND …` on object `x` for a read access: not hidden, or (lists asked with
+    /// `hidden=true`) hidden and the caller may hide it. Empty when the access is not for
+    /// reading or the tenant hides nothing.
+    pub(crate) fn hidden_sql(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
+        if !a.read || !ctx.hides {
+            return Ok(String::new());
+        }
+        let not_hidden = format!("NOT (x.object_id = ANY({}))", self.hidden_ids_sql());
+        if !ctx.show_hidden || !ctx.subject.holds_anywhere(Art::Hide) {
+            return Ok(format!(" AND {not_hidden}"));
+        }
+        let may = self.may_hide_sql(ctx, &a.t, params)?;
+        Ok(format!(" AND ({not_hidden} OR {may})"))
+    }
+
+    /// Condition on object `x`: the caller may hide it (`hide` on one of its types or a supertype
+    /// of one, in one of its rooms or through its whole). One branch per type a right names.
+    pub(crate) fn may_hide_sql(&self, ctx: &Ctx, table: &str, params: &mut Vec<Param>) -> Result<String> {
+        let named = if ctx.subject.guardian { vec![i3cm_core::catalog::ANY.to_string()] } else { ctx.subject.types_with(Art::Hide) };
+        let mut out = vec![];
+        // the type part the query reads: a right on it, a supertype or (for parts) a whole
+        if !ctx.subject.guardian && self.model.type_def(table).is_some() {
+            let a = self.access(ctx, Art::Hide, table)?;
+            if !a.is_empty() {
+                out.push(self.rights_clause(&a, ctx, params)?);
+            }
+        }
+        for t in named {
+            let any = t == i3cm_core::catalog::ANY;
+            if !any && self.model.type_def(&t).is_none() {
+                continue;
+            }
+            let a = self.access(ctx, Art::Hide, &t)?;
+            if a.is_empty() {
+                continue;
+            }
+            let clause = self.rights_clause(&a, ctx, params)?;
+            if any {
+                out.push(clause);
+            } else {
+                // the object carries the type or a subtype of it (a right on a supertype hides
+                // the objects of its subtypes)
+                params.push(Box::new(self.model.subtypes_closure(&t)));
+                out.push(format!(
+                    "(EXISTS (SELECT 1 FROM object_type ht WHERE ht.tenant_id=x.tenant_id AND ht.object_id=x.object_id AND ht.type_name = ANY(${}) AND ht.valid_to IS NULL AND ht.deleted_at IS NULL) AND {clause})",
+                    params.len()
+                ));
+            }
+        }
+        Ok(match out.len() {
+            0 => "false".to_string(),
+            1 => out.pop().unwrap(),
+            _ => format!("({})", out.join(" OR ")),
+        })
+    }
+
+    /// Whether object `id` is hidden, itself or through a whole (the nearest one counts), and
+    /// how. Always asks the database; callers skip it while `ctx.hides` is off.
+    pub async fn hidden_of<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<Option<Hidden>> {
+        self.hidden_from(c, ctx.tenant, id, 0).await
+    }
+
+    /// The nearest whole that hides object `id` (the object's own state left aside).
+    pub(crate) async fn hidden_whole<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Option<Uuid>> {
+        Ok(self.hidden_from(c, tenant, id, 1).await?.and_then(|h| h.from))
+    }
+
+    /// The hidden state of `id` from its wholes `min` or more levels up (0: the object itself).
+    async fn hidden_from<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, min: i32) -> Result<Option<Hidden>> {
+        crate::read::trip();
+        let sql = match self.part_links_sql() {
+            None if min > 0 => return Ok(None),
+            None => "SELECT h.object_id, h.at, h.by_account, h.on_behalf_of, h.reason FROM object_hidden h WHERE h.tenant_id=$1 AND h.object_id=$2 AND $3::int = 0".to_string(),
+            Some(links) => format!(
+                "WITH RECURSIVE up(id, d) AS (SELECT $2::uuid, 0 UNION SELECT l.b_id, up.d + 1 FROM up JOIN ({links}) l ON l.a_id = up.id WHERE up.d < {HIDDEN_DEPTH}) \
+                 SELECT h.object_id, h.at, h.by_account, h.on_behalf_of, h.reason FROM up JOIN object_hidden h ON h.tenant_id=$1 AND h.object_id=up.id WHERE up.d >= $3 ORDER BY up.d LIMIT 1"
+            ),
+        };
+        let row = c.query_opt(&sql, &[&tenant, &id, &min]).await.map_err(db)?;
+        Ok(row.map(|r| {
+            let whole: Uuid = r.get(0);
+            Hidden { at: r.get(1), by: r.get(2), on_behalf_of: r.get(3), reason: r.get(4), from: (whole != id).then_some(whole) }
+        }))
+    }
+}
 
 impl Store {
     /// The live parts of `whole`, transitively (what deleting it deletes as well).
@@ -741,6 +914,16 @@ impl Store {
                 "{}EXISTS (SELECT 1 FROM object_state fz WHERE fz.tenant_id=x.tenant_id AND fz.object_id=x.object_id AND fz.valid_to IS NULL AND fz.frozen)",
                 if *yes { "" } else { "NOT " }
             ),
+            Filter::Hidden(yes) => {
+                if !q.ctx.subject.holds_anywhere(Art::Hide) {
+                    return Err(BaseError::invalid("query.hidden_needs_right", "only a caller with the right `hide` filters on `_hidden`"));
+                }
+                if !q.ctx.hides {
+                    // nothing is hidden in the tenant
+                    return Ok(if *yes { "false".to_string() } else { "true".to_string() });
+                }
+                format!("{}(x.object_id = ANY({}))", if *yes { "" } else { "NOT " }, self.hidden_ids_sql())
+            }
             Filter::HasContent(yes) => {
                 let guard = self.content_guard(q, params)?.map(|r| format!("{r} AND ")).unwrap_or_default();
                 format!(

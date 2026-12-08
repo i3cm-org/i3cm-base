@@ -455,7 +455,8 @@ The single-operation shortcuts take the same fields as the operations of an orde
 ```
 
 `frozen` tells whether the object is frozen and `frozenVersion` the version that froze it (see
-[Freezing](#freezing)); read with `?at=`, both describe the object at that version.
+[Freezing](#freezing)); read with `?at=`, both describe the object at that version. A hidden
+object, read by a caller with the right `hide`, carries `hidden` (see [Hiding](#hiding)).
 
 `rooms` names the rooms the object lies in that the caller may read (a version read with `?at=`
 names all of them). `room` is kept for now as the first of them; read `rooms`. When the caller may read none of the
@@ -740,6 +741,10 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so
   compare with that form;
 * `_frozen = true` / `_frozen = false` (also `!=`): the object is frozen or not;
+* `_hidden = true` / `_hidden = false`: the object is hidden or not (itself or through a whole);
+  only in queries of a caller who holds `hide` somewhere (others get 400
+  `query.hidden_needs_right`), not in named filters of the catalog (`path.hidden_in_catalog`), and
+  useful only together with `?hidden=true` (see [Hiding](#hiding));
 * the object itself: `_id = %me` (the object is the caller's account or one of its groups),
   `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
   (`_createdAt > today() - 30 days`);
@@ -1127,6 +1132,41 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
 * What freezing takes along is checked again at the end of the order: a type marked `@noFreeze`
   attached in the same order, a part created or linked before or after the `freeze`, a block on
   `freeze` at a part.
+
+### Hiding
+
+`{"op": "hide", "id": "<id>", "reason"?: "<text>"}` hides an object, `{"op": "unhide", "id":
+"<id>"}` shows it again. Both also work in the order that creates the object (by its local name).
+Hiding is meant for objects that should be out of sight without being deleted, such as spam.
+
+* It needs read on the object (otherwise `object.not_found`) and `hide` on one of its types (or a
+  supertype) in one of its rooms, or on `*`; for parts the right on the whole suffices, as for
+  `freeze`. Without it: `rights.denied`. Structural objects (such as rooms, groups, memberships, accounts,
+  assignments) are refused with 409 `hide.structural`.
+* Hiding makes no version and changes no attribute, so a frozen object can be hidden and shown
+  again. Placements stay as they are. Each change writes an audit line (`hide` or `unhide`) with
+  the account that did it. Hiding a hidden object and showing a visible one change nothing.
+* The object then carries `"hidden": {"at", "by", "onBehalfOf", "reason"}`: when, by which account,
+  on whose behalf (a module's carrier that hides with `impersonate` records the caller of the
+  operation) and why.
+* **Parts take the hidden state of their whole**, over up to sixteen levels; this is computed, so
+  it also covers parts added later. Such a part carries `hidden` with `inheritedFrom` (the whole).
+  Showing a part again while its whole is hidden answers 409 `hide.inherited` (`params.whole`
+  when the caller may read the whole); the part's own state is kept and counts once the whole is
+  shown.
+* **Without `hide`, a hidden object behaves as if the caller could not read it,** on every path:
+  `GET /v1/objects/{id}` (404), content, texts, versions, the batch read (`missing`), type lists,
+  queries and named filters, counts (`groups`), ends of other objects, the objects of a room,
+  search and default views, views and their files (FUSE and wiki), `grep`, locks, writes in
+  orders (`object.not_found`), events of named filters, and `may` (`false` for every art).
+* **With `hide`**, a read by id (object, content, texts, versions, default views, batch) always
+  shows the hidden object. Lists, queries, counts, ends, room listings, search and events leave it
+  out unless the request carries `?hidden=true`; then they include hidden objects the caller may
+  hide. `_hidden` in a query narrows to hidden or visible objects.
+* Module hooks `{ type, on: "hide" | "unhide", phase?, op }` run for the operation, for the object
+  named (not for its parts).
+* A tenant without hidden objects pays nothing on lists; reads by id ask once whether the object
+  is hidden only after the tenant has hidden something.
 
 ### Derived texts
 

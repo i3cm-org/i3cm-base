@@ -106,6 +106,8 @@ impl Store {
             development,
             time_zone: time_zone.map(String::from),
             search_configs: None,
+            hides: false,
+            show_hidden: false,
             order: Default::default(),
         };
         let mut ops = vec![];
@@ -978,6 +980,8 @@ impl Store {
             development,
             time_zone: None,
             search_configs: None,
+            hides: false,
+            show_hidden: false,
             order: Default::default(),
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;

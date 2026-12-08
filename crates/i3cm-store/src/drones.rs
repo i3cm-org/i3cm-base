@@ -243,6 +243,7 @@ impl Store {
     }
 
     /// Whether the caller may read object `id` now (any of its active types).
+    /// A hidden object is readable only for a caller who may hide it.
     pub async fn readable_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
@@ -250,11 +251,20 @@ impl Store {
             if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
                 continue;
             }
-            if self.may_obj(c, ctx, Art::Read, &t, &path, id).await? {
-                return Ok(true);
+            if self.may_obj_raw(c, ctx, Art::Read, &t, &path, id).await? {
+                return self.hidden_seen(c, ctx, id, &path).await;
             }
         }
         Ok(false)
+    }
+
+    /// Whether object `id` shows in a list of the caller: not hidden, or hidden and the list asks
+    /// for hidden objects (`hidden=true`; whether the caller may see it is asked by the read).
+    pub(crate) async fn listed<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        if !ctx.hides || ctx.show_hidden {
+            return Ok(true);
+        }
+        Ok(self.hidden_of(c, ctx, id).await?.is_none())
     }
 
     /// What lies directly in room `room` and what the caller may read: objects (keyset by id after
@@ -317,7 +327,7 @@ impl Store {
                 scanned += 1;
                 // child rooms are listed under `rooms`, not twice
                 let all = types_of(c, ctx.tenant, id, None).await?;
-                if all.contains_key("base:Room") {
+                if all.contains_key("base:Room") || !self.listed(c, ctx, id).await? {
                     continue;
                 }
                 // only the types the caller may read are named (nothing about the others); a
@@ -643,6 +653,21 @@ impl Store {
         let types = types_of(c, ctx.tenant, id, None).await?;
         if types.is_empty() {
             return Ok(false);
+        }
+        // a hidden object exists only for a caller who may hide it, whatever is asked
+        if !self.hidden_seen(c, ctx, id, &path).await? {
+            return Ok(false);
+        }
+        // hide: reading the object, and the right on one of its types in one of its rooms
+        if art == Art::Hide {
+            if !self.readable_on(c, ctx, id).await? {
+                return Ok(false);
+            }
+            return match only {
+                Some(t) if !self.model.table_types(&types.keys().cloned().collect()).contains(t) || ctx.inactive.contains(i3cm_core::Model::module_of(t)) => Ok(false),
+                Some(t) => self.may_obj_raw(c, ctx, Art::Hide, t, &path, id).await,
+                None => self.may_hide(c, ctx, id, &path, &types).await,
+            };
         }
         // create@ns:Type: on a room, whether an object of the type may be created in it; on an
         // object the type can be attached to (it requires one of the object's types), whether it
@@ -1161,13 +1186,13 @@ impl Store {
         for r in rows {
             let (seq, id, kind, t): (i64, Uuid, String, String) = (r.get(0), r.get(1), r.get(2), r.get(3));
             last = seq;
-            let mut show = self.readable_on(&**c, ctx, id).await?;
+            let mut show = self.readable_on(&**c, ctx, id).await? && self.listed(&**c, ctx, id).await?;
             if !show && kind == "leave"
                 && let Some(st) = state_of(&**c, ctx.tenant, id, None).await?
                 && st.deleted.is_some()
             {
                 // a deleted object keeps its placements: the rooms it lay in decide
-                show = !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && ctx.subject.may(Art::Read, &t, &st.places);
+                show = !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && ctx.subject.may(Art::Read, &t, &st.places) && self.hidden_seen(&**c, ctx, id, &st.places).await? && self.listed(&**c, ctx, id).await?;
             }
             if show {
                 out.push(FilterEvent { seq, filter: filter.to_string(), id, kind });

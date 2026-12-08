@@ -339,8 +339,10 @@ among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
 document); `remove@` and `delete@` hold only for a type of the object itself. `may` also knows
 `freeze` (as the operation `freeze` needs it; `false` when the object or a part cannot be frozen),
-`derive` (write derived texts, also on a frozen object) and `history` (the right to read earlier
-versions; reads of versions do not check it yet). `derive` and `history` give `false` for an
+`derive` (write derived texts, also on a frozen object), `hide` (hide and show the object again)
+and `history` (the right to read earlier
+versions; reads of versions do not check it yet). On a hidden object `may` gives `false` for every
+art to an identity without `hide`. `derive` and `history` give `false` for an
 object the identity cannot read.
 
 `module.ts` declares the code:
@@ -360,6 +362,7 @@ export const hooks: HookDef[] = [
   { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
   { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
   { type: "example:Doc", on: "freeze", phase: "before", op: "render" },                // may still write
+  { type: "example:Note", on: "hide", op: "onHidden" },          // also "unhide"; any phase
   { on: "activate", op: "setup" },                               // once per tenant, as the carrier
   { on: "upgrade", op: "setup" },                                // a new module version in the tenant
 ];

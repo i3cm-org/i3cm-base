@@ -373,6 +373,15 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 return Err(bad("hooks on freeze run in phase before or commit"));
             }
         }
+        // hiding and showing again: like an update, in any phase, with a type only
+        ("hide" | "unhide", None) => {
+            if m.type_def(&h.type_name).is_none() {
+                return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
+            }
+            if h.text_type.is_some() || h.end.is_some() {
+                return Err(bad("a hook on hide or unhide names a type only"));
+            }
+        }
         ("create" | "update" | "delete" | "content" | "text", None) => {
             if m.type_def(&h.type_name).is_none() {
                 return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
@@ -394,7 +403,7 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 _ => {}
             }
         }
-        _ => return Err(bad("a hook has on: create, update, delete, content, text, freeze or link/unlink (with `end`) with a type, or on: enter or leave with a filter")),
+        _ => return Err(bad("a hook has on: create, update, delete, content, text, freeze, hide, unhide or link/unlink (with `end`) with a type, or on: enter or leave with a filter")),
     }
     Ok(())
 }

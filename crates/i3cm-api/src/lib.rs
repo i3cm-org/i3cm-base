@@ -91,7 +91,8 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
         None => session::cookie_token(h).ok_or_else(|| BaseError::new(ErrorKind::Unauthenticated, "auth.missing_token", "bearer token or device cookie required"))?,
     };
     let auth = s.authenticate(&token).await?;
-    let ctx = s.ctx(auth.tenant, auth.account).await?;
+    let mut ctx = s.ctx(auth.tenant, auth.account).await?;
+    ctx.show_hidden = h.contains_key(SHOW_HIDDEN);
     let lang = s.i18n.pick(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
     Ok(Req { ctx, lang, auth })
 }
@@ -229,6 +230,23 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .layer(axum::middleware::from_fn(session::require_request_header))
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn(localize_hints))
+        .layer(axum::middleware::from_fn(hidden_param))
+}
+
+/// Internal header that carries `hidden=true` of the query string to the context of the
+/// request (lists, searches and counts take in the hidden objects the caller may see); never
+/// taken from the client.
+const SHOW_HIDDEN: &str = "x-i3cm-internal-show-hidden";
+
+/// `?hidden=true` on any request: lists, searches, counts and events of it take in hidden
+/// objects for a caller with the right `hide`.
+async fn hidden_param(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    req.headers_mut().remove(SHOW_HIDDEN);
+    let asked = req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == "hidden=true" || kv == "hidden=1"));
+    if asked {
+        req.headers_mut().insert(SHOW_HIDDEN, header::HeaderValue::from_static("1"));
+    }
+    next.run(req).await
 }
 
 /// Hints in the caller's language (`Accept-Language`): an error whose hint is the kernel's

@@ -6,6 +6,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.2 (unreleased)
 
+- **Hidden objects:** the right kind `hide` (on types and rooms like `freeze`; `*` includes it)
+  lets a caller hide an object with the order operation `{"op": "hide", "id", "reason"?}` and show
+  it again with `{"op": "unhide", "id"}`, also in the order that creates it, also on frozen
+  objects (no new version) and as a carrier with `impersonate`. The object carries `hidden: {at,
+  by, onBehalfOf, reason}` and each change writes an audit line. Parts take the hidden state of
+  their whole, computed, so also parts added later; showing such a part alone is 409
+  `hide.inherited`. For a caller without `hide` a hidden object behaves as if not readable on
+  every read path (objects, content, texts, versions, lists, queries, named filters, counts, ends,
+  rooms, search, default views, views and FUSE, `grep`, events, `may`). A caller with `hide`
+  reads it by id always and in lists only with `?hidden=true`; `_hidden` is a query attribute for
+  them. Hooks `on: "hide"` and `on: "unhide"`. New errors `hide.structural`, `hide.inherited`,
+  `query.hidden_needs_right`, `path.hidden_in_catalog`. Tenants without hidden objects pay no
+  extra query; the schema gets the table `object_hidden`.
 - **QR codes:** `POST /v1/qr` answers a QR code as SVG for a text (`{"text", "ecLevel"?}`) or a
   SEPA credit transfer (`{"girocode": {...}}`, the payload of the EPC guidelines EPC069-12
   version 002, known as EPC QR code or GiroCode): IBAN and RF creditor reference with checked check digits, amount

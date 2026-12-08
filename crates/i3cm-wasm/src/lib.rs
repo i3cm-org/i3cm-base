@@ -750,6 +750,11 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
             Some(("text", types_of(uid).await?, Some(uid), Some(text_type.clone())))
         }
+        // hiding and showing again: hooks of the object's types (before hooks only read)
+        Op::Hide { id, .. } | Op::Unhide { id } => {
+            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            Some((if matches!(op, Op::Hide { .. }) { "hide" } else { "unhide" }, types_of(uid).await?, Some(uid), None))
+        }
         // attaching a type is creating that type on an existing object: its create hooks run
         Op::Attach { id, type_name, .. } => {
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
@@ -1171,8 +1176,8 @@ impl HostState {
             None => (art, None),
         };
         use i3cm_core::catalog::Art;
-        let Some(art) = Art::parse(&art).filter(|a| matches!(a, Art::Read | Art::Write | Art::Remove | Art::Delete | Art::Create | Art::Freeze | Art::Derive | Art::History)) else {
-            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove, delete, freeze, derive, history or create@ns:Type").with("art", art))));
+        let Some(art) = Art::parse(&art).filter(|a| matches!(a, Art::Read | Art::Write | Art::Remove | Art::Delete | Art::Create | Art::Freeze | Art::Derive | Art::History | Art::Hide)) else {
+            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove, delete, freeze, derive, history, hide or create@ns:Type").with("art", art))));
         };
         // create names the type: create@ns:Type
         if art == Art::Create && only.is_none() {
@@ -1642,6 +1647,10 @@ impl HostConnection for HostState {
         ctx.order.locks = from.order.locks.clone();
         ctx.order.holder = Some(from.order.holder.unwrap_or(from.me()));
         ctx.order.expect = from.order.expect.clone();
+        // lists of the carrier take in hidden objects as the caller's request asked; whether the
+        // tenant hides anything may have changed in this order
+        ctx.show_hidden = from.show_hidden;
+        ctx.hides |= from.hides;
         if let Some(sess) = g.as_mut() {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }

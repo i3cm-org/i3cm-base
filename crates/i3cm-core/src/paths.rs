@@ -233,6 +233,9 @@ pub enum Filter {
     HasContent(bool),
     /// The object is frozen (`_frozen = true`) or not (`_frozen = false`).
     Frozen(bool),
+    /// The object is hidden, itself or through its whole (`_hidden = true`), or not; only for
+    /// free queries of a caller who holds `hide`.
+    Hidden(bool),
     And(Box<Filter>, Box<Filter>),
     Or(Box<Filter>, Box<Filter>),
     Not(Box<Filter>),
@@ -311,6 +314,11 @@ impl Filter {
 /// `_frozen`: whether the object is frozen.
 fn is_frozen(e: &Expr) -> bool {
     matches!(e, Expr::Member(None, n) if n == "_frozen")
+}
+
+/// `_hidden`: whether the object is hidden.
+fn is_hidden(e: &Expr) -> bool {
+    matches!(e, Expr::Member(None, n) if n == "_hidden")
 }
 
 /// Where a filter comes from: catalog definitions may use paths freely; a free query over the
@@ -699,6 +707,20 @@ impl Lower<'_> {
                     _ => return Err(self.bad("path.bad_filter", "`_frozen` is compared with = or != to true or false")),
                 };
                 Ok(Filter::Frozen(yes))
+            }
+            Expr::Bin(op, a, b) if is_hidden(a) || is_hidden(b) => {
+                let other = if is_hidden(a) { b } else { a };
+                let yes = match (other.as_ref(), *op) {
+                    (Expr::Lit(serde_json::Value::Bool(v)), "=") => *v,
+                    (Expr::Lit(serde_json::Value::Bool(v)), "!=") => !*v,
+                    _ => return Err(self.bad("path.bad_filter", "`_hidden` is compared with = or != to true or false")),
+                };
+                // whether an object is hidden depends on the caller's rights: a catalog filter
+                // (hooks, events, aspects) cannot ask
+                if self.origin != Origin::Query {
+                    return Err(self.bad("path.hidden_in_catalog", "`_hidden` is a filter attribute of queries only"));
+                }
+                Ok(Filter::Hidden(yes))
             }
             Expr::Bin(op, a, b) if ["=", "!=", "<", "<=", ">", ">="].contains(op) => {
                 let l = self.operand(t, a)?;

@@ -34,13 +34,18 @@ The operations in full: [Rooms and placements](../developer/api.md#rooms-and-pla
 A profile is a collection of rights; the word "role" is kept for business roles in a context (a team
 leader of one team). Profiles come with the modules (`profiles` in `module.ts`) and are listed by
 `GET /v1/profiles`. A right names a sign (`+` or `block`), kinds (`read`, `write`, `create`,
-`place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, or `*` for all of them), types
+`place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, `hide`, or `*` for all of them), types
 (or `*`) and, usually, a room. A right without a room acts only where its profile is assigned.
 
 - `freeze`: freeze an object with its parts; from then on its data stay as they are.
 - `derive`: write derived texts (renderings, OCR), also on a frozen object. It allows nothing
   else. Workers that write such texts for objects that get frozen need it from the start: `write`
   writes derived texts only until the object is frozen.
+- `hide`: hide an object with its parts and show it again, and see hidden objects (by id always,
+  in lists and search with `?hidden=true`). For everyone without it, a hidden object behaves as
+  if they could not read it, wherever it shows. Hiding keeps the object, its versions and its
+  placements; a frozen object can be hidden too. A module such as `mail` gives this right to a
+  profile for reviewing spam; the kernel only provides the mechanism.
 - `history`: read earlier versions. `base:admin` holds it; it is not yet enforced on reads of
   versions.
 
@@ -129,7 +134,7 @@ headers); that needs a right on mails.
 - Attaching an existing object as a part needs read on it and `place` in each room of the whole
   where the object does not lie yet. A part created in the same order needs only `create`.
 - **Parts take the rights of their whole.** Whoever may `read`, `write`, `delete`, `freeze`,
-  `derive` or `history` a whole may do so with its parts (`@partOf`), over up to four levels of
+  `hide`, `derive` or `history` a whole may do so with its parts (`@partOf`), over up to four levels of
   parts, without a right on the parts' types. A block on a part's type still stops it. `create`,
   `place`, `remove` and `grant` do not pass to parts. This holds for every part reference to a whole
   of a named type (not for a whole of any type, `*`), also
