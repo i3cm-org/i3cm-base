@@ -131,10 +131,16 @@ hash:
 i3cm claim new --out ~/my-tenant.claim    # prints the SHA-256 (64 hexadecimal digits)
 ```
 
+`i3cm` is the agent program of the kernel; `claim new` needs no server, no token and no network.
+The hash is not secret, but it must reach the operator unchanged: whoever replaces it on the way
+becomes your tenant's administrator. Send it over a channel that shows it comes from you, and
+compare the first and last eight digits with the operator by phone or in person.
+
 Once the operator has created the tenant with that hash, open `https://<instance>/#invite=<secret>`
 (the secret is the content of the file) within 7 days: the browser becomes a device of the tenant's
-first administrator. The secret works once; anything else answers `claim.invalid`, and the
-operator creates the tenant anew with the hash of a new secret.
+first administrator. Then delete the file. The secret works once; anything else answers
+`claim.invalid`. If the claim lapsed or the file is lost, make a new secret and give the operator
+its hash: they give the tenant a new claim, as long as nobody redeemed one.
 
 ## Tokens for agents
 

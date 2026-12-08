@@ -96,7 +96,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | source check of a development tenant (`MAX_MODULES`, `MAX_FILES`, `MAX_BYTES`) | 16 modules, 400 files, 4 MiB | | `check.too_large` |
 | source checks running at the same time (`MAX_CHECKS_PER_TENANT`, `MAX_CHECKS_PER_INSTANCE`) | 2 per tenant, 4 per instance | | 429 `check.busy` |
 | operator secret | at least 32 characters | | the server does not start |
-| operator session (`SESSION_MINUTES`) | 30 minutes, only at operator routes | a session in a page's memory ends soon | `auth.expired_token` |
+| operator session (`SESSION_MINUTES`, `MAX_SESSIONS`) | 30 minutes, never longer than the token it was opened with, only at the operator routes for people; at most 5 open per person (a sixth ends the oldest) | a session in a page's memory ends soon | `auth.expired_token`, `auth.revoked_token` |
 | claim of a tenant created by the operator (`CLAIM_DAYS`) | redeemed once within 7 days | | `claim.invalid` |
 | interval of tenant and user generators (`MIN_INTERVAL_SECS`) | at most one run per hour; module generators exempt | load of the instance | `generator.too_frequent` |
 | generators per user (`MAX_PER_USER`) | 20 | | `generator.too_many` |
@@ -1202,7 +1202,8 @@ tenant with the right to grant rights (`?account=` filters). The list holds the 
 signed-in people too: `kind` is `bearer` for a token and `device` for a browser's cookie (label: the
 device name), and `operator` for an operator session ([operator tenant](#operator-tenant-and-operator-sessions)). A token issued by a request
 signed in through the device cookie, or by a token that was, never opens an operator route; otherwise
-it is an ordinary token. `DELETE /v1/tokens/{id}` revokes a token at once; revoking it again answers the same
+it is an ordinary token. Tokens issued before 0.12.2 carry no such mark and count as the person's
+own. `DELETE /v1/tokens/{id}` revokes a token at once; revoking it again answers the same
 (idempotent). A token unused for 90 days lapses (`auth.unused_token`). The tokens of a deactivated
 (`deactivated: true` on the account) or deleted account are refused (`auth.account_inactive`); after
 reactivation they work again.
@@ -1238,9 +1239,11 @@ browser gets a token of its own for that device, kept as a cookie the page canno
   `SameSite=Strict`, `Path=/v1`, `Secure`) and names account and device; the token is never in the body.
   On a single-user installation over local HTTP (`I3CM_PUBLIC_URL=http://localhost…`, feature
   `solo-http`) the cookie goes without `Secure`, and a sign-in by the cookie (and redeeming) counts
-  only from this machine: `Host` must be `localhost`, `127.0.0.1` or `[::1]`, and the connection must
-  come from `I3CM_SOLO_PEERS` when set (403 `signin.not_local` otherwise). Requests with a token do not
-  depend on `Host`.
+  only from this machine: `Host` must be `localhost`, `127.0.0.1` or `[::1]`, and the peer must be
+  allowed (in `I3CM_SOLO_PEERS` when set; without it loopback outside a container and nothing inside
+  one), else 403 `signin.not_local`. Redeeming is checked whatever else the request carries; other
+  requests with a token do not depend on `Host`
+  ([operator documentation](../operator/README.md#single-user-installation)).
 - With the cookie, a request that changes something (sign-out included) must carry `X-I3cm-Request: 1`
   (`auth.request_header_missing` otherwise); reading requests and requests with a bearer token need no
   such header. The server sets no CORS headers: the cookie works on the server's own origin only.
@@ -1443,30 +1446,38 @@ people may hold the profile `base:operator`. It is assigned only there, at the r
 accounts, by a person who holds it (404 `grant.reserved` otherwise); its last assignment to an
 active person does not end (409 `operator.last`). It gives no rights on objects of any tenant.
 
-These routes take a person holding `base:operator`, and the operator secret where it is set:
+These routes take a person holding `base:operator`, and the operator secret where it is set
+("routes for people"; the other operator routes take only the secret):
 
 | Route | Meaning |
 |---|---|
-| `POST /v1/operator/session` | with the person's own token: `{"token", "id", "expiresAt"}`, an operator session valid 30 minutes |
+| `POST /v1/operator/session` | with the person's own token (not the secret): `{"token", "id", "expiresAt"}`, an operator session |
+| `DELETE /v1/operator/session` | with the session itself: it ends; `{"ended": "<id>"}` |
 | `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator` |
 | `POST /v1/operator/tenants` | `{"name", "adminLogin", "adminClaim", "timeZone"?}`: a tenant whose administrator redeems the claim; answers `id`, `name`, `rootRoom`, `adminAccount`, `claimExpiresAt`, never a secret |
+| `POST /v1/operator/tenants/{id}/claim` | `{"adminClaim"}`: a new claim for a tenant none of whose claims was redeemed; the open ones end; answers like creating it (409 `claim.redeemed` for a tenant claimed already or created without a claim, 404 `tenant.unknown`) |
 | `GET /v1/operator/ui/pages` | the modules' operator pages (above) |
 
 * **Credentials.** `Authorization: Bearer` with an operator session, or with the person's own token
   issued on the command line or by a request made with such a token. The device cookie is never
   accepted, nor a token made through it: 401 `operator.session_required`. Code of a module page
-  runs in the person's origin and has the cookie; it reaches no operator route. An operator session
-  counts only at these routes (401 `auth.operator_session` elsewhere) and does not open another
-  session. Anyone else, an agent, a module's carrier or a person without the profile, gets 404
-  `rights.denied`.
+  runs in the person's origin and has the cookie; it reaches no operator route. Anyone else, an
+  agent, a module's carrier or a person without the profile, gets 404 `rights.denied`.
+* **Sessions.** Valid 30 minutes, never longer than the token they were opened with, and ended when
+  that token is revoked or expires (401 `auth.revoked_token`). They count only at the routes for
+  people (401 `auth.operator_session` elsewhere) and open no other session. At most five are open
+  per person; opening a sixth ends the oldest. They are no way in for the protection of the last
+  administrator.
 * **Claims.** `adminClaim` is the SHA-256 (64 hexadecimal digits) of a secret the future
-  administrator made with `i3cm claim new`; a malformed hash, or one given before, is 400
-  `claim.bad_hash`. The administrator redeems the secret with `POST /v1/invitations/redeem`, once and
-  within 7 days; every failure is 409 `claim.invalid`.
-* **Audit.** Opening a session and creating a tenant write a line in `txn_audit` of the operator
-  tenant (`function` `operator`, the person as identity); creating a tenant writes one in the new
-  tenant as well, with the target `operator:<login>` (the transaction's `tool` names it too). Reading
-  routes write nothing. With the operator secret the actor is `operator:secret`.
+  administrator made with `i3cm claim new`; a malformed hash, or one given before (also by a
+  concurrent call), is 400 `claim.bad_hash`. Tenant, claim and audit stand or fall together: when
+  one fails, the tenant is removed again. The administrator redeems the secret with
+  `POST /v1/invitations/redeem`, once and within 7 days; every failure is 409 `claim.invalid`.
+* **Audit.** Opening and ending a session, creating a tenant, a new claim and listing the tenants
+  write a line in `txn_audit` of the operator tenant (`function` `operator`, the person as identity);
+  creating a tenant and a new claim write one in that tenant as well, with the target
+  `operator:<login>` (the transaction's `tool` names it too). Listing the operator pages writes
+  nothing. With the operator secret the actor is `operator:secret`, from the host `operator:host`.
 
 ### A tenant still syncing
 

@@ -79,6 +79,10 @@ carrier does the same in an ordinary order with `impersonate`:
   or drone), by a person who holds it and may grant rights there; its last assignment to an
   active person does not end (`operator.last`). It gives no rights on objects; it opens the
   operator routes ([operator documentation](../operator/tenants-and-modules.md#the-operator-tenant)).
+  It belongs to the instance, not to a tenant: whoever holds it creates tenants and will approve
+  what runs on the hosts, for every tenant. A tenant administrator therefore never assigns it, not
+  even as `base:admin`; in your tenant every attempt answers `grant.reserved`. You do not need it
+  to run your tenant.
 - Groups and memberships shape rights as well: creating, renaming or deleting them needs `grant`.
 - A member holds what its group holds, and what every group above it holds. Adding a member to a
   group, or taking one out, is therefore held to the same two limits for each assignment of the
