@@ -27,8 +27,8 @@ docker compose -f deploy/compose.yaml exec server i3cm-server init-tenant acme
 ```
 
 Each release from 0.12.1 on also publishes the image as `ghcr.io/i3cm-org/i3cm-base:<version>`
-(linux/amd64), signed with cosign; check it against `cosign.pub` of the repository before
-running it:
+(linux/amd64), signed with cosign; check it with cosign v2 (v3 looks for the signature
+elsewhere) against `cosign.pub` from the tagged state of the repository before running it:
 
 ```sh
 cosign verify --key cosign.pub --insecure-ignore-tlog ghcr.io/i3cm-org/i3cm-base:0.12.1

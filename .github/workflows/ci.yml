@@ -33,13 +33,16 @@ jobs:
       build-command: cargo build --locked --workspace --release
       test-command: cargo test --locked --workspace --release
       image-name: ghcr.io/i3cm-org/i3cm-base
+      # the image is also built (not published) on main, so that a broken image build shows
+      # before a version tag is spent on it
+      image-on-push: ${{ github.ref == 'refs/heads/main' }}
       image-build-args: |
         I3CM_REV=${{ github.sha }}
 
   release:
     needs: ci
     if: github.ref_type == 'tag' && github.event_name == 'push'
-    uses: i3cm-org/.github/.github/workflows/release.yml@main
+    uses: i3cm-org/.github/.github/workflows/release.yml@43f94ac57717b1277ef82bc1d9e7d6a51946f911  # holds the signing step: pinned
     permissions:
       contents: write
       packages: write
