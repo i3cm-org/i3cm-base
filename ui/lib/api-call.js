@@ -15,17 +15,20 @@ export const RETRY_BUDGET_MS = 60000;
  *   now, sleep    clock and wait (for tests)
  *   waiting(d)    +1 when a call starts waiting for a repetition, -1 when it stops (for a notice)
  *   unauthorized  called on a 401, before the ApiError is thrown (the session ends)
+ *   session       () => the current session (a counter); a 401 to a call begun in an earlier session
+ *                 does not call `unauthorized` (it would end the new one), it only throws; the
+ *                 ApiError of a 401 that ended the session carries `ended: true`
  * A 503 with `Retry-After` is repeated after that time (at most 30 seconds each, a minute in all);
  * a body that is a stream is not sent twice. `opts.retry: false` sends the request exactly once.
  */
 export function apiCaller({ fetch, base = "", headers = () => ({}), now = () => Date.now(),
-  sleep = (ms) => new Promise((ok) => setTimeout(ok, ms)), waiting = () => {}, unauthorized = () => {} }) {
+  sleep = (ms) => new Promise((ok) => setTimeout(ok, ms)), waiting = () => {}, unauthorized = () => {}, session = () => 0 }) {
   return async function api(path, opts = {}) {
     const { retry = true, ...init } = opts;
     // only paths of the API: nothing goes to another host
     const url = base + apiPath(path);
     const request = () => ({ credentials: "same-origin", ...init, headers: { ...headers(), ...(init.headers || {}) } });
-    const started = now();
+    const started = now(), begun = session();
     // a request without an answer is told apart from an error answer
     const send = async () => { try { return await fetch(url, request()); } catch (e) { throw new NetworkError(e); } };
     let r = await send();
@@ -40,7 +43,12 @@ export function apiCaller({ fetch, base = "", headers = () => ({}), now = () => 
         r = await send();
       } finally { waiting(-1); }
     }
-    if (r.status === 401) { unauthorized(); throw new ApiError(401, { error_id: "auth.not_signed_in", description: "not signed in" }); }
+    if (r.status === 401) {
+      const e = new ApiError(401, { error_id: "auth.not_signed_in", description: "not signed in" });
+      // `ended`: this 401 ended the session (its caller still reports it, e.g. a sign-in that failed)
+      if (session() === begun) { unauthorized(); e.ended = true; }
+      throw e;
+    }
     // errors carry status, error_id, description, hint and params (module code: instanceof ApiError)
     if (!r.ok) throw await ApiError.from(r);
     return r;

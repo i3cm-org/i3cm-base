@@ -60,3 +60,22 @@ test("401 ends the session before it is thrown; no answer is a NetworkError", as
   const offline = apiCaller({ fetch: fakeFetch(["network"]) });
   await assert.rejects(() => offline("/v1/me"), NetworkError);
 });
+
+test("a 401 ends the session only for a call begun in the current session", async () => {
+  let session = 1, ended = 0;
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const fetch = async () => { await gate; return { status: 401, ok: false, headers: new Map(), json: async () => ({}) }; };
+  const api = apiCaller({ fetch, unauthorized: () => { ended++; session++; }, session: () => session });
+  const old = api("/v1/modules");
+  session++; // the account changed while the call ran
+  release();
+  const e = await old.then(() => null, (x) => x);
+  assert.ok(e instanceof ApiError);
+  assert.equal(e.status, 401);
+  assert.equal(ended, 0, "the new session is not ended");
+  assert.equal(e.ended, undefined);
+  const now = await api("/v1/modules").then(() => null, (x) => x);
+  assert.equal(ended, 1);
+  assert.equal(now.ended, true);
+});

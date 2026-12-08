@@ -161,6 +161,27 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
   /** The line back to Administration above a page of an administration level: `{group, title}` (group: the module's title, null for "This tenant"). */
   const barOf = (page) => (ADMIN_LEVELS.includes(page.level) ? { group: page.module ? page.moduleTitle ?? page.module : null, title: page.title } : null);
 
+  /** The requests of a start (`start()` below); `stale()` says whether it was overtaken. */
+  async function steps(stale, onModulesOf) {
+    const me = await json("GET /v1/me", "/v1/me");
+    if (stale()) return null;
+    const aspects = await json("GET /v1/aspects", "/v1/aspects");
+    if (stale()) return null;
+    const mods = await json("GET /v1/modules", "/v1/modules");
+    if (stale()) return null;
+    await onModulesOf(mods, aspects);
+    if (stale()) return null;
+    let r;
+    try { r = await list.check(); }
+    catch (e) { if (stale()) return null; if (e && typeof e === "object" && !e.request) e.request = "GET /v1/ui/pages"; throw e; }
+    if (r.discarded || stale()) return null;
+    warn(r.pages.dropped ?? []);
+    pages = r.pages;
+    await (ready = loadAll(pages));
+    if (stale()) return null;
+    return { me, aspects, modules: mods, pages };
+  }
+
   return {
     get pages() { return pages; },
     /** The key of the page shown (null: a node, a notice or nothing). */
@@ -185,23 +206,10 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
     async start({ modules: onModules = async () => {} } = {}) {
       const s = session, st = ++starts;
       const stale = () => s !== session || st !== starts;
-      const me = await json("GET /v1/me", "/v1/me");
-      if (stale()) return null;
-      const aspects = await json("GET /v1/aspects", "/v1/aspects");
-      if (stale()) return null;
-      const mods = await json("GET /v1/modules", "/v1/modules");
-      if (stale()) return null;
-      await onModules(mods, aspects);
-      if (stale()) return null;
-      let r;
-      try { r = await list.check(); }
-      catch (e) { if (stale()) return null; if (e && typeof e === "object" && !e.request) e.request = "GET /v1/ui/pages"; throw e; }
-      if (r.discarded || stale()) return null;
-      warn(r.pages.dropped ?? []);
-      pages = r.pages;
-      await (ready = loadAll(pages));
-      if (stale()) return null;
-      return { me, aspects, modules: mods, pages };
+      // a start overtaken renders nothing, also when one of its requests fails afterwards; a 401 that
+      // ended the session itself (`ended`, lib/api-call.js) is still reported to the caller
+      try { return await steps(stale, onModules); }
+      catch (e) { if (stale() && !e?.ended) return null; throw e; }
     },
     /**
      * What an address shows: `{p, a, n}` of the fragment; `push` for a click (a new history entry).

@@ -68,7 +68,7 @@ function setup({ routes = startRoutes(), hash = "", templates = TEMPLATES, loadM
   const events = [], loaded = [];
   let nav;
   const unauthorized = () => { events.push("401"); nav.clear(); };
-  const api = apiCaller({ fetch, now: () => t, sleep: async () => {}, unauthorized });
+  const api = apiCaller({ fetch, now: () => t, sleep: async () => {}, unauthorized, session: () => nav.session });
   nav = pageNav({
     api, fetch, now: () => t, history, location, templates: () => templates, framePages: ["devices", "drones", "modules"],
     loadModule: loadModule ?? (async (m) => { loaded.push(m); return true; }),
@@ -145,6 +145,52 @@ test("a start is bound to its session: a clearing or a newer start makes it rend
   gate2.resolve();
   assert.equal(await older, null);
   assert.ok(await newer);
+});
+
+test("a start overtaken whose request then fails shows nothing: no error reaches the caller", async () => {
+  for (const failing of ["GET /v1/me", "GET /v1/aspects", "GET /v1/modules", "GET /v1/ui/pages"]) {
+    for (const answer of [{ status: 500 }, "network"]) {
+      const gate = deferred();
+      const s = setup({ routes: startRoutes(LIST, { [failing]: [{ wait: gate.promise, ...(answer === "network" ? {} : answer) }] }) });
+      if (answer === "network") s.routes[failing] = [async () => { await gate.promise; return "network"; }];
+      const old = s.nav.start();
+      s.nav.clear();
+      gate.resolve();
+      assert.equal(await old, null, `${failing}, ${answer.status ?? answer}`);
+    }
+  }
+  // overtaken by a newer start in the same session
+  const gate = deferred();
+  const s = setup({ routes: startRoutes(LIST, { "GET /v1/aspects": [{ status: 503, wait: gate.promise }, { body: [] }] }) });
+  const older = s.nav.start();
+  // the older start waits for its (failing) GET /v1/aspects before the newer one begins
+  while (!s.log.includes("GET /v1/aspects")) await new Promise((r) => setTimeout(r, 0));
+  const newer = s.nav.start();
+  gate.resolve();
+  assert.equal(await older, null);
+  assert.ok(await newer);
+  // a start still current reports its failure
+  const own = setup({ routes: startRoutes(LIST, { "GET /v1/aspects": { status: 500 } }) });
+  await assert.rejects(() => own.nav.start(), ApiError);
+});
+
+test("a 401 to a request of an earlier session leaves the new session alone; a 401 of the current one ends it and is reported", async () => {
+  const gate = deferred();
+  const s = setup({ routes: startRoutes(LIST, { "GET /v1/me": [{ status: 401, wait: gate.promise }, { body: ME }] }) });
+  const old = s.nav.start();
+  s.nav.clear();
+  const fresh = s.nav.start();
+  const session = s.nav.session;
+  gate.resolve();
+  assert.equal(await old, null);
+  assert.ok(await fresh, "the new session starts");
+  assert.equal(s.nav.session, session, "nothing cleared the new session");
+  assert.ok(!s.events.includes("401"));
+  const own = setup({ routes: startRoutes(LIST, { "GET /v1/me": { status: 401 } }) });
+  const e = await own.nav.start().then(() => null, (x) => x);
+  assert.equal(e?.status, 401, "the sign-in that failed learns why");
+  assert.equal(e.ended, true);
+  assert.deepEqual(own.events, ["401"]);
 });
 
 // ---- what an address shows ------------------------------------------------------------------
