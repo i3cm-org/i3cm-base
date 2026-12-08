@@ -16,9 +16,10 @@ hash; a tenant should not stay closed while gigabytes of them are copied back.
 
 1. A backup reader reads the rows of a tenant per transaction, after a given transaction number,
    in whole transactions, as lines of NDJSON: a head per transaction, then its rows with an `op`
-   (`object`, `opened`, `closed`, `state`, `purged`). Rows are named by table and camel-case
+   (`object`, `opened`, `closed`, `state`, `purged`, `redacted`). Rows are named by table and camel-case
    columns; one table list fixes which tables are in the backup and their order, and names every
-   table that is left out with its reason. Reading writes nothing.
+   table that is left out with its reason. Reading writes nothing and streams: a transaction of
+   any size is sent whole without being held in memory.
 2. Reading is a right of its own, `backup`, checked in one place, with a scope of tenants the
    operator sets. It is given only through the profile `base:backupReader`, only to drone accounts,
    only with tokens of at most 90 days.
@@ -48,10 +49,12 @@ hash; a tenant should not stay closed while gigabytes of them are copied back.
 ## Consequences
 
 - A backup reader reads every row of its tenants, also what no person may read: its token is as
-  sensitive as a dump. The short token life and the scope bound the damage of a leak.
+  sensitive as a dump. The short token life and the scope bound the damage of a leak. A restore
+  revokes the tokens of backup readers and ends their scopes, so a restored tenant is not read
+  by an old reader until the operator sets it up again.
 - Tokens, devices and invitations are in the backup, so issuing and revoking them are numbered
   transactions too. A restore under the same id brings them back working; under a new name or to
-  an earlier transaction they are revoked. Profiles and generators are not in the backup; profiles
+  an earlier transaction, or from a directory that ends before the backup did, they are revoked. Profiles and generators are not in the backup; profiles
   come back through the module sync.
 - Every writer of the kernel must leave rows that name their transaction; a table without one has
   to be listed as left out, which a test checks against the schema.

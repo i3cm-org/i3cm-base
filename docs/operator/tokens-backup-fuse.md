@@ -62,7 +62,9 @@ with the profile `base:backupReader`; the API it uses is described in
 
    or over HTTP with the operator token: `GET`, `PUT` (`{"tenants": [...], "allTenants": false}`)
    and `DELETE /v1/operator/backup-scopes/{drone}?tenant=<name>`. Each change is audited in the
-   drone's tenant and in every tenant it adds or removes.
+   drone's tenant and in every tenant it adds or removes. A tenant id the instance does not have is
+   refused (`backup.tenant_unknown`); an audit line that cannot be written is a warning in the
+   answer, the scope is changed.
 
 A reader in scope reads every row and every content of its tenants, also of objects nobody else may
 read, and the history up to the last transaction. Treat its token and what it writes like a dump of
@@ -100,14 +102,19 @@ A directory without `export.json` is refused (`restore.export_missing`).
 The report (JSON) names every tenant with its result, the `exportId` it came from and, per tenant,
 `lost`: the contents that became `content.lost`. On standard output a missing content is named by
 object id and version; `--report <file>` writes the full report, with the hash of each missing
-content, to a file: keep it like the directory. Exit codes: 0 when every tenant was restored and
-no content was lost; 1 when a tenant failed (a tenant whose module sync failed after its rows were
-written counts as failed); 3 when every tenant was restored but contents were lost.
+content, to a file readable by its owner only (mode 0600): keep it like the directory. The report
+is printed first; a report file that cannot be written does not undo the restore. Exit codes: 0
+when every tenant was restored and no content was lost; 1 when a tenant failed (a tenant whose
+module sync or contents run failed after its rows were written counts as failed); 3 when every
+tenant was restored but contents were lost; 4 when the `--report` file could not be written.
+Options of another phase are refused (`restore.option_invalid`): `--complete` and `--export-id`
+belong to `--phase contents`, `--until` to `rows` and `all`.
 
 - `--tenant` picks tenants of `tenants.json` by id or name (repeatable; none: every tenant). A
   name that matches more than one entry is refused (`restore.tenant_ambiguous`); give the id.
 - `--as OLD=NEW` restores the tenant `OLD` under the name `NEW` with a new id; the rows keep their
-  object ids. Without `--as` the tenant keeps its id and name.
+  object ids. Without `--as` the tenant keeps its id and name. A tenant named twice by `--as` is
+  refused.
 - A tenant whose id (without `--as`) or name already exists in the instance is refused with
   `restore.tenant_exists`; nothing is written for it, the others go on. The report (JSON) names
   every tenant with its result.
@@ -115,10 +122,26 @@ written counts as failed); 3 when every tenant was restored but contents were lo
   refused. Objects removed for good up to it stay removed;
   removals after it are listed in the report (`purges.later`), not applied. Remove them again with
   `i3cm-server purge-object` if they must stay removed.
+- **A restore to a state before a redaction brings the redacted values back.** Redactions up to
+  `--until` are applied; one after it is listed in the report, not applied. Redact again after
+  such a restore, or restore up to a transaction after the redaction.
 - Tokens, devices and invitations are restored with the rows. Under the same id they work as
-  before. With `--as` (the copy's get new ids and unusable secrets, so the original's keep
-  working) or `--until`, every token and open invitation of the restored tenant is revoked, in a
-  transaction of its own; the report counts them (`tokens.revoked`, `tokens.invitationsRevoked`).
+  before, with two exceptions. The tokens of backup readers (accounts with
+  `base:backupReader`) are revoked on every restore, and the readers' scopes come back ended: set
+  them again with `backup-scope` and issue new tokens. Every token and open invitation of the
+  restored tenant is revoked with `--as` (the copy's get new ids and unusable secrets, so the
+  original's keep working), with `--until`, and when the directory ends before the backup did
+  (its last transaction is below the tenant's `seq` in `tenants.json`, or that `seq` is missing).
+  This happens in a transaction of its own with audit lines (`restore.tokens_revoked`,
+  `restore.scopes_ended`); the report counts them (`tokens.revoked`,
+  `tokens.invitationsRevoked`, `tokens.reason`, `scopesEnded`).
+- Rows that meet rows of the instance (ids or token secrets that exist already) refuse the tenant
+  (`restore.rows_conflict`); nothing is written for it. A tenant removed for good and restored
+  under the same id is listed as living again.
+- Module records are `state` rows: a module whose version was recorded again after `--until` (or
+  after the end of a directory that stops early) has no version up to there. The restore records
+  its version as unknown (`moduleVersionsUnknown` in the report); the module sync then runs the
+  module's upgrade hooks, not its first activation.
 
 The restore runs in two phases:
 
@@ -136,15 +159,24 @@ The restore runs in two phases:
   (`restore.not_pending`). A directory that replaces a lost one (its `export.json` names another
   id) is accepted with `--export-id <the id phase rows reported>`; every file is still checked
   against its hash. A tenant whose contents are all gone meanwhile (its objects removed for good)
-  stops waiting at any run. A file missing in the directory or not matching its hash is
-  reported (count and hashes), never a reason to stop. Without `--complete` the tenants keep
+  stops waiting at any run. Each file is copied into the data directory and checked against its
+  hash and size while it is copied; the instance never shares a file with the directory. A file
+  missing in the directory or not matching its hash is reported (as a count and by object and
+  version; the hashes only in the `--report` file), never a reason to stop. Without `--complete` the tenants keep
   waiting, so the run can be repeated while the reader is still downloading; it skips files
   already there. With `--complete` the run is the last: the missing files are written to the
   tenant's audit (`restore.contents_missing`, with count, object ids and versions, no hashes),
   the tenant no longer waits, and a content still missing answers `404 content.lost`.
 - **all** (the default) does both, the contents run as a complete one. If it stops between the two
-  (a crash, an interrupted run), the tenant's rows are in: continue with
-  `--phase contents --complete`.
+  (a crash, an interrupted run, a failed contents run: the report keeps what the rows phase did),
+  the tenant's rows are in: continue with `--phase contents --complete`. A contents run with no
+  tenant waiting is refused (`restore.not_pending`).
+
+Finish the contents promptly. While a tenant waits, its users get `503 content.not_restored` for
+every content not yet in place. After the complete run, a content that was not in the directory
+answers `404 content.lost`; uploading the file again does not heal the old version. The loss ends
+when the object is redacted with a replacement content or removed for good
+(`i3cm-server purge-object`).
 
 The modules the tenant used must be installed in the same or a newer version
 (`restore.module_missing`, `restore.module_older`). Redactions up to `--until` are applied: their

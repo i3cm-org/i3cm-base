@@ -1129,7 +1129,7 @@ within 90 days (`token.ttl_required`); a token issued later for it must do the s
 
 | Call | Answer |
 |---|---|
-| `GET /v1/backup/tenants` | `{"tenants": [{"id", "name", "rootRoom", "createdAt", "development", "timeZone", "seq", "lastSeqAt", "lifeId", "contentsPending"?}]}`: the tenants of the scope with their highest transaction number `seq` and its commit time `lastSeqAt`. `lifeId` is a UUID set anew when the tenant is created and at every restore: a reader that sees it change starts the tenant's chain anew. `contentsPending: true` while a restored tenant waits for its contents (absent otherwise). Tenants removed for good appear as `{"id", "name", "purged": true, "purgedAt"}` |
+| `GET /v1/backup/tenants` | `{"tenants": [{"id", "name", "rootRoom", "createdAt", "development", "timeZone", "seq", "lastSeqAt", "lifeId", "contentsPending"?}]}`: the tenants of the scope with their highest transaction number `seq` and its commit time `lastSeqAt`. `lifeId` is a UUID set anew when the tenant is created and at every restore: a reader that sees it change starts the tenant's chain anew. `contentsPending: true` while a restored tenant waits for its contents (absent otherwise). Tenants removed for good appear as `{"id", "name", "purged": true, "purgedAt"}`, once each, and not while a tenant restored under the same id lives |
 | `GET /v1/backup/tenants/{id}/changes?after=&maxRows=` | the rows of the transactions after `after` (default 0), as NDJSON (`application/x-ndjson`), followed by an end line |
 | `GET /v1/objects/{id}/content?tenant={tenant}&at={version}` | a content the rows name, also of a deleted object not yet removed for good |
 
@@ -1145,8 +1145,10 @@ limit (see [Limits](#limits)).
 ### The rows of `changes`
 
 Each transaction of the tenant has a gapless number `seq`, starting at 1. An answer holds whole
-transactions in ascending order; it ends after the transaction that reached `maxRows`. The last line
-is `{"end": true, "seq": <last seq in the answer, or after>, "more": <true when more follow>}`;
+transactions in ascending order; it ends after the transaction that reached `maxRows`. A single
+transaction larger than `maxRows` still comes whole (the format has no way to continue within a
+transaction); the server streams it and never holds more than a small chunk of it in memory. The
+last line is `{"end": true, "seq": <last seq in the answer, or after>, "more": <true when more follow>}`;
 continue with `after` set to that `seq`. A line without `end` belongs to one transaction:
 
 - **head**, first line of a transaction: `{"seq": 7, "txn": {"id", "seq", "at", "account", "module", "function", "tool", "audit": [...]}}`.
@@ -1156,8 +1158,11 @@ continue with `after` set to that `seq`. A line without `end` belongs to one tra
   - `opened`: a version row begins (`validFrom` is this transaction); also index rows such as
     `object_change`;
   - `closed`: a version row ends (`validTo` is this transaction); `row` holds only its key;
-  - `state`: the current state of a row of the tenant's module records (`module_*`), which the
-    transaction wrote;
+  - `state`: the row as it is now, in the transaction that wrote it last: the tenant's module
+    records (`module_*`), tokens (`token`, without the secret: `hash` is a one-way hash) and
+    invitations (`invitation`). A row that a later transaction writes again moves to that
+    transaction, so reading the same range again can give other `state` rows or none; a restore
+    keeps the last one of each key;
   - `purged`: an object or tenant was removed for good (`table` is `purge_log`); its rows are no
     longer served, and a restore removes the rows of earlier transactions;
   - `redacted`: values of an object were replaced in place (`table` is `purge_log`, `row.kind` is
@@ -1167,9 +1172,22 @@ continue with `after` set to that `seq`. A line without `end` belongs to one tra
     applies them; a replaced content then names its replacement. This version of the kernel does
     not write redactions yet.
 
+Examples, one per kind (shortened):
+
+```json
+{"seq": 7, "txn": {"id": 1042, "seq": 7, "at": "2026-12-07T10:00:00Z", "account": "…", "module": null, "function": null, "tool": null, "audit": []}}
+{"seq": 7, "table": "object", "op": "object", "row": {"id": "…", "createdBy": "…", "createdAt": "…", "createdTxn": 1042}}
+{"seq": 7, "table": "t_f_file", "op": "opened", "row": {"objectId": "…", "title": "second", "validFrom": 1042, "validTo": null}}
+{"seq": 7, "table": "t_f_file", "op": "closed", "row": {"objectId": "…", "validFrom": 1017}}
+{"seq": 7, "table": "content", "op": "opened", "row": {"objectId": "…", "sha256": "…", "mediaType": "text/plain", "size": 19, "filename": "a.txt", "validFrom": 1042, "validTo": null}, "download": "/v1/objects/…/content?at=1042&tenant=…"}
+{"seq": 7, "table": "module_version", "op": "state", "row": {"name": "f", "version": "1.2.0", "txn": 1042}}
+{"seq": 9, "table": "purge_log", "op": "purged", "row": {"kind": "object", "target": "…", "who": "…", "at": "…", "summary": {"ids": ["…"]}, "txn": 1077}}
+{"seq": 9, "table": "purge_log", "op": "redacted", "row": {"kind": "redact", "target": "…", "summary": {"values": {"t_f_file": {"title": "xxx"}}}, "txn": 1077}}
+```
+
 Columns are named in camel case (`objectId`, `validFrom`); numbers keep every digit. Rows of a
-transaction come in a fixed order: by table in the order of the backup's table list, then by key,
-`closed` before `opened`. A `content` row that opens carries `"download"`: the path of its bytes
+transaction come in a fixed order: by table in the order of the backup's table list (type and
+reference tables by name), then by key, `closed` before `opened`. A `content` row that opens carries `"download"`: the path of its bytes
 (`/v1/objects/{id}/content?at=<version>&tenant=<tenant>`); compare the bytes with the row's `sha256`.
 Reading writes nothing.
 
@@ -1180,8 +1198,12 @@ later (`--phase contents`). Until the last contents run, a content not yet in pl
 `GET /v1/objects/{id}/content` (and every other way to read a content) with
 `503 content.not_restored` and `Retry-After` (seconds; also `params.retryAfter`): the contents
 are loaded after the rows have been restored; repeat later. After the last run, a content that was
-not in the backup answers `404 content.lost` (with `params.sha256`). Both only to callers who may read the object; others
-get `object.not_found` as for any object they cannot read.
+not in the backup answers `404 content.lost`; the hashes of such contents are in the report file
+of the restore, not in the answer. Uploading the file again does not bring the old version back:
+the loss ends when the object is redacted with a replacement content or removed for good
+(`purge-object`). A content missing without such a record is a fault of the file store and is
+logged as an error. Both answers only to callers who may read the object; others get
+`object.not_found` as for any object they cannot read.
 
 ## Operator surface
 
