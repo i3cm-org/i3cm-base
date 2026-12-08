@@ -298,14 +298,12 @@ impl Store {
                 c.query_opt("SELECT id, root_room FROM tenant WHERE operator", &[]).await.map_err(db)?.map(|r| kernel_ctx(r.get(0), r.get(1), true))
             }
         };
-        if let Some(mut ctx) = own {
-            if other.map(|o| o.0) != Some(ctx.tenant) {
-                let _turn = self.write_turn(ctx.tenant).await;
-                let mut sess = self.begin(&ctx, &audit).await?;
-                sess.audit(&ctx, 0, None, Some("operator"), action, Some(target)).await?;
-                sess.mark_wrote();
-                sess.finish(self, &mut ctx, true).await?;
-            }
+        if let Some(mut ctx) = own.filter(|c| other.map(|o| o.0) != Some(c.tenant)) {
+            let _turn = self.write_turn(ctx.tenant).await;
+            let mut sess = self.begin(&ctx, &audit).await?;
+            sess.audit(&ctx, 0, None, Some("operator"), action, Some(target)).await?;
+            sess.mark_wrote();
+            sess.finish(self, &mut ctx, true).await?;
         }
         if let Some((tenant, root)) = other {
             let mut ctx = kernel_ctx(tenant, root, false);

@@ -768,7 +768,8 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     tx.batch_execute(i3cm_store::schema::SYSTEM).await?;
     let sha = hex_sha(&pkg);
     // the same package installed already, with every file in place: nothing to do
-    if same_install(&tx, dir, &module, &sha, &part, &files, sig.as_deref()).await? {
+    let version = pkg_path.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_prefix(&format!("{module}-"))).and_then(|f| f.strip_suffix(".tar.gz")).unwrap_or("0.0.0").to_string();
+    if same_install(&tx, dir, &module, &version, &sha, &part, &files, sig.as_deref()).await? {
         return Ok(Installed { module, sha256: sha, tables: 0, files: vec![], warnings, unchanged: true });
     }
     // an existing column of another type (an attribute dropped by an earlier version and now
@@ -791,7 +792,6 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     for stmt in &ddl {
         tx.batch_execute(stmt).await?;
     }
-    let version = pkg_path.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_prefix(&format!("{module}-"))).and_then(|f| f.strip_suffix(".tar.gz")).unwrap_or("0.0.0").to_string();
     tx.execute(
         "INSERT INTO module_install (name, version, sha256, catalog) VALUES ($1,$2,$3,$4) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version, sha256=EXCLUDED.sha256, catalog=EXCLUDED.catalog, installed_at=now()",
         &[&module, &version, &sha, &serde_json::to_value(&part)?],
@@ -905,9 +905,11 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
 
 /// Whether package `sha` of `module` is installed already with every file it would place, byte
 /// for byte (the kept package and its signature included): installing it again changes nothing.
-async fn same_install(tx: &tokio_postgres::Transaction<'_>, dir: &Path, module: &str, sha: &str, part: &Catalog, files: &BTreeMap<String, Vec<u8>>, sig: Option<&str>) -> Result<bool> {
-    let row = tx.query_opt("SELECT sha256 FROM module_install WHERE name=$1", &[&module]).await?;
-    if row.map(|r| r.get::<_, String>(0)).as_deref() != Some(sha) {
+#[allow(clippy::too_many_arguments)]
+async fn same_install(tx: &tokio_postgres::Transaction<'_>, dir: &Path, module: &str, version: &str, sha: &str, part: &Catalog, files: &BTreeMap<String, Vec<u8>>, sig: Option<&str>) -> Result<bool> {
+    // the same package under another version name is installed again: the history takes the name
+    let row = tx.query_opt("SELECT sha256, version FROM module_install WHERE name=$1", &[&module]).await?;
+    if row.map(|r| (r.get::<_, String>(0), r.get::<_, String>(1))) != Some((sha.to_string(), version.to_string())) {
         return Ok(false);
     }
     let same = |name: &str, want: &[u8]| std::fs::read(dir.join(name)).ok().as_deref() == Some(want);
@@ -919,10 +921,8 @@ async fn same_install(tx: &tokio_postgres::Transaction<'_>, dir: &Path, module: 
     if !same(&format!("{module}.json"), &serde_json::to_vec_pretty(part)?) {
         return Ok(false);
     }
-    if let Some(w) = files.get("module.wasm") {
-        if !same(&format!("{module}.wasm"), w) {
-            return Ok(false);
-        }
+    if files.get("module.wasm").is_some_and(|w| !same(&format!("{module}.wasm"), w)) {
+        return Ok(false);
     }
     for (name, data) in files {
         let placed = if name.starts_with("ui/") {

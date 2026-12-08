@@ -187,10 +187,8 @@ impl Exec<'_> {
                 .with("reason", why)
         };
         // `base:operator`: only in the operator tenant, at its root, by a person who holds it
-        if g.profile == crate::operator::OPERATOR_PROFILE {
-            if !self.ctx.operator || g.room != self.ctx.root || !crate::operator::holds_operator(self.tx, self.m, tenant, self.ctx.me()).await? {
-                return Err(crate::operator::reserved_error(&g.profile, g.room));
-            }
+        if g.profile == crate::operator::OPERATOR_PROFILE && (!self.ctx.operator || g.room != self.ctx.root || !crate::operator::holds_operator(self.tx, self.m, tenant, self.ctx.me()).await?) {
+            return Err(crate::operator::reserved_error(&g.profile, g.room));
         }
         if g.profile_rooms && (g.room != self.ctx.root || !guardian) {
             return Err(reserved("profileRooms"));
