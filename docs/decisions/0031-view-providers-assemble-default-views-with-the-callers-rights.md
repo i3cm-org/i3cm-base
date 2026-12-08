@@ -32,7 +32,8 @@ Constraints:
    reached through the existing `run` export. A new export in the WIT world would have to be
    implemented by every component built against it, and the provider needs nothing the host
    interface does not already offer (`get`, `query`, `ends`, `search`, `person-settings`).
-   Components of every supported WIT version can be providers.
+   The latest world, `i3cm:module@0.10.0`, is released with kernel 0.12.2 and does not change
+   any more. Components of every supported WIT version can be providers.
 3. **One call per provider and type, per request.** The kernel builds the declared entries first.
    Then, for each (provider, type), it calls the provider once with every object of the request
    that is not cached: `{"type", "lang", "aspect", "objects": [{"id", "values"}]}`, where `values`
