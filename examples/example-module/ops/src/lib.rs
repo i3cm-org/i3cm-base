@@ -2,13 +2,16 @@
 
 // `--features v06` builds the same code against `i3cm:module@0.6.6` (without the 0.7 functions):
 // the kernel tests that such components keep running. `--features v09` builds it against
-// `i3cm:module@0.9.0`, with `search`.
-#[cfg(not(any(feature = "v06", feature = "v09")))]
+// `i3cm:module@0.9.0`, with `search`; `--features v10` against `i3cm:module@0.10.0`, with `search`,
+// `qr` and `may` with a fallback room.
+#[cfg(not(any(feature = "v06", feature = "v09", feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 #[cfg(feature = "v06")]
 wit_bindgen::generate!({ path: "../wit-0.6", world: "module" });
-#[cfg(feature = "v09")]
+#[cfg(all(feature = "v09", not(feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit-0.9", world: "module" });
+#[cfg(feature = "v10")]
+wit_bindgen::generate!({ path: "../wit-0.10", world: "module" });
 
 use serde_json::{json, Value};
 
@@ -77,9 +80,9 @@ impl Guest for Example {
                         a.iter()
                             .map(|i| {
                                 let ticket = s(&i["upload"]).or_else(|| s(&i["ticket"]));
-                                #[cfg(not(feature = "v09"))]
+                                #[cfg(not(any(feature = "v09", feature = "v10")))]
                                 let w = WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), upload: ticket, media_type: s(&i["mediaType"]) };
-                                #[cfg(feature = "v09")]
+                                #[cfg(any(feature = "v09", feature = "v10"))]
                                 let w = WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), ticket, media_type: s(&i["mediaType"]) };
                                 w
                             })
@@ -99,7 +102,7 @@ impl Guest for Example {
             }
             // 0.9: a note written in this order, then a search for its title: the index holds
             // committed writes only, so the order does not find its own note
-            #[cfg(feature = "v09")]
+            #[cfg(any(feature = "v09", feature = "v10"))]
             "searchAfterWrite" => {
                 let title = args["title"].as_str().unwrap_or("untitled");
                 let id = note(conn, title)?;
@@ -107,7 +110,7 @@ impl Guest for Example {
                 Ok(json!({ "id": id, "found": found }).to_string())
             }
             // 0.9: a search with the rights of the handle
-            #[cfg(feature = "v09")]
+            #[cfg(any(feature = "v09", feature = "v10"))]
             "search" => conn.search(&args.to_string()),
             // an object by id; as a hook: refuse, saying whether the object could be read
             "peekSettings" => {
@@ -129,6 +132,17 @@ impl Guest for Example {
                 }
                 Ok("{}".into())
             }
+            // 0.10: the settings of the person who asks, and what the module's carrier gets
+            #[cfg(feature = "v10")]
+            "mySettings" => {
+                let settings = conn.person_settings().map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null));
+                let carrier = conn.impersonate("system")?.person_settings();
+                let error = |e: String| serde_json::from_str::<Value>(&e).map(|v| v["error_id"].clone()).unwrap_or(Value::Null);
+                Ok(json!({ "settings": settings.clone().unwrap_or(Value::Null), "error": settings.err().map(error), "asSystem": carrier.err().map(error) }).to_string())
+            }
+            // 0.10: a QR code as SVG (the request passed on as it came)
+            #[cfg(feature = "v10")]
+            "qr" => Ok(json!({ "svg": conn.qr(&args.to_string())? }).to_string()),
             // 0.7: the data of an aspect node
             #[cfg(not(feature = "v06"))]
             "aspectData" => conn.aspect_data(args["aspect"].as_str().unwrap_or_default(), args["node"].as_str().unwrap_or_default()),
@@ -442,7 +456,11 @@ impl Guest for Example {
             }
             // may this identity do `art` on object `id`?
             "may" => {
+                #[cfg(not(feature = "v10"))]
                 let ok = conn.may(args["id"].as_str().unwrap_or_default(), args["art"].as_str().unwrap_or("read"))?;
+                // 0.10: with the fallback room of create@ns:Type on a model object
+                #[cfg(feature = "v10")]
+                let ok = conn.may(args["id"].as_str().unwrap_or_default(), args["art"].as_str().unwrap_or("read"), args["fallback"].as_str())?;
                 Ok(json!({ "may": ok }).to_string())
             }
             // reading and writing bytes from module code: content, text, upload by handle, a new

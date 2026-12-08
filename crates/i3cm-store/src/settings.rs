@@ -128,22 +128,23 @@ impl Store {
         self.settings_entry_on(&**c, ctx, module, &t, lang).await
     }
 
-    /// The settings module code of `module` reads (on the order's connection): those of the
-    /// handle's account for its own module only, when the account is a person who made the
-    /// request itself; otherwise none. The handle's rights decide as for any read.
-    pub async fn settings_for_code<C: GenericClient>(&self, c: &C, ctx: &Ctx, module: &str) -> Result<Option<Value>> {
-        if !ctx.requested || ctx.subject.account.is_nil() || ctx.inactive.contains(module) {
-            return Ok(None);
+    /// `person-settings` of module code of `module`: the settings of the handle's account for
+    /// that module only, read on the order's connection with the handle's rights. Only for a
+    /// person (`settings.not_person`) in a request the person made (`settings.not_requested`:
+    /// schedules, generators), and a module with settings (`settings.no_type`).
+    pub async fn settings_for_code<C: GenericClient>(&self, c: &C, ctx: &Ctx, module: &str) -> Result<Value> {
+        let t = self.settings_type_for(ctx, module)?;
+        if ctx.subject.account.is_nil() || !self.is_person_on(c, ctx.tenant, ctx.me()).await? {
+            return Err(not_person());
         }
-        let Some(t) = self.model.settings_type(module) else { return Ok(None) };
-        if !self.is_person_on(c, ctx.tenant, ctx.me()).await? {
-            return Ok(None);
+        if !ctx.requested {
+            return Err(BaseError::conflict("settings.not_requested", "a person's settings are read only in a request the person made"));
         }
-        let mut v = self.settings_entry_on(c, ctx, module, t, "en").await?;
+        let mut v = self.settings_entry_on(c, ctx, module, &t, "en").await?;
         if let Some(o) = v.as_object_mut() {
             o.remove("room");
         }
-        Ok(Some(v))
+        Ok(v)
     }
 
     /// `PUT /v1/settings/{module}`: one order of the caller, with the module's hooks. In the same
@@ -210,7 +211,7 @@ impl Store {
                     if let Some(v) = expect.filter(|v| *v != 0) {
                         return Err(BaseError::conflict("version.changed", "the object was changed since it was read").with("expected", v.to_string()).with("current", "0"));
                     }
-                    order.ops.push(Op::Create { local: Some("settings".into()), room: Some(room.to_string()), types: BTreeMap::from([(t.to_string(), values)]) });
+                    order.ops.push(Op::Create { local: Some("settings".into()), room: Some(room.to_string()), same_rooms_as: None, same_whole_as: None, types: BTreeMap::from([(t.to_string(), values)]) });
                     order.ops.push(Op::Link { reference: SETTINGS_PERSON.into(), from: "settings".into(), to: account.to_string(), rank: None });
                 }
             }

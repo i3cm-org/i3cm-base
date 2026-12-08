@@ -38,6 +38,8 @@ export const operations: OperationDef[] = [
   /** 0.9: search, and a search after a write in the same order. */
   { name: "search" },
   { name: "searchAfterWrite" },
+  /** 0.10: a QR code as SVG. */
+  { name: "qr" },
   { name: "setup" },
   { name: "stampDenied" },
   { name: "callGreet" },
@@ -82,6 +84,8 @@ export const operations: OperationDef[] = [
   { name: "stampMe" },
   /** Two orders in one operation, answering what each returned (`conflicts`). */
   { name: "uniqueProbe" },
+  /** 0.10: the settings of the person who asks (`person-settings`), and what the carrier gets. */
+  { name: "mySettings", impersonates: ["system"] },
   /** Reads an object by id; run by a hook, it refuses the order and says whether it could read. */
   { name: "peekSettings" },
   /** Before-hook on linking the configuration's color scheme: only a label will do. */

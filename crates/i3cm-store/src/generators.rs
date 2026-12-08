@@ -1214,7 +1214,7 @@ impl Store {
                 self.apply_rules(&t, &mut a, &g.rules, due, run);
                 types.insert(t, a);
             }
-            ops.push(Op::Create { local: Some(local.clone()), room: room.clone(), types });
+            ops.push(Op::Create { local: Some(local.clone()), room: room.clone(), types, same_rooms_as: None, same_whole_as: None });
             for (tt, text) in data.get("texts").and_then(Value::as_object).cloned().unwrap_or_default() {
                 ops.push(Op::Text { id: local.clone(), text_type: tt, content: text.as_str().map(str::to_string) });
             }

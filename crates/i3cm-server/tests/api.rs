@@ -81,6 +81,9 @@ fn test_cat() -> Catalog {
     c.types.push(serde_json::from_value(receipt).unwrap());
     c.types.push(ty("t:Stamp", json!([at("ink", "string")]), &["t:Scan"]));
     c.types.push(ty("t:Page", json!([at("n", "int")]), &[]));
+    // a binder holds at most one sheet as its part
+    c.types.push(ty("t:Binder", json!([at("label", "string")]), &[]));
+    c.types.push(ty("t:Sheet", json!([at("n", "int")]), &[]));
     // a type that brings an assignment along: attaching it must not make an object one
     let mut granting: serde_json::Value = serde_json::to_value(ty("t:Granting", json!([at("note", "string")]), &[]) as i3cm_core::catalog::TypeDef).unwrap();
     granting["brings"] = json!(["base:Assignment"]);
@@ -112,6 +115,8 @@ fn test_cat() -> Catalog {
     });
     // pages are parts of a scan (deleted and moved with it)
     c.references.push(serde_json::from_value(json!({"name": "t:Page.scan", "holder": {"type": "t:Page", "end": "scan", "min": 0, "max": 1}, "target": {"type": "t:Scan", "end": "pages", "min": 0, "max": null},
+        "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
+    c.references.push(serde_json::from_value(json!({"name": "t:Sheet.binder", "holder": {"type": "t:Sheet", "end": "binder", "min": 0, "max": 1}, "target": {"type": "t:Binder", "end": "sheets", "min": 0, "max": 1},
         "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
     // a scan attached to another scan as its part (both with content: the part is guarded by an
     // office lock of the whole, but holds no lock of its own)
@@ -224,6 +229,8 @@ fn test_cat() -> Catalog {
                 {"name": "t:all-but-grant", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["*"], "room": "root"}]},
                 // no fixed room: acts only where it is assigned
                 {"name": "t:roomless-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"]}]},
+                // makes scans and pages where it is assigned (create with sameRoomsAs, sameWholeAs)
+                {"name": "t:page-maker", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["t:Page", "t:Scan"]}]},
                 // the module's own work in its park room, and a block at the root
                 {"name": "t:park-keeper", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete", "place", "remove"], "types": ["t:LeaveRequest", "base:Room", "base:Group", "base:GroupMembership"], "room": "park"},
                     {"sign": "+", "art": ["grant"], "types": ["base:Group", "base:GroupMembership"], "room": "park"}]},
@@ -616,6 +623,66 @@ async fn tenants_are_isolated() {
     let mut o = Order::new();
     o.create("g", None, json!({"base:Group": {"name": "admins"}}));
     assert_eq!(env1.admin.order(&o).await.unwrap_err().error_id(), Some("value.not_unique"));
+}
+
+/// `POST /v1/qr`: any signed-in caller gets SVG for a text or a transfer (GiroCode); bad input
+/// answers 400 with the field's error id; no token, no code; nothing is written.
+#[tokio::test]
+async fn qr_codes_as_svg() {
+    let env = env().await;
+    let (_, lea) = env.person("qrlea", &[]).await;
+    let url = format!("{}/v1/qr", env.admin.base_url());
+    let token = lea.token().to_string();
+    let post = |body: Value, token: Option<String>| {
+        let url = url.clone();
+        async move {
+            let mut r = reqwest::Client::new().post(url).json(&body);
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            let r = r.send().await.unwrap();
+            let status = r.status().as_u16();
+            let headers = r.headers().clone();
+            (status, headers, r.text().await.unwrap())
+        }
+    };
+    let before = env.admin.list("base:Person", &ListQuery::default()).await.unwrap().len();
+    let giro = json!({"girocode": {"bic": "BHBLDEHHXXX", "name": "Franz Mustermänn", "iban": "DE71 1102 2033 0123 4567 89", "amount": "12.30", "purpose": "GDDS", "reference": "RF18539007547034"}});
+    let (code, h, body) = post(giro.clone(), Some(token.clone())).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(h["content-type"], "image/svg+xml; charset=utf-8");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["content-security-policy"], "sandbox");
+    assert!(body.contains("<svg") && body.ends_with("</svg>"), "{body}");
+    assert_eq!(body, i3cm_core::qr::render(&serde_json::from_value(giro.clone()).unwrap()).unwrap().svg, "the kernel's encoder");
+    let (code, _, again) = post(giro.clone(), Some(token.clone())).await;
+    assert_eq!((code, again), (200, body), "the same request, the same code");
+    let (code, _, text) = post(json!({"text": "https://example.org/invoice/4711", "ecLevel": "Q"}), Some(token.clone())).await;
+    assert_eq!(code, 200, "{text}");
+    for (req, id) in [
+        (json!({"girocode": {"name": "Franz", "iban": "DE71110220330123456788"}}), "qr.bad_iban"),
+        (json!({"girocode": {"name": "Franz", "iban": "DE71110220330123456789", "amount": "0.001"}}), "qr.bad_amount"),
+        (json!({"girocode": {"name": "Franz", "iban": "DE71110220330123456789", "reference": "RF19539007547034"}}), "qr.bad_reference"),
+        (json!({"girocode": {"name": "", "iban": "DE71110220330123456789"}}), "qr.bad_name"),
+        (json!({"text": "a", "girocode": {"name": "Franz", "iban": "DE71110220330123456789"}}), "qr.bad_request"),
+        (json!({"text": "x".repeat(i3cm_core::qr::MAX_QR_TEXT_BYTES + 1)}), "qr.too_large"),
+        (json!({"text": "x".repeat(1300), "ecLevel": "H"}), "qr.too_large"),
+        (json!({"girocode": {"name": "Franz\u{202E}", "iban": "DE71110220330123456789"}}), "qr.bad_name"),
+    ] {
+        let (code, _, body) = post(req.clone(), Some(token.clone())).await;
+        assert_eq!(code, 400, "{req}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error_id"], id, "{req}: {v}");
+        assert!(v["hint"].as_str().is_some_and(|h| !h.is_empty()), "{v}");
+    }
+    let (code, _, body) = post(giro, None).await;
+    assert_eq!(code, 401, "{body}");
+    // a body over the request limit is refused before it is read
+    let huge = json!({"text": "x".repeat(i3cm_core::qr::MAX_QR_REQUEST_BYTES)});
+    let (code, _, body) = post(huge, Some(token.clone())).await;
+    assert_eq!(code, 413, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error_id"], "request.too_large", "{body}");
+    assert_eq!(env.admin.list("base:Person", &ListQuery::default()).await.unwrap().len(), before, "nothing written");
 }
 
 /// `GET /v1/ui/pages` as one caller in one language: status, ETag and the list.
@@ -4503,6 +4570,372 @@ async fn written_batch_references_combined_filters_and_end_paging() {
     assert!(r.headers().get("i3cm-next").is_none(), "the real end");
     let v: Value = r.json().await.unwrap();
     assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+}
+
+/// `GET /v1/rooms/{id}/objects` pages with `I3cm-Next` like the other lists.
+#[tokio::test]
+async fn room_objects_page_with_next() {
+    let env = env().await;
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let root = env.rooms["root"];
+    let mut ops = vec![json!({"op": "create", "ref": "r", "room": root, "types": {"base:Room": {"name": "paged"}}})];
+    for n in 0..3 {
+        ops.push(json!({"op": "create", "ref": format!("p{n}"), "room": "r", "types": {"t:Page": {"n": n}}}));
+    }
+    let v: Value = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap().json().await.unwrap();
+    let room = v["created"]["r"].as_str().unwrap().to_string();
+    let r = http.get(format!("{base}/v1/rooms/{room}/objects?limit=2")).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.headers().get("i3cm-next").and_then(|h| h.to_str().ok()), Some("2"));
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(2), "{v}");
+    let r = http.get(format!("{base}/v1/rooms/{room}/objects?limit=2&offset=2")).bearer_auth(&tok).send().await.unwrap();
+    assert!(r.headers().get("i3cm-next").is_none(), "the real end");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+    let r = http.get(format!("{base}/v1/rooms/{room}/objects?limit=3")).bearer_auth(&tok).send().await.unwrap();
+    assert!(r.headers().get("i3cm-next").is_none(), "exactly one page");
+}
+
+/// `pathName` in the aspect API: the name in paths with collisions resolved exactly as the file
+/// system shows it, for children (also page by page), one entry and an index.
+#[tokio::test]
+async fn path_names_match_the_file_system() {
+    let env = env().await;
+    let de = env.admin.clone().with_lang("de");
+    let mut o = Order::new();
+    for k in ["a", "b", "c"] {
+        o.create(k, None, json!({"sample:Mail": {"receivedAt": "2026-11-25T10:00:00+01:00", "sender": "bob@example.org", "subject": "Plan"}}));
+    }
+    env.admin.order(&o).await.unwrap();
+    let out = de.tool_exec("/sample:mailbox/2026-11-25", &["ls", "."]).await.unwrap();
+    let mut listed: Vec<String> = out["stdout"].as_str().unwrap().lines().filter(|l| !l.ends_with(".md")).map(String::from).collect();
+    listed.sort();
+    assert_eq!(listed.len(), 3, "{out}");
+    assert!(listed.iter().any(|d| d.ends_with(" ~2")) && listed.iter().any(|d| d.ends_with(" ~3")), "{listed:?}");
+    let day = de.aspect_children("sample:mailbox", "").await.unwrap().into_iter().find(|n| n.name == "2026-11-25").unwrap();
+    assert_eq!(day.path_name.as_deref(), Some("2026-11-25"));
+    let kids = de.aspect_children("sample:mailbox", &day.node).await.unwrap();
+    let mut names: Vec<String> = kids.iter().map(|k| k.path_name.clone().expect("pathName")).collect();
+    names.sort();
+    assert_eq!(names, listed, "the names the file system shows");
+    assert!(kids.iter().all(|k| k.name == kids[0].name), "the plain names collide");
+    for (i, k) in kids.iter().enumerate() {
+        let page = de.aspect_children_page("sample:mailbox", &day.node, i as i64, 1).await.unwrap();
+        assert_eq!(page[0].path_name, k.path_name, "page {i}");
+        let e = de.aspect_entry("sample:mailbox", &k.node, None).await.unwrap();
+        assert_eq!(e.path_name, k.path_name, "entry");
+        let name = k.path_name.clone().unwrap();
+        let idx = de.aspect_index("sample:mailbox", &k.node, None).await.unwrap();
+        assert!(idx.contains(&format!("_pathName: \"{name}\"\n")), "{idx}");
+        assert_eq!(idx, de.aspect_index("sample:mailbox", &k.node, Some(&name)).await.unwrap(), "as the file system reads it");
+        assert_eq!(e.size, Some(idx.len() as u64), "the size of that index");
+    }
+}
+
+/// Parts of the same type nest at most four levels below the topmost whole of that type.
+#[tokio::test]
+async fn parts_of_the_same_type_nest_four_levels() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let mut o = Order::new();
+    for n in 0..5 {
+        o.create(&format!("s{n}"), Some(root), json!({"t:Scan": {"label": format!("s{n}")}}));
+    }
+    for n in 1..5 {
+        o.link("t:Scan.attachedTo", format!("s{n}").as_str(), format!("s{}", n - 1).as_str());
+    }
+    let r = env.admin.order(&o).await.unwrap();
+    let s4 = r.created["s4"];
+    // a fifth level is refused
+    let mut o = Order::new();
+    o.create("s5", Some(root), json!({"t:Scan": {"label": "s5"}}));
+    o.link("t:Scan.attachedTo", "s5", s4);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!((e.error_id(), e.status()), (Some("partOf.too_deep"), Some(409)), "{e:?}");
+    // so is a chain that would reach below the fourth level as a whole
+    let mut o = Order::new();
+    for n in 0..3 {
+        o.create(&format!("x{n}"), Some(root), json!({"t:Scan": {"label": format!("x{n}")}}));
+    }
+    o.link("t:Scan.attachedTo", "x1", "x0").link("t:Scan.attachedTo", "x2", "x1");
+    let x = env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.link("t:Scan.attachedTo", x.created["x0"], r.created["s2"]);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("partOf.too_deep"), "levels 3 to 5");
+    let mut o = Order::new();
+    o.link("t:Scan.attachedTo", x.created["x0"], r.created["s1"]);
+    env.admin.order(&o).await.expect("levels 2 to 4");
+    // parts of another type do not count: a page of the deepest scan is fine
+    let mut o = Order::new();
+    o.create("p", Some(root), json!({"t:Page": {"n": 1}}));
+    o.link("t:Page.scan", "p", s4);
+    env.admin.order(&o).await.expect("a page in a scan at the fourth level");
+}
+
+/// Named filters of the catalog may follow references also when module code queries with them;
+/// free expressions keep the restriction.
+#[tokio::test]
+async fn named_filters_with_paths_in_module_queries() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("t", None, json!({"t:Team": {"name": "a"}}));
+    o.create("p", None, json!({"base:Person": {"firstName": "Tea", "lastName": "Team"}, "t:Staff": {}}));
+    o.link("t:Staff.team", "p", "t");
+    o.create("l", None, json!({"t:LeaveRequest": {"days": 3}}));
+    o.link("t:LeaveRequest.applicant", "l", "p");
+    o.create("other", None, json!({"t:LeaveRequest": {"days": 4}}));
+    env.admin.order(&o).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    for named in ["@team-a", "@t:team-a", " @team-a "] {
+        let (items, _) = env.store.query_in(&c, &ctx, "t:LeaveRequest", named, None, 50, "en").await.unwrap();
+        assert_eq!(items.len(), 1, "{named}");
+    }
+    for free in ["applicant.team.name = 'a'", "@team-a and days > 1", "not(@team-a)"] {
+        let e = env.store.query_in(&c, &ctx, "t:LeaveRequest", free, None, 50, "en").await.unwrap_err();
+        assert_eq!(e.error_id, "query.path_not_allowed", "{free}");
+    }
+}
+
+/// The view names the origin of each readable placement beside `rooms`.
+#[tokio::test]
+async fn placements_name_their_origin() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let ops = json!([
+        {"op": "create", "ref": "a", "room": root, "types": {"base:Room": {"name": "ra"}}},
+        {"op": "create", "ref": "b", "room": root, "types": {"base:Room": {"name": "rb"}}},
+        {"op": "create", "ref": "s", "room": "a", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "p", "room": "b", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "p", "to": "s"},
+        {"op": "place", "id": "p", "room": "a"}
+    ]);
+    let v: Value = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap().json().await.unwrap();
+    let (a, b, p) = (v["created"]["a"].as_str().unwrap(), v["created"]["b"].as_str().unwrap(), v["created"]["p"].as_str().unwrap());
+    let view: Value = http.get(format!("{base}/v1/objects/{p}")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    let placements = view["placements"].as_array().unwrap();
+    assert!(placements.contains(&json!({"room": b, "origin": "own"})), "{view}");
+    assert!(placements.contains(&json!({"room": a, "origin": "own"})), "{view}");
+    assert!(placements.contains(&json!({"room": a, "origin": "whole"})), "{view}");
+    assert_eq!(placements.len(), 3, "{view}");
+    let rooms: Vec<&str> = view["rooms"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert_eq!(rooms.len(), 2, "rooms stays, each room once: {view}");
+    // a reader who cannot read the rooms sees none of them
+    let (u, uc) = env.person("pageonly", &[]).await;
+    env.admin.assign("t:all-but-grant", u).await.unwrap();
+    let mine = uc.get_object(p.parse().unwrap(), None).await.unwrap();
+    assert_eq!(mine.placements.len(), 3, "a reader of rooms sees them all");
+    let (w, wc) = env.person("noroom", &[]).await;
+    env.admin.assign("t:scan-editor", w).await.unwrap();
+    let s = v["created"]["s"].as_str().unwrap().parse().unwrap();
+    let theirs = wc.get_object(s, None).await.unwrap();
+    assert!(theirs.rooms.is_empty() && theirs.placements.is_empty(), "no room readable: {:?}", theirs.placements);
+}
+
+/// `create` with `sameRoomsAs` and `sameWholeAs`: the rooms of its own and the whole of a model
+/// object, checked with the caller's rights and never named; `may` answers the same.
+#[tokio::test]
+async fn create_like_a_model_object() {
+    use i3cm_core::catalog::Art;
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let ops = json!([
+        {"op": "create", "ref": "a", "room": root, "types": {"base:Room": {"name": "whole-room"}}},
+        {"op": "create", "ref": "b", "room": root, "types": {"base:Room": {"name": "work"}}},
+        {"op": "create", "ref": "c", "room": root, "types": {"base:Room": {"name": "other"}}},
+        {"op": "create", "ref": "d", "room": "b", "types": {"base:Room": {"name": "below-work"}}},
+        {"op": "create", "ref": "s", "room": "a", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "m", "room": "b", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "m", "to": "s"},
+        {"op": "create", "ref": "m2", "room": "b", "types": {"t:Page": {"n": 2}}},
+        {"op": "place", "id": "m2", "room": "c"},
+        {"op": "create", "ref": "lone", "room": "b", "types": {"t:Page": {"n": 3}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "lone", "to": "s"},
+        {"op": "remove", "id": "lone", "room": "b"}
+    ]);
+    let order = |tok: String, ops: Value| {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let (code, v) = order(env.init.token.clone(), ops).await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (a, b, c, d, s, m, m2, lone) = (id("a"), id("b"), id("c"), id("d"), id("s"), id("m"), id("m2"), id("lone"));
+    let view = |x: &str| {
+        let (http, base, tok) = (http.clone(), base.clone(), env.init.token.clone());
+        let x = x.to_string();
+        async move { http.get(format!("{base}/v1/objects/{x}")).bearer_auth(&tok).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    // the rooms of its own of the model, not those through its whole
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": m, "types": {"t:Page": {"n": 10}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    let n = view(r["created"]["n"].as_str().unwrap()).await;
+    assert_eq!(n["placements"], json!([{"room": b, "origin": "own"}]), "{n}");
+    // and the whole: the new page lies in the whole's room through it
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": {"of": m}, "sameWholeAs": m, "types": {"t:Page": {"n": 11}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    let n2 = r["created"]["n"].as_str().unwrap().to_string();
+    let nv = view(&n2).await;
+    let pl = nv["placements"].as_array().unwrap();
+    assert!(pl.contains(&json!({"room": b, "origin": "own"})) && pl.contains(&json!({"room": a, "origin": "whole"})), "{nv}");
+    let pages: Value = http.get(format!("{base}/v1/objects/{s}/ends/pages")).bearer_auth(&env.init.token).send().await.unwrap().json().await.unwrap();
+    assert!(pages.as_array().unwrap().iter().any(|p| p["id"] == n2.as_str()), "{pages}");
+    // several rooms of its own: all of them
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": m2, "types": {"t:Page": {"n": 12}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(view(r["created"]["n"].as_str().unwrap()).await["rooms"].as_array().map(Vec::len), Some(2));
+    // a model with no whole: no whole for the new object
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "room": root, "sameWholeAs": m2, "types": {"t:Page": {"n": 13}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    // no room of its own: the fallback, else create.no_rooms
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": lone, "types": {"t:Page": {"n": 14}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (409, Some("create.no_rooms")), "{r}");
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": {"of": lone, "fallback": c}, "types": {"t:Page": {"n": 14}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(view(r["created"]["n"].as_str().unwrap()).await["rooms"], json!([c]));
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "room": root, "sameRoomsAs": m, "types": {"t:Page": {"n": 15}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (400, Some("create.room_and_same_rooms")), "{r}");
+    // POST /v1/objects takes them as well
+    let r = http.post(format!("{base}/v1/objects")).bearer_auth(&env.init.token).json(&json!({"sameRoomsAs": m, "sameWholeAs": m, "types": {"t:Page": {"n": 16}}})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+
+    // a maker of pages and scans in `work` only
+    let (u, uc) = env.person("pagemaker", &[]).await;
+    env.admin.assign_in("t:page-maker", u, b.parse().unwrap()).await.unwrap();
+    let ut = uc.token().to_string();
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": m, "types": {"t:Page": {"n": 20}}}])).await;
+    assert_eq!(code, 200, "in work: {r}");
+    // a room of the model where it may not create: refused, the room not named
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": m2, "types": {"t:Page": {"n": 21}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (404, Some("rights.denied")), "{r}");
+    assert!(!r.to_string().contains(&c), "the room is not named: {r}");
+    // the whole it may not write: refused, the whole not named
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": m, "sameWholeAs": m, "types": {"t:Page": {"n": 22}}}])).await;
+    assert_eq!(code, 404, "an unreadable whole is not found: {r}");
+    assert!(!r.to_string().contains(&s), "the whole is not named: {r}");
+    // a model it cannot read
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": lone, "types": {"t:Page": {"n": 23}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (404, Some("object.not_found")), "{r}");
+
+    // may(model, "create@T"[, fallback]) answers as such an order would
+    let cl = env.store.client().await.unwrap();
+    let uctx = env.store.ctx(env.init.tenant, u).await.unwrap();
+    let actx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let may = |ctx: &i3cm_store::Ctx, x: &str, fallback: Option<&str>| {
+        let (store, cl, ctx) = (&env.store, &cl, ctx.clone());
+        let x: Uuid = x.parse().unwrap();
+        let fallback: Option<Uuid> = fallback.map(|f| f.parse().unwrap());
+        async move { store.may_on_with(&***cl, &ctx, x, Art::Create, Some("t:Page"), i3cm_store::CreateOn::Like(fallback)).await.unwrap() }
+    };
+    assert!(!may(&uctx, &m2, None).await, "no create in the model's other room");
+    assert!(may(&actx, &m, None).await, "the admin");
+    assert!(!may(&actx, &lone, None).await, "no room of its own, no fallback");
+    assert!(may(&actx, &lone, Some(&c)).await, "the fallback");
+    assert!(!may(&uctx, &m, None).await, "the whole is not writable for the maker");
+    // a model it cannot read: false; a room it cannot read: as the order would (create below work)
+    assert!(!may(&uctx, &lone, Some(&b)).await, "an unreadable model");
+    assert!(may(&uctx, &d, None).await, "a room below work, unreadable but writable");
+    assert!(!may(&uctx, &a, None).await, "a room without the right");
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "room": d, "types": {"t:Page": {"n": 24}}}])).await;
+    assert_eq!(code, 200, "the order agrees: {r}");
+    // a scan of its own in work as a model with a whole it may write
+    let (code, r) = order(ut.clone(), json!([
+        {"op": "create", "ref": "w", "room": b, "types": {"t:Scan": {"label": "mine"}}},
+        {"op": "create", "ref": "q", "room": b, "types": {"t:Page": {"n": 30}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "q", "to": "w"}])).await;
+    assert_eq!(code, 200, "{r}");
+    let q = r["created"]["q"].as_str().unwrap().to_string();
+    assert!(may(&uctx, &q, None).await, "rooms and whole of its own");
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": q, "sameWholeAs": q, "types": {"t:Page": {"n": 31}}}])).await;
+    assert_eq!(code, 200, "the order agrees: {r}");
+    // a deleted fallback room: the order says room.unknown, so may says false
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "g", "room": root, "types": {"base:Room": {"name": "gone"}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    let gone = r["created"]["g"].as_str().unwrap().to_string();
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "delete", "id": gone}])).await;
+    assert_eq!(code, 200, "{r}");
+    assert!(!may(&actx, &lone, Some(&gone)).await, "a deleted fallback room");
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": {"of": lone, "fallback": gone}, "types": {"t:Page": {"n": 32}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (404, Some("room.unknown")), "the order agrees: {r}");
+    // other keys beside `of` and `fallback` are refused
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": {"of": m, "fallbak": c}, "types": {"t:Page": {"n": 33}}}])).await;
+    assert_eq!(code, 400, "{r}");
+    // create@A+B beside an object means the same as for one type
+    let both = |ctx: &i3cm_store::Ctx, x: &str, on: i3cm_store::CreateOn| {
+        let (store, cl, ctx) = (&env.store, &cl, ctx.clone());
+        let x: Uuid = x.parse().unwrap();
+        async move { store.may_on_with(&***cl, &ctx, x, Art::Create, Some("t:Scan+t:Stamp"), on).await.unwrap() }
+    };
+    assert!(both(&actx, &m, i3cm_store::CreateOn::Like(None)).await, "rooms and whole of the model");
+    assert!(!both(&actx, &lone, i3cm_store::CreateOn::Like(None)).await, "no room of its own");
+    assert!(both(&actx, &lone, i3cm_store::CreateOn::Like(Some(c.parse().unwrap()))).await, "the fallback");
+    // components built against WIT 0.9.0 and older keep the old meaning: the rooms the object
+    // lies in, those through its whole included; a room only when it is readable
+    let old = |ctx: &i3cm_store::Ctx, x: &str| {
+        let (store, cl, ctx) = (&env.store, &cl, ctx.clone());
+        let x: Uuid = x.parse().unwrap();
+        async move { store.may_on(&***cl, &ctx, x, Art::Create, Some("t:Page")).await.unwrap() }
+    };
+    assert!(old(&actx, &lone).await, "in the whole's room, as before");
+    assert!(!old(&uctx, &d).await, "an unreadable room, as before");
+    assert!(old(&uctx, &m).await, "beside the model in work, no whole asked for");
+    assert!(both(&actx, &lone, i3cm_store::CreateOn::Places).await, "create@A+B as before");
+}
+
+/// `sameWholeAs` alone creates where a create without `room` does; a violation the whole takes
+/// at the end of the order is reported without naming it.
+#[tokio::test]
+async fn create_like_a_model_object_keeps_the_whole_unnamed() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let post = |ops: Value| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let (code, v) = post(json!([
+        {"op": "create", "ref": "r", "room": root, "types": {"base:Room": {"name": "binders"}}},
+        {"op": "create", "ref": "b", "room": "r", "types": {"t:Binder": {"label": "one"}}},
+        {"op": "create", "ref": "s", "room": "r", "types": {"t:Sheet": {"n": 1}}},
+        {"op": "link", "reference": "t:Sheet.binder", "from": "s", "to": "b"},
+        {"op": "create", "ref": "w", "room": "r", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "m", "room": "r", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "m", "to": "w"}
+    ]))
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (r, b, s, m) = (id("r"), id("b"), id("s"), id("m"));
+    // the binder holds one sheet: a second one through sameWholeAs breaks its end
+    let (code, e) = post(json!([{"op": "create", "ref": "n", "sameRoomsAs": s, "sameWholeAs": s, "types": {"t:Sheet": {"n": 2}}}])).await;
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("integrity.violated")), "{e}");
+    let text = e.to_string();
+    assert!(!text.contains(&b) && !text.contains(&r), "neither the whole nor the room is named: {e}");
+    assert_eq!(e["params"]["unnamed"], json!("1"), "{e}");
+    // sameWholeAs alone: created where a create without `room` is (the root room), in the
+    // whole's rooms through it
+    let (code, c) = post(json!([{"op": "create", "ref": "n", "sameWholeAs": m, "types": {"t:Page": {"n": 2}}}])).await;
+    assert_eq!(code, 200, "{c}");
+    let n = c["created"]["n"].as_str().unwrap();
+    let view: Value = http.get(format!("{base}/v1/objects/{n}")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    let pl = view["placements"].as_array().unwrap();
+    assert!(pl.contains(&json!({"room": root.to_string(), "origin": "own"})) && pl.contains(&json!({"room": r, "origin": "whole"})), "{view}");
 }
 
 /// `room_grant` agrees with a recomputation from the assignment objects.

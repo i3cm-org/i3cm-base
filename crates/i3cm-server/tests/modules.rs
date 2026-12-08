@@ -5990,6 +5990,100 @@ fn two_settings_or_configuration_types_in_one_module_are_refused_at_load() {
     }
 }
 
+/// The example component built against WIT `i3cm:module@0.10.0` (once per test run).
+fn v10_component() -> &'static PathBuf {
+    static WASM: OnceLock<PathBuf> = OnceLock::new();
+    WASM.get_or_init(|| {
+        let ex = root().join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v10-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v10", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success());
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.10.0".len()).any(|w| w == b"i3cm:module/host@0.10.0"), "built against 0.10.0");
+        wasm
+    })
+}
+
+/// An environment running the example component built against 0.10.0.
+async fn v10_env() -> Env {
+    let (cat, _) = example().clone();
+    let dir = std::env::temp_dir().join(format!("i3cm-v10-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v10_component(), dir.join("example.wasm")).unwrap();
+    Env::with_dir(&cat, &db_url(), &dir).await
+}
+
+/// Module code reads the settings of the person who asks with `person-settings` (0.10.0), for its
+/// own module: version 0 and `{}` before the first write, what the person wrote after it. A
+/// carrier after `impersonate` and a drone get `settings.not_person`.
+#[test]
+fn module_code_reads_the_settings_of_the_person_who_asks() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = v10_env().await;
+        e.activate().await;
+        let n = rand_u128();
+        let (_, t1) = person(&e, &format!("code-a-{n}"), &["example:writer"]).await;
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        let s = &v["settings"];
+        assert_eq!((s["module"].as_str(), s["type"].as_str(), s["version"].as_i64(), s["id"].is_null()), (Some("example"), Some("example:Settings"), Some(0), true), "{v}");
+        assert_eq!(s["values"], json!({}), "{v}");
+        assert!(s.get("room").is_none(), "{v}");
+        assert_eq!(v["asSystem"], "settings.not_person", "the module's carrier: {v}");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let (id, version) = (v["id"].clone(), v["version"].clone());
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["settings"]["id"], &v["settings"]["version"], &v["settings"]["values"]["notify"]), (&id, &version, &json!(true)), "{v}");
+        let (code, d) = e.post("/v1/drones", json!({"name": format!("code-drone-{n}"), "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let (code, v) = call(&e, Method::POST, d["token"]["token"].as_str().unwrap(), "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((v["settings"].is_null(), v["error"].as_str()), (true, Some("settings.not_person")), "a drone: {v}");
+    });
+}
+
+/// Components built against WIT `i3cm:module@0.10.0` render QR codes (the same SVG as
+/// `POST /v1/qr`, the same errors) and pass a fallback room to `may`: an id, or the path of a
+/// room of the module.
+#[test]
+fn modules_built_against_wit_0_10_render_qr_codes_and_pass_a_fallback_to_may() {
+    rt().block_on(async {
+        let e = v10_env().await;
+        e.activate().await;
+        let giro = json!({"girocode": {"name": "Red Cross of Belgium", "iban": "BE72000000001616", "bic": "BPOTBEB1", "amount": "1.00", "purpose": "CHAR", "remittance": "Urgency fund"}});
+        let (code, v) = e.op("qr", giro.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let expected = i3cm_core::qr::render(&serde_json::from_value(giro).unwrap()).unwrap().svg;
+        assert_eq!(v["svg"].as_str(), Some(expected.as_str()), "{v}");
+        let (code, v) = e.op("qr", json!({"girocode": {"name": "X", "iban": "BE72000000001617"}})).await;
+        assert!(code >= 400 && v.to_string().contains("qr.bad_iban"), "{code} {v}");
+        let (code, v) = e.op("qr", json!({"text": "hello", "ecLevel": "Z"})).await;
+        assert!(code >= 400 && v.to_string().contains("qr.bad_ec_level"), "{code} {v}");
+        let (code, v) = e.op("addNote", json!({"title": "model"})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "beside the model: {v}");
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note", "fallback": "example"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "a room of the module as fallback: {v}");
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note", "fallback": "no/such/room"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("room.unknown")), "{v}");
+        // the search of 0.9 is still there
+        let (code, v) = e.op("search", json!({"q": "model"})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
 /// A tenant created on the command line (not a serving instance: its record carries no
 /// generation, and it has no module code) is synced by a running server at the first request:
 /// the lifecycle hooks of the mandatory module run there and its operations answer.

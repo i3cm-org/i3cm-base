@@ -214,6 +214,13 @@ pub struct Part {
     pub attributes: Map<String, Value>,
 }
 
+/// A room an object lies in and the origin of that placement (`own` or `whole`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Placement {
+    pub room: Uuid,
+    pub origin: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ObjectView {
     pub id: Uuid,
@@ -223,6 +230,9 @@ pub struct ObjectView {
     /// Every room the object lies in that the reader may read (0.12).
     #[serde(default)]
     pub rooms: Vec<Uuid>,
+    /// Per readable room, why the object lies there: `own` or `whole` (0.12.2).
+    #[serde(default)]
+    pub placements: Vec<Placement>,
     pub deleted: bool,
     pub created_by: Option<Uuid>,
     pub created_at: String,
@@ -320,6 +330,9 @@ pub struct AspectNode {
     /// Name in paths by the aspect's fallback rule, used when names collide.
     #[serde(rename = "fallbackName", default)]
     pub fallback_name: Option<String>,
+    /// Name in paths with collisions resolved as FUSE shows the entry (`Plan ~2`; 0.12.2).
+    #[serde(rename = "pathName", default)]
+    pub path_name: Option<String>,
     /// Bytes of the file; for a node: of its index.
     pub size: Option<u64>,
     #[serde(rename = "changedAt")]

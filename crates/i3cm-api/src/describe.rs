@@ -90,7 +90,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/groups/{id}/members", "Members of a group"),
     ("get", "/v1/rooms", "Rooms"),
     ("get", "/v1/rooms/{id}/children", "Sub rooms"),
-    ("get", "/v1/rooms/{id}/objects", "Objects in a room"),
+    ("get", "/v1/rooms/{id}/objects", "Objects in a room: limit, offset (next page in I3cm-Next)"),
     ("get", "/v1/rooms/{id}/path", "Path of a room"),
     ("get", "/v1/park/{module}/objects", "Objects in a module's park room (tenant administrators; recorded, limited per minute)"),
     ("get", "/v1/park/{module}/objects/{id}", "One object in a module's park room (tenant administrators; recorded)"),
@@ -140,6 +140,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/aspects/{a}/drop", "New file in a folder with dropType: creates an object"),
     ("post", "/v1/aspects/{a}/files", "Several files at once"),
     ("get", "/v1/aspects/{a}/tab", "A tab of a node (json, csv, xlsx)"),
+    ("post", "/v1/qr", "A QR code as SVG: {text, ecLevel?} or {girocode: {name, iban, bic?, amount?, purpose?, reference?, remittance?, info?}} (SEPA credit transfer, EPC069-12); no side effects"),
     ("post", "/v1/tools/exec", "A tool in shell form (argv)"),
     ("post", "/v1/tools/{tool}", "A tool, typed form"),
 ];
