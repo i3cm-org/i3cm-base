@@ -6,7 +6,7 @@
 
 /// Errors raised only by the operator's command line (`i3cm-server …`); their hints speak of
 /// commands, all others of requests and the user interface.
-pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "restore.bad_input", "restore.export_missing", "restore.gap", "restore.module_missing", "restore.module_older", "restore.no_data_dir", "restore.tenant_exists", "restore.tenant_ambiguous", "restore.tenant_unknown", "restore.unknown_column", "restore.unknown_table", "restore.until_invalid"];
+pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "restore.bad_input", "restore.export_missing", "restore.gap", "restore.module_missing", "restore.module_older", "restore.no_data_dir", "restore.not_pending", "restore.tenant_exists", "restore.tenant_ambiguous", "restore.tenant_unknown", "restore.unknown_column", "restore.unknown_table", "restore.until_invalid"];
 
 /// The table: error id → next step.
 pub const HINTS: &[(&str, &str)] = &[
@@ -322,6 +322,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("restore.module_missing", "install the module on this instance first, then repeat the restore"),
     ("restore.module_older", "install the module in the recorded version or a newer one, then repeat the restore"),
     ("restore.no_data_dir", "set I3CM_DATA_DIR to the data directory of the instance"),
+    ("restore.not_pending", "check --tenant and --as, and give --export-id when the directory replaces the one the rows came from"),
     ("restore.tenant_ambiguous", "name the tenant by its id"),
     ("restore.tenant_exists", "restore under another name with --as OLD=NEW, or purge the existing tenant first"),
     ("restore.tenant_unknown", "name a tenant by the id or name it has in tenants.json"),

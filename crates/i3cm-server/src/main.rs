@@ -187,6 +187,10 @@ enum Cmd {
         /// lost (content.lost) instead of pending
         #[arg(long)]
         complete: bool,
+        /// The export the waiting tenants came from, when --from is a replacement directory
+        /// whose export.json names another id
+        #[arg(long)]
+        export_id: Option<uuid::Uuid>,
     },
     /// Show, set or end the backup scope of a drone account: the tenants it reads with the
     /// profile base:backupReader
@@ -526,7 +530,7 @@ async fn main() -> Result<()> {
             let r = store.gc_blobs(t, files).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::Restore { tenant, rename, from, until, phase, report, complete } => {
+        Cmd::Restore { tenant, rename, from, until, phase, report, complete, export_id } => {
             let phase = i3cm_store::restore::Phase::parse(&phase).ok_or_else(|| anyhow::anyhow!("--phase: rows, contents or all"))?;
             let mut renames = vec![];
             for r in rename {
@@ -537,15 +541,25 @@ async fn main() -> Result<()> {
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let opt = i3cm_store::restore::RestoreOptions { from, tenants: tenant, renames, until, phase, complete };
+            let opt = i3cm_store::restore::RestoreOptions { from, tenants: tenant, renames, until, phase, complete, export_id };
             let r = store.restore(&opt).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            let text = serde_json::to_string_pretty(&r)?;
-            println!("{text}");
+            // the hashes of missing contents only in the report file, kept like the directory
             if let Some(p) = report {
-                std::fs::write(&p, format!("{text}\n")).map_err(|e| anyhow::anyhow!("--report {}: {e}", p.display()))?;
+                std::fs::write(&p, format!("{}\n", serde_json::to_string_pretty(&r)?)).map_err(|e| anyhow::anyhow!("--report {}: {e}", p.display()))?;
             }
+            let mut shown = r.clone();
+            for t in shown["tenants"].as_array_mut().into_iter().flatten() {
+                for p in t["contents"]["problems"].as_array_mut().into_iter().flatten() {
+                    p.as_object_mut().map(|o| o.remove("sha256"));
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&shown)?);
+            // 1: a tenant failed; 3: contents were lost (not in the directory)
             if r["failed"].as_u64().unwrap_or(0) > 0 {
                 std::process::exit(1);
+            }
+            if r["lost"].as_i64().unwrap_or(0) > 0 {
+                std::process::exit(3);
             }
         }
         Cmd::BackupScope { tenant, drone, tenants, all_tenants, end } => {

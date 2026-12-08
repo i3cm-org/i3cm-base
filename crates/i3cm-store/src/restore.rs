@@ -62,6 +62,9 @@ pub struct RestoreOptions {
     /// Phase `contents` is the last one: afterwards the tenants no longer wait, and contents
     /// still missing answer `content.lost`. Phase `all` always is.
     pub complete: bool,
+    /// The export the tenants waiting for their contents came from, when the directory now
+    /// given replaces the one phase rows read (its `export.json` names another id).
+    pub export_id: Option<Uuid>,
 }
 
 /// A line of `changes`: a head (`txn`) or a row (`table`, `op`, `row`).
@@ -183,7 +186,10 @@ impl Store {
     /// error in its report and counts in `failed`; the others go on.
     pub async fn restore(&self, opt: &RestoreOptions) -> Result<Value> {
         let all = read_tenants(&opt.from)?;
-        let origin = dir_origin(&opt.from)?;
+        let origin = match opt.export_id {
+            Some(id) => id.to_string(),
+            None => dir_origin(&opt.from)?,
+        };
         let mut chosen: Vec<Value> = vec![];
         for sel in &opt.tenants {
             let t = pick(&all, sel)?;
@@ -227,7 +233,8 @@ impl Store {
                 }
             }
         }
-        Ok(json!({"phase": opt.phase.as_str(), "tenants": reports, "failed": failed}))
+        let lost: i64 = reports.iter().map(|r| r["lost"].as_i64().unwrap_or(0)).sum();
+        Ok(json!({"phase": opt.phase.as_str(), "tenants": reports, "failed": failed, "lost": lost}))
     }
 
     /// Phase `contents` alone: the tenants phase `rows` restored from this directory and whose
@@ -236,6 +243,8 @@ impl Store {
     async fn restore_contents_run(&self, opt: &RestoreOptions, chosen: &[Value], renames: &[(Value, String)], origin: &str) -> Result<Value> {
         let pending = {
             let c = self.client().await?;
+            // markers of tenants removed in the meantime go
+            c.execute("DELETE FROM restore_pending p WHERE NOT EXISTS (SELECT 1 FROM tenant t WHERE t.id=p.tenant_id)", &[]).await.map_err(db)?;
             c.query("SELECT p.tenant_id, t.name, p.origin_tenant FROM restore_pending p JOIN tenant t ON t.id=p.tenant_id WHERE p.origin=$1 ORDER BY t.name", &[&origin]).await.map_err(db)?
         };
         let mut reports = vec![];
@@ -252,14 +261,18 @@ impl Store {
                 continue;
             }
             match self.restore_contents(&opt.from, tenant, opt.complete).await {
-                Ok(c) => reports.push(json!({"tenant": name, "id": tenant, "from": src, "phase": "contents", "contents": c})),
+                Ok(c) => reports.push(json!({"tenant": name, "id": tenant, "from": src, "phase": "contents", "lost": c["lost"], "contents": c})),
                 Err(e) => {
                     failed += 1;
                     reports.push(json!({"tenant": name, "id": tenant, "from": src, "phase": "contents", "error": e}));
                 }
             }
         }
-        Ok(json!({"phase": "contents", "tenants": reports, "failed": failed}))
+        if reports.is_empty() && !(opt.tenants.is_empty() && opt.renames.is_empty()) {
+            return Err(invalid("restore.not_pending", "no tenant restored from this export and named by --tenant or --as waits for its contents").with("exportId", origin.to_string()));
+        }
+        let lost: i64 = reports.iter().map(|r| r["lost"].as_i64().unwrap_or(0)).sum();
+        Ok(json!({"phase": "contents", "tenants": reports, "failed": failed, "lost": lost}))
     }
 
     async fn restore_tenant(&self, opt: &RestoreOptions, t: &Value, rename: Option<&str>, origin: &str) -> Result<Value> {
@@ -273,7 +286,9 @@ impl Store {
             report["as"]["id"] = json!(tenant);
         }
         if opt.phase == Phase::All {
-            report["contents"] = self.restore_contents(&opt.from, tenant, true).await?;
+            let c = self.restore_contents(&opt.from, tenant, true).await?;
+            report["lost"] = c["lost"].clone();
+            report["contents"] = c;
         }
         Ok(report)
     }
@@ -323,8 +338,21 @@ impl Store {
         if !purged_ids.is_empty() {
             tx.execute(
                 "DELETE FROM restore_row r WHERE r.op NOT IN ('purged','redacted','txn','audit') AND (r.data->>'object_id' = ANY($1) OR (r.tbl='object' AND r.data->>'id' = ANY($1)) \
-                 OR r.data->>'a_id' = ANY($1) OR r.data->>'b_id' = ANY($1) OR (r.tbl='assignment' AND r.data->>'carrier' = ANY($1)))",
+                 OR r.data->>'a_id' = ANY($1) OR r.data->>'b_id' = ANY($1) OR (r.tbl='assignment' AND r.data->>'carrier' = ANY($1)) \
+                 OR (r.tbl IN ('token','invitation') AND r.data->>'account' = ANY($1)))",
                 &[&purged_ids],
+            )
+            .await
+            .map_err(db)?;
+        }
+        // under a new name the copy's tokens and invitations get ids of their own and secrets
+        // nobody holds: the original keeps working, the copy's are revoked below
+        if renamed {
+            tx.execute(
+                "UPDATE restore_row SET data = data || jsonb_build_object('hash', 'restored:' || gen_random_uuid()::text, 'id', md5((data->>'id') || $1::text)::uuid) \
+                 || CASE WHEN tbl='invitation' AND data->>'device' IS NOT NULL THEN jsonb_build_object('device', md5((data->>'device') || $1::text)::uuid) ELSE '{}'::jsonb END \
+                 WHERE tbl IN ('token','invitation')",
+                &[&name],
             )
             .await
             .map_err(db)?;
@@ -348,8 +376,34 @@ impl Store {
         if rows.get("content").copied().unwrap_or(0) > 0 {
             tx.execute("INSERT INTO restore_pending (tenant_id, until, origin_tenant, origin) VALUES ($1,$2,$3,$4)", &[&tenant, &until, &src, &origin]).await.map_err(db)?;
         }
-        // tokens are not in the backup; any the tenant holds now go when it is renamed or cut
-        let revoked = if renamed || opt.until.is_some() { tx.execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND revoked_at IS NULL", &[&tenant]).await.map_err(db)? } else { 0 };
+        // tokens, devices and invitations come back with the rows; under a new name or cut at
+        // --until they are revoked, in a transaction of their own after the restored ones
+        let (mut revoked, mut withdrawn) = (0, 0);
+        if renamed || opt.until.is_some() {
+            let tokens: Vec<Uuid> =
+                tx.query("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND revoked_at IS NULL RETURNING id", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+            let invitations: Vec<Uuid> = tx
+                .query("UPDATE invitation SET revoked_at=now() WHERE tenant_id=$1 AND used_at IS NULL AND revoked_at IS NULL RETURNING id", &[&tenant])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            (revoked, withdrawn) = (tokens.len(), invitations.len());
+            if revoked + withdrawn > 0 {
+                let txn = crate::backup::kernel_txn(&*tx, tenant, None, "restore").await?;
+                tx.execute("UPDATE token SET txn=$2 WHERE id = ANY($1)", &[&tokens, &txn]).await.map_err(db)?;
+                tx.execute("UPDATE invitation SET txn=$2 WHERE id = ANY($1)", &[&invitations, &txn]).await.map_err(db)?;
+                let target = json!({"tokens": revoked, "invitations": withdrawn, "reason": if renamed { "restored under a new name" } else { "restored to an earlier transaction" }}).to_string();
+                tx.execute(
+                    "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target) VALUES ($1,$2,1,0,'base','restore',$3,'restore.tokens_revoked',$4)",
+                    &[&tenant, &txn, &Uuid::nil(), &target],
+                )
+                .await
+                .map_err(db)?;
+            }
+        }
+        let restored: i64 = tx.query_one("SELECT count(*) FROM token WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.get(0);
         tx.commit().await.map_err(db)?;
         drop(c);
         // the ordinary module sync brings the tenant to the modules of this instance and opens
@@ -363,7 +417,7 @@ impl Store {
             json!({
                 "until": until, "last": last, "rows": rows, "derived": derived,
                 "purges": {"applied": purges, "later": later}, "redactions": redactions,
-                "tokens": {"inBackup": false, "revoked": revoked},
+                "tokens": {"restored": restored, "revoked": revoked, "invitationsRevoked": withdrawn}, "exportId": origin,
                 "sync": sync,
             }),
         ))
@@ -378,7 +432,13 @@ impl Store {
     async fn restore_contents(&self, dir: &Path, tenant: Uuid, complete: bool) -> Result<Value> {
         let rows = {
             let c = self.client().await?;
-            c.query("SELECT sha256, size, bool_or(valid_to IS NULL) FROM content WHERE tenant_id=$1 GROUP BY sha256, size ORDER BY 3 DESC, 1, 2", &[&tenant]).await.map_err(db)?
+            c.query(
+                "SELECT sha256, size, bool_or(valid_to IS NULL), array_agg(object_id ORDER BY object_id, valid_from), array_agg(valid_from ORDER BY object_id, valid_from) \
+                 FROM content WHERE tenant_id=$1 GROUP BY sha256, size ORDER BY 3 DESC, 1, 2",
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?
         };
         let fs = match self.files_opt() {
             Some(fs) => Some(fs),
@@ -386,6 +446,7 @@ impl Store {
             None => return Err(invalid("restore.no_data_dir", "contents need the data directory of the instance")),
         };
         let (mut loaded, mut present) = (0, 0);
+        // per object and version; the hash only for the report file
         let mut missing: Vec<Value> = vec![];
         for r in &rows {
             let (sha, size): (String, i64) = (r.get(0), r.get(1));
@@ -399,18 +460,27 @@ impl Store {
                     fs.link_tenant(&p, tenant, &sha, size)?;
                     loaded += 1;
                 }
-                Err(why) => missing.push(json!({"sha256": sha, "size": size, "problem": why})),
+                Err(why) => {
+                    let (objects, versions): (Vec<Uuid>, Vec<i64>) = (r.get(3), r.get(4));
+                    for (o, v) in objects.iter().zip(versions) {
+                        missing.push(json!({"objectId": o, "version": v, "size": size, "problem": why, "sha256": sha}));
+                    }
+                }
             }
         }
-        if complete {
-            if !missing.is_empty() {
-                let hashes: Vec<&Value> = missing.iter().map(|m| &m["sha256"]).collect();
-                let target = json!({"count": missing.len(), "sha256": hashes}).to_string();
+        // a tenant without contents (removed meanwhile) waits for nothing
+        let done = complete || rows.is_empty();
+        let mut lost = 0;
+        if done {
+            if complete && !missing.is_empty() {
+                lost = missing.len();
+                let contents: Vec<Value> = missing.iter().map(|m| json!({"objectId": m["objectId"], "version": m["version"]})).collect();
+                let target = json!({"count": lost, "contents": contents}).to_string();
                 self.audit_line(tenant, "restore", "restore.contents_missing", &target, "restore").await?;
             }
             self.client().await?.execute("DELETE FROM restore_pending WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
         }
-        Ok(json!({"loaded": loaded, "present": present, "missing": missing.len(), "problems": missing, "complete": complete}))
+        Ok(json!({"loaded": loaded, "present": present, "missing": missing.len(), "problems": missing, "complete": done, "lost": lost}))
     }
 
     /// Read the files of a tenant into the staging table: heads, rows and their keys, the

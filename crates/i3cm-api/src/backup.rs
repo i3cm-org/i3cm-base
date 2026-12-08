@@ -63,7 +63,7 @@ fn take_slot(account: Uuid) -> Result<Slot, BaseError> {
 
 pub(crate) async fn tenants(State(s): State<Store>, h: HeaderMap) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let scope = s.backup_right(&r.ctx).await?;
+    let scope = s.backup_overview_right(&r.ctx).await?;
     let list: Vec<serde_json::Value> =
         s.backup_tenants().await?.into_iter().filter(|t| t.get("id").and_then(|v| v.as_str()).and_then(|v| Uuid::parse_str(v).ok()).is_some_and(|id| scope.covers(id))).collect();
     Ok(axum::Json(json!({ "tenants": list })).into_response())
