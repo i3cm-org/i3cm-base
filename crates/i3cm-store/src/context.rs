@@ -30,7 +30,7 @@ pub struct Ctx {
     pub order: OrderCtx,
     /// The account made this request itself (a request over the API with its own token or
     /// device), not module code acting on its own (schedules, generators, carriers): only then
-    /// does module code read the person's settings (`person-settings`).
+    /// may module code read the person's settings.
     pub requested: bool,
 }
 

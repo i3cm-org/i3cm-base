@@ -128,7 +128,7 @@ impl Store {
         self.settings_entry_on(&**c, ctx, module, &t, lang).await
     }
 
-    /// The settings module code reads with `person-settings` (on the order's connection): those
+    /// The settings module code may read (on the order's connection): those
     /// of the handle's account for `module`, only when the account is a person who made the
     /// request itself; otherwise none.
     pub async fn settings_for_code<C: GenericClient>(&self, c: &C, ctx: &Ctx, module: &str) -> Result<Option<Value>> {

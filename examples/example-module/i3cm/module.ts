@@ -82,8 +82,6 @@ export const operations: OperationDef[] = [
   { name: "stampMe" },
   /** Two orders in one operation, answering what each returned (`conflicts`). */
   { name: "uniqueProbe" },
-  /** 0.9: the settings of the person who asks (`person-settings`). */
-  { name: "mySettings", impersonates: ["system"] },
   /** Before-hook on linking the configuration's color scheme: only a label will do. */
   { name: "checkScheme", hookOnly: true },
 ];

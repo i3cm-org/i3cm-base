@@ -5639,33 +5639,6 @@ fn settings_are_the_persons_own_objects() {
     });
 }
 
-/// Module code reads the settings of the person who asks with `person-settings`, for its own
-/// module; it reads none after `impersonate` and in a request of an agent.
-#[test]
-fn module_code_reads_the_settings_of_the_person_who_asks() {
-    use reqwest::Method;
-    rt().block_on(async {
-        let e = v09_env().await;
-        e.activate().await;
-        let n = rand_u128();
-        let (_, t1) = person(&e, &format!("code-a-{n}"), &["example:writer"]).await;
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
-        assert_eq!(code, 200, "{v}");
-        assert_eq!((v["settings"]["version"].as_i64(), v["settings"]["module"].as_str()), (Some(0), Some("example")), "before the first write: {v}");
-        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
-        assert_eq!(code, 200, "{v}");
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({"asSystem": true}))).await;
-        assert_eq!(code, 200, "{v}");
-        assert_eq!(v["settings"]["values"]["notify"], true, "{v}");
-        assert!(v["asSystem"].is_null(), "the module's carrier reads none: {v}");
-        let (code, d) = e.post("/v1/drones", json!({"name": format!("code-drone-{n}"), "profiles": ["example:writer"]})).await;
-        assert_eq!(code, 200, "{d}");
-        let (code, v) = call(&e, Method::POST, d["token"]["token"].as_str().unwrap(), "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
-        assert_eq!(code, 200, "{v}");
-        assert!(v["settings"].is_null(), "an agent's request: {v}");
-    });
-}
-
 /// The configuration of a module: one live object per tenant, also when two orders create it at
 /// once; read by whoever may read it; its color scheme is a link the module's hook checks, and it
 /// ends with the scheme object. The module list and the catalog name the start color.

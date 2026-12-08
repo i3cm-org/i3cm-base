@@ -1163,9 +1163,7 @@ there `grant.reserved`, and `place`, `move` or a room `move` across the room's b
 
 Nobody else reaches the settings through the kernel: not another person, not the tenant
 administrator or the guardian role, not a right or a block at the root, not the look into park rooms (`GET /v1/park/{module}/objects`),
-not module code acting on its own (schedules, generators, after `impersonate`). Module code reads
-the settings of the person who made the request with `person-settings`
-([modules](modules.md#module-code-webassembly)). They end with the account (deleting it deletes the
+not module code acting as its carrier. They end with the account (deleting it deletes the
 room and the settings); when a module is deactivated or drops its type, the objects stay. The
 operator reads them in the database; secrets do not belong in settings.
 

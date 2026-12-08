@@ -260,8 +260,7 @@ Operations and hooks are a WebAssembly component (`wasm32-wasip2`) built from th
 directory against the kernel's WIT world `i3cm:module` (`wit/module.wit`): the module exports
 `run(conn, op, params) -> result<string, string>`; the kernel hands it a `connection` with `me`,
 `get`, `query`, `ends`, `order`, `call`, `impersonate`, `rooms`, `content`, `text`, `upload`,
-`put-upload` and, since 0.7.0, `call-data`, `run-worker` and `aspect-data` (0.9.0 adds `search` and
-`person-settings`). One order is one database transaction;
+`put-upload` and, since 0.7.0, `call-data`, `run-worker` and `aspect-data`. One order is one database transaction;
 writes go in immediately, any error or trap aborts the whole order; every order has a deadline of
 10 s. Everything a handle reads or writes is checked against the rights of its identity.
 
@@ -286,7 +285,6 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `content-ticket(id)` | a fresh pickup ticket for the content of an object the identity may read (0.8.0) |
 | `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore", "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor` (a page can be shorter and still carry `next`); child rooms only under `rooms`, with the first page, at most 500 (`roomsMore` when there are more) (0.6.6) |
 | `search(request)` | full-text search (0.9.0) with the rights of the handle, as `GET /v1/search`: `request` is JSON `{"q", "types": [...], "room", "where", "cfg", "limit", "after", "prefix"}` (only `q` is needed), the answer the JSON of the route with the marker of the next page in `next` (pass it as `after`). The index holds committed writes: what the open order wrote is found only after its commit. Errors as the route (`search.missing_query`, `value.out_of_range`, …; `search.bad_request` for a request that is not JSON) |
-| `person-settings()` | the settings of the person who made the request, for this module (0.9.0): JSON `{"module", "type", "id", "version", "values"}` as `GET /v1/settings/{module}` answers (`id` null and `version` 0 before the first write), read on the order's connection. None when the module declares no settings, when the handle's account is no person (an agent, a drone, a carrier after `impersonate`) and when the module's code runs on its own (schedules, generators). A hook in a person's order reads that person's settings |
 | `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`) may

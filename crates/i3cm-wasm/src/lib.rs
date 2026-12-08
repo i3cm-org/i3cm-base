@@ -1748,15 +1748,6 @@ impl HostConnection for HostState {
             .map_err(err))
     }
 
-    async fn person_settings(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<Option<String>> {
-        let c = self.conn(&s)?;
-        let order = self.order.clone();
-        // on the order's connection: what the open order wrote is seen
-        let g = order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(None) };
-        Ok(order.store.settings_for_code(sess.client(), &c.ctx, &c.module).await.ok().flatten().map(|v| v.to_string()))
-    }
-
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         self.table.delete(rep)?;
         Ok(())
