@@ -5011,6 +5011,10 @@ async fn granting_is_limited_to_own_rights_and_reserved_profiles() {
     assert_eq!(code(granter.assign_in("t:read-persons", target, tsub).await.unwrap_err()), "grant.beyond_own");
     // a profile with place: reserved, even where the granter holds every right of it
     assert_eq!(code(granter.assign_in("t:leave-mover", target, tsub).await.unwrap_err()), "grant.reserved");
+    // installing for the whole tenant: only an administrator assigns it, and only at the root
+    assert_eq!(code(granter.assign_in("base:installer", gid, tsub).await.unwrap_err()), "grant.reserved");
+    assert_eq!(code(granter.assign_in("base:installer", target, tsub).await.unwrap_err()), "grant.reserved");
+    assert_eq!(code(env.admin.assign_in("base:installer", target, tsub).await.unwrap_err()), "grant.reserved");
     // a profile without a fixed room, with rights the granter has there: allowed
     let ok = granter.assign_in("t:roomless-reader", target, tsub).await.unwrap();
     granter.unassign(ok).await.unwrap();

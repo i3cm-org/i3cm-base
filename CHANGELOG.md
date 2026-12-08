@@ -6,6 +6,30 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.3 (unreleased)
 
+- **Catalog and installs through objects:** the controller of a host writes the catalog of each
+  source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
+  older lists `registry.stale_list`, other bytes for a known version `registry.bad_entry`) as
+  `base:RegistryEntry` objects in the operator tenant; a person with `base:operator` offers entries
+  (`PATCH /v1/operator/registry/{source}/{name}/{version}`, or all at once with
+  `I3CM_REGISTRY_OFFER_DEFAULT=all`) and resets a source (`DELETE /v1/operator/registry/{source}`);
+  every tenant reads what is offered (`GET /v1/registry`, `nothing_offered` when empty). Tenant
+  administrators and accounts holding the new profile `base:installer` at the root (assigned only
+  by an administrator) request modules (`POST`, `GET`, `DELETE /v1/installs`), as `base:Install`
+  objects the kernel checks (`install.not_offered`, `install.withdrawn`, `install.exists`,
+  `install.version_conflict`, `install.requires`, `install.not_installable`). Without a version the
+  one on the instance, else the newest release; never a pre-release unless named. A package
+  already on the instance is active at once; for a new one the controller fetches at any time, and
+  the restart happens only within the host's restart window or within 24 hours after the
+  operator's `confirmRestart` (`install.window_closed`), at most 3 new packages per tenant a day
+  (`install.rate`), one fetch and one restart for all tenants that asked; the module sync activates
+  it after the restart. The host's desired state lists these installs with a `restartAllowed` per
+  install; the first host that moves an install serves it (`install.other_host`).
+  `GET /v1/operator/installs` lists every tenant's installs for the operator. Active and mandatory
+  installs are not taken back (`install.active`, `install.mandatory`). Feature `install-objects`
+  ([0033](docs/decisions/0033-catalog-and-installs-through-objects.md)).
+- **`i3cm` mount:** `/_registry/<name>/` (a file per offered version and `latest`) and
+  `/_installed/<name>`; `mv _registry/<m> _installed/<m>[@<version>]` installs, `rm
+  _installed/<m>` takes an install back, refusals go to `/.i3cm-errors`.
 - **Operator tenant and `base:operator`:** `i3cm-server init-tenant <name> --operator` creates the
   one operator tenant of an instance (a second one: `operator.exists`); its first person holds
   `base:admin` and `base:operator`. The profile is assigned only there, at the root, to person
@@ -77,11 +101,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Drone forms of modules:** a package may carry `drones.json` (drone manifest schema, format 2),
   the same section in `module.json` under `drones`; `pack.mjs` takes it from `i3cm/drones.json`. The
   kernel checks it at install and load (`module.drones_invalid`).
-- **Features:** `GET /v1/version` names `features` (`cli-out`, `host-objects`, `operator-tenant`,
-  `solo-http`, `ui-pages`).
-
-- **Features:** `GET /v1/version` names `features` (`cli-out`, `operator-tenant`, `solo-http`,
-  `ui-pages`).
+- **Features:** `GET /v1/version` names `features` (`agent-panes`, `cli-out`, `host-objects`,
+  `install-objects`, `operator-tenant`, `solo-http`, `ui-pages`).
 - **View providers for default views:** `@defaultView({ …, provider: "op" })` names a data-source
   operation of the type's module that assembles display values and fields from other attributes
   and linked objects. The kernel calls it once per type with the objects of a request that are not
@@ -108,8 +129,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Changed:** module code that computes without calling the host gives its thread back at every
   10 ms tick until its deadline, instead of holding it until the deadline traps.
 
-- **Features:** `GET /v1/version` names `features` (`agent-panes`, `cli-out`, `operator-tenant`,
-  `solo-http`, `ui-pages`).
 - **Operations only a request starts:** an operation declared `directOnly: true` runs only when an
   account starts it with a request of its own (`POST /v1/modules/{m}/ops/{op}`, a function at a
   node); module code calling it (also its own module, also after

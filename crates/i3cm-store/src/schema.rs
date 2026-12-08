@@ -182,6 +182,11 @@ CREATE TABLE IF NOT EXISTS host_state (host uuid PRIMARY KEY, lock_holder text, 
 -- the generation of the desired state of the hosts: rises with every change, never falls
 CREATE TABLE IF NOT EXISTS host_generation (id int PRIMARY KEY DEFAULT 1 CHECK (id = 1), generation bigint NOT NULL);
 INSERT INTO host_generation (id, generation) VALUES (1, 1) ON CONFLICT (id) DO NOTHING;
+-- the catalog: the last list version written per source
+CREATE TABLE IF NOT EXISTS registry_source (source text PRIMARY KEY, list_version bigint NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
+-- every install requested (also removed ones): its tenant, and the limit on new packages per day
+CREATE TABLE IF NOT EXISTS install_request (id uuid PRIMARY KEY, tenant_id uuid NOT NULL, name text NOT NULL, version text NOT NULL, new_package boolean NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS install_request_tenant ON install_request (tenant_id, created_at);
 -- tokens issued over the bridge: per deployment, the token in the drone's tenant, the reason, how
 -- often a provisional token was replaced, and when it was acknowledged or ended unacknowledged
 -- a controller's renewal of its own token: the old one ends at the first use of the new one

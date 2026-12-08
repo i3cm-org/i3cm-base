@@ -361,6 +361,11 @@ fn managed(t: &str) -> BaseError {
             .with("type", t.to_string())
             .hint("hosts and deployments are written through /v1/operator/hosts and /v1/operator/deployments");
     }
+    if t == crate::installs::INSTALL || t == crate::installs::REGISTRY_ENTRY {
+        return BaseError::conflict("base.managed", "only the kernel and the controller of a host write this type")
+            .with("type", t.to_string())
+            .hint("installs are made through POST /v1/installs; the catalog through the operator routes");
+    }
     BaseError::conflict("base.managed", "only the module sync writes this type").with("type", t.to_string())
 }
 

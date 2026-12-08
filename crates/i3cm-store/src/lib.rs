@@ -12,6 +12,7 @@ pub mod files;
 pub mod fs;
 pub mod generators;
 pub mod hosts;
+pub mod installs;
 pub mod invitations;
 pub mod leases;
 pub mod context;

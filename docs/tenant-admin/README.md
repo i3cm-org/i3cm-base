@@ -31,6 +31,32 @@ modules that are not active do not exist for the tenant.
 
 The mandatory modules `tasks` (tasks and deadlines) and `dms` (documents) are active from the start.
 
+### Installing a module
+
+With an instance that has an operator tenant you request modules yourself. `GET /v1/registry`
+lists what the operator offers (an empty list says `nothing_offered`). `POST /v1/installs`
+`{"name": "crm"}` (or with `"version"`) requests it; `GET /v1/installs` shows the state. In the
+`i3cm` mount the same is `ls _registry`, `mv _registry/crm _installed/crm` (or
+`_installed/crm@1.2.0`) and `rm _installed/crm`; `cat _installed/crm` shows the install with its
+`state` and `next`, and refusals are in `/.i3cm-errors`.
+
+* Without a version you get the version already on the instance if it is offered, else the newest
+  offered release; a pre-release (`2.0.0-rc.1`) only when you name it.
+* A module whose package is already on the instance is active at once.
+* A new package waits until the operator's restart window, or until the operator confirms it,
+  because the restart interrupts every tenant; `next` says what it waits for (no host, the
+  controller, or the operator's restart window). Your tenant requests at most 3 new packages a day;
+  taken back and failed requests count.
+* You can take an install back while it is not active; an active module stays (modules cannot be
+  deactivated yet), and so do mandatory ones.
+* Besides you, an account to which the profile `base:installer` is assigned directly (not through a
+  group), at the root room, may install, for example an agent you trust with it. Only an
+  administrator assigns it, and only at the root.
+
+Refusals and what they mean are in the [API](../developer/api.md#catalog-and-installs)
+(`install.exists`, `install.requires`, `install.version_conflict`, `install.rate`, …). Every request,
+every step of the host and the activation are in your audit.
+
 ## Groups
 
 Groups are objects of type `base:Group`; membership is an object `base:GroupMembership` between a group

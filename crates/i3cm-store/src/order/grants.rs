@@ -196,6 +196,10 @@ impl Exec<'_> {
         if g.profile == crate::operator::OPERATOR_PROFILE && (!self.ctx.operator || g.room != self.ctx.root || !crate::operator::holds_operator(self.tx, self.m, tenant, self.ctx.me()).await?) {
             return Err(crate::operator::reserved_error(&g.profile, g.room));
         }
+        // `base:installer`: installs for the whole tenant, so only an administrator assigns it, at the root
+        if g.profile == crate::installs::INSTALLER_PROFILE && (g.room != self.ctx.root || !guardian) {
+            return Err(reserved("installer"));
+        }
         if g.profile_rooms && (g.room != self.ctx.root || !guardian) {
             return Err(reserved("profileRooms"));
         }
