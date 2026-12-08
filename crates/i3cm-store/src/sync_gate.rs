@@ -1115,7 +1115,7 @@ impl Store {
         if self.lifecycle_pending_on(c, tenant, module).await? {
             return Ok((true, false));
         }
-        let active = self.model.is_default_module(module)
+        let active = self.default_module_on(c, tenant, module).await?
             || c.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.is_some();
         Ok((false, active))
     }

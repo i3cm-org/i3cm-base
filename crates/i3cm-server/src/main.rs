@@ -411,7 +411,12 @@ async fn main() -> Result<()> {
                 // mandatory modules bundled with the image
                 if let Some(b) = std::env::var("I3CM_BUNDLED_MODULES").ok().filter(|b| !b.trim().is_empty()) {
                     for line in i3cm_server::install::sync_bundled(std::path::Path::new(&b), dir)? {
-                        tracing::info!("bundled modules: {line}");
+                        if line.contains(i3cm_server::install::REPLACED) {
+                            // a version the operator installed is gone: worth their attention
+                            tracing::warn!("bundled modules: {line}");
+                        } else {
+                            tracing::info!("bundled modules: {line}");
+                        }
                     }
                 }
             }

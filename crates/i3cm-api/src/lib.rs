@@ -767,6 +767,9 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                     .unwrap_or_default();
                 Some((version, sha))
             }
+            // the image's bundle (also one that replaced a package installed earlier): the
+            // version the module declares
+            None if m.store.model.bundled.iter().any(|b| b == name) => None,
             None => installed.get(name).cloned(),
         }
     };
@@ -784,7 +787,7 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 Value::Null
             };
             json!({
-                "name": x.name, "requires": x.requires, "mandatory": x.mandatory || x.name == "base", "developmentOnly": x.development_only,
+                "name": x.name, "requires": x.requires, "mandatory": if x.name == "base" { i3cm_core::catalog::Mandatory::Yes } else { x.mandatory }, "developmentOnly": x.development_only,
                 "active": !r.ctx.inactive.contains(&x.name),
                 // operations a caller may start (those for hooks only are not)
                 "operations": x.operations.iter().filter(|o| !o.hook_only).map(|o| o.name.clone()).collect::<Vec<_>>(),
@@ -830,7 +833,9 @@ async fn catalog_check(State(m): State<Mods>, h: HeaderMap, Json(b): Json<dev::C
     if !r.ctx.development {
         return Err(BaseError::invalid("check.not_development", "checking sources is only available in a development tenant").into());
     }
-    // any signed-in account of a development tenant may check sources: the check writes nothing
+    // any signed-in account of a development tenant may check sources: the check writes nothing;
+    // only a few run at the same time (each runs a node process)
+    let _slot = dev::CHECKS.enter(r.ctx.tenant)?;
     let installed: Vec<(String, Vec<String>)> = m.store.model.catalog.modules.iter().map(|x| (x.name.clone(), x.requires.clone())).collect();
     Ok(Json(dev::check(b, &installed).await?))
 }

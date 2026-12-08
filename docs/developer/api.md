@@ -93,6 +93,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | start token of `init-tenant` (`INIT_TOKEN_TTL_DAYS`) | 1 day | only for issuing lasting tokens | `auth.expired_token` |
 | unused token | lapses after 90 days | | `auth.unused_token` |
 | source check of a development tenant (`MAX_MODULES`, `MAX_FILES`, `MAX_BYTES`) | 16 modules, 400 files, 4 MiB | | `check.too_large` |
+| source checks running at the same time (`MAX_CHECKS_PER_TENANT`, `MAX_CHECKS_PER_INSTANCE`) | 2 per tenant, 4 per instance | | 429 `check.busy` |
 | operator secret | at least 32 characters | | the server does not start |
 | interval of tenant and user generators (`MIN_INTERVAL_SECS`) | at most one run per hour; module generators exempt | load of the instance | `generator.too_frequent` |
 | generators per user (`MAX_PER_USER`) | 20 | | `generator.too_many` |
@@ -913,7 +914,13 @@ needs `grant` on `base:Assignment` at its room, rights of the profile the actor 
 changing and deleting groups and memberships needs `grant` too; adding or taking out a member
 also needs the two limits above for every assignment of the group and of the groups above it.
 `group` and `member` of a membership never change after it is created (`membership.fixed` for
-linking or unlinking them later). Placing or moving an object across
+linking or unlinking them later). The module records `base:Module`, `base:Profile` and
+`base:Registered` ([types](types.md#module-records)) are written by the module sync only: creating,
+updating, attaching, detaching, deleting, linking or unlinking them in an order is
+`409 base.managed` (`not found` for a caller who cannot read the object), and so is deleting,
+placing, removing or moving (also through `base:Room.parent`) a room or a carrier account that
+carries `base:Registered`; the room or account itself can still be changed otherwise. `base:admin`
+reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an object across
 the boundary of a park room is `room.park_boundary`; writing in someone else's park room is
 `park.write_reserved`.
 
@@ -1237,9 +1244,9 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `template` (true when the module brings a template file `modules/<name>.html`; the web interface asks for the file only then); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
+| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `template` (true when the module brings a template file `modules/<name>.html`; the web interface asks for the file only then); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`, `module.kernel_too_old`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
 | `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), icons `<ns>/icons/<file>.svg` (from the catalog, the base's too, with a `Content-Security-Policy` that lets nothing run), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
-| `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module without one carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
+| `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module loaded from the image's bundle (also one that replaced a package installed earlier) or without a package carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
 | `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)) |
@@ -1297,7 +1304,10 @@ loaded for them.
 
 The operator allows development tenants per instance with `I3CM_ALLOW_DEVELOPMENT=true`; then
 `i3cm-server init-tenant <name> --development` creates one. A module that declares
-`developmentOnly: true` in `module.ts` can only be activated there (`module.development_only`).
+`developmentOnly: true` in `module.ts` can only be activated there (`module.development_only`); one
+that declares `mandatory: "development"` is active in every development tenant without activation
+and never elsewhere. `GET /v1/modules` gives `mandatory` as `true`, `false` or `"development"`
+(a string, so a client that only tests it for truth reads it as mandatory everywhere).
 
 `POST /v1/catalog/check` (development tenants only, for any signed-in account there) checks module sources that are not installed yet:
 
@@ -1319,8 +1329,11 @@ checker. The answer lists every issue, not only the first:
 ```
 
 `catalog` is null when there is an error. File names are `<module>:<path>`; kernel types appear as
-`kernel:<path>`. The server needs `node` and typecat: `I3CM_NODE` (default `node`), `I3CM_TYPECAT`
-(typecat.mjs), `I3CM_TYPES_DIR` (kernel type sources); the image sets them.
+`kernel:<path>`. Each check runs a Node process: at most 2 checks run at the same time per tenant
+and 4 per instance; one more is answered with 429 `check.busy` (`params.scope`: `tenant` or
+`instance`). Repeat it when a running check has ended. The server needs `node` and typecat:
+`I3CM_NODE` (default `node`), `I3CM_TYPECAT` (typecat.mjs), `I3CM_TYPES_DIR` (kernel type sources);
+the image sets them.
 
 `i3cm-server catalog check [catalog.json]` runs the same checker on a catalog without a database
 (exit 1 on an error).
