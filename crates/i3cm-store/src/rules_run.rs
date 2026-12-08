@@ -579,6 +579,9 @@ impl Store {
             development,
             time_zone: None,
             search_configs: None,
+            hides: false,
+            show_hidden: false,
+            hide_limit: None,
             order: Default::default(),
         })
     }
