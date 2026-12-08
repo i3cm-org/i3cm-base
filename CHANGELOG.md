@@ -6,6 +6,24 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.2 (unreleased)
 
+- **Modules as objects:** every active module (`base` and the mandatory ones included) is an object
+  `base:Module` (`name`, `version`, `packageSha256`, `mandatory`, `rulesHash`, link `park` to its
+  park room), every profile a `base:Profile` (`name`, `guardian`, `includes`, `rights`, link
+  `module`), both in the park room of `base`; the declared rooms and the carriers of a module carry
+  `base:Registered` (`key` `<module>:<path>` or the carrier's name `<module>:<name>`, link
+  `module`; the park room carries none). Activation,
+  tenant setup and the module sync write them in the same transaction as the kernel's own records,
+  which stay what the kernel works from; an upgrade updates the same objects. Only the module sync
+  writes these types (`base.managed`, 409), and only it deletes, places, removes or moves a
+  registered room or carrier. A carrier named like a declared room path (`carrier.name_taken`) and
+  a module type that brings one of these types (`type.brings_managed`) are refused at load.
+  `base:admin` reads them through the object API (a right on the three types in the park room of
+  `base`). Existing tenants get them at the first sync after the upgrade. Modules cannot derive
+  from them.
+- **Activation** assigns the carriers' profiles as the kernel, like the module sync: a carrier
+  profile with rights in the module's park room no longer refuses the activation with
+  `grant.beyond_own`.
+
 - **Modules mandatory in development tenants:** `mandatory: "development"` in `module.ts` makes a
   module active in every development tenant (from its creation, or after the next module sync for
   an existing one) and in no other tenant; it needs `developmentOnly: true` as well
